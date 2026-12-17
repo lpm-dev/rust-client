@@ -16,6 +16,57 @@ pub(super) fn process_edge(
     process_edge_with_preferred(edge, info, None, state)
 }
 
+pub(super) fn match_promoted_override<'a>(
+    overrides: &'a OverrideSet,
+    canonical_name: &str,
+    natural: Option<&NpmVersion>,
+    parents: &'a [(String, Option<NpmVersion>)],
+) -> Option<(&'a crate::overrides::OverrideEntry, Option<&'a str>)> {
+    if parents.is_empty() {
+        return overrides
+            .find_match_with_parent_version(canonical_name, natural, None, None)
+            .map(|entry| (entry, None));
+    }
+    let mut all_removed = true;
+    let mut best_removed: Option<((bool, u8, u8), &'a crate::overrides::OverrideEntry, &'a str)> =
+        None;
+    let mut best_non_removed: Option<(
+        (bool, u8, u8),
+        &'a crate::overrides::OverrideEntry,
+        &'a str,
+    )> = None;
+    for (parent_name, parent_version) in parents {
+        match overrides.find_match_with_parent_version(
+            canonical_name,
+            natural,
+            Some(parent_name.as_str()),
+            parent_version.as_ref(),
+        ) {
+            Some(entry) if entry.target.is_remove() => {
+                let key = entry.precedence_key();
+                if best_removed.is_none_or(|(best_key, _, _)| key > best_key) {
+                    best_removed = Some((key, entry, parent_name.as_str()));
+                }
+            }
+            Some(entry) => {
+                all_removed = false;
+                let key = entry.precedence_key();
+                if best_non_removed.is_none_or(|(best_key, _, _)| key > best_key) {
+                    best_non_removed = Some((key, entry, parent_name.as_str()));
+                }
+            }
+            None => {
+                all_removed = false;
+            }
+        }
+    }
+    if all_removed {
+        best_removed.map(|(_, entry, parent)| (entry, Some(parent)))
+    } else {
+        best_non_removed.map(|(_, entry, parent)| (entry, Some(parent)))
+    }
+}
+
 pub(super) fn process_edge_with_preferred(
     edge: &Edge,
     info: &CachedPackageInfo,
@@ -23,7 +74,12 @@ pub(super) fn process_edge_with_preferred(
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
     state.work_stats.edge_process_count = state.work_stats.edge_process_count.saturating_add(1);
-    if state.overrides.is_empty() {
+    if state.overrides.is_empty()
+        || (edge.parent == 0
+            && state
+                .synthesized_ambient_peer_roots
+                .contains(&edge.local_name))
+    {
         return process_edge_inner(
             edge,
             info,
@@ -32,9 +88,13 @@ pub(super) fn process_edge_with_preferred(
         );
     }
 
-    let parent =
-        (edge.parent != 0).then(|| state.nodes[edge.parent as usize].canonical.to_string());
-    let canonical = edge.canonical.to_string();
+    let parent = (edge.parent != 0).then(|| {
+        state.nodes[edge.parent as usize]
+            .canonical
+            .as_canonical_cow()
+    });
+    let parent_version = (edge.parent != 0).then(|| &state.nodes[edge.parent as usize].version);
+    let canonical = edge.canonical.as_canonical_cow();
     let rescued_entry = if !state.rescued_exotic_overrides.is_empty() {
         let mut found = None;
         let remove_parent =
@@ -61,11 +121,12 @@ pub(super) fn process_edge_with_preferred(
             Ok(forced) => {
                 let hit = OverrideHit::changed_selection(
                     &entry,
-                    canonical,
+                    canonical.into_owned(),
                     None,
                     &forced,
                     parent.as_deref(),
-                );
+                )
+                .map(|h| h.with_parent_version(parent_version));
                 return process_edge_inner(edge, info, Some((forced, true, hit)), state);
             }
             Err(rejection) => {
@@ -108,7 +169,7 @@ pub(super) fn process_edge_with_preferred(
                                 .then(|| format!("{}@{}", node.canonical, node.version))
                         });
                         Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
-                            package: canonical,
+                            package: canonical.into_owned(),
                             requested: shown_target.into_owned(),
                             dependency: edge.local_name.clone(),
                             required_by,
@@ -154,19 +215,95 @@ pub(super) fn process_edge_with_preferred(
         VersionPick::Picked(version) => Some(version),
         _ => None,
     };
-    if let Some(entry) = state
-        .overrides
-        .find_match_optional(&canonical, natural, parent.as_deref())
-    {
+    let promoted_parents = (edge.parent == 0)
+        .then(|| state.promoted_source_parents.get(&edge.local_name))
+        .flatten();
+    let matched = if let Some(parents) = promoted_parents {
+        match_promoted_override(&state.overrides, &canonical, natural, parents)
+    } else {
+        state
+            .overrides
+            .find_match_with_parent_version(&canonical, natural, parent.as_deref(), parent_version)
+            .map(|entry| (entry, parent.as_deref()))
+    };
+    if let Some((entry, hit_parent)) = matched {
+        if entry.target.is_remove() {
+            if edge.parent == 0
+                && promoted_parents.is_none()
+                && !state.undeclared_root_names.contains(&edge.local_name)
+            {
+                return Err(ResolveError::Resolution(Box::new(
+                    state.edge_resolution_context(
+                        edge,
+                        ResolutionFailureKind::PolicyBlocked,
+                        format!(
+                            "cannot remove direct dependency `{}` via override `{}` (`\"-\"`); remove it from package.json instead",
+                            edge.local_name, entry.raw_key,
+                        ),
+                        None,
+                        None,
+                    ),
+                )));
+            }
+            let hit =
+                OverrideHit::removed(entry, canonical.as_ref().to_owned(), natural, hit_parent)
+                    .with_parent_version(parent_version);
+            state.overrides.record_hit(hit);
+            if let Some(parents) = promoted_parents {
+                for (parent_name, pver) in parents {
+                    if let Some(parent_entry) = state.overrides.find_match_with_parent_version(
+                        &canonical,
+                        natural,
+                        Some(parent_name.as_str()),
+                        pver.as_ref(),
+                    ) && parent_entry.target.is_remove()
+                    {
+                        let parent_hit = OverrideHit::removed(
+                            parent_entry,
+                            canonical.as_ref().to_owned(),
+                            natural,
+                            Some(parent_name.as_str()),
+                        )
+                        .with_parent_version(pver.as_ref());
+                        state.overrides.record_hit(parent_hit);
+                    }
+                }
+            }
+            return Ok(());
+        }
         match select_override_target(&edge.canonical, info, &entry.target, &state.policy) {
             Ok(forced) => {
+                if let Some(parents) = promoted_parents {
+                    for (parent_name, pver) in parents {
+                        if let Some(parent_entry) = state.overrides.find_match_with_parent_version(
+                            &canonical,
+                            natural,
+                            Some(parent_name.as_str()),
+                            pver.as_ref(),
+                        ) && !parent_entry.target.is_remove()
+                            && parent_entry.target.semantically_eq(&entry.target)
+                            && let Some(parent_hit) = OverrideHit::changed_selection(
+                                parent_entry,
+                                canonical.as_ref().to_owned(),
+                                natural,
+                                &forced,
+                                Some(parent_name.as_str()),
+                            )
+                        {
+                            state
+                                .overrides
+                                .record_hit(parent_hit.with_parent_version(pver.as_ref()));
+                        }
+                    }
+                }
                 let hit = OverrideHit::changed_selection(
                     entry,
-                    canonical,
+                    canonical.into_owned(),
                     natural,
                     &forced,
-                    parent.as_deref(),
-                );
+                    hit_parent,
+                )
+                .map(|h| h.with_parent_version(parent_version));
                 return process_edge_inner(edge, info, Some((forced, true, hit)), state);
             }
             Err(rejection) => tracing::warn!(

@@ -334,6 +334,7 @@ pub struct BfsWalker {
     dep_names: Vec<String>,
     route_table: RouteTable,
     npm_fanout: usize,
+    overrides: Option<Arc<crate::overrides::OverrideSet>>,
 }
 
 impl BfsWalker {
@@ -358,7 +359,15 @@ impl BfsWalker {
             dep_names,
             route_table,
             npm_fanout: DEFAULT_NPM_FANOUT,
+            overrides: None,
         }
+    }
+
+    /// Supply overrides so the walker skips fetching metadata for unconditionally
+    /// removed transitive dependencies.
+    pub fn with_overrides(mut self, overrides: Arc<crate::overrides::OverrideSet>) -> Self {
+        self.overrides = Some(overrides);
+        self
     }
 
     /// Override the npm parallel-fetch concurrency.
@@ -481,7 +490,13 @@ impl BfsWalker {
                 if let Some(info) = cached {
                     summary.cache_hits += 1;
                     cache_hit_count += 1;
-                    expand_deps_from_info(&info, &mut seen, &mut next_level);
+                    expand_deps_from_info(
+                        &name,
+                        &info,
+                        self.overrides.as_deref(),
+                        &mut seen,
+                        &mut next_level,
+                    );
                     if root_keys.contains(&key) {
                         roots_inserted.insert(key);
                         self.maybe_fire_roots_ready(&roots_inserted, &root_keys);
@@ -605,7 +620,13 @@ impl BfsWalker {
                                 &mut summary,
                             )
                             .await;
-                        expand_deps_from_info(&info, &mut seen, &mut next_level);
+                        expand_deps_from_info(
+                            &name,
+                            &info,
+                            self.overrides.as_deref(),
+                            &mut seen,
+                            &mut next_level,
+                        );
                     }
                     Err(e) => {
                         tracing::debug!("walker: fetch failed for {name}: {e}");
@@ -765,7 +786,13 @@ impl BfsWalker {
                                 .await;
                             if depth + 1 < MAX_WALK_DEPTH {
                                 let mut next: Vec<String> = Vec::new();
-                                expand_deps_from_info(&info, &mut seen, &mut next);
+                                expand_deps_from_info(
+                                    &name,
+                                    &info,
+                                    self.overrides.as_deref(),
+                                    &mut seen,
+                                    &mut next,
+                                );
                                 if let Some(t) = tx.as_ref() {
                                     for child in next {
                                         let _ = t.send((child, depth + 1));
@@ -791,7 +818,13 @@ impl BfsWalker {
                         }
                         if depth + 1 < MAX_WALK_DEPTH {
                             let mut next: Vec<String> = Vec::new();
-                            expand_deps_from_info(&info, &mut seen, &mut next);
+                            expand_deps_from_info(
+                                &name,
+                                &info,
+                                self.overrides.as_deref(),
+                                &mut seen,
+                                &mut next,
+                            );
                             if let Some(t) = tx.as_ref() {
                                 for child in next {
                                     let _ = t.send((child, depth + 1));
@@ -983,7 +1016,9 @@ impl BfsWalker {
 /// Caller dedupes via the `seen` set keyed by `CanonicalKey`, so a
 /// dep name only enqueues once.
 fn expand_deps_from_info(
+    parent_name: &str,
     info: &CachedPackageInfo,
+    overrides: Option<&crate::overrides::OverrideSet>,
     seen: &mut HashSet<CanonicalKey>,
     next_level: &mut Vec<String>,
 ) {
@@ -993,11 +1028,21 @@ fn expand_deps_from_info(
     let Some(dependencies) = crate::effective_deps::effective_dependencies(info, newest) else {
         return;
     };
+    let check_removals = overrides.filter(|o| o.has_removals());
     for dependency in dependencies {
         if dependency.bundled {
             continue;
         }
         let dep_key = crate::effective_deps::effective_dependency_canonical_key(&dependency);
+        if let Some(overrides) = check_removals {
+            let child_name = dep_key.as_canonical_cow();
+            if overrides
+                .find_unconditional_removal(&child_name, Some(parent_name), Some(newest))
+                .is_some()
+            {
+                continue;
+            }
+        }
         if seen.insert(dep_key) {
             next_level.push(dependency.alias.unwrap_or(dependency.name).to_string());
         }
@@ -1708,9 +1753,45 @@ mod tests {
         let mut seen = HashSet::new();
         let mut next = Vec::new();
 
-        expand_deps_from_info(&info, &mut seen, &mut next);
+        expand_deps_from_info("parent-pkg", &info, None, &mut seen, &mut next);
 
         assert_eq!(next, vec!["normal-dep".to_string()]);
         assert!(!seen.contains(&CanonicalKey::npm("bundled-dep")));
+    }
+
+    #[test]
+    fn expand_deps_from_info_skips_unconditionally_removed_dependencies() {
+        let meta: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "parent-pkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "parent-pkg",
+                    "version": "1.0.0",
+                    "dependencies": {
+                        "removed-dep": "^1.0.0",
+                        "kept-dep": "^2.0.0"
+                    }
+                }
+            }
+        }))
+        .expect("parse metadata");
+        let info = parse_metadata_to_cache_info(&meta);
+        let overrides = crate::overrides::OverrideSet::parse(
+            &std::collections::HashMap::from([(
+                "parent-pkg>removed-dep".to_string(),
+                "-".to_string(),
+            )]),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        )
+        .expect("parse overrides");
+        let mut seen = HashSet::new();
+        let mut next = Vec::new();
+
+        expand_deps_from_info("parent-pkg", &info, Some(&overrides), &mut seen, &mut next);
+
+        assert_eq!(next, vec!["kept-dep".to_string()]);
+        assert!(!seen.contains(&CanonicalKey::npm("removed-dep")));
     }
 }

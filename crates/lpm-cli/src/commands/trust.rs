@@ -1038,6 +1038,7 @@ mod tests {
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
             ambient_peer_installs: Vec::new(),
+            removed_peers: Default::default(),
         };
         let lock_toml = lockfile.to_toml().unwrap();
         std::fs::write(dir.path().join("lpm.lock"), lock_toml).unwrap();
@@ -1164,6 +1165,7 @@ mod tests {
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
             ambient_peer_installs: Vec::new(),
+            removed_peers: Default::default(),
         };
         std::fs::write(dir.path().join("lpm.lock"), lockfile.to_toml().unwrap()).unwrap();
 
@@ -1212,6 +1214,7 @@ mod tests {
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
             ambient_peer_installs: Vec::new(),
+            removed_peers: Default::default(),
         };
         std::fs::write(dir.path().join("lpm.lock"), lockfile.to_toml().unwrap()).unwrap();
 
@@ -1247,6 +1250,7 @@ mod tests {
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
             ambient_peer_installs: Vec::new(),
+            removed_peers: Default::default(),
         };
         std::fs::write(dir.path().join("lpm.lock"), lockfile.to_toml().unwrap()).unwrap();
 

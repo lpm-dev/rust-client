@@ -232,9 +232,10 @@ pub(crate) fn select_override_target(
             range: target_range,
             ..
         } => {
+            let tagged_version = info.tagged_version_for_range(target_range.inner());
             let mut first_rejection = None;
             for version in info.versions.iter() {
-                if !target_range.satisfies(version) {
+                if !target_range.satisfies_with_dist_tag(version, tagged_version) {
                     continue;
                 }
                 if let Some(rejection) = candidate_rejection(version) {
@@ -245,5 +246,6 @@ pub(crate) fn select_override_target(
             }
             Err(first_rejection.unwrap_or(unmatched))
         }
+        OverrideTarget::Remove => Err(unmatched),
     }
 }

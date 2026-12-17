@@ -27,8 +27,8 @@ pub use error::{RegistryFetchFailure, ResolveError};
 pub(crate) use format::mark_optional_reachability;
 #[allow(unused_imports)]
 pub use peers::{
-    CompiledPeerRules, PeerWarning, check_unmet_peers, validate_allowed_versions_range,
-    validate_allowed_versions_selector,
+    CompiledPeerRules, PeerWarning, check_unmet_peers, check_unmet_peers_with_removed_peers,
+    validate_allowed_versions_range, validate_allowed_versions_selector,
 };
 pub(crate) use types::UnionDeclarations;
 #[allow(unused_imports)]

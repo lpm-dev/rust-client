@@ -612,9 +612,9 @@ pub(super) struct LocalSourceExpansionResult {
 }
 
 #[derive(Debug, Default)]
-struct RegistryRootOptionality {
-    optional: HashSet<String>,
-    required: HashSet<String>,
+pub(super) struct RegistryRootOptionality {
+    pub(super) optional: HashSet<String>,
+    pub(super) required: HashSet<String>,
 }
 
 pub(super) struct InstallRoutingContext {
@@ -4790,6 +4790,89 @@ struct SourcePeerProvider {
     wrapper_id: Option<String>,
 }
 
+pub(super) const LPM_SOURCE_OVERRIDE_ROOT_PREFIX: &str = "lpm-source-override-";
+
+pub(super) fn filter_v2_source_deps_for_locked_replay(
+    packages: &[InstallPackage],
+    v2_source_deps: &HashMap<String, Vec<SourceDep>>,
+    filter_removed_deps: bool,
+) -> Option<HashMap<String, Vec<SourceDep>>> {
+    let locked_members: HashMap<&str, (HashSet<&str>, HashSet<&str>)> = packages
+        .iter()
+        .filter(|p| v2_source_deps.contains_key(&p.source))
+        .map(|p| {
+            let deps = p
+                .dependencies
+                .iter()
+                .map(|(local, _)| local.as_str())
+                .collect();
+            let peers = p
+                .peers
+                .iter()
+                .map(|edge| edge.local_name.as_str())
+                .collect();
+            (p.source.as_str(), (deps, peers))
+        })
+        .collect();
+    if locked_members.is_empty() {
+        return None;
+    }
+    let mut dropped_any = false;
+    let filtered: HashMap<String, Vec<SourceDep>> = v2_source_deps
+        .iter()
+        .map(|(source, sdeps)| {
+            let kept =
+                if let Some((locked_deps, locked_peers)) = locked_members.get(source.as_str()) {
+                    let kept_vec: Vec<SourceDep> = sdeps
+                        .iter()
+                        .filter(|sdep| {
+                            if !matches!(sdep.kind, DepKind::Registry) {
+                                return true;
+                            }
+                            match sdep.role {
+                                SourceDepRole::Dependency => {
+                                    !filter_removed_deps
+                                        || locked_deps.contains(sdep.local_name.as_str())
+                                }
+                                SourceDepRole::Peer => {
+                                    (!sdep.optional && sdep.auto_install)
+                                        || locked_peers.contains(sdep.local_name.as_str())
+                                }
+                            }
+                        })
+                        .cloned()
+                        .collect();
+                    if kept_vec.len() != sdeps.len() {
+                        dropped_any = true;
+                    }
+                    kept_vec
+                } else {
+                    sdeps.clone()
+                };
+            (source.clone(), kept)
+        })
+        .collect();
+    dropped_any.then_some(filtered)
+}
+
+pub(super) fn strip_internal_source_override_roots(
+    packages: &mut [InstallPackage],
+    synthetic_override_roots: &HashSet<String>,
+) {
+    if synthetic_override_roots.is_empty() {
+        return;
+    }
+    for package in packages {
+        if let Some(names) = &mut package.root_link_names {
+            names.retain(|name| !synthetic_override_roots.contains(name));
+            if names.is_empty() {
+                package.root_link_names = None;
+                package.is_direct = false;
+            }
+        }
+    }
+}
+
 /// post-resolve fix-up that
 /// populates each source-backed `InstallPackage.dependencies`
 /// field.
@@ -4819,6 +4902,16 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
     packages: &mut [InstallPackage],
     source_deps: &HashMap<String, Vec<SourceDep>>,
 ) -> Result<(), LpmError> {
+    apply_post_resolve_directory_link_fixup_with_overrides(packages, source_deps, None, &[], None)
+}
+
+pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
+    packages: &mut [InstallPackage],
+    source_deps: &HashMap<String, Vec<SourceDep>>,
+    overrides: Option<&lpm_resolver::OverrideSet>,
+    applied_overrides: &[lpm_resolver::OverrideHit],
+    synthetic_override_roots: Option<&HashSet<String>>,
+) -> Result<(), LpmError> {
     ensure_install_package_instance_ids(packages);
 
     // Build indexes over the merged list. Registry/tarball entries
@@ -4828,6 +4921,8 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
     let mut name_to_version: HashMap<String, String> = HashMap::new();
     let mut peer_candidates: HashMap<String, Vec<String>> = HashMap::new();
     let mut peer_providers: HashMap<String, HashMap<String, Vec<SourcePeerProvider>>> =
+        HashMap::new();
+    let mut peer_provider_by_instance: HashMap<lpm_common::PackageInstanceId, SourcePeerProvider> =
         HashMap::new();
     let mut peer_root_providers: HashMap<String, Vec<SourcePeerProvider>> = HashMap::new();
     let mut registry_roots: HashMap<String, Vec<(String, String, lpm_common::PackageInstanceId)>> =
@@ -4841,6 +4936,8 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
         (String, String, String, lpm_common::PackageInstanceId),
     > = HashMap::new();
     let mut source_instance_by_wrapper = HashMap::new();
+    let is_synthetic_root =
+        |name: &str| synthetic_override_roots.is_some_and(|roots| roots.contains(name));
     for p in packages.iter() {
         if let Ok(s) = p.source_kind() {
             let instance_id = p
@@ -4852,22 +4949,30 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                 instance_id,
                 wrapper_id: p.wrapper_id_for_source(),
             };
-            peer_candidates
-                .entry(p.name.clone())
-                .or_default()
-                .push(p.version.clone());
-            peer_providers
-                .entry(p.name.clone())
-                .or_default()
-                .entry(p.version.clone())
-                .or_default()
-                .push(peer_provider.clone());
-            if let Some(root_link_names) = &p.root_link_names {
-                for local_name in root_link_names {
-                    peer_root_providers
-                        .entry(local_name.clone())
-                        .or_default()
-                        .push(peer_provider.clone());
+            peer_provider_by_instance.insert(instance_id, peer_provider.clone());
+            let is_internal_override_only = p.root_link_names.as_ref().is_some_and(|names| {
+                !names.is_empty() && names.iter().all(|name| is_synthetic_root(name))
+            });
+            if !is_internal_override_only {
+                peer_candidates
+                    .entry(p.name.clone())
+                    .or_default()
+                    .push(p.version.clone());
+                peer_providers
+                    .entry(p.name.clone())
+                    .or_default()
+                    .entry(p.version.clone())
+                    .or_default()
+                    .push(peer_provider.clone());
+                if let Some(root_link_names) = &p.root_link_names {
+                    for local_name in root_link_names {
+                        if !is_synthetic_root(local_name) {
+                            peer_root_providers
+                                .entry(local_name.clone())
+                                .or_default()
+                                .push(peer_provider.clone());
+                        }
+                    }
                 }
             }
             match s {
@@ -4886,9 +4991,11 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                     }
                 }
                 lpm_lockfile::Source::Registry { .. } => {
-                    name_to_version
-                        .entry(p.name.clone())
-                        .or_insert(p.version.clone());
+                    if !is_internal_override_only {
+                        name_to_version
+                            .entry(p.name.clone())
+                            .or_insert(p.version.clone());
+                    }
                     registry_instances
                         .entry(p.name.clone())
                         .or_default()
@@ -4955,6 +5062,11 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
         let mut peers_out: Vec<lpm_common::PeerEdge> = Vec::with_capacity(specs.len());
         let mut peer_targets_out = HashMap::with_capacity(specs.len());
         let mut aliases_out: HashMap<String, String> = HashMap::new();
+        let has_override_context = overrides.is_some() || !applied_overrides.is_empty();
+        let parent_ver = has_override_context
+            .then(|| lpm_resolver::NpmVersion::parse(&p.version).ok())
+            .flatten();
+        let parent_ver_norm = parent_ver.as_ref().map(ToString::to_string);
         for spec in specs {
             match spec.kind {
                 DepKind::Registry => {
@@ -4964,18 +5076,82 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                         .map_or(spec.local_name.as_str(), |a| a.target.as_str());
                     match spec.role {
                         SourceDepRole::Dependency => {
-                            let root_selection = select_local_source_registry_root(
-                                &registry_roots,
-                                spec.registry_root.as_deref().unwrap_or(&spec.local_name),
-                                lookup_name,
-                                &p.name,
-                                &p.version,
-                            )?;
-                            let version = root_selection
-                                .as_ref()
-                                .map(|(version, _)| version)
-                                .or_else(|| {
+                            let unconditionally_removed = overrides.is_some_and(|set| {
+                                set.find_unconditional_removal(
+                                    lookup_name,
+                                    Some(&p.name),
+                                    parent_ver.as_ref(),
+                                )
+                                .is_some()
+                            });
+                            if unconditionally_removed {
+                                continue;
+                            }
+                            let locked_selection = p
+                                .dependencies
+                                .iter()
+                                .find(|(local, _)| local == &spec.local_name)
+                                .and_then(|(_, locked_ver)| {
+                                    let instances = registry_instances
+                                        .get(lookup_name)
+                                        .and_then(|by_ver| by_ver.get(locked_ver.as_str()))?;
+                                    let instance_id = p
+                                        .dependency_targets
+                                        .get(&spec.local_name)
+                                        .copied()
+                                        .filter(|id| instances.contains(id))
+                                        .or_else(|| {
+                                            (instances.len() == 1).then_some(instances[0])
+                                        })?;
+                                    Some((locked_ver.clone(), instance_id))
+                                });
+                            let selection = match locked_selection {
+                                Some(locked) => Some(locked),
+                                None => select_local_source_registry_root(
+                                    &registry_roots,
+                                    spec.registry_root.as_deref().unwrap_or(&spec.local_name),
+                                    lookup_name,
+                                    &p.name,
+                                    &p.version,
+                                )?,
+                            };
+                            let version =
+                                selection.as_ref().map(|(version, _)| version).or_else(|| {
                                     if spec.registry_root.is_some() {
+                                        return None;
+                                    }
+                                    let removed_for_this_parent =
+                                        applied_overrides.iter().any(|hit| {
+                                            hit.package == lookup_name
+                                                && hit.to_version == "-"
+                                                && hit.via_parent.as_deref()
+                                                    == Some(p.name.as_str())
+                                                && (hit.via_parent_versions.is_empty()
+                                                    || parent_ver_norm.as_deref().is_some_and(
+                                                        |norm| {
+                                                            hit.via_parent_versions
+                                                                .iter()
+                                                                .any(|v| v == norm)
+                                                        },
+                                                    ))
+                                        });
+                                    if removed_for_this_parent {
+                                        return None;
+                                    }
+                                    let removed_unscoped = applied_overrides.iter().any(|hit| {
+                                        hit.package == lookup_name
+                                            && hit.to_version == "-"
+                                            && hit.via_parent.is_none()
+                                    }) && !overrides.is_some_and(|set| {
+                                        set.find_match_with_parent_version(
+                                            lookup_name,
+                                            None,
+                                            Some(&p.name),
+                                            parent_ver.as_ref(),
+                                        )
+                                        .is_some_and(|e| !e.target.is_remove())
+                                    });
+                                    if removed_unscoped {
                                         None
                                     } else {
                                         name_to_version.get(lookup_name)
@@ -4992,21 +5168,31 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                                         lpm_resolver::NpmVersion::parse(version),
                                     ) && !range.satisfies(&resolved_version)
                                     {
-                                        if spec.optional {
-                                            continue;
+                                        let allowed_by_override =
+                                            applied_overrides.iter().any(|hit| {
+                                                hit.package == lookup_name
+                                                    && hit.to_version == *version
+                                                    && (hit.via_parent.is_none()
+                                                        || hit.via_parent.as_deref()
+                                                            == Some(p.name.as_str()))
+                                            });
+                                        if !allowed_by_override {
+                                            if spec.optional {
+                                                continue;
+                                            }
+                                            return Err(LpmError::DependencySource(format!(
+                                                "archive {}@{} requires {}@{}, but resolved {}",
+                                                p.name,
+                                                p.version,
+                                                spec.local_name,
+                                                requested_range,
+                                                version
+                                            )));
                                         }
-                                        return Err(LpmError::DependencySource(format!(
-                                            "archive {}@{} requires {}@{}, but resolved {}",
-                                            p.name,
-                                            p.version,
-                                            spec.local_name,
-                                            requested_range,
-                                            version
-                                        )));
                                     }
                                 }
                                 deps_out.push((spec.local_name.clone(), version.clone()));
-                                let instance_id = root_selection
+                                let instance_id = selection
                                     .as_ref()
                                     .map(|(_, instance_id)| *instance_id)
                                     .map_or_else(
@@ -5029,33 +5215,33 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                             }
                         }
                         SourceDepRole::Peer => {
-                            let candidates = peer_candidates
-                                .get(lookup_name)
-                                .map_or(&[][..], Vec::as_slice);
-                            if let Some(version) =
-                                select_registry_peer_version(p, spec, lookup_name, candidates)?
-                            {
-                                let root_selection = select_local_source_peer_root(
-                                    &peer_root_providers,
-                                    &spec.local_name,
-                                    lookup_name,
-                                    &version,
-                                    &p.name,
-                                    &p.version,
-                                )?;
-                                let provider = root_selection.map_or_else(
-                                    || {
-                                        unique_source_peer_provider(
-                                            &peer_providers,
-                                            lookup_name,
-                                            &version,
-                                            &p.name,
-                                            &p.version,
-                                            &spec.local_name,
-                                        )
-                                    },
-                                    Ok,
-                                )?;
+                            let locked_peer_provider = p
+                                .peers
+                                .iter()
+                                .find(|edge| {
+                                    edge.local_name == spec.local_name
+                                        && edge.target_name == lookup_name
+                                })
+                                .and_then(|edge| {
+                                    let provider = p
+                                        .peer_targets
+                                        .get(&spec.local_name)
+                                        .and_then(|id| peer_provider_by_instance.get(id))
+                                        .filter(|provider| {
+                                            provider.name == lookup_name
+                                                && provider.version == edge.target_version
+                                        })
+                                        .cloned()
+                                        .or_else(|| {
+                                            let providers =
+                                                peer_providers.get(lookup_name).and_then(
+                                                    |by_ver| by_ver.get(&edge.target_version),
+                                                )?;
+                                            (providers.len() == 1).then(|| providers[0].clone())
+                                        })?;
+                                    Some((edge.target_version.clone(), provider))
+                                });
+                            if let Some((version, provider)) = locked_peer_provider {
                                 peers_out.push(lpm_common::PeerEdge {
                                     local_name: spec.local_name.clone(),
                                     target_name: lookup_name.to_string(),
@@ -5065,6 +5251,44 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
                                 });
                                 peer_targets_out
                                     .insert(spec.local_name.clone(), provider.instance_id);
+                            } else {
+                                let candidates = peer_candidates
+                                    .get(lookup_name)
+                                    .map_or(&[][..], Vec::as_slice);
+                                if let Some(version) =
+                                    select_registry_peer_version(p, spec, lookup_name, candidates)?
+                                {
+                                    let root_selection = select_local_source_peer_root(
+                                        &peer_root_providers,
+                                        &spec.local_name,
+                                        lookup_name,
+                                        &version,
+                                        &p.name,
+                                        &p.version,
+                                    )?;
+                                    let provider = root_selection.map_or_else(
+                                        || {
+                                            unique_source_peer_provider(
+                                                &peer_providers,
+                                                lookup_name,
+                                                &version,
+                                                &p.name,
+                                                &p.version,
+                                                &spec.local_name,
+                                            )
+                                        },
+                                        Ok,
+                                    )?;
+                                    peers_out.push(lpm_common::PeerEdge {
+                                        local_name: spec.local_name.clone(),
+                                        target_name: lookup_name.to_string(),
+                                        target_version: version,
+                                        target_wrapper_id: provider.wrapper_id,
+                                        optional: spec.optional,
+                                    });
+                                    peer_targets_out
+                                        .insert(spec.local_name.clone(), provider.instance_id);
+                                }
                             }
                         }
                     }
@@ -5152,6 +5376,7 @@ pub(super) fn apply_post_resolve_directory_link_fixup(
         .values()
         .flatten()
         .filter_map(|spec| spec.registry_root.as_deref())
+        .filter(|name| !is_synthetic_root(name))
         .collect();
     if internal_roots.is_empty() {
         return Ok(());
@@ -5354,7 +5579,7 @@ fn required_local_sources<'a>(
 /// Which roots the expansion promoted from local sources' dependencies
 /// (registry ranges, and Git sources, which the consumer fetches as its
 /// own) only optional edges reach, and which a required edge reaches.
-fn registry_root_optionality(
+pub(super) fn registry_root_optionality(
     packages: &[InstallPackage],
     source_deps: &HashMap<String, Vec<SourceDep>>,
 ) -> RegistryRootOptionality {
@@ -5388,7 +5613,7 @@ fn registry_root_optionality(
     optionality
 }
 
-fn merge_optional_registry_roots(
+pub(super) fn merge_optional_registry_roots(
     dependency_names_before_expansion: &HashSet<String>,
     inherited_optional: &HashSet<String>,
     source_optionality: RegistryRootOptionality,

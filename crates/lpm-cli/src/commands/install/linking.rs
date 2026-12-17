@@ -438,6 +438,7 @@ pub(super) fn refresh_links_after_patches(
     linker_mode: lpm_linker::LinkerMode,
     compatibility_bin_names: &[String],
     plan: Option<&lpm_linker::v2::LinkPlanV2>,
+    authoritative_peer_context: bool,
     applied_patches: &[patch_engine::AppliedPatch],
 ) -> Result<Option<usize>, LpmError> {
     let mutated_dirs: HashSet<&Path> = applied_patches
@@ -453,13 +454,23 @@ pub(super) fn refresh_links_after_patches(
     let plan = if let Some(plan) = plan {
         plan
     } else {
-        prepared = lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
-            project_dir,
-            build_v2_targets(packages, targets)?,
-            store,
-            linker_mode,
-            compatibility_bin_names,
-        )?;
+        prepared = if authoritative_peer_context {
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+                project_dir,
+                build_v2_targets(packages, targets)?,
+                store,
+                linker_mode,
+                compatibility_bin_names,
+            )?
+        } else {
+            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+                project_dir,
+                build_v2_targets(packages, targets)?,
+                store,
+                linker_mode,
+                compatibility_bin_names,
+            )?
+        };
         &prepared
     };
     lpm_linker::v2::refresh_links_after_mutated_packages(project_dir, plan, store, &mutated_dirs)
@@ -476,6 +487,7 @@ pub(super) fn relink_bins_after_lifecycle_build(
     self_package_name: Option<&str>,
     compatibility_bin_names: &[String],
     store_version: lpm_store::StoreVersion,
+    authoritative_peer_context: bool,
 ) -> Result<usize, LpmError> {
     let result = if store_version.uses_virtual_store() {
         let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
@@ -484,14 +496,25 @@ pub(super) fn relink_bins_after_lifecycle_build(
             object_integrity_policy,
         );
         let v2_targets = build_v2_targets(packages, link_targets)?;
-        lpm_linker::v2::finalize_existing_link_entries_with_compatibility_bin_names(
-            project_dir,
-            v2_targets,
-            &store_v2,
-            linker_mode,
-            self_package_name,
-            compatibility_bin_names,
-        )?
+        if authoritative_peer_context {
+            lpm_linker::v2::finalize_existing_link_entries_with_authoritative_peer_context_and_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                self_package_name,
+                compatibility_bin_names,
+            )?
+        } else {
+            lpm_linker::v2::finalize_existing_link_entries_with_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                self_package_name,
+                compatibility_bin_names,
+            )?
+        }
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
@@ -774,6 +797,9 @@ pub(super) async fn run_link_and_finish(
     emit_install_report: bool,
     strict_peer_dependencies: bool,
     package_extensions: &lpm_resolver::PackageExtensionSet,
+    overrides: &OverrideSet,
+    removed_peers: &std::collections::BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
+    lockfile_peer_context_authoritative: bool,
     route_table: &RouteTable,
 ) -> Result<(), LpmError> {
     crate::security_floor::clear_recorded_suppressions();
@@ -791,6 +817,8 @@ pub(super) async fn run_link_and_finish(
                 lpm_root,
                 store_version,
                 package_extensions,
+                overrides,
+                removed_peers,
             },
         )
         .await?;
@@ -856,6 +884,7 @@ pub(super) async fn run_link_and_finish(
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
 
+    let authoritative_peer_context = !used_lockfile || lockfile_peer_context_authoritative;
     let link_start = Instant::now();
     let mut link_result = if store_version.uses_virtual_store() {
         let store_v2 = Arc::new(
@@ -870,13 +899,25 @@ pub(super) async fn run_link_and_finish(
         // and makes a copy no earlier install left in the store.
         populate_local_folder_objects(project_dir, &link_targets, &store_v2).await?;
         let v2_targets = build_v2_targets(&packages, &link_targets)?;
-        lpm_linker::v2::link_packages_v2(
-            project_dir,
-            v2_targets,
-            &store_v2,
-            linker_mode,
-            pkg.name.as_deref(),
-        )?
+        if authoritative_peer_context {
+            lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                pkg.name.as_deref(),
+                compatibility_bin_names,
+            )?
+        } else {
+            lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                pkg.name.as_deref(),
+                compatibility_bin_names,
+            )?
+        }
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
@@ -952,6 +993,7 @@ pub(super) async fn run_link_and_finish(
             linker_mode,
             compatibility_bin_names,
             None,
+            authoritative_peer_context,
             &applied_patches,
         )?
     {
@@ -1107,6 +1149,7 @@ pub(super) async fn run_link_and_finish(
             pkg.name.as_deref(),
             compatibility_bin_names,
             store_version,
+            authoritative_peer_context,
         )?;
         link_result.bin_linked = relinked_bins;
         // The relink after the build reconciled node_modules, which drops

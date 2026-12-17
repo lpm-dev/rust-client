@@ -275,7 +275,7 @@ fn newest_existing_version_for_requirement(
 async fn apply_peer_overrides<F, Fut>(
     state: &mut ResolveState,
     canonical: &CanonicalKey,
-    requirements: &mut [PeerRequirement],
+    requirements: &mut Vec<PeerRequirement>,
     fetch_manifest: &mut F,
 ) -> Result<(), ResolveError>
 where
@@ -286,13 +286,49 @@ where
         return Ok(());
     }
 
-    let canonical_name = canonical.to_string();
+    let canonical_name = canonical.as_canonical_cow();
     if !state.overrides.may_match_package(&canonical_name) {
         return Ok(());
     }
 
-    let info = fetch_peer_manifest(state, canonical.clone(), fetch_manifest).await?;
-    for requirement in requirements {
+    let info = match fetch_peer_manifest(state, canonical.clone(), fetch_manifest).await {
+        Ok(info) => info,
+        Err(ResolveError::PackageNotFound { .. }) if state.overrides.has_removals() => {
+            let mut unresolved = Vec::new();
+            for requirement in std::mem::take(requirements) {
+                let parent_node = state.nodes.get(requirement.consumer as usize);
+                let parent = parent_node.map(|node| node.canonical.as_canonical_cow());
+                let parent_version = parent_node.map(|node| &node.version);
+                if let Some(entry) = state.overrides.find_match_with_parent_version(
+                    &canonical_name,
+                    None,
+                    parent.as_deref(),
+                    parent_version,
+                ) && entry.target.is_remove()
+                {
+                    let hit = OverrideHit::removed(
+                        entry,
+                        canonical_name.as_ref().to_owned(),
+                        None,
+                        parent.as_deref(),
+                    )
+                    .with_parent_version(parent_version);
+                    state.overrides.record_hit(hit);
+                    state.removed_peers.insert((
+                        lpm_common::ResolutionNodeId::new(requirement.consumer),
+                        requirement.peer_name.clone(),
+                    ));
+                    continue;
+                }
+                unresolved.push(requirement);
+            }
+            *requirements = unresolved;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    let mut kept = Vec::with_capacity(requirements.len());
+    for mut requirement in std::mem::take(requirements) {
         let natural = match find_best_version_with_policy(
             canonical,
             &info,
@@ -302,17 +338,33 @@ where
             VersionPick::Picked(version) => Some(version),
             _ => None,
         };
-        let parent = state
-            .nodes
-            .get(requirement.consumer as usize)
-            .map(|node| node.canonical.to_string());
-        let Some(entry) = state
-            .overrides
-            .find_match_optional(&canonical_name, natural.as_ref(), parent.as_deref())
-            .cloned()
-        else {
+        let parent_node = state.nodes.get(requirement.consumer as usize);
+        let parent = parent_node.map(|node| node.canonical.as_canonical_cow());
+        let parent_version = parent_node.map(|node| &node.version);
+        let Some(entry) = state.overrides.find_match_with_parent_version(
+            &canonical_name,
+            natural.as_ref(),
+            parent.as_deref(),
+            parent_version,
+        ) else {
+            kept.push(requirement);
             continue;
         };
+        if entry.target.is_remove() {
+            let hit = OverrideHit::removed(
+                entry,
+                canonical_name.as_ref().to_owned(),
+                natural.as_ref(),
+                parent.as_deref(),
+            )
+            .with_parent_version(parent_version);
+            state.overrides.record_hit(hit);
+            state.removed_peers.insert((
+                lpm_common::ResolutionNodeId::new(requirement.consumer),
+                requirement.peer_name.clone(),
+            ));
+            continue;
+        }
         let forced = match select_override_target(canonical, &info, &entry.target, &state.policy) {
             Ok(forced) => forced,
             Err(rejection) => {
@@ -323,21 +375,26 @@ where
                     canonical_name,
                     rejection,
                 );
+                kept.push(requirement);
                 continue;
             }
         };
         requirement.range = NpmRange::exact(forced.clone());
         requirement.range_overridden = true;
         if let Some(hit) = OverrideHit::changed_selection(
-            &entry,
-            canonical_name.clone(),
+            entry,
+            canonical_name.as_ref().to_owned(),
             natural.as_ref(),
             &forced,
             parent.as_deref(),
         ) {
-            state.overrides.record_hit(hit);
+            state
+                .overrides
+                .record_hit(hit.with_parent_version(parent_version));
         }
+        kept.push(requirement);
     }
+    *requirements = kept;
     Ok(())
 }
 
@@ -579,6 +636,9 @@ where
                 .then_with(|| left.optional.cmp(&right.optional))
         });
         apply_peer_overrides(state, &canonical, &mut reqs_owned, &mut fetch_manifest).await?;
+        if reqs_owned.is_empty() {
+            continue;
+        }
         let any_host_materializable = reqs_owned
             .iter()
             .any(|requirement| state.nodes[requirement.consumer as usize].host_materializable);
@@ -995,6 +1055,9 @@ fn synthesize_ambient_edge(
             optional: false,
         },
     });
+    state
+        .synthesized_ambient_peer_roots
+        .insert(canonical_name.clone());
     state.ambient_peer_installs.push(canonical_name);
     tracing::debug!(
         "ambient-install: {} @ {} (consumers: {})",

@@ -414,6 +414,7 @@ pub(super) struct ResolveState {
     /// installs would share a single link entry and contaminate each other's
     /// `node_modules/`.
     pub(super) peer_requirements: Vec<PeerRequirement>,
+    pub(super) removed_peers: HashSet<(lpm_common::ResolutionNodeId, String)>,
     pub(super) peer_bindings: AHashMap<NodeId, AHashMap<String, NodeId>>,
     pub(super) pending_peer_bindings: AHashMap<(CanonicalKey, NpmVersion), Vec<(NodeId, String)>>,
     /// Canonical names of packages the peer-drain pass synthesized as
@@ -425,6 +426,7 @@ pub(super) struct ResolveState {
     ///
     /// Sorted alphabetically before drain for deterministic output.
     pub(super) ambient_peer_installs: Vec<String>,
+    pub(super) synthesized_ambient_peer_roots: AHashSet<String>,
     pub(super) ambient_only_root_names: HashSet<String>,
     pub(super) non_materializable_ambient_roots: AHashSet<String>,
     pub(super) optional_edges: AHashSet<(NodeId, NodeId)>,
@@ -452,6 +454,9 @@ pub(super) struct ResolveState {
     pub(super) workspace_specs: Option<Arc<crate::resolve::WorkspaceSpecs>>,
     /// See [`crate::resolve::RootDependencies::with_undeclared_names`].
     pub(super) undeclared_root_names: HashSet<String>,
+    /// Registry dependencies promoted from `file:`/`git:`/`tarball:` packages
+    /// alongside their immediate source parent `(name, version)` contexts.
+    pub(super) promoted_source_parents: HashMap<String, Vec<(String, Option<NpmVersion>)>>,
     pub(super) union_declarations: Option<crate::resolve::UnionDeclarations>,
     pub(super) work_stats: ResolveWorkStats,
     pub(super) peer_work_stats: PeerWorkStats,
@@ -519,6 +524,7 @@ impl ResolveState {
             optional_names: optional_root_names,
             workspace_specs,
             undeclared_names: undeclared_root_names,
+            promoted_source_parents,
             union_declarations,
         } = root_dependencies;
         ResolveState {
@@ -537,11 +543,13 @@ impl ResolveState {
             // bench/fixture-large produces ~10s of total peer entries
             // across 250+ packages. Start small; Vec::push amortizes.
             peer_requirements: Vec::new(),
+            removed_peers: HashSet::new(),
             peer_bindings: AHashMap::new(),
             pending_peer_bindings: AHashMap::new(),
             // Typically 0 (most installs don't need ambient peer
             // synthesis). Allocated lazily on first push.
             ambient_peer_installs: Vec::new(),
+            synthesized_ambient_peer_roots: AHashSet::new(),
             ambient_only_root_names: HashSet::new(),
             non_materializable_ambient_roots: AHashSet::new(),
             optional_edges: AHashSet::new(),
@@ -554,6 +562,7 @@ impl ResolveState {
             policy,
             workspace_specs,
             undeclared_root_names,
+            promoted_source_parents,
             union_declarations,
             work_stats: ResolveWorkStats::default(),
             peer_work_stats: PeerWorkStats::default(),
@@ -746,6 +755,72 @@ impl ResolveState {
             let range = NpmRange::parse_registry_spec(&effective_range).map_err(|e| {
                 ResolveError::Internal(format!("failed to parse range for root dep {name}: {e}"))
             })?;
+            if self.overrides.has_removals() {
+                let canonical_name = canonical.as_canonical_cow();
+                if let Some(parents) = self.promoted_source_parents.get(name) {
+                    if let Some((entry, parent_name)) = Self::match_promoted_unconditional_removal(
+                        &self.overrides,
+                        &canonical_name,
+                        parents,
+                    ) {
+                        if parents.is_empty() {
+                            let hit = OverrideHit::removed(
+                                entry,
+                                canonical_name.into_owned(),
+                                None,
+                                parent_name,
+                            );
+                            self.overrides.record_hit(hit);
+                        } else {
+                            for (p_name, p_ver) in parents {
+                                if let Some(p_entry) = self.overrides.find_unconditional_removal(
+                                    &canonical_name,
+                                    Some(p_name.as_str()),
+                                    p_ver.as_ref(),
+                                ) {
+                                    let hit = OverrideHit::removed(
+                                        p_entry,
+                                        canonical_name.as_ref().to_owned(),
+                                        None,
+                                        Some(p_name.as_str()),
+                                    )
+                                    .with_parent_version(p_ver.as_ref());
+                                    self.overrides.record_hit(hit);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                } else if self.undeclared_root_names.contains(name) {
+                    if let Some(entry) =
+                        self.overrides
+                            .find_unconditional_removal(&canonical_name, None, None)
+                    {
+                        let hit =
+                            OverrideHit::removed(entry, canonical_name.into_owned(), None, None);
+                        self.overrides.record_hit(hit);
+                        continue;
+                    }
+                } else if let Some(entry) =
+                    self.overrides
+                        .find_unconditional_removal(&canonical_name, None, None)
+                {
+                    return Err(ResolveError::Resolution(Box::new(ResolutionErrorContext {
+                        package: canonical_name.into_owned(),
+                        requested: range.to_string(),
+                        dependency: name.clone(),
+                        required_by: Some("project root".to_string()),
+                        kind: ResolutionFailureKind::PolicyBlocked,
+                        reason: format!(
+                            "cannot remove direct dependency `{name}` via override `{}` (`\"-\"`); remove it from package.json instead",
+                            entry.raw_key,
+                        ),
+                        available_versions: None,
+                        newest_version: None,
+                        derivation: None,
+                    })));
+                }
+            }
             self.task_queue.push_back(Edge {
                 parent: 0,
                 local_name: name.clone(),
@@ -758,6 +833,31 @@ impl ResolveState {
             });
         }
         Ok(())
+    }
+
+    fn match_promoted_unconditional_removal<'a>(
+        overrides: &'a OverrideSet,
+        canonical_name: &str,
+        parents: &'a [(String, Option<NpmVersion>)],
+    ) -> Option<(&'a crate::overrides::OverrideEntry, Option<&'a str>)> {
+        if parents.is_empty() {
+            return overrides
+                .find_unconditional_removal(canonical_name, None, None)
+                .map(|entry| (entry, None));
+        }
+        let mut best: Option<((bool, u8, u8), &'a crate::overrides::OverrideEntry, &'a str)> = None;
+        for (parent_name, parent_version) in parents {
+            let entry = overrides.find_unconditional_removal(
+                canonical_name,
+                Some(parent_name.as_str()),
+                parent_version.as_ref(),
+            )?;
+            let key = entry.precedence_key();
+            if best.is_none_or(|(best_key, _, _)| key > best_key) {
+                best = Some((key, entry, parent_name.as_str()));
+            }
+        }
+        best.map(|(_, entry, parent)| (entry, Some(parent)))
     }
 
     pub(super) fn root_resolutions(&self) -> HashMap<String, RootResolution> {

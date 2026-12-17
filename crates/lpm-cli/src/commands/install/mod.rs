@@ -100,6 +100,7 @@ pub(crate) use github_source::github_archive_url;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
+pub(crate) use lockfile::expand_override_map_references;
 use lockfile::*;
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
@@ -2166,20 +2167,40 @@ async fn run_with_options_under_store_lock(
         .into_iter()
         .collect();
 
+    let has_dollar_override = |p: &lpm_workspace::PackageJson| {
+        p.lpm
+            .as_ref()
+            .is_some_and(|lpm| lpm.overrides.values().any(|v| v.trim().starts_with('$')))
+            || p.overrides.values().any(|v| v.trim().starts_with('$'))
+            || p.resolutions.values().any(|v| v.trim().starts_with('$'))
+    };
+    let workspace_root_for_overrides: Option<std::borrow::Cow<'_, lpm_workspace::PackageJson>> =
+        workspace.as_deref().map(|ws| {
+            if ws.root == project_dir
+                && (has_dollar_override(&pkg) || has_dollar_override(&ws.root_package))
+            {
+                let mut root_pkg = ws.root_package.clone();
+                root_pkg.dependencies = pkg.dependencies.clone();
+                root_pkg.dev_dependencies = pkg.dev_dependencies.clone();
+                root_pkg.optional_dependencies = pkg.optional_dependencies.clone();
+                root_pkg.peer_dependencies = pkg.peer_dependencies.clone();
+                std::borrow::Cow::Owned(root_pkg)
+            } else {
+                std::borrow::Cow::Borrowed(&ws.root_package)
+            }
+        });
     let OverrideResolutionState {
         lpm_overrides,
         overrides,
         resolutions,
         override_catalogs,
-        override_catalog_resolutions,
+        mut override_catalog_resolutions,
         mut dependency_catalog_resolution_count,
-        override_set,
+        mut override_set,
         package_extensions,
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
-        workspace_root: workspace
-            .as_deref()
-            .map(|workspace| &workspace.root_package),
+        workspace_root: workspace_root_for_overrides.as_deref(),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
 
@@ -2597,6 +2618,8 @@ async fn run_with_options_under_store_lock(
 
     if experimental_resolver_requested
         && package_extensions.is_empty()
+        && !override_set.has_removals()
+        && !override_set.has_parent_ranges()
         && !workspace_resolution::active()
         && !root_versions::active(project_dir)
         && experimental_resolver::should_run(
@@ -2837,6 +2860,7 @@ async fn run_with_options_under_store_lock(
         peer_warnings,
         workspace_root_peer_providers_fingerprint,
         ambient_peer_installs_for_lockfile,
+        removed_peers_for_lockfile,
         spec_tracker,
         speculation_join,
         mut fetch_overlap_join,
@@ -3131,6 +3155,8 @@ async fn run_with_options_under_store_lock(
                 lpm_root,
                 store_version,
                 package_extensions: &package_extensions,
+                overrides: &override_set,
+                removed_peers: &removed_peers_for_lockfile,
             },
         )
         .await?;
@@ -3253,6 +3279,7 @@ async fn run_with_options_under_store_lock(
             linker_mode,
             compatibility_bin_names,
             v2_plan.as_deref(),
+            !used_lockfile || lockfile_peer_context_authoritative,
             &applied_patches,
         )?
     {
@@ -3514,17 +3541,22 @@ async fn run_with_options_under_store_lock(
         };
         if doc_mutated || cleaned {
             manifest::refresh_finalized_manifest_lockfile_state(
+                client,
+                &route_table,
                 project_dir,
                 &pkg_json_path,
                 workspace.as_deref(),
                 cleaned,
                 auto_install_peers,
                 packages_for_lockfile.as_deref().unwrap_or(&packages),
-                &override_catalog_resolutions,
+                &applied_overrides,
+                &mut override_catalog_resolutions,
                 &mut current_importer_snapshot,
                 &mut catalog_resolutions,
                 &mut dependency_catalog_resolution_count,
-            )?;
+                &mut override_set,
+            )
+            .await?;
         }
         finalized_in_pipeline = true;
         finalizer
@@ -3546,6 +3578,7 @@ async fn run_with_options_under_store_lock(
         packages_for_lockfile: packages_for_lockfile.as_deref().unwrap_or(&packages),
         deps: &deps,
         ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
+        removed_peers_for_lockfile: &removed_peers_for_lockfile,
         catalog_resolutions: &catalog_resolutions,
         dependency_catalog_resolution_count,
         linked_member_versions: &linked_member_versions,
@@ -3586,6 +3619,7 @@ async fn run_with_options_under_store_lock(
         object_integrity_policy,
         linker_mode,
         compatibility_bin_names,
+        authoritative_peer_context: !used_lockfile || lockfile_peer_context_authoritative,
         json_output,
         no_sandbox,
         strict_sandbox,

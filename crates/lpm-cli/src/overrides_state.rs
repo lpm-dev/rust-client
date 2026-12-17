@@ -72,6 +72,8 @@ pub enum SelectorView {
     },
     Path {
         parent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_range: Option<String>,
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         range: Option<String>,
@@ -88,10 +90,12 @@ impl ParsedEntry {
             },
             OverrideSelector::Path {
                 parent,
+                parent_range,
                 name,
                 range,
             } => SelectorView::Path {
                 parent: parent.clone(),
+                parent_range: parent_range.as_ref().map(|r| r.raw().to_string()),
                 name: name.clone(),
                 range: range.as_ref().map(|r| r.raw().to_string()),
             },

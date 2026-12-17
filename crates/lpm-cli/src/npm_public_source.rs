@@ -421,6 +421,7 @@ mod tests {
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
             ambient_peer_installs: Vec::new(),
+            removed_peers: Default::default(),
         }
     }
 

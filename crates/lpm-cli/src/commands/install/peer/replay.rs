@@ -11,6 +11,8 @@ pub(in crate::commands::install) struct PeerReplayContext<'a> {
     pub lpm_root: &'a lpm_common::LpmRoot,
     pub store_version: lpm_store::StoreVersion,
     pub package_extensions: &'a lpm_resolver::PackageExtensionSet,
+    pub overrides: &'a lpm_resolver::OverrideSet,
+    pub removed_peers: &'a BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -124,6 +126,10 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
         } else {
             HashMap::new()
         };
+        let removed_for_consumer = consumer
+            .instance_id
+            .and_then(|id| context.removed_peers.get(&id));
+        let mut parsed_consumer_version: Option<Option<NpmVersion>> = None;
         for (local_name, raw_spec) in manifest.requirements {
             let optional = optional_meta.as_ref().map_or_else(
                 || {
@@ -150,6 +156,32 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
                 alias.as_ref().map_or((local_name.as_str(), spec), |alias| {
                     (alias.target.as_str(), alias.range.as_str())
                 });
+            if !source_backed
+                && context.overrides.has_removals()
+                && context.overrides.may_match_package(target_name)
+            {
+                let consumer_version = parsed_consumer_version
+                    .get_or_insert_with(|| NpmVersion::parse(&consumer.version).ok());
+                let persisted_removal_authorized = removed_for_consumer
+                    .is_some_and(|peers| peers.iter().any(|p| p == &local_name))
+                    && context.overrides.has_any_removal_matching(
+                        target_name,
+                        Some(&consumer.name),
+                        consumer_version.as_ref(),
+                    );
+                if persisted_removal_authorized
+                    || context
+                        .overrides
+                        .find_unconditional_removal(
+                            target_name,
+                            Some(&consumer.name),
+                            consumer_version.as_ref(),
+                        )
+                        .is_some()
+                {
+                    continue;
+                }
+            }
             let parsed = match source_spec {
                 Some(spec) => source_resolution::local_source_peer_range(spec),
                 None => NpmRange::parse_registry_spec(range_text).map(Some),

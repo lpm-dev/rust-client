@@ -796,6 +796,18 @@ pub fn check_unmet_peers(
     cache: &HashMap<CanonicalKey, std::sync::Arc<CachedPackageInfo>>,
     peer_rules: &CompiledPeerRules,
 ) -> Vec<PeerWarning> {
+    let empty = HashSet::new();
+    check_unmet_peers_with_removed_peers(resolved, cache, peer_rules, &empty)
+}
+
+/// Variant of [`check_unmet_peers`] that suppresses warnings for peer edges
+/// explicitly removed via `"-"` overrides.
+pub fn check_unmet_peers_with_removed_peers(
+    resolved: &[ResolvedPackage],
+    cache: &HashMap<CanonicalKey, std::sync::Arc<CachedPackageInfo>>,
+    peer_rules: &CompiledPeerRules,
+    removed_peers: &HashSet<(lpm_common::ResolutionNodeId, String)>,
+) -> Vec<PeerWarning> {
     use crate::ranges::NpmRange;
 
     // Build lookup: canonical_name → all resolved instances for that package.
@@ -812,6 +824,17 @@ pub fn check_unmet_peers(
         .iter()
         .map(|package| (package.resolution_id, package))
         .collect();
+    let removed_peers_by_node: HashMap<lpm_common::ResolutionNodeId, Vec<&str>> =
+        if removed_peers.is_empty() {
+            HashMap::new()
+        } else {
+            let mut map: HashMap<lpm_common::ResolutionNodeId, Vec<&str>> =
+                HashMap::with_capacity(removed_peers.len());
+            for (node_id, peer_name) in removed_peers {
+                map.entry(*node_id).or_default().push(peer_name.as_str());
+            }
+            map
+        };
     let mut warnings = Vec::new();
 
     for resolved_pkg in resolved {
@@ -830,8 +853,12 @@ pub fn check_unmet_peers(
             continue;
         };
 
+        let removed_for_node = removed_peers_by_node.get(&resolved_pkg.resolution_id);
         for peer in peer_dependencies {
             let peer_name = peer.name;
+            if removed_for_node.is_some_and(|peers| peers.contains(&peer_name)) {
+                continue;
+            }
             let peer_range_str = peer.range;
             let target_name = peer.alias.unwrap_or(peer_name);
             let parsed_range = NpmRange::parse_registry_spec(peer_range_str).ok();

@@ -248,6 +248,13 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
             detail: "`packageExtensions` requires the default resolver and is not supported with `LPM_RESOLVER=pubgrub`".to_string(),
         });
     }
+    if overrides.has_removals() || overrides.has_parent_ranges() {
+        return Err(ResolveError::DependencyFetch {
+            package: "<root>".to_string(),
+            version: "*".to_string(),
+            detail: "overrides using `\"-\"` removals or parent version ranges require the default resolver and are not supported with `LPM_RESOLVER=pubgrub`".to_string(),
+        });
+    }
 
     let rt = Handle::current();
 
@@ -438,6 +445,7 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
                     // get warn-only peer semantics, same as
                     // `auto_install_peers = false`.
                     ambient_peer_installs: Vec::new(),
+                    removed_peers: HashSet::new(),
                     peer_conflicts: Vec::new(),
                     stage_timing,
                 });

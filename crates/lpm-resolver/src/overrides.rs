@@ -30,24 +30,23 @@
 //! ## Selector grammar
 //!
 //! ```text
-//! "foo"           Name        — applies to every instance of foo
-//! "foo@<1.0.0"    NameRange   — applies when the natural version satisfies the range
-//! "baz>foo"       Path        — applies to foo only when reached through baz
-//! "baz>foo@1"     Path        — same, with an additional natural-version range filter
+//! "foo"               Name        — applies to every instance of foo
+//! "foo@<1.0.0"        NameRange   — applies when the natural version satisfies the range
+//! "baz>foo"           Path        — applies to foo only when reached through baz
+//! "baz@1>foo"         Path        — applies when parent baz satisfies the parent range
+//! "baz>foo@1"         Path        — applies when foo's natural version satisfies the leaf range
+//! "baz@1>foo@2"       Path        — applies when both parent and leaf versions match
 //! ```
 //!
 //! Multi-segment paths (`a>b>c`) are rejected at parse time as a hard error.
-//! The split mechanism today encodes a single immediate-parent context, so
-//! supporting `a>b>c` would require chained-context identity. That work is
-//! tracked separately; the parser fails closed so users know the selector
-//! did not silently no-op.
 //!
 //! ## Target grammar
 //!
-//! The override target may be either:
-//! - a concrete version (e.g. `"2.0.0"`) — the resolver forces that exact version, OR
+//! The override target may be:
+//! - a concrete version (e.g. `"2.0.0"`) — the resolver forces that exact version,
 //! - a range (e.g. `"^2.0.0"`) — the resolver constrains its candidate set
-//!   to versions satisfying the range and picks the newest match.
+//!   to versions satisfying the range and picks the newest match, OR
+//! - `"-"` — removes a transitive dependency or peer requirement completely.
 //!
 //! Ranges are parsed via [`NpmRange`] and validated up-front. An invalid
 //! range is a hard error.
@@ -124,12 +123,14 @@ pub enum OverrideSelector {
         name: String,
         range: NpmRangeMatcher,
     },
-    /// `"baz>foo": "..."` (or `"baz>foo@1": "..."`) — matches `foo`
-    /// only when reached through immediate parent `baz`. The optional
-    /// range filter narrows it further to natural versions satisfying
-    /// the range.
+    /// `"baz>foo": "..."`, `"baz@1>foo": "..."`, or `"baz@1>foo@2": "..."` —
+    /// matches `foo` only when reached through immediate parent `baz` (and, if
+    /// specified, when `baz`'s resolved version satisfies `parent_range`). The
+    /// optional leaf `range` filter narrows it further to natural versions
+    /// satisfying `range`.
     Path {
         parent: String,
+        parent_range: Option<NpmRangeMatcher>,
         name: String,
         range: Option<NpmRangeMatcher>,
     },
@@ -152,11 +153,22 @@ impl OverrideSelector {
     pub fn is_path(&self) -> bool {
         matches!(self, OverrideSelector::Path { .. })
     }
+
+    /// True iff this is a path selector constrained by a parent version range.
+    pub fn has_parent_range(&self) -> bool {
+        matches!(
+            self,
+            OverrideSelector::Path {
+                parent_range: Some(_),
+                ..
+            }
+        )
+    }
 }
 
-/// What an override produces when its selector matches. Either a
-/// pinned exact version (`"2.0.0"`) or a constraining range (`"^2.0.0"`).
-#[derive(Debug, Clone)]
+/// What an override produces when its selector matches: a pinned exact version
+/// (`"2.0.0"`), a constraining range (`"^2.0.0"`), or transitive edge removal (`"-"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverrideTarget {
     /// Force exactly this version. Validated to parse as semver at
     /// `OverrideSet::parse` time.
@@ -174,6 +186,8 @@ pub enum OverrideTarget {
         /// Pre-parsed range matcher.
         range: NpmRangeMatcher,
     },
+    /// Remove a transitive dependency edge completely (`"-"`).
+    Remove,
 }
 
 impl OverrideTarget {
@@ -181,6 +195,23 @@ impl OverrideTarget {
         match self {
             OverrideTarget::PinnedVersion { raw, .. } => raw,
             OverrideTarget::Range { raw, .. } => raw,
+            OverrideTarget::Remove => "-",
+        }
+    }
+
+    pub fn is_remove(&self) -> bool {
+        matches!(self, OverrideTarget::Remove)
+    }
+
+    pub(crate) fn semantically_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                OverrideTarget::PinnedVersion { version: a, .. },
+                OverrideTarget::PinnedVersion { version: b, .. },
+            ) => a == b,
+            (OverrideTarget::Range { raw: a, .. }, OverrideTarget::Range { raw: b, .. }) => a == b,
+            (OverrideTarget::Remove, OverrideTarget::Remove) => true,
+            _ => false,
         }
     }
 }
@@ -193,6 +224,7 @@ impl OverrideTarget {
 pub struct NpmRangeMatcher {
     raw: String,
     inner: NpmRange,
+    strict: Option<lpm_semver::StrictVersionReq>,
 }
 
 impl NpmRangeMatcher {
@@ -201,9 +233,25 @@ impl NpmRangeMatcher {
             input: input.to_string(),
             detail: e,
         })?;
+        // Only engage StrictVersionReq when CompactRange hit its node-semver
+        // fallback path: fast-path comparators never suffer from node-semver's
+        // contradictory-conjunction `*` fallback, and staying on CompactRange
+        // avoids per-check node_semver conversions on the hot path.
+        let strict = if inner.dist_tag().is_some() || !inner.is_fallback() {
+            None
+        } else {
+            let trimmed = input.trim();
+            lpm_semver::StrictVersionReq::parse(trimmed)
+                .ok()
+                .or_else(|| {
+                    let normalized = normalize_loose_range_for_strict(trimmed);
+                    lpm_semver::StrictVersionReq::parse(&normalized).ok()
+                })
+        };
         Ok(NpmRangeMatcher {
             raw: input.to_string(),
             inner,
+            strict,
         })
     }
 
@@ -212,7 +260,35 @@ impl NpmRangeMatcher {
     }
 
     pub fn satisfies(&self, version: &NpmVersion) -> bool {
-        self.inner.satisfies(version)
+        if let Some(strict) = &self.strict {
+            strict.matches(version.as_semver())
+        } else {
+            self.inner.satisfies(version)
+        }
+    }
+
+    pub fn satisfies_with_dist_tag(
+        &self,
+        version: &NpmVersion,
+        tagged_version: Option<&NpmVersion>,
+    ) -> bool {
+        if let Some(strict) = &self.strict {
+            strict.matches(version.as_semver())
+        } else {
+            self.inner.satisfies_with_dist_tag(version, tagged_version)
+        }
+    }
+
+    pub fn dist_tag(&self) -> Option<&str> {
+        self.inner.dist_tag()
+    }
+
+    pub fn inner(&self) -> &NpmRange {
+        &self.inner
+    }
+
+    pub fn is_dist_tag(&self) -> bool {
+        self.inner.dist_tag().is_some()
     }
 }
 
@@ -250,6 +326,22 @@ impl OverrideEntry {
             format!("{source}.{}", self.raw_key)
         }
     }
+
+    pub(crate) fn precedence_key(&self) -> (bool, u8, u8) {
+        match &self.selector {
+            OverrideSelector::Path {
+                parent_range,
+                range,
+                ..
+            } => (
+                true,
+                self.source.priority(),
+                u8::from(parent_range.is_some()) * 2 + u8::from(range.is_some()),
+            ),
+            OverrideSelector::NameRange { .. } => (false, self.source.priority(), 1),
+            OverrideSelector::Name { .. } => (false, self.source.priority(), 0),
+        }
+    }
 }
 
 fn needs_bracket_quoting(key: &str) -> bool {
@@ -262,7 +354,7 @@ fn needs_bracket_quoting(key: &str) -> bool {
 /// One observed override application, recorded by the resolver during
 /// `choose_version`. Drained at the end of resolution and surfaced to
 /// the install summary, JSON output, and `.lpm/overrides-state.json`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverrideHit {
     /// The original key as written in package.json (e.g. `"baz>qar@1"`).
     pub raw_key: String,
@@ -274,10 +366,27 @@ pub struct OverrideHit {
     pub from_version: Option<String>,
     /// What the resolver picked AFTER applying the override.
     pub to_version: String,
-    /// For path selectors, the immediate parent through which the
-    /// override applied (e.g. `"baz"`). `None` for `Name` / `NameRange`.
+    /// Immediate parent package through which the override applied (e.g. `"baz"`),
+    /// or `None` for root-level edges.
     pub via_parent: Option<String>,
+    /// Exact resolved versions of `via_parent` for which this hit fired during
+    /// the current resolution (in-memory only; omitted from serialized JSON).
+    #[serde(skip, default)]
+    pub via_parent_versions: Vec<String>,
 }
+
+impl PartialEq for OverrideHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw_key == other.raw_key
+            && self.source == other.source
+            && self.package == other.package
+            && self.from_version == other.from_version
+            && self.to_version == other.to_version
+            && self.via_parent == other.via_parent
+    }
+}
+
+impl Eq for OverrideHit {}
 
 impl OverrideHit {
     pub(crate) fn changed_selection(
@@ -294,7 +403,32 @@ impl OverrideHit {
             from_version: natural.map(ToString::to_string),
             to_version: forced.to_string(),
             via_parent: parent.map(str::to_string),
+            via_parent_versions: Vec::new(),
         })
+    }
+
+    pub(crate) fn removed(
+        entry: &OverrideEntry,
+        package: String,
+        natural: Option<&NpmVersion>,
+        parent: Option<&str>,
+    ) -> Self {
+        Self {
+            raw_key: entry.raw_key.clone(),
+            source: entry.source,
+            package,
+            from_version: natural.map(ToString::to_string),
+            to_version: "-".to_string(),
+            via_parent: parent.map(str::to_string),
+            via_parent_versions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_parent_version(mut self, version: Option<&NpmVersion>) -> Self {
+        if let Some(v) = version {
+            self.via_parent_versions.push(v.to_string());
+        }
+        self
     }
 
     /// Pretty source reference (matches `OverrideEntry::source_display`).
@@ -322,6 +456,10 @@ pub struct OverrideSet {
     /// Canonical names that need split identity in the resolver because
     /// they appear as the target of at least one path selector.
     split_targets: HashSet<String>,
+    /// Precomputed flag: whether any entry removes a dependency (`"-"`).
+    has_removals: bool,
+    /// Precomputed flag: whether any path entry restricts its parent version.
+    has_parent_ranges: bool,
     /// Apply trace buffer. Populated by `record_hit` during resolution
     /// and drained by `take_hits` after.
     hits: Mutex<Vec<OverrideHit>>,
@@ -337,6 +475,8 @@ impl OverrideSet {
             entries: Vec::new(),
             target_names: HashSet::new(),
             split_targets: HashSet::new(),
+            has_removals: false,
+            has_parent_ranges: false,
             hits: Mutex::new(Vec::new()),
             fingerprint: empty_fingerprint(),
         }
@@ -372,20 +512,26 @@ impl OverrideSet {
         let mut parsed: BTreeMap<(u8, OverrideSource, String), OverrideEntry> = BTreeMap::new();
 
         for (source, map) in sources {
-            // Within a single source, detect duplicate keys ahead of merge.
-            // (HashMap can't actually have duplicate keys, but two different
-            // selector strings parsing to the same canonical entry IS a real
-            // conflict and we surface it via the cross-source pass below.)
-            for (raw_key, raw_target) in map {
+            let mut sorted_items: Vec<(&String, &String)> = map.iter().collect();
+            sorted_items.sort_by_key(|(a, _)| *a);
+            for (raw_key, raw_target) in sorted_items {
                 let entry = parse_one(source, raw_key, raw_target)?;
-                parsed.insert(
-                    (
-                        source.priority(),
-                        source,
-                        normalized_selector_key(&entry.selector),
-                    ),
-                    entry,
+                let key = (
+                    source.priority(),
+                    source,
+                    normalized_selector_key(&entry.selector),
                 );
+                if let Some(existing) = parsed.get(&key) {
+                    if !existing.target.semantically_eq(&entry.target) {
+                        return Err(OverrideError::ConflictingSelectors {
+                            origin: source.display().to_string(),
+                            first_key: existing.raw_key.clone(),
+                            second_key: entry.raw_key,
+                        });
+                    }
+                    continue;
+                }
+                parsed.insert(key, entry);
             }
         }
 
@@ -399,17 +545,6 @@ impl OverrideSet {
             by_selector.entry(selector_key).or_insert(entry);
         }
 
-        // Validate within-source duplicate-with-conflict. After the collapse
-        // above, by_selector is keyed by selector identity, so any "same key,
-        // different target" within a single source has
-        // already been collapsed to one winner. We re-check across all
-        // entries for the same `(source, raw_key)` to detect a user error
-        // where the same source has the same key written twice with
-        // conflicting targets — but since HashMap can't represent that,
-        // this case can only arise from manual JSON sources that did so
-        // before deserialization. We surface it via target equality.)
-        // Nothing to do — JSON deserialization can't produce dup keys.
-
         // Finalize: deterministic ordering, split-target set, canonical fingerprint.
         let mut entries: Vec<OverrideEntry> = by_selector.into_values().collect();
         entries.sort_by(|a, b| {
@@ -421,10 +556,18 @@ impl OverrideSet {
 
         let mut target_names = HashSet::with_capacity(entries.len());
         let mut split_targets = HashSet::new();
+        let mut has_removals = false;
+        let mut has_parent_ranges = false;
         for e in &entries {
             target_names.insert(e.selector.target_name().to_string());
             if e.selector.is_path() {
                 split_targets.insert(e.selector.target_name().to_string());
+            }
+            if e.target.is_remove() {
+                has_removals = true;
+            }
+            if e.selector.has_parent_range() {
+                has_parent_ranges = true;
             }
         }
 
@@ -434,6 +577,8 @@ impl OverrideSet {
             entries,
             target_names,
             split_targets,
+            has_removals,
+            has_parent_ranges,
             hits: Mutex::new(Vec::new()),
             fingerprint,
         })
@@ -477,27 +622,43 @@ impl OverrideSet {
         &self.fingerprint
     }
 
+    /// True if any entry removes a transitive dependency (`"-"`).
+    #[inline]
+    pub fn has_removals(&self) -> bool {
+        self.has_removals
+    }
+
+    /// True if any path selector constrains its parent by a semver range (`foo@1>bar`).
+    #[inline]
+    pub fn has_parent_ranges(&self) -> bool {
+        self.has_parent_ranges
+    }
+
     /// Look up overrides applicable to a given resolution context.
     ///
     /// `parent_canonical` is `Some(name)` for split packages (the
     /// immediate parent) and `None` for the unsplit identity. The lookup:
     ///
     /// 1. **If `parent_canonical` is set**, prefer Path selectors with
-    ///    that exact parent. Path overrides are more specific than Name
-    ///    overrides.
-    /// 2. **Otherwise** (or if no Path matched), check Name and
-    ///    NameRange selectors against the natural version.
+    ///    that exact parent (and matching parent version range when set).
+    ///    More specific path selectors beat broader ones.
+    /// 2. **Otherwise** (or if no Path matched), check NameRange then
+    ///    Name selectors against the natural version.
     ///
-    /// Returns the first matching entry. Multiple matches at the same
-    /// specificity tier produce a deterministic winner via the entry
-    /// ordering established by `parse`.
+    /// Multiple matches at the same specificity tier produce a deterministic
+    /// winner via the entry ordering established by `parse`.
     pub fn find_match(
         &self,
         canonical_name: &str,
         natural_version: &NpmVersion,
         parent_canonical: Option<&str>,
     ) -> Option<&OverrideEntry> {
-        self.find_match_optional(canonical_name, Some(natural_version), parent_canonical)
+        self.find_match_with_parent_version(
+            canonical_name,
+            Some(natural_version),
+            parent_canonical,
+            None,
+        )
     }
 
     /// Match an edge even when its original range has no allowed candidate.
@@ -508,57 +669,256 @@ impl OverrideSet {
         natural_version: Option<&NpmVersion>,
         parent_canonical: Option<&str>,
     ) -> Option<&OverrideEntry> {
-        // Tier 1 — Path selectors. Only consult if the resolver gave us a
-        // parent context (i.e., this resolution edge is split).
-        if let Some(parent) = parent_canonical {
-            for entry in &self.entries {
-                if let OverrideSelector::Path {
-                    parent: p,
-                    name,
-                    range,
-                } = &entry.selector
-                    && p == parent
-                    && name == canonical_name
-                    && range
-                        .as_ref()
-                        .is_none_or(|r| natural_version.is_some_and(|v| r.satisfies(v)))
-                {
-                    return Some(entry);
-                }
-            }
+        self.find_match_with_parent_version(canonical_name, natural_version, parent_canonical, None)
+    }
+
+    /// Match an edge with both optional natural version and optional immediate parent version.
+    ///
+    /// Path selectors take precedence over bare/ranged name selectors. Within each
+    /// tier, higher-priority sources (`lpm.overrides > overrides > resolutions`)
+    /// always win; within the same source, more specific selectors win
+    /// (`parent_range + leaf_range > parent_range > leaf_range > bare path`, and
+    /// `NameRange > Name`).
+    pub fn find_match_with_parent_version(
+        &self,
+        canonical_name: &str,
+        natural_version: Option<&NpmVersion>,
+        parent_canonical: Option<&str>,
+        parent_version: Option<&NpmVersion>,
+    ) -> Option<&OverrideEntry> {
+        if !self.may_match_package(canonical_name) {
+            return None;
         }
 
-        // Tier 2 — Name / NameRange selectors. These apply regardless of
-        // whether the resolver split the package.
+        let mut best_path: Option<((u8, u8), &OverrideEntry)> = None;
+        let mut best_name: Option<((u8, u8), &OverrideEntry)> = None;
         for entry in &self.entries {
             match &entry.selector {
-                OverrideSelector::Name { name } if name == canonical_name => {
-                    return Some(entry);
+                OverrideSelector::Path {
+                    parent: p,
+                    parent_range,
+                    name,
+                    range,
+                } if parent_canonical.is_some_and(|parent| p == parent)
+                    && name == canonical_name
+                    && parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv)))
+                    && range
+                        .as_ref()
+                        .is_none_or(|r| natural_version.is_some_and(|v| r.satisfies(v))) =>
+                {
+                    let key = (
+                        entry.source.priority(),
+                        u8::from(parent_range.is_some()) * 2 + u8::from(range.is_some()),
+                    );
+                    if best_path.is_none_or(|(best_key, _)| key > best_key) {
+                        best_path = Some((key, entry));
+                    }
                 }
                 OverrideSelector::NameRange { name, range }
                     if name == canonical_name
                         && natural_version.is_some_and(|v| range.satisfies(v)) =>
                 {
-                    return Some(entry);
+                    let key = (entry.source.priority(), 1);
+                    if best_name.is_none_or(|(best_key, _)| key > best_key) {
+                        best_name = Some((key, entry));
+                    }
+                }
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let key = (entry.source.priority(), 0);
+                    if best_name.is_none_or(|(best_key, _)| key > best_key) {
+                        best_name = Some((key, entry));
+                    }
                 }
                 _ => {}
             }
         }
 
-        None
+        best_path.or(best_name).map(|(_, entry)| entry)
+    }
+
+    /// Return the winning [`OverrideEntry`] when a transitive edge is unconditionally
+    /// removed (`"-"`) without needing metadata to inspect a natural leaf version.
+    ///
+    /// Returns `None` if any matching non-removal rule with a leaf range filter at
+    /// equal or higher source/parent rank could preempt the removal once the natural
+    /// version is known, or if a non-removal rule wins.
+    pub fn find_unconditional_removal(
+        &self,
+        canonical_name: &str,
+        parent_canonical: Option<&str>,
+        parent_version: Option<&NpmVersion>,
+    ) -> Option<&OverrideEntry> {
+        if !self.has_removals || !self.may_match_package(canonical_name) {
+            return None;
+        }
+
+        let mut best_unranged_path: Option<((u8, u8), &OverrideEntry)> = None;
+        let mut best_ranged_non_removal_path: Option<(u8, u8)> = None;
+        let mut best_unranged_name: Option<(u8, &OverrideEntry)> = None;
+        let mut best_ranged_non_removal_name_priority: Option<u8> = None;
+
+        for entry in &self.entries {
+            match &entry.selector {
+                OverrideSelector::Path {
+                    parent: p,
+                    parent_range,
+                    name,
+                    range,
+                } if parent_canonical.is_some_and(|parent| p == parent)
+                    && name == canonical_name
+                    && parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv))) =>
+                {
+                    let key = (entry.source.priority(), u8::from(parent_range.is_some()));
+                    if range.is_some() {
+                        if !entry.target.is_remove()
+                            && best_ranged_non_removal_path.is_none_or(|best| key > best)
+                        {
+                            best_ranged_non_removal_path = Some(key);
+                        }
+                    } else if best_unranged_path.is_none_or(|(best_key, _)| key > best_key) {
+                        best_unranged_path = Some((key, entry));
+                    }
+                }
+                OverrideSelector::NameRange { name, .. } if name == canonical_name => {
+                    if !entry.target.is_remove() {
+                        let prio = entry.source.priority();
+                        if best_ranged_non_removal_name_priority.is_none_or(|best| prio > best) {
+                            best_ranged_non_removal_name_priority = Some(prio);
+                        }
+                    }
+                }
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let prio = entry.source.priority();
+                    if best_unranged_name.is_none_or(|(best_prio, _)| prio > best_prio) {
+                        best_unranged_name = Some((prio, entry));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((unranged_key, entry)) = best_unranged_path {
+            if best_ranged_non_removal_path.is_some_and(|ranged_key| ranged_key >= unranged_key) {
+                return None;
+            }
+            return entry.target.is_remove().then_some(entry);
+        }
+        if best_ranged_non_removal_path.is_some() {
+            return None;
+        }
+        let (name_prio, entry) = best_unranged_name?;
+        if !entry.target.is_remove() {
+            return None;
+        }
+        if best_ranged_non_removal_name_priority.is_some_and(|ranged_prio| ranged_prio >= name_prio)
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// True if any declared `"-"` override rule could apply to `(canonical_name,
+    /// parent_canonical, parent_version)` without being unconditionally shadowed
+    /// by a higher-precedence non-removal rule, ignoring leaf version filters
+    /// (which cannot be re-evaluated offline once the peer has been removed).
+    pub fn has_any_removal_matching(
+        &self,
+        canonical_name: &str,
+        parent_canonical: Option<&str>,
+        parent_version: Option<&NpmVersion>,
+    ) -> bool {
+        if !self.has_removals || !self.may_match_package(canonical_name) {
+            return false;
+        }
+        let mut best_unranged_non_removal_path: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_removal_path: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_unranged_non_removal_name: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_removal_name: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            match &entry.selector {
+                OverrideSelector::Path {
+                    parent,
+                    parent_range,
+                    name,
+                    range,
+                } if name == canonical_name
+                    && parent_canonical.is_some_and(|p| p == parent)
+                    && parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv))) =>
+                {
+                    let key = (
+                        entry.source.priority(),
+                        u8::from(parent_range.is_some()) * 2 + u8::from(range.is_some()),
+                        std::cmp::Reverse(idx),
+                    );
+                    if entry.target.is_remove() {
+                        if best_removal_path.is_none_or(|best| key > best) {
+                            best_removal_path = Some(key);
+                        }
+                    } else if range.is_none()
+                        && best_unranged_non_removal_path.is_none_or(|best| key > best)
+                    {
+                        best_unranged_non_removal_path = Some(key);
+                    }
+                }
+                OverrideSelector::NameRange { name, .. } if name == canonical_name => {
+                    if entry.target.is_remove() {
+                        let key = (entry.source.priority(), 1, std::cmp::Reverse(idx));
+                        if best_removal_name.is_none_or(|best| key > best) {
+                            best_removal_name = Some(key);
+                        }
+                    }
+                }
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let prio = entry.source.priority();
+                    let key = (prio, 0, std::cmp::Reverse(idx));
+                    if entry.target.is_remove() {
+                        if best_removal_name.is_none_or(|best| key > best) {
+                            best_removal_name = Some(key);
+                        }
+                    } else if best_unranged_non_removal_name.is_none_or(|best| key > best) {
+                        best_unranged_non_removal_name = Some(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(keep_key) = best_unranged_non_removal_path {
+            return best_removal_path.is_some_and(|rem_key| rem_key > keep_key);
+        }
+        if best_removal_path.is_some() {
+            return true;
+        }
+        best_removal_name.is_some_and(|rem_key| {
+            best_unranged_non_removal_name.is_none_or(|keep_key| rem_key > keep_key)
+        })
     }
 
     /// Record an applied override. Called from `choose_version` after
     /// the resolver changed the selected version. Unchanged selections are
     /// omitted because reporting them as applied work is misleading.
-    /// Idempotent on (raw_key, source, package, from_version, to_version,
-    /// via_parent).
+    /// Deduplicated on `(raw_key, source, package, from_version, to_version,
+    /// via_parent)`, merging `via_parent_versions` into the existing hit.
     pub fn record_hit(&self, hit: OverrideHit) {
         if hit.from_version.as_deref() == Some(hit.to_version.as_str()) {
             return;
         }
         let mut hits = self.hits.lock();
-        if !hits.contains(&hit) {
+        if let Some(existing) = hits.iter_mut().find(|existing| *existing == &hit) {
+            for ver in hit.via_parent_versions {
+                if !existing.via_parent_versions.contains(&ver) {
+                    existing.via_parent_versions.push(ver);
+                }
+            }
+            existing.via_parent_versions.sort();
+        } else {
             hits.push(hit);
         }
     }
@@ -593,6 +953,8 @@ impl Clone for OverrideSet {
             entries: self.entries.clone(),
             target_names: self.target_names.clone(),
             split_targets: self.split_targets.clone(),
+            has_removals: self.has_removals,
+            has_parent_ranges: self.has_parent_ranges,
             hits: Mutex::new(self.hits.lock().clone()),
             fingerprint: self.fingerprint.clone(),
         }
@@ -630,9 +992,71 @@ pub enum OverrideError {
 
     #[error("override range {input:?} is invalid: {detail}")]
     InvalidRange { input: String, detail: String },
+
+    #[error(
+        "conflicting override selectors {first_key:?} and {second_key:?} in {origin} normalize to the same selector with different targets"
+    )]
+    ConflictingSelectors {
+        origin: String,
+        first_key: String,
+        second_key: String,
+    },
 }
 
 // ── Internal parser helpers ──────────────────────────────────────────
+
+/// Normalize loose npm range tokens (`V1.0.0`, `02.0.0`) so `StrictVersionReq`
+/// can evaluate contradictory conjunctions without falling back to `node_semver`'s `*`.
+fn normalize_loose_range_for_strict(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for (branch_idx, branch) in input.split("||").enumerate() {
+        if branch_idx > 0 {
+            out.push_str(" || ");
+        }
+        for (idx, token) in branch.split_whitespace().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            if token == "-" {
+                out.push('-');
+                continue;
+            }
+            let prefix_len = token
+                .bytes()
+                .take_while(|b| matches!(b, b'>' | b'<' | b'=' | b'~' | b'^'))
+                .count();
+            let (op, rest) = token.split_at(prefix_len);
+            out.push_str(op);
+            let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
+            let (without_build, build) = rest
+                .split_once('+')
+                .map_or((rest, None), |(a, b)| (a, Some(b)));
+            let (core, pre) = without_build
+                .split_once('-')
+                .map_or((without_build, None), |(a, b)| (a, Some(b)));
+            for (p_idx, part) in core.split('.').enumerate() {
+                if p_idx > 0 {
+                    out.push('.');
+                }
+                if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                    let trimmed = part.trim_start_matches('0');
+                    out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+                } else {
+                    out.push_str(part);
+                }
+            }
+            if let Some(pre) = pre {
+                out.push('-');
+                out.push_str(pre);
+            }
+            if let Some(build) = build {
+                out.push('+');
+                out.push_str(build);
+            }
+        }
+    }
+    out
+}
 
 /// Parse a single `(raw_key, raw_target)` pair into an [`OverrideEntry`].
 fn parse_one(
@@ -666,18 +1090,14 @@ fn parse_one(
 /// ```text
 /// selector := name
 ///           | name "@" range
-///           | parent ">" name
-///           | parent ">" name "@" range
+///           | parent [ "@" parent_range ] ">" name [ "@" range ]
 /// ```
 ///
-/// Multi-segment paths (more than one `>`) are rejected.
-///
-/// `name` and `parent` are package names (may include scope `@scope/name`).
-/// We split on the LAST `@` (after the optional scope `@`) to find the
-/// range delimiter.
+/// Multi-segment paths (more than one path separator `>`) are rejected here.
+/// Semver comparators (`>=1.0.0`, `>1.0.0`) inside a segment's `@range` are not
+/// treated as path separators.
 fn parse_selector(key: &str) -> Result<OverrideSelector, OverrideError> {
-    // Count `>` to detect path selectors and reject multi-segment.
-    let segments: Vec<&str> = key.split('>').collect();
+    let segments = lpm_common::split_override_selector_segments(key);
     if segments.len() > 2 {
         return Err(OverrideError::MultiSegmentPath {
             key: key.to_string(),
@@ -685,18 +1105,30 @@ fn parse_selector(key: &str) -> Result<OverrideSelector, OverrideError> {
         });
     }
 
-    // Split into (parent, leaf) or just leaf.
     let (parent, leaf) = if segments.len() == 2 {
-        let parent = segments[0].trim();
+        let parent_raw = segments[0].trim();
         let leaf = segments[1].trim();
-        if parent.is_empty() || leaf.is_empty() {
+        if parent_raw.is_empty() || leaf.is_empty() {
             return Err(OverrideError::InvalidKey {
                 key: key.to_string(),
                 detail: "path selector has empty parent or leaf".to_string(),
             });
         }
-        validate_package_name(parent, key)?;
-        (Some(parent.to_string()), leaf)
+        let (parent_name, parent_range_raw) = split_name_at_range(parent_raw)?;
+        validate_package_name(&parent_name, key)?;
+        let parent_range = if let Some(raw_range) = parent_range_raw {
+            let parsed = NpmRangeMatcher::parse(&raw_range)?;
+            if parsed.is_dist_tag() {
+                return Err(OverrideError::InvalidRange {
+                    input: raw_range,
+                    detail: "dist-tags are not supported in override parent version ranges; use a semver version or range".to_string(),
+                });
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        (Some((parent_name, parent_range)), leaf)
     } else {
         (None, key.trim())
     };
@@ -714,8 +1146,9 @@ fn parse_selector(key: &str) -> Result<OverrideSelector, OverrideError> {
     let selector = match (parent, range) {
         (None, None) => OverrideSelector::Name { name },
         (None, Some(r)) => OverrideSelector::NameRange { name, range: r },
-        (Some(parent), range) => OverrideSelector::Path {
+        (Some((parent, parent_range)), range) => OverrideSelector::Path {
             parent,
+            parent_range,
             name,
             range,
         },
@@ -773,7 +1206,14 @@ fn validate_package_name(name: &str, original_key: &str) -> Result<(), OverrideE
             detail: format!("package name too long ({} chars)", name.len()),
         });
     }
-    if name.contains('\0') || name.contains("..") || name.contains('\\') {
+    if name.contains('\0')
+        || name.contains("..")
+        || name.contains('\\')
+        || name
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || name.starts_with(['=', '<', '>', '~', '^'])
+    {
         return Err(OverrideError::InvalidKey {
             key: original_key.to_string(),
             detail: format!("package name {name:?} contains forbidden characters"),
@@ -810,6 +1250,10 @@ fn validate_package_name(name: &str, original_key: &str) -> Result<(), OverrideE
 fn parse_target(raw_key: &str, raw_target: &str) -> Result<OverrideTarget, OverrideError> {
     let trimmed = raw_target.trim();
 
+    if trimmed == "-" {
+        return Ok(OverrideTarget::Remove);
+    }
+
     // Try parsing as a pinned exact version first. NpmVersion::parse
     // accepts plain versions like "2.0.0" and pre-release tails like
     // "2.0.0-beta.1". It rejects ranges (^, ~, etc.).
@@ -828,7 +1272,7 @@ fn parse_target(raw_key: &str, raw_target: &str) -> Result<OverrideTarget, Overr
         }),
         Err(_) => Err(OverrideError::InvalidTarget {
             key: raw_key.to_string(),
-            detail: format!("{trimmed:?} is neither a valid version nor a range"),
+            detail: format!("{trimmed:?} is neither a valid version, range, nor \"-\""),
         }),
     }
 }
@@ -843,14 +1287,23 @@ fn normalized_selector_key(selector: &OverrideSelector) -> String {
         }
         OverrideSelector::Path {
             parent,
+            parent_range,
             name,
-            range: None,
-        } => format!("path:{parent}>{name}"),
-        OverrideSelector::Path {
-            parent,
-            name,
-            range: Some(range),
-        } => format!("path:{parent}>{name}@{}", range.raw()),
+            range,
+        } => {
+            let mut key = format!("path:{parent}");
+            if let Some(pr) = parent_range {
+                key.push('@');
+                key.push_str(pr.raw());
+            }
+            key.push('>');
+            key.push_str(name);
+            if let Some(r) = range {
+                key.push('@');
+                key.push_str(r.raw());
+            }
+            key
+        }
     }
 }
 
@@ -945,10 +1398,12 @@ mod tests {
         match entry.selector {
             OverrideSelector::Path {
                 ref parent,
+                ref parent_range,
                 ref name,
                 ref range,
             } => {
                 assert_eq!(parent, "baz");
+                assert!(parent_range.is_none());
                 assert_eq!(name, "qar");
                 assert!(range.is_none());
             }
@@ -962,10 +1417,12 @@ mod tests {
         match entry.selector {
             OverrideSelector::Path {
                 ref parent,
+                ref parent_range,
                 ref name,
                 ref range,
             } => {
                 assert_eq!(parent, "baz");
+                assert!(parent_range.is_none());
                 assert_eq!(name, "qar");
                 assert_eq!(range.as_ref().unwrap().raw(), "1");
             }
@@ -1275,6 +1732,7 @@ mod tests {
             from_version: Some("1.5.3".into()),
             to_version: "2.0.0".into(),
             via_parent: None,
+            via_parent_versions: Vec::new(),
         };
         set.record_hit(hit.clone());
         set.record_hit(hit);
@@ -1292,6 +1750,7 @@ mod tests {
             from_version: Some("2.0.0".into()),
             to_version: "2.0.0".into(),
             via_parent: Some("consumer".into()),
+            via_parent_versions: Vec::new(),
         });
 
         assert!(set.take_hits().is_empty());
@@ -1312,6 +1771,7 @@ mod tests {
             from_version: Some("1.0.0".into()),
             to_version: "2.0.0".into(),
             via_parent: None,
+            via_parent_versions: Vec::new(),
         });
         set.record_hit(OverrideHit {
             raw_key: "bar".into(),
@@ -1320,6 +1780,7 @@ mod tests {
             from_version: Some("1.0.0".into()),
             to_version: "3.0.0".into(),
             via_parent: None,
+            via_parent_versions: Vec::new(),
         });
         let hits = set.take_hits();
         assert_eq!(hits[0].package, "bar");
@@ -1357,5 +1818,402 @@ mod tests {
         let a = OverrideSet::empty();
         let b = OverrideSet::parse(&map(&[]), &map(&[]), &map(&[])).unwrap();
         assert_eq!(a.fingerprint(), b.fingerprint());
+    }
+
+    // ── Comparator-aware `>` splitting, parent ranges, and `"-"` removal ──
+
+    #[test]
+    fn comparator_aware_splitter_preserves_gt_and_gte_ranges() {
+        let cases = [
+            ("foo@>=1.0.0", None, None, "foo", Some(">=1.0.0")),
+            (
+                "foo@>1.0.0 <2.0.0",
+                None,
+                None,
+                "foo",
+                Some(">1.0.0 <2.0.0"),
+            ),
+            (
+                "foo@<1.0.0 || >2.0.0",
+                None,
+                None,
+                "foo",
+                Some("<1.0.0 || >2.0.0"),
+            ),
+            ("foo@>=1.0.0>bar", Some("foo"), Some(">=1.0.0"), "bar", None),
+            (
+                "foo@>=1.0.0 > bar",
+                Some("foo"),
+                Some(">=1.0.0"),
+                "bar",
+                None,
+            ),
+            (
+                "foo@1>bar@>=2.0.0",
+                Some("foo"),
+                Some("1"),
+                "bar",
+                Some(">=2.0.0"),
+            ),
+            (
+                "@scope/a@>=1.0.0>@scope/b@>2.0.0",
+                Some("@scope/a"),
+                Some(">=1.0.0"),
+                "@scope/b",
+                Some(">2.0.0"),
+            ),
+            (
+                "foo@1.0.0>7zip-bin",
+                Some("foo"),
+                Some("1.0.0"),
+                "7zip-bin",
+                None,
+            ),
+            ("foo@1 > 7zip-bin", Some("foo"), Some("1"), "7zip-bin", None),
+            (
+                "foo@>=1.0.0 >1.5.0>bar",
+                Some("foo"),
+                Some(">=1.0.0 >1.5.0"),
+                "bar",
+                None,
+            ),
+        ];
+
+        for (raw_key, exp_parent, exp_parent_range, exp_name, exp_range) in cases {
+            let entry = parse_one(OverrideSource::LpmOverrides, raw_key, "2.0.0")
+                .unwrap_or_else(|e| panic!("failed to parse {raw_key:?}: {e}"));
+            match (&entry.selector, exp_parent) {
+                (
+                    OverrideSelector::Path {
+                        parent,
+                        parent_range,
+                        name,
+                        range,
+                    },
+                    Some(expected_parent),
+                ) => {
+                    assert_eq!(parent, expected_parent, "key={raw_key}");
+                    assert_eq!(
+                        parent_range.as_ref().map(NpmRangeMatcher::raw),
+                        exp_parent_range,
+                        "key={raw_key}"
+                    );
+                    assert_eq!(name, exp_name, "key={raw_key}");
+                    assert_eq!(
+                        range.as_ref().map(NpmRangeMatcher::raw),
+                        exp_range,
+                        "key={raw_key}"
+                    );
+                }
+                (OverrideSelector::NameRange { name, range }, None) => {
+                    assert_eq!(name, exp_name, "key={raw_key}");
+                    assert_eq!(Some(range.raw()), exp_range, "key={raw_key}");
+                }
+                other => panic!("unexpected selector for {raw_key:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parent_version_range_matches_only_selected_parent_version_and_rejects_dist_tags() {
+        let dist_err =
+            parse_one(OverrideSource::LpmOverrides, "parent@latest>leaf", "2.0.0").unwrap_err();
+        assert!(matches!(dist_err, OverrideError::InvalidRange { .. }));
+
+        let set = OverrideSet::parse(
+            &map(&[
+                ("parent@1>leaf", "2.0.0"),
+                ("parent>leaf", "3.0.0"),
+                ("leaf", "4.0.0"),
+            ]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(set.has_parent_ranges());
+
+        let m_v1 = set
+            .find_match_with_parent_version(
+                "leaf",
+                Some(&v("1.0.0")),
+                Some("parent"),
+                Some(&v("1.2.0")),
+            )
+            .unwrap();
+        assert_eq!(m_v1.target.raw(), "2.0.0");
+
+        let m_v2 = set
+            .find_match_with_parent_version(
+                "leaf",
+                Some(&v("1.0.0")),
+                Some("parent"),
+                Some(&v("2.0.0")),
+            )
+            .unwrap();
+        assert_eq!(m_v2.target.raw(), "3.0.0");
+    }
+
+    #[test]
+    fn removal_target_short_circuits_only_when_no_more_specific_rule_can_preempt() {
+        let bare = OverrideSet::parse(&map(&[("dead", "-")]), &map(&[]), &map(&[])).unwrap();
+        assert!(bare.has_removals());
+        assert!(
+            bare.find_unconditional_removal("dead", Some("parent"), Some(&v("1.0.0")))
+                .is_some()
+        );
+
+        // A more-specific path override to a concrete version prevents unconditional removal under that parent.
+        let with_exception = OverrideSet::parse(
+            &map(&[("dead", "-"), ("keep-parent>dead", "1.0.0")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            with_exception
+                .find_unconditional_removal("dead", Some("keep-parent"), Some(&v("1.0.0")))
+                .is_none()
+        );
+        assert!(
+            with_exception
+                .find_unconditional_removal("dead", Some("other-parent"), Some(&v("1.0.0")))
+                .is_some()
+        );
+
+        // A range-qualified non-removal rule on the same package defers to post-natural matching.
+        let with_range_exception = OverrideSet::parse(
+            &map(&[("dead", "-"), ("dead@2", "2.0.1")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            with_range_exception
+                .find_unconditional_removal("dead", Some("other"), Some(&v("1.0.0")))
+                .is_none()
+        );
+
+        // Redundant ranged removal does not defeat pre-fetch short-circuiting.
+        let redundant_removal = OverrideSet::parse(
+            &map(&[("dead", "-"), ("baz>dead@1", "-")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            redundant_removal
+                .find_unconditional_removal("dead", Some("baz"), Some(&v("1.0.0")))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn contradictory_parent_and_leaf_ranges_match_no_version() {
+        let set = OverrideSet::parse(
+            &map(&[
+                ("foo@>=1.0.0 <1.0.0>bar", "2.0.0"),
+                ("baz@>=2.0.0 <1.0.0", "2.0.0"),
+            ]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            set.find_match_with_parent_version(
+                "bar",
+                Some(&v("1.0.0")),
+                Some("foo"),
+                Some(&v("1.0.0")),
+            )
+            .is_none()
+        );
+        assert!(
+            set.find_match_with_parent_version("baz", Some(&v("1.5.0")), None, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn conflicting_normalized_selectors_in_same_source_are_rejected() {
+        let err = OverrideSet::parse(
+            &map(&[("foo@1>bar", "-"), ("foo@1 > bar", "2.0.0")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, OverrideError::ConflictingSelectors { .. }),
+            "expected ConflictingSelectors, got {err}"
+        );
+
+        // Same normalized selector with identical targets deduplicates deterministically.
+        let ok = OverrideSet::parse(
+            &map(&[("foo@1>bar", "2.0.0"), ("foo@1 > bar", "2.0.0")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+    }
+
+    #[test]
+    fn higher_priority_source_beats_more_specific_selector_from_lower_source() {
+        let set = OverrideSet::parse(
+            &map(&[("dead", "-"), ("p>x", "1.0.0")]),
+            &map(&[("dead@2", "2.0.1")]),
+            &map(&[("p@1>x", "2.0.0")]),
+        )
+        .unwrap();
+
+        let dead_match = set
+            .find_match_with_parent_version("dead", Some(&v("2.0.0")), None, None)
+            .unwrap();
+        assert_eq!(dead_match.source, OverrideSource::LpmOverrides);
+        assert!(dead_match.target.is_remove());
+        assert!(
+            set.find_unconditional_removal("dead", Some("other"), Some(&v("1.0.0")))
+                .is_some()
+        );
+
+        let path_match = set
+            .find_match_with_parent_version("x", Some(&v("1.0.0")), Some("p"), Some(&v("1.2.0")))
+            .unwrap();
+        assert_eq!(path_match.source, OverrideSource::LpmOverrides);
+        assert_eq!(path_match.target.raw(), "1.0.0");
+    }
+
+    #[test]
+    fn malformed_whitespace_and_missing_at_selectors_are_rejected_while_tilde_gt_and_v8_parse() {
+        assert!(OverrideSet::parse(&map(&[("foo >=1", "1.0.0")]), &map(&[]), &map(&[])).is_err());
+        assert!(
+            OverrideSet::parse(&map(&[("foo @1>bar", "1.0.0")]), &map(&[]), &map(&[])).is_err()
+        );
+
+        let tilde_gt = OverrideSet::parse(
+            &map(&[("foo@~>1.0.0>bar", "2.0.0"), ("foo@1 > v8", "3.0.0")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            tilde_gt
+                .find_match_with_parent_version(
+                    "bar",
+                    Some(&v("1.0.0")),
+                    Some("foo"),
+                    Some(&v("1.0.5")),
+                )
+                .is_some()
+        );
+        assert!(
+            tilde_gt
+                .find_match_with_parent_version(
+                    "v8",
+                    Some(&v("1.0.0")),
+                    Some("foo"),
+                    Some(&v("1.2.0")),
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn has_any_removal_matching_respects_higher_precedence_keep_rule() {
+        let path_keep = OverrideSet::parse(
+            &map(&[("host>peer", "^2.0.0")]),
+            &map(&[("peer@1", "-")]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(!path_keep.has_any_removal_matching("peer", Some("host"), Some(&v("1.0.0"))));
+        assert!(path_keep.has_any_removal_matching("peer", Some("other"), Some(&v("1.0.0"))));
+
+        let name_keep = OverrideSet::parse(
+            &map(&[("react", "18.3.1")]),
+            &map(&[("react", "-")]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(!name_keep.has_any_removal_matching("react", Some("host"), Some(&v("1.0.0"))));
+
+        let ranged_removal_wins = OverrideSet::parse(
+            &map(&[("react@1", "-"), ("react", "18.3.1")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(ranged_removal_wins.has_any_removal_matching(
+            "react",
+            Some("host"),
+            Some(&v("1.0.0")),
+        ));
+
+        // Overlapping parent_range selectors with equal precedence break ties in
+        // `self.entries` order (matching `find_match_with_parent_version`).
+        let removal_sorts_first = OverrideSet::parse(
+            &map(&[
+                ("host@^1>peer", "-"),
+                ("host@1>peer", "1.0.0"),
+                ("host@1>peer@2", "2.0.0"),
+            ]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            removal_sorts_first
+                .find_match_with_parent_version(
+                    "peer",
+                    Some(&v("1.0.0")),
+                    Some("host"),
+                    Some(&v("1.0.0"))
+                )
+                .unwrap()
+                .target
+                .is_remove()
+        );
+        assert!(removal_sorts_first.has_any_removal_matching(
+            "peer",
+            Some("host"),
+            Some(&v("1.0.0")),
+        ));
+        let keep_sorts_first = OverrideSet::parse(
+            &map(&[("host@^1>peer", "1.0.0"), ("host@1>peer", "-")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            !keep_sorts_first
+                .find_match_with_parent_version(
+                    "peer",
+                    Some(&v("1.0.0")),
+                    Some("host"),
+                    Some(&v("1.0.0"))
+                )
+                .unwrap()
+                .target
+                .is_remove()
+        );
+        assert!(!keep_sorts_first.has_any_removal_matching(
+            "peer",
+            Some("host"),
+            Some(&v("1.0.0")),
+        ));
+    }
+
+    #[test]
+    fn normalize_loose_range_handles_unspaced_or_branches() {
+        let set = OverrideSet::parse(
+            &map(&[("foo@>=02.0.0 <02.0.0||>=V1.0.0 <V1.0.0", "3.0.0")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .unwrap();
+        assert!(
+            set.find_match_with_parent_version("foo", Some(&v("1.5.0")), None, None)
+                .is_none(),
+            "contradictory unspaced || branches must not match any version"
+        );
     }
 }

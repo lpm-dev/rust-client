@@ -27,6 +27,7 @@ pub mod mounts;
 pub mod names;
 pub mod node_builtins;
 pub mod npmrc;
+pub mod override_selector;
 pub mod own_thread;
 #[cfg(windows)]
 pub mod owner_only;
@@ -132,6 +133,7 @@ pub use npmrc::{
     npm_home_dir, npm_user_config_path, npmrc_can_influence_config_discovery,
     parse_npmrc_ini_settings, push_npmrc_diagnostic,
 };
+pub use override_selector::split_override_selector_segments;
 pub use package_instance::{PackageInstanceId, ResolutionNodeId, artifact_binding_id};
 pub use package_name::PackageName;
 #[cfg(windows)]

@@ -82,7 +82,8 @@ fn collect_catalog_references_from_overrides(
 }
 
 fn override_selector_leaf_name(selector: &str) -> Option<&str> {
-    let leaf = selector.rsplit('>').next()?.trim();
+    let segments = lpm_common::split_override_selector_segments(selector);
+    let leaf = segments.last()?.trim();
     if leaf.is_empty() {
         return None;
     }
@@ -421,5 +422,29 @@ catalogs:
         assert!(updated.contains("react"));
         assert!(updated.contains("vitest"));
         assert!(!updated.contains("unused"));
+    }
+
+    #[test]
+    fn collect_catalog_references_retains_override_targets_with_gt_comparators() {
+        let pkg: PackageJson = serde_json::from_str(
+            r#"{
+                "name": "app",
+                "overrides": {
+                    "baz>bar@>=1": "catalog:",
+                    "qux@>=1.0.0 <2.0.0>@scope/pkg@~>2.0.0": "catalog:ui",
+                    "solo@>1.0.0": "catalog:"
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut references = CatalogReferences::new();
+        collect_catalog_references(&pkg, &mut references);
+
+        let default = references.get("default").expect("default catalog refs");
+        assert!(default.contains("bar"));
+        assert!(default.contains("solo"));
+        assert!(!default.contains("=1"));
+        let ui = references.get("ui").expect("ui catalog refs");
+        assert!(ui.contains("@scope/pkg"));
     }
 }

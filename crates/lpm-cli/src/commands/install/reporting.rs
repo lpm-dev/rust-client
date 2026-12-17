@@ -708,11 +708,19 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
             ));
             for hit in applied_overrides {
                 let source_ref = hit.source_display();
+                let from_label = hit
+                    .from_version
+                    .as_deref()
+                    .unwrap_or(if hit.to_version == "-" {
+                        "any"
+                    } else {
+                        "unresolved"
+                    });
                 let line = match &hit.via_parent {
                     Some(parent) => crate::install_ui::terminal_line!(
                         "   {} {} → {} (via {}, reached through {})",
                         install_ui::bold(&hit.package),
-                        install_ui::dim(hit.from_version.as_deref().unwrap_or("unresolved")),
+                        install_ui::dim(from_label),
                         install_ui::bold(&hit.to_version),
                         &source_ref,
                         install_ui::bold(parent),
@@ -720,7 +728,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
                     None => crate::install_ui::terminal_line!(
                         "   {} {} → {} (via {})",
                         install_ui::bold(&hit.package),
-                        install_ui::dim(hit.from_version.as_deref().unwrap_or("unresolved")),
+                        install_ui::dim(from_label),
                         install_ui::bold(&hit.to_version),
                         &source_ref,
                     ),

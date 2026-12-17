@@ -5223,6 +5223,7 @@ pub(super) async fn resolve_fused_pass(
     let mut ambient_peer_installs = std::mem::take(&mut state.ambient_peer_installs);
     ambient_peer_installs.sort();
     ambient_peer_installs.dedup();
+    let removed_peers = std::mem::take(&mut state.removed_peers);
     // Same drain semantic as walker arm: best-effort peer conflicts
     // surface as warnings on the install pipeline.
     let mut peer_conflicts = std::mem::take(&mut state.peer_conflicts);
@@ -5254,6 +5255,7 @@ pub(super) async fn resolve_fused_pass(
         root_aliases,
         root_resolutions,
         ambient_peer_installs,
+        removed_peers,
         peer_conflicts,
         stage_timing: StageTiming {
             workspace_union: Default::default(),

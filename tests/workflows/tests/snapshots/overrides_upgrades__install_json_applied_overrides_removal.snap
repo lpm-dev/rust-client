@@ -1,0 +1,14 @@
+---
+source: tests/workflows/tests/overrides_upgrades.rs
+expression: "install_json[\"applied_overrides\"]"
+---
+[
+  {
+    "raw_key": "ghost-dep",
+    "source": "lpm.overrides",
+    "package": "ghost-dep",
+    "from_version": null,
+    "to_version": "-",
+    "via_parent": "parent-pkg"
+  }
+]

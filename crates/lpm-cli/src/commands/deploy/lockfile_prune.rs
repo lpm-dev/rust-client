@@ -92,6 +92,18 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
         .into_iter()
         .filter(|name| pruned.packages.iter().any(|package| &package.name == name))
         .collect();
+    if !source_lockfile.removed_peers.is_empty() {
+        let kept_instances: HashSet<_> = pruned
+            .packages
+            .iter()
+            .filter_map(|package| package.instance_id)
+            .collect();
+        pruned.removed_peers = source_lockfile
+            .removed_peers
+            .into_iter()
+            .filter(|(id, peers)| kept_instances.contains(id) && !peers.is_empty())
+            .collect();
+    }
     let package_count = pruned.packages.len();
     pruned
         .write_all(&output_dir.join(lpm_lockfile::LOCKFILE_NAME))

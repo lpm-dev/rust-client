@@ -57,6 +57,32 @@ pub(super) fn enqueue_child_deps(
                 continue;
             }
 
+            if is_workspace_specifier(range_str) && selected_from_workspace {
+                continue;
+            }
+
+            if state.overrides.has_removals() {
+                let child_name = canonical.as_canonical_cow();
+                if state.overrides.may_match_package(&child_name) {
+                    let parent_name = parent_canonical.as_canonical_cow();
+                    if let Some(entry) = state.overrides.find_unconditional_removal(
+                        &child_name,
+                        Some(&parent_name),
+                        Some(version),
+                    ) {
+                        let hit = OverrideHit::removed(
+                            entry,
+                            child_name.into_owned(),
+                            None,
+                            Some(&parent_name),
+                        )
+                        .with_parent_version(Some(version));
+                        state.overrides.record_hit(hit);
+                        continue;
+                    }
+                }
+            }
+
             // Registry-published packages should
             // never declare `workspace:` deps (npm rejects at publish
             // time), but a malformed cache entry or a future regression
@@ -64,9 +90,6 @@ pub(super) fn enqueue_child_deps(
             // than the generic "invalid range" branch so the diagnosis
             // points at the actual cause.
             if is_workspace_specifier(range_str) {
-                if selected_from_workspace {
-                    continue;
-                }
                 let ver_str = version.to_string();
                 let detail = format!(
                     "invalid range for {local_name}@{range_str}: registry-published packages \
@@ -102,17 +125,83 @@ pub(super) fn enqueue_child_deps(
                     if exotic_kind.is_some()
                         && let Some(entry) = state
                             .overrides
-                            .find_match_optional(&child_name, None, Some(&parent_name))
+                            .find_match_with_parent_version(
+                                &child_name,
+                                None,
+                                Some(&parent_name),
+                                Some(version),
+                            )
                             .cloned()
-                        && let Ok(override_range) =
-                            NpmRange::parse_registry_spec(entry.target.raw())
                     {
-                        state
-                            .rescued_exotic_overrides
-                            .entry(parent_id)
-                            .or_default()
-                            .push((local_name.to_owned(), entry));
-                        override_range
+                        if entry.target.is_remove() {
+                            let hit =
+                                OverrideHit::removed(&entry, child_name, None, Some(&parent_name))
+                                    .with_parent_version(Some(version));
+                            state.overrides.record_hit(hit);
+                            continue;
+                        }
+                        if let Ok(override_range) =
+                            NpmRange::parse_registry_spec(entry.target.raw())
+                        {
+                            state
+                                .rescued_exotic_overrides
+                                .entry(parent_id)
+                                .or_default()
+                                .push((local_name.to_owned(), entry));
+                            override_range
+                        } else if let Some(exotic_kind) =
+                            exotic_kind.filter(|_| state.policy.block_exotic_subdeps())
+                        {
+                            let shown = crate::spec_without_url_secrets(range_str);
+                            if optional {
+                                tracing::warn!(
+                                    "optional exotic {exotic_kind} dependency {local_name}@{shown} \
+                                     from {parent_canonical}@{ver_str} skipped"
+                                );
+                            }
+                            let error =
+                                ResolveError::Resolution(Box::new(ResolutionErrorContext {
+                                    package: child_name,
+                                    requested: shown.into_owned(),
+                                    dependency: local_name.to_owned(),
+                                    required_by: Some(format!("{parent_canonical}@{ver_str}")),
+                                    kind: ResolutionFailureKind::PolicyBlocked,
+                                    reason: format!(
+                                        "exotic {exotic_kind} subdependency blocked by \
+                                     block-exotic-subdeps; override it to a registry version via \
+                                     lpm.overrides"
+                                    ),
+                                    available_versions: None,
+                                    newest_version: None,
+                                    derivation: None,
+                                }));
+                            if optional {
+                                if !dependency.optional {
+                                    state.defer_optional_failure(
+                                        parent_id,
+                                        local_name.to_string(),
+                                        error,
+                                    );
+                                }
+                                continue;
+                            }
+                            return Err(error);
+                        } else {
+                            let shown = crate::spec_without_url_secrets(range_str);
+                            let detail = format!("invalid range for {local_name}@{shown}: {e}");
+                            if optional {
+                                tracing::warn!(
+                                    "optional dependency {local_name}@{shown} from \
+                                     {parent_canonical}@{ver_str} is invalid: {e}"
+                                );
+                                continue;
+                            }
+                            return Err(ResolveError::DependencyFetch {
+                                package: parent_canonical.to_string(),
+                                version: ver_str,
+                                detail,
+                            });
+                        }
                     } else if let Some(exotic_kind) =
                         exotic_kind.filter(|_| state.policy.block_exotic_subdeps())
                     {
@@ -197,14 +286,46 @@ pub(super) fn enqueue_child_deps(
             let peer_name = peer.name;
             let peer_range_str = peer.range;
 
+            if is_workspace_specifier(peer_range_str) && selected_from_workspace {
+                continue;
+            }
+
+            // Alias-aware canonical lookup. Mirrors the regular-deps
+            // loop: a `"peer-local": "npm:target@range"` declaration
+            // (rare on peers, but legal) keys the requirement on
+            // `target` so the resolver consults the correct manifest.
+            let canonical = effective_peer_canonical_key(&peer);
+            if state.overrides.has_removals() {
+                let peer_canonical_name = canonical.as_canonical_cow();
+                if state.overrides.may_match_package(&peer_canonical_name) {
+                    let parent_name = parent_canonical.as_canonical_cow();
+                    if let Some(entry) = state.overrides.find_unconditional_removal(
+                        &peer_canonical_name,
+                        Some(&parent_name),
+                        Some(version),
+                    ) {
+                        let hit = OverrideHit::removed(
+                            entry,
+                            peer_canonical_name.into_owned(),
+                            None,
+                            Some(&parent_name),
+                        )
+                        .with_parent_version(Some(version));
+                        state.overrides.record_hit(hit);
+                        state.removed_peers.insert((
+                            lpm_common::ResolutionNodeId::new(parent_id),
+                            peer_name.to_owned(),
+                        ));
+                        continue;
+                    }
+                }
+            }
+
             // `workspace:` peers from a registry-published package
             // shouldn't exist (npm rejects them at publish time).
             // Skip with a specific log rather than letting
             // `NpmRange::parse` emit an opaque error.
             if is_workspace_specifier(peer_range_str) {
-                if selected_from_workspace {
-                    continue;
-                }
                 let ver_str = version.to_string();
                 tracing::warn!(
                     "ignoring `workspace:` peer dep '{}' from {}@{} → {} \
@@ -226,12 +347,6 @@ pub(super) fn enqueue_child_deps(
                     ),
                 });
             }
-
-            // Alias-aware canonical lookup. Mirrors the regular-deps
-            // loop: a `"peer-local": "npm:target@range"` declaration
-            // (rare on peers, but legal) keys the requirement on
-            // `target` so the resolver consults the correct manifest.
-            let canonical = effective_peer_canonical_key(&peer);
 
             let range = match NpmRange::parse_registry_spec(peer_range_str) {
                 Ok(r) => r,

@@ -2674,6 +2674,65 @@ pub(super) fn propagate_fetch_error(
     err: &ResolveError,
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
+    if matches!(err, ResolveError::PackageNotFound { .. }) && state.overrides.has_removals() {
+        let canonical = edge.canonical.as_canonical_cow();
+        if edge.parent != 0 {
+            let parent = state.nodes[edge.parent as usize]
+                .canonical
+                .as_canonical_cow();
+            let parent_version = &state.nodes[edge.parent as usize].version;
+            if let Some(entry) = state.overrides.find_match_with_parent_version(
+                &canonical,
+                None,
+                Some(&parent),
+                Some(parent_version),
+            ) && entry.target.is_remove()
+            {
+                let hit = OverrideHit::removed(entry, canonical.into_owned(), None, Some(&parent))
+                    .with_parent_version(Some(parent_version));
+                state.overrides.record_hit(hit);
+                return Ok(());
+            }
+        } else if let Some(parents) = state.promoted_source_parents.get(&edge.local_name)
+            && let Some((entry, hit_parent)) =
+                super::edge::match_promoted_override(&state.overrides, &canonical, None, parents)
+            && entry.target.is_remove()
+        {
+            if parents.is_empty() {
+                let hit = OverrideHit::removed(entry, canonical.into_owned(), None, hit_parent);
+                state.overrides.record_hit(hit);
+            } else {
+                for (p_name, p_ver) in parents {
+                    if let Some(p_entry) = state.overrides.find_match_with_parent_version(
+                        &canonical,
+                        None,
+                        Some(p_name.as_str()),
+                        p_ver.as_ref(),
+                    ) && p_entry.target.is_remove()
+                    {
+                        let hit = OverrideHit::removed(
+                            p_entry,
+                            canonical.as_ref().to_owned(),
+                            None,
+                            Some(p_name.as_str()),
+                        )
+                        .with_parent_version(p_ver.as_ref());
+                        state.overrides.record_hit(hit);
+                    }
+                }
+            }
+            return Ok(());
+        } else if state.undeclared_root_names.contains(&edge.local_name)
+            && let Some(entry) = state
+                .overrides
+                .find_match_with_parent_version(&canonical, None, None, None)
+            && entry.target.is_remove()
+        {
+            let hit = OverrideHit::removed(entry, canonical.into_owned(), None, None);
+            state.overrides.record_hit(hit);
+            return Ok(());
+        }
+    }
     if super::edge::edge_is_optional_in_context(edge, state) {
         tracing::debug!(
             "optional dep {} fetch failed; skipping: {err}",

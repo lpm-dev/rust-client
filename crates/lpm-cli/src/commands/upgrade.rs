@@ -211,13 +211,83 @@ pub async fn run(
         .map(|config| config.patched_dependencies.clone())
         .unwrap_or_default();
     let empty_overrides = HashMap::new();
-    let overrides = lpm_resolver::OverrideSet::parse(
+    let discovered_workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten();
+    let is_root_manifest = discovered_workspace
+        .as_ref()
+        .is_none_or(|ws| ws.root == project_dir);
+    let workspace_root_pkg = discovered_workspace.as_ref().map(|ws| &ws.root_package);
+    let root_manifest = if is_root_manifest {
+        &package_json
+    } else {
+        workspace_root_pkg.unwrap_or(&package_json)
+    };
+    let override_catalogs = workspace_root_pkg.map_or(&package_json.catalogs, |ws| &ws.catalogs);
+    let merge_override_source = |pkg_map: &HashMap<String, String>,
+                                 root_map: Option<&HashMap<String, String>>|
+     -> HashMap<String, String> {
+        let mut merged = root_map.cloned().unwrap_or_default();
+        merged.extend(pkg_map.iter().map(|(k, v)| (k.clone(), v.clone())));
+        merged
+    };
+    let raw_lpm_overrides = merge_override_source(
         package_json
             .lpm
             .as_ref()
             .map_or(&empty_overrides, |config| &config.overrides),
+        workspace_root_pkg
+            .and_then(|root| root.lpm.as_ref())
+            .map(|lpm| &lpm.overrides),
+    );
+    let raw_npm_overrides = merge_override_source(
         &package_json.overrides,
+        workspace_root_pkg.map(|root| &root.overrides),
+    );
+    let raw_resolutions = merge_override_source(
         &package_json.resolutions,
+        workspace_root_pkg.map(|root| &root.resolutions),
+    );
+    let mut root_ref_overrides: HashMap<(lpm_resolver::OverrideSource, String), String> =
+        HashMap::new();
+    if is_root_manifest {
+        for (source, map) in [
+            (
+                lpm_resolver::OverrideSource::LpmOverrides,
+                &raw_lpm_overrides,
+            ),
+            (lpm_resolver::OverrideSource::Overrides, &raw_npm_overrides),
+            (lpm_resolver::OverrideSource::Resolutions, &raw_resolutions),
+        ] {
+            for (raw_key, raw_target) in map {
+                if let Some(ref_name) = raw_target.trim().strip_prefix('$')
+                    && !ref_name.is_empty()
+                    && !ref_name.starts_with('$')
+                {
+                    root_ref_overrides.insert((source, raw_key.clone()), ref_name.to_string());
+                }
+            }
+        }
+    }
+    let expanded_lpm_overrides = crate::commands::install::expand_override_map_references(
+        &raw_lpm_overrides,
+        root_manifest,
+        override_catalogs,
+    )?;
+    let expanded_overrides = crate::commands::install::expand_override_map_references(
+        &raw_npm_overrides,
+        root_manifest,
+        override_catalogs,
+    )?;
+    let expanded_resolutions = crate::commands::install::expand_override_map_references(
+        &raw_resolutions,
+        root_manifest,
+        override_catalogs,
+    )?;
+    let overrides = lpm_resolver::OverrideSet::parse(
+        expanded_lpm_overrides.as_ref(),
+        expanded_overrides.as_ref(),
+        expanded_resolutions.as_ref(),
     )
     .map_err(|error| {
         LpmError::PackageJson(format!("failed to parse package overrides: {error}"))
@@ -474,6 +544,7 @@ pub async fn run(
                     &roots,
                     &patched_deps,
                     &overrides,
+                    &root_ref_overrides,
                 ) {
                     Ok(planned) => candidates.extend(planned),
                     Err(error) => fetch_failures.push(UpgradeStatusFailure {
@@ -1054,6 +1125,7 @@ fn plan_upgrade_dependency(
     roots: &LockfileRootIndex<'_>,
     patched_dependencies: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
     overrides: &lpm_resolver::OverrideSet,
+    root_ref_overrides: &HashMap<(lpm_resolver::OverrideSource, String), String>,
 ) -> Result<Vec<EnrichedCandidate>, LpmError> {
     let latest = &allowed_versions.latest;
     if !is_valid_version_string(latest) {
@@ -1081,9 +1153,10 @@ fn plan_upgrade_dependency(
                     metadata.name
                 ))
             })?;
-        if overrides
-            .find_match(&dependency.lookup_name, &natural_version, None)
-            .is_some()
+        if let Some(entry) = overrides.find_match(&dependency.lookup_name, &natural_version, None)
+            && root_ref_overrides
+                .get(&(entry.source, entry.raw_key.clone()))
+                .is_none_or(|ref_name| ref_name != &dependency.name)
         {
             return Ok(None);
         }

@@ -93,6 +93,13 @@ impl NpmRange {
         }
     }
 
+    /// Whether this range fell back to `node_semver::Range` instead of the
+    /// zero-allocation fast path.
+    #[inline]
+    pub fn is_fallback(&self) -> bool {
+        self.parsed.is_fallback()
+    }
+
     /// Check if a version satisfies this range.
     #[inline]
     pub fn satisfies(&self, version: &NpmVersion) -> bool {

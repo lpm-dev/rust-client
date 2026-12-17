@@ -775,6 +775,7 @@ fn prune_lockfile_with_state(
         lockfile.root_aliases.clear();
         lockfile.root_resolutions.clear();
         lockfile.ambient_peer_installs.clear();
+        lockfile.removed_peers.clear();
         workspace_lockfile::write(project_dir, lockfile)
             .map_err(|e| LpmError::Lockfile(e.to_string()))?;
         return Ok(LockfilePruneReport {
@@ -871,6 +872,16 @@ fn prune_lockfile_with_state(
                     .is_none_or(|reachable| reachable.contains(&instance_id))
             })
     });
+    if !lockfile.removed_peers.is_empty() {
+        let kept_instances: HashSet<_> = lockfile
+            .packages
+            .iter()
+            .filter_map(|package| package.instance_id)
+            .collect();
+        lockfile
+            .removed_peers
+            .retain(|instance_id, _| kept_instances.contains(instance_id));
+    }
 
     workspace_lockfile::write(project_dir, lockfile)
         .map_err(|e| LpmError::Lockfile(e.to_string()))?;

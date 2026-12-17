@@ -150,6 +150,8 @@ impl LpmDependencyProvider {
                     &forced,
                     parent_name.as_deref(),
                 ) {
+                    let hit =
+                        hit.with_parent_version((!parent.is_root()).then_some(parent_version));
                     self.override_edges.lock().insert(
                         (
                             parent.clone(),
@@ -724,6 +726,8 @@ impl DependencyProvider for LpmDependencyProvider {
                             &forced,
                             parent_name.as_deref(),
                         ) {
+                            let hit =
+                                hit.with_parent_version((!package.is_root()).then_some(version));
                             self.override_edges.lock().insert(
                                 (package.clone(), version.clone(), dep_name.clone()),
                                 PendingOverride {

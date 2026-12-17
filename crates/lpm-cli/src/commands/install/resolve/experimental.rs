@@ -767,6 +767,7 @@ pub(in crate::commands::install) async fn run(
             linker_mode,
             compatibility_bin_names,
             v2_event_plan.as_ref().map(|(plan, _)| plan.as_ref()),
+            true,
             &applied_patches,
         )?
     {

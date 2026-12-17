@@ -366,6 +366,7 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
     let mut ambient_peer_installs = std::mem::take(&mut state.ambient_peer_installs);
     ambient_peer_installs.sort();
     ambient_peer_installs.dedup();
+    let removed_peers = std::mem::take(&mut state.removed_peers);
     // Drain peer-conflict reports. Sort by canonical for deterministic
     // install-side warning order. Empty in the common case (no transitive
     // peer-version conflicts).
@@ -397,6 +398,7 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
         root_aliases,
         root_resolutions,
         ambient_peer_installs,
+        removed_peers,
         peer_conflicts,
         stage_timing: StageTiming {
             followup_rpc_ms: snap.metadata_rpc.as_millis() as u64,

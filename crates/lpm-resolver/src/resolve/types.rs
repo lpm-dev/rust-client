@@ -11,6 +11,12 @@ pub struct RootDependencies {
     /// Root dependencies the importer's own manifest doesn't declare, such as
     /// a workspace dependency's registry dependencies resolved beside it.
     pub(crate) undeclared_names: HashSet<String>,
+    /// Registry dependencies promoted from non-registry (`file:`/`git:`/`tarball:`)
+    /// packages, mapped to their immediate source parent `(name, version)` pairs.
+    /// Kept separate from `undeclared_names` so peer resolution semantics stay
+    /// unchanged while `"-"` overrides can remove promoted transitives and match
+    /// parent-scoped selectors like `local-pkg@1>dead`.
+    pub(crate) promoted_source_parents: HashMap<String, Vec<(String, Option<NpmVersion>)>>,
     /// For a workspace union, which importer declared each synthetic root.
     pub(crate) union_declarations: Option<UnionDeclarations>,
 }
@@ -59,6 +65,16 @@ impl RootDependencies {
     /// resolved, but a peer never treats them as the importer's own copy.
     pub fn with_undeclared_names(mut self, undeclared_names: HashSet<String>) -> Self {
         self.undeclared_names = undeclared_names;
+        self
+    }
+
+    /// Registry dependencies promoted from local/source-backed (`file:`, `git:`,
+    /// `tarball:`) packages with their immediate source parent `(name, version)`s.
+    pub fn with_promoted_source_parents(
+        mut self,
+        promoted_source_parents: HashMap<String, Vec<(String, Option<NpmVersion>)>>,
+    ) -> Self {
+        self.promoted_source_parents = promoted_source_parents;
         self
     }
 
@@ -288,6 +304,10 @@ pub struct ResolveResult {
     /// Empty when no peers needed synthesis OR when
     /// `auto_install_peers` was false.
     pub ambient_peer_installs: Vec<String>,
+    /// Peer dependencies explicitly removed by `"-"` overrides, keyed by
+    /// `(consumer resolution_id, local peer_name)`, so `check_unmet_peers`
+    /// suppresses unmet-peer diagnostics for intentionally removed peers.
+    pub removed_peers: std::collections::HashSet<(lpm_common::ResolutionNodeId, String)>,
     /// Best-effort peer-conflict reports. Each entry is one peer
     /// canonical whose required consumer ranges were pairwise-
     /// incompatible: lpm picked the version satisfying the most
