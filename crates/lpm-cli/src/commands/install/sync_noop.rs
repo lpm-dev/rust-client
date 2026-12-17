@@ -794,6 +794,131 @@ fn workspace_sync_noop_state_path(workspace_root: &Path) -> std::path::PathBuf {
         .join(WORKSPACE_SYNC_NOOP_FILENAME)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceFastFreshness {
+    Fresh,
+    Stale,
+    Unavailable,
+}
+
+/// Fast stamp-only workspace freshness check for `verifyDepsBeforeRun`.
+///
+/// Reads `.lpm/workspace-sync-noop.json` once and compares `lpm.lock`,
+/// `pnpm-workspace.yaml`, and either the active target (plus workspace root)
+/// or all targets when `target_dir` is `None` or equals `workspace_root`.
+pub(crate) fn check_workspace_fresh_fast(
+    workspace_root: &Path,
+    target_dir: Option<&Path>,
+) -> WorkspaceFastFreshness {
+    let state_path = workspace_sync_noop_state_path(workspace_root);
+    let raw_state =
+        match lpm_common::read_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES) {
+            Ok(bytes) => bytes,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                return WorkspaceFastFreshness::Unavailable;
+            }
+            Err(_) => return WorkspaceFastFreshness::Stale,
+        };
+    let Ok(state) = serde_json::from_slice::<WorkspaceSyncNoopState>(&raw_state) else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    let store_version = lpm_store::StoreVersion::from_env();
+    let platform = current_platform_key();
+    if state.schema != WORKSPACE_SYNC_NOOP_SCHEMA
+        || state.lockfile_version != lpm_lockfile::LOCKFILE_VERSION
+        || state.bin_shim_format != lpm_linker::BIN_SHIM_FORMAT
+        || state.graph_key_schema != lpm_store::v2::GraphKey::SCHEMA_VERSION
+        || state.install_script_rules != lpm_security::INSTALL_SCRIPT_RULES
+        || state.workspace_link_layout != crate::install_state::WORKSPACE_LINK_LAYOUT
+        || state.store_version != store_version.to_string()
+        || state.platform != platform
+        || state.targets.is_empty()
+    {
+        return WorkspaceFastFreshness::Stale;
+    }
+
+    if crate::install_recovery::pending(workspace_root)
+        || workspace_root
+            .join(lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME)
+            .exists()
+    {
+        return WorkspaceFastFreshness::Stale;
+    }
+
+    let lock_path = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
+    if FileStamp::from_path(&lock_path) != Some(state.lockfile_stamp) {
+        return WorkspaceFastFreshness::Stale;
+    }
+
+    let pnpm_yaml_path = workspace_root.join("pnpm-workspace.yaml");
+    let current_pnpm_yaml = if pnpm_yaml_path.exists() {
+        let Some(stamp) = FileStamp::from_path(&pnpm_yaml_path) else {
+            return WorkspaceFastFreshness::Stale;
+        };
+        Some(stamp)
+    } else {
+        None
+    };
+    if current_pnpm_yaml != state.pnpm_workspace_yaml {
+        return WorkspaceFastFreshness::Stale;
+    }
+
+    let check_target = |target: &WorkspaceSyncNoopTarget| -> bool {
+        let dir = if target.rel_path == "." {
+            workspace_root.to_path_buf()
+        } else {
+            workspace_root.join(&target.rel_path)
+        };
+        FileStamp::from_path(&dir.join("package.json")) == Some(target.pkg_stamp)
+            && !crate::install_recovery::pending(&dir)
+            && (!target.has_node_modules || dir.join("node_modules").is_dir())
+            && (!target.unbuilt_member_bins || lpm_linker::v2::workspace_member_bins_ready(&dir))
+    };
+
+    let check_all =
+        target_dir.is_none_or(|dir| lpm_workspace::is_same_directory(dir, workspace_root));
+
+    if check_all {
+        for dir_stamp in &state.glob_parent_dirs {
+            if DirStamp::from_path(workspace_root, Path::new(&dir_stamp.rel_path)).as_ref()
+                != Some(dir_stamp)
+            {
+                return WorkspaceFastFreshness::Stale;
+            }
+        }
+        for target in &state.targets {
+            if !check_target(target) {
+                return WorkspaceFastFreshness::Stale;
+            }
+        }
+        return WorkspaceFastFreshness::Fresh;
+    }
+
+    let Some(member_dir) = target_dir else {
+        return WorkspaceFastFreshness::Fresh;
+    };
+    let mut matched_member = false;
+    for target in &state.targets {
+        if target.rel_path == "." {
+            if !check_target(target) {
+                return WorkspaceFastFreshness::Stale;
+            }
+            continue;
+        }
+        let dir = workspace_root.join(&target.rel_path);
+        if lpm_workspace::is_same_directory(&dir, member_dir) {
+            matched_member = true;
+            if !check_target(target) {
+                return WorkspaceFastFreshness::Stale;
+            }
+        }
+    }
+    if !matched_member {
+        return WorkspaceFastFreshness::Stale;
+    }
+    WorkspaceFastFreshness::Fresh
+}
+
 pub(super) fn remove_workspace_sync_noop_state(workspace_root: &Path) {
     let path = workspace_sync_noop_state_path(workspace_root);
     if path.exists() {

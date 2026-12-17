@@ -104,6 +104,10 @@ pub(crate) struct RunArgs {
     #[arg(long, requires = "scripts")]
     pub(crate) no_env_check: bool,
 
+    /// Skip checking whether installed dependencies are up to date before running.
+    #[arg(long, requires = "scripts")]
+    pub(crate) no_verify_deps: bool,
+
     /// Re-run on file changes.
     #[arg(long, conflicts_with = "workspace_selection", requires = "scripts")]
     pub(crate) watch: bool,
@@ -122,6 +126,10 @@ pub(crate) struct ExecArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Skip checking whether installed dependencies are up to date before executing.
+    #[arg(long)]
+    pub(crate) no_verify_deps: bool,
 
     /// Project-local binary to execute.
     #[arg(value_parser = super::parsers::parse_local_bin_name)]
@@ -144,6 +152,10 @@ pub(crate) struct RunFileArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Skip checking whether installed dependencies are up to date before executing.
+    #[arg(long)]
+    pub(crate) no_verify_deps: bool,
 
     /// Disable LPM's TypeScript runtime preload and child Node propagation.
     #[arg(long = "plain-node", alias = "no-augment")]

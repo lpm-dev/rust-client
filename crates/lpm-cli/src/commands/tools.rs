@@ -673,6 +673,9 @@ async fn run_tool_binary(
 ) -> Result<ToolOutcome, LpmError> {
     let mut command = Command::new(bin);
     command.args(args).current_dir(cwd);
+    if let Some(marker) = lpm_runner::script::verified_deps_marker() {
+        command.env(lpm_runner::script::LPM_DEPS_VERIFIED_ENV, marker);
+    }
     Ok(process::run(command, stdio, signals).await)
 }
 

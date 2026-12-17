@@ -26,7 +26,7 @@ const GROUP_NETWORK: &str = "Network";
 const GROUP_EXTENSIONS: &str = "Local policy extensions";
 const GROUP_ADDITIONAL: &str = "Additional saved values";
 
-const STATIC_CONFIG_ENTRY_COUNT: usize = 42;
+const STATIC_CONFIG_ENTRY_COUNT: usize = 43;
 const LEGACY_CONFIG_PATHS: &[&str] = &[
     "firewall.npm.policies.static_only_suspicious",
     "noSkills",
@@ -1328,6 +1328,45 @@ fn add_install_entries(
         crate::prefer_offline_config::PREFER_OFFLINE_KEY,
         prefer_offline,
         prefer_offline_source,
+        GROUP_INSTALL,
+    ));
+
+    let project_dir_for_verify = project_toml_path.parent().unwrap_or(Path::new("."));
+    let workspace_root_for_verify = workspace_detected
+        .then(|| workspace_toml_path.parent())
+        .flatten();
+    let (verify_deps, verify_deps_source) =
+        match crate::verify_deps_config::resolve_configured_verify_deps_mode(
+            project_dir_for_verify,
+            Some(package),
+            workspace_root_for_verify,
+            Some(global),
+        )? {
+            Some((mode, crate::verify_deps_config::VerifyDepsSource::Env)) => (
+                mode.as_str(),
+                crate::verify_deps_config::VERIFY_DEPS_BEFORE_RUN_ENV,
+            ),
+            Some((mode, crate::verify_deps_config::VerifyDepsSource::ProjectPackageJson)) => {
+                (mode.as_str(), PACKAGE_JSON_SOURCE)
+            }
+            Some((mode, crate::verify_deps_config::VerifyDepsSource::WorkspacePackageJson)) => {
+                (mode.as_str(), WORKSPACE_PACKAGE_JSON_SOURCE)
+            }
+            Some((mode, crate::verify_deps_config::VerifyDepsSource::PnpmWorkspaceYaml)) => {
+                (mode.as_str(), "pnpm-workspace.yaml")
+            }
+            Some((mode, crate::verify_deps_config::VerifyDepsSource::GlobalConfig)) => {
+                (mode.as_str(), user_source)
+            }
+            None => (
+                crate::verify_deps_config::VerifyDepsMode::Warn.as_str(),
+                DEFAULT_SOURCE,
+            ),
+        };
+    entries.push(EffectiveConfigEntry::new(
+        crate::verify_deps_config::VERIFY_DEPS_BEFORE_RUN_KEY,
+        verify_deps,
+        verify_deps_source,
         GROUP_INSTALL,
     ));
 

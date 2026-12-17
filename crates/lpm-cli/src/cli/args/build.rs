@@ -284,6 +284,9 @@ pub(crate) struct TestArgs {
     /// Exit non-zero if no workspace package matches the filter set.
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
+    /// Skip checking whether installed dependencies are up to date before running tests.
+    #[arg(long)]
+    pub(crate) no_verify_deps: bool,
     /// Limit concurrently running workspace packages.
     #[arg(
         long = "workspace-concurrency",
@@ -332,6 +335,9 @@ pub(crate) struct BenchArgs {
     /// Exit non-zero if no workspace package matches the filter set.
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
+    /// Skip checking whether installed dependencies are up to date before running benchmarks.
+    #[arg(long)]
+    pub(crate) no_verify_deps: bool,
     /// Limit concurrently running workspace packages.
     #[arg(
         long = "workspace-concurrency",
@@ -553,6 +559,10 @@ pub(crate) struct DevArgs {
     /// Skip auto-install even if dependencies are stale.
     #[arg(long)]
     pub(crate) no_install: bool,
+
+    /// Skip checking whether installed dependencies are up to date before starting dev.
+    #[arg(long)]
+    pub(crate) no_verify_deps: bool,
 
     /// Disable tunnel even if configured in lpm.json.
     #[arg(long)]

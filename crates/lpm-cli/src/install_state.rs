@@ -1153,22 +1153,33 @@ pub fn check_install_state_with_content(project_dir: &Path, pkg_content: &str) -
     let cfg = crate::commands::config::GlobalConfig::empty();
     #[cfg(not(test))]
     let cfg = crate::commands::config::GlobalConfig::load();
+    check_install_state_with_content_and_config(project_dir, pkg_content, &cfg)
+}
+
+/// Same semantics as [`check_install_state_with_content`] while reusing a
+/// caller-loaded [`crate::commands::config::GlobalConfig`] to avoid reading
+/// `~/.lpm/config.toml` twice on hot paths.
+pub(crate) fn check_install_state_with_content_and_config(
+    project_dir: &Path,
+    pkg_content: &str,
+    cfg: &crate::commands::config::GlobalConfig,
+) -> InstallState {
     let linker_mode = match crate::linker_config::resolve_effective_linker_from_bytes(
         None,
         pkg_content,
-        &cfg,
+        cfg,
         project_dir,
     ) {
         Ok(mode) => mode,
         Err(_) => return invalid_linker_state(project_dir, pkg_content),
     };
     let object_integrity_policy =
-        match crate::commands::config::resolve_object_integrity_policy(&cfg) {
+        match crate::commands::config::resolve_object_integrity_policy(cfg) {
             Ok(policy) => policy,
             Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),
         };
     let security_analysis_policy =
-        match crate::source_analysis_config::read_install_time_source_analysis(&cfg) {
+        match crate::source_analysis_config::read_install_time_source_analysis(cfg) {
             Ok(true) => SecurityAnalysisPolicy::Enabled,
             Ok(false) => SecurityAnalysisPolicy::Disabled,
             Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),

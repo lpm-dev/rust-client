@@ -54,6 +54,7 @@ pub fn try_run_multi_sync(
     continue_on_error: bool,
     stream: bool,
     no_cache: bool,
+    no_verify_deps: bool,
     json_output: bool,
     on_commit: impl FnOnce() -> Result<(), LpmError>,
 ) -> Result<Option<()>, LpmError> {
@@ -62,6 +63,17 @@ pub fn try_run_multi_sync(
         return list_scripts(project_dir, json_output).map(Some);
     }
     reject_direct_hidden_scripts(scripts)?;
+    if matches!(
+        crate::verify_deps::verify_deps_sync(
+            crate::verify_deps_config::VerifyDepsCommand::Run,
+            project_dir,
+            no_verify_deps,
+            None,
+        )?,
+        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+    ) {
+        return Ok(None);
+    }
     let plan = prepare_single_package_task_plan(project_dir, scripts)?;
     // Remote task cache requires an authenticated SessionManager and async
     // background-upload drain (`finish_background_work`); fall back before
@@ -531,16 +543,25 @@ pub fn try_run_external_shortcut_sync(
     };
     let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
 
-    let package = {
+    let (pkg_content, package) = {
         let pkg_json_path = project_dir.join("package.json");
-        if pkg_json_path.exists() {
-            Some(
-                lpm_workspace::read_package_json(&pkg_json_path).map_err(|e| {
-                    LpmError::PackageJson(format!("failed to read package.json: {e}"))
-                })?,
-            )
-        } else {
-            None
+        match lpm_common::read_text_file_capped(
+            &pkg_json_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) {
+            Ok(content) => {
+                let parsed = serde_json::from_str::<lpm_workspace::PackageJson>(
+                    lpm_common::strip_utf8_bom_str(&content),
+                )
+                .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
+                (Some(content), Some(parsed))
+            }
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => (None, None),
+            Err(e) => {
+                return Err(LpmError::PackageJson(format!(
+                    "failed to read package.json: {e}"
+                )));
+            }
         }
     };
     let in_pkg_scripts = package
@@ -554,6 +575,17 @@ pub fn try_run_external_shortcut_sync(
 
     if in_pkg_scripts || in_lpm_tasks {
         if crate::commands::remote_cache::remote_cache_requested(lpm_config.as_ref()) {
+            return Ok(None);
+        }
+        if matches!(
+            crate::verify_deps::verify_deps_sync(
+                crate::verify_deps_config::VerifyDepsCommand::Run,
+                project_dir,
+                false,
+                pkg_content.as_deref(),
+            )?,
+            crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+        ) {
             return Ok(None);
         }
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
@@ -585,6 +617,18 @@ pub fn try_run_external_shortcut_sync(
 
     if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
         return Err(missing_external_shortcut_error(command_name));
+    }
+
+    if matches!(
+        crate::verify_deps::verify_deps_sync(
+            crate::verify_deps_config::VerifyDepsCommand::Exec,
+            project_dir,
+            false,
+            pkg_content.as_deref(),
+        )?,
+        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+    ) {
+        return Ok(None);
     }
 
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
@@ -626,6 +670,15 @@ pub async fn run_external_shortcut(
     let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
 
     if script_or_task_exists(project_dir, command_name)? {
+        crate::verify_deps::verify_deps_async(
+            client,
+            crate::verify_deps_config::VerifyDepsCommand::Run,
+            project_dir,
+            false,
+            false,
+            json_output,
+        )
+        .await?;
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
         return run_multi(
             project_dir,
@@ -646,6 +699,16 @@ pub async fn run_external_shortcut(
     if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
         return Err(missing_external_shortcut_error(command_name));
     }
+
+    crate::verify_deps::verify_deps_async(
+        client,
+        crate::verify_deps_config::VerifyDepsCommand::Exec,
+        project_dir,
+        false,
+        false,
+        json_output,
+    )
+    .await?;
 
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     let bin_hint = prepare_runtime(project_dir, json_output).await?;

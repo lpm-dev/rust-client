@@ -517,6 +517,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 args.continue_on_error,
                 args.stream,
                 args.no_cache,
+                args.no_verify_deps,
                 cli.json,
                 || {
                     lpm_runner::script::set_skip_env_validation(args.no_env_check);
@@ -547,6 +548,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 &args.args,
                 args.env.as_deref(),
                 args.no_env_check,
+                args.no_verify_deps,
                 cli.json,
             ) {
                 Ok(Some(())) => Some(Ok(())),
@@ -2533,6 +2535,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 test_pattern,
                 no_cache,
                 no_env_check,
+                no_verify_deps,
                 watch,
                 args,
             } = *args;
@@ -2546,6 +2549,17 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 project_root_for(&invocation_dir, cli.json)
             };
+            if !scripts.is_empty() {
+                crate::verify_deps::verify_deps_async(
+                    &client,
+                    crate::verify_deps_config::VerifyDepsCommand::Run,
+                    &cwd,
+                    workspace_mode,
+                    no_verify_deps,
+                    cli.json,
+                )
+                .await?;
+            }
             if !workspace_mode {
                 commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             }
@@ -2618,10 +2632,20 @@ async fn async_main(cli: Cli) -> Result<()> {
             let network_args::ExecArgs {
                 env,
                 no_env_check,
+                no_verify_deps,
                 command,
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            crate::verify_deps::verify_deps_async(
+                &client,
+                crate::verify_deps_config::VerifyDepsCommand::Exec,
+                &cwd,
+                false,
+                no_verify_deps,
+                cli.json,
+            )
+            .await?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             commands::run::exec(&cwd, &command, &args, env.as_deref(), no_env_check).await
         }
@@ -2630,12 +2654,22 @@ async fn async_main(cli: Cli) -> Result<()> {
                 env,
                 file,
                 no_env_check,
+                no_verify_deps,
                 plain_node,
                 watch,
                 args,
             } = args;
             lpm_runner::script::set_skip_env_validation(no_env_check);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            crate::verify_deps::verify_deps_async(
+                &client,
+                crate::verify_deps_config::VerifyDepsCommand::Run,
+                &cwd,
+                false,
+                no_verify_deps,
+                cli.json,
+            )
+            .await?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             if watch {
                 commands::run::run_file_watch(
@@ -3110,11 +3144,22 @@ async fn async_main(cli: Cli) -> Result<()> {
                 changed_files_ignore_pattern,
                 test_pattern,
                 fail_if_no_match,
+                no_verify_deps,
                 workspace_concurrency,
                 args,
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let project_dir = lpm_workspace::find_project_root(&cwd).unwrap_or(cwd);
+            let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
+            crate::verify_deps::verify_deps_async(
+                &client,
+                crate::verify_deps_config::VerifyDepsCommand::Test,
+                &project_dir,
+                workspace_mode,
+                no_verify_deps,
+                cli.json,
+            )
+            .await?;
             tool_pin_validation::warn_unsupported_tool_pins_once(&project_dir);
             commands::tools::dispatch_test_or_bench(
                 &project_dir,
@@ -3143,11 +3188,22 @@ async fn async_main(cli: Cli) -> Result<()> {
                 changed_files_ignore_pattern,
                 test_pattern,
                 fail_if_no_match,
+                no_verify_deps,
                 workspace_concurrency,
                 args,
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let project_dir = lpm_workspace::find_project_root(&cwd).unwrap_or(cwd);
+            let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
+            crate::verify_deps::verify_deps_async(
+                &client,
+                crate::verify_deps_config::VerifyDepsCommand::Bench,
+                &project_dir,
+                workspace_mode,
+                no_verify_deps,
+                cli.json,
+            )
+            .await?;
             tool_pin_validation::warn_unsupported_tool_pins_once(&project_dir);
             commands::tools::dispatch_test_or_bench(
                 &project_dir,
@@ -3442,6 +3498,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 env,
                 no_open,
                 no_install,
+                no_verify_deps,
                 no_tunnel,
                 no_https,
                 no_env_check,
@@ -3529,7 +3586,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                 &args,
                 env.as_deref(),
                 no_open,
-                no_install,
+                commands::dev::DevDepsCheckFlags {
+                    no_install,
+                    no_verify_deps,
+                },
                 quiet,
                 dashboard && !no_dashboard,
                 lpm_config,

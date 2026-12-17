@@ -100,6 +100,8 @@ mod update_check;
 pub mod upgrade_engine;
 mod user_service;
 mod vercel;
+mod verify_deps;
+mod verify_deps_config;
 pub mod version_diff;
 mod workspace_concurrency_config;
 mod workspace_discovery_cache;

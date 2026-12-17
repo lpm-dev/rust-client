@@ -5,7 +5,7 @@ expression: snapshot
 {
   "success": true,
   "action": "list",
-  "count": 43,
+  "count": 44,
   "entries": [
     {
       "key": "save-prefix",
@@ -244,6 +244,12 @@ expression: snapshot
     {
       "key": "prefer-offline",
       "value": false,
+      "source": "built-in default",
+      "group": "Installation"
+    },
+    {
+      "key": "verify-deps-before-run",
+      "value": "warn",
       "source": "built-in default",
       "group": "Installation"
     },

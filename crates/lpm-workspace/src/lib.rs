@@ -44,9 +44,9 @@ pub use discovery::{
     find_project_config_root, find_project_root, find_workspace_location, find_workspace_root,
     find_workspace_root_from_open_project, find_workspace_root_package, is_project_config_root,
     is_same_directory, lpm_home_at_project_state,
-    merge_standalone_pnpm_workspace_package_extensions, read_publish_projection_from_open_root,
-    read_workspace_root_package, workspace_declares_member, workspace_discovery_watch_dirs,
-    workspace_manifest_paths_from_open_root,
+    merge_standalone_pnpm_workspace_package_extensions, read_pnpm_workspace_verify_deps_before_run,
+    read_publish_projection_from_open_root, read_workspace_root_package, workspace_declares_member,
+    workspace_discovery_watch_dirs, workspace_manifest_paths_from_open_root,
 };
 pub use error::WorkspaceError;
 pub use package_extensions::{

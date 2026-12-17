@@ -36,6 +36,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static SKIP_ENV_VALIDATION: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const LPM_SCRIPT_CHILD_ENV: &str = "LPM_SCRIPT_CHILD";
+pub const LPM_DEPS_VERIFIED_ENV: &str = "LPM_DEPS_VERIFIED";
+
+static VERIFIED_DEPS_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_verified_deps_marker(marker: String) {
+    if let Ok(mut guard) = VERIFIED_DEPS_MARKER.lock() {
+        *guard = Some(marker);
+    }
+}
+
+pub fn clear_verified_deps_marker() {
+    if let Ok(mut guard) = VERIFIED_DEPS_MARKER.lock() {
+        *guard = None;
+    }
+}
+
+pub fn verified_deps_marker() -> Option<String> {
+    VERIFIED_DEPS_MARKER
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
 
 /// Set the global flag to skip env schema validation.
 ///
@@ -56,8 +78,15 @@ pub fn hidden_script_direct_invocation_allowed() -> bool {
     std::env::var_os(LPM_SCRIPT_CHILD_ENV).is_some()
 }
 
+fn mark_verified_deps_env(env_vars: &mut dotenv::ChildEnv) {
+    if let Some(marker) = verified_deps_marker() {
+        env_vars.insert_runtime(LPM_DEPS_VERIFIED_ENV.to_string(), marker);
+    }
+}
+
 fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
     env_vars.insert_runtime(LPM_SCRIPT_CHILD_ENV.to_string(), "1".to_string());
+    mark_verified_deps_env(env_vars);
 }
 
 /// Append `arg` to `command` in single quotes, so `sh -c` takes it as data.
@@ -2542,6 +2571,7 @@ fn build_configured_local_bin_command(
         lpm_common::secret_mask::activate_for_session,
     );
     let mut env_vars = layers.take_child_env()?;
+    mark_verified_deps_env(&mut env_vars);
     let validator = config
         .as_ref()
         .filter(|_| !no_env_check)
