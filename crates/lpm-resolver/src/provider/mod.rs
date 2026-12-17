@@ -20,12 +20,12 @@ mod types;
 mod tests;
 
 pub(crate) use error::ProviderError;
-pub(crate) use manifest_core::ManifestProjection;
 pub use manifest_core::{
     CachedDistInfo, CachedPackageInfo, ManifestDependency, ManifestDependencyIter,
     ManifestDependencyRef, ManifestPeerDependency, ManifestPeerDependencyIter,
     ManifestPeerDependencyRef, ManifestVersion, PlatformMeta,
 };
+pub(crate) use manifest_core::{ManifestCore, ManifestProjection};
 #[allow(unused_imports)]
 pub(crate) use parse::is_valid_dep_name;
 #[cfg(any(test, feature = "bench-internals"))]

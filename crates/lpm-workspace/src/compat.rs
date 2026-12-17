@@ -590,12 +590,21 @@ fn detect_pnpm_package_extensions_drift(pkg: &PackageJson) -> Option<ManifestCom
         return None;
     }
 
-    let lpm_parsed = pkg
-        .lpm
-        .as_ref()
-        .and_then(|lpm| lpm.package_extensions.as_ref())
-        .and_then(|val| crate::package_extensions::parse_package_extensions(Some(val)).ok())
-        .unwrap_or_default();
+    let lpm_parsed = {
+        let yaml_parsed = pkg
+            .lpm
+            .as_ref()
+            .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref())
+            .and_then(|val| crate::package_extensions::parse_package_extensions(Some(val)).ok())
+            .unwrap_or_default();
+        let json_parsed = pkg
+            .lpm
+            .as_ref()
+            .and_then(|lpm| lpm.package_extensions.as_ref())
+            .and_then(|val| crate::package_extensions::parse_package_extensions(Some(val)).ok())
+            .unwrap_or_default();
+        crate::package_extensions::merge_package_extensions(&yaml_parsed, &json_parsed)
+    };
 
     let mut entries = Vec::new();
     for (selector, raw_spec) in pnpm_map {
@@ -1364,5 +1373,57 @@ mod tests {
                 "GHSA-scoped-only-2222".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn pnpm_package_extensions_drift_reports_uncovered_divergent_wrong_shape_and_unparseable() {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(
+            dir.path(),
+            r#"{
+                "name": "my-app",
+                "pnpm": {
+                    "packageExtensions": {
+                        "covered-pkg": { "dependencies": { "a": "^1.0.0" } },
+                        "missing-pkg": { "dependencies": { "b": "^1.0.0" } },
+                        "divergent-pkg": { "dependencies": { "c": "^1.0.0" } },
+                        "bad-pkg": { "dependencies": null }
+                    }
+                },
+                "lpm": {
+                    "packageExtensions": {
+                        "covered-pkg": { "dependencies": { "a": "^1.0.0" } },
+                        "divergent-pkg": { "dependencies": { "c": "^2.0.0" } }
+                    }
+                }
+            }"#,
+        );
+        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
+        let issues = pkg.manifest_compat_issues();
+        let drift = issue_with_code(&issues, "pnpm_package_extensions_drift")
+            .expect("uncovered, divergent, and invalid pnpm.packageExtensions must warn");
+        assert_eq!(
+            drift.entries,
+            vec![
+                "bad-pkg".to_string(),
+                "divergent-pkg".to_string(),
+                "missing-pkg".to_string(),
+            ]
+        );
+
+        create_package_json(
+            dir.path(),
+            r#"{
+                "name": "my-app",
+                "pnpm": {
+                    "packageExtensions": ["not-an-object"]
+                }
+            }"#,
+        );
+        let wrong_shape = read_package_json(&dir.path().join("package.json")).unwrap();
+        let issues = wrong_shape.manifest_compat_issues();
+        let drift = issue_with_code(&issues, "pnpm_package_extensions_drift")
+            .expect("non-object pnpm.packageExtensions must warn");
+        assert_eq!(drift.entries, vec!["<wrong-shape>".to_string()]);
     }
 }

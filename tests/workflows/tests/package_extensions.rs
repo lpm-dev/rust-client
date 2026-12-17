@@ -526,3 +526,362 @@ async fn pnpm_workspace_yaml_package_extensions_and_migrate_translation_work() {
         serde_json::json!("^1.0.0")
     );
 }
+
+#[tokio::test]
+async fn package_extensions_strict_peer_replay_succeeds_offline_after_clean_node_modules() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "widget-pkg",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "react": "^18.0.0"
+            }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ext-strict-replay",
+            "version": "1.0.0",
+            "dependencies": {
+                "widget-pkg": "^1.0.0"
+            },
+            "lpm": {
+                "autoInstallPeers": false,
+                "strictPeerDependencies": true,
+                "packageExtensions": {
+                    "widget-pkg": {
+                        "peerDependenciesMeta": {
+                            "react": { "optional": true }
+                        }
+                    }
+                }
+            }
+        }"#,
+    );
+
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("initial install");
+    assert!(
+        first.status.success(),
+        "initial install failed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    // Wipe node_modules and replay strictly offline + frozen from lockfile.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let replay = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--offline", "--frozen-lockfile"])
+        .output()
+        .expect("offline replay");
+    let replay_stderr = String::from_utf8_lossy(&replay.stderr);
+    assert!(
+        replay.status.success(),
+        "offline frozen replay with strictPeerDependencies must honor packageExtensions peerDependenciesMeta:\n{replay_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn removing_all_package_extensions_while_adding_another_dep_drops_injected_dep() {
+    let mock = MockRegistry::start().await;
+    for name in ["consumer-pkg", "helper-pkg", "unrelated-pkg"] {
+        mock.with_manifest_package(serde_json::json!({ "name": name, "version": "1.0.0" }), &[])
+            .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ext-remove-incremental",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            },
+            "lpm": {
+                "packageExtensions": {
+                    "consumer-pkg": {
+                        "dependencies": {
+                            "helper-pkg": "^1.0.0"
+                        }
+                    }
+                }
+            }
+        }"#,
+    );
+
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("first install");
+    assert!(
+        first.status.success(),
+        "first install failed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_lock = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(first_lock.contains("name = \"helper-pkg\""));
+
+    // Remove all packageExtensions while adding an unrelated dependency (triggers incremental path).
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "ext-remove-incremental",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0",
+                "unrelated-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    let second = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("second install");
+    assert!(
+        second.status.success(),
+        "second install failed:\n{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_lock = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        !second_lock.contains("name = \"helper-pkg\""),
+        "removing packageExtensions must drop previously injected helper-pkg from lpm.lock:\n{second_lock}"
+    );
+    assert!(
+        !second_lock.contains("package-extensions-fingerprint"),
+        "removing packageExtensions must clear package-extensions-fingerprint:\n{second_lock}"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_unused_catalogs_preserves_catalog_referenced_only_by_yaml_package_extensions() {
+    let mock = MockRegistry::start().await;
+    for name in ["consumer-pkg", "helper-pkg"] {
+        mock.with_manifest_package(serde_json::json!({ "name": name, "version": "1.0.0" }), &[])
+            .await;
+    }
+
+    let ws = TempProject::empty(
+        r#"{
+            "name": "yaml-catalog-cleanup-ws",
+            "private": true,
+            "lpm": {
+                "cleanupUnusedCatalogs": true
+            }
+        }"#,
+    );
+    ws.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - 'packages/*'\ncatalog:\n  helper-pkg: '^1.0.0'\npackageExtensions:\n  consumer-pkg:\n    dependencies:\n      helper-pkg: 'catalog:'\n",
+    );
+    ws.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+
+    let first = lpm_with_registry(&ws, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("first workspace install");
+    assert!(
+        first.status.success(),
+        "first install failed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let yaml_after = std::fs::read_to_string(ws.path().join("pnpm-workspace.yaml")).unwrap();
+    assert!(
+        yaml_after.contains("helper-pkg: '^1.0.0'")
+            || yaml_after.contains("helper-pkg: \"^1.0.0\"")
+            || yaml_after.contains("helper-pkg: ^1.0.0"),
+        "cleanupUnusedCatalogs must not prune catalog entry referenced by YAML packageExtensions:\n{yaml_after}"
+    );
+
+    let second = lpm_with_registry(&ws, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--force"])
+        .output()
+        .expect("second workspace install");
+    assert!(
+        second.status.success(),
+        "second install must still resolve catalog entry:\n{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+}
+
+#[tokio::test]
+async fn standalone_project_honors_pnpm_workspace_yaml_package_extensions_and_rejects_malformed_yaml()
+ {
+    let mock = MockRegistry::start().await;
+    for name in ["consumer-pkg", "helper-pkg"] {
+        mock.with_manifest_package(serde_json::json!({ "name": name, "version": "1.0.0" }), &[])
+            .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "standalone-yaml-ext",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packageExtensions:\n  consumer-pkg:\n    dependencies:\n      helper-pkg: '^1.0.0'\n",
+    );
+
+    let ok_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("standalone install with pnpm-workspace.yaml");
+    assert!(
+        ok_out.status.success(),
+        "standalone install must honor pnpm-workspace.yaml packageExtensions:\n{}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let lockfile = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(lockfile.contains("name = \"helper-pkg\""));
+
+    // Malformed YAML packageExtensions must fail closed even when package.json also sets valid extensions.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "standalone-yaml-ext",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            },
+            "lpm": {
+                "packageExtensions": {
+                    "consumer-pkg": {
+                        "dependencies": { "helper-pkg": "^1.0.0" }
+                    }
+                }
+            }
+        }"#,
+    );
+    project.write_file("pnpm-workspace.yaml", "packageExtensions:\n  - bad\n");
+
+    let bad_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("standalone install with malformed yaml");
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        !bad_out.status.success(),
+        "malformed YAML packageExtensions must fail closed even when package.json has valid lpm.packageExtensions"
+    );
+    assert!(
+        bad_stderr.contains("pnpm-workspace.yaml"),
+        "error should name pnpm-workspace.yaml, got:\n{bad_stderr}"
+    );
+}
+
+#[test]
+fn package_extensions_json_contracts_for_migrate_and_doctor_drift() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "json-contract-ext",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            },
+            "pnpm": {
+                "packageExtensions": {
+                    "consumer-pkg@^1.0.0": {
+                        "dependencies": {
+                            "helper-pkg": "^1.0.0"
+                        }
+                    }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      consumer-pkg:\n        specifier: ^1.0.0\n        version: 1.0.0\npackages:\n  consumer-pkg@1.0.0:\n    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}\nsnapshots:\n  consumer-pkg@1.0.0: {}\n",
+    );
+
+    // 1. `lpm migrate --dry-run --json` envelope contract.
+    let dry_run = lpm(&project)
+        .args(["migrate", "--dry-run", "--json"])
+        .output()
+        .expect("migrate dry-run json");
+    assert!(
+        dry_run.status.success(),
+        "migrate dry-run failed:\n{}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(dry_json["pnpm_package_extensions_to_translate"], 1);
+    insta::assert_json_snapshot!("migrate_dry_run_package_extensions", dry_json);
+
+    // 2. `lpm doctor --all --json` emits `pnpm_package_extensions_drift`.
+    let doctor = lpm(&project)
+        .args(["doctor", "--all", "--json"])
+        .output()
+        .expect("doctor json");
+    let doctor_json: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let drift_check = doctor_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["code"] == "pnpm_package_extensions_drift")
+        .cloned()
+        .expect("doctor --all --json must report pnpm_package_extensions_drift");
+    assert_eq!(drift_check["severity"], "warn");
+    insta::assert_json_snapshot!("doctor_pnpm_package_extensions_drift", drift_check);
+
+    // 3. `lpm migrate --json` structured error envelope on conflict.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "json-contract-ext",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            },
+            "pnpm": {
+                "packageExtensions": {
+                    "consumer-pkg@^1.0.0": {
+                        "dependencies": { "helper-pkg": "^1.0.0" }
+                    }
+                }
+            },
+            "lpm": {
+                "packageExtensions": {
+                    "consumer-pkg@^1.0.0": {
+                        "dependencies": { "helper-pkg": "^2.0.0" }
+                    }
+                }
+            }
+        }"#,
+    );
+    let err_out = lpm(&project)
+        .args(["migrate", "--dry-run", "--json"])
+        .output()
+        .expect("migrate error json");
+    assert!(!err_out.status.success());
+    let err_stderr = String::from_utf8_lossy(&err_out.stderr);
+    let first_json_end = err_stderr
+        .find("\n}")
+        .map_or(err_stderr.len(), |idx| idx + 2);
+    let err_json: serde_json::Value = serde_json::from_str(&err_stderr[..first_json_end])
+        .unwrap_or_else(|e| panic!("expected JSON error envelope on stderr ({e}):\n{err_stderr}"));
+    assert_eq!(err_json["error"], "pnpm-package-extensions-translation");
+    insta::assert_json_snapshot!("migrate_error_package_extensions", err_json);
+}

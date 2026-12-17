@@ -47,23 +47,6 @@ impl PackageExtensionsConfig {
     pub fn is_empty(&self) -> bool {
         self.entries.values().all(PackageExtensionSpec::is_empty)
     }
-
-    /// Canonical deterministic JSON bytes of non-empty extension entries for fingerprinting.
-    pub fn canonical_json_bytes(&self) -> Option<Vec<u8>> {
-        let non_empty: BTreeMap<&str, &PackageExtensionSpec> = self
-            .entries
-            .iter()
-            .filter(|(_, spec)| !spec.is_empty())
-            .map(|(selector, spec)| (selector.as_str(), spec))
-            .collect();
-        if non_empty.is_empty() {
-            return None;
-        }
-        Some(
-            serde_json::to_vec(&non_empty)
-                .expect("canonical packageExtensions entries must serialize"),
-        )
-    }
 }
 
 /// Split a `packageExtensions` selector key (`"pkg"`, `"@scope/pkg"`,
@@ -185,7 +168,7 @@ pub fn parse_package_extensions(
             }
         }
 
-        let spec: PackageExtensionSpec = serde_json::from_value(entry_value.clone())
+        let spec = PackageExtensionSpec::deserialize(entry_value)
             .map_err(|err| format!("invalid `packageExtensions[\"{selector}\"]`: {err}"))?;
 
         validate_dep_map(selector, "dependencies", &spec.dependencies)?;

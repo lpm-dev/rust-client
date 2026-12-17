@@ -23,7 +23,10 @@ impl PnpmPackageExtensionsPlan {
 
 /// Build a translation plan from `package.json > pnpm.packageExtensions` into
 /// `package.json > lpm.packageExtensions`.
-pub(crate) fn build_plan(pkg: &PackageJson) -> PnpmPackageExtensionsPlan {
+pub(crate) fn build_plan(
+    pkg: &PackageJson,
+    effective_root: Option<&PackageJson>,
+) -> PnpmPackageExtensionsPlan {
     let mut plan = PnpmPackageExtensionsPlan::default();
     let Some(pnpm_ext) = pkg.pnpm.as_ref().map(|p| &p.package_extensions) else {
         return plan;
@@ -45,21 +48,40 @@ pub(crate) fn build_plan(pkg: &PackageJson) -> PnpmPackageExtensionsPlan {
         return plan;
     }
 
-    let resolved_for_validation =
-        match resolve_package_extensions_catalogs(&pnpm_parsed, &pkg.catalogs) {
-            Ok((resolved, _)) => resolved,
-            Err(err) => {
-                plan.errors.push(format!(
-                    "failed to resolve catalog reference in `pnpm.packageExtensions`: {err}"
-                ));
-                return plan;
-            }
-        };
+    let catalogs = effective_root
+        .filter(|root| !root.catalogs.is_empty())
+        .map_or(&pkg.catalogs, |root| &root.catalogs);
+    let resolved_for_validation = match resolve_package_extensions_catalogs(&pnpm_parsed, catalogs)
+    {
+        Ok((resolved, _)) => resolved,
+        Err(err) => {
+            plan.errors.push(format!(
+                "failed to resolve catalog reference in `pnpm.packageExtensions`: {err}"
+            ));
+            return plan;
+        }
+    };
     if let Err(err) = super::install::compile_package_extensions(&resolved_for_validation) {
         plan.errors
             .push(format!("unsupported `pnpm.packageExtensions` rule: {err}"));
         return plan;
     }
+
+    let existing_yaml = match effective_root
+        .and_then(|root| root.lpm.as_ref())
+        .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref())
+    {
+        Some(raw) => match parse_package_extensions(Some(raw)) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                plan.errors.push(format!(
+                    "existing `pnpm-workspace.yaml > packageExtensions` configuration is invalid and cannot be merged: {err}"
+                ));
+                return plan;
+            }
+        },
+        None => Default::default(),
+    };
 
     let existing_lpm = match pkg
         .lpm
@@ -79,17 +101,23 @@ pub(crate) fn build_plan(pkg: &PackageJson) -> PnpmPackageExtensionsPlan {
     };
 
     for (selector, pnpm_spec) in pnpm_parsed.entries {
-        match existing_lpm.entries.get(&selector) {
-            Some(lpm_spec) if lpm_spec == &pnpm_spec => {}
-            Some(_) => {
+        if let Some(lpm_spec) = existing_lpm.entries.get(&selector) {
+            if lpm_spec != &pnpm_spec {
                 plan.errors.push(format!(
                     "conflict for `packageExtensions` selector `{selector}`: `pnpm.packageExtensions` and `lpm.packageExtensions` declare different specs; reconcile them before migrating"
                 ));
             }
-            None => {
-                plan.to_apply.insert(selector, pnpm_spec);
-            }
+            continue;
         }
+        if let Some(yaml_spec) = existing_yaml.entries.get(&selector)
+            && yaml_spec != &pnpm_spec
+        {
+            plan.errors.push(format!(
+                "conflict for `packageExtensions` selector `{selector}`: `pnpm.packageExtensions` and `pnpm-workspace.yaml > packageExtensions` declare different specs; reconcile them before migrating"
+            ));
+            continue;
+        }
+        plan.to_apply.insert(selector, pnpm_spec);
     }
 
     plan
@@ -129,7 +157,7 @@ mod tests {
         }))
         .unwrap();
 
-        let plan = build_plan(&pkg);
+        let plan = build_plan(&pkg, None);
         assert!(!plan.has_blocking_errors());
         assert_eq!(plan.to_apply.len(), 1);
         assert!(plan.to_apply.contains_key("needs-dep@^2.0.0"));
@@ -152,7 +180,7 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(build_plan(&conflict_pkg).has_blocking_errors());
+        assert!(build_plan(&conflict_pkg, None).has_blocking_errors());
 
         let exotic_pkg = package_json_from_value(&json!({
             "name": "app",
@@ -164,6 +192,45 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(build_plan(&exotic_pkg).has_blocking_errors());
+        assert!(build_plan(&exotic_pkg, None).has_blocking_errors());
+    }
+
+    #[test]
+    fn build_plan_resolves_yaml_catalogs_and_flags_yaml_extension_conflicts() {
+        let pkg = package_json_from_value(&json!({
+            "name": "app",
+            "version": "1.0.0",
+            "pnpm": {
+                "packageExtensions": {
+                    "foo": { "dependencies": { "bar": "catalog:" } }
+                }
+            }
+        }))
+        .unwrap();
+        let mut root = package_json_from_value(&json!({
+            "name": "root",
+            "version": "1.0.0",
+            "catalogs": {
+                "default": { "bar": "^1.0.0" }
+            }
+        }))
+        .unwrap();
+        let ok_plan = build_plan(&pkg, Some(&root));
+        assert!(!ok_plan.has_blocking_errors(), "{:?}", ok_plan.errors);
+        assert_eq!(
+            ok_plan.to_apply["foo"]
+                .dependencies
+                .get("bar")
+                .map(String::as_str),
+            Some("catalog:")
+        );
+
+        root.lpm
+            .get_or_insert_with(Default::default)
+            .workspace_yaml_package_extensions = Some(json!({
+            "foo": { "dependencies": { "bar": "^2.0.0" } }
+        }));
+        let conflict_plan = build_plan(&pkg, Some(&root));
+        assert!(conflict_plan.has_blocking_errors());
     }
 }

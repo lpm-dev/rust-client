@@ -109,6 +109,7 @@ pub(crate) fn is_up_to_date(
     )> = None;
     let fast_has_node_engines = if let Some(proof) = parsed_proof.as_ref()
         && proof.lockfile_eligible
+        && proof.package_extensions_checked
         && (!frozen
             || (package
                 .lpm
@@ -634,7 +635,7 @@ fn requires_install_access(lockfile: &lpm_lockfile::Lockfile) -> bool {
 }
 
 const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
-const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 3;
+const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 4;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct FileStamp {

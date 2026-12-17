@@ -781,6 +781,11 @@ pub struct LpmConfig {
         deserialize_with = "deserialize_present_json_value"
     )]
     pub package_extensions: Option<serde_json::Value>,
+
+    /// Raw `packageExtensions` value loaded from `pnpm-workspace.yaml` so both
+    /// YAML and `package.json` sources are validated independently before merge.
+    #[serde(skip)]
+    pub workspace_yaml_package_extensions: Option<serde_json::Value>,
 }
 
 fn deserialize_present_json_value<'de, D>(

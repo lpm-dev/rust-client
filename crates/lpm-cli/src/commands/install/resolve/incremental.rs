@@ -729,6 +729,10 @@ fn extract_kept_subgraph_spec_from_rows(
     if old_importer.auto_install_peers != Some(input.auto_install_peers)
         || !old_importer.overrides.is_empty()
         || old_importer.patches_fingerprint != input.current_importer_snapshot.patches_fingerprint
+        || old_importer.package_extensions_fingerprint
+            != input
+                .current_importer_snapshot
+                .package_extensions_fingerprint
     {
         return None;
     }

@@ -976,12 +976,14 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                         if !peer_warnings.is_empty() {
                             resolver_providers.extend(packages.iter().map(install_pkg_key));
                         }
-                        super::incremental::record_resolved_manifest_summaries(
-                            arc_client.as_ref(),
-                            &route_table,
-                            &packages,
-                            &resolve_result.cache,
-                        );
+                        if !resolver_policy.has_package_extensions() {
+                            super::incremental::record_resolved_manifest_summaries(
+                                arc_client.as_ref(),
+                                &route_table,
+                                &packages,
+                                &resolve_result.cache,
+                            );
+                        }
                         let latest = build_latest_versions(&resolve_result.cache);
                         drop(held_resolution);
                         packages.extend(tarball_url_install_pkgs.iter().cloned());

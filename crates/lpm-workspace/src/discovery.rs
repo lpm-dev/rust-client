@@ -1622,8 +1622,21 @@ struct PnpmWorkspaceManifest {
     sync_injected_deps_after_scripts: Option<Vec<String>>,
     #[serde(default)]
     overrides: HashMap<String, serde_yaml::Value>,
-    #[serde(default, rename = "packageExtensions")]
+    #[serde(
+        default,
+        rename = "packageExtensions",
+        deserialize_with = "deserialize_present_yaml_value"
+    )]
     package_extensions: Option<serde_yaml::Value>,
+}
+
+fn deserialize_present_yaml_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_yaml::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_yaml::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Default)]
@@ -1659,11 +1672,9 @@ impl PnpmWorkspaceManifest {
         }
         unsupported_override_values.sort_unstable();
 
-        let package_extensions = self.package_extensions.and_then(|value| {
-            serde_json::to_value(value)
-                .ok()
-                .or(Some(serde_json::Value::Null))
-        });
+        let package_extensions = self
+            .package_extensions
+            .map(|value| serde_json::to_value(value).unwrap_or(serde_json::Value::Null));
 
         PnpmWorkspaceConfig {
             packages: self.packages,
@@ -1761,25 +1772,20 @@ fn merge_pnpm_workspace_config(root_package: &mut PackageJson, config: &PnpmWork
 
     if let Some(yaml_extensions) = &config.package_extensions {
         let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
-        match (&mut lpm.package_extensions, yaml_extensions) {
-            (None, value) => {
-                lpm.package_extensions = Some(value.clone());
-            }
-            (Some(serde_json::Value::Object(root_map)), serde_json::Value::Object(yaml_map)) => {
-                for (selector, spec) in yaml_map {
-                    if root_map.contains_key(selector) {
-                        tracing::warn!(
-                            selector = %selector,
-                            "package.json lpm.packageExtensions entry takes precedence over pnpm-workspace.yaml packageExtensions entry",
-                        );
-                    } else {
-                        root_map.insert(selector.clone(), spec.clone());
-                    }
-                }
-            }
-            (Some(_), _) => {}
-        }
+        lpm.workspace_yaml_package_extensions = Some(yaml_extensions.clone());
     }
+}
+
+/// Read only `packageExtensions` from `<dir>/pnpm-workspace.yaml` if present.
+/// Used by standalone (non-workspace) projects so `pnpm-workspace.yaml > packageExtensions`
+/// still applies even when `packages:` globs are absent.
+pub fn read_pnpm_workspace_package_extensions(
+    dir: &Path,
+) -> Result<Option<serde_json::Value>, WorkspaceError> {
+    let Some(config) = read_pnpm_workspace(&dir.join("pnpm-workspace.yaml"))? else {
+        return Ok(None);
+    };
+    Ok(config.package_extensions)
 }
 
 /// validate that a workspace glob pattern is a relative path

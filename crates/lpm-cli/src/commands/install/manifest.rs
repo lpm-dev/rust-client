@@ -2938,7 +2938,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
     }
 
     let mut finalized_importer =
-        finalized_importer_snapshot(&package, workspace, catalogs, auto_install_peers)?;
+        finalized_importer_snapshot(&package, effective_workspace, catalogs, auto_install_peers)?;
     finalized_importer.workspace_root_peer_providers_fingerprint = current_importer_snapshot
         .workspace_root_peer_providers_fingerprint
         .take();

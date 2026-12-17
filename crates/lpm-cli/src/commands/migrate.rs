@@ -282,7 +282,13 @@ async fn migrate_and_install(
     let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
-    let package_extensions_plan = super::migrate_package_extensions::build_plan(&pkg);
+    let effective_root_pkg = lpm_workspace::read_workspace_root_package(cwd).ok();
+    let package_extensions_plan = super::migrate_package_extensions::build_plan(
+        &pkg,
+        effective_root_pkg
+            .as_ref()
+            .or(workspace.as_ref().map(|ws| &ws.root_package)),
+    );
 
     if overrides_plan.has_blocking_errors() {
         render_overrides_plan_errors(&overrides_plan, json);

@@ -710,7 +710,13 @@ pub(super) async fn run_install_freshness_phase(
                                     .query_string
                                     .load(std::sync::atomic::Ordering::Relaxed)
                                     == 0;
+                            let locked_ext =
+                                fast.lockfile.importers.get(".").and_then(|importer| {
+                                    importer.package_extensions_fingerprint.as_deref()
+                                });
                             if expected.as_deref().map(AsRef::as_ref) == locked
+                                && locked_ext
+                                    == catalog_resolutions.package_extensions_fingerprint()
                                 && keeps_only_recordable_urls
                             {
                                 Some((fast.packages, Some(fast.lockfile)))

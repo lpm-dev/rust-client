@@ -1881,6 +1881,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) catalog_resolutions: CatalogResolutions<'a>,
     pub(super) gate_stats: &'a GateStats,
     pub(super) override_set: &'a OverrideSet,
+    pub(super) package_extensions: &'a lpm_resolver::PackageExtensionSet,
     pub(super) override_drift: &'a OverrideDrift,
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
@@ -1942,6 +1943,7 @@ pub(super) async fn run_offline_install_phase(
         catalog_resolutions,
         gate_stats,
         override_set,
+        package_extensions,
         override_drift,
         current_patches,
         current_lockfile_patches,
@@ -2394,6 +2396,7 @@ pub(super) async fn run_offline_install_phase(
         store_version,
         emit_install_report,
         strict_peer_dependencies,
+        package_extensions,
         route_table,
     )
     .await;
@@ -2463,11 +2466,16 @@ pub(super) struct OverrideResolutionState<'a> {
 pub(super) struct CurrentCatalogResolutions {
     all: Vec<lpm_workspace::CatalogProtocolResolution>,
     dependency_count: usize,
+    package_extensions_fingerprint: Option<String>,
 }
 
 impl CurrentCatalogResolutions {
     pub(super) fn as_resolutions(&self) -> CatalogResolutions<'_> {
         CatalogResolutions::new(&self.all, self.dependency_count)
+    }
+
+    pub(super) fn package_extensions_fingerprint(&self) -> Option<&str> {
+        self.package_extensions_fingerprint.as_deref()
     }
 }
 
@@ -2487,16 +2495,22 @@ pub(super) fn current_catalog_resolutions(
         } else {
             Vec::new()
         };
-    let dependency_count = prepare_override_resolution_state(OverrideResolutionInput {
-        package,
-        workspace_root,
-        catalog_resolutions: &mut catalog_resolutions,
-    })
-    .ok()?
-    .dependency_catalog_resolution_count;
+    let (dependency_count, package_extensions_fingerprint) = {
+        let state = prepare_override_resolution_state(OverrideResolutionInput {
+            package,
+            workspace_root,
+            catalog_resolutions: &mut catalog_resolutions,
+        })
+        .ok()?;
+        (
+            state.dependency_catalog_resolution_count,
+            state.package_extensions.fingerprint().map(str::to_owned),
+        )
+    };
     Some(CurrentCatalogResolutions {
         all: catalog_resolutions,
         dependency_count,
+        package_extensions_fingerprint,
     })
 }
 
@@ -2564,7 +2578,11 @@ pub(super) fn prepare_override_resolution_state<'a>(
     )
     .map_err(|error| LpmError::PackageJson(format!("invalid override in package.json: {error}")))?;
 
-    let package_extensions = Arc::new(compile_package_extensions(&package_extensions_config)?);
+    let package_extensions = if package_extensions_config.entries.is_empty() {
+        lpm_resolver::PackageExtensionSet::empty_arc()
+    } else {
+        Arc::new(compile_package_extensions(&package_extensions_config)?)
+    };
 
     Ok(OverrideResolutionState {
         lpm_overrides: lpm_overrides_map.into_owned(),
@@ -2589,37 +2607,71 @@ fn resolve_effective_package_extensions(
     ),
     LpmError,
 > {
-    let root_raw = workspace_root
+    let root_yaml_raw = workspace_root
+        .and_then(|root| root.lpm.as_ref())
+        .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref());
+    let root_json_raw = workspace_root
         .and_then(|root| root.lpm.as_ref())
         .and_then(|lpm| lpm.package_extensions.as_ref());
-    let pkg_raw = package
+    let pkg_yaml_raw = package
+        .lpm
+        .as_ref()
+        .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref());
+    let pkg_json_raw = package
         .lpm
         .as_ref()
         .and_then(|lpm| lpm.package_extensions.as_ref());
-    if root_raw.is_none() && pkg_raw.is_none() {
+    if root_yaml_raw.is_none()
+        && root_json_raw.is_none()
+        && pkg_yaml_raw.is_none()
+        && pkg_json_raw.is_none()
+    {
         return Ok((
             lpm_workspace::PackageExtensionsConfig::default(),
             Vec::new(),
         ));
     }
 
-    let root_cfg = lpm_workspace::parse_package_extensions(root_raw).map_err(|error| {
-        LpmError::PackageJson(format!(
-            "invalid packageExtensions in workspace root: {error}"
-        ))
-    })?;
-    let pkg_cfg = lpm_workspace::parse_package_extensions(pkg_raw).map_err(|error| {
-        LpmError::PackageJson(format!(
-            "invalid packageExtensions in package.json: {error}"
-        ))
-    })?;
-    let merged = if root_cfg.is_empty() {
-        pkg_cfg
-    } else if pkg_cfg.is_empty() {
-        root_cfg
-    } else {
-        lpm_workspace::merge_package_extensions(&root_cfg, &pkg_cfg)
-    };
+    let mut merged = lpm_workspace::PackageExtensionsConfig::default();
+    if let Some(raw) = root_yaml_raw {
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "invalid packageExtensions in pnpm-workspace.yaml: {error}"
+            ))
+        })?;
+        merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
+    }
+    if let Some(raw) = root_json_raw {
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "invalid packageExtensions in workspace root package.json: {error}"
+            ))
+        })?;
+        merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
+    }
+    if let Some(raw) = pkg_yaml_raw {
+        // Skip duplicate parse when `package` is itself the workspace root.
+        if root_yaml_raw != Some(raw) {
+            let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "invalid packageExtensions in pnpm-workspace.yaml: {error}"
+                ))
+            })?;
+            merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
+        }
+    }
+    if let Some(raw) = pkg_json_raw {
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "invalid packageExtensions in package.json: {error}"
+            ))
+        })?;
+        merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
+    }
+
+    if merged.entries.is_empty() {
+        return Ok((merged, Vec::new()));
+    }
     lpm_workspace::resolve_package_extensions_catalogs(&merged, catalogs).map_err(|error| {
         LpmError::PackageJson(format!(
             "failed to resolve catalog reference in packageExtensions: {error}"
@@ -2630,7 +2682,7 @@ fn resolve_effective_package_extensions(
 pub(crate) fn compile_package_extensions(
     config: &lpm_workspace::PackageExtensionsConfig,
 ) -> Result<lpm_resolver::PackageExtensionSet, LpmError> {
-    if config.is_empty() {
+    if config.entries.is_empty() {
         return Ok(lpm_resolver::PackageExtensionSet::empty());
     }
     let inputs: std::collections::BTreeMap<String, lpm_resolver::PackageExtensionInput> = config
@@ -2654,9 +2706,7 @@ pub(crate) fn compile_package_extensions(
         })
         .collect();
     lpm_resolver::PackageExtensionSet::compile(&inputs).map_err(|error| {
-        LpmError::PackageJson(format!(
-            "invalid packageExtensions in package.json: {error}"
-        ))
+        LpmError::PackageJson(format!("invalid packageExtensions configuration: {error}"))
     })
 }
 

@@ -396,6 +396,10 @@ impl PeerHistorySource {
                                 canonical.clone(),
                                 fetched.info,
                             );
+                            let overlay = crate::package_extensions::ExtendedManifestOverlay::new(
+                                policy.package_extensions().cloned(),
+                            );
+                            let info = overlay.apply(&canonical, info);
                             Some((canonical, info))
                         }
                         Err(error) => {

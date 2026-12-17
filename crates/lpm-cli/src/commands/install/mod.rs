@@ -2387,6 +2387,7 @@ async fn run_with_options_under_store_lock(
             ),
             gate_stats: &gate_stats,
             override_set: &override_set,
+            package_extensions: &package_extensions,
             override_drift: &override_drift,
             current_patches: &current_patches,
             current_lockfile_patches: &current_lockfile_patches,
@@ -3116,6 +3117,7 @@ async fn run_with_options_under_store_lock(
                 project_dir,
                 lpm_root,
                 store_version,
+                package_extensions: &package_extensions,
             },
         )
         .await?;
