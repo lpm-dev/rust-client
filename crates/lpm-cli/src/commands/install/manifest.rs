@@ -2938,7 +2938,7 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
     }
 
     let mut finalized_importer =
-        finalized_importer_snapshot(&package, catalogs, auto_install_peers)?;
+        finalized_importer_snapshot(&package, workspace, catalogs, auto_install_peers)?;
     finalized_importer.workspace_root_peer_providers_fingerprint = current_importer_snapshot
         .workspace_root_peer_providers_fingerprint
         .take();
@@ -3024,7 +3024,8 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         workspace.as_deref(),
         &mut lockfile,
     )?;
-    let importer = finalized_importer_snapshot(&package, catalogs, auto_install_peers)?;
+    let importer =
+        finalized_importer_snapshot(&package, workspace.as_deref(), catalogs, auto_install_peers)?;
 
     if !catalogs_changed && lockfile.importers.get(".") == Some(&importer) {
         return Ok(());
@@ -3102,20 +3103,16 @@ fn reconcile_finalized_dependency_catalog_snapshots(
 
 fn finalized_importer_snapshot(
     package: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     auto_install_peers: bool,
 ) -> Result<lpm_lockfile::ImporterSnapshot, LpmError> {
-    let raw_lpm_overrides = package
-        .lpm
-        .as_ref()
-        .map(|lpm| &lpm.overrides)
-        .cloned()
-        .unwrap_or_default();
-    let (lpm_overrides, _) =
-        resolve_catalog_protocol_in_override_map(&raw_lpm_overrides, catalogs)?;
-    let (overrides, _) = resolve_catalog_protocol_in_override_map(&package.overrides, catalogs)?;
-    let (resolutions, _) =
-        resolve_catalog_protocol_in_override_map(&package.resolutions, catalogs)?;
+    let mut catalog_resolutions = Vec::new();
+    let overrides = prepare_override_resolution_state(OverrideResolutionInput {
+        package,
+        workspace_root: workspace.map(|workspace| &workspace.root_package),
+        catalog_resolutions: &mut catalog_resolutions,
+    })?;
     let current_patches = package
         .lpm
         .as_ref()
@@ -3127,11 +3124,12 @@ fn finalized_importer_snapshot(
 
     Ok(validation::importer_snapshot_for_current_manifest(
         package,
-        lpm_overrides.as_ref(),
-        overrides.as_ref(),
-        resolutions.as_ref(),
+        &overrides.lpm_overrides,
+        overrides.overrides.as_ref(),
+        overrides.resolutions.as_ref(),
         catalogs,
         patch_fingerprint.as_deref(),
+        overrides.package_extensions.fingerprint(),
         auto_install_peers,
     ))
 }

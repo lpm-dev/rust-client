@@ -603,6 +603,7 @@ fn is_eligible(input: &IncrementalResolutionInput<'_>) -> bool {
         || input.workspace_root_provider_state_changed
         || input.resolver_min_age_secs > 0
         || input.resolver_policy.requires_trust_history()
+        || input.resolver_policy.has_package_extensions()
         || !input.tarball_url_install_pkgs.is_empty()
         || !input.v2_workspace_root_pre_resolve.install_pkgs.is_empty()
         || !input.non_registry_source_deps.is_empty()

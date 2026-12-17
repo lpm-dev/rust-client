@@ -241,6 +241,14 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
         .await;
     }
 
+    if policy.has_package_extensions() {
+        return Err(ResolveError::DependencyFetch {
+            package: "<root>".to_string(),
+            version: "*".to_string(),
+            detail: "`packageExtensions` requires the default resolver and is not supported with `LPM_RESOLVER=pubgrub`".to_string(),
+        });
+    }
+
     let rt = Handle::current();
 
     // Reset profiling accumulators once before resolution starts.

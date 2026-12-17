@@ -18,6 +18,26 @@ pub fn collect_catalog_references(package_json: &PackageJson, references: &mut C
     collect_catalog_references_from_overrides(&package_json.resolutions, references);
     if let Some(lpm) = &package_json.lpm {
         collect_catalog_references_from_overrides(&lpm.overrides, references);
+        if let Some(raw_extensions) = lpm.package_extensions.as_ref()
+            && let Ok(parsed) =
+                crate::package_extensions::parse_package_extensions(Some(raw_extensions))
+        {
+            for spec in parsed.entries.values() {
+                for (package, range) in spec
+                    .dependencies
+                    .iter()
+                    .chain(spec.optional_dependencies.iter())
+                    .chain(spec.peer_dependencies.iter())
+                {
+                    if let Some(catalog_name) = catalog_name_from_reference(range) {
+                        references
+                            .entry(catalog_name.to_string())
+                            .or_default()
+                            .insert(package.clone());
+                    }
+                }
+            }
+        }
     }
 }
 

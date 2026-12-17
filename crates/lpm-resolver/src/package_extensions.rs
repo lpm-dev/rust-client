@@ -1,0 +1,718 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ahash::AHashMap;
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+
+use crate::npm_version::NpmVersion;
+use crate::package::CanonicalKey;
+use crate::provider::CachedPackageInfo;
+use crate::ranges::{NpmRange, parse_npm_alias};
+use crate::specifier::exotic_subdep_kind;
+
+/// Input specification for one `packageExtensions` selector key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageExtensionInput {
+    pub dependencies: BTreeMap<String, String>,
+    pub optional_dependencies: BTreeMap<String, String>,
+    pub peer_dependencies: BTreeMap<String, String>,
+    pub peer_dependencies_meta_optional: BTreeMap<String, bool>,
+}
+
+impl PackageExtensionInput {
+    pub fn is_empty(&self) -> bool {
+        self.dependencies.is_empty()
+            && self.optional_dependencies.is_empty()
+            && self.peer_dependencies.is_empty()
+            && self.peer_dependencies_meta_optional.is_empty()
+    }
+}
+
+/// Errors raised when compiling `packageExtensions` rules for dependency resolution.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PackageExtensionError {
+    #[error("invalid packageExtensions selector `{selector}`: {detail}")]
+    InvalidSelector { selector: String, detail: String },
+
+    #[error("invalid version range `{range}` in packageExtensions selector `{selector}`: {detail}")]
+    InvalidSelectorRange {
+        selector: String,
+        range: String,
+        detail: String,
+    },
+
+    #[error(
+        "invalid {section} range `{range}` for `{dependency}` in packageExtensions `{selector}`: {detail}"
+    )]
+    InvalidDependencyRange {
+        selector: String,
+        section: &'static str,
+        dependency: String,
+        range: String,
+        detail: String,
+    },
+
+    #[error(
+        "packageExtensions `{selector}` cannot add {kind} dependency `{dependency}` in {section}; only registry version ranges and npm: aliases are supported"
+    )]
+    ExoticSubdependency {
+        selector: String,
+        section: &'static str,
+        dependency: String,
+        kind: &'static str,
+    },
+
+    #[error(
+        "packageExtensions `{selector}` declares `{dependency}` in both `dependencies` and `optionalDependencies`"
+    )]
+    DuplicateOptionality {
+        selector: String,
+        dependency: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompiledPackageExtensionDep {
+    pub(crate) name: String,
+    pub(crate) range: String,
+    pub(crate) alias: Option<String>,
+    pub(crate) optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompiledPackageExtensionPeer {
+    pub(crate) name: String,
+    pub(crate) range: String,
+    pub(crate) alias: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledPackageExtensionRule {
+    pub(crate) selector: String,
+    pub(crate) range: Option<NpmRange>,
+    pub(crate) dependencies: Vec<CompiledPackageExtensionDep>,
+    pub(crate) peer_dependencies: Vec<CompiledPackageExtensionPeer>,
+    pub(crate) peer_dependencies_meta_optional: BTreeMap<String, bool>,
+}
+
+impl CompiledPackageExtensionRule {
+    #[inline]
+    pub(crate) fn matches_version(&self, version: &NpmVersion) -> bool {
+        self.range
+            .as_ref()
+            .is_none_or(|range| range.satisfies(version))
+    }
+}
+
+/// Compiled, immutable set of `packageExtensions` rules indexed by target [`CanonicalKey`].
+#[derive(Debug, Default)]
+pub struct PackageExtensionSet {
+    rules_by_package: AHashMap<CanonicalKey, Vec<CompiledPackageExtensionRule>>,
+    fingerprint: Option<String>,
+}
+
+impl PackageExtensionSet {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn compile(
+        entries: &BTreeMap<String, PackageExtensionInput>,
+    ) -> Result<Self, PackageExtensionError> {
+        let mut rules_by_package: AHashMap<CanonicalKey, Vec<CompiledPackageExtensionRule>> =
+            AHashMap::new();
+        let mut hasher = Sha256::new();
+        let mut has_non_empty = false;
+
+        for (selector, input) in entries {
+            let (pkg_name, selector_range_str) =
+                split_extension_selector(selector).map_err(|detail| {
+                    PackageExtensionError::InvalidSelector {
+                        selector: selector.clone(),
+                        detail,
+                    }
+                })?;
+
+            let selector_range = match selector_range_str {
+                Some(raw_range) => {
+                    let parsed = NpmRange::parse(raw_range).map_err(|detail| {
+                        PackageExtensionError::InvalidSelectorRange {
+                            selector: selector.clone(),
+                            range: raw_range.to_owned(),
+                            detail,
+                        }
+                    })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+
+            for dep_name in input.dependencies.keys() {
+                if input.optional_dependencies.contains_key(dep_name) {
+                    return Err(PackageExtensionError::DuplicateOptionality {
+                        selector: selector.clone(),
+                        dependency: dep_name.clone(),
+                    });
+                }
+            }
+
+            let mut dependencies =
+                Vec::with_capacity(input.dependencies.len() + input.optional_dependencies.len());
+            for (dep_name, raw_range) in &input.dependencies {
+                dependencies.push(compile_dep(
+                    selector,
+                    "dependencies",
+                    dep_name,
+                    raw_range,
+                    false,
+                )?);
+            }
+            for (dep_name, raw_range) in &input.optional_dependencies {
+                dependencies.push(compile_dep(
+                    selector,
+                    "optionalDependencies",
+                    dep_name,
+                    raw_range,
+                    true,
+                )?);
+            }
+
+            let mut peer_dependencies = Vec::with_capacity(input.peer_dependencies.len());
+            for (peer_name, raw_range) in &input.peer_dependencies {
+                let compiled =
+                    compile_dep(selector, "peerDependencies", peer_name, raw_range, false)?;
+                peer_dependencies.push(CompiledPackageExtensionPeer {
+                    name: compiled.name,
+                    range: compiled.range,
+                    alias: compiled.alias,
+                });
+            }
+
+            for peer_name in input.peer_dependencies_meta_optional.keys() {
+                if !is_valid_package_name(peer_name) {
+                    return Err(PackageExtensionError::InvalidSelector {
+                        selector: selector.clone(),
+                        detail: format!(
+                            "invalid package name `{peer_name}` in `peerDependenciesMeta`"
+                        ),
+                    });
+                }
+            }
+
+            if input.is_empty() {
+                continue;
+            }
+
+            has_non_empty = true;
+            update_rule_hash(&mut hasher, selector, input);
+
+            let canonical = CanonicalKey::from_dep_name(pkg_name);
+            rules_by_package
+                .entry(canonical)
+                .or_default()
+                .push(CompiledPackageExtensionRule {
+                    selector: selector.clone(),
+                    range: selector_range,
+                    dependencies,
+                    peer_dependencies,
+                    peer_dependencies_meta_optional: input.peer_dependencies_meta_optional.clone(),
+                });
+        }
+
+        for rules in rules_by_package.values_mut() {
+            rules.sort_by(|left, right| left.selector.cmp(&right.selector));
+        }
+
+        let fingerprint =
+            has_non_empty.then(|| format!("sha256-{}", hex::encode(hasher.finalize())));
+
+        Ok(Self {
+            rules_by_package,
+            fingerprint,
+        })
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rules_by_package.is_empty()
+    }
+
+    #[inline]
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.fingerprint.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn rules_for(
+        &self,
+        canonical: &CanonicalKey,
+    ) -> Option<&[CompiledPackageExtensionRule]> {
+        self.rules_by_package.get(canonical).map(Vec::as_slice)
+    }
+}
+
+type ExtendedManifestCache =
+    AHashMap<CanonicalKey, (Arc<CachedPackageInfo>, Arc<CachedPackageInfo>)>;
+
+/// Resolution-local overlay that materializes extended [`CachedPackageInfo`] instances
+/// without mutating [`crate::SharedCache`].
+pub(crate) struct ExtendedManifestOverlay {
+    rules: Option<Arc<PackageExtensionSet>>,
+    cache: Mutex<ExtendedManifestCache>,
+}
+
+impl ExtendedManifestOverlay {
+    pub(crate) fn new(rules: Option<Arc<PackageExtensionSet>>) -> Self {
+        let active_rules = rules.filter(|set| !set.is_empty());
+        Self {
+            rules: active_rules,
+            cache: Mutex::new(AHashMap::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply(
+        &self,
+        canonical: &CanonicalKey,
+        base: Arc<CachedPackageInfo>,
+    ) -> Arc<CachedPackageInfo> {
+        let Some(rules_set) = self.rules.as_ref() else {
+            return base;
+        };
+        let Some(pkg_rules) = rules_set.rules_for(canonical) else {
+            return base;
+        };
+
+        {
+            let guard = self.cache.lock();
+            if let Some((cached_base, cached_extended)) = guard.get(canonical)
+                && Arc::ptr_eq(cached_base, &base)
+            {
+                return Arc::clone(cached_extended);
+            }
+        }
+
+        let extended = match base.with_package_extensions(canonical, pkg_rules) {
+            Some(extended) => Arc::new(extended),
+            None => Arc::clone(&base),
+        };
+
+        let mut guard = self.cache.lock();
+        guard.insert(canonical.clone(), (base, Arc::clone(&extended)));
+        extended
+    }
+}
+
+fn compile_dep(
+    selector: &str,
+    section: &'static str,
+    dep_name: &str,
+    raw_range: &str,
+    optional: bool,
+) -> Result<CompiledPackageExtensionDep, PackageExtensionError> {
+    if !is_valid_package_name(dep_name) {
+        return Err(PackageExtensionError::InvalidSelector {
+            selector: selector.to_owned(),
+            detail: format!("invalid package name `{dep_name}` in `{section}`"),
+        });
+    }
+
+    if let Some(alias) = parse_npm_alias(raw_range) {
+        if !is_valid_package_name(&alias.target) {
+            return Err(PackageExtensionError::InvalidDependencyRange {
+                selector: selector.to_owned(),
+                section,
+                dependency: dep_name.to_owned(),
+                range: raw_range.to_owned(),
+                detail: format!("invalid npm alias target `{}`", alias.target),
+            });
+        }
+        if let Some(kind) = exotic_subdep_kind(&alias.range) {
+            return Err(PackageExtensionError::ExoticSubdependency {
+                selector: selector.to_owned(),
+                section,
+                dependency: dep_name.to_owned(),
+                kind,
+            });
+        }
+        NpmRange::parse_registry_spec(&alias.range).map_err(|detail| {
+            PackageExtensionError::InvalidDependencyRange {
+                selector: selector.to_owned(),
+                section,
+                dependency: dep_name.to_owned(),
+                range: raw_range.to_owned(),
+                detail,
+            }
+        })?;
+        return Ok(CompiledPackageExtensionDep {
+            name: dep_name.to_owned(),
+            range: alias.range,
+            alias: Some(alias.target),
+            optional,
+        });
+    }
+
+    if let Some(kind) = exotic_subdep_kind(raw_range) {
+        return Err(PackageExtensionError::ExoticSubdependency {
+            selector: selector.to_owned(),
+            section,
+            dependency: dep_name.to_owned(),
+            kind,
+        });
+    }
+
+    NpmRange::parse_registry_spec(raw_range).map_err(|detail| {
+        PackageExtensionError::InvalidDependencyRange {
+            selector: selector.to_owned(),
+            section,
+            dependency: dep_name.to_owned(),
+            range: raw_range.to_owned(),
+            detail,
+        }
+    })?;
+
+    Ok(CompiledPackageExtensionDep {
+        name: dep_name.to_owned(),
+        range: raw_range.to_owned(),
+        alias: None,
+        optional,
+    })
+}
+
+fn split_extension_selector(raw: &str) -> Result<(&str, Option<&str>), String> {
+    if raw.is_empty() {
+        return Err("selector is empty".to_owned());
+    }
+    if raw.trim() != raw {
+        return Err("selector has surrounding whitespace".to_owned());
+    }
+    if raw.contains('\0') {
+        return Err("selector contains a NUL byte".to_owned());
+    }
+    if raw == "<root>" {
+        return Err("the resolver root cannot be targeted".to_owned());
+    }
+
+    let (name, range) = if let Some(rest) = raw.strip_prefix('@') {
+        let Some(slash) = rest.find('/') else {
+            return Err("invalid scoped package name".to_owned());
+        };
+        let after_slash = &raw[1 + slash + 1..];
+        if let Some(at_offset) = after_slash.find('@') {
+            let split = 1 + slash + 1 + at_offset;
+            (&raw[..split], Some(&raw[split + 1..]))
+        } else {
+            (raw, None)
+        }
+    } else if let Some(at_pos) = raw.find('@') {
+        (&raw[..at_pos], Some(&raw[at_pos + 1..]))
+    } else {
+        (raw, None)
+    };
+
+    if name.contains('>') {
+        return Err(
+            "path syntax (`>`) is not supported; use `<package>` or `<package>@<range>`".to_owned(),
+        );
+    }
+    if !is_valid_package_name(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    if let Some(range) = range {
+        if range.is_empty() || range.trim().is_empty() {
+            return Err("empty version range after `@`".to_owned());
+        }
+        if range.trim() != range {
+            return Err("version range has surrounding whitespace".to_owned());
+        }
+    }
+    Ok((name, range))
+}
+
+fn is_valid_package_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 256
+        || name.trim() != name
+        || name.chars().any(char::is_whitespace)
+        || name.contains('\0')
+        || name.contains("..")
+        || name.contains('\\')
+    {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !scope.is_empty()
+            && !pkg.is_empty()
+            && !scope.contains(['/', '@'])
+            && !pkg.contains(['/', '@'])
+    } else {
+        !name.contains(['/', '@'])
+    }
+}
+
+fn update_rule_hash(hasher: &mut Sha256, selector: &str, input: &PackageExtensionInput) {
+    hash_str(hasher, selector);
+    hash_str_map(hasher, &input.dependencies);
+    hash_str_map(hasher, &input.optional_dependencies);
+    hash_str_map(hasher, &input.peer_dependencies);
+    hasher.update((input.peer_dependencies_meta_optional.len() as u64).to_le_bytes());
+    for (peer, optional) in &input.peer_dependencies_meta_optional {
+        hash_str(hasher, peer);
+        hasher.update([u8::from(*optional)]);
+    }
+}
+
+fn hash_str_map(hasher: &mut Sha256, map: &BTreeMap<String, String>) {
+    hasher.update((map.len() as u64).to_le_bytes());
+    for (key, value) in map {
+        hash_str(hasher, key);
+        hash_str(hasher, value);
+    }
+}
+
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::ResolverPolicy;
+    use crate::provider::{
+        CachedDistInfo, ManifestDependency, ManifestPeerDependency, ManifestVersion,
+    };
+    use std::collections::HashSet;
+
+    fn sample_info() -> Arc<CachedPackageInfo> {
+        Arc::new(CachedPackageInfo::from_manifest_versions(
+            None,
+            false,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            false,
+            Some(NpmVersion::new(2, 0, 0)),
+            vec![
+                ManifestVersion {
+                    version: NpmVersion::new(1, 0, 0),
+                    dependencies: vec![ManifestDependency {
+                        name: "existing".to_owned(),
+                        range: "^1.0.0".to_owned(),
+                        alias: None,
+                        optional: false,
+                        bundled: false,
+                    }],
+                    peer_dependencies: vec![ManifestPeerDependency {
+                        name: "react".to_owned(),
+                        range: "^18.0.0".to_owned(),
+                        alias: None,
+                        optional: false,
+                    }],
+                    node_engine: None,
+                    platform: None,
+                    dist: CachedDistInfo::default(),
+                },
+                ManifestVersion {
+                    version: NpmVersion::new(2, 0, 0),
+                    dependencies: vec![],
+                    peer_dependencies: vec![ManifestPeerDependency {
+                        name: "react".to_owned(),
+                        range: "^18.0.0".to_owned(),
+                        alias: None,
+                        optional: false,
+                    }],
+                    node_engine: None,
+                    platform: None,
+                    dist: CachedDistInfo::default(),
+                },
+            ],
+        ))
+    }
+
+    #[test]
+    fn package_extension_set_rejects_exotic_subdeps_and_path_selectors() {
+        let exotic = BTreeMap::from([(
+            "foo".to_owned(),
+            PackageExtensionInput {
+                dependencies: BTreeMap::from([(
+                    "evil".to_owned(),
+                    "git+https://github.com/example/evil.git".to_owned(),
+                )]),
+                ..Default::default()
+            },
+        )]);
+        assert!(matches!(
+            PackageExtensionSet::compile(&exotic),
+            Err(PackageExtensionError::ExoticSubdependency { .. })
+        ));
+
+        let tarball = BTreeMap::from([(
+            "foo".to_owned(),
+            PackageExtensionInput {
+                optional_dependencies: BTreeMap::from([(
+                    "evil".to_owned(),
+                    "https://example.com/evil.tgz".to_owned(),
+                )]),
+                ..Default::default()
+            },
+        )]);
+        assert!(matches!(
+            PackageExtensionSet::compile(&tarball),
+            Err(PackageExtensionError::ExoticSubdependency { .. })
+        ));
+
+        let path_key = BTreeMap::from([(
+            "parent>child".to_owned(),
+            PackageExtensionInput {
+                dependencies: BTreeMap::from([("bar".to_owned(), "^1.0.0".to_owned())]),
+                ..Default::default()
+            },
+        )]);
+        assert!(matches!(
+            PackageExtensionSet::compile(&path_key),
+            Err(PackageExtensionError::InvalidSelector { .. })
+        ));
+    }
+
+    #[test]
+    fn extended_manifest_overlay_adds_deps_and_peer_meta_without_mutating_base_cache() {
+        let base = sample_info();
+        let pkg = CanonicalKey::from_dep_name("foo");
+        let rules = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([(
+                "foo@^2.0.0".to_owned(),
+                PackageExtensionInput {
+                    dependencies: BTreeMap::from([
+                        ("added".to_owned(), "^3.0.0".to_owned()),
+                        ("aliased".to_owned(), "npm:real-pkg@^4.0.0".to_owned()),
+                    ]),
+                    peer_dependencies: BTreeMap::from([(
+                        "react-dom".to_owned(),
+                        ">=18".to_owned(),
+                    )]),
+                    peer_dependencies_meta_optional: BTreeMap::from([
+                        ("react".to_owned(), true),
+                        ("react-dom".to_owned(), true),
+                    ]),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap(),
+        );
+        let overlay = ExtendedManifestOverlay::new(Some(rules));
+        let extended = overlay.apply(&pkg, Arc::clone(&base));
+
+        // Base cache entry must remain completely unmodified.
+        assert!(
+            base.dependencies_of(&NpmVersion::new(2, 0, 0))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let base_v2_peers: Vec<_> = base
+            .peer_dependencies_of(&NpmVersion::new(2, 0, 0))
+            .unwrap()
+            .collect();
+        assert_eq!(base_v2_peers.len(), 1);
+        assert!(!base_v2_peers[0].optional);
+
+        // Extended entry has added deps + aliased dep + optional peers on 2.0.0, untouched 1.0.0.
+        let ext_v2_deps: Vec<_> = extended
+            .dependencies_of(&NpmVersion::new(2, 0, 0))
+            .unwrap()
+            .collect();
+        assert_eq!(ext_v2_deps.len(), 2);
+        assert_eq!(ext_v2_deps[0].name, "added");
+        assert_eq!(ext_v2_deps[0].range, "^3.0.0");
+        assert_eq!(ext_v2_deps[1].name, "aliased");
+        assert_eq!(ext_v2_deps[1].alias, Some("real-pkg"));
+        assert_eq!(ext_v2_deps[1].range, "^4.0.0");
+
+        let ext_v2_peers: Vec<_> = extended
+            .peer_dependencies_of(&NpmVersion::new(2, 0, 0))
+            .unwrap()
+            .collect();
+        assert_eq!(ext_v2_peers.len(), 2);
+        assert!(ext_v2_peers.iter().all(|peer| peer.optional));
+
+        let ext_v1_deps: Vec<_> = extended
+            .dependencies_of(&NpmVersion::new(1, 0, 0))
+            .unwrap()
+            .collect();
+        assert_eq!(ext_v1_deps.len(), 1);
+        assert_eq!(ext_v1_deps[0].name, "existing");
+
+        // Second apply on identical Arc returns cached Arc without rebuilding.
+        let extended_again = overlay.apply(&pkg, Arc::clone(&base));
+        assert!(Arc::ptr_eq(&extended, &extended_again));
+    }
+
+    #[test]
+    fn package_extension_conflict_is_tracked_per_version_with_overrides_hint() {
+        let base = sample_info();
+        let pkg = CanonicalKey::from_dep_name("foo");
+        let rules = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([(
+                "foo".to_owned(),
+                PackageExtensionInput {
+                    dependencies: BTreeMap::from([("existing".to_owned(), "^2.0.0".to_owned())]),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap(),
+        );
+        let overlay = ExtendedManifestOverlay::new(Some(rules));
+        let extended = overlay.apply(&pkg, base);
+
+        let v1_conflict = extended
+            .package_extension_conflict(&NpmVersion::new(1, 0, 0))
+            .expect("v1 already declares existing@^1.0.0 and must conflict");
+        assert!(v1_conflict.contains("lpm.overrides"));
+        assert!(
+            extended
+                .package_extension_conflict(&NpmVersion::new(2, 0, 0))
+                .is_none(),
+            "v2 does not declare `existing` so adding it must succeed"
+        );
+    }
+
+    #[test]
+    fn workspace_resolution_key_separates_distinct_package_extensions() {
+        let base = ResolverPolicy::default();
+        let ext_a = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([(
+                "foo".to_owned(),
+                PackageExtensionInput {
+                    dependencies: BTreeMap::from([("bar".to_owned(), "^1.0.0".to_owned())]),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap(),
+        );
+        let ext_b = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([(
+                "foo".to_owned(),
+                PackageExtensionInput {
+                    dependencies: BTreeMap::from([("bar".to_owned(), "^2.0.0".to_owned())]),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap(),
+        );
+        let policy_a = base.clone().with_package_extensions(ext_a);
+        let policy_b = base.clone().with_package_extensions(ext_b);
+        assert_ne!(
+            base.workspace_resolution_key(),
+            policy_a.workspace_resolution_key()
+        );
+        assert_ne!(
+            policy_a.workspace_resolution_key(),
+            policy_b.workspace_resolution_key()
+        );
+    }
+}

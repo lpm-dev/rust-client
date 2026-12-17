@@ -302,6 +302,7 @@ struct FusedTreeProvider<'a> {
     shared_cache: &'a SharedCache,
     shared_fact_cache: Option<&'a SharedCache>,
     policy: &'a ResolverPolicy,
+    extension_overlay: &'a crate::package_extensions::ExtendedManifestOverlay,
     metadata_sem: &'a Arc<tokio::sync::Semaphore>,
     policy_sem: &'a Arc<tokio::sync::Semaphore>,
     spec_tx: Option<&'a tokio::sync::mpsc::Sender<(String, SpeculativePackageMetadata)>>,
@@ -666,9 +667,10 @@ impl OrderedMetadataFetches {
 
 impl TreeManifestProvider for FusedTreeProvider<'_> {
     fn cached_manifest(&self, canonical: &CanonicalKey) -> Option<Arc<CachedPackageInfo>> {
-        self.shared_cache
-            .get(canonical)
-            .map(|entry| entry.value().clone())
+        self.shared_cache.get(canonical).map(|entry| {
+            self.extension_overlay
+                .apply(canonical, entry.value().clone())
+        })
     }
 
     fn ensure_manifest<'a>(
@@ -687,7 +689,7 @@ impl TreeManifestProvider for FusedTreeProvider<'_> {
                 self.shared_fact_cache,
                 canonical,
             ) {
-                return ensure_policy_metadata_for_cached_manifest(
+                let info = ensure_policy_metadata_for_cached_manifest(
                     canonical,
                     info_arc,
                     self.client,
@@ -696,7 +698,8 @@ impl TreeManifestProvider for FusedTreeProvider<'_> {
                     self.policy,
                     self.trace_metadata_fetches,
                 )
-                .await;
+                .await?;
+                return Ok(self.extension_overlay.apply(canonical, info));
             }
 
             let permit = Arc::clone(self.metadata_sem)
@@ -738,7 +741,7 @@ impl TreeManifestProvider for FusedTreeProvider<'_> {
                 self.tarball_dispatched_count
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Ok(info_arc)
+            Ok(self.extension_overlay.apply(canonical, info_arc))
         })
     }
 
@@ -2939,6 +2942,7 @@ fn prefetch_children_of_blocked_manifest(
     info: &Arc<CachedPackageInfo>,
     overrides: &OverrideSet,
     policy: &ResolverPolicy,
+    extension_overlay: &crate::package_extensions::ExtendedManifestOverlay,
     shared_cache: &SharedCache,
     shared_fact_cache: Option<&SharedCache>,
     ordered_metadata: &OrderedMetadataFetches,
@@ -2946,6 +2950,7 @@ fn prefetch_children_of_blocked_manifest(
     dispatch: &MetadataFetchDispatch<'_>,
     include_speculation: bool,
 ) {
+    let info = extension_overlay.apply(canonical, Arc::clone(info));
     let mut queue: VecDeque<(CanonicalKey, Arc<CachedPackageInfo>, NpmVersion, u8)> =
         VecDeque::new();
     let mut visited: AHashSet<(CanonicalKey, NpmVersion)> = AHashSet::new();
@@ -2953,7 +2958,7 @@ fn prefetch_children_of_blocked_manifest(
         let super::version::VersionPick::Picked(version) =
             super::version::find_best_version_with_policy_unprofiled(
                 canonical,
-                info,
+                &info,
                 &edge.range,
                 policy,
             )
@@ -2961,7 +2966,7 @@ fn prefetch_children_of_blocked_manifest(
             continue;
         };
         if visited.insert((canonical.clone(), version.clone())) {
-            queue.push_back((canonical.clone(), Arc::clone(info), version, 0));
+            queue.push_back((canonical.clone(), Arc::clone(&info), version, 0));
         }
     }
 
@@ -3005,6 +3010,7 @@ fn prefetch_children_of_blocked_manifest(
                 shared_fact_cache,
                 &child_canonical,
             ) {
+                let child_info = extension_overlay.apply(&child_canonical, child_info);
                 if depth + 1 < MAX_PREFETCH_DEPTH
                     && let super::version::VersionPick::Picked(child_version) =
                         super::version::find_best_version_with_policy_unprofiled(
@@ -3768,12 +3774,16 @@ pub(super) async fn resolve_fused_pass(
     let metadata_sem = metadata_concurrency.semaphore();
     let policy_sem = metadata_concurrency.policy_semaphore();
     let exact_document_sem = metadata_concurrency.exact_document_semaphore();
+    let extension_overlay = Arc::new(crate::package_extensions::ExtendedManifestOverlay::new(
+        policy.package_extensions().cloned(),
+    ));
     let tree_provider = FusedTreeProvider {
         client: &client,
         route_table: &route_table,
         shared_cache: &shared_cache,
         shared_fact_cache: shared_fact_cache.as_ref(),
         policy: &policy,
+        extension_overlay: &extension_overlay,
         metadata_sem: &metadata_sem,
         policy_sem: &policy_sem,
         spec_tx: spec_tx.as_ref(),
@@ -4237,6 +4247,7 @@ pub(super) async fn resolve_fused_pass(
                                 &info_arc,
                                 &state.overrides,
                                 &policy,
+                                &extension_overlay,
                                 &shared_cache,
                                 shared_fact_cache.as_ref(),
                                 &ordered_metadata,
@@ -4266,6 +4277,7 @@ pub(super) async fn resolve_fused_pass(
                         continue;
                     }
                 };
+                let info_arc = extension_overlay.apply(&edge.canonical, info_arc);
                 let tree_policy_started = trace_metadata_fetches.then(Instant::now);
                 let preferred = preferred_tree_compatible_version(
                     &edge,
@@ -4997,6 +5009,7 @@ pub(super) async fn resolve_fused_pass(
             let shared_cache_drain = shared_cache.clone();
             let shared_fact_cache_drain = shared_fact_cache.clone();
             let policy_drain = policy.clone();
+            let extension_overlay_drain = Arc::clone(&extension_overlay);
             let prefetched_drain = Arc::clone(&prefetched_peer_results);
             let revalidated_peers_drain = Arc::clone(&revalidated_peers);
             peer_prefetch_cursor = 0;
@@ -5009,6 +5022,7 @@ pub(super) async fn resolve_fused_pass(
                     let shared_cache = shared_cache_drain.clone();
                     let shared_fact_cache = shared_fact_cache_drain.clone();
                     let policy = policy_drain.clone();
+                    let extension_overlay = Arc::clone(&extension_overlay_drain);
                     let prefetched = Arc::clone(&prefetched_drain);
                     let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
                     let peer_required_ranges = Arc::clone(&peer_required_ranges);
@@ -5087,6 +5101,7 @@ pub(super) async fn resolve_fused_pass(
                             &policy,
                         )
                         .await
+                        .map(|info| extension_overlay.apply(&canonical, info))
                     }
                 },
             )
@@ -5153,6 +5168,7 @@ pub(super) async fn resolve_fused_pass(
                     &fetched.info,
                     &state.overrides,
                     &policy,
+                    &extension_overlay,
                     &shared_cache,
                     shared_fact_cache.as_ref(),
                     &ordered_metadata,
@@ -5192,7 +5208,11 @@ pub(super) async fn resolve_fused_pass(
     // and produces the deterministic Vec<ResolvedPackage>.
     let cache: HashMap<CanonicalKey, Arc<CachedPackageInfo>> = shared_cache
         .iter()
-        .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+        .map(|entry| {
+            let key = entry.key().clone();
+            let info = extension_overlay.apply(&key, Arc::clone(entry.value()));
+            (key, info)
+        })
         .collect();
     let platform_skipped = state.platform_skipped;
     let root_aliases = std::mem::take(&mut state.root_aliases);

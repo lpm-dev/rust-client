@@ -39,6 +39,7 @@ pub mod mcp;
 pub mod migrate;
 pub mod migrate_audit_config;
 pub mod migrate_overrides;
+pub mod migrate_package_extensions;
 pub mod migrate_patches;
 pub mod migrate_peer_rules;
 pub mod npm_auth;

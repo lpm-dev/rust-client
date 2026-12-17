@@ -14,14 +14,16 @@ struct WalkerTreeProvider<'a> {
     fetch_wait_timeout: Duration,
     metrics: &'a StreamingBfsMetrics,
     policy: &'a ResolverPolicy,
+    extension_overlay: &'a crate::package_extensions::ExtendedManifestOverlay,
     trace_metadata_fetches: bool,
 }
 
 impl TreeManifestProvider for WalkerTreeProvider<'_> {
     fn cached_manifest(&self, canonical: &CanonicalKey) -> Option<Arc<CachedPackageInfo>> {
-        self.shared_cache
-            .get(canonical)
-            .map(|entry| entry.value().clone())
+        self.shared_cache.get(canonical).map(|entry| {
+            self.extension_overlay
+                .apply(canonical, entry.value().clone())
+        })
     }
 
     fn ensure_manifest<'a>(
@@ -35,7 +37,7 @@ impl TreeManifestProvider for WalkerTreeProvider<'_> {
         >,
     > {
         Box::pin(async move {
-            ensure_manifest(
+            let info = ensure_manifest(
                 canonical,
                 self.client.clone(),
                 self.route_table,
@@ -47,7 +49,8 @@ impl TreeManifestProvider for WalkerTreeProvider<'_> {
                 self.policy,
                 self.trace_metadata_fetches,
             )
-            .await
+            .await?;
+            Ok(self.extension_overlay.apply(canonical, info))
         })
     }
 }
@@ -194,6 +197,9 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
         include_optional_dependencies,
         policy.clone(),
     );
+    let extension_overlay = Arc::new(crate::package_extensions::ExtendedManifestOverlay::new(
+        policy.package_extensions().cloned(),
+    ));
     state.seed_root_edges()?;
     let tree_provider = WalkerTreeProvider {
         client: &client,
@@ -204,6 +210,7 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
         fetch_wait_timeout,
         metrics: &metrics,
         policy: &policy,
+        extension_overlay: &extension_overlay,
         trace_metadata_fetches,
     };
 
@@ -257,6 +264,7 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
                     continue;
                 }
             };
+            let info = extension_overlay.apply(&edge.canonical, info);
             let preferred = preferred_tree_compatible_version(
                 &edge,
                 &info,
@@ -279,6 +287,7 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
         let walker_done_drain = walker_done.clone();
         let metrics_drain = metrics.clone();
         let policy_drain = policy.clone();
+        let extension_overlay_drain = Arc::clone(&extension_overlay);
         let synthesized = drain_peer_requirements_one_pass(
             &mut state,
             auto_install_peers,
@@ -290,8 +299,9 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
                 let walker_done = walker_done_drain.clone();
                 let metrics = metrics_drain.clone();
                 let policy = policy_drain.clone();
+                let extension_overlay = Arc::clone(&extension_overlay_drain);
                 async move {
-                    ensure_manifest(
+                    let info = ensure_manifest(
                         &canonical,
                         client,
                         &route_table,
@@ -303,7 +313,8 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
                         &policy,
                         trace_metadata_fetches,
                     )
-                    .await
+                    .await?;
+                    Ok(extension_overlay.apply(&canonical, info))
                 }
             },
         )
@@ -334,7 +345,11 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
     // The Arc::clone here is a refcount bump.
     let cache: HashMap<CanonicalKey, Arc<CachedPackageInfo>> = shared_cache
         .iter()
-        .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+        .map(|entry| {
+            let key = entry.key().clone();
+            let info = extension_overlay.apply(&key, Arc::clone(entry.value()));
+            (key, info)
+        })
         .collect();
 
     if let Some(error) = state.take_required_deferred_failure() {

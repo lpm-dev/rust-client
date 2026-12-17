@@ -282,6 +282,7 @@ async fn migrate_and_install(
     let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
+    let package_extensions_plan = super::migrate_package_extensions::build_plan(&pkg);
 
     if overrides_plan.has_blocking_errors() {
         render_overrides_plan_errors(&overrides_plan, json);
@@ -319,6 +320,15 @@ async fn migrate_and_install(
         ));
     }
 
+    if package_extensions_plan.has_blocking_errors() {
+        render_package_extensions_plan_errors(&package_extensions_plan, json);
+        return Err(LpmError::Migrate(
+            "cannot translate `pnpm.packageExtensions` to `lpm.packageExtensions` — see errors \
+             above. No files were modified."
+                .to_string(),
+        ));
+    }
+
     // Dry-run: stop here
     if dry_run {
         if json {
@@ -339,6 +349,7 @@ async fn migrate_and_install(
                     + peer_rules_plan.allow_any_to_apply.len()
                     + peer_rules_plan.allowed_versions_to_apply.len(),
                 "pnpm_audit_ignores_to_translate": audit_config_plan.ids_to_apply.len(),
+                "pnpm_package_extensions_to_translate": package_extensions_plan.to_apply.len(),
             });
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
@@ -395,6 +406,15 @@ async fn migrate_and_install(
                     if n == 1 { "y" } else { "ies" },
                 );
             }
+            if package_extensions_plan.has_entries() {
+                let n = package_extensions_plan.to_apply.len();
+                eprintln!(
+                    "  {} {} `pnpm.packageExtensions` entr{} would be translated to `lpm.packageExtensions`",
+                    "dry-run".cyan().bold(),
+                    n,
+                    if n == 1 { "y" } else { "ies" },
+                );
+            }
             eprintln!("  {} No files written.", "dry-run".cyan().bold());
         }
         return Ok(None);
@@ -430,6 +450,7 @@ async fn migrate_and_install(
         || patches_plan.has_entries()
         || peer_rules_plan.has_entries()
         || audit_config_plan.has_entries()
+        || package_extensions_plan.has_entries()
     {
         backup_paths.push(&pkg_json_path);
     }
@@ -464,6 +485,7 @@ async fn migrate_and_install(
             || patches_plan.has_entries()
             || peer_rules_plan.has_entries()
             || audit_config_plan.has_entries()
+            || package_extensions_plan.has_entries()
         {
             if let Err(e) = apply_package_json_translations(
                 &pkg_json_path,
@@ -471,6 +493,7 @@ async fn migrate_and_install(
                 &patches_plan,
                 &peer_rules_plan,
                 &audit_config_plan,
+                &package_extensions_plan,
             ) {
                 render_migration_failure_with_rollback(&e, &mut migration_backup);
                 return Err(e);
@@ -510,6 +533,13 @@ async fn migrate_and_install(
                     let n = audit_config_plan.ids_to_apply.len();
                     install_ui::done_untrusted(&format!(
                         "Translated {n} `pnpm.auditConfig` entr{} -> `lpm.audit.ignore`",
+                        if n == 1 { "y" } else { "ies" },
+                    ));
+                }
+                if package_extensions_plan.has_entries() {
+                    let n = package_extensions_plan.to_apply.len();
+                    install_ui::done_untrusted(&format!(
+                        "Translated {n} `pnpm.packageExtensions` entr{} -> `lpm.packageExtensions`",
                         if n == 1 { "y" } else { "ies" },
                     ));
                 }
@@ -1140,6 +1170,30 @@ fn render_audit_config_plan_errors(
     }
 }
 
+fn render_package_extensions_plan_errors(
+    plan: &super::migrate_package_extensions::PnpmPackageExtensionsPlan,
+    json: bool,
+) {
+    if json {
+        let payload = serde_json::json!({
+            "success": false,
+            "error": "pnpm-package-extensions-translation",
+            "errors": plan.errors,
+        });
+        eprintln!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return;
+    }
+
+    eprintln!();
+    install_ui::failed("Cannot translate `pnpm.packageExtensions` to `lpm.packageExtensions`");
+    for err in &plan.errors {
+        install_ui::warn_untrusted(err);
+    }
+}
+
 /// Render a structured `pnpm.overrides` translation-plan failure to
 /// stderr. JSON mode prints a structured object; human mode groups by
 /// category. Either way, the message ends with "No files were modified"
@@ -1230,6 +1284,7 @@ fn apply_package_json_translations(
     patches_plan: &super::migrate_patches::PnpmPatchesPlan,
     peer_rules_plan: &super::migrate_peer_rules::PnpmPeerRulesPlan,
     audit_config_plan: &super::migrate_audit_config::PnpmAuditConfigPlan,
+    package_extensions_plan: &super::migrate_package_extensions::PnpmPackageExtensionsPlan,
 ) -> Result<(), LpmError> {
     let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map_err(|e| {
@@ -1249,6 +1304,9 @@ fn apply_package_json_translations(
     }
     if audit_config_plan.has_entries() {
         apply_audit_config_into_value(&mut value, audit_config_plan)?;
+    }
+    if package_extensions_plan.has_entries() {
+        apply_package_extensions_into_value(&mut value, package_extensions_plan)?;
     }
 
     let mut output = serde_json::to_string_pretty(&value)
@@ -1285,6 +1343,35 @@ fn apply_audit_config_into_value(
         })?;
     for id in &plan.ids_to_apply {
         ignore_arr.push(serde_json::Value::String(id.clone()));
+    }
+    Ok(())
+}
+
+fn apply_package_extensions_into_value(
+    value: &mut serde_json::Value,
+    plan: &super::migrate_package_extensions::PnpmPackageExtensionsPlan,
+) -> Result<(), LpmError> {
+    let lpm_obj = value
+        .as_object_mut()
+        .ok_or_else(|| LpmError::Migrate("package.json root is not an object".into()))?
+        .entry("lpm".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| LpmError::Migrate("package.json `lpm` is not an object".into()))?;
+    let ext_obj = lpm_obj
+        .entry("packageExtensions".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| {
+            LpmError::Migrate("package.json `lpm.packageExtensions` is not an object".into())
+        })?;
+    for (selector, spec) in &plan.to_apply {
+        let serialized = serde_json::to_value(spec).map_err(|e| {
+            LpmError::Internal(format!(
+                "failed to serialize packageExtensions entry `{selector}`: {e}"
+            ))
+        })?;
+        ext_obj.insert(selector.clone(), serialized);
     }
     Ok(())
 }

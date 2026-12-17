@@ -15,6 +15,13 @@ pub(super) fn enqueue_child_deps(
     info: &CachedPackageInfo,
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
+    if let Some(conflict) = info.package_extension_conflict(version) {
+        return Err(ResolveError::DependencyFetch {
+            package: parent_canonical.to_string(),
+            version: version.to_string(),
+            detail: conflict.to_owned(),
+        });
+    }
     let selected_from_workspace = info.workspace_versions.contains(version);
 
     if let Some(dependencies) = effective_dependencies(info, version) {

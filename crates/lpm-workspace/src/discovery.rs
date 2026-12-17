@@ -1622,6 +1622,8 @@ struct PnpmWorkspaceManifest {
     sync_injected_deps_after_scripts: Option<Vec<String>>,
     #[serde(default)]
     overrides: HashMap<String, serde_yaml::Value>,
+    #[serde(default, rename = "packageExtensions")]
+    package_extensions: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Default)]
@@ -1633,6 +1635,7 @@ struct PnpmWorkspaceConfig {
     sync_injected_deps_after_scripts: Option<Vec<String>>,
     overrides: HashMap<String, String>,
     unsupported_override_values: Vec<String>,
+    package_extensions: Option<serde_json::Value>,
 }
 
 impl PnpmWorkspaceManifest {
@@ -1656,6 +1659,12 @@ impl PnpmWorkspaceManifest {
         }
         unsupported_override_values.sort_unstable();
 
+        let package_extensions = self.package_extensions.and_then(|value| {
+            serde_json::to_value(value)
+                .ok()
+                .or(Some(serde_json::Value::Null))
+        });
+
         PnpmWorkspaceConfig {
             packages: self.packages,
             catalogs,
@@ -1664,6 +1673,7 @@ impl PnpmWorkspaceManifest {
             sync_injected_deps_after_scripts: self.sync_injected_deps_after_scripts,
             overrides,
             unsupported_override_values,
+            package_extensions,
         }
     }
 }
@@ -1746,6 +1756,28 @@ fn merge_pnpm_workspace_config(root_package: &mut PackageJson, config: &PnpmWork
             root_package
                 .unsupported_override_values
                 .push(selector.clone());
+        }
+    }
+
+    if let Some(yaml_extensions) = &config.package_extensions {
+        let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
+        match (&mut lpm.package_extensions, yaml_extensions) {
+            (None, value) => {
+                lpm.package_extensions = Some(value.clone());
+            }
+            (Some(serde_json::Value::Object(root_map)), serde_json::Value::Object(yaml_map)) => {
+                for (selector, spec) in yaml_map {
+                    if root_map.contains_key(selector) {
+                        tracing::warn!(
+                            selector = %selector,
+                            "package.json lpm.packageExtensions entry takes precedence over pnpm-workspace.yaml packageExtensions entry",
+                        );
+                    } else {
+                        root_map.insert(selector.clone(), spec.clone());
+                    }
+                }
+            }
+            (Some(_), _) => {}
         }
     }
 }

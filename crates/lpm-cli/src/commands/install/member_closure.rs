@@ -383,6 +383,8 @@ impl<'w> WorkspaceLinkGraph<'w> {
                 if !same_entries(&recorded.lpm_overrides, &current.lpm_overrides)
                     || !same_entries(&recorded.overrides, &current.overrides)
                     || !same_entries(&recorded.resolutions, &current.resolutions)
+                    || recorded.package_extensions_fingerprint
+                        != current.package_extensions_fingerprint
                 {
                     return Vec::new();
                 }
@@ -575,6 +577,10 @@ impl<'w> WorkspaceLinkGraph<'w> {
             lpm_overrides: state.lpm_overrides,
             overrides: state.overrides.into_owned(),
             resolutions: state.resolutions.into_owned(),
+            package_extensions_fingerprint: state
+                .package_extensions
+                .fingerprint()
+                .map(str::to_string),
             // The catalogs overrides resolve against: the root's.
             catalogs: &self.workspace.root_package.catalogs,
         })
@@ -724,6 +730,7 @@ struct ResolutionSettings<'w> {
     lpm_overrides: HashMap<String, String>,
     overrides: HashMap<String, String>,
     resolutions: HashMap<String, String>,
+    package_extensions_fingerprint: Option<String>,
     catalogs: &'w HashMap<String, HashMap<String, String>>,
 }
 
