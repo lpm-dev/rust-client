@@ -1836,7 +1836,7 @@ async fn optional_file_parent_and_unrelated_path_override_preserve_optionality_a
 }
 
 #[tokio::test]
-async fn file_peer_consumer_alongside_file_dep_path_override_resolves_single_provider() {
+async fn file_dep_path_override_does_not_leak_into_file_peer_consumer_provider() {
     let mock = MockRegistry::start().await;
     publish_versions(
         &mock,
@@ -3379,7 +3379,7 @@ async fn non_removal_path_override_does_not_break_workspace_member_peer_co_consu
 }
 
 #[tokio::test]
-async fn workspace_union_cold_install_honors_injected_member_path_override_alongside_direct_root() {
+async fn workspace_cold_install_honors_injected_member_path_override_alongside_direct_root() {
     let mock = MockRegistry::start().await;
     publish_versions(
         &mock,
@@ -3488,5 +3488,143 @@ async fn finalize_rejects_stale_file_parent_when_direct_root_uses_different_alia
     assert!(
         !out.status.success() && stderr.contains("finalized override"),
         "root alias `old` hit must not mask stale file parent `child@^2.0.0`:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn replay_preserves_absent_optional_peer_when_split_override_installs_matching_version() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "replay-absent-optional-peer",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "local-a": "file:./local-a",
+                "member-req": "workspace:*",
+                "member-opt": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-req": { "injected": true },
+                "member-opt": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "local-a>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/member-req/package.json",
+        r#"{ "name": "member-req", "version": "1.0.0", "peerDependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/member-opt/package.json",
+        r#"{
+            "name": "member-opt",
+            "version": "1.0.0",
+            "peerDependencies": { "child": "^2.0.0" },
+            "peerDependenciesMeta": { "child": { "optional": true } }
+        }"#,
+    );
+
+    let cold = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("cold install with absent optional peer");
+    assert!(
+        cold.status.success(),
+        "cold install failed:\n{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let check_absent = |root: &std::path::Path, label: &str| {
+        let mo = std::fs::canonicalize(root.join("node_modules/member-opt")).expect("member-opt");
+        assert!(
+            !mo.parent().unwrap().join("child").exists(),
+            "{label}: member-opt's optional peer must stay absent instead of linking local-a's split child@2.0.0"
+        );
+    };
+    check_absent(project.path(), "cold");
+
+    for mode in ["--frozen-lockfile", "--offline"] {
+        std::fs::remove_dir_all(project.path().join("node_modules")).expect("rm node_modules");
+        let replay = lpm_with_registry(&project, &mock.url())
+            .args(["install", mode, "--no-skills", "--no-audit-after-install"])
+            .output()
+            .expect("replay absent optional peer");
+        assert!(
+            replay.status.success(),
+            "replay ({mode}) failed:\n{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        check_absent(project.path(), mode);
+    }
+}
+
+#[tokio::test]
+async fn finalize_rejects_stale_root_and_file_edge_when_co_declared_alias_has_different_override_hit()
+ {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "anchor", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "co-declared-alias-root-finalize",
+            "version": "1.0.0",
+            "dependencies": {
+                "old": "npm:child@^1.0.0",
+                "child": "^2.0.0",
+                "local-a": "file:./local-a"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^2.0.0" } }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor with co-declared alias + child@^2");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("finalized override"),
+        "co-declared root alias `old` hit must not mask stale `child@^2.0.0`:\n{stderr}"
     );
 }

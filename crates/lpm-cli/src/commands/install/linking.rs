@@ -776,6 +776,7 @@ pub(super) async fn run_link_and_finish(
     package_extensions: &lpm_resolver::PackageExtensionSet,
     overrides: &OverrideSet,
     removed_peers: &std::collections::BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
+    lockfile_peer_context_authoritative: bool,
     route_table: &RouteTable,
 ) -> Result<(), LpmError> {
     crate::security_floor::clear_recorded_suppressions();
@@ -874,13 +875,26 @@ pub(super) async fn run_link_and_finish(
         // and makes a copy no earlier install left in the store.
         populate_local_folder_objects(project_dir, &link_targets, &store_v2).await?;
         let v2_targets = build_v2_targets(&packages, &link_targets)?;
-        lpm_linker::v2::link_packages_v2(
-            project_dir,
-            v2_targets,
-            &store_v2,
-            linker_mode,
-            pkg.name.as_deref(),
-        )?
+        let authoritative_peer_context = !used_lockfile || lockfile_peer_context_authoritative;
+        if authoritative_peer_context {
+            lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                pkg.name.as_deref(),
+                compatibility_bin_names,
+            )?
+        } else {
+            lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                pkg.name.as_deref(),
+                compatibility_bin_names,
+            )?
+        }
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {

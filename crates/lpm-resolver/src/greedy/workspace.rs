@@ -104,9 +104,9 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
             policies.len()
         )));
     }
-    let has_promoted_source_parents =
-        !overrides.is_empty() && roots.iter().any(|r| !r.promoted_source_parents.is_empty());
-    if overrides.has_removals() || overrides.has_parent_ranges() || has_promoted_source_parents {
+    let has_promoted_path_overrides = !overrides.split_targets().is_empty()
+        && roots.iter().any(|r| !r.promoted_source_parents.is_empty());
+    if overrides.has_removals() || overrides.has_parent_ranges() || has_promoted_path_overrides {
         let reason = if overrides.has_removals() {
             "override-removals"
         } else if overrides.has_parent_ranges() {
@@ -559,7 +559,6 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
     let mut dependencies = HashMap::with_capacity(dependency_count);
     let mut optional_names = HashSet::with_capacity(dependency_count);
     let mut declarations = HashMap::with_capacity(dependency_count);
-    let mut promoted_source_parents = HashMap::new();
     let mut all_slots = Vec::with_capacity(roots.len());
     let mut root_specifier_isolated_count = 0usize;
 
@@ -592,8 +591,7 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
                     target,
                     optional,
                     alias,
-                    declared: !root.undeclared_names.contains(local)
-                        && !root.promoted_source_parents.contains_key(local),
+                    declared: !root.undeclared_names.contains(local),
                 },
                 range,
             ));
@@ -618,9 +616,6 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
             if slot.declared {
                 declarations.insert(slot.synthetic.clone(), (root_index, slot.local.clone()));
             }
-            if let Some(parents) = root.promoted_source_parents.get(&slot.local) {
-                promoted_source_parents.insert(slot.synthetic.clone(), parents.clone());
-            }
             dependencies.insert(
                 slot.synthetic.clone(),
                 format!("npm:{}@{range}", slot.target),
@@ -632,8 +627,7 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
 
     let eligible_importer_count = all_slots.iter().filter(|slots| slots.is_some()).count();
     let mut union = RootDependencies::with_optional_names(dependencies, optional_names)
-        .with_workspace_specs(union_workspace_specs(roots))
-        .with_promoted_source_parents(promoted_source_parents);
+        .with_workspace_specs(union_workspace_specs(roots));
     union.union_declarations = Some(crate::resolve::UnionDeclarations {
         by_root: declarations,
         importer_count: eligible_importer_count,

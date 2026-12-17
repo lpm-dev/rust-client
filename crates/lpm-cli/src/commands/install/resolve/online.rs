@@ -642,30 +642,25 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 if !non_registry_source_deps.is_empty() {
                                     split_source_map(&mut non_registry_source_deps);
                                 }
-                                let v2_has_split_candidate = !v2_workspace_root_pre_resolve
-                                    .source_deps
-                                    .is_empty()
-                                    && v2_workspace_root_pre_resolve
-                                        .source_deps
-                                        .values()
-                                        .flatten()
-                                        .any(|sdep| {
-                                            if !matches!(sdep.kind, DepKind::Registry)
-                                                || !matches!(sdep.role, SourceDepRole::Dependency)
-                                                || sdep.registry_root.is_some()
-                                            {
-                                                return false;
-                                            }
-                                            let alias = lpm_resolver::ranges::parse_npm_alias(
-                                                &sdep.raw_spec,
-                                            );
-                                            let target_name = alias
-                                                .as_ref()
-                                                .map_or(sdep.local_name.as_str(), |a| {
-                                                    a.target.as_str()
-                                                });
-                                            override_set.split_targets().contains(target_name)
-                                        });
+                                let v2_source_deps_for_check = bound_v2_source_deps
+                                    .as_ref()
+                                    .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
+                                let v2_has_split_candidate = !v2_source_deps_for_check.is_empty()
+                                    && v2_source_deps_for_check.values().flatten().any(|sdep| {
+                                        if !matches!(sdep.kind, DepKind::Registry)
+                                            || !matches!(sdep.role, SourceDepRole::Dependency)
+                                            || sdep.registry_root.is_some()
+                                        {
+                                            return false;
+                                        }
+                                        let alias =
+                                            lpm_resolver::ranges::parse_npm_alias(&sdep.raw_spec);
+                                        let target_name =
+                                            alias.as_ref().map_or(sdep.local_name.as_str(), |a| {
+                                                a.target.as_str()
+                                            });
+                                        override_set.split_targets().contains(target_name)
+                                    });
                                 if v2_has_split_candidate {
                                     let v2_map = bound_v2_source_deps.get_or_insert_with(|| {
                                         v2_workspace_root_pre_resolve.source_deps.clone()
@@ -1392,8 +1387,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         let v2_source_deps = bound_v2_source_deps
             .as_ref()
             .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
-        let filtered_v2_source_deps = if used_lockfile && override_set.has_removals() {
-            filter_v2_source_deps_for_locked_replay(&packages, v2_source_deps)
+        let filtered_v2_source_deps = if used_lockfile {
+            filter_v2_source_deps_for_locked_replay(
+                &packages,
+                v2_source_deps,
+                override_set.has_removals(),
+            )
         } else {
             None
         };

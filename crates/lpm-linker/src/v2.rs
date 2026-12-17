@@ -254,6 +254,35 @@ pub fn link_packages_v2_with_compatibility_bin_names(
         linker_mode,
         compatibility_bin_names,
     )?;
+    link_packages_v2_with_plan(project_dir, plan, store, self_package_name)
+}
+
+/// Materialize the v2 install set using authoritative peer edges (skipping
+/// fallback peer derivation from package manifests).
+pub fn link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
+    project_dir: &Path,
+    targets: Vec<V2Target>,
+    store: &Store,
+    linker_mode: LinkerMode,
+    self_package_name: Option<&str>,
+    compatibility_bin_names: &[String],
+) -> Result<LinkResult, LpmError> {
+    let plan = link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+        project_dir,
+        targets,
+        store,
+        linker_mode,
+        compatibility_bin_names,
+    )?;
+    link_packages_v2_with_plan(project_dir, plan, store, self_package_name)
+}
+
+fn link_packages_v2_with_plan(
+    project_dir: &Path,
+    plan: LinkPlanV2,
+    store: &Store,
+    self_package_name: Option<&str>,
+) -> Result<LinkResult, LpmError> {
     let augmented_slice = &plan.augmented_targets[..];
 
     // Materialize link entries in parallel for installs above the

@@ -3239,17 +3239,43 @@ async fn validate_installed_packages_against_finalized_overrides(
         parents.dedup();
     }
 
-    let root_declares_name = |name: &str| {
-        root_package.dependencies.contains_key(name)
-            || root_package.dev_dependencies.contains_key(name)
-            || root_package.optional_dependencies.contains_key(name)
+    let root_declared_spec = |name: &str| -> Option<&str> {
+        root_package
+            .dependencies
+            .get(name)
+            .or_else(|| root_package.dev_dependencies.get(name))
+            .or_else(|| root_package.optional_dependencies.get(name))
+            .map(String::as_str)
     };
-    let root_manifest_declares = |pkg: &InstallPackage| {
-        pkg.root_link_names.as_ref().map_or_else(
-            || root_declares_name(&pkg.name),
-            |names| names.iter().any(|name| root_declares_name(name)),
-        )
-    };
+    let root_declares_name = |name: &str| root_declared_spec(name).is_some();
+    let root_slot_range =
+        |local_name: &str, canonical_pkg: &str| -> Option<lpm_resolver::NpmRange> {
+            let raw = root_declared_spec(local_name)?;
+            let resolved_raw = if let Some(catalog_rest) = raw.strip_prefix("catalog:") {
+                let catalog_name = if catalog_rest.is_empty() {
+                    "default"
+                } else {
+                    catalog_rest
+                };
+                root_package
+                    .catalogs
+                    .get(catalog_name)
+                    .and_then(|entries| entries.get(local_name))
+                    .cloned()
+            } else {
+                Some(raw.to_string())
+            }?;
+            if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(&resolved_raw) {
+                if alias.target != canonical_pkg {
+                    return None;
+                }
+                lpm_resolver::NpmRange::parse(&alias.range).ok()
+            } else if local_name == canonical_pkg {
+                lpm_resolver::NpmRange::parse(&resolved_raw).ok()
+            } else {
+                None
+            }
+        };
 
     let mut metadata_cache: HashMap<String, Option<Vec<lpm_resolver::NpmVersion>>> = HashMap::new();
 
@@ -3281,8 +3307,21 @@ async fn validate_installed_packages_against_finalized_overrides(
                 edges.push((Some(*name), ver.clone(), *is_source_backed, Some(*local)));
             }
         }
-        let is_declared_direct_root = pkg.is_direct && root_manifest_declares(pkg);
-        if is_declared_direct_root || edges.is_empty() {
+        let mut added_root_edge = false;
+        if pkg.is_direct {
+            if let Some(names) = &pkg.root_link_names {
+                for name in names {
+                    if root_declares_name(name) {
+                        edges.push((None, None, false, Some(name.as_str())));
+                        added_root_edge = true;
+                    }
+                }
+            } else if root_declares_name(&pkg.name) {
+                edges.push((None, None, false, Some(pkg.name.as_str())));
+                added_root_edge = true;
+            }
+        }
+        if !added_root_edge && edges.is_empty() {
             edges.push((None, None, false, None));
         }
 
@@ -3291,6 +3330,11 @@ async fn validate_installed_packages_against_finalized_overrides(
 
         for (parent_name, parent_ver, parent_is_source_backed, edge_local_name) in edges {
             let parent_ver_norm = parent_ver.as_ref().map(ToString::to_string);
+            let slot_range_filter = if parent_name.is_none() {
+                edge_local_name.and_then(|local| root_slot_range(local, &pkg.name))
+            } else {
+                None
+            };
             let mut natural_candidates: Vec<lpm_resolver::NpmVersion> = applied_overrides
                 .iter()
                 .filter(|hit| {
@@ -3304,6 +3348,11 @@ async fn validate_installed_packages_against_finalized_overrides(
                 })
                 .filter_map(|hit| hit.from_version.as_deref())
                 .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
+                .filter(|ver| {
+                    slot_range_filter
+                        .as_ref()
+                        .is_none_or(|range| range.satisfies(ver))
+                })
                 .collect();
             let shares_declared_direct_root = parent_is_source_backed
                 && pkg.is_direct
@@ -3317,6 +3366,8 @@ async fn validate_installed_packages_against_finalized_overrides(
                             })
                 });
             if natural_candidates.is_empty() && shares_declared_direct_root {
+                let shared_slot_range =
+                    edge_local_name.and_then(|local| root_slot_range(local, &pkg.name));
                 natural_candidates.extend(
                     applied_overrides
                         .iter()
@@ -3326,7 +3377,12 @@ async fn validate_installed_packages_against_finalized_overrides(
                                 && hit.via_parent.is_none()
                         })
                         .filter_map(|hit| hit.from_version.as_deref())
-                        .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok()),
+                        .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
+                        .filter(|ver| {
+                            shared_slot_range
+                                .as_ref()
+                                .is_none_or(|range| range.satisfies(ver))
+                        }),
                 );
             }
             if natural_candidates.is_empty() {

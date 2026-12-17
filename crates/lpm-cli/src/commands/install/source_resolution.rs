@@ -4795,34 +4795,51 @@ pub(super) const LPM_SOURCE_OVERRIDE_ROOT_PREFIX: &str = "lpm-source-override-";
 pub(super) fn filter_v2_source_deps_for_locked_replay(
     packages: &[InstallPackage],
     v2_source_deps: &HashMap<String, Vec<SourceDep>>,
+    filter_removed_deps: bool,
 ) -> Option<HashMap<String, Vec<SourceDep>>> {
-    let locked_member_deps: HashMap<&str, HashSet<&str>> = packages
+    let locked_members: HashMap<&str, (HashSet<&str>, HashSet<&str>)> = packages
         .iter()
         .filter(|p| v2_source_deps.contains_key(&p.source))
         .map(|p| {
-            (
-                p.source.as_str(),
-                p.dependencies
-                    .iter()
-                    .map(|(local, _)| local.as_str())
-                    .collect(),
-            )
+            let deps = p
+                .dependencies
+                .iter()
+                .map(|(local, _)| local.as_str())
+                .collect();
+            let peers = p
+                .peers
+                .iter()
+                .map(|edge| edge.local_name.as_str())
+                .collect();
+            (p.source.as_str(), (deps, peers))
         })
         .collect();
-    if locked_member_deps.is_empty() {
+    if locked_members.is_empty() {
         return None;
     }
     Some(
         v2_source_deps
             .iter()
             .map(|(source, sdeps)| {
-                let kept = if let Some(locked_deps) = locked_member_deps.get(source.as_str()) {
+                let kept = if let Some((locked_deps, locked_peers)) =
+                    locked_members.get(source.as_str())
+                {
                     sdeps
                         .iter()
                         .filter(|sdep| {
-                            !(matches!(sdep.kind, DepKind::Registry)
-                                && matches!(sdep.role, SourceDepRole::Dependency))
-                                || locked_deps.contains(sdep.local_name.as_str())
+                            if !matches!(sdep.kind, DepKind::Registry) {
+                                return true;
+                            }
+                            match sdep.role {
+                                SourceDepRole::Dependency => {
+                                    !filter_removed_deps
+                                        || locked_deps.contains(sdep.local_name.as_str())
+                                }
+                                SourceDepRole::Peer => {
+                                    !sdep.optional
+                                        || locked_peers.contains(sdep.local_name.as_str())
+                                }
+                            }
                         })
                         .cloned()
                         .collect()

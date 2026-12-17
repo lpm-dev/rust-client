@@ -2208,8 +2208,12 @@ pub(super) async fn run_offline_install_phase(
         .iter()
         .map(install_pkg_key)
         .collect::<HashSet<_>>();
-    let filtered_v2_source_deps = if !member_keys.is_empty() && override_set.has_removals() {
-        filter_v2_source_deps_for_locked_replay(&locked, &v2_workspace_root_pre_resolve.source_deps)
+    let filtered_v2_source_deps = if !member_keys.is_empty() {
+        filter_v2_source_deps_for_locked_replay(
+            &locked,
+            &v2_workspace_root_pre_resolve.source_deps,
+            override_set.has_removals(),
+        )
     } else {
         None
     };
@@ -2423,6 +2427,8 @@ pub(super) async fn run_offline_install_phase(
         package_extensions,
         override_set,
         &fast.lockfile.removed_peers,
+        fast.lockfile.metadata.lockfile_version
+            >= MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE,
         route_table,
     )
     .await;
