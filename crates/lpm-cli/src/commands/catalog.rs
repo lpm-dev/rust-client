@@ -18,6 +18,8 @@ pub enum CatalogCmd {
         #[arg(long, required = true)]
         resolved: bool,
     },
+    /// Hoist repeated registry dependencies across workspace manifests into root catalogs.
+    Migrate(super::catalog_migrate::CatalogMigrateArgs),
 }
 
 pub fn run(cwd: &Path, action: CatalogCmd, json_output: bool) -> Result<(), LpmError> {
@@ -27,6 +29,7 @@ pub fn run(cwd: &Path, action: CatalogCmd, json_output: bool) -> Result<(), LpmE
             debug_assert!(resolved, "the parser requires `--resolved`");
             show_resolved_catalog_entries(cwd, json_output)
         }
+        CatalogCmd::Migrate(args) => super::catalog_migrate::run_migrate(cwd, args, json_output),
     }
 }
 

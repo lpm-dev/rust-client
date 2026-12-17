@@ -1,0 +1,53 @@
+---
+source: tests/workflows/tests/catalog_migrate.rs
+expression: dry_json
+---
+{
+  "success": true,
+  "mode": "dry_run",
+  "catalog": "default",
+  "reference": "catalog:",
+  "min_workspaces": 2,
+  "resolution_neutral": true,
+  "lockfile_updated": false,
+  "changed": true,
+  "migrated_count": 1,
+  "rewritten_occurrences": 2,
+  "conflict_count": 1,
+  "skipped_count": 1,
+  "migrated": [
+    {
+      "package": "shared-pkg",
+      "specifier": "^1.0.0",
+      "catalog": "default",
+      "reference": "catalog:",
+      "workspaces": [
+        "packages/a",
+        "packages/b"
+      ],
+      "occurrences": 2,
+      "conflict_resolved": false,
+      "previous_specifiers": []
+    }
+  ],
+  "conflicts": [
+    {
+      "package": "conflict-pkg",
+      "reason": "version_conflict",
+      "specifiers": {
+        "^1.0.0": [
+          "packages/a"
+        ],
+        "^2.0.0": [
+          "packages/b"
+        ]
+      }
+    }
+  ],
+  "files_modified": [
+    "lpm.lock",
+    "package.json",
+    "packages/a/package.json",
+    "packages/b/package.json"
+  ]
+}

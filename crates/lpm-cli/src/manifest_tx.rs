@@ -43,7 +43,7 @@
 //! and converge. This is documented as a known limitation of the rollback
 //! boundary.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -68,7 +68,7 @@ pub struct ManifestTransaction {
     /// `Some(bytes)` if the file existed at snapshot time, or `None` if
     /// it did not (rollback removes the file in that case).
     snapshots: Vec<SnapshotEntry>,
-    snapshot_paths: HashSet<PathBuf>,
+    snapshot_indices: HashMap<PathBuf, usize>,
     in_memory_snapshot_bytes: usize,
     /// Files deleted on rollback, regardless of their pre-snapshot state.
     /// Cache files where stale data is worse than no data.
@@ -285,10 +285,13 @@ impl ManifestTransaction {
         invalidate: &[&Path],
     ) -> std::io::Result<Self> {
         let mut snapshots = Vec::with_capacity(required.len() + optional.len());
-        let mut snapshot_paths = HashSet::with_capacity(required.len() + optional.len());
+        let mut snapshot_indices = HashMap::with_capacity(required.len() + optional.len());
         let mut in_memory_snapshot_bytes = 0;
 
         for path in required {
+            if snapshot_indices.contains_key(*path) {
+                continue;
+            }
             let metadata = std::fs::symlink_metadata(path)?;
             if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
                 return Err(std::io::Error::new(
@@ -301,6 +304,7 @@ impl ManifestTransaction {
             }
             let bytes = lpm_common::read_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
                 .map_err(std::io::Error::other)?;
+            let idx = snapshots.len();
             snapshots.push(SnapshotEntry {
                 path: path.to_path_buf(),
                 original: Some(SnapshotContent::from_bytes(
@@ -309,12 +313,12 @@ impl ManifestTransaction {
                 )?),
                 restore_guard: None,
             });
-            snapshot_paths.insert(path.to_path_buf());
+            snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
         }
 
         Self::finish_install_state_snapshot(
             snapshots,
-            snapshot_paths,
+            snapshot_indices,
             in_memory_snapshot_bytes,
             optional,
             invalidate,
@@ -329,17 +333,20 @@ impl ManifestTransaction {
         invalidate: &[&Path],
     ) -> std::io::Result<Self> {
         let mut snapshots = Vec::with_capacity(required.len() + optional.len());
-        let mut snapshot_paths = HashSet::with_capacity(required.len() + optional.len());
+        let mut snapshot_indices = HashMap::with_capacity(required.len() + optional.len());
         let mut in_memory_snapshot_bytes = 0;
         Self::snapshot_optional_paths(
             &mut snapshots,
-            &mut snapshot_paths,
+            &mut snapshot_indices,
             &mut in_memory_snapshot_bytes,
             optional,
         )?;
         let invalidate = invalidate.iter().map(|p| p.to_path_buf()).collect();
 
         for (path, expected) in required {
+            if snapshot_indices.contains_key(*path) {
+                continue;
+            }
             let metadata = std::fs::symlink_metadata(path)?;
             if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
                 return Err(std::io::Error::new(
@@ -358,6 +365,7 @@ impl ManifestTransaction {
                     format!("{} changed since it was read", path.display()),
                 ));
             }
+            let idx = snapshots.len();
             snapshots.push(SnapshotEntry {
                 path: path.to_path_buf(),
                 original: Some(SnapshotContent::from_bytes(
@@ -366,12 +374,12 @@ impl ManifestTransaction {
                 )?),
                 restore_guard: None,
             });
-            snapshot_paths.insert(path.to_path_buf());
+            snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
         }
 
         Ok(Self {
             snapshots,
-            snapshot_paths,
+            snapshot_indices,
             in_memory_snapshot_bytes,
             invalidate,
             rollback_dirs: Vec::new(),
@@ -382,21 +390,21 @@ impl ManifestTransaction {
 
     fn finish_install_state_snapshot(
         mut snapshots: Vec<SnapshotEntry>,
-        mut snapshot_paths: HashSet<PathBuf>,
+        mut snapshot_indices: HashMap<PathBuf, usize>,
         mut in_memory_snapshot_bytes: usize,
         optional: &[&Path],
         invalidate: &[&Path],
     ) -> std::io::Result<Self> {
         Self::snapshot_optional_paths(
             &mut snapshots,
-            &mut snapshot_paths,
+            &mut snapshot_indices,
             &mut in_memory_snapshot_bytes,
             optional,
         )?;
 
         Ok(Self {
             snapshots,
-            snapshot_paths,
+            snapshot_indices,
             in_memory_snapshot_bytes,
             invalidate: invalidate.iter().map(|p| p.to_path_buf()).collect(),
             rollback_dirs: Vec::new(),
@@ -407,12 +415,12 @@ impl ManifestTransaction {
 
     fn snapshot_optional_paths(
         snapshots: &mut Vec<SnapshotEntry>,
-        snapshot_paths: &mut HashSet<PathBuf>,
+        snapshot_indices: &mut HashMap<PathBuf, usize>,
         in_memory_snapshot_bytes: &mut usize,
         optional: &[&Path],
     ) -> std::io::Result<()> {
         for path in optional {
-            if !snapshot_paths.insert(path.to_path_buf()) {
+            if snapshot_indices.contains_key(*path) {
                 continue;
             }
             let original = match SnapshotContent::from_path(path, in_memory_snapshot_bytes) {
@@ -420,17 +428,19 @@ impl ManifestTransaction {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             };
+            let idx = snapshots.len();
             snapshots.push(SnapshotEntry {
                 path: path.to_path_buf(),
                 original,
                 restore_guard: None,
             });
+            snapshot_indices.insert(path.to_path_buf(), idx);
         }
         Ok(())
     }
 
     pub fn snapshot_optional_path(&mut self, path: &Path) -> std::io::Result<()> {
-        if !self.snapshot_paths.insert(path.to_path_buf()) {
+        if self.snapshot_indices.contains_key(path) {
             return Ok(());
         }
         let original = match SnapshotContent::from_path(path, &mut self.in_memory_snapshot_bytes) {
@@ -438,11 +448,13 @@ impl ManifestTransaction {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
+        let idx = self.snapshots.len();
         self.snapshots.push(SnapshotEntry {
             path: path.to_path_buf(),
             original,
             restore_guard: None,
         });
+        self.snapshot_indices.insert(path.to_path_buf(), idx);
         Ok(())
     }
 
@@ -451,9 +463,10 @@ impl ManifestTransaction {
         path: &Path,
         original_bytes: Option<Vec<u8>>,
     ) -> std::io::Result<()> {
-        if !self.snapshot_paths.insert(path.to_path_buf()) {
+        if self.snapshot_indices.contains_key(path) {
             return Ok(());
         }
+        let idx = self.snapshots.len();
         self.snapshots.push(SnapshotEntry {
             path: path.to_path_buf(),
             original: original_bytes
@@ -461,6 +474,7 @@ impl ManifestTransaction {
                 .transpose()?,
             restore_guard: None,
         });
+        self.snapshot_indices.insert(path.to_path_buf(), idx);
         Ok(())
     }
 
@@ -489,7 +503,7 @@ impl ManifestTransaction {
         path: &Path,
         mut original: std::fs::File,
     ) -> std::io::Result<()> {
-        if !self.snapshot_paths.insert(path.to_path_buf()) {
+        if self.snapshot_indices.contains_key(path) {
             return Ok(());
         }
         if !original.metadata()?.is_file() {
@@ -499,11 +513,13 @@ impl ManifestTransaction {
             ));
         }
         original.seek(SeekFrom::Start(0))?;
+        let idx = self.snapshots.len();
         self.snapshots.push(SnapshotEntry {
             path: path.to_path_buf(),
             original: Some(SnapshotContent::File(original)),
             restore_guard: None,
         });
+        self.snapshot_indices.insert(path.to_path_buf(), idx);
         Ok(())
     }
 
@@ -512,35 +528,44 @@ impl ManifestTransaction {
         path: &Path,
         expected_current_bytes: &[u8],
     ) -> std::io::Result<()> {
-        let entry = self
-            .snapshots
-            .iter_mut()
-            .find(|entry| entry.path == path)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("transaction does not snapshot {}", path.display()),
-                )
-            })?;
-        entry.restore_guard = Some(PathFingerprint::File(FileFingerprint::from_bytes(
-            expected_current_bytes,
-        )));
+        let idx = *self.snapshot_indices.get(path).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("transaction does not snapshot {}", path.display()),
+            )
+        })?;
+        self.snapshots[idx].restore_guard = Some(PathFingerprint::File(
+            FileFingerprint::from_bytes(expected_current_bytes),
+        ));
         Ok(())
     }
 
     pub fn restore_only_if_current(&mut self, path: &Path) -> std::io::Result<()> {
         let current = PathFingerprint::from_path(path)?;
-        let entry = self
-            .snapshots
-            .iter_mut()
-            .find(|entry| entry.path == path)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("transaction does not snapshot {}", path.display()),
-                )
-            })?;
-        entry.restore_guard = Some(current);
+        let idx = *self.snapshot_indices.get(path).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("transaction does not snapshot {}", path.display()),
+            )
+        })?;
+        self.snapshots[idx].restore_guard = Some(current);
+        Ok(())
+    }
+
+    pub(crate) fn verify_guarded_path(&self, path: &Path) -> std::io::Result<()> {
+        let Some(&idx) = self.snapshot_indices.get(path) else {
+            return Ok(());
+        };
+        let entry = &self.snapshots[idx];
+        let Some(expected) = entry.restore_guard else {
+            return Ok(());
+        };
+        if !expected.matches_path(&entry.path)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} changed during the transaction", entry.path.display()),
+            ));
+        }
         Ok(())
     }
 
