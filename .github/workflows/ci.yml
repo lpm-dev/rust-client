@@ -59,6 +59,7 @@ jobs:
       pull-requests: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
+      stacked: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' && github.event.pull_request.head.repo.full_name == github.repository }}
       packages: ${{ steps.plan.outputs.packages }}
       jobs: ${{ steps.plan.outputs.jobs }}
       tier: ${{ steps.plan.outputs.tier }}
@@ -134,6 +135,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: ${{ needs.plan.outputs.stacked == 'true' && 1 || 2 }}
       matrix:
         os: [ubuntu-latest, windows-latest]
     env:
@@ -161,8 +163,11 @@ jobs:
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
 
+  # Pair short checks within an upper stack member. A third job in a
+  # concurrency group would cancel a pending check, so never share across runs.
   lint:
     needs: plan
+    concurrency: ci-${{ github.run_id }}-lint
     if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'lint')
     name: Lint
     runs-on: ubuntu-latest
@@ -351,6 +356,7 @@ jobs:
 
   musl:
     needs: plan
+    concurrency: ci-${{ github.run_id }}-musl
     if: needs.plan.outputs.tier == 'true'
     name: Linux musl x64
     runs-on: ubuntu-24.04
@@ -417,6 +423,7 @@ jobs:
 
   experimental-http3:
     needs: plan
+    concurrency: ci-${{ github.run_id }}-${{ needs.plan.outputs.stacked == 'true' && 'musl' || 'experimental-http3' }}
     if: needs.plan.outputs.tier == 'true'
     name: Experimental HTTP/3 feature
     runs-on: ubuntu-latest
@@ -461,7 +468,7 @@ jobs:
     env:
       MODE: ${{ needs.plan.outputs.mode }}
       PACKAGES: ${{ needs.plan.outputs.packages }}
-      PARTITION: hash:${{ matrix.partition }}/2
+      PARTITION: ${{ matrix.partition }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -753,6 +760,7 @@ jobs:
 
   wiping-allocator-miri:
     needs: plan
+    concurrency: ci-${{ github.run_id }}-${{ needs.plan.outputs.stacked == 'true' && 'windows-clippy' || 'wiping-allocator-miri' }}
     if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'wiping-allocator-miri')
     name: Wiping allocator under Miri
     runs-on: ubuntu-latest
@@ -784,6 +792,7 @@ jobs:
 
   engine-compatibility:
     needs: plan
+    concurrency: ci-${{ github.run_id }}-${{ needs.plan.outputs.stacked == 'true' && 'lint' || 'engine-compatibility' }}
     if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'engine-compatibility')
     name: The shipped engine reads local history
     runs-on: ubuntu-latest
@@ -937,6 +946,7 @@ jobs:
   # `cfg(windows)` or `cfg(not(unix))` is linted nowhere else.
   windows-clippy:
     needs: plan
+    concurrency: ci-${{ github.run_id }}-windows-clippy
     if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'windows-clippy')
     name: Windows clippy
     runs-on: windows-latest
