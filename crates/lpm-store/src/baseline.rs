@@ -1029,6 +1029,39 @@ pub struct V2LinkWrites {
 }
 
 impl V2LinkWrites {
+    /// Remove the tree snapshot of every locked virtual-store link entry before
+    /// mutating its files in place so a mid-write crash forces the next install
+    /// to heal from the pristine object.
+    pub fn invalidate_snapshots(&self) -> Result<(), lpm_common::LpmError> {
+        for entry in &self.entries {
+            crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Return true when every locked virtual-store link entry already carries a
+    /// layout-content tree snapshot bound to the current `policy`'s pristine
+    /// object integrity. Used on idempotent warm installs to avoid re-hashing
+    /// unchanged patched packages.
+    pub fn has_matching_layout_snapshots(&self, policy: crate::v2::ObjectIntegrityPolicy) -> bool {
+        self.entries.iter().all(|entry| {
+            let Ok(object_dir) = entry.store.paths().object_dir(&entry.meta.source_sri) else {
+                return false;
+            };
+            let Ok(expected_source) = crate::v2::integrity::object_integrity_for_link(
+                &object_dir,
+                &entry.meta.source_sri,
+                policy,
+            ) else {
+                return false;
+            };
+            crate::v2::integrity::read_tree_snapshot(&entry.link_dir).is_some_and(|snapshot| {
+                snapshot.content_integrity == expected_source
+                    && snapshot.layout_content_integrity.is_some()
+            })
+        })
+    }
+
     /// Record a layout-content tree snapshot for every locked virtual-store
     /// link entry after patching succeeds. Subsequent installs reuse the
     /// patched entry through the store's native metadata/content verification
@@ -1077,6 +1110,25 @@ pub fn begin_v2_link_writes<'a>(
     package_dirs: impl IntoIterator<Item = &'a Path>,
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<V2LinkWrites, lpm_common::LpmError> {
+    acquire_v2_link_writes(package_dirs, lpm_root, true)
+}
+
+/// Acquire the build-entry locks of virtual-store link entries without
+/// immediately deleting their tree snapshots. Callers that are about to mutate
+/// files in place must call [`V2LinkWrites::invalidate_snapshots`] before the
+/// first write.
+pub fn begin_v2_link_writes_preserving_snapshots<'a>(
+    package_dirs: impl IntoIterator<Item = &'a Path>,
+    lpm_root: &lpm_common::LpmRoot,
+) -> Result<V2LinkWrites, lpm_common::LpmError> {
+    acquire_v2_link_writes(package_dirs, lpm_root, false)
+}
+
+fn acquire_v2_link_writes<'a>(
+    package_dirs: impl IntoIterator<Item = &'a Path>,
+    lpm_root: &lpm_common::LpmRoot,
+    forget_snapshots: bool,
+) -> Result<V2LinkWrites, lpm_common::LpmError> {
     let mut entries = Vec::new();
     for package_dir in package_dirs {
         if let Some(entry) = link_entry_for_write(package_dir, lpm_root)? {
@@ -1104,7 +1156,9 @@ pub fn begin_v2_link_writes<'a>(
                 entry.package_dir.display()
             )));
         }
-        crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+        if forget_snapshots {
+            crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+        }
     }
     Ok(V2LinkWrites {
         entries,
@@ -1325,6 +1379,37 @@ mod tests {
 
         assert_eq!(writes.lock_count(), 1);
         assert!(!link_dir.join(".lpm-tree-snapshot.json").exists());
+    }
+
+    #[test]
+    fn record_patched_layout_snapshots_allows_reuse_and_invalidates_when_sibling_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lpm_root, link_dir, package_dir) = populated_lodash_link(dir.path());
+        let policy = crate::v2::ObjectIntegrityPolicy::Tree;
+
+        let writes =
+            begin_v2_link_writes_preserving_snapshots([package_dir.as_path()], &lpm_root).unwrap();
+        assert!(!writes.has_matching_layout_snapshots(policy));
+        writes.invalidate_snapshots().unwrap();
+        std::fs::write(
+            package_dir.join("index.js"),
+            "module.exports = 'patched';\n",
+        )
+        .unwrap();
+        writes.record_patched_layout_snapshots(policy).unwrap();
+        assert!(writes.has_matching_layout_snapshots(policy));
+        drop(writes);
+
+        let snapshot = crate::v2::integrity::read_tree_snapshot(&link_dir).unwrap();
+        assert!(snapshot.layout_content_integrity.is_some());
+        assert!(snapshot.shallow_guard().is_none());
+
+        // A second preserving-snapshot acquisition recognizes the layout snapshot.
+        let warm =
+            begin_v2_link_writes_preserving_snapshots([package_dir.as_path()], &lpm_root).unwrap();
+        assert!(warm.has_matching_layout_snapshots(policy));
+        assert!(link_dir.join(".lpm-tree-snapshot.json").is_file());
+        drop(warm);
     }
 
     #[cfg(unix)]

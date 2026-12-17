@@ -3250,6 +3250,7 @@ async fn run_with_options_under_store_lock(
     let link_phase = run_online_link_phase(OnlineLinkPhaseInput {
         start,
         project_dir,
+        lpm_root,
         package_name: pkg.name.as_deref(),
         packages: &packages,
         link_targets: &link_targets,
@@ -3280,6 +3281,7 @@ async fn run_with_options_under_store_lock(
         store.finish_link_preclones();
     }
     let mut link_result = link_phase.link_result;
+    let pre_sealed_patch_counts = link_phase.pre_sealed_patch_counts;
     let link_ms = link_phase.link_ms;
     let wf_link_start_ms = link_phase.waterfall_start_ms;
     let wf_link_end_ms = link_phase.waterfall_end_ms;
@@ -3324,6 +3326,7 @@ async fn run_with_options_under_store_lock(
         &current_patches,
         &current_lockfile_patches,
         &link_result,
+        &pre_sealed_patch_counts,
         &store,
         project_dir,
         &omitted_patch_targets,

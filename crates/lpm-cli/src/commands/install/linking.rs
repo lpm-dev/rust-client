@@ -532,9 +532,119 @@ pub(super) fn relink_bins_after_lifecycle_build(
     Ok(result.bin_linked)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn link_v2_packages_with_patched_entries_sealed(
+    project_dir: &Path,
+    v2_targets: Vec<lpm_linker::v2::V2Target>,
+    store_v2: &lpm_store::v2::Store,
+    lpm_root: &lpm_common::LpmRoot,
+    linker_mode: lpm_linker::LinkerMode,
+    package_name: Option<&str>,
+    compatibility_bin_names: &[String],
+    authoritative_peer_context: bool,
+    current_patches: &HashMap<String, PatchedDependencyEntry>,
+    current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    require_locked_applied: bool,
+) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
+    if current_patches.is_empty() {
+        let link_result = if authoritative_peer_context {
+            lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                store_v2,
+                linker_mode,
+                package_name,
+                compatibility_bin_names,
+            )?
+        } else {
+            lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                store_v2,
+                linker_mode,
+                package_name,
+                compatibility_bin_names,
+            )?
+        };
+        return Ok((link_result, SealedV2PatchCounts::new()));
+    }
+
+    let mut sealer = V2PatchSealer::prepare(
+        project_dir,
+        current_patches,
+        current_lockfile_patches,
+        require_locked_applied,
+        store_v2,
+        &v2_targets,
+    )?;
+    let plan = if authoritative_peer_context {
+        lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+            project_dir,
+            v2_targets,
+            store_v2,
+            linker_mode,
+            compatibility_bin_names,
+        )?
+    } else {
+        lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+            project_dir,
+            v2_targets,
+            store_v2,
+            linker_mode,
+            compatibility_bin_names,
+        )?
+    };
+
+    let target_total = plan.augmented_targets.len();
+    let mut materialized = Vec::with_capacity(target_total);
+    let mut linked_count = 0usize;
+
+    // Materialize unpatched entries first so a failure on an unpatched package
+    // never touches any shared patched v2 link entry.
+    for v2t in plan
+        .augmented_targets
+        .iter()
+        .filter(|v2t| v2t.target.patch_fingerprint.is_none())
+    {
+        let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
+        if fresh {
+            linked_count += 1;
+        }
+        materialized.push(mat);
+    }
+
+    // Materialize and immediately seal each patched entry (apply patch + record
+    // layout snapshot under its build lock) BEFORE `link_v2_finalize` touches
+    // `project_dir/node_modules`.
+    for v2t in plan
+        .augmented_targets
+        .iter()
+        .filter(|v2t| v2t.target.patch_fingerprint.is_some())
+    {
+        let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
+        if fresh {
+            linked_count += 1;
+        }
+        sealer.seal_location(&mat, store_v2, lpm_root)?;
+        materialized.push(mat);
+    }
+
+    let finalize = lpm_linker::v2::link_v2_finalize(project_dir, &plan, store_v2, package_name)?;
+    let link_result = LinkResult {
+        linked: linked_count,
+        symlinked: finalize.symlinked,
+        bin_linked: finalize.bin_count,
+        skipped: target_total.saturating_sub(linked_count),
+        self_referenced: finalize.self_referenced,
+        materialized,
+    };
+    Ok((link_result, sealer.into_sealed_counts()))
+}
+
 pub(super) struct OnlineLinkPhaseInput<'a> {
     pub(super) start: Instant,
     pub(super) project_dir: &'a Path,
+    pub(super) lpm_root: &'a lpm_common::LpmRoot,
     pub(super) package_name: Option<&'a str>,
     pub(super) packages: &'a [InstallPackage],
     pub(super) link_targets: &'a [Arc<LinkTarget>],
@@ -561,6 +671,7 @@ pub(super) struct OnlineLinkPhaseInput<'a> {
 
 pub(super) struct OnlineLinkPhaseResult {
     pub(super) link_result: LinkResult,
+    pub(super) pre_sealed_patch_counts: SealedV2PatchCounts,
     pub(super) link_ms: u128,
     pub(super) waterfall_start_ms: u128,
     pub(super) waterfall_end_ms: u128,
@@ -625,6 +736,7 @@ pub(super) async fn run_online_link_phase(
     let OnlineLinkPhaseInput {
         start,
         project_dir,
+        lpm_root,
         package_name,
         packages,
         link_targets,
@@ -659,6 +771,7 @@ pub(super) async fn run_online_link_phase(
     let mut root_symlinks_ms = 0u128;
     let mut compatibility_ms = 0u128;
     let mut bin_shims_ms = 0u128;
+    let mut pre_sealed_patch_counts = SealedV2PatchCounts::new();
 
     let link_result = if event_driven_link {
         let mut linked_count = 0usize;
@@ -729,33 +842,21 @@ pub(super) async fn run_online_link_phase(
             }
         } else {
             let v2_targets = build_v2_targets(packages, link_targets)?;
-            preflight_v2_patches_before_link(
+            let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
                 project_dir,
+                v2_targets,
+                store_v2,
+                lpm_root,
+                linker_mode,
+                package_name,
+                compatibility_bin_names,
+                authoritative_peer_context,
                 current_patches,
                 current_lockfile_patches,
                 require_locked_applied_patches,
-                store_v2,
-                &v2_targets,
             )?;
-            if authoritative_peer_context {
-                lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
-                    project_dir,
-                    v2_targets,
-                    store_v2,
-                    linker_mode,
-                    package_name,
-                    compatibility_bin_names,
-                )?
-            } else {
-                lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
-                    project_dir,
-                    v2_targets,
-                    store_v2,
-                    linker_mode,
-                    package_name,
-                    compatibility_bin_names,
-                )?
-            }
+            pre_sealed_patch_counts = sealed;
+            result
         }
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
@@ -771,6 +872,7 @@ pub(super) async fn run_online_link_phase(
 
     Ok(OnlineLinkPhaseResult {
         link_result,
+        pre_sealed_patch_counts,
         link_ms: link_start.elapsed().as_millis(),
         waterfall_start_ms,
         waterfall_end_ms: start.elapsed().as_millis(),
@@ -921,6 +1023,7 @@ pub(super) async fn run_link_and_finish(
 
     let authoritative_peer_context = !used_lockfile || lockfile_peer_context_authoritative;
     let link_start = Instant::now();
+    let mut pre_sealed_patch_counts = SealedV2PatchCounts::new();
     let mut link_result = if store_version.uses_virtual_store() {
         let store_v2 = Arc::new(
             lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
@@ -934,33 +1037,21 @@ pub(super) async fn run_link_and_finish(
         // and makes a copy no earlier install left in the store.
         populate_local_folder_objects(project_dir, &link_targets, &store_v2).await?;
         let v2_targets = build_v2_targets(&packages, &link_targets)?;
-        preflight_v2_patches_before_link(
+        let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
             project_dir,
+            v2_targets,
+            &store_v2,
+            lpm_root,
+            linker_mode,
+            pkg.name.as_deref(),
+            compatibility_bin_names,
+            authoritative_peer_context,
             &current_patches_for_link,
             current_lockfile_patches,
             true,
-            &store_v2,
-            &v2_targets,
         )?;
-        if authoritative_peer_context {
-            lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
-                project_dir,
-                v2_targets,
-                &store_v2,
-                linker_mode,
-                pkg.name.as_deref(),
-                compatibility_bin_names,
-            )?
-        } else {
-            lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
-                project_dir,
-                v2_targets,
-                &store_v2,
-                linker_mode,
-                pkg.name.as_deref(),
-                compatibility_bin_names,
-            )?
-        }
+        pre_sealed_patch_counts = sealed;
+        result
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
@@ -1022,6 +1113,7 @@ pub(super) async fn run_link_and_finish(
         &current_patches,
         current_lockfile_patches,
         &link_result,
+        &pre_sealed_patch_counts,
         &store,
         project_dir,
         omitted_patch_targets,

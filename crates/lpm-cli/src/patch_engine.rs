@@ -1751,6 +1751,29 @@ pub(crate) fn apply_patch_bytes_from_baseline(
     name: &str,
     version: &str,
 ) -> Result<AppliedPatch, LpmError> {
+    apply_patch_bytes_from_baseline_with_before_write(
+        locations,
+        patch_file,
+        patch_bytes,
+        baseline,
+        name,
+        version,
+        || Ok(()),
+    )
+}
+
+pub(crate) fn apply_patch_bytes_from_baseline_with_before_write<F>(
+    locations: &[&MaterializedPackage],
+    patch_file: &Path,
+    patch_bytes: &[u8],
+    baseline: &lpm_store::InstalledPackageBaseline,
+    name: &str,
+    version: &str,
+    mut on_before_first_write: F,
+) -> Result<AppliedPatch, LpmError>
+where
+    F: FnMut() -> Result<(), LpmError>,
+{
     if locations.is_empty() {
         return Err(LpmError::Internal(format!(
             "{name}@{version} has no patch destinations"
@@ -1770,6 +1793,15 @@ pub(crate) fn apply_patch_bytes_from_baseline(
     }
     preflight_destinations(&destination_roots, &prepared)?;
 
+    let mut notified_write = false;
+    let mut notify_write = || -> Result<(), LpmError> {
+        if !notified_write {
+            on_before_first_write()?;
+            notified_write = true;
+        }
+        Ok(())
+    };
+
     let mut files_modified = 0;
     let mut files_added = 0;
     let mut files_deleted = 0;
@@ -1782,19 +1814,24 @@ pub(crate) fn apply_patch_bytes_from_baseline(
                     mode_hint,
                 } => {
                     if !root.regular_file_equals(rel_path, bytes)? {
+                        notify_write()?;
                         root.write_regular_file(rel_path, bytes, *mode_hint)?;
                         files_modified += 1;
                     }
                 }
                 PreparedPatchOp::Add { rel_path, bytes } => {
                     if !root.regular_file_equals(rel_path, bytes)? {
+                        notify_write()?;
                         root.write_regular_file(rel_path, bytes, None)?;
                         files_added += 1;
                     }
                 }
                 PreparedPatchOp::Delete { rel_path } => {
-                    if root.remove_regular_file(rel_path)? {
-                        files_deleted += 1;
+                    if root.regular_file_exists(rel_path)? {
+                        notify_write()?;
+                        if root.remove_regular_file(rel_path)? {
+                            files_deleted += 1;
+                        }
                     }
                 }
                 PreparedPatchOp::Rename {
@@ -1804,11 +1841,15 @@ pub(crate) fn apply_patch_bytes_from_baseline(
                     mode_hint,
                 } => {
                     if !root.regular_file_equals(to, bytes)? {
+                        notify_write()?;
                         root.write_regular_file(to, bytes, *mode_hint)?;
                         files_added += 1;
                     }
-                    if root.remove_regular_file(from)? {
-                        files_deleted += 1;
+                    if root.regular_file_exists(from)? {
+                        notify_write()?;
+                        if root.remove_regular_file(from)? {
+                            files_deleted += 1;
+                        }
                     }
                 }
             }

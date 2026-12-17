@@ -1761,12 +1761,21 @@ async fn patched_project_with_out_of_range_optional_peer_and_two_peer_versions_k
         "module.exports = 'patched';\n"
     );
 
-    // Warm lockfile replay must also keep authoritative peer context.
+    // Warm lockfile replay must also keep authoritative peer context and patched bytes.
     let warm = run_install(&project, &mock, &[]);
     assert!(
         warm.status.success(),
         "warm patched replay with unmatched optional peer must succeed: {}",
         String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            project
+                .path()
+                .join("node_modules/optional-peer-consumer/lib.js")
+        )
+        .unwrap(),
+        "module.exports = 'patched';\n"
     );
 }
 
@@ -1898,4 +1907,110 @@ async fn patched_v2_entry_heals_deleted_unpatched_sibling_and_refreshes_edited_f
             .unwrap(),
         "module.exports = 'patched';\n"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_second_project_finalize_preserves_shared_v2_patch_across_integrity_policy_switches_and_sibling_heals()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.2.0",
+            serde_json::json!({}),
+            &[
+                ("lib.js", b"module.exports = 'demo-original';\n"),
+                ("sibling.js", b"module.exports = 'sibling-original';\n"),
+            ],
+        )],
+    )
+    .await;
+
+    for (policy_a, policy_b, delete_sibling) in [
+        ("source", "tree", false),
+        ("tree", "source", false),
+        ("tree", "tree", true),
+    ] {
+        let shared_lpm_home = tempfile::tempdir().unwrap();
+        let project_a = TempProject::empty(
+            r#"{
+                "name": "policy-switch-a",
+                "version": "1.0.0",
+                "dependencies": { "demo-lib": "1.2.0" },
+                "lpm": {
+                    "patchedDependencies": {
+                        "demo-lib@^1.0.0": { "path": "patches/demo.patch" }
+                    }
+                }
+            }"#,
+        );
+        project_a.write_file(
+            "patches/demo.patch",
+            "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'demo-original';\n+module.exports = 'demo-patched';\n",
+        );
+        let out_a = lpm_with_registry(&project_a, &mock.url())
+            .env("LPM_HOME", shared_lpm_home.path())
+            .env("LPM_V2_OBJECT_INTEGRITY", policy_a)
+            .args(["install"])
+            .output()
+            .expect("install project A");
+        assert!(
+            out_a.status.success(),
+            "project A install ({policy_a}) failed: {}",
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+
+        if delete_sibling {
+            let sibling =
+                std::fs::canonicalize(project_a.path().join("node_modules/demo-lib/sibling.js"))
+                    .unwrap();
+            std::fs::remove_file(&sibling).unwrap();
+        }
+
+        let project_b = TempProject::empty(&project_a.read_file("package.json"));
+        project_b.write_file(
+            "patches/demo.patch",
+            &project_a.read_file("patches/demo.patch"),
+        );
+        std::fs::copy(
+            project_a.path().join("lpm.lock"),
+            project_b.path().join("lpm.lock"),
+        )
+        .unwrap();
+        let ro_nm = project_b.path().join("node_modules");
+        std::fs::create_dir_all(&ro_nm).unwrap();
+        std::fs::set_permissions(&ro_nm, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let out_b = lpm_with_registry(&project_b, &mock.url())
+            .env("LPM_HOME", shared_lpm_home.path())
+            .env("LPM_V2_OBJECT_INTEGRITY", policy_b)
+            .args(["install", "--frozen-lockfile"])
+            .output()
+            .expect("install project B with read-only node_modules");
+
+        // Restore permissions before assertions so tempdir cleanup succeeds.
+        let _ = std::fs::set_permissions(&ro_nm, std::fs::Permissions::from_mode(0o755));
+
+        assert!(
+            !out_b.status.success(),
+            "project B install ({policy_a} -> {policy_b}, delete_sibling={delete_sibling}) should fail on read-only node_modules"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/lib.js")).unwrap(),
+            "module.exports = 'demo-patched';\n",
+            "project A must retain patched bytes after project B failed finalize ({policy_a} -> {policy_b}, delete_sibling={delete_sibling})"
+        );
+        if delete_sibling {
+            assert_eq!(
+                std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/sibling.js"))
+                    .unwrap(),
+                "module.exports = 'sibling-original';\n",
+                "healed unpatched sibling must also be restored when shared entry was re-sealed"
+            );
+        }
+    }
 }
