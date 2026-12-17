@@ -2973,7 +2973,9 @@ fn prefetch_children_of_blocked_manifest(
             break;
         }
         walked_nodes += 1;
-        let Some(dependencies) = current_info.dependencies(&current_version.to_string()) else {
+        let Some(dependencies) =
+            crate::effective_deps::effective_dependencies(&current_info, &current_version)
+        else {
             continue;
         };
         for dep in dependencies {
@@ -2989,7 +2991,7 @@ fn prefetch_children_of_blocked_manifest(
             let Ok(parsed_range) = NpmRange::parse_registry_spec(dep.range) else {
                 continue;
             };
-            let child_canonical = CanonicalKey::from_dep_name(dep.alias.unwrap_or(dep.name));
+            let child_canonical = crate::effective_deps::effective_dependency_canonical_key(&dep);
             if !overrides.is_empty() && overrides.may_match_package(&child_canonical.to_string()) {
                 continue;
             }

@@ -632,6 +632,19 @@ impl CachedPackageInfo {
         })
     }
 
+    /// [`Self::dependencies`] without formatting `version`.
+    #[inline]
+    pub(crate) fn dependencies_of(
+        &self,
+        version: &NpmVersion,
+    ) -> Option<ManifestDependencyIter<'_>> {
+        let version = self.version_id_for(version)?;
+        Some(ManifestDependencyIter {
+            core: &self.core,
+            iter: self.core.dependency_records(version).iter(),
+        })
+    }
+
     /// [`Self::peer_dependencies`] without formatting `version`.
     #[inline]
     pub(crate) fn peer_dependencies_of(

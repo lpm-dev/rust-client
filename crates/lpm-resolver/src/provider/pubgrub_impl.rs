@@ -12,7 +12,8 @@ pub(crate) fn unusable_versions_of(
     let mut unusable = HashMap::new();
     let parent_name = (!overrides.is_empty()).then(|| package.to_string());
     for version in info.versions.iter() {
-        let Some(dependencies) = info.dependencies(&version.to_string()) else {
+        let Some(dependencies) = crate::effective_deps::effective_dependencies(info, version)
+        else {
             continue;
         };
         for dependency in dependencies {
@@ -447,7 +448,7 @@ impl DependencyProvider for LpmDependencyProvider {
                 }
             };
             let selected_from_workspace = info.workspace_versions.contains(version);
-            let dependencies = match info.dependencies(&ver_str) {
+            let dependencies = match crate::effective_deps::effective_dependencies(&info, version) {
                 Some(dependencies) => dependencies,
                 None => return Ok(Dependencies::Available(DependencyConstraints::default())),
             };

@@ -2,6 +2,10 @@ use super::prelude::*;
 use super::state::ResolveState;
 use super::types::{DepBehavior, Edge, NodeId, PeerRequirement};
 use super::version::is_workspace_specifier;
+use crate::effective_deps::{
+    effective_dependencies, effective_dependency_canonical_key, effective_peer_canonical_key,
+    effective_peer_dependencies,
+};
 
 /// Read one version's contiguous dependency records and push child edges.
 pub(super) fn enqueue_child_deps(
@@ -11,10 +15,9 @@ pub(super) fn enqueue_child_deps(
     info: &CachedPackageInfo,
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
-    let ver_str = version.to_string();
     let selected_from_workspace = info.workspace_versions.contains(version);
 
-    if let Some(dependencies) = info.dependencies(&ver_str) {
+    if let Some(dependencies) = effective_dependencies(info, version) {
         for dependency in dependencies {
             let local_name = dependency.name;
             let range_str = dependency.range;
@@ -30,19 +33,19 @@ pub(super) fn enqueue_child_deps(
                     "skipping bundled dep {} of {}@{} — provided by parent's tarball",
                     local_name,
                     parent_canonical,
-                    ver_str,
+                    version,
                 );
                 continue;
             }
 
-            let canonical = CanonicalKey::from_dep_name(dependency.alias.unwrap_or(local_name));
+            let canonical = effective_dependency_canonical_key(&dependency);
             let optional = state.nodes[parent_id as usize].optional || dependency.optional;
             if optional && !state.include_optional_dependencies {
                 tracing::debug!(
                     "skipping optional dep {} of {}@{} by install option",
                     local_name,
                     parent_canonical,
-                    ver_str,
+                    version,
                 );
                 continue;
             }
@@ -57,6 +60,7 @@ pub(super) fn enqueue_child_deps(
                 if selected_from_workspace {
                     continue;
                 }
+                let ver_str = version.to_string();
                 let detail = format!(
                     "invalid range for {local_name}@{range_str}: registry-published packages \
                      cannot declare workspace dependencies"
@@ -82,6 +86,7 @@ pub(super) fn enqueue_child_deps(
             let range = match NpmRange::parse_registry_spec(range_str) {
                 Ok(r) => r,
                 Err(e) => {
+                    let ver_str = version.to_string();
                     let parent_name = parent_canonical.to_string();
                     let child_name = canonical.to_string();
                     let exotic_kind = (!selected_from_workspace)
@@ -180,7 +185,7 @@ pub(super) fn enqueue_child_deps(
     // Same alias / workspace / range-parse defenses as the regular-deps
     // loop above; bundled-deps gate doesn't apply to peers (npm forbids
     // peerBundle interactions; no real package ships both).
-    if let Some(peers) = info.peer_dependencies(&ver_str) {
+    if let Some(peers) = effective_peer_dependencies(info, version) {
         for peer in peers {
             let peer_name = peer.name;
             let peer_range_str = peer.range;
@@ -193,6 +198,7 @@ pub(super) fn enqueue_child_deps(
                 if selected_from_workspace {
                     continue;
                 }
+                let ver_str = version.to_string();
                 tracing::warn!(
                     "ignoring `workspace:` peer dep '{}' from {}@{} → {} \
                      (workspace: must be resolved upstream by lpm-workspace; \
@@ -218,11 +224,12 @@ pub(super) fn enqueue_child_deps(
             // loop: a `"peer-local": "npm:target@range"` declaration
             // (rare on peers, but legal) keys the requirement on
             // `target` so the resolver consults the correct manifest.
-            let canonical = CanonicalKey::from_dep_name(peer.alias.unwrap_or(peer_name));
+            let canonical = effective_peer_canonical_key(&peer);
 
             let range = match NpmRange::parse_registry_spec(peer_range_str) {
                 Ok(r) => r,
                 Err(e) => {
+                    let ver_str = version.to_string();
                     if peer.optional {
                         tracing::warn!(
                             "invalid peer range '{}' on {}@{} → {}: {e}",
