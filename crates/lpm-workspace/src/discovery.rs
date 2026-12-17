@@ -1781,6 +1781,15 @@ pub fn read_pnpm_workspace_resolution_mode(
 }
 
 /// Returns `true` when `<root>/pnpm-workspace.yaml` exists and defines one or
+/// more member globs under `packages`.
+pub fn pnpm_workspace_has_packages(root: &Path) -> Result<bool, WorkspaceError> {
+    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
+        return Ok(false);
+    };
+    Ok(!config.packages.is_empty())
+}
+
+/// Returns `true` when `<root>/pnpm-workspace.yaml` exists and defines one or
 /// more `catalog` / `catalogs` entries.
 pub fn pnpm_workspace_defines_catalogs(root: &Path) -> Result<bool, WorkspaceError> {
     let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
@@ -1791,12 +1800,14 @@ pub fn pnpm_workspace_defines_catalogs(root: &Path) -> Result<bool, WorkspaceErr
 
 /// Read pnpm-workspace.yaml and extract package globs plus root catalogs.
 fn read_pnpm_workspace(path: &Path) -> Result<Option<PnpmWorkspaceConfig>, WorkspaceError> {
-    let content =
-        match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(WorkspaceError::Io(error.to_string())),
-        };
+    let content = match lpm_common::read_text_regular_file_capped_with_metadata(
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok((content, _)) => content,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(WorkspaceError::Io(error.to_string())),
+    };
 
     if content.trim().is_empty() {
         return Ok(Some(PnpmWorkspaceConfig::default()));

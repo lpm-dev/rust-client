@@ -159,6 +159,7 @@ fn package_manager_pm_on_fail_error_blocks_via_env_lpm_toml_and_global_config_wi
         .map(|msg| {
             msg.replace(&canonical_project.display().to_string(), "<PROJECT>")
                 .replace(&project.path().display().to_string(), "<PROJECT>")
+                .replace("<PROJECT>\\package.json", "<PROJECT>/package.json")
                 .replace(&format!("lpm {version}"), "lpm <VERSION>")
         })
     {
@@ -328,6 +329,28 @@ fn dev_engines_package_manager_enforces_on_fail_or_semantics_caps_download_and_h
         dl_stderr.contains("onFail=\"download\"") && dl_stderr.contains("warning"),
         "expected capped download warning, got: {dl_stderr}"
     );
+
+    // onFail: "ignore" suppresses mismatches silently.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "dev-engines-pm",
+            "version": "1.0.0",
+            "scripts": { "check": "echo ran-ok" },
+            "devEngines": {
+                "packageManager": { "name": "pnpm", "version": "^9.0.0", "onFail": "ignore" }
+            }
+        }"#,
+    );
+    let ign_out = lpm(&project)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn devEngines.packageManager ignore");
+    assert!(ign_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&ign_out.stderr).contains("packageManager"),
+        "onFail=ignore must stay silent"
+    );
 }
 
 #[test]
@@ -435,6 +458,32 @@ fn pnpm_workspace_yaml_member_inherits_root_package_manager_and_root_lpm_toml() 
     assert!(
         !install_err.status.success(),
         "pnpm-workspace.yaml member install must enforce root packageManager under error mode"
+    );
+
+    // A member with a settings-only pnpm-workspace.yaml (no `packages:`) and an empty
+    // `workspaces: []` array is still a member, not a root, and must still inherit root policy.
+    ws.write_file(
+        "packages/settings-member/package.json",
+        r#"{
+            "name": "settings-member",
+            "version": "1.0.0",
+            "workspaces": [],
+            "scripts": { "check": "echo settings-ok" }
+        }"#,
+    );
+    ws.write_file(
+        "packages/settings-member/pnpm-workspace.yaml",
+        "onlyBuiltDependencies:\n  - esbuild\n",
+    );
+    let settings_member_err = lpm(&ws)
+        .current_dir(ws.path().join("packages/settings-member"))
+        .args(["run", "check"])
+        .output()
+        .expect("spawn settings-only pnpm-workspace.yaml member");
+    assert!(
+        !settings_member_err.status.success(),
+        "member with settings-only pnpm-workspace.yaml and empty workspaces must still inherit root policy: stderr={}",
+        String::from_utf8_lossy(&settings_member_err.stderr)
     );
 }
 
@@ -557,7 +606,7 @@ fn lpm_json_only_subdirectory_still_enforces_ancestor_package_json_package_manag
 }
 
 #[test]
-fn duplicate_keys_contradictory_ranges_and_nested_script_warnings_behave_safely() {
+fn duplicate_package_manager_keys_and_contradictory_dev_engine_ranges_are_rejected() {
     let project = TempProject::empty(
         r#"{
             "name": "pm-hardening",
@@ -597,26 +646,25 @@ fn duplicate_keys_contradictory_ranges_and_nested_script_warnings_behave_safely(
         !contra_err.status.success(),
         "contradictory semver range >=99 <20 must not pass"
     );
+}
 
-    // Nested `lpm run` calls within the same project emit the warning only once.
+#[test]
+fn nested_lpm_run_deduplicates_warnings_and_strips_nested_pm_translation_marker() {
     let exe = support::lpm_binary();
-    project.write_file(
-        "package.json",
-        &format!(
-            r#"{{
-                "name": "pm-nested-warn",
-                "version": "1.0.0",
-                "packageManager": "pnpm@9.15.0",
-                "scripts": {{
-                    "leaf": "echo leaf-ok",
-                    "mid": "\"{}\" run leaf",
-                    "top": "\"{}\" run mid"
-                }}
-            }}"#,
-            exe.display().to_string().replace('\\', "\\\\"),
-            exe.display().to_string().replace('\\', "\\\\")
-        ),
-    );
+    let exe_escaped = exe.display().to_string().replace('\\', "\\\\");
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "pm-nested-warn",
+            "version": "1.0.0",
+            "packageManager": "pnpm@9.15.0",
+            "scripts": {{
+                "leaf": "echo leaf-ok",
+                "mid": "\"{exe_escaped}\" run leaf",
+                "top": "\"{exe_escaped}\" run mid"
+            }}
+        }}"#
+    ));
+
     let nested_out = lpm(&project)
         .args(["run", "top"])
         .output()
@@ -631,6 +679,49 @@ fn duplicate_keys_contradictory_ranges_and_nested_script_warnings_behave_safely(
         nested_stderr.matches("declares packageManager").count(),
         1,
         "nested lpm run must not spam duplicate packageManager warnings, got:\n{nested_stderr}"
+    );
+
+    // An outer LPM_INTERNAL_NESTED_PM_TRANSLATED=1 marker must be stripped before
+    // spawning child scripts so nested lpm invocations in error-mode projects still fail.
+    let error_project = TempProject::empty(
+        r#"{
+            "name": "pm-nested-error-target",
+            "version": "1.0.0",
+            "packageManager": "pnpm@9.15.0",
+            "scripts": { "check": "echo should-not-run" }
+        }"#,
+    );
+    error_project.write_file("lpm.toml", "pm-on-fail = \"error\"\n");
+    let target_dir = error_project
+        .path()
+        .display()
+        .to_string()
+        .replace('\\', "\\\\");
+    let outer = TempProject::empty(&format!(
+        r#"{{
+            "name": "pm-nested-outer",
+            "version": "1.0.0",
+            "scripts": {{
+                "call-other": "cd \"{target_dir}\" && \"{exe_escaped}\" run check"
+            }}
+        }}"#
+    ));
+
+    let leak_check = lpm(&outer)
+        .env("LPM_INTERNAL_NESTED_PM_TRANSLATED", "1")
+        .args(["run", "call-other"])
+        .output()
+        .expect("spawn outer lpm run with nested translation marker");
+    assert!(
+        !leak_check.status.success(),
+        "LPM_INTERNAL_NESTED_PM_TRANSLATED must be stripped from child scripts so nested error-mode project fails: stdout={} stderr={}",
+        String::from_utf8_lossy(&leak_check.stdout),
+        String::from_utf8_lossy(&leak_check.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&leak_check.stderr).contains("pnpm@9.15.0"),
+        "expected packageManager error from nested project, got: {}",
+        String::from_utf8_lossy(&leak_check.stderr)
     );
 }
 

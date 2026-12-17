@@ -156,11 +156,12 @@ pub(crate) fn run() -> Result<()> {
             // captures `start` at function entry before `check_install_state`.
             let start = std::time::Instant::now();
 
-            let pkg_content_opt = lpm_common::read_text_file_capped(
+            let pkg_content_opt = lpm_common::read_text_regular_file_capped_with_metadata(
                 &cwd.join("package.json"),
                 lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
             )
-            .ok();
+            .ok()
+            .map(|(content, _)| content);
             let workspace_root_install = pkg_content_opt
                 .as_deref()
                 .is_some_and(install_state::is_workspace_root_content)

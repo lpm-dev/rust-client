@@ -38,6 +38,8 @@ const STRIPPED_INHERITED_CREDENTIALS: &[&str] = &[
     "VERCEL_OIDC_TOKEN_FILE",
 ];
 
+const STRIPPED_INHERITED_INTERNAL_MARKERS: &[&str] = &["LPM_INTERNAL_NESTED_PM_TRANSLATED"];
+
 const STRIPPED_INHERITED_ENV_SUFFIXES: &[&str] = &[
     "_SECRET",
     "_PASSWORD",
@@ -59,6 +61,7 @@ pub fn inherited_env_key_is_stripped(name: &OsStr) -> bool {
     let upper = name.as_encoded_bytes().to_ascii_uppercase();
     STRIPPED_INHERITED_CREDENTIALS
         .iter()
+        .chain(STRIPPED_INHERITED_INTERNAL_MARKERS)
         .chain(lpm_env::INHERITED_RUNTIME_HOOKS)
         .any(|pattern| upper == pattern.as_bytes())
         || STRIPPED_INHERITED_ENV_SUFFIXES
@@ -70,13 +73,17 @@ pub fn inherited_env_key_is_stripped(name: &OsStr) -> bool {
 /// `cmd`, and none of its runtime hooks: for a tool from the user's own
 /// environment, which may need a library path to start, run on a project.
 pub fn strip_inherited_credentials(cmd: &mut Command) {
-    for &name in STRIPPED_INHERITED_CREDENTIALS {
+    for &name in STRIPPED_INHERITED_CREDENTIALS
+        .iter()
+        .chain(STRIPPED_INHERITED_INTERNAL_MARKERS)
+    {
         cmd.env_remove(name);
     }
     for (key, _value) in std::env::vars_os() {
         let upper = key.as_encoded_bytes().to_ascii_uppercase();
         if STRIPPED_INHERITED_CREDENTIALS
             .iter()
+            .chain(STRIPPED_INHERITED_INTERNAL_MARKERS)
             .any(|name| upper == name.as_bytes())
             || STRIPPED_INHERITED_ENV_SUFFIXES
                 .iter()
@@ -99,6 +106,7 @@ pub fn strip_inherited_credentials(cmd: &mut Command) {
 pub fn strip_inherited_env_hooks(cmd: &mut Command) {
     for &pattern in STRIPPED_INHERITED_CREDENTIALS
         .iter()
+        .chain(STRIPPED_INHERITED_INTERNAL_MARKERS)
         .chain(lpm_env::INHERITED_RUNTIME_HOOKS)
     {
         cmd.env_remove(pattern);

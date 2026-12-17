@@ -98,7 +98,6 @@ fn mark_verified_deps_env(env_vars: &mut dotenv::ChildEnv) {
     if let Some(marker) = pm_warned_marker() {
         env_vars.insert_runtime(LPM_PM_POLICY_WARNED_ENV.to_string(), marker);
     }
-    env_vars.remove_runtime(LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV);
 }
 
 fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {

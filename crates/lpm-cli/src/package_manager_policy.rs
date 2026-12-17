@@ -401,11 +401,13 @@ fn extract_manifest_header(raw: &str) -> ParsedManifestHeader {
             has_local_workspaces: false,
         };
     };
-    let has_local_workspaces = map.get("workspaces").is_some_and(|v| {
-        matches!(
-            v,
-            serde_json::Value::Array(_) | serde_json::Value::Object(_)
-        )
+    let has_local_workspaces = map.get("workspaces").is_some_and(|v| match v {
+        serde_json::Value::Array(arr) => !arr.is_empty(),
+        serde_json::Value::Object(obj) => obj
+            .get("packages")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| !arr.is_empty()),
+        _ => false,
     });
 
     let (dev_entries, dev_invalid) = parse_dev_engines_package_manager(map.get("devEngines"));
@@ -549,6 +551,7 @@ fn evaluate_classification(
     manifest_path: &Path,
     configured: ConfiguredPmOnFail,
     current_version: &str,
+    compat_version: &str,
 ) -> PackageManagerCheckOutcome {
     if configured.mode == PmOnFailMode::Ignore {
         return PackageManagerCheckOutcome::Ok;
@@ -566,7 +569,7 @@ fn evaluate_classification(
             apply_pm_on_fail(
                 mode,
                 format!(
-                    "invalid devEngines.packageManager in {}: {reason}",
+                    "invalid devEngines.packageManager in {}: {reason}. You can {SILENCE_HINT}.",
                     manifest_path.display()
                 ),
                 true,
@@ -587,9 +590,27 @@ fn evaluate_classification(
                 .iter()
                 .any(|entry| entry.name.eq_ignore_ascii_case("lpm"))
             {
-                format!(
-                    "Run `lpm self-update` or update devEngines.packageManager, or {SILENCE_HINT}."
-                )
+                let upgrade_could_satisfy = entries.iter().any(|entry| {
+                    entry.name.eq_ignore_ascii_case("lpm")
+                        && entry.version.as_deref().is_none_or(|spec| {
+                            lpm_semver::StrictVersionReq::parse(spec)
+                                .ok()
+                                .is_some_and(|req| {
+                                    let high = lpm_semver::Version::parse("9999.0.0")
+                                        .expect("static version parses");
+                                    req.matches(&high)
+                                })
+                        })
+                });
+                if upgrade_could_satisfy {
+                    format!(
+                        "Run `lpm self-update` or update devEngines.packageManager, or {SILENCE_HINT}."
+                    )
+                } else {
+                    format!(
+                        "Update `devEngines.packageManager` in package.json, or {SILENCE_HINT}."
+                    )
+                }
             } else {
                 format!("You can {SILENCE_HINT}.")
             };
@@ -609,7 +630,7 @@ fn evaluate_classification(
         DeclarationResolution::PackageManagerInvalid(reason) => apply_pm_on_fail(
             configured.mode,
             format!(
-                "invalid packageManager in {}: {reason}",
+                "invalid packageManager in {}: {reason}. You can {SILENCE_HINT}.",
                 manifest_path.display()
             ),
             true,
@@ -619,7 +640,7 @@ fn evaluate_classification(
                 lpm_semver::Version::parse(current_version).is_ok_and(|current| current > expected);
             let hint = if running_newer {
                 format!(
-                    "Update `packageManager` in package.json (for example to \"lpm@{current_version}\"), or {SILENCE_HINT}."
+                    "Update `packageManager` in package.json (for example to \"lpm@{compat_version}\"), or {SILENCE_HINT}."
                 )
             } else {
                 format!("Run `lpm self-update` to upgrade LPM, or {SILENCE_HINT}.")
@@ -683,8 +704,10 @@ fn nested_pm_translation_active() -> bool {
 /// Home-bounded lightweight check for whether any strict ancestor of `start_dir`
 /// contains a workspace root indicator (`pnpm-workspace.yaml` or a `package.json`
 /// containing `"workspaces"` / `\\u`). Avoids full workspace discovery on standalone
-/// projects that have no ancestor workspace.
-fn ancestor_may_be_workspace_root(start_dir: &Path, home: Option<&Path>) -> Result<bool, LpmError> {
+/// projects that have no ancestor workspace. Read errors on unrelated ancestors
+/// return `true` so `resolve_workspace_ownership` handles them identically to the
+/// normal workspace path.
+fn ancestor_may_be_workspace_root(start_dir: &Path, home: Option<&Path>) -> bool {
     let canon_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
     let canon_start = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
     let mut parent = start_dir.parent();
@@ -696,35 +719,22 @@ fn ancestor_may_be_workspace_root(start_dir: &Path, home: Option<&Path>) -> Resu
             }
         }
         if dir.join("pnpm-workspace.yaml").symlink_metadata().is_ok() {
-            return Ok(true);
+            return true;
         }
-        if let Some(raw) = read_regular_text_optional(&dir.join("package.json"))?
-            && raw_manifest_may_declare_workspaces(&raw)
-        {
-            return Ok(true);
+        match read_regular_text_optional(&dir.join("package.json")) {
+            Ok(Some(raw)) if raw_manifest_may_declare_workspaces(&raw) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
         }
         parent = dir.parent();
     }
-    Ok(false)
+    false
 }
 
-fn find_nearest_package_json_dir(start_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let canon_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
-    let canon_start = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
-    let mut current = Some(start_dir);
-    while let Some(dir) = current {
-        if dir.join("package.json").is_file() {
-            return Some(dir.to_path_buf());
-        }
-        if let Some(ref ch) = canon_home {
-            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            if canon_start != *ch && canon_dir == *ch {
-                break;
-            }
-        }
-        current = dir.parent();
-    }
-    None
+fn dir_is_local_workspace_root(dir: &Path, has_local_workspaces: bool) -> bool {
+    has_local_workspaces
+        || (dir.join("pnpm-workspace.yaml").symlink_metadata().is_ok()
+            && lpm_workspace::pnpm_workspace_has_packages(dir).unwrap_or(false))
 }
 
 /// Fast-lane packageManager check using the already-read `package.json` buffer.
@@ -746,8 +756,7 @@ pub fn enforce_on_install_fast_lane(cwd: &Path, pkg_content: Option<&str>) -> Re
         return Ok(());
     };
     let header = extract_manifest_header(raw);
-    let cwd_is_local_ws_root =
-        header.has_local_workspaces || cwd.join("pnpm-workspace.yaml").symlink_metadata().is_ok();
+    let cwd_is_local_ws_root = dir_is_local_workspace_root(cwd, header.has_local_workspaces);
 
     if matches!(header.declaration, ManifestPmDeclaration::None) {
         if cwd_is_local_ws_root {
@@ -766,7 +775,7 @@ pub fn enforce_on_install_fast_lane(cwd: &Path, pkg_content: Option<&str>) -> Re
         Some(cwd.to_path_buf())
     } else {
         let home = dirs::home_dir();
-        if ancestor_may_be_workspace_root(cwd, home.as_deref())? {
+        if ancestor_may_be_workspace_root(cwd, home.as_deref()) {
             crate::verify_deps::resolve_workspace_ownership(cwd, false).0
         } else {
             None
@@ -774,8 +783,13 @@ pub fn enforce_on_install_fast_lane(cwd: &Path, pkg_content: Option<&str>) -> Re
     };
     let configured = resolve_configured_pm_on_fail(cwd, workspace_root.as_deref(), None)?;
     let manifest_path = cwd.join("package.json");
-    let outcome =
-        evaluate_classification(classification, &manifest_path, configured, current_version);
+    let outcome = evaluate_classification(
+        classification,
+        &manifest_path,
+        configured,
+        current_version,
+        compat_version,
+    );
     emit_outcome(outcome, &manifest_path)
 }
 
@@ -798,11 +812,13 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
     let home = dirs::home_dir();
     let config_root = lpm_workspace::find_project_config_root(invocation_dir, home.as_deref());
     // When `invocation_dir` sits in an `lpm.json`-only subdir, commands like
-    // `lpm install` target the nearest ancestor `package.json` instead.
+    // `lpm install` target the nearest ancestor `package.json` below `home`.
     let project_dir = match config_root {
         Some(dir) if dir.join("package.json").is_file() => dir,
-        Some(dir) => find_nearest_package_json_dir(invocation_dir, home.as_deref()).unwrap_or(dir),
-        None => match find_nearest_package_json_dir(invocation_dir, home.as_deref()) {
+        Some(dir) => {
+            lpm_workspace::find_package_root(invocation_dir, home.as_deref()).unwrap_or(dir)
+        }
+        None => match lpm_workspace::find_package_root(invocation_dir, home.as_deref()) {
             Some(dir) => dir,
             None => return Ok(()),
         },
@@ -817,11 +833,8 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
         },
         extract_manifest_header,
     );
-    let project_is_local_ws_root = header.has_local_workspaces
-        || project_dir
-            .join("pnpm-workspace.yaml")
-            .symlink_metadata()
-            .is_ok();
+    let project_is_local_ws_root =
+        dir_is_local_workspace_root(&project_dir, header.has_local_workspaces);
 
     let current_version = crate::build_version::version();
     let compat_version = crate::build_version::engine_compatibility_version();
@@ -838,7 +851,7 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
         }
         let ws_root = if project_is_local_ws_root {
             Some(project_dir.clone())
-        } else if ancestor_may_be_workspace_root(&project_dir, home.as_deref())? {
+        } else if ancestor_may_be_workspace_root(&project_dir, home.as_deref()) {
             crate::verify_deps::resolve_workspace_ownership(&project_dir, false).0
         } else {
             None
@@ -848,7 +861,7 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
         if project_is_local_ws_root {
             return Ok(());
         }
-        if !ancestor_may_be_workspace_root(&project_dir, home.as_deref())? {
+        if !ancestor_may_be_workspace_root(&project_dir, home.as_deref()) {
             return Ok(());
         }
         let Some(ws_root) = crate::verify_deps::resolve_workspace_ownership(&project_dir, false).0
@@ -880,6 +893,7 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
         &active_manifest,
         configured,
         current_version,
+        compat_version,
     );
     emit_outcome(outcome, &active_manifest)
 }
@@ -896,7 +910,13 @@ mod tests {
     ) -> PackageManagerCheckOutcome {
         let header = extract_manifest_header(raw);
         let class = classify_declaration(header.declaration, current, compat);
-        evaluate_classification(class, Path::new("package.json"), configured, current)
+        evaluate_classification(
+            class,
+            Path::new("package.json"),
+            configured,
+            current,
+            compat,
+        )
     }
 
     #[test]
