@@ -794,23 +794,33 @@ fn workspace_sync_noop_state_path(workspace_root: &Path) -> std::path::PathBuf {
         .join(WORKSPACE_SYNC_NOOP_FILENAME)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkspaceFastFreshness {
     Fresh,
     Stale,
+    /// Manifest or lockfile mtime/size changed while layout and config stayed
+    /// intact; caller verifies dependency-only content hashes for the listed
+    /// targets to avoid false positives on `scripts`-only edits or `touch`.
+    NeedsContentCheck(Vec<std::path::PathBuf>),
     Unavailable,
 }
 
-/// Fast stamp-only workspace freshness check for `verifyDepsBeforeRun`.
+/// Fast stamp-and-config workspace freshness check for `verifyDepsBeforeRun`.
 ///
-/// Reads `.lpm/workspace-sync-noop.json` once and compares `lpm.lock`,
-/// `pnpm-workspace.yaml`, and either the active target (plus workspace root)
-/// or all targets when `target_dir` is `None` or equals `workspace_root`.
+/// Reads `.lpm/workspace-sync-noop.json` once, validates recorded config
+/// dimensions (`linker`, `integrity`, `auto_install_peers`, `routes_fingerprint`,
+/// `store_version`, `platform`), checks `glob_parent_dirs`, `node_modules`
+/// integrity, and compares every workspace target's `package.json` stamp
+/// directly without `is_same_directory` scans.
 pub(crate) fn check_workspace_fresh_fast(
     workspace_root: &Path,
-    target_dir: Option<&Path>,
+    root_package: &lpm_workspace::PackageJson,
+    global: &crate::commands::config::GlobalConfig,
 ) -> WorkspaceFastFreshness {
     let state_path = workspace_sync_noop_state_path(workspace_root);
+    let state_mtime = std::fs::symlink_metadata(&state_path)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
     let raw_state =
         match lpm_common::read_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES) {
             Ok(bytes) => bytes,
@@ -837,6 +847,31 @@ pub(crate) fn check_workspace_fresh_fast(
         return WorkspaceFastFreshness::Stale;
     }
 
+    let Ok((linker, _)) = crate::linker_config::resolve_effective_linker_with_source_and_workspace(
+        None,
+        root_package,
+        global,
+        true,
+    ) else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    let Ok(integrity) = crate::commands::config::resolve_object_integrity_policy(global) else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    let auto_install_peers = super::setup::resolve_auto_install_peers(root_package, global);
+    if linker.as_str() != state.linker
+        || integrity.as_str() != state.integrity
+        || auto_install_peers != state.auto_install_peers
+    {
+        return WorkspaceFastFreshness::Stale;
+    }
+    let Ok(routes) = lpm_registry::RouteTable::from_env_and_filesystem(workspace_root) else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    if routes.routing_fingerprint() != state.routes_fingerprint {
+        return WorkspaceFastFreshness::Stale;
+    }
+
     if crate::install_recovery::pending(workspace_root)
         || workspace_root
             .join(lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME)
@@ -845,78 +880,81 @@ pub(crate) fn check_workspace_fresh_fast(
         return WorkspaceFastFreshness::Stale;
     }
 
-    let lock_path = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
-    if FileStamp::from_path(&lock_path) != Some(state.lockfile_stamp) {
-        return WorkspaceFastFreshness::Stale;
+    for dir_stamp in &state.glob_parent_dirs {
+        if DirStamp::from_path(workspace_root, Path::new(&dir_stamp.rel_path)).as_ref()
+            != Some(dir_stamp)
+        {
+            return WorkspaceFastFreshness::Stale;
+        }
     }
 
+    let lock_path = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
+    let Some(lock_stamp) = FileStamp::from_path(&lock_path) else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    let lock_changed = lock_stamp != state.lockfile_stamp;
+
     let pnpm_yaml_path = workspace_root.join("pnpm-workspace.yaml");
-    let current_pnpm_yaml = if pnpm_yaml_path.exists() {
-        let Some(stamp) = FileStamp::from_path(&pnpm_yaml_path) else {
-            return WorkspaceFastFreshness::Stale;
-        };
-        Some(stamp)
-    } else {
-        None
+    let current_pnpm_yaml = match std::fs::symlink_metadata(&pnpm_yaml_path) {
+        Ok(meta) if meta.is_file() => {
+            metadata_timestamps(&meta).map(|(ms, mn, cs, cn)| FileStamp {
+                size: meta.len(),
+                mtime_sec: ms,
+                mtime_nsec: mn,
+                ctime_sec: cs,
+                ctime_nsec: cn,
+            })
+        }
+        Ok(_) => return WorkspaceFastFreshness::Stale,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return WorkspaceFastFreshness::Stale,
     };
     if current_pnpm_yaml != state.pnpm_workspace_yaml {
         return WorkspaceFastFreshness::Stale;
     }
 
-    let check_target = |target: &WorkspaceSyncNoopTarget| -> bool {
+    let mut changed_targets = Vec::new();
+    let mut all_targets = Vec::with_capacity(state.targets.len());
+    for target in &state.targets {
         let dir = if target.rel_path == "." {
             workspace_root.to_path_buf()
         } else {
             workspace_root.join(&target.rel_path)
         };
-        FileStamp::from_path(&dir.join("package.json")) == Some(target.pkg_stamp)
-            && !crate::install_recovery::pending(&dir)
-            && (!target.has_node_modules || dir.join("node_modules").is_dir())
-            && (!target.unbuilt_member_bins || lpm_linker::v2::workspace_member_bins_ready(&dir))
-    };
-
-    let check_all =
-        target_dir.is_none_or(|dir| lpm_workspace::is_same_directory(dir, workspace_root));
-
-    if check_all {
-        for dir_stamp in &state.glob_parent_dirs {
-            if DirStamp::from_path(workspace_root, Path::new(&dir_stamp.rel_path)).as_ref()
-                != Some(dir_stamp)
+        if crate::install_recovery::pending(&dir)
+            || (target.unbuilt_member_bins && !lpm_linker::v2::workspace_member_bins_ready(&dir))
+        {
+            return WorkspaceFastFreshness::Stale;
+        }
+        if target.has_node_modules {
+            let Ok(nm_meta) = std::fs::symlink_metadata(dir.join("node_modules")) else {
+                return WorkspaceFastFreshness::Stale;
+            };
+            if !nm_meta.is_dir() {
+                return WorkspaceFastFreshness::Stale;
+            }
+            if let (Some(recorded_mtime), Ok(nm_mtime)) = (state_mtime, nm_meta.modified())
+                && nm_mtime > recorded_mtime
             {
                 return WorkspaceFastFreshness::Stale;
             }
         }
-        for target in &state.targets {
-            if !check_target(target) {
-                return WorkspaceFastFreshness::Stale;
-            }
+        let Some(pkg_stamp) = FileStamp::from_path(&dir.join("package.json")) else {
+            return WorkspaceFastFreshness::Stale;
+        };
+        if pkg_stamp != target.pkg_stamp {
+            changed_targets.push(dir.clone());
         }
-        return WorkspaceFastFreshness::Fresh;
+        all_targets.push(dir);
     }
 
-    let Some(member_dir) = target_dir else {
-        return WorkspaceFastFreshness::Fresh;
-    };
-    let mut matched_member = false;
-    for target in &state.targets {
-        if target.rel_path == "." {
-            if !check_target(target) {
-                return WorkspaceFastFreshness::Stale;
-            }
-            continue;
-        }
-        let dir = workspace_root.join(&target.rel_path);
-        if lpm_workspace::is_same_directory(&dir, member_dir) {
-            matched_member = true;
-            if !check_target(target) {
-                return WorkspaceFastFreshness::Stale;
-            }
-        }
+    if lock_changed {
+        WorkspaceFastFreshness::NeedsContentCheck(all_targets)
+    } else if !changed_targets.is_empty() {
+        WorkspaceFastFreshness::NeedsContentCheck(changed_targets)
+    } else {
+        WorkspaceFastFreshness::Fresh
     }
-    if !matched_member {
-        return WorkspaceFastFreshness::Stale;
-    }
-    WorkspaceFastFreshness::Fresh
 }
 
 pub(super) fn remove_workspace_sync_noop_state(workspace_root: &Path) {

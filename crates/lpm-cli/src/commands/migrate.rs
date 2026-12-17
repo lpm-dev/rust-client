@@ -605,6 +605,7 @@ async fn migrate_and_install(
                         firewall_bypass_report: Some(std::sync::Arc::clone(
                             &firewall_bypass_report,
                         )),
+                        skip_root_lifecycle: false,
                     },
                 )
                 .await

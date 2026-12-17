@@ -220,6 +220,19 @@ pub(crate) fn default_verify_deps_mode(
     }
 }
 
+pub(crate) fn load_global_config_lenient() -> GlobalConfig {
+    GlobalConfig::load()
+}
+
+pub(crate) fn read_verify_deps_from_global_lenient()
+-> Result<(Option<VerifyDepsMode>, GlobalConfig), LpmError> {
+    let global = load_global_config_lenient();
+    let global_path = lpm_common::LpmRoot::from_env()?.root().join("config.toml");
+    let mode = read_verify_deps_from_table(global.table(), &global_path)?;
+    Ok((mode, global))
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_effective_verify_deps_mode(
     command: VerifyDepsCommand,
     no_verify_deps: bool,
@@ -239,19 +252,7 @@ pub(crate) fn resolve_effective_verify_deps_mode(
         return Ok(mode);
     }
 
-    Ok(match command {
-        VerifyDepsCommand::Dev => VerifyDepsMode::Install,
-        VerifyDepsCommand::Run
-        | VerifyDepsCommand::Exec
-        | VerifyDepsCommand::Test
-        | VerifyDepsCommand::Bench => {
-            if lpm_managed_hint {
-                VerifyDepsMode::Warn
-            } else {
-                VerifyDepsMode::Off
-            }
-        }
-    })
+    Ok(default_verify_deps_mode(command, lpm_managed_hint))
 }
 
 #[cfg(test)]
@@ -334,7 +335,6 @@ mod tests {
 
         {
             let _env = ScopedEnv::update([(VERIFY_DEPS_BEFORE_RUN_ENV, None)]);
-            // pnpm-workspace.yaml wins over global config
             let (mode, source) = resolve_configured_verify_deps_mode(
                 &member,
                 Some(&member_pkg),
@@ -346,7 +346,6 @@ mod tests {
             assert_eq!(mode, VerifyDepsMode::Prompt);
             assert_eq!(source, VerifyDepsSource::PnpmWorkspaceYaml);
 
-            // workspace root package.json wins over pnpm-workspace.yaml
             std::fs::write(
                 ws_root.join("package.json"),
                 r#"{"name": "root", "private": true, "lpm": {"verifyDepsBeforeRun": "error"}}"#,
@@ -363,7 +362,6 @@ mod tests {
             assert_eq!(mode, VerifyDepsMode::Error);
             assert_eq!(source, VerifyDepsSource::WorkspacePackageJson);
 
-            // member package.json wins over workspace root package.json
             std::fs::write(
                 member.join("package.json"),
                 r#"{"name": "app", "lpm": {"verifyDepsBeforeRun": false}}"#,
@@ -383,7 +381,6 @@ mod tests {
             assert_eq!(source, VerifyDepsSource::ProjectPackageJson);
         }
 
-        // env wins over member package.json
         let member_pkg = lpm_workspace::read_package_json(&member.join("package.json")).unwrap();
         let _env = ScopedEnv::set([(VERIFY_DEPS_BEFORE_RUN_ENV, OsString::from("install"))]);
         let (mode, source) = resolve_configured_verify_deps_mode(
@@ -397,7 +394,6 @@ mod tests {
         assert_eq!(mode, VerifyDepsMode::Install);
         assert_eq!(source, VerifyDepsSource::Env);
 
-        // --no-verify-deps wins over env
         let eff = resolve_effective_verify_deps_mode(
             VerifyDepsCommand::Run,
             true,

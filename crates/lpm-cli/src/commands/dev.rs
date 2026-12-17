@@ -1329,6 +1329,7 @@ fn single_service_managed_port_args_with(
 pub struct DevDepsCheckFlags {
     pub no_install: bool,
     pub no_verify_deps: bool,
+    pub json_output: bool,
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1615,51 +1616,49 @@ pub async fn run(
         deps_flags.no_verify_deps,
     )?;
     startup.deps_status = if deps_flags.no_install {
+        crate::verify_deps::record_verified_scope_for_project(project_dir);
         "skipped (--no-install)".to_string()
     } else if deps_flags.no_verify_deps {
+        crate::verify_deps::record_verified_scope_for_project(project_dir);
         "skipped (--no-verify-deps)".to_string()
+    } else if lpm_common::runs_inside_an_install()
+        || crate::verify_deps::is_already_verified_for_scope(project_dir)
+    {
+        "up to date (already verified)".to_string()
     } else {
         match dev_verify_mode {
             crate::verify_deps_config::VerifyDepsMode::Off => {
                 "skipped (verify-deps-before-run=off)".to_string()
             }
             crate::verify_deps_config::VerifyDepsMode::Warn => {
-                let status = dev_verify_without_install(
-                    project_dir,
-                    &dev_entrypoint_compatibility_bins,
-                    false,
-                )?;
+                let status = dev_verify_without_install(project_dir, false)?;
                 crate::verify_deps::record_verified_scope_for_project(project_dir);
                 status
             }
             crate::verify_deps_config::VerifyDepsMode::Error => {
-                let status = dev_verify_without_install(
-                    project_dir,
-                    &dev_entrypoint_compatibility_bins,
-                    true,
-                )?;
+                let status = dev_verify_without_install(project_dir, true)?;
                 crate::verify_deps::record_verified_scope_for_project(project_dir);
                 status
             }
             crate::verify_deps_config::VerifyDepsMode::Prompt => {
-                let status = if dev_needs_install_or_compat(
-                    project_dir,
-                    &dev_entrypoint_compatibility_bins,
-                )? {
-                    if !crate::verify_deps::prompt_to_install_stale_deps(false)? {
+                let start = std::time::Instant::now();
+                let status = if dev_deps_are_stale(project_dir)? {
+                    if !crate::verify_deps::prompt_to_install_stale_deps(deps_flags.json_output)? {
                         return Err(crate::verify_deps::stale_deps_error());
                     }
                     crate::engine_check::scope_shared_node_versions(
                         node_versions,
-                        auto_install_if_stale(
+                        run_dev_auto_install(
                             client,
                             project_dir,
                             &dev_entrypoint_compatibility_bins,
+                            true,
+                            start,
                         ),
                     )
                     .await?
                 } else {
-                    "up to date".to_string()
+                    format!("up to date ({})", format_duration(start.elapsed()))
                 };
                 crate::verify_deps::record_verified_scope_for_project(project_dir);
                 status
@@ -4127,38 +4126,42 @@ fn needs_install(project_dir: &std::path::Path) -> (bool, Option<String>) {
     }
 }
 
-fn dev_needs_install_or_compat(
-    project_dir: &std::path::Path,
-    compatibility_bin_names: &[String],
-) -> Result<bool, LpmError> {
+fn dev_has_no_dependencies_to_verify(project_dir: &std::path::Path) -> Result<bool, LpmError> {
     if !project_dir.join("package.json").exists() {
-        return Ok(false);
+        return Ok(true);
     }
     if dependencies::can_skip_fresh_install(project_dir)? {
+        return Ok(true);
+    }
+    if project_dir.join(lpm_lockfile::LOCKFILE_NAME).exists()
+        || project_dir.join(".lpm").join("install-hash").exists()
+        || project_dir.join("node_modules").exists()
+    {
+        return Ok(false);
+    }
+    let package = lpm_workspace::read_package_json(&project_dir.join("package.json"))
+        .map_err(|error| LpmError::PackageJson(format!("failed to read package.json: {error}")))?;
+    Ok(crate::verify_deps::package_has_no_dependencies(&package))
+}
+
+fn dev_deps_are_stale(project_dir: &std::path::Path) -> Result<bool, LpmError> {
+    if dev_has_no_dependencies_to_verify(project_dir)? {
         return Ok(false);
     }
     let (stale, _) = needs_install(project_dir);
-    let compatibility_missing =
-        dev_entrypoint_compatibility_missing(project_dir, compatibility_bin_names);
-    Ok(stale || compatibility_missing)
+    Ok(stale)
 }
 
 fn dev_verify_without_install(
     project_dir: &std::path::Path,
-    compatibility_bin_names: &[String],
     fail_on_stale: bool,
 ) -> Result<String, LpmError> {
-    if !project_dir.join("package.json").exists() {
-        return Ok("none".to_string());
-    }
-    if dependencies::can_skip_fresh_install(project_dir)? {
+    if dev_has_no_dependencies_to_verify(project_dir)? {
         return Ok("none".to_string());
     }
     let start = std::time::Instant::now();
     let (stale, _) = needs_install(project_dir);
-    let compatibility_missing =
-        dev_entrypoint_compatibility_missing(project_dir, compatibility_bin_names);
-    if !stale && !compatibility_missing {
+    if !stale {
         return Ok(format!("up to date ({})", format_duration(start.elapsed())));
     }
     if fail_on_stale {
@@ -4197,6 +4200,16 @@ async fn auto_install_if_stale(
         return Ok(format!("up to date ({})", format_duration(elapsed)));
     }
 
+    run_dev_auto_install(client, project_dir, compatibility_bin_names, stale, start).await
+}
+
+async fn run_dev_auto_install(
+    client: &lpm_registry::RegistryClient,
+    project_dir: &std::path::Path,
+    compatibility_bin_names: &[String],
+    stale: bool,
+    start: std::time::Instant,
+) -> Result<String, LpmError> {
     if stale {
         dev_ui::phase("Dependencies out of date, installing...");
     } else {
@@ -4225,7 +4238,7 @@ async fn auto_install_if_stale(
             project_dir,
             false, // json_output
             false, // offline
-            crate::commands::install::FrozenLockfileMode::Never,
+            crate::commands::install::FrozenLockfileMode::Auto,
             false, // force
             false, // allow_new
             false, // strict_integrity
@@ -4238,9 +4251,9 @@ async fn auto_install_if_stale(
             None,  // target_set: dev is single-project
             None,  // direct_versions_out: dev does not finalize placeholders
             None,  // requested_add_count: dev auto-install is not an add-path install
-            None,  // script_policy_override: `lpm dev` does not expose policy flags
-            None,  // advisor_override: `lpm dev` does not expose `--advisor`
-            None,  // min_release_age_override: `lpm dev` uses the chain
+            Some(crate::script_policy_config::ScriptPolicy::Deny),
+            None, // advisor_override: `lpm dev` does not expose `--advisor`
+            None, // min_release_age_override: `lpm dev` uses the chain
             &[],
             crate::provenance_fetch::DriftIgnorePolicy::default(), // drift-ignore: `lpm dev` enforces drift
             crate::provenance_fetch::VerifyPolicy::resolve_no_cli(), // verify-policy: `lpm dev` honors env + config posture chain

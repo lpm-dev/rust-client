@@ -85,6 +85,10 @@ pub(crate) struct RecursiveInstallOptions {
     /// Where every member's install hands what LPM Firewall bypass rules let
     /// through, for a command that reports instead of the summary.
     pub(crate) firewall_bypass_report: Option<Arc<super::FirewallBypassReport>>,
+    /// Skip root and member install lifecycle scripts (`preinstall`,
+    /// `postinstall`, `prepare`, `pnpm:devPreinstall`). Used by automatic
+    /// `verifyDepsBeforeRun` installs so member hooks do not run silently.
+    pub(crate) skip_root_lifecycle: bool,
 }
 
 #[cfg(test)]
@@ -117,6 +121,7 @@ pub(super) fn test_options() -> RecursiveInstallOptions {
         timing: false,
         workspace_concurrency: None,
         firewall_bypass_report: None,
+        skip_root_lifecycle: false,
     }
 }
 
@@ -990,6 +995,7 @@ async fn run_selected_workspace_install(
                 first_error = Some(error);
             }
             if first_error.is_none()
+                && !options.skip_root_lifecycle
                 && let Some((index, path, lifecycle)) = deferred_root_after_install
             {
                 let required_importers = outcomes
@@ -1422,14 +1428,16 @@ async fn run_workspace_target_install(
     any_script_ran: Arc<AtomicBool>,
 ) -> Result<TargetTaskResult, LpmError> {
     crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(&plan.path)?;
-    if plan.lifecycle.has_dev_preinstall() {
-        workspace_lockfile::validate_active_frozen_preflight()?;
-    }
-    plan.lifecycle
-        .run_before_install(&plan.path, options.json_output)?;
-    if plan.lifecycle.has_dev_preinstall() {
-        any_script_ran.store(true, Ordering::Release);
-        workspace_freshness_cache.invalidate();
+    if !options.skip_root_lifecycle {
+        if plan.lifecycle.has_dev_preinstall() {
+            workspace_lockfile::validate_active_frozen_preflight()?;
+        }
+        plan.lifecycle
+            .run_before_install(&plan.path, options.json_output)?;
+        if plan.lifecycle.has_dev_preinstall() {
+            any_script_ran.store(true, Ordering::Release);
+            workspace_freshness_cache.invalidate();
+        }
     }
 
     // `pnpm:devPreinstall` may edit the target manifest; the root target also
@@ -1540,11 +1548,11 @@ async fn run_workspace_target_install(
         }
     };
 
-    let refreshed_workspace = plan
-        .lifecycle
-        .has_dev_preinstall()
+    let refreshed_workspace = (!options.skip_root_lifecycle && plan.lifecycle.has_dev_preinstall())
         .then_some(scoped_workspace);
-    let deferred_after_install = if defer_after_install {
+    let deferred_after_install = if options.skip_root_lifecycle {
+        None
+    } else if defer_after_install {
         Some((plan.path, plan.lifecycle))
     } else {
         if plan.lifecycle.has_scripts() {

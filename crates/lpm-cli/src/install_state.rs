@@ -387,7 +387,7 @@ fn install_reads_script(name: &str) -> bool {
 /// `scripts` no install step reads, so editing a `dev` or `build` script,
 /// or reformatting the file, leaves an install up to date. Anything that
 /// isn't a JSON object, such as `pnpm-workspace.yaml`, is read as written.
-fn manifest_for_install_hash(manifest: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+pub(crate) fn manifest_for_install_hash(manifest: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let json = manifest.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(manifest);
     let Ok(serde_json::Value::Object(mut document)) = serde_json::from_slice(json) else {
         return std::borrow::Cow::Borrowed(manifest);
@@ -398,13 +398,17 @@ fn manifest_for_install_hash(manifest: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             document.shift_remove("scripts");
         }
     }
-    // The dependency-skills fingerprint covers `lpm.skills`; the dependency
-    // pipeline never reads it.
-    if let Some(serde_json::Value::Object(lpm)) = document.get_mut("lpm")
-        && lpm.shift_remove("skills").is_some()
-        && lpm.is_empty()
-    {
-        document.shift_remove("lpm");
+    // The dependency-skills fingerprint covers `lpm.skills` and
+    // `lpm.verifyDepsBeforeRun` only governs script preflight; neither changes
+    // the resolved dependency graph.
+    if let Some(serde_json::Value::Object(lpm)) = document.get_mut("lpm") {
+        let removed_skills = lpm.shift_remove("skills").is_some();
+        let removed_verify = lpm
+            .shift_remove(crate::verify_deps_config::VERIFY_DEPS_BEFORE_RUN_JSON_KEY)
+            .is_some();
+        if (removed_skills || removed_verify) && lpm.is_empty() {
+            document.shift_remove("lpm");
+        }
     }
     match serde_json::to_vec(&document) {
         Ok(canonical) => std::borrow::Cow::Owned(canonical),
@@ -1154,6 +1158,65 @@ pub fn check_install_state_with_content(project_dir: &Path, pkg_content: &str) -
     #[cfg(not(test))]
     let cfg = crate::commands::config::GlobalConfig::load();
     check_install_state_with_content_and_config(project_dir, pkg_content, &cfg)
+}
+
+/// Same semantics as [`check_install_state_with_content_and_config`] while
+/// reusing a caller-parsed [`lpm_workspace::PackageJson`] and already-known
+/// `workspace_detected` flag to avoid redundant JSON parsing and workspace
+/// discovery on hot paths.
+pub(crate) fn check_install_state_with_parsed_manifest(
+    project_dir: &Path,
+    pkg_content: &str,
+    package: &lpm_workspace::PackageJson,
+    cfg: &crate::commands::config::GlobalConfig,
+    workspace_detected: bool,
+) -> InstallState {
+    let linker_mode = match crate::linker_config::resolve_effective_linker_with_source_and_workspace(
+        None,
+        package,
+        cfg,
+        workspace_detected,
+    ) {
+        Ok((mode, _)) => mode,
+        Err(_) => return invalid_linker_state(project_dir, pkg_content),
+    };
+    let object_integrity_policy =
+        match crate::commands::config::resolve_object_integrity_policy(cfg) {
+            Ok(policy) => policy,
+            Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),
+        };
+    let security_analysis_policy =
+        match crate::source_analysis_config::read_install_time_source_analysis(cfg) {
+            Ok(true) => SecurityAnalysisPolicy::Enabled,
+            Ok(false) => SecurityAnalysisPolicy::Disabled,
+            Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),
+        };
+    let state = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok();
+    let Ok(engine_key) =
+        crate::commands::install::dev_dependency_engine_key(project_dir, state.as_deref())
+    else {
+        return invalid_integrity_state(project_dir, pkg_content, linker_mode);
+    };
+    check_install_state_with_paths(
+        FreshnessPaths {
+            project_dir,
+            lockfile: None,
+            recorded_state: state.as_deref(),
+        },
+        pkg_content,
+        linker_mode,
+        object_integrity_policy,
+        lpm_store::StoreVersion::from_env(),
+        InstallHashContext {
+            dependency_engine_key: &engine_key,
+            security_analysis_policy,
+        },
+        true,
+    )
 }
 
 /// Same semantics as [`check_install_state_with_content`] while reusing a

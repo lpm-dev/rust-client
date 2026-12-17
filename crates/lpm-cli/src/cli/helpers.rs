@@ -316,7 +316,9 @@ fn top_level_global_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
 
 fn run_file_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--watch" | "--no-env-check" | "--plain-node" | "--no-augment" => Some(1),
+        "--watch" | "--no-env-check" | "--no-verify-deps" | "--plain-node" | "--no-augment" => {
+            Some(1)
+        }
         "--env" => Some(2),
         value if value.starts_with("--env=") => Some(1),
         _ => None,

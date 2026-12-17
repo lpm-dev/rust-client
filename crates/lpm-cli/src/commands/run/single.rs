@@ -486,6 +486,7 @@ pub fn try_exec_sync(
     no_verify_deps: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     if matches!(
         crate::verify_deps::verify_deps_sync(
             crate::verify_deps_config::VerifyDepsCommand::Exec,
@@ -497,7 +498,6 @@ pub fn try_exec_sync(
     ) {
         return Ok(None);
     }
-    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
         return Ok(None);
     };

@@ -608,6 +608,14 @@ pub fn find_workspace_location(
     Ok(locate_workspace(start_dir)?.map(|(location, _)| location))
 }
 
+/// Locate a project together with its owning workspace root's `package.json`
+/// (with `pnpm-workspace.yaml` fields merged), without enumerating siblings.
+pub fn find_workspace_location_with_package(
+    start_dir: &Path,
+) -> Result<Option<(WorkspaceLocation<'_>, PackageJson)>, WorkspaceError> {
+    locate_workspace(start_dir)
+}
+
 fn locate_workspace(
     start_dir: &Path,
 ) -> Result<Option<(WorkspaceLocation<'_>, PackageJson)>, WorkspaceError> {

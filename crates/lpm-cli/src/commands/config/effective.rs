@@ -1358,10 +1358,20 @@ fn add_install_entries(
             Some((mode, crate::verify_deps_config::VerifyDepsSource::GlobalConfig)) => {
                 (mode.as_str(), user_source)
             }
-            None => (
-                crate::verify_deps_config::VerifyDepsMode::Warn.as_str(),
-                DEFAULT_SOURCE,
-            ),
+            None => {
+                let default_mode = if crate::verify_deps::project_has_lpm_install_state(
+                    project_dir_for_verify,
+                    workspace_root_for_verify,
+                ) {
+                    crate::verify_deps_config::VerifyDepsMode::Warn
+                } else {
+                    crate::verify_deps_config::VerifyDepsMode::Off
+                };
+                (
+                    default_mode.as_str(),
+                    "built-in default (warn in LPM-installed projects; dev: install)",
+                )
+            }
         };
     entries.push(EffectiveConfigEntry::new(
         crate::verify_deps_config::VERIFY_DEPS_BEFORE_RUN_KEY,

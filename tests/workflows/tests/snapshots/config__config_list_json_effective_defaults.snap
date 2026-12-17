@@ -249,8 +249,8 @@ expression: snapshot
     },
     {
       "key": "verify-deps-before-run",
-      "value": "warn",
-      "source": "built-in default",
+      "value": "off",
+      "source": "built-in default (warn in LPM-installed projects; dev: install)",
       "group": "Installation"
     },
     {

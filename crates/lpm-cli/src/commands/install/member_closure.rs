@@ -78,6 +78,7 @@ impl MemberClosureOptions<'_> {
             timing: false,
             workspace_concurrency: None,
             firewall_bypass_report: None,
+            skip_root_lifecycle: false,
         }
     }
 }

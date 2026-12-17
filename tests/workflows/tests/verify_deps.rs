@@ -371,20 +371,14 @@ async fn verify_deps_workspace_fast_check_catches_stale_member_and_respects_pnpm
 }
 
 #[test]
-fn verify_deps_config_cli_exec_test_and_dev_honor_policy() {
+fn verify_deps_config_set_canonicalizes_false_and_config_list_reports_effective_source() {
     let project = TempProject::empty(
         r#"{
-            "name": "verify-surfaces-fixture",
-            "scripts": {
-                "test": "node -e \"console.log('tested')\"",
-                "dev": "node -e \"console.log('dev')\""
-            },
-            "dependencies": { "some-pkg": "^1.0.0" },
+            "name": "verify-config-fixture",
             "lpm": { "verifyDepsBeforeRun": "error" }
         }"#,
     );
 
-    // Config set canonicalizes `false` -> `off` and rejects invalid values.
     let set_off = lpm(&project)
         .args(["--json", "config", "set", "verify-deps-before-run", "false"])
         .output()
@@ -403,7 +397,6 @@ fn verify_deps_config_cli_exec_test_and_dev_honor_policy() {
         .unwrap();
     assert!(!set_bad.status.success());
 
-    // `lpm config list --json` reflects project `package.json > lpm` overriding global config.
     let listed = lpm(&project)
         .args(["--json", "config", "list"])
         .output()
@@ -418,8 +411,21 @@ fn verify_deps_config_cli_exec_test_and_dev_honor_policy() {
         .expect("verify-deps-before-run entry must exist in config list");
     assert_eq!(entry["value"], "error");
     assert_eq!(entry["source"], "package.json > lpm");
+}
 
-    // `lpm exec` blocks before executing when stale in error mode.
+#[test]
+fn verify_deps_exec_and_test_enforce_error_mode_and_bypass_with_no_verify_deps() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-exec-test-fixture",
+            "scripts": {
+                "test": "node -e \"console.log('tested')\""
+            },
+            "dependencies": { "some-pkg": "^1.0.0" },
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+
     let exec_blocked = lpm(&project)
         .args(["--json", "exec", "nonexistent-bin"])
         .output()
@@ -428,7 +434,6 @@ fn verify_deps_config_cli_exec_test_and_dev_honor_policy() {
     let exec_json: serde_json::Value = serde_json::from_slice(&exec_blocked.stdout).unwrap();
     assert_eq!(exec_json["error_code"], "install_policy");
 
-    // `lpm test` blocks when stale in error mode, and `--no-verify-deps` bypasses it.
     let test_blocked = lpm(&project).args(["--json", "test"]).output().unwrap();
     assert!(!test_blocked.status.success());
     let test_json: serde_json::Value = serde_json::from_slice(&test_blocked.stdout).unwrap();
@@ -443,10 +448,310 @@ fn verify_deps_config_cli_exec_test_and_dev_honor_policy() {
         "`lpm test --no-verify-deps` should succeed: {}",
         String::from_utf8_lossy(&test_bypassed.stderr)
     );
+}
 
-    // `lpm dev` honors `verifyDepsBeforeRun: "error"` and fails closed before starting.
+#[test]
+fn verify_deps_dev_honors_error_mode_on_stale_project() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-dev-fixture",
+            "scripts": {
+                "dev": "node -e \"console.log('dev')\""
+            },
+            "dependencies": { "some-pkg": "^1.0.0" },
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+
     let dev_blocked = lpm(&project).args(["--json", "dev"]).output().unwrap();
     assert!(!dev_blocked.status.success());
     let dev_json: serde_json::Value = serde_json::from_slice(&dev_blocked.stdout).unwrap();
     assert_eq!(dev_json["error_code"], "install_policy");
+}
+
+#[tokio::test]
+async fn verify_deps_workspace_postinstall_invoking_lpm_run_succeeds_under_error_and_install_modes()
+{
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "ws-hook-pkg", "1.0.0", None).await;
+    let lpm_path = lpm_binary();
+
+    for mode in ["error", "install"] {
+        let project = TempProject::empty(&format!(
+            r#"{{
+                "name": "ws-postinstall-{mode}",
+                "private": true,
+                "scripts": {{
+                    "gen": "node -e \"require('fs').writeFileSync('generated', 'ok')\"",
+                    "postinstall": "node call_gen.js"
+                }}
+            }}"#
+        ));
+        project.write_file(
+            "pnpm-workspace.yaml",
+            &format!("packages:\n  - packages/*\nverifyDepsBeforeRun: {mode}\n"),
+        );
+        project.write_file(
+            "call_gen.js",
+            r#"
+const { execFileSync } = require('child_process');
+execFileSync(process.env.TEST_LPM_BIN, ['run', 'gen'], { stdio: 'inherit' });
+"#,
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{
+                "name": "@ws/app",
+                "dependencies": { "ws-hook-pkg": "^1.0.0" }
+            }"#,
+        );
+
+        let install = lpm_with_registry(&project, &mock.url())
+            .env("TEST_LPM_BIN", &lpm_path)
+            .args(["install", "--no-security-summary", "--no-skills"])
+            .output()
+            .unwrap();
+        assert!(
+            install.status.success(),
+            "workspace install with postinstall->lpm run failed in mode={mode}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&install.stdout),
+            String::from_utf8_lossy(&install.stderr),
+        );
+        assert!(project.file_exists("generated"));
+    }
+}
+
+#[tokio::test]
+async fn verify_deps_workspace_script_only_edit_and_subdir_exec_stay_fresh() {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "ws-fresh-pkg", "1.0.0", None).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-fresh-root",
+            "private": true
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - packages/*\nverifyDepsBeforeRun: error\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "scripts": { "check": "node -e \"console.log('ok')\"" },
+            "dependencies": { "ws-fresh-pkg": "^1.0.0" }
+        }"#,
+    );
+    project.write_file("packages/app/src/index.js", "console.log('from-src');\n");
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "workspace install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let sub_dir = project.path().join("packages/app/src");
+    let sub_run_file = lpm(&project)
+        .current_dir(&sub_dir)
+        .args(["index.js"])
+        .output()
+        .unwrap();
+    assert!(
+        sub_run_file.status.success(),
+        "run-file from workspace member subdir should stay fresh: {}",
+        String::from_utf8_lossy(&sub_run_file.stderr)
+    );
+
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "scripts": {
+                "check": "node -e \"console.log('ok')\"",
+                "extra": "node -e \"console.log('extra')\""
+            },
+            "dependencies": { "ws-fresh-pkg": "^1.0.0" }
+        }"#,
+    );
+    let member_dir = project.path().join("packages/app");
+    let script_edit_run = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["run", "extra"])
+        .output()
+        .unwrap();
+    assert!(
+        script_edit_run.status.success(),
+        "script-only package.json edit in workspace must not fail verifyDepsBeforeRun=error: {}",
+        String::from_utf8_lossy(&script_edit_run.stderr)
+    );
+}
+
+#[tokio::test]
+async fn verify_deps_workspace_auto_install_skips_member_lifecycle_hooks_and_catches_sibling_dep_edit()
+ {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "ws-auto-a", "1.0.0", None).await;
+    mount_simple_pkg(&mock, "ws-auto-b", "1.0.0", None).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-auto-root",
+            "private": true,
+            "scripts": {
+                "postinstall": "node -e \"require('fs').writeFileSync('root-hook-ran', 'yes')\""
+            }
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - packages/*\nverifyDepsBeforeRun: install\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "scripts": { "check": "node -e \"require('fs').writeFileSync('app-ran', 'yes')\"" },
+            "dependencies": { "ws-auto-a": "^1.0.0" }
+        }"#,
+    );
+    project.write_file(
+        "packages/other/package.json",
+        r#"{
+            "name": "@ws/other",
+            "scripts": {
+                "postinstall": "node -e \"require('fs').writeFileSync('other-hook-ran', 'yes')\""
+            },
+            "dependencies": { "ws-auto-a": "^1.0.0" }
+        }"#,
+    );
+
+    let app_dir = project.path().join("packages/app");
+    let auto_run = lpm_with_registry(&project, &mock.url())
+        .current_dir(&app_dir)
+        .args(["run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        auto_run.status.success(),
+        "workspace auto-install run failed: {}",
+        String::from_utf8_lossy(&auto_run.stderr)
+    );
+    assert!(project.file_exists("packages/app/app-ran"));
+    assert!(
+        !project.file_exists("root-hook-ran")
+            && !project.file_exists("packages/other/other-hook-ran"),
+        "workspace verifyDepsBeforeRun=install must not silently run root or sibling lifecycle hooks"
+    );
+
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - packages/*\nverifyDepsBeforeRun: error\n",
+    );
+    project.write_file(
+        "packages/other/package.json",
+        r#"{
+            "name": "@ws/other",
+            "dependencies": { "ws-auto-a": "^1.0.0", "ws-auto-b": "^1.0.0" }
+        }"#,
+    );
+    let sibling_stale = lpm(&project)
+        .current_dir(&app_dir)
+        .args(["--json", "run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        !sibling_stale.status.success(),
+        "editing sibling workspace member dependencies must be detected from packages/app"
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&sibling_stale.stdout).unwrap();
+    assert_eq!(payload["error_code"], "install_policy");
+}
+
+#[test]
+fn verify_deps_no_verify_deps_propagates_to_nested_run_and_supports_leading_run_file_flag() {
+    let lpm_path = lpm_binary();
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-propagate-skip",
+            "scripts": {
+                "outer": "node outer.js",
+                "inner": "node -e \"require('fs').writeFileSync('inner-ran', 'yes')\""
+            },
+            "dependencies": { "some-pkg": "^1.0.0" },
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+    project.write_file(
+        "outer.js",
+        r#"
+const { execFileSync } = require('child_process');
+execFileSync(process.env.TEST_LPM_BIN, ['run', 'inner'], { stdio: 'inherit' });
+"#,
+    );
+    project.write_file("seed.js", "require('fs').writeFileSync('seed-ran', 'yes');");
+
+    let nested = lpm(&project)
+        .env("TEST_LPM_BIN", &lpm_path)
+        .args(["run", "--no-verify-deps", "outer"])
+        .output()
+        .unwrap();
+    assert!(
+        nested.status.success(),
+        "`--no-verify-deps` must propagate to nested `lpm run`: {}",
+        String::from_utf8_lossy(&nested.stderr)
+    );
+    assert!(project.file_exists("inner-ran"));
+
+    let naked = lpm(&project)
+        .args(["--no-verify-deps", "seed.js"])
+        .output()
+        .unwrap();
+    assert!(
+        naked.status.success(),
+        "`lpm --no-verify-deps seed.js` should work: {}",
+        String::from_utf8_lossy(&naked.stderr)
+    );
+    assert!(project.file_exists("seed-ran"));
+}
+
+#[tokio::test]
+async fn verify_deps_prod_install_remains_fresh_under_explicit_error_mode() {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "prod-dep", "1.0.0", None).await;
+    mount_simple_pkg(&mock, "dev-only-dep", "1.0.0", None).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-prod-fixture",
+            "scripts": { "start": "node -e \"console.log(require('prod-dep'))\"" },
+            "dependencies": { "prod-dep": "^1.0.0" },
+            "devDependencies": { "dev-only-dep": "^1.0.0" },
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+
+    let prod_install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--prod", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        prod_install.status.success(),
+        "prod install failed: {}",
+        String::from_utf8_lossy(&prod_install.stderr)
+    );
+    assert!(!project.file_exists(".lpm/install-hash"));
+    assert!(project.file_exists(".lpm/install-omit-state.json"));
+
+    let start = lpm(&project).args(["run", "start"]).output().unwrap();
+    assert!(
+        start.status.success(),
+        "lpm run start after `lpm install --prod` must stay fresh under error mode: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
 }

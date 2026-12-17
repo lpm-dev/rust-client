@@ -1405,6 +1405,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                                 timing: eff_timing,
                                 workspace_concurrency,
                                 firewall_bypass_report: None,
+                                skip_root_lifecycle: false,
                             },
                         ))
                         .await
@@ -2549,17 +2550,6 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 project_root_for(&invocation_dir, cli.json)
             };
-            if !scripts.is_empty() {
-                crate::verify_deps::verify_deps_async(
-                    &client,
-                    crate::verify_deps_config::VerifyDepsCommand::Run,
-                    &cwd,
-                    workspace_mode,
-                    no_verify_deps,
-                    cli.json,
-                )
-                .await?;
-            }
             if !workspace_mode {
                 commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             }
@@ -2584,6 +2574,19 @@ async fn async_main(cli: Cli) -> Result<()> {
                         message: "--watch supports exactly one script".into(),
                     });
                 }
+            }
+            if !scripts.is_empty() {
+                crate::verify_deps::verify_deps_async(
+                    &client,
+                    crate::verify_deps_config::VerifyDepsCommand::Run,
+                    &cwd,
+                    workspace_mode,
+                    no_verify_deps,
+                    cli.json,
+                )
+                .await?;
+            }
+            if watch {
                 let bin_hint = commands::run::prepare_runtime(&cwd, cli.json).await?;
                 commands::run::run_watch(&cwd, &scripts[0], &args, env.as_deref(), bin_hint, parallel, continue_on_error, stream, std::sync::Arc::new(client.clone_with_config()))
             } else if workspace_mode {
@@ -2637,6 +2640,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Exec,
@@ -2646,7 +2650,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 cli.json,
             )
             .await?;
-            commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             commands::run::exec(&cwd, &command, &args, env.as_deref(), no_env_check).await
         }
         Commands::RunFile(args) => {
@@ -2661,6 +2664,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             } = args;
             lpm_runner::script::set_skip_env_validation(no_env_check);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Run,
@@ -2670,7 +2674,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 cli.json,
             )
             .await?;
-            commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             if watch {
                 commands::run::run_file_watch(
                     &cwd,
@@ -3416,6 +3419,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         timing: false,
                         workspace_concurrency: None,
                         firewall_bypass_report: None,
+                        skip_root_lifecycle: false,
                     },
                 ))
                 .await
@@ -3589,6 +3593,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 commands::dev::DevDepsCheckFlags {
                     no_install,
                     no_verify_deps,
+                    json_output: cli.json,
                 },
                 quiet,
                 dashboard && !no_dashboard,

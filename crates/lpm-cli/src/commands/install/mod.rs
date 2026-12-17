@@ -3833,6 +3833,9 @@ async fn run_with_options_under_store_lock(
             release_age_policy_key.as_deref(),
             proof_context,
         );
+        crate::verify_deps::remove_omit_install_state(project_dir);
+    } else {
+        crate::verify_deps::record_omit_install_state(project_dir, omit_policy);
     }
 
     // Register the project in the machine-global known-projects registry.
