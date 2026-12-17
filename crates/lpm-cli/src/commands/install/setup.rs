@@ -11,6 +11,7 @@ pub(super) struct InstallSetupInput<'a> {
     pub(super) linker_override: Option<lpm_linker::LinkerMode>,
     pub(super) min_release_age_override: Option<u64>,
     pub(super) min_release_age_exclude: &'a [String],
+    pub(super) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     pub(super) timing: bool,
 }
 
@@ -43,6 +44,7 @@ pub(super) struct InstallSetupContext {
     pub(super) trust_policy_ignore_after_secs: Option<u64>,
     pub(super) block_exotic_subdeps: bool,
     pub(super) minimum_release_age_exclude: Vec<String>,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) auto_install_peers: bool,
     pub(super) strict_peer_dependencies: bool,
     pub(super) pubgrub_opt_out: bool,
@@ -68,6 +70,7 @@ pub(crate) fn validate_dependency_free_dev_config(project_dir: &Path) -> Result<
         linker_override: None,
         min_release_age_override: None,
         min_release_age_exclude: &[],
+        resolution_mode_override: None,
         timing: false,
     })?;
     crate::source_analysis_config::resolve_install_time_source_analysis(
@@ -217,6 +220,13 @@ pub(super) fn prepare_install_setup_context(
             input.json_output,
         )?;
     let minimum_release_age_exclude = release_age_config.minimum_release_age_exclude;
+    let resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+        input.project_dir,
+        Some(&pkg),
+        None,
+        input.resolution_mode_override,
+        Some(&global_config),
+    )?;
 
     let auto_install_peers = resolve_auto_install_peers(&pkg, &global_config);
     let strict_peer_dependencies = resolve_strict_peer_dependencies(
@@ -304,6 +314,7 @@ pub(super) fn prepare_install_setup_context(
         trust_policy_ignore_after_secs,
         block_exotic_subdeps,
         minimum_release_age_exclude,
+        resolution_mode,
         auto_install_peers,
         strict_peer_dependencies,
         pubgrub_opt_out,
@@ -384,6 +395,7 @@ mod tests {
             linker_override: None,
             min_release_age_override: None,
             min_release_age_exclude: &[],
+            resolution_mode_override: None,
             timing: false,
         }
     }

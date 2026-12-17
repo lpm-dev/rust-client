@@ -318,6 +318,7 @@ pub async fn run_with_options(
     audit_after_install: bool,
     timing: bool,
     compatibility_bin_names: &[String],
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
 ) -> Result<InstallCompletion, LpmError> {
     let lpm_root = lpm_common::LpmRoot::from_env()?;
     run_with_options_with_lpm_root(
@@ -353,7 +354,7 @@ pub async fn run_with_options(
         compatibility_bin_names,
         true,
         false,
-        None,
+        resolution_mode_override.map(|mode| InstallCallerContext::for_resolution_mode(Some(mode))),
         lpm_root,
     )
     .await
@@ -493,6 +494,8 @@ pub(crate) struct InstallCallerContext<'a> {
     /// Skip linked workspace member lifecycle hooks (`preinstall`, `postinstall`,
     /// `prepare`, `pnpm:devPreinstall`) during automatic installs.
     pub(crate) skip_root_lifecycle: bool,
+    /// Explicit CLI `--resolution-mode <highest|lowest-direct>` override.
+    pub(crate) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -506,11 +509,28 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             firewall_bypass_report: None,
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            resolution_mode_override: None,
         }
     }
 }
 
 impl<'a> InstallCallerContext<'a> {
+    pub(crate) fn for_resolution_mode(
+        resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    ) -> Self {
+        Self {
+            route_table: None,
+            policy_project_dir: None,
+            expected_root: None,
+            integrity_source: IntegritySource::Detect,
+            firewall_bypass_root: None,
+            firewall_bypass_report: None,
+            manifest_finalizer: None,
+            skip_root_lifecycle: false,
+            resolution_mode_override,
+        }
+    }
+
     /// A context that only collects what LPM Firewall bypass rules let
     /// through, for a command that runs an install of its own.
     pub(crate) fn reporting_firewall_bypasses(report: Arc<FirewallBypassReport>) -> Self {
@@ -523,11 +543,20 @@ impl<'a> InstallCallerContext<'a> {
             firewall_bypass_report: Some(report),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            resolution_mode_override: None,
         }
     }
 
     pub(crate) fn with_skip_root_lifecycle(mut self, skip: bool) -> Self {
         self.skip_root_lifecycle = skip;
+        self
+    }
+
+    pub(crate) fn with_resolution_mode_override(
+        mut self,
+        mode: Option<lpm_resolver::ResolutionMode>,
+    ) -> Self {
+        self.resolution_mode_override = mode;
         self
     }
 
@@ -961,6 +990,9 @@ pub(crate) async fn run_with_options_with_lpm_root(
         skip_root_lifecycle: caller_context
             .as_ref()
             .is_some_and(|context| context.skip_root_lifecycle),
+        resolution_mode_override: caller_context
+            .as_ref()
+            .and_then(|context| context.resolution_mode_override),
     };
     member_closure::validate_frozen_member_install(
         project_dir,
@@ -970,6 +1002,7 @@ pub(crate) async fn run_with_options_with_lpm_root(
             force,
             // The caller runs the project's own hook, before this.
             dev_preinstall_follows: false,
+            resolution_mode_override: closure_options.resolution_mode_override,
         },
     )
     .await?;
@@ -1392,6 +1425,9 @@ async fn run_install_pipeline(
         .as_ref()
         .and_then(|context| context.policy_project_dir)
         .unwrap_or(project_dir);
+    let resolution_mode_override = caller_context
+        .as_ref()
+        .and_then(|context| context.resolution_mode_override);
     let (preloaded_route_table, manifest_finalizer, integrity_source, mut expectations) =
         caller_context
             .map(|context| {
@@ -1542,6 +1578,7 @@ async fn run_install_pipeline(
             advisor_override,
             min_release_age_override,
             min_release_age_exclude,
+            resolution_mode_override,
             drift_ignore_policy,
             verify_policy,
             omit_policy,
@@ -1870,6 +1907,7 @@ async fn run_with_options_under_store_lock(
     advisor_override: Option<String>,
     min_release_age_override: Option<u64>,
     min_release_age_exclude: &[String],
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
     // see `run_with_options` for the contract.
     verify_policy: crate::provenance_fetch::VerifyPolicy,
@@ -1922,6 +1960,7 @@ async fn run_with_options_under_store_lock(
         trust_policy_ignore_after_secs,
         block_exotic_subdeps,
         minimum_release_age_exclude,
+        resolution_mode,
         auto_install_peers,
         strict_peer_dependencies,
         pubgrub_opt_out,
@@ -1944,6 +1983,7 @@ async fn run_with_options_under_store_lock(
         linker_override,
         min_release_age_override,
         min_release_age_exclude,
+        resolution_mode_override,
         timing,
     })?;
     if frozen_lockfile_active {
@@ -1993,6 +2033,7 @@ async fn run_with_options_under_store_lock(
         release_age_policy,
         &minimum_release_age_exclude,
         allow_new,
+        resolution_mode,
     );
     let InstallFreshnessResult {
         setup_install_state_ms: wf_setup_install_state_ms,
@@ -2006,6 +2047,7 @@ async fn run_with_options_under_store_lock(
         lockfile_path: &lockfile_path,
         package: &pkg,
         auto_install_peers,
+        resolution_mode,
         manifest_deps: &manifest_deps,
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
@@ -2251,6 +2293,7 @@ async fn run_with_options_under_store_lock(
         resolutions: resolutions.as_ref(),
         catalogs: override_catalogs,
         package_extensions_fingerprint: package_extensions.fingerprint(),
+        resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
         frozen_lockfile_active,
         force,
@@ -2405,7 +2448,12 @@ async fn run_with_options_under_store_lock(
     .with_trust_policy_excludes(trust_policy_exclude)
     .with_trust_policy_ignore_after_secs(trust_policy_ignore_after_secs, release_age_reference_unix)
     .with_block_exotic_subdeps(block_exotic_subdeps)
-    .with_package_extensions(Arc::clone(&package_extensions));
+    .with_package_extensions(Arc::clone(&package_extensions))
+    .with_resolution_mode(resolution_mode);
+
+    if requested_add_count.is_none() {
+        warn_lowest_direct_unbounded_ranges(&manifest_deps, resolution_mode, json_output);
+    }
 
     if offline {
         return run_offline_install_phase(OfflineInstallInput {
@@ -3866,6 +3914,7 @@ async fn run_with_options_under_store_lock(
             Some(PostInstallSyncNoopProofContext {
                 routes: &route_table,
                 auto_install_peers,
+                resolution_mode,
                 parsed_lockfile,
             })
         } else {
@@ -3943,4 +3992,43 @@ where
         report_capture::emit_install_json(&report);
     }
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+}
+
+fn warn_lowest_direct_unbounded_ranges(
+    manifest_deps: &HashMap<String, String>,
+    resolution_mode: lpm_resolver::ResolutionMode,
+    json_output: bool,
+) {
+    if resolution_mode != lpm_resolver::ResolutionMode::LowestDirect || json_output {
+        return;
+    }
+    let mut unbounded: Vec<(&str, &str)> = manifest_deps
+        .iter()
+        .filter_map(|(name, spec)| {
+            let trimmed = spec.trim();
+            let is_unbounded = trimmed.is_empty()
+                || trimmed == "*"
+                || trimmed.eq_ignore_ascii_case("x")
+                || trimmed.starts_with(">=");
+            is_unbounded.then_some((name.as_str(), trimmed))
+        })
+        .collect();
+    if unbounded.is_empty() {
+        return;
+    }
+    unbounded.sort_unstable_by_key(|(name, _)| *name);
+    let preview = unbounded
+        .iter()
+        .take(5)
+        .map(|(name, spec)| format!("{name} ({spec})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let suffix = if unbounded.len() > 5 {
+        format!(" and {} more", unbounded.len() - 5)
+    } else {
+        String::new()
+    };
+    output::warn(&format!(
+        "resolution-mode=lowest-direct selects the lowest matching version for unbounded direct ranges: {preview}{suffix}"
+    ));
 }

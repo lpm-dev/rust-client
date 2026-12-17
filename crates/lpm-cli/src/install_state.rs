@@ -2834,23 +2834,37 @@ pub(crate) fn release_age_freshness_key(
     policy: crate::release_age_config::ReleaseAgePolicy,
     excludes: &[String],
     allow_new: bool,
+    resolution_mode: lpm_resolver::ResolutionMode,
 ) -> Option<String> {
-    if !policy.is_strict() || min_age_secs == 0 || allow_new {
-        return None;
+    let age_part = if !policy.is_strict() || min_age_secs == 0 || allow_new {
+        None
+    } else {
+        let mut normalized: Vec<&str> = excludes.iter().map(String::as_str).collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        let mut hasher = Sha256::new();
+        for selector in normalized {
+            hasher.update(selector.as_bytes());
+            hasher.update(b"\x00");
+        }
+        let digest = hasher.finalize();
+        Some(format!(
+            "strict:{min_age_secs}:{}",
+            hex::encode(&digest[..8])
+        ))
+    };
+    let mode_part = match resolution_mode {
+        lpm_resolver::ResolutionMode::Highest => None,
+        lpm_resolver::ResolutionMode::LowestDirect => {
+            Some(format!("mode:{}", resolution_mode.as_str()))
+        }
+    };
+    match (age_part, mode_part) {
+        (None, None) => None,
+        (Some(age), None) => Some(age),
+        (None, Some(mode)) => Some(mode),
+        (Some(age), Some(mode)) => Some(format!("{age}|{mode}")),
     }
-    let mut normalized: Vec<&str> = excludes.iter().map(String::as_str).collect();
-    normalized.sort_unstable();
-    normalized.dedup();
-    let mut hasher = Sha256::new();
-    for selector in normalized {
-        hasher.update(selector.as_bytes());
-        hasher.update(b"\x00");
-    }
-    let digest = hasher.finalize();
-    Some(format!(
-        "strict:{min_age_secs}:{}",
-        hex::encode(&digest[..8])
-    ))
 }
 
 /// The libc answers the recorded tree was built with, from its `c:` line.
@@ -3191,6 +3205,8 @@ pub struct FastLaneMode {
     pub(crate) min_release_age: Option<String>,
     /// Raw `--min-release-age-exclude` arguments forwarded to release-age validation.
     pub(crate) min_release_age_exclude: Vec<String>,
+    /// Explicit `--resolution-mode <highest|lowest-direct>` override, if passed.
+    pub(crate) resolution_mode: Option<lpm_resolver::ResolutionMode>,
     /// Explicit `--linker <hoisted|isolated>` override, if passed.
     pub(crate) linker: Option<lpm_linker::LinkerMode>,
     /// `--no-engine-strict`: skip fatal `engines` mismatches.
@@ -3221,6 +3237,7 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
     let mut no_skills = false;
     let mut min_release_age: Option<String> = None;
     let mut min_release_age_exclude: Vec<String> = Vec::new();
+    let mut resolution_mode: Option<lpm_resolver::ResolutionMode> = None;
     let mut linker: Option<lpm_linker::LinkerMode> = None;
     let mut policy_seen = false;
     let mut no_engine_strict = false;
@@ -3291,6 +3308,26 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
                     return None;
                 }
                 min_release_age_exclude.push(value.to_string());
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--resolution-mode=") {
+                if resolution_mode.is_some() {
+                    return None;
+                }
+                resolution_mode = Some(lpm_resolver::ResolutionMode::parse_str(value).ok()?);
+                i += 1;
+                continue;
+            }
+            if arg == "--resolution-mode" {
+                if resolution_mode.is_some() {
+                    return None;
+                }
+                let value = *args.get(i + 1)?;
+                if value.starts_with('-') {
+                    return None;
+                }
+                resolution_mode = Some(lpm_resolver::ResolutionMode::parse_str(value).ok()?);
                 i += 2;
                 continue;
             }
@@ -3414,6 +3451,7 @@ fn fast_lane_mode_from_args(args: &[&str]) -> Option<FastLaneMode> {
         no_skills,
         min_release_age,
         min_release_age_exclude,
+        resolution_mode,
         linker,
         no_engine_strict,
     })
@@ -3545,6 +3583,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -3570,6 +3609,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 linker: Some(lpm_linker::LinkerMode::Hoisted),
                 no_engine_strict: true,
             })
@@ -3583,6 +3623,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 linker: Some(lpm_linker::LinkerMode::Isolated),
                 no_engine_strict: false,
             })
@@ -3627,6 +3668,7 @@ mod tests {
                 no_skills: true,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 linker: None,
                 no_engine_strict: true,
             })
@@ -3640,6 +3682,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -3683,6 +3726,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: Some("7d".to_string()),
                 min_release_age_exclude: vec!["lodash".to_string(), "@types/*".to_string()],
+                resolution_mode: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -3696,6 +3740,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: Some("3d".to_string()),
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -3710,6 +3755,54 @@ mod tests {
             &["install", "--min-release-age-exclude"][..],
             &["install", "--min-release-age-exclude", "--no-skills"][..],
             &["install", "--min-release-age=7d", "--allow-new"][..],
+        ] {
+            assert_eq!(fast_lane_mode_from_args(rejected), None, "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn fast_lane_mode_from_args_handles_resolution_mode_flag() {
+        use crate::commands::install::FrozenLockfileMode;
+
+        assert_eq!(
+            fast_lane_mode_from_args(&["install", "--resolution-mode=lowest-direct"]),
+            Some(FastLaneMode {
+                json: false,
+                timing: false,
+                frozen_lockfile: FrozenLockfileMode::Auto,
+                no_skills: false,
+                min_release_age: None,
+                min_release_age_exclude: Vec::new(),
+                resolution_mode: Some(lpm_resolver::ResolutionMode::LowestDirect),
+                linker: None,
+                no_engine_strict: false,
+            })
+        );
+        assert_eq!(
+            fast_lane_mode_from_args(&["ci", "--resolution-mode", "highest"]),
+            Some(FastLaneMode {
+                json: false,
+                timing: false,
+                frozen_lockfile: FrozenLockfileMode::Always,
+                no_skills: false,
+                min_release_age: None,
+                min_release_age_exclude: Vec::new(),
+                resolution_mode: Some(lpm_resolver::ResolutionMode::Highest),
+                linker: None,
+                no_engine_strict: false,
+            })
+        );
+        for rejected in [
+            &["--resolution-mode=lowest-direct", "install"][..],
+            &["install", "--resolution-mode"][..],
+            &["install", "--resolution-mode", "--json"][..],
+            &["install", "--resolution-mode=bogus"][..],
+            &["install", "--resolution-mode=time-based"][..],
+            &[
+                "install",
+                "--resolution-mode=highest",
+                "--resolution-mode=lowest-direct",
+            ][..],
         ] {
             assert_eq!(fast_lane_mode_from_args(rejected), None, "{rejected:?}");
         }
@@ -5979,6 +6072,7 @@ mod tests {
                 no_skills: false,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 linker: None,
                 no_engine_strict: false,
             })
@@ -5992,6 +6086,7 @@ mod tests {
                 no_skills: true,
                 min_release_age: None,
                 min_release_age_exclude: Vec::new(),
+                resolution_mode: None,
                 linker: None,
                 no_engine_strict: false,
             })

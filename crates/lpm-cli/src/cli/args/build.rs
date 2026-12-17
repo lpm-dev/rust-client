@@ -414,6 +414,14 @@ pub(crate) struct CiArgs {
     #[arg(long, value_name = "SELECTOR")]
     pub(crate) min_release_age_exclude: Vec<String>,
 
+    /// Direct-dependency resolution strategy (`highest` or `lowest-direct`).
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = crate::resolution_mode_config::parse_resolution_mode_cli
+    )]
+    pub(crate) resolution_mode: Option<lpm_resolver::ResolutionMode>,
+
     /// Skip the provenance-drift check for this package name.
     #[arg(long, value_name = "PKG")]
     pub(crate) ignore_provenance_drift: Vec<String>,

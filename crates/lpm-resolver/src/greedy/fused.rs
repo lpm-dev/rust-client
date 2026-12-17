@@ -19,7 +19,7 @@ use super::peer::{
 };
 use super::prelude::*;
 use super::state::{PendingRootConstraints, ResolveState, selected_package_cardinality};
-use super::tree_policy::{TreeManifestProvider, preferred_tree_compatible_version};
+use super::tree_policy::{TreeManifestProvider, preferred_tree_compatible_version_for_edge};
 use super::types::{Edge, PeerRequirement};
 use crate::resolve::SelectedPackageEvent;
 use futures::StreamExt as _;
@@ -3739,7 +3739,8 @@ pub(super) async fn resolve_fused_pass(
     crate::profile::reset_all();
     lpm_registry::timing::reset();
     let trace_metadata_fetches = lpm_registry::timing::metadata_fetch_detail_enabled();
-    let range_aware_worker_batch = worker_range_aware_batch_enabled();
+    let range_aware_worker_batch = worker_range_aware_batch_enabled()
+        && policy.resolution_mode() != crate::policy::ResolutionMode::LowestDirect;
 
     let mut state = ResolveState::new_with_root_dependencies_and_policy(
         root_dependencies,
@@ -4077,8 +4078,16 @@ pub(super) async fn resolve_fused_pass(
                     && state
                         .overrides
                         .may_match_package(&edge.canonical.to_string());
+                let prefer_lowest_edge = policy.resolution_mode()
+                    == crate::policy::ResolutionMode::LowestDirect
+                    && super::edge::is_direct_manifest_edge(&edge, &state)
+                    && edge.range.dist_tag().is_none();
                 let override_needs_history = !info_arc.versions_complete && overrides_match;
+                let prefer_lowest_needs_history = !info_arc.versions_complete
+                    && prefer_lowest_edge
+                    && edge.range.exact_version().is_none();
                 let preferred_covers_range = !overrides_match
+                    && !prefer_lowest_edge
                     && exact_metadata_fast_path_eligible(
                         &client,
                         &route_table,
@@ -4088,6 +4097,7 @@ pub(super) async fn resolve_fused_pass(
                     && info_arc.preferred_latest_satisfies(&edge.range);
                 if (info_arc.needs_metadata_for_range(&edge.range) && !preferred_covers_range)
                     || override_needs_history
+                    || prefer_lowest_needs_history
                 {
                     let canonical = edge.canonical.clone();
                     let exact_version = edge
@@ -4279,12 +4289,14 @@ pub(super) async fn resolve_fused_pass(
                 };
                 let info_arc = extension_overlay.apply(&edge.canonical, info_arc);
                 let tree_policy_started = trace_metadata_fetches.then(Instant::now);
-                let preferred = preferred_tree_compatible_version(
+                let is_direct = super::edge::is_direct_manifest_edge(&edge, &state);
+                let preferred = preferred_tree_compatible_version_for_edge(
                     &edge,
                     &info_arc,
                     &policy,
                     &tree_provider,
                     &mut tree_status_cache,
+                    is_direct,
                 )
                 .await;
                 if let Some(started) = tree_policy_started {
@@ -4325,8 +4337,13 @@ pub(super) async fn resolve_fused_pass(
                     counted_metadata_edge_misses.insert(request.clone());
                 }
             }
+            let prefer_lowest_edge = policy.resolution_mode()
+                == crate::policy::ResolutionMode::LowestDirect
+                && super::edge::is_direct_manifest_edge(&edge, &state)
+                && edge.range.dist_tag().is_none();
             let preferred_range = (exact_version.is_none()
                 && !overrides_match
+                && !prefer_lowest_edge
                 && exact_metadata_fast_path_eligible(&client, &route_table, &canonical, &policy)
                 && edge.range.dist_tag().is_none_or(|tag| tag == "latest"))
             .then(|| edge.range.clone());

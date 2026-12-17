@@ -809,9 +809,12 @@ impl WorkspaceLockfileCoordinator {
     /// manifest importer snapshot before scheduling any member or root hooks.
     pub(super) fn validate_frozen_preflight_for_targets(
         &self,
+        workspace_root_dir: &Path,
         workspace_root: &lpm_workspace::PackageJson,
         targets: &[(&str, &lpm_workspace::PackageJson)],
         global_auto_install_peers: Option<bool>,
+        resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+        global_config: Option<&crate::commands::config::GlobalConfig>,
     ) -> Result<(), LpmError> {
         self.validate_frozen_preflight()?;
         let non_persisting = self
@@ -840,12 +843,25 @@ impl WorkspaceLockfileCoordinator {
                     "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
                 )));
             };
+            let target_dir = if importer == "." {
+                workspace_root_dir.to_path_buf()
+            } else {
+                workspace_root_dir.join(importer)
+            };
+            let resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+                &target_dir,
+                Some(package),
+                Some(workspace_root_dir),
+                resolution_mode_override,
+                global_config,
+            )?;
             super::validation::validate_frozen_importer_manifest_preflight(
                 importer,
                 package,
                 workspace_root,
                 locked,
                 global_auto_install_peers,
+                resolution_mode,
             )?;
         }
         Ok(())
@@ -1824,6 +1840,7 @@ fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
 pub(super) fn validate_frozen_preflight_for_projects(
     workspace: &lpm_workspace::Workspace,
     targets: &[(&Path, &lpm_workspace::PackageJson)],
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
 ) -> Result<(), LpmError> {
     let legacy_importers = workspace
         .members
@@ -1841,13 +1858,17 @@ pub(super) fn validate_frozen_preflight_for_projects(
         .iter()
         .map(|(key, package)| (key.as_str(), *package))
         .collect();
-    let global_auto_install_peers = crate::commands::config::GlobalConfig::load_checked()
-        .ok()
+    let global_config = crate::commands::config::GlobalConfig::load_checked().ok();
+    let global_auto_install_peers = global_config
+        .as_ref()
         .and_then(|config| config.get_bool("auto-install-peers"));
     coordinator.validate_frozen_preflight_for_targets(
+        &workspace.root,
         &workspace.root_package,
         &importers,
         global_auto_install_peers,
+        resolution_mode_override,
+        global_config.as_ref(),
     )
 }
 

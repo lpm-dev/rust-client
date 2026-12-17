@@ -9,6 +9,7 @@ use super::*;
 /// This string MUST be a valid `node_semver` range so the resolver
 /// accepts it. `*` is the canonical "any version" spec.
 pub(super) const STAGE_PLACEHOLDER: &str = "*";
+pub(super) const STAGE_PLACEHOLDER_LOWEST_DIRECT: &str = "latest";
 
 fn read_manifest_text(path: &Path) -> Result<String, LpmError> {
     match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
@@ -257,6 +258,7 @@ pub(crate) fn stage_packages_to_manifest(
         save_dev,
         flags,
         &CatalogSavePolicy::manual(),
+        STAGE_PLACEHOLDER,
     )
 }
 
@@ -266,6 +268,7 @@ fn stage_packages_with_catalog_policy(
     save_dev: bool,
     flags: crate::save_spec::SaveFlags,
     catalog_policy: &CatalogSavePolicy,
+    bare_placeholder: &str,
 ) -> Result<StagedManifest, LpmError> {
     use crate::save_spec::{UserSaveIntent, parse_user_save_intent};
 
@@ -368,7 +371,7 @@ fn stage_packages_with_catalog_policy(
         // Stage a placeholder; finalize will replace it after the resolver
         // returns the concrete version. The Done-block `+` list confirms
         // every staged package once the resolver lands a real version.
-        doc[dep_key][&name] = serde_json::Value::String(STAGE_PLACEHOLDER.to_string());
+        doc[dep_key][&name] = serde_json::Value::String(bare_placeholder.to_string());
         doc_mutated = true;
         entries.push(StagedEntry {
             name,
@@ -1517,6 +1520,7 @@ pub(crate) struct AddInstallOptions {
     pub(crate) linker_override: Option<lpm_linker::LinkerMode>,
     pub(crate) no_security_summary: bool,
     pub(crate) auto_build: bool,
+    pub(crate) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
 }
 
 /// Install specific packages: add them to package.json then run full install.
@@ -1747,12 +1751,26 @@ pub async fn run_add_packages(
             let save_config = crate::save_config::SaveConfigLoader::load_for_project(project_dir)?;
             let catalog_policy =
                 catalog_save_policy_for_project(project_dir, catalog_name_override)?;
+            let effective_resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+                project_dir,
+                None,
+                None,
+                install_options.resolution_mode_override,
+                None,
+            )?;
+            let bare_placeholder =
+                if effective_resolution_mode == lpm_resolver::ResolutionMode::LowestDirect {
+                    STAGE_PLACEHOLDER_LOWEST_DIRECT
+                } else {
+                    STAGE_PLACEHOLDER
+                };
             let staged = stage_packages_with_catalog_policy(
                 &pkg_json_path,
                 &js_packages,
                 save_dev,
                 save_flags,
                 &catalog_policy,
+                bare_placeholder,
             )?;
             let route_table = load_install_route_table(project_dir, client)?;
             pin_staged_dist_tags_for_resolution(client, &route_table, &staged).await?;
@@ -1771,16 +1789,16 @@ pub async fn run_add_packages(
             // does not suppress a needed re-resolve.
             let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
             let finalized_in_pipeline = std::sync::atomic::AtomicBool::new(false);
-            let caller_context = InstallCallerContext::from(route_table).with_manifest_finalizer(
-                AddManifestFinalizer {
+            let caller_context = InstallCallerContext::from(route_table)
+                .with_resolution_mode_override(install_options.resolution_mode_override)
+                .with_manifest_finalizer(AddManifestFinalizer {
                     staged: &staged,
                     save_flags,
                     save_config,
                     catalog_policy: &catalog_policy,
                     cleanup_unused_catalogs: true,
                     finalized: &finalized_in_pipeline,
-                },
-            );
+                });
             let installed = run_with_options_with_lpm_root(
                 client,
                 project_dir,
@@ -2378,12 +2396,34 @@ pub async fn run_install_filtered_add(
             };
             let mut last_err: Option<LpmError> = None;
             for manifest_path in &targets.member_manifests {
+                let member_dir = manifest_path.parent().unwrap_or(&workspace_root_for_config);
+                let effective_resolution_mode =
+                    match crate::resolution_mode_config::resolve_resolution_mode(
+                        member_dir,
+                        None,
+                        Some(&workspace_root_for_config),
+                        install_options.resolution_mode_override,
+                        None,
+                    ) {
+                        Ok(mode) => mode,
+                        Err(e) => {
+                            last_err = Some(e);
+                            break;
+                        }
+                    };
+                let bare_placeholder =
+                    if effective_resolution_mode == lpm_resolver::ResolutionMode::LowestDirect {
+                        STAGE_PLACEHOLDER_LOWEST_DIRECT
+                    } else {
+                        STAGE_PLACEHOLDER
+                    };
                 let staged = match stage_packages_with_catalog_policy(
                     manifest_path,
                     &packages,
                     save_dev,
                     save_flags,
                     &catalog_policy,
+                    bare_placeholder,
                 ) {
                     Ok(s) => s,
                     Err(e) => {
@@ -2522,6 +2562,9 @@ pub async fn run_install_filtered_add(
                                 HashMap::new();
                             let capture = json_output.then(report_capture::new_capture);
                             let caller_context = InstallCallerContext::from(route_table_cloned)
+                                .with_resolution_mode_override(
+                                    install_options.resolution_mode_override,
+                                )
                                 .with_manifest_finalizer(AddManifestFinalizer {
                                     staged: staged.as_ref(),
                                     save_flags,
@@ -2660,6 +2703,7 @@ pub async fn run_install_filtered_add(
                     let mut direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
                     let capture = json_output.then(report_capture::new_capture);
                     let caller_context = InstallCallerContext::from(route_table.clone())
+                        .with_resolution_mode_override(install_options.resolution_mode_override)
                         .with_manifest_finalizer(AddManifestFinalizer {
                             staged,
                             save_flags,
@@ -2757,6 +2801,7 @@ pub async fn run_install_filtered_add(
                     verbose,
                     audit_after_install,
                     skip_root_lifecycle: false,
+                    resolution_mode_override: install_options.resolution_mode_override,
                 };
                 super::member_closure::install_graph_linked_members(
                     active_client,
@@ -2967,6 +3012,7 @@ pub(super) async fn refresh_finalized_manifest_lockfile_state(
             effective_workspace,
             catalogs.as_ref(),
             auto_install_peers,
+            current_importer_snapshot.resolution_mode.as_deref(),
         )?;
     if finalized_overrides.fingerprint() != override_set.fingerprint() {
         validate_installed_packages_against_finalized_overrides(
@@ -3075,12 +3121,17 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
         workspace.as_deref(),
         &mut lockfile,
     )?;
+    let resolution_mode = lockfile
+        .importers
+        .get(".")
+        .and_then(|importer| importer.resolution_mode.as_deref());
     let (importer, _, _) = finalized_importer_snapshot(
         project_dir,
         &package,
         workspace.as_deref(),
         catalogs,
         auto_install_peers,
+        resolution_mode,
     )?;
 
     if !catalogs_changed && lockfile.importers.get(".") == Some(&importer) {
@@ -3440,6 +3491,7 @@ fn finalized_importer_snapshot(
     workspace: Option<&lpm_workspace::Workspace>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     auto_install_peers: bool,
+    resolution_mode: Option<&str>,
 ) -> Result<
     (
         lpm_lockfile::ImporterSnapshot,
@@ -3485,6 +3537,7 @@ fn finalized_importer_snapshot(
         catalogs,
         patch_fingerprint.as_deref(),
         overrides.package_extensions.fingerprint(),
+        resolution_mode,
         auto_install_peers,
     );
     Ok((snapshot, overrides.override_set, catalog_resolutions))

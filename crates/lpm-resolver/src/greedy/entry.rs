@@ -3,7 +3,7 @@ use super::manifest::{ensure_manifest, propagate_fetch_error};
 use super::peer::drain_peer_requirements_one_pass;
 use super::prelude::*;
 use super::state::{ResolveState, selected_package_cardinality};
-use super::tree_policy::{TreeManifestProvider, preferred_tree_compatible_version};
+use super::tree_policy::{TreeManifestProvider, preferred_tree_compatible_version_for_edge};
 
 struct WalkerTreeProvider<'a> {
     client: &'a Arc<RegistryClient>,
@@ -265,12 +265,14 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
                 }
             };
             let info = extension_overlay.apply(&edge.canonical, info);
-            let preferred = preferred_tree_compatible_version(
+            let is_direct = super::edge::is_direct_manifest_edge(&edge, &state);
+            let preferred = preferred_tree_compatible_version_for_edge(
                 &edge,
                 &info,
                 &policy,
                 &tree_provider,
                 &mut tree_status_cache,
+                is_direct,
             )
             .await;
             process_edge_with_preferred(&edge, &info, preferred, &mut state)?;

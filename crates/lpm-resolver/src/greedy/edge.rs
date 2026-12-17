@@ -3,7 +3,16 @@ use super::policy::{PolicyBlock, handle_no_version, handle_policy_blocked};
 use super::prelude::*;
 use super::state::{ResolveState, ResolvedNodeBuilder};
 use super::types::{Edge, NodeId};
-use super::version::{VersionPick, find_best_version_with_policy};
+use super::version::{VersionPick, find_best_version_with_policy_for_edge};
+
+pub(super) fn is_direct_manifest_edge(edge: &Edge, state: &ResolveState) -> bool {
+    edge.parent == 0
+        && !state.promoted_source_parents.contains_key(&edge.local_name)
+        && !state.undeclared_root_names.contains(&edge.local_name)
+        && !state
+            .synthesized_ambient_peer_roots
+            .contains(&edge.local_name)
+}
 
 /// Select or reuse an exact package identity, applying overrides before a
 /// missing natural candidate can fail or omit the edge.
@@ -207,8 +216,17 @@ pub(super) fn process_edge_with_preferred(
             }
         }
     }
+    let is_direct = is_direct_manifest_edge(edge, state);
     let natural_pick = preferred.map_or_else(
-        || find_best_version_with_policy(&edge.canonical, info, &edge.range, &state.policy),
+        || {
+            find_best_version_with_policy_for_edge(
+                &edge.canonical,
+                info,
+                &edge.range,
+                &state.policy,
+                is_direct,
+            )
+        },
         VersionPick::Picked,
     );
     let natural = match &natural_pick {
@@ -432,11 +450,13 @@ fn process_edge_inner(
     let (target_version, override_selected, override_hit) = match selected {
         Some(selection) => selection,
         None => {
-            let version = match find_best_version_with_policy(
+            let is_direct = is_direct_manifest_edge(edge, state);
+            let version = match find_best_version_with_policy_for_edge(
                 &edge.canonical,
                 info,
                 &edge.range,
                 &state.policy,
+                is_direct,
             ) {
                 VersionPick::Picked(v) => v,
                 VersionPick::NoSatisfying => {

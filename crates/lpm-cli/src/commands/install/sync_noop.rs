@@ -208,6 +208,15 @@ pub(crate) fn is_up_to_date(
         None
     };
 
+    let Ok(resolution_mode) = crate::resolution_mode_config::resolve_resolution_mode(
+        project_dir,
+        Some(&package),
+        None,
+        mode.resolution_mode,
+        Some(&global),
+    ) else {
+        return Ok(false);
+    };
     let full_lockfile = if fast_has_node_engines.is_some() {
         None
     } else {
@@ -248,6 +257,7 @@ pub(crate) fn is_up_to_date(
             &package,
             &project_lockfile.lockfile,
             &routes,
+            resolution_mode,
         ) {
             return Ok(false);
         }
@@ -259,6 +269,7 @@ pub(crate) fn is_up_to_date(
                 None,
                 &project_lockfile.lockfile,
                 auto_install_peers,
+                resolution_mode,
             )
             .is_err()
         {
@@ -311,10 +322,13 @@ pub(crate) fn is_up_to_date(
         resolved_age.minimum_release_age_policy,
         &resolved_age.minimum_release_age_exclude,
         false,
+        resolution_mode,
     );
-    if current_release_age_key.is_some()
-        && crate::install_state::parse_release_age_policy_line(&cached_state)
-            != current_release_age_key.as_deref()
+    let recorded_release_age_key =
+        crate::install_state::parse_release_age_policy_line(&cached_state);
+    if (current_release_age_key.is_some()
+        || recorded_release_age_key.is_some_and(|key| key.contains("mode:")))
+        && recorded_release_age_key != current_release_age_key.as_deref()
     {
         return Ok(false);
     }
@@ -442,6 +456,7 @@ pub(crate) fn is_up_to_date(
             &lock_raw,
             &routes,
             auto_install_peers,
+            resolution_mode,
             pkg_stamp,
             lock_stamp,
         );
@@ -536,6 +551,7 @@ pub(super) fn compute_sync_noop_proof(
     lock_raw_bytes: &[u8],
     routes: &lpm_registry::RouteTable,
     auto_install_peers: bool,
+    resolution_mode: lpm_resolver::ResolutionMode,
     pkg_stamp: Option<crate::install_state::SyncNoopFileStamp>,
     lock_stamp: Option<crate::install_state::SyncNoopFileStamp>,
 ) -> crate::install_state::SyncNoopLockfileProofInput {
@@ -551,7 +567,7 @@ pub(super) fn compute_sync_noop_proof(
         && standalone_ok
         && !requires_install_access(lockfile)
         && !raw_lockfile_mentions_lpm_scope(lock_raw_bytes)
-        && lockfile_roots_and_routes_match(project_dir, package, lockfile, routes);
+        && lockfile_roots_and_routes_match(project_dir, package, lockfile, routes, resolution_mode);
     let frozen_ok = lockfile_eligible
         && package
             .lpm
@@ -564,6 +580,7 @@ pub(super) fn compute_sync_noop_proof(
             None,
             lockfile,
             auto_install_peers,
+            resolution_mode,
         )
         .is_ok();
     let has_node_engines = lockfile
@@ -590,6 +607,7 @@ fn lockfile_roots_and_routes_match(
     package: &lpm_workspace::PackageJson,
     lockfile: &lpm_lockfile::Lockfile,
     routes: &lpm_registry::RouteTable,
+    resolution_mode: lpm_resolver::ResolutionMode,
 ) -> bool {
     let mut manifest_deps = super::manifest::manifest_install_deps(package);
     if super::manifest::normalize_jsr_manifest_deps(&mut manifest_deps).is_err() {
@@ -606,6 +624,13 @@ fn lockfile_roots_and_routes_match(
         .get(".")
         .and_then(|importer| importer.package_extensions_fingerprint.as_deref());
     if locked_ext != catalog_resolutions.package_extensions_fingerprint() {
+        return false;
+    }
+    let locked_mode = lockfile
+        .importers
+        .get(".")
+        .and_then(|importer| importer.resolution_mode.as_deref());
+    if locked_mode != crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode) {
         return false;
     }
     let optional_root_names: std::collections::HashSet<String> =
@@ -1316,11 +1341,20 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 options.json_output,
             )
             .map_err(|e| format!("release age: {e}"))?;
+        let resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+            root,
+            Some(&workspace.root_package),
+            Some(root),
+            options.resolution_mode_override,
+            Some(&global),
+        )
+        .map_err(|e| format!("resolution mode: {e}"))?;
         let release_age_policy_key = crate::install_state::release_age_freshness_key(
             resolved_age.minimum_release_age_secs,
             resolved_age.minimum_release_age_policy,
             &resolved_age.minimum_release_age_exclude,
             false,
+            resolution_mode,
         );
         let engine_policy = crate::engine_check::prepare_dependency_policy_for_standalone_root(
             root,
@@ -1658,13 +1692,28 @@ pub(crate) fn try_workspace_up_to_date(
         &cli_excludes,
         json_output,
     )?;
+    let Ok(resolution_mode) = crate::resolution_mode_config::resolve_resolution_mode(
+        workspace_root,
+        Some(&package),
+        Some(workspace_root),
+        mode.resolution_mode,
+        Some(&global),
+    ) else {
+        return Ok(None);
+    };
     let current_release_age_key = crate::install_state::release_age_freshness_key(
         resolved_age.minimum_release_age_secs,
         resolved_age.minimum_release_age_policy,
         &resolved_age.minimum_release_age_exclude,
         false,
+        resolution_mode,
     );
-    if current_release_age_key.is_some() && current_release_age_key != state.release_age_policy_key
+    if (current_release_age_key.is_some()
+        || state
+            .release_age_policy_key
+            .as_deref()
+            .is_some_and(|key| key.contains("mode:")))
+        && current_release_age_key != state.release_age_policy_key
     {
         return Ok(None);
     }
@@ -1964,8 +2013,17 @@ mod tests {
             crate::install_state::SyncNoopFileStamp::from_path(&project.join("package.json"));
         let lock_stamp = crate::install_state::SyncNoopFileStamp::from_path(&lock_path);
         let proof = super::compute_sync_noop_proof(
-            project, &lock_path, &package, pkg_json, &lockfile, &lock_raw, &routes, true,
-            pkg_stamp, lock_stamp,
+            project,
+            &lock_path,
+            &package,
+            pkg_json,
+            &lockfile,
+            &lock_raw,
+            &routes,
+            true,
+            lpm_resolver::ResolutionMode::Highest,
+            pkg_stamp,
+            lock_stamp,
         );
         assert!(proof.lockfile_eligible);
         assert!(!proof.has_node_engines);
@@ -2008,6 +2066,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
             linker: None,
             no_engine_strict: false,
         };
@@ -2062,6 +2121,7 @@ mod tests {
             &lock_raw,
             &routes,
             true,
+            lpm_resolver::ResolutionMode::Highest,
             pkg_stamp,
             lock_stamp,
         );
@@ -2134,8 +2194,17 @@ mod tests {
             crate::install_state::SyncNoopFileStamp::from_path(&project.join("package.json"));
         let lock_stamp = crate::install_state::SyncNoopFileStamp::from_path(&lock_path);
         let proof = super::compute_sync_noop_proof(
-            project, &lock_path, &package, pkg_json, &lockfile, &lock_raw, &routes, true,
-            pkg_stamp, lock_stamp,
+            project,
+            &lock_path,
+            &package,
+            pkg_json,
+            &lockfile,
+            &lock_raw,
+            &routes,
+            true,
+            lpm_resolver::ResolutionMode::Highest,
+            pkg_stamp,
+            lock_stamp,
         );
         #[cfg(any(unix, windows))]
         {
@@ -2186,6 +2255,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
             linker: None,
             no_engine_strict: false,
         };
@@ -2263,8 +2333,17 @@ mod tests {
             crate::install_state::SyncNoopFileStamp::from_path(&project.join("package.json"));
         let lock_stamp = crate::install_state::SyncNoopFileStamp::from_path(&lock_path);
         let proof = super::compute_sync_noop_proof(
-            project, &lock_path, &package, pkg_json, &lockfile, &lock_raw, &routes, true,
-            pkg_stamp, lock_stamp,
+            project,
+            &lock_path,
+            &package,
+            pkg_json,
+            &lockfile,
+            &lock_raw,
+            &routes,
+            true,
+            lpm_resolver::ResolutionMode::Highest,
+            pkg_stamp,
+            lock_stamp,
         );
         let platform = lpm_store::v2::PlatformTuple::current();
         let hash = crate::install_state::compute_install_hash_v10(
@@ -2304,6 +2383,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
             linker: Some(lpm_linker::LinkerMode::Hoisted),
             no_engine_strict: false,
         };
@@ -2383,6 +2463,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
             linker: None,
             no_engine_strict: true,
         };
@@ -2570,6 +2651,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
             linker: None,
             no_engine_strict: true,
         };
@@ -2683,7 +2765,16 @@ mod tests {
         let routes = lpm_registry::RouteTable::from_env_and_filesystem(project).unwrap();
         // Seed a v2 proof (no file stamps).
         let v2_proof = super::compute_sync_noop_proof(
-            project, &lock_path, &package, pkg_json, &lockfile, &lock_raw, &routes, true, None,
+            project,
+            &lock_path,
+            &package,
+            pkg_json,
+            &lockfile,
+            &lock_raw,
+            &routes,
+            true,
+            lpm_resolver::ResolutionMode::Highest,
+            None,
             None,
         );
         let platform = lpm_store::v2::PlatformTuple::current();
@@ -2730,6 +2821,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
             linker: None,
             no_engine_strict: false,
         };
@@ -2883,6 +2975,7 @@ mod tests {
             no_skills: true,
             min_release_age: None,
             min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
             linker: None,
             no_engine_strict: false,
         };

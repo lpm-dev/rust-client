@@ -4563,7 +4563,15 @@ pub(super) fn pick_speculative_version_with_policy(
     }
 
     let range = lpm_resolver::NpmRange::parse(range_str).ok()?;
-    let version =
+    let version = if policy.resolution_mode() == lpm_resolver::ResolutionMode::LowestDirect
+        && range.dist_tag().is_none()
+    {
+        meta.info
+            .versions
+            .iter()
+            .rev()
+            .find(|version| range.satisfies(version) && version_allowed(&version.to_string()))
+    } else {
         meta.info
             .latest_version
             .as_ref()
@@ -4572,7 +4580,8 @@ pub(super) fn pick_speculative_version_with_policy(
                 meta.info.versions.iter().find(|version| {
                     range.satisfies(version) && version_allowed(&version.to_string())
                 })
-            })?;
+            })
+    }?;
     let v_str = version.to_string();
     let url = meta.info.tarball_url(&v_str)?.to_owned();
     let integrity = meta.info.integrity(&v_str).map(str::to_owned);

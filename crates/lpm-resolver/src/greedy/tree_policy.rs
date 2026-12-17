@@ -60,12 +60,35 @@ impl TreeStatusCache {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn preferred_tree_compatible_version<P>(
     edge: &Edge,
     info: &CachedPackageInfo,
     policy: &ResolverPolicy,
     provider: &P,
     cache: &mut TreeStatusCache,
+) -> Option<NpmVersion>
+where
+    P: TreeManifestProvider + Sync,
+{
+    preferred_tree_compatible_version_for_edge(
+        edge,
+        info,
+        policy,
+        provider,
+        cache,
+        edge.parent == 0,
+    )
+    .await
+}
+
+pub(super) async fn preferred_tree_compatible_version_for_edge<P>(
+    edge: &Edge,
+    info: &CachedPackageInfo,
+    policy: &ResolverPolicy,
+    provider: &P,
+    cache: &mut TreeStatusCache,
+    is_direct: bool,
 ) -> Option<NpmVersion>
 where
     P: TreeManifestProvider + Sync,
@@ -77,6 +100,8 @@ where
         return None;
     }
 
+    let prefer_lowest =
+        is_direct && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect;
     let mut visited = AHashSet::with_capacity(32);
     match pick_tree_compatible_version(
         &edge.canonical,
@@ -86,6 +111,7 @@ where
         provider,
         &mut visited,
         cache,
+        prefer_lowest,
     )
     .await
     {
@@ -100,6 +126,7 @@ enum TreePick {
     Unknown,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_tree_compatible_version<'a, P>(
     canonical: &'a CanonicalKey,
     range: &'a NpmRange,
@@ -108,13 +135,14 @@ fn pick_tree_compatible_version<'a, P>(
     provider: &'a P,
     visited: &'a mut AHashSet<(CanonicalKey, NpmVersion)>,
     cache: &'a mut TreeStatusCache,
+    prefer_lowest: bool,
 ) -> Pin<Box<dyn Future<Output = TreePick> + Send + 'a>>
 where
     P: TreeManifestProvider + Sync,
 {
     Box::pin(async move {
         let mut saw_candidate = false;
-        for version in super::version::versions_by_npm_preference(info, range) {
+        for version in super::version::versions_by_policy_preference(info, range, prefer_lowest) {
             saw_candidate = true;
             if !candidate_allowed(canonical, info, version, policy) {
                 continue;
@@ -249,6 +277,7 @@ where
                 provider,
                 visited,
                 cache,
+                false,
             )
             .await
             {

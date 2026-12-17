@@ -21,6 +21,7 @@ pub(super) fn write_post_install_hash(
 pub(super) struct PostInstallSyncNoopProofContext<'a> {
     pub(super) routes: &'a lpm_registry::RouteTable,
     pub(super) auto_install_peers: bool,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) parsed_lockfile: Option<(&'a lpm_lockfile::Lockfile, (u64, std::time::SystemTime))>,
 }
 
@@ -294,6 +295,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             lock_raw,
             ctx.routes,
             ctx.auto_install_peers,
+            ctx.resolution_mode,
             pkg_stamp,
             lock_stamp,
         ))
@@ -477,6 +479,7 @@ pub(super) struct InstallFreshnessInput<'a> {
     pub(super) lockfile_path: &'a Path,
     pub(super) package: &'a lpm_workspace::PackageJson,
     pub(super) auto_install_peers: bool,
+    pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) manifest_deps: &'a HashMap<String, String>,
     pub(super) root_optional_dependency_names: &'a HashSet<String>,
     pub(super) production_dependency_names: &'a HashSet<String>,
@@ -555,7 +558,7 @@ pub(super) async fn run_install_freshness_phase(
             completed: None,
         });
     }
-    if input.release_age_policy_key.is_some() {
+    {
         let cached_state = lpm_common::read_text_file_capped(
             &input.project_dir.join(".lpm/install-hash"),
             lpm_common::STATE_FILE_SIZE_CAP_BYTES,
@@ -564,7 +567,10 @@ pub(super) async fn run_install_freshness_phase(
         let stored_key = cached_state
             .as_deref()
             .and_then(crate::install_state::parse_release_age_policy_line);
-        if stored_key != input.release_age_policy_key {
+        if (input.release_age_policy_key.is_some()
+            || stored_key.is_some_and(|key| key.contains("mode:")))
+            && stored_key != input.release_age_policy_key
+        {
             return Ok(InstallFreshnessResult {
                 setup_install_state_ms: 0,
                 cleanup_catalogs_in_pipeline,
@@ -1011,6 +1017,7 @@ fn frozen_install_still_accepts_lockfile(input: &InstallFreshnessInput<'_>) -> b
         workspace.as_deref(),
         &lockfile,
         input.auto_install_peers,
+        input.resolution_mode,
     )
     .is_ok()
 }
@@ -1639,6 +1646,7 @@ mod workspace_freshness_tests {
             Some(PostInstallSyncNoopProofContext {
                 routes: &routes,
                 auto_install_peers: true,
+                resolution_mode: lpm_resolver::ResolutionMode::Highest,
                 parsed_lockfile: None,
             }),
         )

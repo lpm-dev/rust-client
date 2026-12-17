@@ -205,7 +205,13 @@ pub fn experimental_select_version_with_policy_and_overrides_outcome(
     overrides: &OverrideSet,
     parent_canonical: Option<&str>,
 ) -> ExperimentalVersionSelectionOutcome {
-    let natural_pick = version::find_best_version_with_policy(canonical, info, range, policy);
+    let natural_pick = version::find_best_version_with_policy_for_edge(
+        canonical,
+        info,
+        range,
+        policy,
+        parent_canonical.is_none(),
+    );
     if overrides.is_empty() {
         return ExperimentalVersionSelectionOutcome {
             selection: natural_pick.into(),

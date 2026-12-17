@@ -1668,6 +1668,13 @@ struct PnpmWorkspaceManifest {
         deserialize_with = "deserialize_present_yaml_value"
     )]
     verify_deps_before_run: Option<serde_yaml::Value>,
+    #[serde(
+        default,
+        rename = "resolutionMode",
+        alias = "resolution-mode",
+        deserialize_with = "deserialize_present_yaml_value"
+    )]
+    resolution_mode: Option<serde_yaml::Value>,
     #[serde(default)]
     overrides: HashMap<String, serde_yaml::Value>,
     #[serde(
@@ -1704,6 +1711,7 @@ struct PnpmWorkspaceConfig {
     inject_workspace_packages: Option<bool>,
     sync_injected_deps_after_scripts: Option<Vec<String>>,
     verify_deps_before_run: Option<serde_json::Value>,
+    resolution_mode: Option<serde_json::Value>,
     overrides: HashMap<String, String>,
     unsupported_override_values: Vec<String>,
     package_extensions: Option<serde_yaml::Value>,
@@ -1744,6 +1752,7 @@ impl PnpmWorkspaceManifest {
             inject_workspace_packages: self.inject_workspace_packages,
             sync_injected_deps_after_scripts: self.sync_injected_deps_after_scripts,
             verify_deps_before_run: self.verify_deps_before_run.map(yaml_value_to_json),
+            resolution_mode: self.resolution_mode.map(yaml_value_to_json),
             overrides,
             unsupported_override_values,
             package_extensions,
@@ -1759,6 +1768,16 @@ pub fn read_pnpm_workspace_verify_deps_before_run(
         return Ok(None);
     };
     Ok(config.verify_deps_before_run)
+}
+
+/// Read `resolutionMode` from `<root>/pnpm-workspace.yaml` if present.
+pub fn read_pnpm_workspace_resolution_mode(
+    root: &Path,
+) -> Result<Option<serde_json::Value>, WorkspaceError> {
+    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
+        return Ok(None);
+    };
+    Ok(config.resolution_mode)
 }
 
 /// Returns `true` when `<root>/pnpm-workspace.yaml` exists and defines one or
@@ -1850,6 +1869,12 @@ fn merge_pnpm_workspace_config(
         let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
         if lpm.verify_deps_before_run.is_none() {
             lpm.verify_deps_before_run = Some(verify_deps_before_run.clone());
+        }
+    }
+    if let Some(resolution_mode) = &config.resolution_mode {
+        let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
+        if lpm.resolution_mode.is_none() {
+            lpm.resolution_mode = Some(resolution_mode.clone());
         }
     }
 
