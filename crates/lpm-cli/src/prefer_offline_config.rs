@@ -38,7 +38,8 @@ pub fn resolve_prefer_offline(
         return Ok(project_val);
     }
     let ws_root = crate::workspace_discovery_cache::find_workspace_root(project_dir)
-        .map_err(|error| LpmError::Workspace(error.to_string()))?;
+        .ok()
+        .flatten();
     if let Some(ws_root) = ws_root
         && !lpm_workspace::is_same_directory(&ws_root, project_dir)
         && let Some(ws_val) = read_prefer_offline_from_toml(&ws_root.join("lpm.toml"))?
