@@ -568,25 +568,27 @@ impl<'a> V2PatchSealer<'a> {
         }
     }
 
-    /// Seal a reused (`fresh == false`) patched v2 link entry before
-    /// `link_v2_finalize`. On an intact warm entry this verifies the patched
-    /// bytes match without invalidating the snapshot or hashing the full tree;
-    /// on an entry reverted back to pristine bytes it re-applies the patch and
-    /// records the layout snapshot under the build lock.
+    /// Verify and seal a reused (`fresh == false`) patched v2 link entry before
+    /// `link_v2_finalize`.
+    ///
+    /// Returns `Ok(true)` when the reused entry already matches the patched
+    /// bytes (zero in-place file mutations), or `Ok(false)` when repair writes
+    /// are needed so the caller can re-stage the entry atomically in private
+    /// staging without ever partially mutating the shared destination.
     pub(super) fn seal_reused_location(
         &mut self,
         location: &MaterializedPackage,
         store_v2: &lpm_store::v2::Store,
         lpm_root: &lpm_common::LpmRoot,
-    ) -> Result<(), LpmError> {
+    ) -> Result<bool, LpmError> {
         let Some(matched) = self
             .matched_by_coord
             .get(&(location.name.clone(), location.version.clone()))
         else {
-            return Ok(());
+            return Ok(true);
         };
         let Some(artifact) = self.loaded_artifacts.get(&matched.artifact_path) else {
-            return Ok(());
+            return Ok(true);
         };
         let baseline =
             lpm_store::find_v2_baseline_for_package_dir(&location.destination, lpm_root)
@@ -600,7 +602,7 @@ impl<'a> V2PatchSealer<'a> {
             && baseline.integrity != expected
         {
             if !self.require_locked_applied && !self.multi_patch && matched.is_exact {
-                return Ok(());
+                return Ok(true);
             }
             return Err(LpmError::Patch(format!(
                 "patch baseline drift for {} ({}@{}): installed source integrity does not match {expected} — regenerate with `lpm patch {}`",
@@ -615,16 +617,30 @@ impl<'a> V2PatchSealer<'a> {
         )?;
         let patch_file = self.project_dir.join(&artifact.relative_path);
         let locations = [location];
-        let applied = patch_engine::apply_patch_bytes_from_baseline_with_before_write(
+        let mut needs_atomic_restage = false;
+        let apply_result = patch_engine::apply_patch_bytes_from_baseline_with_before_write(
             &locations,
             &patch_file,
             &artifact.bytes,
             &baseline,
             &location.name,
             &location.version,
-            || link_writes.invalidate_snapshots(),
-        )?;
-        if applied.touched_anything() || !link_writes.has_matching_layout_snapshots(policy) {
+            || {
+                needs_atomic_restage = true;
+                Err(LpmError::Patch(
+                    "reused patched v2 link entry requires atomic restaging".to_string(),
+                ))
+            },
+        );
+        let applied = match apply_result {
+            Ok(applied) => applied,
+            Err(_) if needs_atomic_restage => {
+                drop(link_writes);
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if !link_writes.has_matching_layout_snapshots(policy) {
             link_writes.record_patched_layout_snapshots(policy)?;
         }
         drop(link_writes);
@@ -636,7 +652,7 @@ impl<'a> V2PatchSealer<'a> {
                 applied.files_deleted,
             ),
         );
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn into_sealed_counts(self) -> SealedV2PatchCounts {

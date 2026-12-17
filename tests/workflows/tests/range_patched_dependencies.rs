@@ -2019,3 +2019,120 @@ async fn failed_second_project_finalize_preserves_shared_v2_patch_across_integri
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_reverted_v2_patch_repair_does_not_partially_mutate_shared_entry() {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "two-file-lib",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[
+                ("a.js", b"module.exports = 'a-original';\n"),
+                ("b.js", b"module.exports = 'b-original';\n"),
+            ],
+        )],
+    )
+    .await;
+
+    let big_line = "x".repeat(200 * 1024);
+    let patch_text = format!(
+        "--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-module.exports = 'a-original';\n+module.exports = 'a-patched';\n--- a/b.js\n+++ b/b.js\n@@ -1 +1 @@\n-module.exports = 'b-original';\n+module.exports = '{big_line}';\n"
+    );
+
+    let shared_lpm_home = tempfile::tempdir().unwrap();
+    let project = TempProject::empty(
+        r#"{
+            "name": "reverted-repair-atomic",
+            "version": "1.0.0",
+            "dependencies": { "two-file-lib": "1.0.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "two-file-lib@^1.0.0": { "path": "patches/two-file.patch" }
+                }
+            }
+        }"#,
+    );
+    project.write_file("patches/two-file.patch", &patch_text);
+
+    let initial = lpm_with_registry(&project, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .args(["install"])
+        .output()
+        .expect("initial install");
+    assert!(
+        initial.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+
+    // Revert both patched files in the shared v2 link entry back to pristine bytes.
+    let shared_a =
+        std::fs::canonicalize(project.path().join("node_modules/two-file-lib/a.js")).unwrap();
+    let shared_b =
+        std::fs::canonicalize(project.path().join("node_modules/two-file-lib/b.js")).unwrap();
+    std::fs::write(&shared_a, "module.exports = 'a-original';\n").unwrap();
+    std::fs::write(&shared_b, "module.exports = 'b-original';\n").unwrap();
+
+    // Run a warm frozen install from a second project sharing the store under a
+    // 64 KiB file-size cap so writing the second file (96 KiB) fails with
+    // EFBIG. Because repair runs in private staging before atomic swap, the
+    // first file MUST remain pristine rather than leaving the shared entry
+    // half-patched.
+    let project_b = TempProject::empty(&project.read_file("package.json"));
+    project_b.write_file("patches/two-file.patch", &patch_text);
+    std::fs::copy(
+        project.path().join("lpm.lock"),
+        project_b.path().join("lpm.lock"),
+    )
+    .unwrap();
+    let lpm_bin = std::env::var("CARGO_BIN_EXE_lpm-rs").expect("CARGO_BIN_EXE_lpm-rs set");
+    let failed_repair = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -f 128 && exec \"$1\" install --frozen-lockfile --registry \"$2\"")
+        .arg("sh")
+        .arg(&lpm_bin)
+        .arg(mock.url())
+        .current_dir(project_b.path())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .output()
+        .expect("run repair under RLIMIT_FSIZE");
+    assert!(
+        !failed_repair.status.success(),
+        "repair under 64 KiB RLIMIT_FSIZE must fail when patching 96 KiB file; stdout={} stderr={}",
+        String::from_utf8_lossy(&failed_repair.stdout),
+        String::from_utf8_lossy(&failed_repair.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shared_a).unwrap(),
+        "module.exports = 'a-original';\n",
+        "failed repair must NOT leave first file patched while second file stays pristine"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shared_b).unwrap(),
+        "module.exports = 'b-original';\n"
+    );
+
+    // Without the file-size cap, the next install atomically heals both files.
+    let healed = lpm_with_registry(&project_b, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .args(["install", "--frozen-lockfile"])
+        .output()
+        .expect("normal warm install heals reverted entry");
+    assert!(
+        healed.status.success(),
+        "normal warm install should atomically repair reverted entry: {}",
+        String::from_utf8_lossy(&healed.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shared_a).unwrap(),
+        "module.exports = 'a-patched';\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shared_b).unwrap(),
+        format!("module.exports = '{big_line}';\n")
+    );
+}

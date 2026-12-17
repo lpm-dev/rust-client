@@ -618,14 +618,10 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     // package never touches any shared patched v2 link entry.
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    #[cfg(target_os = "macos")]
-    const PARALLEL_THRESHOLD: usize = 32;
-    #[cfg(not(target_os = "macos"))]
-    const PARALLEL_THRESHOLD: usize = 8;
 
     let linked_count_atomic = AtomicUsize::new(0);
     let unpatched_results: Vec<Result<MaterializedPackage, LpmError>> =
-        if unpatched_targets.len() > PARALLEL_THRESHOLD {
+        if unpatched_targets.len() > lpm_linker::v2::V2_LINK_PARALLEL_THRESHOLD {
             unpatched_targets
                 .par_iter()
                 .map(|v2t| {
@@ -684,8 +680,31 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
             if let Some(counts) = staged_counts {
                 sealer.record_staged_seal(mat.destination.clone(), counts);
             }
-        } else {
-            sealer.seal_reused_location(&mat, store_v2, lpm_root)?;
+        } else if !sealer.seal_reused_location(&mat, store_v2, lpm_root)? {
+            let mut restaged_counts: Option<(usize, usize, usize)> = None;
+            let (restaged_mat, _) = lpm_linker::v2::link_v2_one_with_post_stage_force_restage(
+                &plan,
+                v2t,
+                store_v2,
+                |staging_pkg_dir, pristine_object_dir| {
+                    let applied = sealer.apply_in_staging(
+                        &v2t.target.name,
+                        &v2t.target.version,
+                        &v2t.source_sri,
+                        staging_pkg_dir,
+                        pristine_object_dir,
+                    )?;
+                    let modified = applied.is_some();
+                    restaged_counts = applied;
+                    Ok(modified)
+                },
+            )?;
+            linked_count += 1;
+            if let Some(counts) = restaged_counts {
+                sealer.record_staged_seal(restaged_mat.destination.clone(), counts);
+            }
+            materialized.push(restaged_mat);
+            continue;
         }
         materialized.push(mat);
     }

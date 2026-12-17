@@ -2993,6 +2993,7 @@ impl Store {
             None,
             self.object_integrity_policy,
             None,
+            false,
         )
     }
 
@@ -3016,6 +3017,7 @@ impl Store {
             None,
             self.object_integrity_policy,
             Some(&mut post_stage),
+            false,
         )
     }
 
@@ -3031,6 +3033,7 @@ impl Store {
             None,
             self.object_integrity_policy,
             None,
+            false,
         )
     }
 
@@ -3051,6 +3054,27 @@ impl Store {
             None,
             self.object_integrity_policy,
             Some(&mut post_stage),
+            false,
+        )
+    }
+
+    /// Force an atomic re-stage of an existing link entry through `post_stage`
+    /// inside a private staging directory before swapping it into place.
+    pub fn repopulate_link_entry_with_post_stage<F>(
+        &self,
+        request: LinkEntryRequest,
+        mut post_stage: F,
+    ) -> Result<LinkEntry, LpmError>
+    where
+        F: FnMut(&Path, &Path) -> Result<bool, LpmError>,
+    {
+        self.populate_link_entry_with_stage_hook(
+            request,
+            None,
+            None,
+            self.object_integrity_policy,
+            Some(&mut post_stage),
+            true,
         )
     }
 
@@ -3117,6 +3141,7 @@ impl Store {
             Some(&fresh_object.object_integrity),
             self.object_integrity_policy,
             post_stage,
+            false,
         )
     }
 
@@ -3259,6 +3284,7 @@ impl Store {
             fresh_object_digest,
             policy,
             None,
+            false,
         )
     }
 
@@ -3269,6 +3295,7 @@ impl Store {
         fresh_object_digest: Option<&FreshObjectIntegrity>,
         policy: ObjectIntegrityPolicy,
         post_stage: Option<PostStageHook<'_>>,
+        force_restage: bool,
     ) -> Result<LinkEntry, LpmError> {
         let total_start = std::time::Instant::now();
         let mut timings = LinkEntryTimings::default();
@@ -3287,8 +3314,9 @@ impl Store {
             .as_ref()
             .map(|cas| cas.source_tree_digest(&object_dir, &source_sri))
             .transpose()?;
+        let require_layout_snapshot = post_stage.is_some();
 
-        if final_dir.exists() {
+        if !force_restage && final_dir.exists() {
             let graph_key_digest = graph_key.digest_hex();
             let (lock_path, existing_read_lock) =
                 self.try_acquire_existing_build_entry_read_lock(&graph_key_digest)?;
@@ -3309,6 +3337,7 @@ impl Store {
                 policy,
                 lock_held,
                 self.clone_trust(),
+                require_layout_snapshot,
             );
             match check_result {
                 Ok(Some(hit))
@@ -3372,6 +3401,7 @@ impl Store {
                                 policy,
                                 true,
                                 self.clone_trust(),
+                                require_layout_snapshot,
                             )?
                         {
                             timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -3406,6 +3436,7 @@ impl Store {
                             policy,
                             true,
                             self.clone_trust(),
+                            require_layout_snapshot,
                         )?
                     {
                         timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -3439,29 +3470,32 @@ impl Store {
         // missing.
         let mut stale_entry = false;
         if final_dir.exists() {
-            let reuse_check_start = std::time::Instant::now();
-            if let Some(hit) = link_entry_is_reusable(
-                &final_dir,
-                &graph_key,
-                &object_dir,
-                &source_sri,
-                &deps,
-                verified_object_digest,
-                cas_tree_digest.as_deref(),
-                policy,
-                true,
-                self.clone_trust(),
-            )? {
-                let sidecar_mtime = hit.sidecar_mtime;
+            if !force_restage {
+                let reuse_check_start = std::time::Instant::now();
+                if let Some(hit) = link_entry_is_reusable(
+                    &final_dir,
+                    &graph_key,
+                    &object_dir,
+                    &source_sri,
+                    &deps,
+                    verified_object_digest,
+                    cas_tree_digest.as_deref(),
+                    policy,
+                    true,
+                    self.clone_trust(),
+                    require_layout_snapshot,
+                )? {
+                    let sidecar_mtime = hit.sidecar_mtime;
+                    timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
+                    return Ok(Self::reused_link_entry(
+                        final_dir,
+                        sidecar_mtime,
+                        total_start,
+                        timings,
+                    ));
+                }
                 timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-                return Ok(Self::reused_link_entry(
-                    final_dir,
-                    sidecar_mtime,
-                    total_start,
-                    timings,
-                ));
             }
-            timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
             stale_entry = true;
         }
 
@@ -3584,10 +3618,10 @@ impl Store {
             &platform,
         );
 
-        let sidecar = match result {
+        let (sidecar, object_integrity) = match result {
             Ok(populated) => {
                 populated.timings.record_into(&mut timings);
-                populated.sidecar
+                (populated.sidecar, populated.object_integrity)
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3599,12 +3633,10 @@ impl Store {
             let staging_pkg_dir = tmp_dir.join(LINK_NODE_MODULES).join(graph_key.name());
             let staged_result = (|| -> Result<(), LpmError> {
                 if hook(&staging_pkg_dir, &object_dir)? {
-                    let expected_source =
-                        object_integrity_for_link(&object_dir, &source_sri, policy)?;
                     let actual_patched = compute_object_tree_integrities(&staging_pkg_dir)?;
                     write_tree_snapshot_with_layout_content(
                         &tmp_dir,
-                        &expected_source,
+                        &object_integrity,
                         &actual_patched,
                     )?;
                 }
@@ -3645,18 +3677,21 @@ impl Store {
             }
             Err(e) => {
                 let recovery_start = std::time::Instant::now();
-                if let Some(hit) = link_entry_is_reusable(
-                    &final_dir,
-                    &graph_key,
-                    &object_dir,
-                    &source_sri,
-                    &deps,
-                    verified_object_digest,
-                    cas_tree_digest.as_deref(),
-                    policy,
-                    true,
-                    self.clone_trust(),
-                )? {
+                if !force_restage
+                    && let Some(hit) = link_entry_is_reusable(
+                        &final_dir,
+                        &graph_key,
+                        &object_dir,
+                        &source_sri,
+                        &deps,
+                        verified_object_digest,
+                        cas_tree_digest.as_deref(),
+                        policy,
+                        true,
+                        self.clone_trust(),
+                        require_layout_snapshot,
+                    )?
+                {
                     let sidecar_mtime = hit.sidecar_mtime;
                     // Concurrent install beat us — discard our stage and
                     // refresh the existing sidecar's mtime when stale.
@@ -4996,6 +5031,7 @@ struct StagedTreeDigests {
 
 struct PopulateIntoResult {
     sidecar: LinkMeta,
+    object_integrity: String,
     timings: PopulateIntoTimings,
 }
 
@@ -5143,7 +5179,7 @@ fn populate_into(
                 tmp_dir,
                 &pkg_dir,
                 &TreeIntegrities {
-                    content: object_integrity,
+                    content: object_integrity.clone(),
                     metadata: package_metadata.metadata,
                     metadata_no_ctime: package_metadata.metadata_no_ctime,
                     stats: ObjectTreeStats::default(),
@@ -5176,7 +5212,11 @@ fn populate_into(
     sidecar.write_to_unpublished(tmp_dir)?;
     timings.sidecar_ms = sidecar_start.elapsed().as_millis();
 
-    Ok(PopulateIntoResult { sidecar, timings })
+    Ok(PopulateIntoResult {
+        sidecar,
+        object_integrity,
+        timings,
+    })
 }
 
 /// Check a link whose snapshot holds the clone-preserved digests of the
@@ -5681,6 +5721,7 @@ fn link_entry_is_reusable(
     policy: ObjectIntegrityPolicy,
     allow_snapshot_writes: bool,
     clone_trust: CloneTrust,
+    require_layout_snapshot: bool,
 ) -> Result<Option<LinkEntryReuseHit>, LpmError> {
     harden_tier_of(dir, "links")?;
     let Some((sidecar, sidecar_mtime)) = LinkMeta::read_from_with_mtime_if_present(dir)? else {
@@ -5725,6 +5766,7 @@ fn link_entry_is_reusable(
     let existing_snapshot = read_tree_snapshot(dir);
     if let Some(snapshot) = existing_snapshot.as_ref()
         && snapshot.content_integrity == expected.as_ref()
+        && (!require_layout_snapshot || snapshot.layout_content_integrity.is_some())
     {
         let wants_guard = source_shallow_eligible && snapshot.layout_content_integrity.is_none();
         let observed_guard = if wants_guard {
@@ -5861,7 +5903,7 @@ fn link_entry_is_reusable(
             .unwrap_or(TreeContentSchema::SequentialV1)
     };
     let actual = compute_object_tree_integrities_for_schema(&package_dir, primary_schema)?;
-    if actual.content == expected.as_ref() {
+    if !require_layout_snapshot && actual.content == expected.as_ref() {
         if allow_snapshot_writes {
             write_link_tree_snapshot_best_effort(dir, &package_dir, &actual);
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
@@ -5895,6 +5937,9 @@ fn link_entry_is_reusable(
                 actual,
             }),
         )));
+    }
+    if require_layout_snapshot {
+        return Ok(None);
     }
     if source_policy {
         if let Some(obj_snapshot) = object_snapshot.as_ref()

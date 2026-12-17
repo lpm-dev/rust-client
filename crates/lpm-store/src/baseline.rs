@@ -1382,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn record_patched_layout_snapshots_allows_reuse_and_heals_when_sibling_deleted() {
+    fn post_stage_patched_link_entry_is_reused_survives_failed_restage_and_heals_deleted_sibling() {
         let dir = tempfile::tempdir().unwrap();
         let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
         let policy = crate::v2::ObjectIntegrityPolicy::Tree;
@@ -1455,7 +1455,33 @@ mod tests {
             "failed post-stage write must preserve existing shared patched bytes"
         );
 
-        // 4. Deleting an unpatched sibling file invalidates reuse and triggers a heal.
+        // 4. Reverting the patched file back to pristine bytes must NOT be
+        // treated as a reusable entry for a post-stage caller; a failing repair
+        // must fail in private staging without touching the shared entry.
+        std::fs::write(
+            package_dir.join("index.js"),
+            "module.exports = 'original';\n",
+        )
+        .unwrap();
+        let revert_err = store
+            .populate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'half-patched';\n",
+                )?;
+                Err(lpm_common::LpmError::Io(std::io::Error::other(
+                    "simulated EFBIG on reverted entry repair",
+                )))
+            })
+            .unwrap_err();
+        assert!(revert_err.to_string().contains("simulated EFBIG"));
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'original';\n",
+            "failed repair of reverted entry must leave shared entry untouched"
+        );
+
+        // 5. Deleting an unpatched sibling file invalidates reuse and triggers a heal.
         std::fs::remove_file(package_dir.join("sibling.js")).unwrap();
         let healed = store
             .populate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
@@ -1475,6 +1501,26 @@ mod tests {
             std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
             "module.exports = 'patched';\n"
         );
+    }
+
+    #[test]
+    fn record_patched_layout_snapshots_records_and_matches_layout_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lpm_root, link_dir, package_dir) = populated_lodash_link(dir.path());
+        let policy = crate::v2::ObjectIntegrityPolicy::Source;
+        let writes =
+            begin_v2_link_writes_preserving_snapshots([package_dir.as_path()], &lpm_root).unwrap();
+        assert!(!writes.has_matching_layout_snapshots(policy));
+        std::fs::write(
+            package_dir.join("index.js"),
+            "module.exports = 'patched';\n",
+        )
+        .unwrap();
+        writes.record_patched_layout_snapshots(policy).unwrap();
+        assert!(writes.has_matching_layout_snapshots(policy));
+        let snapshot = crate::v2::integrity::read_tree_snapshot(&link_dir).unwrap();
+        assert!(snapshot.layout_content_integrity.is_some());
+        assert!(snapshot.shallow_guard().is_none());
     }
 
     #[cfg(unix)]
