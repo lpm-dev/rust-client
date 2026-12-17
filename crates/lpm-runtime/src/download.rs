@@ -224,8 +224,13 @@ pub(crate) fn verify_installed_sidecar_against_expected_sha256(
 }
 
 pub(crate) fn is_locked_checksum_or_sidecar_error(error: &LpmError) -> bool {
+    if matches!(error, LpmError::IntegrityMismatch { .. }) {
+        return true;
+    }
     let msg = error.to_string();
-    msg.contains("checksum mismatch") || msg.contains(".lpm-archive.json")
+    msg.contains("checksum mismatch")
+        || msg.contains(".lpm-archive.json")
+        || msg.contains("lpm.lock pins")
 }
 
 fn write_runtime_archive_metadata(
@@ -2400,6 +2405,13 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  *bun-linux-x64
             "expected checksum mismatch error, got: {err}"
         );
         assert!(is_locked_checksum_or_sidecar_error(&err));
+        assert!(is_locked_checksum_or_sidecar_error(
+            &LpmError::IntegrityMismatch {
+                subject: Some("node@22.14.0".into()),
+                expected: actual.into(),
+                actual: mismatched.into(),
+            }
+        ));
         assert!(is_locked_checksum_or_sidecar_error(&LpmError::Runtime(
             "missing a valid .lpm-archive.json checksum record".into()
         )));

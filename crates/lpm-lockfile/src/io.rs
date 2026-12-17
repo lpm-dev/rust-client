@@ -101,81 +101,86 @@ impl Lockfile {
             } else {
                 let ws_path = ws_root.join(LOCKFILE_NAME);
                 let ws_content = read_authoritative_toml(&ws_path)?;
-                let relative = project_root.strip_prefix(&ws_root).ok();
-                let importer = relative.and_then(importer_path);
-                let ws_declares_importer = if let Some(imp) = importer.as_deref() {
-                    let quoted_table = format!("[importers.\"{imp}\"]");
-                    let quoted_subtable = format!("[importers.\"{imp}\".");
-                    let bare_table = format!("[importers.{imp}]");
-                    let bare_subtable = format!("[importers.{imp}.");
-                    let mut matched = false;
-                    let mut saw_non_canonical_importers = false;
-                    let mut seen_any_table = false;
-                    for line in ws_content.lines() {
-                        let trimmed = line.trim_start();
-                        if trimmed.is_empty() || trimmed.starts_with('#') {
-                            continue;
-                        }
-                        if trimmed.starts_with('[') {
-                            seen_any_table = true;
-                            let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
-                            if header == quoted_table
-                                || header == bare_table
-                                || header.starts_with(&quoted_subtable)
-                                || header.starts_with(&bare_subtable)
-                            {
-                                matched = true;
-                                break;
+                if !local_lock.is_file() {
+                    // Member has no local lockfile, so inherit workspace-level `[runtimes]`
+                    // directly without scanning `[importers]`.
+                    ws_content
+                } else {
+                    let relative = project_root.strip_prefix(&ws_root).ok();
+                    let importer = relative.and_then(importer_path);
+                    let ws_declares_importer = if let Some(imp) = importer.as_deref() {
+                        let quoted_table = format!("[importers.\"{imp}\"]");
+                        let quoted_subtable = format!("[importers.\"{imp}\".");
+                        let bare_table = format!("[importers.{imp}]");
+                        let bare_subtable = format!("[importers.{imp}.");
+                        let mut matched = false;
+                        let mut saw_non_canonical_importers = false;
+                        let mut seen_any_table = false;
+                        for line in ws_content.lines() {
+                            let trimmed = line.trim_start();
+                            if trimmed.is_empty() || trimmed.starts_with('#') {
+                                continue;
                             }
-                            let inner = header
-                                .strip_prefix('[')
-                                .and_then(|s| s.strip_suffix(']'))
-                                .map(str::trim);
-                            if let Some(inner) = inner {
-                                let first_seg = inner
-                                    .trim_start_matches('[')
-                                    .trim()
-                                    .split(['.', ' ', '\t', ']'])
-                                    .next()
-                                    .unwrap_or("");
+                            if trimmed.starts_with('[') {
+                                seen_any_table = true;
+                                // Trim comments only after the closing `]`, preserving `#`
+                                // characters inside quoted importer paths (e.g. `packages/c#`).
+                                let header = trimmed
+                                    .rfind(']')
+                                    .map_or(trimmed, |idx| &trimmed[..=idx])
+                                    .trim();
+                                if header == quoted_table
+                                    || header == bare_table
+                                    || header.starts_with(&quoted_subtable)
+                                    || header.starts_with(&bare_subtable)
+                                {
+                                    matched = true;
+                                    break;
+                                }
+                                let inner = header
+                                    .strip_prefix('[')
+                                    .and_then(|s| s.strip_suffix(']'))
+                                    .map(str::trim);
+                                if let Some(inner) = inner {
+                                    let first_seg = inner
+                                        .trim_start_matches('[')
+                                        .trim()
+                                        .split(['.', ' ', '\t', ']'])
+                                        .next()
+                                        .unwrap_or("");
+                                    if first_seg.contains('\\')
+                                        || first_seg.trim_matches(['"', '\'']) == "importers"
+                                    {
+                                        saw_non_canonical_importers = true;
+                                    }
+                                }
+                            } else if !seen_any_table {
+                                let first_seg =
+                                    trimmed.split(['=', '.', ' ', '\t']).next().unwrap_or("");
                                 if first_seg.contains('\\')
-                                    || (first_seg != "importers"
-                                        && first_seg.trim_matches(['"', '\'']) == "importers")
-                                    || (first_seg == "importers" && inner.contains('\\'))
+                                    || first_seg.trim_matches(['"', '\'']) == "importers"
                                 {
                                     saw_non_canonical_importers = true;
                                 }
                             }
-                        } else if !seen_any_table {
-                            let first_seg =
-                                trimmed.split(['=', '.', ' ', '\t']).next().unwrap_or("");
-                            if first_seg.contains('\\')
-                                || first_seg.trim_matches(['"', '\'']) == "importers"
-                            {
-                                saw_non_canonical_importers = true;
-                            }
                         }
-                    }
-                    if matched {
-                        true
-                    } else if saw_non_canonical_importers {
-                        Self::from_toml_shared(&ws_content)?
-                            .importers
-                            .contains_key(imp)
+                        if matched {
+                            true
+                        } else if saw_non_canonical_importers {
+                            Self::from_toml_shared(&ws_content)?
+                                .importers
+                                .contains_key(imp)
+                        } else {
+                            false
+                        }
                     } else {
                         false
+                    };
+                    if ws_declares_importer {
+                        ws_content
+                    } else {
+                        read_authoritative_toml(&local_lock)?
                     }
-                } else {
-                    false
-                };
-                if ws_declares_importer {
-                    ws_content
-                } else if local_lock.is_file() {
-                    read_authoritative_toml(&local_lock)?
-                } else {
-                    // Member is declared by the workspace root and has no local
-                    // lockfile yet — inherit workspace-level `[runtimes]` pins.
-                    ws_content
                 }
             }
         } else if local_lock.is_file() {

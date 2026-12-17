@@ -321,7 +321,7 @@ async fn run_single_runner(
         StdioMode::Inherit
     };
     let preparation = async {
-        let root_hint = super::run::ensure_runtime(&boundary).await?;
+        let root_hint = super::run::ensure_runtime_bounded(&boundary, &boundary).await?;
         let root_dev_engine_constraints =
             lpm_runtime::detect::detect_dev_engine_runtime_constraints(&boundary, None)?;
         let mut cached_locked_runtimes = None;
@@ -484,11 +484,16 @@ async fn prepare_runner_runtime(
         root_hint.clone()
     } else {
         let selected = lpm_runtime::detect::detect_runtime_versions(project_dir)?;
+        let member_has_local_lock = project_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file();
         if selected.is_empty() {
+            if member_has_local_lock {
+                let member_locked = super::run::load_locked_runtimes_for_project(project_dir)?;
+                super::run::verify_runtime_hint_against_locked(root_hint, &member_locked)?;
+            }
             root_hint.clone()
         } else {
             let member_owned_locked;
-            let locked_runtimes = if project_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file() {
+            let locked_runtimes = if member_has_local_lock {
                 member_owned_locked = super::run::load_locked_runtimes_for_project(project_dir)?;
                 &member_owned_locked
             } else {
@@ -1036,7 +1041,8 @@ async fn member_tool_workspace(
 
     let runner_preparations = if let MemberTool::Runner(runner_tool) = tool {
         let boundary = Arc::new(workspace.root.clone());
-        let root_hint = super::run::ensure_runtime(&workspace.root).await?;
+        let root_hint =
+            super::run::ensure_runtime_bounded(&workspace.root, &workspace.root).await?;
         let root_dev_engine_constraints =
             lpm_runtime::detect::detect_dev_engine_runtime_constraints(&workspace.root, None)?;
         let mut cached_locked_runtimes = None;

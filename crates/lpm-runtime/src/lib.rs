@@ -55,12 +55,14 @@ pub enum RuntimeStatus {
         spec: String,
         source: String,
     },
-    /// Auto-download was required (`onFail: "download"`) but failed or is disallowed.
+    /// Auto-download was required (`onFail: "download"`) or a checksum/integrity
+    /// check failed.
     Failed {
         runtime: detect::RuntimeKind,
         spec: String,
         source: String,
         reason: String,
+        is_security_error: bool,
     },
 }
 
@@ -112,6 +114,28 @@ fn matching_locked_pin<'a>(
     }
     let single = [normalized.clone()];
     find_matching_installed(runtime, spec, &single).map(|_| (normalized, pin))
+}
+
+/// Verify an already-selected managed runtime version against `locked_runtimes`.
+/// Used when a workspace member with its own local `lpm.lock` inherits a
+/// workspace root's managed runtime hint.
+pub fn verify_managed_runtime_against_lock(
+    runtime: detect::RuntimeKind,
+    version: &str,
+    locked_runtimes: &std::collections::BTreeMap<detect::RuntimeKind, LockedRuntimePin>,
+) -> Result<(), lpm_common::LpmError> {
+    let Some(pin) = locked_runtimes.get(&runtime) else {
+        return Ok(());
+    };
+    let locked_ver = normalize_locked_runtime_version(runtime, &pin.version);
+    let actual_ver = normalize_locked_runtime_version(runtime, version);
+    if !locked_ver.is_empty() && locked_ver != actual_ver {
+        return Err(lpm_common::LpmError::Runtime(format!(
+            "lpm.lock pins {runtime}@{locked_ver}, but inherited runtime is {runtime}@{actual_ver}"
+        )));
+    }
+    verify_installed_runtime_against_lock(runtime, &actual_ver, Some(pin))
+        .map_err(lpm_common::LpmError::Runtime)
 }
 
 fn verify_installed_runtime_against_lock(
@@ -216,6 +240,7 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
                     spec: spec.to_string(),
                     source,
                     reason: e.to_string(),
+                    is_security_error: false,
                 });
             } else {
                 statuses.push(RuntimeStatus::NotInstalled {
@@ -241,6 +266,7 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
                         spec: clean_spec,
                         source,
                         reason: reason.to_string(),
+                        is_security_error: false,
                     });
                 } else {
                     statuses.push(RuntimeStatus::NotInstalled {
@@ -273,6 +299,7 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
                     spec: clean_spec,
                     source,
                     reason,
+                    is_security_error: true,
                 });
                 continue;
             }
@@ -306,6 +333,7 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
                     spec: clean_spec,
                     source,
                     reason,
+                    is_security_error: false,
                 });
             } else {
                 statuses.push(RuntimeStatus::NotInstalled {
@@ -413,6 +441,7 @@ async fn ensure_one_runtime(
                 spec,
                 source: source.clone(),
                 reason,
+                is_security_error: false,
             }
         } else {
             RuntimeStatus::NotInstalled {
@@ -459,6 +488,7 @@ async fn ensure_one_runtime(
                 spec: clean_spec,
                 source,
                 reason,
+                is_security_error: true,
             });
         }
         return Some(RuntimeStatus::Ready {
@@ -552,6 +582,7 @@ async fn ensure_node_installed(
                 spec: clean_spec.clone(),
                 source: source.clone(),
                 reason,
+                is_security_error: false,
             }
         } else {
             RuntimeStatus::NotInstalled {
@@ -605,6 +636,7 @@ async fn ensure_node_installed(
                     spec: clean_spec,
                     source,
                     reason: e.to_string(),
+                    is_security_error: true,
                 };
             }
         },
@@ -637,12 +669,13 @@ async fn ensure_node_installed(
                 release.version_bare()
             );
             let reason = format!("failed to install Node.js {}: {e}", release.version_bare());
-            if expected_sha256.is_some() && download::is_locked_checksum_or_sidecar_error(&e) {
+            if download::is_locked_checksum_or_sidecar_error(&e) {
                 RuntimeStatus::Failed {
                     runtime,
                     spec: clean_spec,
                     source,
                     reason,
+                    is_security_error: true,
                 }
             } else {
                 err_status(reason)
@@ -667,6 +700,7 @@ async fn ensure_bun_installed(
                 spec: clean_spec.clone(),
                 source: source.clone(),
                 reason,
+                is_security_error: false,
             }
         } else {
             RuntimeStatus::NotInstalled {
@@ -725,6 +759,7 @@ async fn ensure_bun_installed(
                     spec: clean_spec,
                     source,
                     reason: e.to_string(),
+                    is_security_error: true,
                 };
             }
         },
@@ -749,12 +784,13 @@ async fn ensure_bun_installed(
         Err(e) => {
             tracing::warn!("failed to auto-install bun {}: {e}", release.version_bare());
             let reason = format!("failed to install Bun {}: {e}", release.version_bare());
-            if expected_sha256.is_some() && download::is_locked_checksum_or_sidecar_error(&e) {
+            if download::is_locked_checksum_or_sidecar_error(&e) {
                 RuntimeStatus::Failed {
                     runtime,
                     spec: clean_spec,
                     source,
                     reason,
+                    is_security_error: true,
                 }
             } else {
                 err_status(reason)

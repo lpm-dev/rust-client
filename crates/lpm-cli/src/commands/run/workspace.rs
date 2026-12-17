@@ -534,9 +534,10 @@ pub async fn run_workspace(
     {
         let member_dir = &ws_graph.members[idx].path;
         let member_selectors = lpm_runtime::detect::detect_runtime_versions(member_dir)?;
+        let member_has_local_lock = member_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file();
         if !member_selectors.is_empty() {
             let member_owned_locked;
-            let locked_runtimes = if member_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file() {
+            let locked_runtimes = if member_has_local_lock {
                 member_owned_locked = super::load_locked_runtimes_for_project(member_dir)?;
                 &member_owned_locked
             } else {
@@ -570,6 +571,10 @@ pub async fn run_workspace(
                 &root_dev_engine_constraints,
             )?;
         } else {
+            if member_has_local_lock {
+                let member_locked = super::load_locked_runtimes_for_project(member_dir)?;
+                super::verify_runtime_hint_against_locked(root_hint.as_ref(), &member_locked)?;
+            }
             validate_runtime_requirements_with_cache_and_root_constraints(
                 member_dir,
                 root_hint.as_ref(),
