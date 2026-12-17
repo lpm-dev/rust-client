@@ -21,6 +21,121 @@ pub(super) fn watch(sessions_dir: PathBuf, changed: impl Fn() + Send + 'static) 
         .is_ok()
 }
 
+/// Watches `$LPM_HOME/cron` (plus its `runs/` and `locks/` subdirectories) on
+/// a background kqueue thread and calls `changed` after each burst of changes.
+pub(super) fn watch_cron(cron_dir: PathBuf, changed: impl Fn() + Send + 'static) -> bool {
+    std::thread::Builder::new()
+        .name("lpm-sessions-cron-watch".to_string())
+        .spawn(move || run_cron(&cron_dir, &changed))
+        .is_ok()
+}
+
+fn run_cron(cron_dir: &Path, changed: &dyn Fn()) {
+    let Some(home) = cron_dir.parent() else {
+        return;
+    };
+    let runs_dir = cron_dir.join("runs");
+    let locks_dir = cron_dir.join("locks");
+    // SAFETY: kqueue takes no arguments.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return;
+    }
+    let queue = Fd(queue);
+    // SAFETY: setting close-on-exec on the descriptor just created.
+    unsafe {
+        libc::fcntl(queue.0, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let mut first_arm = true;
+    let mut mismatched = false;
+    loop {
+        let Some(home_watch) = open_for_events(home) else {
+            std::thread::sleep(RETRY);
+            continue;
+        };
+        let cron_watch = open_for_events(cron_dir);
+        let runs_watch = open_for_events(&runs_dir);
+        let locks_watch = open_for_events(&locks_dir);
+        let armed = arm(&queue, &home_watch)
+            && cron_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
+            && runs_watch.as_ref().is_none_or(|fd| arm(&queue, fd))
+            && locks_watch.as_ref().is_none_or(|fd| arm(&queue, fd));
+        if !armed {
+            std::thread::sleep(RETRY);
+            continue;
+        }
+        let cron_id = cron_watch.as_ref().and_then(Fd::identity);
+        let runs_id = runs_watch.as_ref().and_then(Fd::identity);
+        let locks_id = locks_watch.as_ref().and_then(Fd::identity);
+        let mismatch = cron_id != path_identity(cron_dir)
+            || runs_id != path_identity(&runs_dir)
+            || locks_id != path_identity(&locks_dir);
+        if !first_arm && !(mismatch && mismatched) {
+            changed();
+        }
+        first_arm = false;
+        if mismatch {
+            if std::mem::replace(&mut mismatched, true) {
+                std::thread::sleep(RETRY);
+            }
+            continue;
+        }
+        mismatched = false;
+        loop {
+            let Some(first) = next_change(&queue, None) else {
+                return;
+            };
+            let mut went = false;
+            let mut cron_dirty = false;
+            let mut home_or_cron_changed = false;
+            let mut record_event = |(ident, flags): (libc::uintptr_t, u32)| {
+                let is_gone = flags & (libc::NOTE_DELETE | libc::NOTE_RENAME) != 0;
+                went |= is_gone;
+                if ident == home_watch.0 as libc::uintptr_t {
+                    home_or_cron_changed = true;
+                } else if cron_watch
+                    .as_ref()
+                    .is_some_and(|fd| ident == fd.0 as libc::uintptr_t)
+                {
+                    cron_dirty = true;
+                    home_or_cron_changed = true;
+                } else if runs_watch
+                    .as_ref()
+                    .is_some_and(|fd| ident == fd.0 as libc::uintptr_t)
+                    || locks_watch
+                        .as_ref()
+                        .is_some_and(|fd| ident == fd.0 as libc::uintptr_t)
+                {
+                    cron_dirty = true;
+                }
+            };
+            record_event(first);
+            let burst_ends = Instant::now() + COALESCE_LIMIT;
+            loop {
+                let left = burst_ends.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match next_change(&queue, Some(COALESCE.min(left))) {
+                    Some(more) => record_event(more),
+                    None => break,
+                }
+            }
+            if went
+                || (home_or_cron_changed
+                    && (cron_id != path_identity(cron_dir)
+                        || runs_id != path_identity(&runs_dir)
+                        || locks_id != path_identity(&locks_dir)))
+            {
+                break;
+            }
+            if cron_dirty {
+                changed();
+            }
+        }
+    }
+}
+
 fn run(sessions_dir: &Path, changed: &dyn Fn()) {
     let Some(home) = sessions_dir.parent() else {
         return;

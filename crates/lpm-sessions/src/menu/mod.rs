@@ -14,7 +14,10 @@ use crate::control::{self, ControlServer, MenuPaths, Operation};
 use lpm_common::LpmRoot;
 
 /// The version the menu reports, the same as the CLI it ships in.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = match option_env!("LPM_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// What tells this executable from another build of the same version, such
 /// as a nightly: a digest of its real path, size and modification time.

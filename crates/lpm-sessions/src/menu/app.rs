@@ -6,6 +6,11 @@ use super::launch::ReadySignal;
 use super::main_queue::run_on_main;
 use super::refresh::RefreshState;
 use crate::control::{ControlServer, MenuIdentity, Operation};
+use crate::crons::{
+    CronJobItem, CronTabSnapshot, format_failed_relative, format_future_relative,
+    load_crons_snapshot, now_utc_secs, read_cron_log_content, toggle_cron_enabled,
+    trigger_cron_run_detached,
+};
 use crate::favicon::{FaviconCache, project_monogram};
 use crate::label::LabelCache;
 use crate::model::{
@@ -19,7 +24,9 @@ use crate::tunnel::{
     ManagedTunnel, ManagedTunnelPhase, ManagedTunnelSupervisor, SessionTunnelEvent, TunnelFailure,
     validate_loopback_inspector_url,
 };
+use crate::update::{UpdateAvailable, cached_update_for_current_version, run_self_update};
 use lpm_common::LpmRoot;
+use lpm_cron::{JobHealthState, RunStatus};
 use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -33,8 +40,9 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute,
     NSLineBreakMode, NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPopover,
     NSPopoverBehavior, NSPopoverDelegate, NSScrollView, NSScroller, NSScrollerStyle, NSStackView,
-    NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation,
-    NSVariableStatusItemLength, NSView, NSViewController, NSWorkspace,
+    NSStatusBar, NSStatusItem, NSSwitch, NSTextAlignment, NSTextField,
+    NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSViewController,
+    NSWorkspace,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
@@ -45,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
-const CONTENT_WIDTH: CGFloat = 440.0;
+const CONTENT_WIDTH: CGFloat = 480.0;
 const MAX_ROWS_HEIGHT: CGFloat = 460.0;
 /// The width of a line inside the popover's margins.
 const LINE_WIDTH: CGFloat = CONTENT_WIDTH - 32.0;
@@ -56,9 +64,33 @@ const QR_IMAGE_SIZE: CGFloat = 176.0;
 const PASTEBOARD_STRING_TYPE: &str = "public.utf8-plain-text";
 const WAKE_NOTIFICATION: &str = "NSWorkspaceDidWakeNotification";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ActiveTab {
+    #[default]
+    Sessions,
+    Crons,
+    Profile,
+}
+
 /// Work the main thread hands the worker.
 enum WorkerRequest {
     Refresh,
+    CheckUpdate,
+    RefreshCrons,
+    ToggleCron {
+        job_id: String,
+        enable: bool,
+    },
+    RunCronNow {
+        job_id: String,
+    },
+    OpenCronLog {
+        job_id: String,
+        name: String,
+        log_file: Option<String>,
+        fallback_message: Option<String>,
+        request_id: u64,
+    },
     /// Keep the control socket reachable; off the main thread, so a home on
     /// a mount that stops answering never stalls the menu bar.
     KeepReachable(std::sync::Weak<crate::control::ServedControl>),
@@ -75,11 +107,25 @@ enum WorkerRequest {
         is_refresh: bool,
     },
     RevealFolder(PathBuf),
+    RevealFile(PathBuf),
 }
 
 struct SnapshotWithIcons {
     snapshot: Snapshot,
     favicons: HashMap<PathBuf, Arc<[u8]>>,
+    update_available: Option<UpdateAvailable>,
+}
+
+struct CronsWithIcons {
+    snapshot: CronTabSnapshot,
+    favicons: HashMap<PathBuf, Arc<[u8]>>,
+    update_available: Option<UpdateAvailable>,
+}
+
+struct CronLogViewState {
+    name: String,
+    content: String,
+    log_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +208,18 @@ fn after_resolution(
 /// What the worker or the control socket hands back.
 enum MainMessage {
     Snapshot(Result<SnapshotWithIcons, String>),
+    UpdateChecked(Option<UpdateAvailable>),
+    SelfUpdateFinished(Result<String, String>, Option<UpdateAvailable>),
+    CronsLoaded(Result<CronsWithIcons, String>),
+    CronActionFinished {
+        job_id: String,
+        result: Result<(), String>,
+        refreshed: Option<Result<CronsWithIcons, String>>,
+    },
+    CronLogLoaded {
+        request_id: u64,
+        result: Result<CronLogViewState, String>,
+    },
     /// A checked preview URL, with when the check ran.
     Resolved(Result<String, String>, UrlUse, CheckedAt),
     /// Verified phone-reachable destinations, tagged with its presentation
@@ -175,12 +233,30 @@ enum MainMessage {
     /// Take the ticket, then quit.
     Quit(Ticket),
     RecordsChanged,
+    CronsChanged,
     /// The LPM home the menu locked was replaced.
     Orphaned,
 }
 
 /// What a button in the popover does, by its tag.
 enum RowAction {
+    SelectTab(ActiveTab),
+    RunSelfUpdate,
+    ToggleCron {
+        job_id: String,
+        enable: bool,
+    },
+    RunCronNow {
+        job_id: String,
+    },
+    OpenCronLog {
+        job_id: String,
+        name: String,
+        log_file: Option<String>,
+        fallback_message: Option<String>,
+    },
+    CloseCronLog,
+    RevealFile(PathBuf),
     Resolve {
         id: DevSessionId,
         generation: u64,
@@ -277,11 +353,13 @@ struct LiveTunnelWidgets {
 
 struct Ui {
     status_item: Retained<NSStatusItem>,
+    /// Tiny blue badge dot anchored to the menu bar icon when an update is cached.
+    update_dot: RefCell<Option<Retained<NSView>>>,
     popover: Retained<NSPopover>,
     view_controller: Retained<NSViewController>,
     /// The popover's one content view; a render replaces what it holds.
     container: Retained<NSView>,
-    /// The header's count, updated in place while a scan runs.
+    /// The contextual summary count, updated in place while a scan runs.
     summary: RefCell<Option<Retained<NSTextField>>>,
     /// The footer's Refresh button, whose title follows the scan in place.
     refresh_button: RefCell<Option<Retained<NSButton>>>,
@@ -294,8 +372,19 @@ struct Ui {
 
 #[derive(Default)]
 struct ViewState {
+    active_tab: ActiveTab,
+    update_available: Option<UpdateAvailable>,
+    updating: bool,
     refresh: RefreshState,
     favicons: HashMap<PathBuf, Arc<[u8]>>,
+    cron_favicons: HashMap<PathBuf, Arc<[u8]>>,
+    crons: Option<CronTabSnapshot>,
+    crons_error: Option<String>,
+    crons_loading: bool,
+    crons_stale: bool,
+    cron_busy_ids: HashSet<String>,
+    cron_log: Option<CronLogViewState>,
+    cron_log_request_id: u64,
     phone: Option<PhoneViewState>,
     /// Explicit opt-in inside the phone view to encode a menubar-owned
     /// protected tunnel's `?__tunnel_auth=` access link; always reset on close/wake.
@@ -341,6 +430,15 @@ impl ViewState {
         }
         QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
         had_phone
+    }
+
+    fn close_cron_log(&mut self, preserve_saved_scroll: bool) -> bool {
+        let had_log = self.cron_log.take().is_some();
+        self.cron_log_request_id = self.cron_log_request_id.wrapping_add(1);
+        if !preserve_saved_scroll {
+            self.saved_scroll_origin = None;
+        }
+        had_log
     }
 }
 
@@ -444,7 +542,7 @@ define_class!(
         fn popover_will_show(&self, _notification: &NSNotification) {
             self.ivars().state.borrow_mut().phase = PopoverPhase::Shown;
             self.keep_reachable();
-            self.request_refresh();
+            self.refresh_active_tab();
         }
 
         #[unsafe(method(popoverWillClose:))]
@@ -453,6 +551,7 @@ define_class!(
             state.phase = PopoverPhase::Closing;
             state.closed_at = Some(std::time::Instant::now());
             state.close_phone(false);
+            state.close_cron_log(false);
             state.tunnel_prompt_for = None;
         }
 
@@ -489,7 +588,7 @@ define_class!(
 
         #[unsafe(method(refreshSessions:))]
         fn refresh_sessions(&self, _sender: Option<&AnyObject>) {
-            self.request_refresh();
+            self.refresh_active_tab();
         }
 
         #[unsafe(method(quitMenu:))]
@@ -512,12 +611,18 @@ define_class!(
 
         #[unsafe(method(workspaceDidWake:))]
         fn workspace_did_wake(&self, _notification: &NSNotification) {
-            let had_phone = self.ivars().state.borrow_mut().close_phone(false);
-            if had_phone && self.popover_shown() {
+            let had_drilldown = {
+                let mut state = self.ivars().state.borrow_mut();
+                let had_phone = state.close_phone(false);
+                let had_log = state.close_cron_log(false);
+                had_phone || had_log
+            };
+            if had_drilldown && self.popover_shown() {
                 self.render();
             }
             self.keep_reachable();
             self.records_changed();
+            self.crons_changed();
         }
     }
 );
@@ -642,8 +747,10 @@ pub(super) fn run(
         return 1;
     }
     let sessions_dir = root.dev_sessions_dir();
+    let cron_dir = root.root().join("cron");
     let tunnel_root = root.clone();
     let worker = spawn_worker(root);
+    let _ = worker.send(WorkerRequest::CheckUpdate);
     let controller = Controller::new(mtm, worker, tunnel_root, ready);
     CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
@@ -682,6 +789,7 @@ pub(super) fn run(
         }
     }
     super::watch::watch(sessions_dir, || post(MainMessage::RecordsChanged));
+    super::watch::watch_cron(cron_dir, || post(MainMessage::CronsChanged));
     // SAFETY: the controller implements the selector, and the observer is
     // never removed because it lives as long as the process.
     unsafe {
@@ -883,7 +991,9 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
             };
             run_guarded(receiver, report, |receiver| {
                 let mut labels = LabelCache::default();
+                let mut cron_labels = LabelCache::default();
                 let mut favicons = FaviconCache::default();
+                let mut cron_favicons = FaviconCache::default();
                 let mut pending = std::collections::VecDeque::new();
                 while let Some(request) = pending.pop_front().or_else(|| receiver.recv().ok()) {
                     match request {
@@ -898,6 +1008,8 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             // pile up toward the scan's limit when only the menu
                             // looks; a replaced record is never removed.
                             let scanned = snapshot_and_prune(&root, &mut labels);
+                            let update_available =
+                                cached_update_for_current_version(super::VERSION);
                             let loaded = scanned.map(|snapshot| {
                                 let current: HashSet<&std::path::Path> = snapshot
                                     .sessions
@@ -919,11 +1031,84 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                 SnapshotWithIcons {
                                     snapshot,
                                     favicons: icon_map,
+                                    update_available,
                                 }
                             });
                             post(MainMessage::Snapshot(
                                 loaded.map_err(|error| error.to_string()),
                             ));
+                        }
+                        WorkerRequest::CheckUpdate => {
+                            let update = cached_update_for_current_version(super::VERSION);
+                            post(MainMessage::UpdateChecked(update));
+                        }
+                        WorkerRequest::RefreshCrons => {
+                            while let Ok(next) = receiver.try_recv() {
+                                if !matches!(next, WorkerRequest::RefreshCrons) {
+                                    pending.push_back(next);
+                                }
+                            }
+                            let loaded = load_crons_with_icons(
+                                &root,
+                                &mut cron_labels,
+                                &mut cron_favicons,
+                            );
+                            post(MainMessage::CronsLoaded(loaded));
+                        }
+                        WorkerRequest::ToggleCron { job_id, enable } => {
+                            let result = toggle_cron_enabled(&root, &job_id, enable);
+                            let refreshed = Some(load_crons_with_icons(
+                                &root,
+                                &mut cron_labels,
+                                &mut cron_favicons,
+                            ));
+                            post(MainMessage::CronActionFinished {
+                                job_id,
+                                result,
+                                refreshed,
+                            });
+                        }
+                        WorkerRequest::RunCronNow { job_id } => {
+                            let result =
+                                trigger_cron_run_detached(&root, &job_id, now_utc_secs());
+                            let refreshed = Some(load_crons_with_icons(
+                                &root,
+                                &mut cron_labels,
+                                &mut cron_favicons,
+                            ));
+                            post(MainMessage::CronActionFinished {
+                                job_id,
+                                result,
+                                refreshed,
+                            });
+                        }
+                        WorkerRequest::OpenCronLog {
+                            job_id,
+                            name,
+                            log_file,
+                            fallback_message,
+                            request_id,
+                        } => {
+                            let result = match log_file {
+                                Some(file) => {
+                                    read_cron_log_content(&root, &job_id, &file).map(
+                                        |(content, log_path)| CronLogViewState {
+                                            name: name.clone(),
+                                            content,
+                                            log_path: Some(log_path),
+                                        },
+                                    )
+                                }
+                                None => Ok(CronLogViewState {
+                                    name: name.clone(),
+                                    content: fallback_message.unwrap_or_else(|| {
+                                        "No log file was saved for the last run (log policy may be metadata_only)."
+                                            .to_string()
+                                    }),
+                                    log_path: None,
+                                }),
+                            };
+                            post(MainMessage::CronLogLoaded { request_id, result });
                         }
                         WorkerRequest::Resolve {
                             id,
@@ -1015,6 +1200,14 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             };
                             post(MainMessage::FolderChecked(checked));
                         }
+                        WorkerRequest::RevealFile(path) => {
+                            let checked = if path.is_file() {
+                                Ok(path)
+                            } else {
+                                Err("The log file no longer exists.".to_string())
+                            };
+                            post(MainMessage::FolderChecked(checked));
+                        }
                     }
                 }
             });
@@ -1023,6 +1216,33 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
         tracing::error!("could not start the Sessions worker thread");
     }
     sender
+}
+
+fn load_crons_with_icons(
+    root: &LpmRoot,
+    labels: &mut LabelCache,
+    favicons: &mut FaviconCache,
+) -> Result<CronsWithIcons, String> {
+    let snapshot = load_crons_snapshot(root, labels, now_utc_secs())?;
+    let current: HashSet<&std::path::Path> = snapshot
+        .jobs
+        .iter()
+        .filter_map(|job| job.project_dir.as_deref())
+        .collect();
+    labels.retain(|project| current.contains(project));
+    favicons.retain(|project| current.contains(project));
+    let mut icon_map = HashMap::new();
+    for project in &current {
+        if let Some(bytes) = favicons.load(project) {
+            icon_map.insert(project.to_path_buf(), bytes);
+        }
+    }
+    let update_available = cached_update_for_current_version(super::VERSION);
+    Ok(CronsWithIcons {
+        snapshot,
+        favicons: icon_map,
+        update_available,
+    })
 }
 
 impl Controller {
@@ -1063,13 +1283,16 @@ impl Controller {
             }
             None => button.setTitle(&NSString::from_str("LPM")),
         }
-        button.setToolTip(Some(&NSString::from_str("LPM Sessions")));
-        button.setAccessibilityLabel(Some(&NSString::from_str("LPM Sessions")));
+        button.setToolTip(Some(&NSString::from_str("LPM CLI")));
+        button.setAccessibilityLabel(Some(&NSString::from_str("LPM CLI")));
         // SAFETY: the controller implements the selector and outlives the item.
         unsafe {
             button.setTarget(Some(self));
             button.setAction(Some(sel!(togglePopover:)));
         }
+        let update_dot = status_bar_update_dot(mtm, &button);
+        let has_update = self.ivars().state.borrow().update_available.is_some();
+        update_dot.setHidden(!has_update);
 
         let popover = NSPopover::new(mtm);
         popover.setBehavior(NSPopoverBehavior::Transient);
@@ -1083,6 +1306,7 @@ impl Controller {
         popover.setContentViewController(Some(&view_controller));
         *self.ivars().ui.borrow_mut() = Some(Ui {
             status_item,
+            update_dot: RefCell::new(Some(update_dot)),
             popover,
             view_controller,
             container,
@@ -1094,6 +1318,62 @@ impl Controller {
         self.ivars().ready.borrow_mut().ready();
         if std::mem::take(&mut self.ivars().state.borrow_mut().reveal_pending) {
             self.show_popover();
+        }
+    }
+
+    fn update_status_dot(&self) {
+        let ui = self.ivars().ui.borrow();
+        let Some(ui) = ui.as_ref() else {
+            return;
+        };
+        let has_update = self.ivars().state.borrow().update_available.is_some();
+        if let Some(dot) = ui.update_dot.borrow().as_ref() {
+            dot.setHidden(!has_update);
+        }
+    }
+
+    fn refresh_active_tab(&self) {
+        let tab = self.ivars().state.borrow().active_tab;
+        match tab {
+            ActiveTab::Sessions => self.request_refresh(),
+            ActiveTab::Crons => self.request_refresh_crons(),
+            ActiveTab::Profile => {
+                let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
+            }
+        }
+    }
+
+    fn request_refresh_crons(&self) {
+        let should_start = {
+            let mut state = self.ivars().state.borrow_mut();
+            if state.crons_loading {
+                state.crons_stale = true;
+                false
+            } else {
+                state.crons_loading = true;
+                state.crons_stale = false;
+                true
+            }
+        };
+        if should_start && self.ivars().worker.send(WorkerRequest::RefreshCrons).is_err() {
+            let mut state = self.ivars().state.borrow_mut();
+            state.crons_loading = false;
+            state.crons_error = Some("The background scan stopped.".to_string());
+            drop(state);
+            self.render();
+            return;
+        }
+        self.update_summary();
+    }
+
+    fn crons_changed(&self) {
+        let refresh_now = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.crons_stale = true;
+            state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Crons
+        };
+        if refresh_now {
+            self.request_refresh_crons();
         }
     }
 
@@ -1197,7 +1477,7 @@ impl Controller {
         }
     }
 
-    /// Refreshes the header's count without rebuilding the rows.
+    /// Refreshes the contextual summary and Refresh button title without rebuilding the rows.
     fn update_summary(&self) {
         let ui = self.ivars().ui.borrow();
         let Some(ui) = ui.as_ref() else {
@@ -1205,10 +1485,10 @@ impl Controller {
         };
         let state = self.ivars().state.borrow();
         if let Some(summary) = ui.summary.borrow().as_ref() {
-            summary.setStringValue(&NSString::from_str(&summary_text(&state)));
+            summary.setStringValue(&NSString::from_str(&tab_summary_text(&state)));
         }
         if let Some(button) = ui.refresh_button.borrow().as_ref() {
-            button.setTitle(&NSString::from_str(refresh_title(&state)));
+            button.setTitle(&NSString::from_str(tab_refresh_title(&state)));
         }
     }
 
@@ -1249,12 +1529,23 @@ impl Controller {
     fn receive(&self, message: MainMessage) {
         match message {
             MainMessage::Snapshot(result) => {
-                let (finished, favicons_changed, phone_invalidated, phone_refresh) = {
+                let (finished, favicons_changed, update_changed, phone_invalidated, phone_refresh) = {
                     let mut state = self.ivars().state.borrow_mut();
-                    let (snapshot_result, new_favicons) = match result {
-                        Ok(loaded) => (Ok(loaded.snapshot), Some(loaded.favicons)),
-                        Err(error) => (Err(error), None),
+                    let (snapshot_result, new_favicons, new_update) = match result {
+                        Ok(loaded) => (
+                            Ok(loaded.snapshot),
+                            Some(loaded.favicons),
+                            Some(loaded.update_available),
+                        ),
+                        Err(error) => (Err(error), None, None),
                     };
+                    let mut update_changed = false;
+                    if let Some(new_update) = new_update
+                        && state.update_available != new_update
+                    {
+                        state.update_available = new_update;
+                        update_changed = true;
+                    }
                     let finished = state.refresh.finished(
                         snapshot_result
                             .map_err(|error| lpm_common::sanitize_server_text(&error, 200)),
@@ -1264,8 +1555,8 @@ impl Controller {
                         && let Some(favicons) = new_favicons
                         && state.favicons != favicons
                     {
-                        prune_favicon_image_cache(&favicons);
                         state.favicons = favicons;
+                        prune_favicon_image_cache(&state.favicons, &state.cron_favicons);
                         favicons_changed = true;
                     }
                     let mut phone_invalidated = false;
@@ -1397,10 +1688,14 @@ impl Controller {
                     (
                         finished,
                         favicons_changed || tunnels_pruned,
+                        update_changed,
                         phone_invalidated,
                         phone_refresh,
                     )
                 };
+                if update_changed {
+                    self.update_status_dot();
+                }
                 if let Some((id, generation, title, request_id)) = phone_refresh
                     && self.popover_shown()
                 {
@@ -1414,22 +1709,176 @@ impl Controller {
                 }
                 // A closed popover is built when it next opens.
                 if self.popover_shown() {
-                    let (expanded, showing_phone) = {
+                    let (expanded, showing_phone, is_sessions_tab) = {
                         let state = self.ivars().state.borrow();
-                        (!state.expanded.is_empty(), state.phone.is_some())
+                        (
+                            !state.expanded.is_empty(),
+                            state.phone.is_some(),
+                            state.active_tab == ActiveTab::Sessions,
+                        )
                     };
-                    if phone_invalidated
-                        || (!showing_phone
-                            && (favicons_changed || rebuilds_after_scan(finished, expanded)))
+                    if update_changed
+                        || (is_sessions_tab
+                            && (phone_invalidated
+                                || (!showing_phone
+                                    && (favicons_changed
+                                        || rebuilds_after_scan(finished, expanded)))))
                     {
                         self.render();
-                    } else {
+                    } else if is_sessions_tab {
                         self.update_summary();
                     }
                 }
                 if finished.rescan {
                     self.start_scan();
                 }
+            }
+            MainMessage::UpdateChecked(update) => {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.update_available != update {
+                        state.update_available = update;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.update_status_dot();
+                    if self.popover_shown() {
+                        self.render();
+                    }
+                }
+            }
+            MainMessage::SelfUpdateFinished(result, updated_cache) => {
+                let msg = match result {
+                    Ok(ok) => ok,
+                    Err(err) => err,
+                };
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.updating = false;
+                    state.update_available = updated_cache;
+                    if state.phase == PopoverPhase::Shown {
+                        state.notice = Some(msg);
+                    } else {
+                        state.pending_closed_notice = Some(msg);
+                    }
+                }
+                self.update_status_dot();
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::CronsLoaded(result) => {
+                let (update_changed, should_render, rescan) = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.crons_loading = false;
+                    let mut update_changed = false;
+                    let mut changed = false;
+                    match result {
+                        Ok(loaded) => {
+                            if state.update_available != loaded.update_available {
+                                state.update_available = loaded.update_available;
+                                update_changed = true;
+                            }
+                            if state.crons_error.take().is_some() {
+                                changed = true;
+                            }
+                            if state.crons.as_ref() != Some(&loaded.snapshot) {
+                                state.crons = Some(loaded.snapshot);
+                                changed = true;
+                            }
+                            if state.cron_favicons != loaded.favicons {
+                                state.cron_favicons = loaded.favicons;
+                                prune_favicon_image_cache(&state.favicons, &state.cron_favicons);
+                                changed = true;
+                            }
+                        }
+                        Err(error) => {
+                            let clean = lpm_common::sanitize_server_text(&error, 200);
+                            if state.crons_error.as_deref() != Some(clean.as_str()) {
+                                state.crons_error = Some(clean);
+                                changed = true;
+                            }
+                        }
+                    }
+                    let rescan = std::mem::take(&mut state.crons_stale)
+                        && state.phase == PopoverPhase::Shown
+                        && state.active_tab == ActiveTab::Crons;
+                    let should_render = update_changed
+                        || (state.active_tab == ActiveTab::Crons
+                            && state.cron_log.is_none()
+                            && changed);
+                    (update_changed, should_render, rescan)
+                };
+                if update_changed {
+                    self.update_status_dot();
+                }
+                if self.popover_shown() {
+                    if should_render {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+                if rescan {
+                    self.request_refresh_crons();
+                }
+            }
+            MainMessage::CronActionFinished {
+                job_id,
+                result,
+                refreshed,
+            } => {
+                let update_changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.cron_busy_ids.remove(&job_id);
+                    if let Err(error) = result {
+                        state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
+                    }
+                    let mut update_changed = false;
+                    if let Some(Ok(loaded)) = refreshed {
+                        if state.update_available != loaded.update_available {
+                            state.update_available = loaded.update_available;
+                            update_changed = true;
+                        }
+                        state.crons_error = None;
+                        state.crons = Some(loaded.snapshot);
+                        if state.cron_favicons != loaded.favicons {
+                            state.cron_favicons = loaded.favicons;
+                            prune_favicon_image_cache(&state.favicons, &state.cron_favicons);
+                        }
+                    }
+                    update_changed
+                };
+                if update_changed {
+                    self.update_status_dot();
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::CronLogLoaded { request_id, result } => {
+                if !self.popover_shown() {
+                    return;
+                }
+                let mut state = self.ivars().state.borrow_mut();
+                if state.cron_log_request_id != request_id || state.active_tab != ActiveTab::Crons {
+                    return;
+                }
+                match result {
+                    Ok(view) => {
+                        state.notice = None;
+                        state.cron_log = Some(view);
+                    }
+                    Err(error) => {
+                        state.saved_scroll_origin = None;
+                        state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
+                    }
+                }
+                drop(state);
+                self.render();
             }
             MainMessage::Resolved(result, then, checked) => {
                 let result = still_fresh(result, checked.age(continuous_clock()));
@@ -1698,6 +2147,7 @@ impl Controller {
                 }
             }
             MainMessage::RecordsChanged => self.records_changed(),
+            MainMessage::CronsChanged => self.crons_changed(),
             MainMessage::Orphaned => {
                 NSApplication::sharedApplication(self.mtm()).terminate(None);
             }
@@ -1708,6 +2158,28 @@ impl Controller {
         let action = {
             let state = self.ivars().state.borrow();
             match state.actions.get(index) {
+                Some(RowAction::SelectTab(tab)) => RowAction::SelectTab(*tab),
+                Some(RowAction::RunSelfUpdate) => RowAction::RunSelfUpdate,
+                Some(RowAction::ToggleCron { job_id, enable }) => RowAction::ToggleCron {
+                    job_id: job_id.clone(),
+                    enable: *enable,
+                },
+                Some(RowAction::RunCronNow { job_id }) => RowAction::RunCronNow {
+                    job_id: job_id.clone(),
+                },
+                Some(RowAction::OpenCronLog {
+                    job_id,
+                    name,
+                    log_file,
+                    fallback_message,
+                }) => RowAction::OpenCronLog {
+                    job_id: job_id.clone(),
+                    name: name.clone(),
+                    log_file: log_file.clone(),
+                    fallback_message: fallback_message.clone(),
+                },
+                Some(RowAction::CloseCronLog) => RowAction::CloseCronLog,
+                Some(RowAction::RevealFile(path)) => RowAction::RevealFile(path.clone()),
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -1774,6 +2246,162 @@ impl Controller {
             }
         };
         match action {
+            RowAction::SelectTab(tab) => {
+                let (changed, needs_refresh) = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let changed = state.active_tab != tab;
+                    state.active_tab = tab;
+                    state.close_phone(false);
+                    state.close_cron_log(false);
+                    state.tunnel_prompt_for = None;
+                    state.notice = None;
+                    let needs_refresh = match tab {
+                        ActiveTab::Sessions => state.refresh.snapshot.is_none() || state.refresh.stale,
+                        ActiveTab::Crons => state.crons.is_none() || state.crons_stale,
+                        ActiveTab::Profile => false,
+                    };
+                    (changed, needs_refresh)
+                };
+                if changed {
+                    if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                        *ui.scroll.borrow_mut() = None;
+                    }
+                    self.render();
+                }
+                if needs_refresh {
+                    self.refresh_active_tab();
+                }
+            }
+            RowAction::RunSelfUpdate => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.updating {
+                        return;
+                    }
+                    state.updating = true;
+                    state.notice = Some("Updating LPM…".to_string());
+                }
+                self.render();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-self-update".to_string())
+                    .spawn(|| {
+                        let result = run_self_update();
+                        let updated_cache = cached_update_for_current_version(super::VERSION);
+                        post(MainMessage::SelfUpdateFinished(result, updated_cache));
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.updating = false;
+                    state.notice =
+                        Some("Could not start update thread. Run `lpm self-update` in your terminal.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::ToggleCron { job_id, enable } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.cron_busy_ids.insert(job_id.clone()) {
+                        return;
+                    }
+                    state.notice = None;
+                }
+                self.render();
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::ToggleCron {
+                        job_id: job_id.clone(),
+                        enable,
+                    })
+                    .is_err()
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.cron_busy_ids.remove(&job_id);
+                    state.notice = Some("The background scan stopped.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::RunCronNow { job_id } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.cron_busy_ids.insert(job_id.clone()) {
+                        return;
+                    }
+                    state.notice = None;
+                }
+                self.render();
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::RunCronNow {
+                        job_id: job_id.clone(),
+                    })
+                    .is_err()
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.cron_busy_ids.remove(&job_id);
+                    state.notice = Some("The background scan stopped.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::OpenCronLog {
+                job_id,
+                name,
+                log_file,
+                fallback_message,
+            } => {
+                let request_id = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                        && let Some(scroll) = ui.scroll.borrow().as_ref()
+                    {
+                        state.saved_scroll_origin = Some(scroll.contentView().bounds().origin);
+                    }
+                    state.cron_log_request_id = state.cron_log_request_id.wrapping_add(1);
+                    state.cron_log_request_id
+                };
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::OpenCronLog {
+                        job_id,
+                        name,
+                        log_file,
+                        fallback_message,
+                        request_id,
+                    })
+                    .is_err()
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.saved_scroll_origin = None;
+                    state.notice = Some("The background scan stopped.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::CloseCronLog => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.close_cron_log(true);
+                    state.notice = None;
+                }
+                self.render();
+            }
+            RowAction::RevealFile(path) => {
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::RevealFile(path))
+                    .is_err()
+                {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("The background scan stopped.".to_string());
+                    self.render();
+                }
+            }
             RowAction::Resolve {
                 id,
                 generation,
@@ -2045,9 +2673,7 @@ impl Controller {
             .as_ref()
             .map(|scroll| scroll.contentView().bounds().origin)
             .or_else(|| {
-                state
-                    .phone
-                    .is_none()
+                (state.phone.is_none() && state.cron_log.is_none())
                     .then(|| state.saved_scroll_origin.take())
                     .flatten()
             });
@@ -2142,62 +2768,80 @@ impl ViewBuilder<'_> {
         if let Some(notice) = state.notice.as_deref() {
             root.addArrangedSubview(&wrapping(self.mtm, notice, Tone::Secondary));
         }
-        if let Some(phone) = state.phone.as_ref() {
-            root.addArrangedSubview(&self.phone_view(phone, state));
-            root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
-            root.addArrangedSubview(&self.footer(state));
-            return root;
-        }
-        if let Some(error) = state.refresh.error.as_deref() {
-            let text = if state.refresh.snapshot.is_some() {
-                format!("Couldn't refresh; showing the last scan. {error}")
-            } else {
-                format!("Couldn't read the sessions. {error}")
-            };
-            root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
-        }
-        match state.refresh.snapshot.as_ref() {
-            None => {
-                root.addArrangedSubview(&label(self.mtm, "Checking sessions…", Tone::Secondary));
-            }
-            Some(snapshot) if snapshot.sessions.is_empty() => {
-                let (headline, hint) = empty_list_text(snapshot.discovery.complete());
-                root.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
-                if let Some(hint) = hint {
-                    root.addArrangedSubview(&wrapping(self.mtm, hint, Tone::Secondary));
+        match state.active_tab {
+            ActiveTab::Sessions => {
+                if let Some(phone) = state.phone.as_ref() {
+                    root.addArrangedSubview(&self.phone_view(phone, state));
+                    root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
+                    root.addArrangedSubview(&self.footer(state));
+                    return root;
                 }
-            }
-            Some(snapshot) => {
-                let actions_before = self.actions.len();
-                let mut rows = self.rows(snapshot, state);
-                // Narrower rows are only ever taller, so this decides for both.
-                let scrolls = taller_than_the_list(&rows);
-                if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
-                    // Built again narrower, so the scroller fits beside them.
-                    self.actions.truncate(actions_before);
-                    self.live_tunnels.clear();
-                    self.row_width = LINE_WIDTH
-                        - NSScroller::scrollerWidthForControlSize_scrollerStyle(
-                            NSControlSize::Regular,
-                            NSScrollerStyle::Legacy,
+                if let Some(error) = state.refresh.error.as_deref() {
+                    let text = if state.refresh.snapshot.is_some() {
+                        format!("Couldn't refresh; showing the last scan. {error}")
+                    } else {
+                        format!("Couldn't read the sessions. {error}")
+                    };
+                    root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
+                }
+                match state.refresh.snapshot.as_ref() {
+                    None => {
+                        root.addArrangedSubview(&label(
                             self.mtm,
-                        );
-                    rows = self.rows(snapshot, state);
+                            "Checking sessions…",
+                            Tone::Secondary,
+                        ));
+                    }
+                    Some(snapshot) if snapshot.sessions.is_empty() => {
+                        let (headline, hint) = empty_list_text(snapshot.discovery.complete());
+                        root.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
+                        if let Some(hint) = hint {
+                            root.addArrangedSubview(&wrapping(self.mtm, hint, Tone::Secondary));
+                        }
+                    }
+                    Some(snapshot) => {
+                        let actions_before = self.actions.len();
+                        let mut rows = self.rows(snapshot, state);
+                        // Narrower rows are only ever taller, so this decides for both.
+                        let scrolls = taller_than_the_list(&rows);
+                        if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
+                            // Built again narrower, so the scroller fits beside them.
+                            self.actions.truncate(actions_before);
+                            self.live_tunnels.clear();
+                            self.row_width = LINE_WIDTH
+                                - NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                                    NSControlSize::Regular,
+                                    NSScrollerStyle::Legacy,
+                                    self.mtm,
+                                );
+                            rows = self.rows(snapshot, state);
+                        }
+                        root.addArrangedSubview(&self.scrolling(&rows, scrolls));
+                    }
                 }
-                root.addArrangedSubview(&self.scrolling(&rows, scrolls));
+                if state
+                    .refresh
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| !snapshot.discovery.complete())
+                {
+                    root.addArrangedSubview(&wrapping(
+                        self.mtm,
+                        "Some session records could not be checked, so this list may be incomplete. Run lpm sessions list for details.",
+                        Tone::Warning,
+                    ));
+                }
             }
-        }
-        if state
-            .refresh
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| !snapshot.discovery.complete())
-        {
-            root.addArrangedSubview(&wrapping(
-                self.mtm,
-                "Some session records could not be checked, so this list may be incomplete. Run lpm sessions list for details.",
-                Tone::Warning,
-            ));
+            ActiveTab::Crons => {
+                if let Some(log) = state.cron_log.as_ref() {
+                    root.addArrangedSubview(&self.cron_log_view(log));
+                } else {
+                    self.append_crons_tab(&root, state);
+                }
+            }
+            ActiveTab::Profile => {
+                root.addArrangedSubview(&self.profile_placeholder_view());
+            }
         }
         root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
         root.addArrangedSubview(&self.footer(state));
@@ -2205,15 +2849,468 @@ impl ViewBuilder<'_> {
     }
 
     fn header(&mut self, state: &ViewState) -> Retained<NSStackView> {
-        let title = label(self.mtm, "LPM Sessions", Tone::Title);
-        let summary_label = label(self.mtm, &summary_text(state), Tone::Secondary);
-        self.summary = Some(summary_label.clone());
-        let version = label(self.mtm, &format!("v{}", super::VERSION), Tone::Secondary);
-        full_width(horizontal(
-            self.mtm,
+        let mtm = self.mtm;
+        let brand = lpm_brand_icon(mtm);
+        let title = label(mtm, "LPM CLI", Tone::Title);
+        holds(&title);
+        let version = label(mtm, &format!("v{}", super::VERSION), Tone::Secondary);
+        holds(&version);
+
+        let mut left_views: Vec<Retained<NSView>> =
+            vec![brand, as_view(&title), as_view(&version)];
+        if let Some(update) = state.update_available.as_ref() {
+            if state.updating {
+                let busy = label(mtm, "Updating…", Tone::Secondary);
+                holds(&busy);
+                left_views.push(as_view(&busy));
+            } else {
+                let tip = format!(
+                    "Update available: v{} ({}). Click to run lpm self-update.",
+                    update.latest, update.channel
+                );
+                let update_btn = self.update_arrow_button(&tip, &format!("Update LPM to v{}", update.latest));
+                left_views.push(as_view(&update_btn));
+            }
+        }
+        let left_refs: Vec<&NSView> = left_views.iter().map(|v| &**v).collect();
+        let left = horizontal(mtm, 6.0, &left_refs);
+
+        let tabs = self.segmented_tabs(state.active_tab);
+        full_width(horizontal(mtm, 8.0, &[&left, &spacer(mtm), &tabs]))
+    }
+
+    fn update_arrow_button(&mut self, tooltip: &str, accessibility: &str) -> Retained<NSButton> {
+        let tag = self.register(RowAction::RunSelfUpdate);
+        let button = match symbol("arrow.up", accessibility) {
+            // SAFETY: the target implements rowAction: and outlives the button.
+            Some(image) => unsafe {
+                NSButton::buttonWithImage_target_action(
+                    &image,
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+            // SAFETY: as above.
+            None => unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str("↑"),
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+        };
+        button.setBezelStyle(NSBezelStyle::Circular);
+        button.setControlSize(NSControlSize::Small);
+        button.setBezelColor(Some(&NSColor::systemBlueColor()));
+        button.setContentTintColor(Some(&NSColor::whiteColor()));
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(tooltip)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(accessibility)));
+        holds(&button);
+        button
+    }
+
+    fn segmented_tabs(&mut self, active: ActiveTab) -> Retained<NSView> {
+        let mtm = self.mtm;
+        let entries = [
+            (ActiveTab::Sessions, "Sessions", "desktopcomputer"),
+            (ActiveTab::Crons, "Crons", "clock"),
+            (ActiveTab::Profile, "Profile", "person"),
+        ];
+        let mut buttons: Vec<Retained<NSView>> = Vec::with_capacity(entries.len());
+        for (tab, title, sym) in entries {
+            let selected = tab == active;
+            let tag = self.register(RowAction::SelectTab(tab));
+            // SAFETY: the target implements rowAction: and outlives the button.
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(title),
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    mtm,
+                )
+            };
+            button.setTag(tag);
+            let tab_font = if selected {
+                NSFont::boldSystemFontOfSize(12.0)
+            } else {
+                NSFont::systemFontOfSize(12.0)
+            };
+            button.setFont(Some(&tab_font));
+            if let Some(image) = symbol(sym, title) {
+                image.setTemplate(true);
+                button.setImage(Some(&image));
+                button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            if selected {
+                button.setBordered(true);
+                button.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+                button.setBezelColor(Some(&NSColor::controlBackgroundColor()));
+                button.setContentTintColor(Some(&NSColor::labelColor()));
+            } else {
+                button.setBordered(false);
+                button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            }
+            button.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title} tab"))));
+            holds(&button);
+            buttons.push(as_view(&button));
+        }
+        let refs: Vec<&NSView> = buttons.iter().map(|v| &**v).collect();
+        let row = horizontal(mtm, 2.0, &refs);
+        let pill_box = NSBox::new(mtm);
+        pill_box.setBoxType(NSBoxType::Custom);
+        pill_box.setCornerRadius(8.0);
+        pill_box.setBorderWidth(0.0);
+        pill_box.setFillColor(&NSColor::quaternaryLabelColor());
+        pill_box.setContentViewMargins(NSSize::new(4.0, 2.0));
+        pill_box.setContentView(Some(&row));
+        holds(&pill_box);
+        as_view(&pill_box)
+    }
+
+    fn append_crons_tab(&mut self, root: &NSStackView, state: &ViewState) {
+        if let Some(error) = state.crons_error.as_deref() {
+            let text = if state.crons.is_some() {
+                format!("Couldn't refresh cron jobs; showing the last scan. {error}")
+            } else {
+                format!("Couldn't read cron jobs. {error}")
+            };
+            root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
+        }
+        let Some(snapshot) = state.crons.as_ref() else {
+            root.addArrangedSubview(&label(self.mtm, "Checking cron jobs…", Tone::Secondary));
+            return;
+        };
+        if snapshot.dispatcher_stalled {
+            root.addArrangedSubview(&wrapping(
+                self.mtm,
+                "The background cron dispatcher hasn't checked in recently. Run lpm cron doctor for details.",
+                Tone::Warning,
+            ));
+        }
+        if snapshot.jobs.is_empty() {
+            root.addArrangedSubview(&label(self.mtm, "No scheduled cron jobs.", Tone::Primary));
+            root.addArrangedSubview(&wrapping(
+                self.mtm,
+                "Run lpm cron add in a project to schedule a job.",
+                Tone::Secondary,
+            ));
+            return;
+        }
+        let actions_before = self.actions.len();
+        let mut rows = self.cron_rows(snapshot, state);
+        let scrolls = taller_than_the_list(&rows);
+        if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
+            self.actions.truncate(actions_before);
+            self.row_width = LINE_WIDTH
+                - NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                    NSControlSize::Regular,
+                    NSScrollerStyle::Legacy,
+                    self.mtm,
+                );
+            rows = self.cron_rows(snapshot, state);
+        }
+        root.addArrangedSubview(&self.scrolling(&rows, scrolls));
+    }
+
+    fn cron_rows(&mut self, snapshot: &CronTabSnapshot, state: &ViewState) -> Retained<NSStackView> {
+        let rows = vertical(self.mtm, 12.0);
+        for (index, job) in snapshot.jobs.iter().enumerate() {
+            if index > 0 {
+                rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+            }
+            rows.addArrangedSubview(&self.cron_row(job, snapshot.observed_at_utc, state));
+        }
+        rows
+    }
+
+    fn cron_row(
+        &mut self,
+        job: &CronJobItem,
+        observed_at_utc: i64,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let busy = state.cron_busy_ids.contains(&job.id);
+
+        let favicon = job
+            .project_dir
+            .as_ref()
+            .and_then(|dir| state.cron_favicons.get(dir).or_else(|| state.favicons.get(dir)));
+        let icon = cron_icon_tile(mtm, &job.project_label, job.project_dir.is_none(), favicon);
+
+        let name = label(mtm, &job.name, Tone::Strong);
+        gives_way(&name, NAME_GIVES_WAY);
+        let project = label(mtm, &job.project_label, Tone::Secondary);
+        gives_way(&project, FOLDER_GIVES_WAY);
+        let line1 = horizontal(mtm, 6.0, &[&name, &project]);
+
+        let schedule = label(mtm, &job.schedule_description, Tone::Secondary);
+        gives_way(&schedule, ADDRESS_GIVES_WAY);
+        let status_view = self.cron_status_badge(job, observed_at_utc);
+        let line2 = match status_view {
+            Some(badge) => horizontal(mtm, 6.0, &[&schedule, &badge]),
+            None => horizontal(mtm, 6.0, &[&schedule]),
+        };
+
+        let middle = vertical(mtm, 3.0);
+        middle.addArrangedSubview(&line1);
+        middle.addArrangedSubview(&line2);
+
+        let toggle = self.cron_switch(job, busy);
+        let run_now = self.action_button(
+            "Run now",
+            RowAction::RunCronNow {
+                job_id: job.id.clone(),
+            },
+            None,
+        );
+        if let Some(play) = symbol("play.fill", "Run now") {
+            play.setTemplate(true);
+            run_now.setImage(Some(&play));
+            run_now.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        }
+        run_now.setControlSize(NSControlSize::Small);
+        run_now.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        run_now.setEnabled(!busy && !job.is_running);
+        run_now.setToolTip(Some(&NSString::from_str(&if job.is_running {
+            format!("{} is currently running", job.name)
+        } else {
+            format!("Run {} now", job.name)
+        })));
+        run_now.setAccessibilityLabel(Some(&NSString::from_str(&format!("Run {} now", job.name))));
+
+        let controls = horizontal(mtm, 8.0, &[&toggle, &run_now]);
+        holds(&controls);
+
+        fixed_width(
+            horizontal(mtm, PROJECT_TILE_GAP, &[&icon, &middle, &spacer(mtm), &controls]),
+            self.row_width,
+        )
+    }
+
+    fn cron_switch(&mut self, job: &CronJobItem, busy: bool) -> Retained<NSSwitch> {
+        let tag = self.register(RowAction::ToggleCron {
+            job_id: job.id.clone(),
+            enable: !job.enabled,
+        });
+        let sw = NSSwitch::new(self.mtm);
+        sw.setControlSize(NSControlSize::Mini);
+        sw.setState(if job.enabled { 1 } else { 0 });
+        sw.setEnabled(!busy);
+        sw.setTag(tag);
+        // SAFETY: the target implements rowAction: and outlives the switch.
+        unsafe {
+            sw.setTarget(Some(self.target));
+            sw.setAction(Some(sel!(rowAction:)));
+        }
+        let desc = if job.enabled {
+            format!("Pause {}", job.name)
+        } else {
+            format!("Resume {}", job.name)
+        };
+        sw.setToolTip(Some(&NSString::from_str(&desc)));
+        sw.setAccessibilityLabel(Some(&NSString::from_str(&desc)));
+        holds(&sw);
+        sw
+    }
+
+    fn cron_status_badge(
+        &mut self,
+        job: &CronJobItem,
+        observed_at_utc: i64,
+    ) -> Option<Retained<NSView>> {
+        let mtm = self.mtm;
+        if job.is_running {
+            return Some(static_cron_badge(
+                mtm,
+                "Running…",
+                Some("arrow.triangle.2.circlepath"),
+                NSColor::systemBlueColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+        if !job.enabled || job.state == JobHealthState::Paused {
+            return Some(static_cron_badge(
+                mtm,
+                "Paused",
+                Some("pause.fill"),
+                NSColor::secondaryLabelColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+        if job.state == JobHealthState::ProjectMissing {
+            return Some(static_cron_badge(
+                mtm,
+                "Project missing",
+                Some("exclamationmark.triangle.fill"),
+                NSColor::systemOrangeColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+        let failed_run = job.last_run.as_ref().filter(|run| {
+            matches!(
+                run.status,
+                RunStatus::Failed
+                    | RunStatus::TimedOut
+                    | RunStatus::SpawnFailed
+                    | RunStatus::SecretsLocked
+                    | RunStatus::EnvUnresolvable
+            )
+        });
+        if job.state == JobHealthState::Failing
+            && let Some(run) = failed_run
+        {
+            let text = format!(
+                "{} ↗",
+                format_failed_relative(run.ended_at_utc, observed_at_utc)
+            );
+            let pill = self.pill(
+                &text,
+                &format!("View last failure log for {}", job.name),
+                RowAction::OpenCronLog {
+                    job_id: job.id.clone(),
+                    name: job.name.clone(),
+                    log_file: run.log_file.clone(),
+                    fallback_message: run.message.clone(),
+                },
+            );
+            pill.setContentTintColor(Some(&NSColor::systemRedColor()));
+            return Some(as_view(&pill));
+        }
+        if job.state == JobHealthState::Stalled {
+            return Some(static_cron_badge(
+                mtm,
+                "Stalled",
+                Some("exclamationmark.circle"),
+                NSColor::systemOrangeColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+        job.next_fire_utc.map(|next| {
+            let text = format_future_relative(next, observed_at_utc);
+            static_cron_badge(
+                mtm,
+                &text,
+                Some("clock"),
+                NSColor::secondaryLabelColor(),
+                NSColor::quaternaryLabelColor(),
+            )
+        })
+    }
+
+    fn cron_log_view(&mut self, log: &CronLogViewState) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let container = vertical(mtm, 10.0);
+
+        let back = self.action_button("← Back", RowAction::CloseCronLog, Some("\u{1b}"));
+        back.setAccessibilityLabel(Some(&NSString::from_str("Back to cron jobs")));
+        let heading = label(mtm, &format!("{} · Last run log", log.name), Tone::Strong);
+        gives_way(&heading, NAME_GIVES_WAY);
+        container.addArrangedSubview(&full_width(horizontal(
+            mtm,
             8.0,
-            &[&title, &summary_label, &spacer(self.mtm), &version],
-        ))
+            &[&back, &heading, &spacer(mtm)],
+        )));
+
+        let log_width = LINE_WIDTH - 28.0;
+        let text_field = NSTextField::wrappingLabelWithString(&NSString::from_str(&log.content), mtm);
+        let mono_font = NSFont::userFixedPitchFontOfSize(11.0)
+            .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
+        text_field.setFont(Some(&mono_font));
+        text_field.setTextColor(Some(&NSColor::labelColor()));
+        text_field.setSelectable(true);
+        text_field.setPreferredMaxLayoutWidth(log_width);
+
+        let log_stack = vertical(mtm, 0.0);
+        log_stack.addArrangedSubview(&text_field);
+        log_stack.layoutSubtreeIfNeeded();
+        let scroll_height = log_stack.fittingSize().height.clamp(80.0, 260.0);
+
+        let scroll = NSScrollView::new(mtm);
+        scroll.setScrollerStyle(self.scroller_style);
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let document = FlippedView::new(mtm);
+        document.setTranslatesAutoresizingMaskIntoConstraints(false);
+        log_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+        document.addSubview(&log_stack);
+        log_stack
+            .leadingAnchor()
+            .constraintEqualToAnchor(&document.leadingAnchor())
+            .setActive(true);
+        log_stack
+            .trailingAnchor()
+            .constraintEqualToAnchor(&document.trailingAnchor())
+            .setActive(true);
+        log_stack
+            .topAnchor()
+            .constraintEqualToAnchor(&document.topAnchor())
+            .setActive(true);
+        log_stack
+            .bottomAnchor()
+            .constraintEqualToAnchor(&document.bottomAnchor())
+            .setActive(true);
+        scroll.setDocumentView(Some(&document));
+        let clip = scroll.contentView();
+        document
+            .leadingAnchor()
+            .constraintEqualToAnchor(&clip.leadingAnchor())
+            .setActive(true);
+        document
+            .trailingAnchor()
+            .constraintEqualToAnchor(&clip.trailingAnchor())
+            .setActive(true);
+        document
+            .topAnchor()
+            .constraintEqualToAnchor(&clip.topAnchor())
+            .setActive(true);
+        scroll
+            .heightAnchor()
+            .constraintEqualToConstant(scroll_height)
+            .setActive(true);
+        scroll
+            .widthAnchor()
+            .constraintEqualToConstant(LINE_WIDTH - 24.0)
+            .setActive(true);
+
+        let box_stack = vertical(mtm, 0.0);
+        box_stack.addArrangedSubview(&scroll);
+        container.addArrangedSubview(&card_box(mtm, &box_stack, LINE_WIDTH));
+
+        let copy = self.action_button(
+            "Copy log",
+            RowAction::CopyDirect {
+                text: log.content.clone(),
+                notice: Some("Copied cron log".to_string()),
+                secret: false,
+            },
+            None,
+        );
+        let mut actions_row: Vec<Retained<NSView>> = vec![as_view(&copy)];
+        if let Some(path) = log.log_path.clone() {
+            let reveal = self.action_button("Reveal in Finder", RowAction::RevealFile(path), None);
+            actions_row.push(as_view(&reveal));
+        }
+        actions_row.push(spacer(mtm));
+        let refs: Vec<&NSView> = actions_row.iter().map(|v| &**v).collect();
+        container.addArrangedSubview(&full_width(horizontal(mtm, 8.0, &refs)));
+        container
+    }
+
+    fn profile_placeholder_view(&self) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let stack = vertical(mtm, 6.0);
+        stack.addArrangedSubview(&label(mtm, "Profile", Tone::Strong));
+        stack.addArrangedSubview(&wrapping(
+            mtm,
+            "Account, usage, local store, and connection status are coming in the next update.",
+            Tone::Secondary,
+        ));
+        stack
     }
 
     fn rows(&mut self, snapshot: &Snapshot, state: &ViewState) -> Retained<NSStackView> {
@@ -3226,13 +4323,18 @@ impl ViewBuilder<'_> {
     }
 
     fn footer(&mut self, state: &ViewState) -> Retained<NSStackView> {
-        let refresh = self.text_button(refresh_title(state), sel!(refreshSessions:), "r");
+        let summary_label = label(self.mtm, &tab_summary_text(state), Tone::Secondary);
+        gives_way(&summary_label, ADDRESS_GIVES_WAY);
+        self.summary = Some(summary_label.clone());
+        let refresh = self.text_button(tab_refresh_title(state), sel!(refreshSessions:), "r");
+        holds(&refresh);
         self.refresh_button = Some(refresh.clone());
-        let quit = self.text_button("Quit Sessions", sel!(quitMenu:), "q");
+        let quit = self.text_button("Quit", sel!(quitMenu:), "q");
+        holds(&quit);
         full_width(horizontal(
             self.mtm,
             8.0,
-            &[&refresh, &spacer(self.mtm), &quit],
+            &[&summary_label, &spacer(self.mtm), &refresh, &quit],
         ))
     }
 
@@ -3451,6 +4553,45 @@ fn cache_checked(cache: &CacheBadge) -> Option<u64> {
     cache.checked_at_ms()
 }
 
+fn tab_refresh_title(state: &ViewState) -> &'static str {
+    match state.active_tab {
+        ActiveTab::Sessions => refresh_title(state),
+        ActiveTab::Crons => {
+            if state.crons_loading {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            }
+        }
+        ActiveTab::Profile => "Refresh",
+    }
+}
+
+fn tab_summary_text(state: &ViewState) -> String {
+    match state.active_tab {
+        ActiveTab::Sessions => summary_text(state),
+        ActiveTab::Crons => crons_summary_text(state),
+        ActiveTab::Profile => String::new(),
+    }
+}
+
+fn crons_summary_text(state: &ViewState) -> String {
+    let Some(snapshot) = state.crons.as_ref() else {
+        return String::new();
+    };
+    let total = snapshot.jobs.len();
+    let active = snapshot.active_count();
+    let mut text = if total == 1 {
+        format!("1 job · {active} active")
+    } else {
+        format!("{total} jobs · {active} active")
+    };
+    if state.crons_loading || state.crons_stale {
+        text.push_str(" · refreshing");
+    }
+    text
+}
+
 /// The header's count: running sessions, and whether a scan is due.
 fn refresh_title(state: &ViewState) -> &'static str {
     if state.refresh.running {
@@ -3540,9 +4681,13 @@ thread_local! {
     static QR_IMAGE_CACHE: RefCell<Option<(String, Retained<NSImage>)>> = const { RefCell::new(None) };
 }
 
-fn prune_favicon_image_cache(current: &HashMap<PathBuf, Arc<[u8]>>) {
-    let live: HashSet<(usize, usize)> = current
+fn prune_favicon_image_cache(
+    sessions: &HashMap<PathBuf, Arc<[u8]>>,
+    crons: &HashMap<PathBuf, Arc<[u8]>>,
+) {
+    let live: HashSet<(usize, usize)> = sessions
         .values()
+        .chain(crons.values())
         .map(|bytes| (Arc::as_ptr(bytes) as *const u8 as usize, bytes.len()))
         .collect();
     FAVICON_IMAGES.with(|cache| {
@@ -3588,6 +4733,194 @@ fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
             })
             .clone()
     })
+}
+
+fn status_bar_update_dot(mtm: MainThreadMarker, button: &NSView) -> Retained<NSView> {
+    let dot = NSBox::new(mtm);
+    dot.setBoxType(NSBoxType::Custom);
+    dot.setCornerRadius(3.0);
+    dot.setBorderWidth(1.0);
+    dot.setBorderColor(&NSColor::windowBackgroundColor());
+    dot.setFillColor(&NSColor::systemBlueColor());
+    dot.setTranslatesAutoresizingMaskIntoConstraints(false);
+    button.addSubview(&dot);
+    dot.trailingAnchor()
+        .constraintEqualToAnchor_constant(&button.trailingAnchor(), -2.0)
+        .setActive(true);
+    dot.topAnchor()
+        .constraintEqualToAnchor_constant(&button.topAnchor(), 2.0)
+        .setActive(true);
+    dot.widthAnchor().constraintEqualToConstant(6.0).setActive(true);
+    dot.heightAnchor().constraintEqualToConstant(6.0).setActive(true);
+    as_view(&dot)
+}
+
+fn lpm_brand_icon(mtm: MainThreadMarker) -> Retained<NSView> {
+    let outer = NSBox::new(mtm);
+    outer.setBoxType(NSBoxType::Custom);
+    outer.setCornerRadius(5.5);
+    outer.setBorderWidth(0.0);
+    outer.setFillColor(&NSColor::systemBlueColor());
+    outer.setContentViewMargins(NSSize::new(0.0, 0.0));
+    outer.setTranslatesAutoresizingMaskIntoConstraints(false);
+    outer.widthAnchor().constraintEqualToConstant(22.0).setActive(true);
+    outer.heightAnchor().constraintEqualToConstant(22.0).setActive(true);
+
+    let inner = NSBox::new(mtm);
+    inner.setBoxType(NSBoxType::Custom);
+    inner.setCornerRadius(2.0);
+    inner.setBorderWidth(2.0);
+    inner.setBorderColor(&NSColor::whiteColor());
+    inner.setFillColor(&NSColor::clearColor());
+    inner.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    let content = NSView::new(mtm);
+    content.addSubview(&inner);
+    inner
+        .centerXAnchor()
+        .constraintEqualToAnchor(&content.centerXAnchor())
+        .setActive(true);
+    inner
+        .centerYAnchor()
+        .constraintEqualToAnchor(&content.centerYAnchor())
+        .setActive(true);
+    inner.widthAnchor().constraintEqualToConstant(10.0).setActive(true);
+    inner.heightAnchor().constraintEqualToConstant(10.0).setActive(true);
+    outer.setContentView(Some(&content));
+    holds(&outer);
+    as_view(&outer)
+}
+
+fn cron_icon_tile(
+    mtm: MainThreadMarker,
+    project_name: &str,
+    is_global: bool,
+    favicon_bytes: Option<&Arc<[u8]>>,
+) -> Retained<NSView> {
+    let tile = NSBox::new(mtm);
+    tile.setBoxType(NSBoxType::Custom);
+    tile.setBorderWidth(0.0);
+    tile.setCornerRadius(7.0);
+    tile.setContentViewMargins(NSSize::new(0.0, 0.0));
+    tile.setTranslatesAutoresizingMaskIntoConstraints(false);
+    tile.setWantsLayer(true);
+    // SAFETY: `layer` is an optional CALayer on an NSView with `wantsLayer = true`.
+    unsafe {
+        let layer: Option<Retained<AnyObject>> = msg_send![&*tile, layer];
+        if let Some(layer) = layer {
+            let _: () = msg_send![&*layer, setCornerRadius: 7.0 as CGFloat];
+            let _: () = msg_send![&*layer, setMasksToBounds: true];
+        }
+    }
+    tile.widthAnchor()
+        .constraintEqualToConstant(PROJECT_ICON_SIZE)
+        .setActive(true);
+    tile.heightAnchor()
+        .constraintEqualToConstant(PROJECT_ICON_SIZE)
+        .setActive(true);
+    holds(&tile);
+
+    if let Some(image) = favicon_bytes.and_then(cached_favicon_image) {
+        tile.setFillColor(&NSColor::controlBackgroundColor());
+        let image_view = NSImageView::imageViewWithImage(&image, mtm);
+        image_view.setAccessibilityElement(false);
+        image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        image_view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let tile_content = NSView::new(mtm);
+        tile_content.addSubview(&image_view);
+        image_view
+            .leadingAnchor()
+            .constraintEqualToAnchor(&tile_content.leadingAnchor())
+            .setActive(true);
+        image_view
+            .trailingAnchor()
+            .constraintEqualToAnchor(&tile_content.trailingAnchor())
+            .setActive(true);
+        image_view
+            .topAnchor()
+            .constraintEqualToAnchor(&tile_content.topAnchor())
+            .setActive(true);
+        image_view
+            .bottomAnchor()
+            .constraintEqualToAnchor(&tile_content.bottomAnchor())
+            .setActive(true);
+        tile.setContentView(Some(&tile_content));
+    } else if is_global {
+        tile.setFillColor(&NSColor::quaternaryLabelColor());
+        let tile_content = NSView::new(mtm);
+        if let Some(sym) = symbol("clock", "Global cron") {
+            sym.setTemplate(true);
+            let iv = NSImageView::imageViewWithImage(&sym, mtm);
+            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            tile_content.addSubview(&iv);
+            iv.centerXAnchor()
+                .constraintEqualToAnchor(&tile_content.centerXAnchor())
+                .setActive(true);
+            iv.centerYAnchor()
+                .constraintEqualToAnchor(&tile_content.centerYAnchor())
+                .setActive(true);
+        }
+        tile.setContentView(Some(&tile_content));
+    } else {
+        let (initial, (r, g, b)) = project_monogram(project_name);
+        tile.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
+        let letter = NSTextField::labelWithString(&NSString::from_str(&initial.to_string()), mtm);
+        letter.setAccessibilityElement(false);
+        letter.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
+        letter.setTextColor(Some(&NSColor::whiteColor()));
+        letter.setAlignment(NSTextAlignment::Center);
+        letter.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let tile_content = NSView::new(mtm);
+        tile_content.addSubview(&letter);
+        letter
+            .centerXAnchor()
+            .constraintEqualToAnchor(&tile_content.centerXAnchor())
+            .setActive(true);
+        letter
+            .centerYAnchor()
+            .constraintEqualToAnchor(&tile_content.centerYAnchor())
+            .setActive(true);
+        tile.setContentView(Some(&tile_content));
+    }
+    as_view(&tile)
+}
+
+fn static_cron_badge(
+    mtm: MainThreadMarker,
+    text: &str,
+    symbol_name: Option<&str>,
+    fg: Retained<NSColor>,
+    bg: Retained<NSColor>,
+) -> Retained<NSView> {
+    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    field.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    field.setTextColor(Some(&fg));
+    holds(&field);
+
+    let inner = if let Some(sym_name) = symbol_name
+        && let Some(sym) = symbol(sym_name, text)
+    {
+        sym.setTemplate(true);
+        let iv = NSImageView::imageViewWithImage(&sym, mtm);
+        iv.setContentTintColor(Some(&fg));
+        iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+        iv.widthAnchor().constraintEqualToConstant(11.0).setActive(true);
+        iv.heightAnchor().constraintEqualToConstant(11.0).setActive(true);
+        horizontal(mtm, 3.0, &[&iv, &field])
+    } else {
+        horizontal(mtm, 0.0, &[&field])
+    };
+
+    let pill = NSBox::new(mtm);
+    pill.setBoxType(NSBoxType::Custom);
+    pill.setCornerRadius(5.0);
+    pill.setBorderWidth(0.0);
+    pill.setFillColor(&bg);
+    pill.setContentViewMargins(NSSize::new(5.0, 2.0));
+    pill.setContentView(Some(&inner));
+    holds(&pill);
+    as_view(&pill)
 }
 
 fn project_icon_tile(
