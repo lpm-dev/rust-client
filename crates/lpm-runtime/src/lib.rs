@@ -119,9 +119,16 @@ fn matching_locked_pin<'a>(
 /// Verify an already-selected managed runtime version against `locked_runtimes`.
 /// Used when a workspace member with its own local `lpm.lock` inherits a
 /// workspace root's managed runtime hint.
+///
+/// Mirrors [`matching_locked_pin`] semantics: when the lockfile pins the same
+/// version, its archive checksums and sidecar are verified fail-closed; when
+/// the lockfile pins a different version that still satisfies `selector_spec`,
+/// mismatch fails closed; stale lockfile pins that no longer satisfy
+/// `selector_spec` are ignored.
 pub fn verify_managed_runtime_against_lock(
     runtime: detect::RuntimeKind,
     version: &str,
+    selector_spec: Option<&str>,
     locked_runtimes: &std::collections::BTreeMap<detect::RuntimeKind, LockedRuntimePin>,
 ) -> Result<(), lpm_common::LpmError> {
     let Some(pin) = locked_runtimes.get(&runtime) else {
@@ -130,9 +137,14 @@ pub fn verify_managed_runtime_against_lock(
     let locked_ver = normalize_locked_runtime_version(runtime, &pin.version);
     let actual_ver = normalize_locked_runtime_version(runtime, version);
     if !locked_ver.is_empty() && locked_ver != actual_ver {
-        return Err(lpm_common::LpmError::Runtime(format!(
-            "lpm.lock pins {runtime}@{locked_ver}, but inherited runtime is {runtime}@{actual_ver}"
-        )));
+        if let Some(spec) = selector_spec
+            && find_matching_installed(runtime, spec, std::slice::from_ref(&locked_ver)).is_some()
+        {
+            return Err(lpm_common::LpmError::Runtime(format!(
+                "lpm.lock pins {runtime}@{locked_ver} (matching `{spec}`), but inherited runtime is {runtime}@{actual_ver} — run `lpm use {runtime}@{locked_ver}` or refresh lpm.lock"
+            )));
+        }
+        return Ok(());
     }
     verify_installed_runtime_against_lock(runtime, &actual_ver, Some(pin))
         .map_err(lpm_common::LpmError::Runtime)

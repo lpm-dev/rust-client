@@ -137,6 +137,32 @@ impl Lockfile {
                                     matched = true;
                                     break;
                                 }
+                                // Skip standard canonical `[importers."other"]` /
+                                // `[importers.other]` headers naming a different
+                                // importer so only non-canonical TOML spellings
+                                // trigger the full lockfile parse fallback.
+                                let is_canonical_other_importer = header
+                                    .strip_prefix("[importers.\"")
+                                    .and_then(|rest| rest.strip_suffix(']'))
+                                    .is_some_and(|rest| {
+                                        !rest.contains('\\')
+                                            && rest.split_once('"').is_some_and(|(_, tail)| {
+                                                tail.is_empty() || tail.starts_with('.')
+                                            })
+                                    })
+                                    || header
+                                        .strip_prefix("[importers.")
+                                        .and_then(|rest| rest.strip_suffix(']'))
+                                        .is_some_and(|rest| {
+                                            !rest.is_empty()
+                                                && rest.bytes().all(|b| {
+                                                    b.is_ascii_alphanumeric()
+                                                        || matches!(b, b'_' | b'-' | b'.')
+                                                })
+                                        });
+                                if is_canonical_other_importer {
+                                    continue;
+                                }
                                 let inner = header
                                     .strip_prefix('[')
                                     .and_then(|s| s.strip_suffix(']'))

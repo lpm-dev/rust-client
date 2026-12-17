@@ -1086,6 +1086,16 @@ async fn prepare_service_runtime_hints(
         } else {
             let selectors = lpm_runtime::detect::detect_runtime_versions(&service_dir)?;
             let hint = if selectors.is_empty() {
+                if service_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file() {
+                    let service_locked =
+                        super::run::load_locked_runtimes_for_project(&service_dir)?;
+                    super::run::verify_runtime_hint_against_locked(
+                        &service_dir,
+                        &[],
+                        root_hint,
+                        &service_locked,
+                    )?;
+                }
                 root_hint.clone()
             } else {
                 let locked_runtimes = super::run::load_locked_runtimes_for_project(&service_dir)?;

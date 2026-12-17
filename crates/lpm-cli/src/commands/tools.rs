@@ -488,7 +488,12 @@ async fn prepare_runner_runtime(
         if selected.is_empty() {
             if member_has_local_lock {
                 let member_locked = super::run::load_locked_runtimes_for_project(project_dir)?;
-                super::run::verify_runtime_hint_against_locked(root_hint, &member_locked)?;
+                super::run::verify_runtime_hint_against_locked(
+                    project_dir,
+                    &[],
+                    root_hint,
+                    &member_locked,
+                )?;
             }
             root_hint.clone()
         } else {

@@ -573,7 +573,12 @@ pub async fn run_workspace(
         } else {
             if member_has_local_lock {
                 let member_locked = super::load_locked_runtimes_for_project(member_dir)?;
-                super::verify_runtime_hint_against_locked(root_hint.as_ref(), &member_locked)?;
+                super::verify_runtime_hint_against_locked(
+                    member_dir,
+                    &[],
+                    root_hint.as_ref(),
+                    &member_locked,
+                )?;
             }
             validate_runtime_requirements_with_cache_and_root_constraints(
                 member_dir,

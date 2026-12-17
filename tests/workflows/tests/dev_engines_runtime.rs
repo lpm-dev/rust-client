@@ -866,9 +866,49 @@ fn dev_engines_runtime_empty_workspace_lockfile_does_not_override_member_local_r
         !member_c.status.success(),
         "workspace member without local lpm.lock must inherit workspace root [runtimes] checksums"
     );
-    // Also verify non-canonical importer headers (single quotes, spaces, `#`
-    // in member path, and parent `[importers]` table) still enforce workspace
-    // `[runtimes]` checksums even when a stale member-local `lpm.lock` exists.
+    assert!(
+        String::from_utf8_lossy(&member_c.stderr).contains(".lpm-archive.json"),
+        "expected missing sidecar diagnostic for unlisted member without local lockfile, got: {}",
+        String::from_utf8_lossy(&member_c.stderr)
+    );
+    // Also verify a member path containing `#` (`packages/c#`) and non-canonical
+    // importer headers (single quotes, spaces, and parent `[importers]` table)
+    // still enforce workspace `[runtimes]` checksums over an empty local lockfile.
+    ws.write_file(
+        "packages/c#/package.json",
+        r#"{
+            "name": "pkg-c-hash",
+            "version": "1.0.0",
+            "scripts": { "check": "echo should-not-run-c-hash" }
+        }"#,
+    );
+    ws.write_file("packages/c#/.nvmrc", "22\n");
+    ws.write_file(
+        "packages/c#/lpm.lock",
+        "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n",
+    );
+    ws.write_file(
+        "lpm.lock",
+        &format!(
+            "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[importers.\"packages/c#\"] # trailing comment [ignored]\n\n[runtimes.node]\nversion = \"{version}\"\n\n[runtimes.node.checksums]\n\"node-v{version}-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
+        ),
+    );
+    let member_c_hash = lpm(&ws)
+        .current_dir(ws.path().join("packages/c#"))
+        .env("LPM_HOME", lpm_home.path())
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run in member path containing #");
+    assert!(
+        !member_c_hash.status.success(),
+        "workspace lockfile with `[importers.\"packages/c#\"]` must enforce root checksums over empty member local lock"
+    );
+    assert!(
+        String::from_utf8_lossy(&member_c_hash.stderr).contains(".lpm-archive.json"),
+        "expected missing sidecar diagnostic for packages/c#, got: {}",
+        String::from_utf8_lossy(&member_c_hash.stderr)
+    );
+
     ws.write_file(
         "packages/a/lpm.lock",
         "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n",
@@ -935,6 +975,26 @@ fn dev_engines_runtime_empty_workspace_lockfile_does_not_override_member_local_r
         String::from_utf8_lossy(&inherited_member_lock.stderr).contains(".lpm-archive.json"),
         "expected missing sidecar diagnostic for inherited root runtime against member local lockfile, got: {}",
         String::from_utf8_lossy(&inherited_member_lock.stderr)
+    );
+
+    // Stale member-local runtime pin (pins Node 20.11.0 while root `.nvmrc` is
+    // 22) must be ignored consistently with `matching_locked_pin` on direct runs.
+    ws.write_file(
+        "packages/d/lpm.lock",
+        &format!(
+            "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"20.11.0\"\n\n[runtimes.node.checksums]\n\"node-v20.11.0-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
+        ),
+    );
+    let stale_member_lock = lpm(&ws)
+        .env("LPM_HOME", lpm_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "check", "--filter", "pkg-d"])
+        .output()
+        .expect("spawn lpm run --filter pkg-d with stale local pin");
+    assert!(
+        stale_member_lock.status.success(),
+        "stale member-local runtime pin that no longer satisfies root .nvmrc must not block workspace run: {}",
+        String::from_utf8_lossy(&stale_member_lock.stderr)
     );
 }
 
@@ -1014,14 +1074,24 @@ fn dev_engines_runtime_workspace_root_pin_preserved_when_member_download_selecto
     );
 
     // When the root pin is NOT installed locally and system PATH holds an
-    // older Node that satisfies the member's `onFail: "download"` constraint,
-    // the member must NOT drop its download selector (which would silently
-    // skip installing the root's pinned Node 22 and execute system Node 20).
+    // older Node 20.11.0:
+    // 1. If the member's `devEngines.runtime` array is satisfied by system
+    //    Node 20 (`>=20.0.0`), the redundant `devEngines` download selector is
+    //    dropped while preserving the root `.nvmrc` ("22") warning (not a
+    //    misleading `devEngines` failure).
+    // 2. If the member requires `>=22.0.0` (NOT satisfied by system Node 20),
+    //    the download selector is kept and fails closed under
+    //    `LPM_NO_AUTO_INSTALL=1`.
     let empty_lpm_home = tempfile::tempdir().unwrap();
     let fake_bin = tempfile::tempdir().unwrap();
     let sys_node = fake_bin.path().join("node");
     std::fs::write(&sys_node, "#!/bin/sh\necho v20.11.0\n").unwrap();
     std::fs::set_permissions(&sys_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let test_path = format!(
+        "{}:{}",
+        fake_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     ws.write_file(
         "packages/a/package.json",
         r#"{
@@ -1036,25 +1106,127 @@ fn dev_engines_runtime_workspace_root_pin_preserved_when_member_download_selecto
             }
         }"#,
     );
-    let cold_direct = lpm(&ws)
+    let cold_satisfied = lpm(&ws)
         .current_dir(ws.path().join("packages/a"))
         .env("LPM_HOME", empty_lpm_home.path())
         .env("LPM_NO_AUTO_INSTALL", "1")
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                fake_bin.path().display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
+        .env("PATH", &test_path)
         .args(["run", "check"])
         .output()
-        .expect("spawn direct member lpm run with uninstalled root pin");
+        .expect("spawn direct member lpm run with satisfied >=20 and uninstalled root pin");
     assert!(
-        !cold_direct.status.success(),
-        "uninstalled root .nvmrc pin must not be masked by an older system Node on PATH; stdout={} stderr={}",
-        String::from_utf8_lossy(&cold_direct.stdout),
-        String::from_utf8_lossy(&cold_direct.stderr)
+        cold_satisfied.status.success(),
+        "when system Node 20 satisfies >=20.0.0, dropping redundant devEngines download selector must warn on .nvmrc and succeed: {}",
+        String::from_utf8_lossy(&cold_satisfied.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&cold_satisfied.stderr).contains(".nvmrc"),
+        "expected inherited .nvmrc warning when root pin is not installed, got: {}",
+        String::from_utf8_lossy(&cold_satisfied.stderr)
+    );
+
+    ws.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=22.0.0", "onFail": "download" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "error" }
+                ]
+            }
+        }"#,
+    );
+    let cold_unsatisfied = lpm(&ws)
+        .current_dir(ws.path().join("packages/a"))
+        .env("LPM_HOME", empty_lpm_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .env("PATH", &test_path)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn direct member lpm run with unsatisfied >=22 and uninstalled root pin");
+    assert!(
+        !cold_unsatisfied.status.success(),
+        "when system Node 20 does NOT satisfy >=22.0.0, devEngines download selector must remain active and fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&cold_unsatisfied.stdout),
+        String::from_utf8_lossy(&cold_unsatisfied.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_engines_runtime_workspace_member_override_succeeds_when_root_lockfile_pins_different_version()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lpm_home = tempfile::tempdir().unwrap();
+    let root_ver = "22.14.0";
+    let member_ver = "20.11.0";
+    let root_sha = "a".repeat(64);
+    for (ver, sha) in [(root_ver, Some(root_sha.as_str())), (member_ver, None)] {
+        let ver_dir = lpm_home.path().join("runtimes/node").join(ver);
+        let bin_dir = ver_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let node_bin = bin_dir.join("node");
+        std::fs::write(&node_bin, format!("#!/bin/sh\necho v{ver}\n")).unwrap();
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(sha) = sha {
+            let archive_name = format!("node-v{ver}-darwin-arm64.tar.gz");
+            std::fs::write(
+                ver_dir.join(".lpm-archive.json"),
+                format!("{{\"filename\":\"{archive_name}\",\"sha256\":\"{sha}\"}}"),
+            )
+            .unwrap();
+        }
+    }
+
+    let ws = TempProject::empty(
+        r#"{
+            "name": "ws-member-override",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    ws.write_file(".nvmrc", "22\n");
+    ws.write_file(
+        "lpm.lock",
+        &format!(
+            "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{root_ver}\"\n\n[runtimes.node.checksums]\n\"node-v{root_ver}-darwin-arm64.tar.gz\" = \"sha256-{root_sha}\"\n"
+        ),
+    );
+    ws.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" }
+        }"#,
+    );
+    ws.write_file("packages/a/.nvmrc", "20\n");
+
+    for args in [
+        vec!["run", "check", "--all"],
+        vec!["run", "check", "--filter", "pkg-a"],
+    ] {
+        let out = lpm(&ws)
+            .env("LPM_HOME", lpm_home.path())
+            .env("LPM_NO_AUTO_INSTALL", "1")
+            .args(&args)
+            .output()
+            .expect("spawn workspace member override run");
+        assert!(
+            out.status.success(),
+            "`lpm {}` must allow member `.nvmrc` override when root lpm.lock pins a different version: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("v20.11.0"),
+            "expected member override v20.11.0 for `lpm {}`, got: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }
