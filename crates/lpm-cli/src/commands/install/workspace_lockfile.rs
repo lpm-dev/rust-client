@@ -2220,6 +2220,37 @@ pub(super) fn with_existing_projection_packages<R>(
     Some(inspect(&lockfile, &packages))
 }
 
+/// Inspect all previously locked packages across the active workspace union (or
+/// standalone lockfile) without materializing a per-importer projection.
+pub(super) fn with_existing_workspace_packages<R>(
+    fallback_path: &Path,
+    inspect: impl FnOnce(&[&lpm_lockfile::LockedPackage]) -> R,
+) -> Option<R> {
+    let mut inspect = Some(inspect);
+    if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
+        let existing = target.coordinator.existing.as_ref()?;
+        let lockfile = existing.as_lockfile();
+        let inspect = inspect.take().expect("inspect closure available");
+        let packages: Vec<&lpm_lockfile::LockedPackage> = if !lockfile.workspace_packages.is_empty()
+        {
+            lockfile.workspace_packages.values().collect()
+        } else {
+            lockfile.packages.iter().collect()
+        };
+        Some(inspect(&packages))
+    }) {
+        return result;
+    }
+    let inspect = inspect.take().expect("inspect closure available");
+    let lockfile = lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?;
+    let packages: Vec<&lpm_lockfile::LockedPackage> = if !lockfile.workspace_packages.is_empty() {
+        lockfile.workspace_packages.values().collect()
+    } else {
+        lockfile.packages.iter().collect()
+    };
+    Some(inspect(&packages))
+}
+
 pub(super) fn stage(lockfile: &lpm_lockfile::Lockfile) -> bool {
     ACTIVE_TARGET
         .try_with(|target| {

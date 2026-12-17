@@ -957,6 +957,9 @@ pub(super) fn persist_lockfile_without_linking(
         .as_deref()
         == Some(lockfile)
     {
+        lpm_lockfile::remove_obsolete_binary_lockfile(lockfile_path).map_err(|e| {
+            LpmError::Lockfile(format!("failed to remove obsolete binary lockfile: {e}"))
+        })?;
         return Ok(false);
     }
     let _ = write_lockfile_and_measure(lockfile, lockfile_path, "write")?;

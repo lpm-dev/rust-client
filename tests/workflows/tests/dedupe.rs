@@ -1018,6 +1018,102 @@ async fn dedupe_workspace_lockfile_only_preserves_locked_sha512_integrity() {
 }
 
 #[tokio::test]
+async fn dedupe_workspace_lockfile_only_preserves_cross_importer_sha512_on_collapse() {
+    let mock = MockRegistry::start().await;
+    let t1 = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "ws-shasum", "version": "1.0.0" }),
+        &[],
+    );
+    let t2 = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "ws-shasum", "version": "1.1.0" }),
+        &[],
+    );
+    let mut v1_doc = mock.package_metadata("ws-shasum", "1.0.0", &t1)["versions"]["1.0.0"].clone();
+    let mut v2_doc = mock.package_metadata("ws-shasum", "1.1.0", &t2)["versions"]["1.1.0"].clone();
+    v1_doc["dist"].as_object_mut().unwrap().remove("integrity");
+    v2_doc["dist"].as_object_mut().unwrap().remove("integrity");
+    for (ver, bytes) in [("1.0.0", t1), ("1.1.0", t2)] {
+        Mock::given(method("GET"))
+            .and(path(MockRegistry::tarball_path("ws-shasum", ver)))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(bytes)
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(mock.server())
+            .await;
+    }
+    let metadata = serde_json::json!({
+        "name": "ws-shasum",
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": { "1.0.0": v1_doc, "1.1.0": v2_doc },
+        "time": {
+            "1.0.0": "2024-01-01T00:00:00.000Z",
+            "1.1.0": "2025-01-01T00:00:00.000Z",
+        },
+    });
+    mock.with_npm_package_documents(
+        &metadata,
+        "2025-01-01T00:00:00.000Z",
+        PackumentRanges::Ignored,
+    )
+    .await;
+
+    let project =
+        TempProject::empty(r#"{"name":"ws-cross-sri","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"ws-shasum":"=1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"ws-shasum":"^1.1.0"}}"#,
+    );
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial workspace install");
+    assert_ok(&install, "initial workspace install");
+
+    let locked_v2_sri = read_lockfile(&project)
+        .workspace_packages
+        .values()
+        .find(|p| p.name == "ws-shasum" && p.version == "1.1.0")
+        .and_then(|p| p.integrity.clone())
+        .expect("workspace install must record sha512 integrity for 1.1.0");
+    assert!(locked_v2_sri.starts_with("sha512-"));
+
+    // Relax member A so dedupe collapses A from 1.0.0 onto B's 1.1.0.
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"ws-shasum":"^1.0.0"}}"#,
+    );
+    let lock_only = lpm_with_registry(&project, &mock.url())
+        .args(["dedupe", "--lockfile-only", "--json"])
+        .output()
+        .expect("workspace dedupe --lockfile-only collapse");
+    assert_ok(&lock_only, "workspace dedupe --lockfile-only collapse");
+
+    let after = read_lockfile(&project);
+    let shasum_rows: Vec<_> = after
+        .workspace_packages
+        .values()
+        .filter(|p| p.name == "ws-shasum")
+        .collect();
+    assert_eq!(
+        shasum_rows.len(),
+        1,
+        "cross-importer collapse must emit a single workspace_packages row, not a sha1+sha512 duplicate"
+    );
+    assert_eq!(shasum_rows[0].version, "1.1.0");
+    assert_eq!(
+        shasum_rows[0].integrity.as_deref(),
+        Some(locked_v2_sri.as_str()),
+        "member A collapsing onto member B's version must preserve B's sha512 integrity"
+    );
+}
+
+#[tokio::test]
 async fn dedupe_scripted_workspace_check_and_lockfile_only_succeed_without_deadlock() {
     let mock = MockRegistry::start().await;
     mount_npm_package(

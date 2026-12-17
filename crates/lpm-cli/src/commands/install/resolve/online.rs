@@ -1837,16 +1837,24 @@ fn pin_unchanged_locked_roots_in_projection(
                         refspec.as_deref(),
                     ) {
                         Some(source.to_string())
-                    } else {
+                    } else if !url.starts_with("git+https://github.com/") {
                         let (locked_url, commit) = source.rsplit_once('#')?;
+                        let explicit_sha_matches = refspec.as_deref().is_none_or(|r| {
+                            r.len() != 40
+                                || !r.bytes().all(|b| b.is_ascii_hexdigit())
+                                || commit.eq_ignore_ascii_case(r)
+                        });
                         if locked_url == url
                             && commit.len() == 40
                             && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                            && explicit_sha_matches
                         {
                             Some(format!("{locked_url}#{commit}"))
                         } else {
                             None
                         }
+                    } else {
+                        None
                     }
                 })
             }
@@ -2142,6 +2150,28 @@ mod tests {
             pinned.get("range-dep").map(String::as_str),
             Some("^1.0.0"),
             "normal semver ranges must stay unpinned so dedupe can collapse them"
+        );
+
+        // An explicit GitHub commit SHA that differs from the stale lockfile must NOT be overridden.
+        let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
+        let mut stale_prior = prior.clone();
+        stale_prior
+            .importers
+            .get_mut(".")
+            .unwrap()
+            .dependencies
+            .insert(
+                "gh-dep".to_string(),
+                format!("git+https://github.com/acme/widget.git#{other_sha}"),
+            );
+        let stale_deps = HashMap::from_iter([(
+            "gh-dep".to_string(),
+            format!("git+https://github.com/acme/widget.git#{other_sha}"),
+        )]);
+        assert!(
+            pin_unchanged_locked_roots_in_projection(&stale_prior, &packages, &stale_deps)
+                .is_none(),
+            "stale lockfile commit must not override a mismatched explicit GitHub SHA"
         );
     }
 }

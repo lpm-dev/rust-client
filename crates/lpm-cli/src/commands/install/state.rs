@@ -1342,12 +1342,16 @@ pub(super) fn materialize_empty_install_artifacts(
     lockfile
         .importers
         .insert(".".to_string(), current_importer_snapshot.clone());
-    let wrote_lockfile = if workspace_lockfile::stage(&lockfile)
-        || lpm_lockfile::Lockfile::read_shared(&lockfile_path)
-            .ok()
-            .as_deref()
-            == Some(&lockfile)
+    let wrote_lockfile = if workspace_lockfile::stage(&lockfile) {
+        false
+    } else if lpm_lockfile::Lockfile::read_shared(&lockfile_path)
+        .ok()
+        .as_deref()
+        == Some(&lockfile)
     {
+        lpm_lockfile::remove_obsolete_binary_lockfile(&lockfile_path).map_err(|e| {
+            LpmError::Lockfile(format!("failed to remove obsolete binary lockfile: {e}"))
+        })?;
         false
     } else {
         lockfile

@@ -2557,10 +2557,8 @@ async fn run_with_options_under_store_lock(
                     .collect();
             // Sort deterministically ascending so the highest patched version
             // per package is moved to index 0 last and wins priority.
-            importer_patches.sort_by(|a, b| {
-                a.0.to_string()
-                    .cmp(&b.0.to_string())
-                    .then_with(|| a.1.cmp(&b.1))
+            importer_patches.sort_by_cached_key(|(canonical, version)| {
+                (canonical.to_string(), version.clone())
             });
             if let Some(reordered) = preferred_versions.with_prioritized_versions(&importer_patches)
             {
@@ -3243,55 +3241,50 @@ async fn run_with_options_under_store_lock(
             }
         }
         let mut lockfile_pkgs = packages_for_lockfile.unwrap_or(packages);
-        workspace_lockfile::with_existing_projection_packages(
-            &lockfile_path,
-            |_prior_meta, prior_packages| {
-                let mut prior_index: HashMap<
-                    (&str, &str, Option<&str>),
-                    &lpm_lockfile::LockedPackage,
-                > = HashMap::with_capacity(prior_packages.len());
-                for existing in prior_packages {
-                    prior_index
-                        .entry((
-                            existing.name.as_str(),
-                            existing.version.as_str(),
-                            existing.source.as_deref(),
-                        ))
-                        .and_modify(|current| {
-                            if let Some(candidate_sri) = existing.integrity.as_deref()
-                                && locked_integrity::sri_is_strictly_stronger(
-                                    candidate_sri,
-                                    current.integrity.as_deref(),
-                                )
-                            {
-                                *current = existing;
-                            }
-                        })
-                        .or_insert(existing);
-                }
-                for pkg in &mut lockfile_pkgs {
-                    if let Some(locked) = prior_index.get(&(
-                        pkg.name.as_str(),
-                        pkg.version.as_str(),
-                        Some(pkg.source.as_str()),
-                    )) {
-                        if let Some(locked_sri) = locked.integrity.as_deref()
+        workspace_lockfile::with_existing_workspace_packages(&lockfile_path, |prior_packages| {
+            let mut prior_index: HashMap<(&str, &str, Option<&str>), &lpm_lockfile::LockedPackage> =
+                HashMap::with_capacity(prior_packages.len());
+            for existing in prior_packages {
+                prior_index
+                    .entry((
+                        existing.name.as_str(),
+                        existing.version.as_str(),
+                        existing.source.as_deref(),
+                    ))
+                    .and_modify(|current| {
+                        if let Some(candidate_sri) = existing.integrity.as_deref()
                             && locked_integrity::sri_is_strictly_stronger(
-                                locked_sri,
-                                pkg.integrity.as_deref(),
+                                candidate_sri,
+                                current.integrity.as_deref(),
                             )
                         {
-                            pkg.integrity = Some(locked_sri.to_string());
+                            *current = existing;
                         }
-                        if pkg.tarball_url.is_none()
-                            && let Some(resolved_url) = locked.tarball.as_deref()
-                        {
-                            pkg.tarball_url = Some(resolved_url.to_string());
-                        }
+                    })
+                    .or_insert(existing);
+            }
+            for pkg in &mut lockfile_pkgs {
+                if let Some(locked) = prior_index.get(&(
+                    pkg.name.as_str(),
+                    pkg.version.as_str(),
+                    Some(pkg.source.as_str()),
+                )) {
+                    if let Some(locked_sri) = locked.integrity.as_deref()
+                        && locked_integrity::sri_is_strictly_stronger(
+                            locked_sri,
+                            pkg.integrity.as_deref(),
+                        )
+                    {
+                        pkg.integrity = Some(locked_sri.to_string());
+                    }
+                    if pkg.tarball_url.is_none()
+                        && let Some(resolved_url) = locked.tarball.as_deref()
+                    {
+                        pkg.tarball_url = Some(resolved_url.to_string());
                     }
                 }
-            },
-        );
+            }
+        });
         if let Some(locked_integrities) = expectations.locked_integrities.as_deref() {
             for pkg in &mut lockfile_pkgs {
                 if let Some(held) = locked_integrities.held_integrity(pkg)? {

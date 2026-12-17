@@ -3094,7 +3094,7 @@ fn worker_streaming_batch_enabled() -> bool {
 }
 
 fn adjust_worker_specs_for_preferred_versions(
-    specs: &mut [(String, String)],
+    specs: &mut Vec<(String, String)>,
     policy: &ResolverPolicy,
 ) {
     if !policy.has_preferred_versions() {
@@ -3120,6 +3120,8 @@ fn adjust_worker_specs_for_preferred_versions(
             *range = version.to_string();
         }
     }
+    let mut seen = AHashSet::with_capacity(specs.len());
+    specs.retain(|spec| seen.insert(spec.clone()));
 }
 
 fn worker_package_specs_from_root_deps(
@@ -4146,6 +4148,11 @@ pub(super) async fn resolve_fused_pass(
                     && preferred_locked_edge
                     && !preferred_locked_covered
                     && edge.range.exact_version().is_none();
+                let exact_missing_in_partial = !info_arc.versions_complete
+                    && edge
+                        .range
+                        .exact_version_ref()
+                        .is_some_and(|version| !info_arc.contains_version(version));
                 let preferred_covers_range = !overrides_match
                     && !preferred_locked_edge
                     && exact_metadata_fast_path_eligible(
@@ -4165,7 +4172,7 @@ pub(super) async fn resolve_fused_pass(
                     let exact_version = edge
                         .range
                         .exact_version()
-                        .filter(|_| !override_needs_history)
+                        .filter(|_| !override_needs_history && !exact_missing_in_partial)
                         .map(|version| version.to_string());
                     let request = MetadataFetchKey::for_request(
                         canonical.clone(),
@@ -4196,6 +4203,7 @@ pub(super) async fn resolve_fused_pass(
                             if range_aware_worker_batch
                                 && !override_needs_history
                                 && !preferred_locked_needs_history
+                                && !exact_missing_in_partial
                                 && !worker_batch_disabled.load(Ordering::Relaxed)
                                 && matches!(
                                     route_table.route_for_package(name),
