@@ -2722,3 +2722,423 @@ async fn finalize_isolates_two_injected_members_and_accepts_valid_file_parent_an
         String::from_utf8_lossy(&peer_out.stderr)
     );
 }
+
+#[tokio::test]
+async fn injected_members_split_path_overrides_preserve_file_co_consumers_and_replay_exact_locked_aliases()
+ {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    // 1. Frozen replay preserves exact locked alias versions on an injected member even with no overrides.
+    let alias_ws = TempProject::empty(
+        r#"{
+            "name": "injected-alias-replay",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true }
+            }
+        }"#,
+    );
+    alias_ws.write_file(
+        "packages/member-a/package.json",
+        r#"{
+            "name": "member-a",
+            "version": "1.0.0",
+            "dependencies": {
+                "old": "npm:child@^1.0.0",
+                "new": "npm:child@^2.0.0"
+            }
+        }"#,
+    );
+    let cold_alias = lpm_with_registry(&alias_ws, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("cold install injected aliases");
+    assert!(
+        cold_alias.status.success(),
+        "cold alias install failed:\n{}",
+        String::from_utf8_lossy(&cold_alias.stderr)
+    );
+    std::fs::remove_dir_all(alias_ws.path().join("node_modules")).expect("rm node_modules");
+    let frozen_alias = lpm_with_registry(&alias_ws, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("frozen replay injected aliases");
+    assert!(
+        frozen_alias.status.success(),
+        "frozen alias replay failed:\n{}",
+        String::from_utf8_lossy(&frozen_alias.stderr)
+    );
+    let member_a_dir =
+        std::fs::canonicalize(alias_ws.path().join("node_modules/member-a")).expect("member-a");
+    let old_pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(member_a_dir.parent().unwrap().join("old/package.json"))
+            .expect("read old/package.json"),
+    )
+    .expect("parse old/package.json");
+    let new_pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(member_a_dir.parent().unwrap().join("new/package.json"))
+            .expect("read new/package.json"),
+    )
+    .expect("parse new/package.json");
+    assert_eq!(old_pkg["version"], "1.0.0");
+    assert_eq!(
+        new_pkg["version"], "2.0.0",
+        "frozen replay must preserve exact locked alias version for `new`"
+    );
+
+    // 2. Two injected members sharing `child`: `member-a>child: "2.0.0"` must not leak onto `member-b`,
+    //    and frozen replay must preserve both versions.
+    let split_ws = TempProject::empty(
+        r#"{
+            "name": "injected-split-pin",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*",
+                "member-b": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true },
+                "member-b": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "member-a>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    split_ws.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    split_ws.write_file(
+        "packages/member-b/package.json",
+        r#"{ "name": "member-b", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let split_cold = lpm_with_registry(&split_ws, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("cold install split injected members");
+    assert!(
+        split_cold.status.success(),
+        "cold split injected install failed:\n{}",
+        String::from_utf8_lossy(&split_cold.stderr)
+    );
+    let check_split_versions = |root: &std::path::Path| {
+        let ma = std::fs::canonicalize(root.join("node_modules/member-a")).expect("member-a");
+        let mb = std::fs::canonicalize(root.join("node_modules/member-b")).expect("member-b");
+        let ma_child: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(ma.parent().unwrap().join("child/package.json"))
+                .expect("read member-a child"),
+        )
+        .expect("parse member-a child");
+        let mb_child: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mb.parent().unwrap().join("child/package.json"))
+                .expect("read member-b child"),
+        )
+        .expect("parse member-b child");
+        assert_eq!(ma_child["version"], "2.0.0");
+        assert_eq!(
+            mb_child["version"], "1.0.0",
+            "member-a>child override must not leak onto member-b"
+        );
+    };
+    check_split_versions(split_ws.path());
+    std::fs::remove_dir_all(split_ws.path().join("node_modules")).expect("rm node_modules");
+    let split_frozen = lpm_with_registry(&split_ws, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("frozen replay split injected members");
+    assert!(
+        split_frozen.status.success(),
+        "frozen split injected replay failed:\n{}",
+        String::from_utf8_lossy(&split_frozen.stderr)
+    );
+    check_split_versions(split_ws.path());
+
+    // 3. Two injected members sharing `child` with ranged removal `member-a>child@1: "-"` removes only member-a's copy.
+    let ranged_ws = TempProject::empty(
+        r#"{
+            "name": "injected-split-ranged-remove",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*",
+                "member-b": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true },
+                "member-b": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "member-a>child@1": "-"
+                }
+            }
+        }"#,
+    );
+    ranged_ws.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    ranged_ws.write_file(
+        "packages/member-b/package.json",
+        r#"{ "name": "member-b", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let ranged_out = lpm_with_registry(&ranged_ws, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install ranged removal on two injected members");
+    assert!(
+        ranged_out.status.success(),
+        "ranged removal on two injected members failed:\n{}",
+        String::from_utf8_lossy(&ranged_out.stderr)
+    );
+    let r_ma = std::fs::canonicalize(ranged_ws.path().join("node_modules/member-a")).expect("ma");
+    let r_mb = std::fs::canonicalize(ranged_ws.path().join("node_modules/member-b")).expect("mb");
+    assert!(
+        !r_ma.parent().unwrap().join("child").exists(),
+        "member-a>child@1 removal must drop member-a's child"
+    );
+    assert!(
+        r_mb.parent().unwrap().join("child/package.json").exists(),
+        "member-b must retain its child@1.0.0"
+    );
+
+    // 4. Injected `member-a` + `file:./local-a` sharing `child` with `member-a>child: "-"`
+    //    must keep `local-a`'s `child@1.0.0`, and `--offline` replay must keep `member-a` without `child`.
+    let mixed_ws = TempProject::empty(
+        r#"{
+            "name": "injected-plus-file-remove",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*",
+                "local-a": "file:./local-a"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "member-a>child": "-"
+                }
+            }
+        }"#,
+    );
+    mixed_ws.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    mixed_ws.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let mixed_cold = lpm_with_registry(&mixed_ws, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("cold install injected + file");
+    assert!(
+        mixed_cold.status.success(),
+        "cold mixed install failed:\n{}",
+        String::from_utf8_lossy(&mixed_cold.stderr)
+    );
+    let check_mixed = |root: &std::path::Path| {
+        let ma = std::fs::canonicalize(root.join("node_modules/member-a")).expect("member-a");
+        let la = std::fs::canonicalize(root.join("node_modules/local-a")).expect("local-a");
+        assert!(
+            !ma.parent().unwrap().join("child").exists(),
+            "member-a must not have removed child"
+        );
+        assert!(
+            la.parent().unwrap().join("child/package.json").exists(),
+            "local-a must retain child@1.0.0"
+        );
+    };
+    check_mixed(mixed_ws.path());
+    std::fs::remove_dir_all(mixed_ws.path().join("node_modules")).expect("rm node_modules");
+    let mixed_offline = lpm_with_registry(&mixed_ws, &mock.url())
+        .args([
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("offline replay injected + file");
+    assert!(
+        mixed_offline.status.success(),
+        "offline replay mixed failed:\n{}",
+        String::from_utf8_lossy(&mixed_offline.stderr)
+    );
+    check_mixed(mixed_ws.path());
+}
+
+#[tokio::test]
+async fn ranged_path_removal_with_peer_co_consumer_and_shared_finalize_validation_work() {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "anchor", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    // 1. Matching leaf-ranged removal (`local-dep>child@2: "-"`) with a peer co-consumer
+    //    must remove `child` from `local-dep` while keeping `child@2.0.0` for `local-peer`.
+    let peer_match = TempProject::empty(
+        r#"{
+            "name": "peer-matching-ranged-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-dep": "file:./local-dep",
+                "local-peer": "file:./local-peer"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-dep>child@2": "-"
+                }
+            }
+        }"#,
+    );
+    peer_match.write_file(
+        "local-dep/package.json",
+        r#"{ "name": "local-dep", "version": "1.0.0", "dependencies": { "child": "*" } }"#,
+    );
+    peer_match.write_file(
+        "local-peer/package.json",
+        r#"{ "name": "local-peer", "version": "1.0.0", "peerDependencies": { "child": "*" } }"#,
+    );
+    let peer_match_out = lpm_with_registry(&peer_match, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install matching ranged removal with peer");
+    assert!(
+        peer_match_out.status.success(),
+        "matching ranged removal with peer failed:\n{}",
+        String::from_utf8_lossy(&peer_match_out.stderr)
+    );
+    let ld =
+        std::fs::canonicalize(peer_match.path().join("node_modules/local-dep")).expect("local-dep");
+    let lp = std::fs::canonicalize(peer_match.path().join("node_modules/local-peer"))
+        .expect("local-peer");
+    assert!(
+        !ld.parent().unwrap().join("child").exists(),
+        "local-dep>child@2 removal must remove child from local-dep"
+    );
+    assert!(
+        lp.parent().unwrap().join("child/package.json").exists(),
+        "local-peer must retain child@2.0.0"
+    );
+
+    // 2. Mixed injected member + file: parent sharing `child@^1.0.0` under `{ child@1: "2.0.0", child: "$anchor" }`
+    //    must succeed on `lpm install anchor -w`.
+    let mixed_finalize = TempProject::empty(
+        r#"{
+            "name": "mixed-injected-file-finalize",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*",
+                "local-a": "file:./local-a"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    mixed_finalize.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    mixed_finalize.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let mixed_finalize_out = lpm_with_registry(&mixed_finalize, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "-w",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor -w with mixed injected + file");
+    assert!(
+        mixed_finalize_out.status.success(),
+        "mixed injected + file finalize must succeed:\n{}",
+        String::from_utf8_lossy(&mixed_finalize_out.stderr)
+    );
+
+    // 3. Direct root + file: parent sharing `child@^1.0.0` under `{ child@1: "2.0.0", child: "$anchor" }`
+    //    must succeed on `lpm install anchor`.
+    let root_file_finalize = TempProject::empty(
+        r#"{
+            "name": "root-plus-file-finalize",
+            "version": "1.0.0",
+            "dependencies": {
+                "child": "^1.0.0",
+                "local-a": "file:./local-a"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    root_file_finalize.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let root_file_out = lpm_with_registry(&root_file_finalize, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor with root + file");
+    assert!(
+        root_file_out.status.success(),
+        "root + file finalize must succeed:\n{}",
+        String::from_utf8_lossy(&root_file_out.stderr)
+    );
+}

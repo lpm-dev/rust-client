@@ -3167,7 +3167,6 @@ fn override_target_satisfies(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn validate_installed_packages_against_finalized_overrides(
     client: &lpm_registry::RegistryClient,
     route_table: &lpm_registry::RouteTable,
@@ -3181,7 +3180,7 @@ async fn validate_installed_packages_against_finalized_overrides(
         .entries()
         .map(|entry| ((entry.source, entry.raw_key.as_str()), entry.target.raw()))
         .collect();
-    type ParentEdge<'a> = (&'a str, Option<lpm_resolver::NpmVersion>);
+    type ParentEdge<'a> = (&'a str, Option<lpm_resolver::NpmVersion>, bool);
     let mut parents_by_instance: HashMap<lpm_common::PackageInstanceId, Vec<ParentEdge<'_>>> =
         HashMap::new();
     let mut parents_by_name_ver: HashMap<(&str, &str), Vec<ParentEdge<'_>>> = HashMap::new();
@@ -3194,7 +3193,18 @@ async fn validate_installed_packages_against_finalized_overrides(
     }
     for candidate_parent in packages {
         let parent_ver = lpm_resolver::NpmVersion::parse(&candidate_parent.version).ok();
-        let parent_info = (candidate_parent.name.as_str(), parent_ver);
+        let parent_is_source_backed = matches!(
+            candidate_parent.source_kind(),
+            Ok(lpm_lockfile::Source::Directory { .. }
+                | lpm_lockfile::Source::Link { .. }
+                | lpm_lockfile::Source::Git { .. }
+                | lpm_lockfile::Source::Tarball { .. })
+        );
+        let parent_info = (
+            candidate_parent.name.as_str(),
+            parent_ver,
+            parent_is_source_backed,
+        );
         for &target_id in candidate_parent
             .dependency_targets
             .values()
@@ -3249,28 +3259,29 @@ async fn validate_installed_packages_against_finalized_overrides(
             continue;
         };
 
-        let mut edges: Vec<(Option<&str>, Option<lpm_resolver::NpmVersion>)> = Vec::new();
+        let mut edges: Vec<(Option<&str>, Option<lpm_resolver::NpmVersion>, bool)> = Vec::new();
         if let Some(id) = pkg.instance_id {
             if let Some(parents) = parents_by_instance.get(&id) {
-                for (name, ver) in parents {
-                    edges.push((Some(*name), ver.clone()));
+                for (name, ver, is_source_backed) in parents {
+                    edges.push((Some(*name), ver.clone(), *is_source_backed));
                 }
             }
         } else if let Some(parents) =
             parents_by_name_ver.get(&(pkg.name.as_str(), pkg.version.as_str()))
         {
-            for (name, ver) in parents {
-                edges.push((Some(*name), ver.clone()));
+            for (name, ver, is_source_backed) in parents {
+                edges.push((Some(*name), ver.clone(), *is_source_backed));
             }
         }
-        if (pkg.is_direct && root_manifest_declares(pkg)) || edges.is_empty() {
-            edges.push((None, None));
+        let is_declared_direct_root = pkg.is_direct && root_manifest_declares(pkg);
+        if is_declared_direct_root || edges.is_empty() {
+            edges.push((None, None, false));
         }
 
         let is_registry_pkg =
             matches!(pkg.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }));
 
-        for (parent_name, parent_ver) in edges {
+        for (parent_name, parent_ver, parent_is_source_backed) in edges {
             let parent_ver_norm = parent_ver.as_ref().map(ToString::to_string);
             let mut natural_candidates: Vec<lpm_resolver::NpmVersion> = applied_overrides
                 .iter()
@@ -3278,8 +3289,7 @@ async fn validate_installed_packages_against_finalized_overrides(
                     hit.package == pkg.name
                         && hit.to_version == pkg.version
                         && hit.via_parent.as_deref() == parent_name
-                        && (parent_ver_norm.is_none()
-                            || hit.via_parent_versions.is_empty()
+                        && (hit.via_parent_versions.is_empty()
                             || parent_ver_norm.as_deref().is_some_and(|norm| {
                                 hit.via_parent_versions.iter().any(|v| v == norm)
                             }))
@@ -3287,6 +3297,19 @@ async fn validate_installed_packages_against_finalized_overrides(
                 .filter_map(|hit| hit.from_version.as_deref())
                 .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
                 .collect();
+            if natural_candidates.is_empty() && parent_is_source_backed && is_declared_direct_root {
+                natural_candidates.extend(
+                    applied_overrides
+                        .iter()
+                        .filter(|hit| {
+                            hit.package == pkg.name
+                                && hit.to_version == pkg.version
+                                && hit.via_parent.is_none()
+                        })
+                        .filter_map(|hit| hit.from_version.as_deref())
+                        .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok()),
+                );
+            }
             if natural_candidates.is_empty() {
                 natural_candidates.push(installed_ver.clone());
             } else {

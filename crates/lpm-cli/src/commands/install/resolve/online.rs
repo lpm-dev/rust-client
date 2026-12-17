@@ -262,14 +262,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         )
         .await?
     };
-    let bound_v2_source_deps = (!resolved_git_sources.is_empty()).then(|| {
+    let mut bound_v2_source_deps = (!resolved_git_sources.is_empty()).then(|| {
         let mut source_deps = v2_workspace_root_pre_resolve.source_deps.clone();
         bind_resolved_git_source_dependencies(&mut source_deps, &resolved_git_sources);
         source_deps
     });
-    let v2_source_deps = bound_v2_source_deps
-        .as_ref()
-        .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
 
     merge_workspace_member_links(
         workspace_member_deps,
@@ -475,12 +472,15 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             String,
                             Vec<(String, Option<lpm_resolver::NpmVersion>)>,
                         > = HashMap::new();
-                        if !tarball_url_install_pkgs.is_empty() && !override_set.is_empty() {
+                        let has_source_parents = !tarball_url_install_pkgs.is_empty()
+                            || !v2_workspace_root_pre_resolve.install_pkgs.is_empty();
+                        if has_source_parents && !override_set.is_empty() {
                             let source_pkg_by_source: HashMap<
                                 String,
                                 (String, Option<lpm_resolver::NpmVersion>),
                             > = tarball_url_install_pkgs
                                 .iter()
+                                .chain(v2_workspace_root_pre_resolve.install_pkgs.iter())
                                 .map(|p| {
                                     (
                                         p.source.clone(),
@@ -496,7 +496,14 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     HashMap::new();
                                 let mut source_peer_consumers: HashMap<String, usize> =
                                     HashMap::new();
-                                for sdep in non_registry_source_deps.values().flatten() {
+                                let v2_source_deps_ref = bound_v2_source_deps
+                                    .as_ref()
+                                    .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
+                                for sdep in non_registry_source_deps
+                                    .values()
+                                    .chain(v2_source_deps_ref.values())
+                                    .flatten()
+                                {
                                     if matches!(sdep.kind, DepKind::Registry)
                                         && sdep.registry_root.is_none()
                                         && sdep.auto_install
@@ -516,37 +523,48 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     }
                                 }
                                 let mut split_shared_names: HashSet<String> = HashSet::new();
-                                let mut sorted_sources: Vec<String> =
-                                    non_registry_source_deps.keys().cloned().collect();
-                                sorted_sources.sort();
-                                for source in &sorted_sources {
-                                    let Some((parent_name, parent_ver)) =
-                                        source_pkg_by_source.get(source)
-                                    else {
-                                        continue;
-                                    };
-                                    if let Some(sdeps) = non_registry_source_deps.get_mut(source) {
-                                        for sdep in sdeps.iter_mut() {
-                                            if !matches!(sdep.kind, DepKind::Registry)
-                                                || !matches!(sdep.role, SourceDepRole::Dependency)
-                                                || sdep.registry_root.is_some()
-                                            {
-                                                continue;
-                                            }
-                                            let alias = lpm_resolver::ranges::parse_npm_alias(
-                                                &sdep.raw_spec,
-                                            );
-                                            let target_name = alias
-                                                .as_ref()
-                                                .map_or(sdep.local_name.as_str(), |a| {
-                                                    a.target.as_str()
-                                                });
-                                            if !override_set.split_targets().contains(target_name) {
-                                                continue;
-                                            }
-                                            let parent_matches_path_override =
-                                                override_set.entries().any(|entry| {
-                                                    matches!(
+                                let mut split_source_map = |source_map: &mut HashMap<
+                                    String,
+                                    Vec<SourceDep>,
+                                >| {
+                                    let mut sorted_sources: Vec<String> =
+                                        source_map.keys().cloned().collect();
+                                    sorted_sources.sort();
+                                    for source in &sorted_sources {
+                                        let Some((parent_name, parent_ver)) =
+                                            source_pkg_by_source.get(source)
+                                        else {
+                                            continue;
+                                        };
+                                        if let Some(sdeps) = source_map.get_mut(source) {
+                                            for sdep in sdeps.iter_mut() {
+                                                if !matches!(sdep.kind, DepKind::Registry)
+                                                    || !matches!(
+                                                        sdep.role,
+                                                        SourceDepRole::Dependency
+                                                    )
+                                                    || sdep.registry_root.is_some()
+                                                {
+                                                    continue;
+                                                }
+                                                let alias = lpm_resolver::ranges::parse_npm_alias(
+                                                    &sdep.raw_spec,
+                                                );
+                                                let target_name = alias
+                                                    .as_ref()
+                                                    .map_or(sdep.local_name.as_str(), |a| {
+                                                        a.target.as_str()
+                                                    });
+                                                if !override_set
+                                                    .split_targets()
+                                                    .contains(target_name)
+                                                {
+                                                    continue;
+                                                }
+                                                let mut parent_matches_path_override = false;
+                                                let mut parent_matches_path_removal = false;
+                                                for entry in override_set.entries() {
+                                                    if matches!(
                                                         &entry.selector,
                                                         lpm_resolver::OverrideSelector::Path {
                                                             parent,
@@ -564,107 +582,130 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                                                         })
                                                                 }
                                                             )
-                                                    )
-                                                });
-                                            if !parent_matches_path_override {
-                                                continue;
-                                            }
-                                            let parent_unconditionally_removed = override_set
-                                                .find_unconditional_removal(
-                                                    target_name,
-                                                    Some(parent_name.as_str()),
-                                                    parent_ver.as_ref(),
-                                                )
-                                                .is_some();
-                                            let has_other_dep_consumer = direct_registry_root_names
-                                                .contains(&sdep.local_name)
-                                                || promoted_workspace_registry_roots
-                                                    .contains(&sdep.local_name)
-                                                || source_dep_consumers
+                                                    ) {
+                                                        parent_matches_path_override = true;
+                                                        if entry.target.is_remove() {
+                                                            parent_matches_path_removal = true;
+                                                        }
+                                                    }
+                                                }
+                                                if !parent_matches_path_override {
+                                                    continue;
+                                                }
+                                                let has_other_dep_consumer =
+                                                    direct_registry_root_names
+                                                        .contains(&sdep.local_name)
+                                                        || source_dep_consumers
+                                                            .get(&sdep.local_name)
+                                                            .copied()
+                                                            .unwrap_or(0)
+                                                            > 1;
+                                                let has_peer_consumer = source_peer_consumers
                                                     .get(&sdep.local_name)
                                                     .copied()
                                                     .unwrap_or(0)
-                                                    > 1;
-                                            let has_peer_consumer = source_peer_consumers
-                                                .get(&sdep.local_name)
-                                                .copied()
-                                                .unwrap_or(0)
-                                                > 0;
-                                            if !(has_other_dep_consumer
-                                                || (parent_unconditionally_removed
-                                                    && has_peer_consumer))
-                                            {
-                                                continue;
+                                                    > 0;
+                                                if !(has_other_dep_consumer
+                                                    || (parent_matches_path_removal
+                                                        && has_peer_consumer))
+                                                {
+                                                    continue;
+                                                }
+                                                use sha2::{Digest, Sha256};
+                                                let digest = Sha256::digest(
+                                                    format!(
+                                                        "{source}\0{}\0{}",
+                                                        sdep.local_name, sdep.raw_spec
+                                                    )
+                                                    .as_bytes(),
+                                                );
+                                                let base = format!(
+                                                    "{}{}",
+                                                    LPM_SOURCE_OVERRIDE_ROOT_PREFIX,
+                                                    hex::encode(digest)
+                                                );
+                                                let mut key = base.clone();
+                                                let mut suffix = 0usize;
+                                                while constrained_deps.contains_key(&key) {
+                                                    suffix += 1;
+                                                    key = format!("{base}-{suffix}");
+                                                }
+                                                let request = if alias.is_some() {
+                                                    sdep.raw_spec.clone()
+                                                } else {
+                                                    format!(
+                                                        "npm:{}@{}",
+                                                        sdep.local_name, sdep.raw_spec
+                                                    )
+                                                };
+                                                deps.insert(key.clone(), request.clone());
+                                                constrained_deps.insert(key.clone(), request);
+                                                split_shared_names.insert(sdep.local_name.clone());
+                                                sdep.registry_root = Some(key);
                                             }
-                                            use sha2::{Digest, Sha256};
-                                            let digest = Sha256::digest(
-                                                format!(
-                                                    "{source}\0{}\0{}",
-                                                    sdep.local_name, sdep.raw_spec
-                                                )
-                                                .as_bytes(),
-                                            );
-                                            let base = format!(
-                                                "lpm-source-override-{}",
-                                                hex::encode(digest)
-                                            );
-                                            let mut key = base.clone();
-                                            let mut suffix = 0usize;
-                                            while constrained_deps.contains_key(&key) {
-                                                suffix += 1;
-                                                key = format!("{base}-{suffix}");
-                                            }
-                                            let request = if alias.is_some() {
-                                                sdep.raw_spec.clone()
-                                            } else {
-                                                format!("npm:{}@{}", sdep.local_name, sdep.raw_spec)
-                                            };
-                                            deps.insert(key.clone(), request.clone());
-                                            constrained_deps.insert(key.clone(), request);
-                                            split_shared_names.insert(sdep.local_name.clone());
-                                            sdep.registry_root = Some(key);
                                         }
                                     }
+                                };
+                                if !non_registry_source_deps.is_empty() {
+                                    split_source_map(&mut non_registry_source_deps);
+                                }
+                                if !v2_workspace_root_pre_resolve.source_deps.is_empty() {
+                                    let v2_map = bound_v2_source_deps.get_or_insert_with(|| {
+                                        v2_workspace_root_pre_resolve.source_deps.clone()
+                                    });
+                                    split_source_map(v2_map);
                                 }
                                 if !split_shared_names.is_empty() {
+                                    let v2_source_deps_ref = bound_v2_source_deps
+                                        .as_ref()
+                                        .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
+                                    let mut sorted_v2_sources: Vec<&String> =
+                                        v2_source_deps_ref.keys().collect();
+                                    sorted_v2_sources.sort();
+                                    let mut sorted_non_reg_sources: Vec<&String> =
+                                        non_registry_source_deps.keys().collect();
+                                    sorted_non_reg_sources.sort();
                                     for shared_name in split_shared_names {
-                                        let declared_at_root = direct_registry_root_names
-                                            .contains(&shared_name)
-                                            || promoted_workspace_registry_roots
-                                                .contains(&shared_name);
-                                        if declared_at_root {
+                                        if direct_registry_root_names.contains(&shared_name) {
                                             continue;
                                         }
                                         let mut surviving_dep_spec: Option<String> = None;
                                         let mut surviving_peer_spec: Option<String> = None;
-                                        for source in &sorted_sources {
-                                            if let Some(sdeps) =
-                                                non_registry_source_deps.get(source)
-                                            {
-                                                for sdep in sdeps {
-                                                    if sdep.registry_root.is_none()
-                                                        && sdep.local_name == shared_name
-                                                        && matches!(sdep.kind, DepKind::Registry)
-                                                        && sdep.auto_install
-                                                    {
-                                                        match sdep.role {
-                                                            SourceDepRole::Dependency
-                                                                if surviving_dep_spec.is_none() =>
-                                                            {
-                                                                surviving_dep_spec =
-                                                                    Some(sdep.raw_spec.clone());
-                                                            }
-                                                            SourceDepRole::Peer
-                                                                if surviving_peer_spec
-                                                                    .is_none() =>
-                                                            {
-                                                                surviving_peer_spec =
-                                                                    Some(sdep.raw_spec.clone());
-                                                            }
-                                                            _ => {}
+                                        let mut scan_surviving = |sdeps: &[SourceDep]| {
+                                            for sdep in sdeps {
+                                                if sdep.registry_root.is_none()
+                                                    && sdep.local_name == shared_name
+                                                    && matches!(sdep.kind, DepKind::Registry)
+                                                    && sdep.auto_install
+                                                {
+                                                    match sdep.role {
+                                                        SourceDepRole::Dependency
+                                                            if surviving_dep_spec.is_none() =>
+                                                        {
+                                                            surviving_dep_spec =
+                                                                Some(sdep.raw_spec.clone());
                                                         }
+                                                        SourceDepRole::Peer
+                                                            if surviving_peer_spec.is_none() =>
+                                                        {
+                                                            surviving_peer_spec =
+                                                                Some(sdep.raw_spec.clone());
+                                                        }
+                                                        _ => {}
                                                     }
                                                 }
+                                            }
+                                        };
+                                        for source in &sorted_v2_sources {
+                                            if let Some(sdeps) = v2_source_deps_ref.get(*source) {
+                                                scan_surviving(sdeps);
+                                            }
+                                        }
+                                        for source in &sorted_non_reg_sources {
+                                            if let Some(sdeps) =
+                                                non_registry_source_deps.get(*source)
+                                            {
+                                                scan_surviving(sdeps);
                                             }
                                         }
                                         if let Some(surviving_spec) =
@@ -687,102 +728,66 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                             constrained_deps.remove(&shared_name);
                                         }
                                     }
-                                    let dependency_names_before_expansion: HashSet<String> =
-                                        constrained_deps
-                                            .keys()
-                                            .filter(|name| {
-                                                direct_registry_root_names.contains(name.as_str())
-                                                    || promoted_workspace_registry_roots
-                                                        .contains(name.as_str())
-                                            })
-                                            .cloned()
-                                            .collect();
+                                    let mut combined_optionality = registry_root_optionality(
+                                        &v2_workspace_root_pre_resolve.install_pkgs,
+                                        v2_source_deps_ref,
+                                    );
+                                    let non_reg_optionality = registry_root_optionality(
+                                        &tarball_url_install_pkgs,
+                                        &non_registry_source_deps,
+                                    );
+                                    combined_optionality
+                                        .required
+                                        .extend(non_reg_optionality.required);
+                                    combined_optionality
+                                        .optional
+                                        .extend(non_reg_optionality.optional);
                                     optional_registry_roots = merge_optional_registry_roots(
-                                        &dependency_names_before_expansion,
-                                        &v2_workspace_root_pre_resolve.optional_registry_roots,
-                                        registry_root_optionality(
-                                            &tarball_url_install_pkgs,
-                                            &non_registry_source_deps,
-                                        ),
+                                        &direct_registry_root_names,
+                                        root_optional_dependency_names,
+                                        combined_optionality,
                                     );
                                     optional_registry_roots
                                         .retain(|name| constrained_deps.contains_key(name));
                                 }
                             }
-                            for (source, sdeps) in &non_registry_source_deps {
+                            let v2_source_deps_ref = bound_v2_source_deps
+                                .as_ref()
+                                .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
+                            for (source, sdeps) in non_registry_source_deps
+                                .iter()
+                                .chain(v2_source_deps_ref.iter())
+                            {
                                 if let Some((parent_name, parent_ver)) =
                                     source_pkg_by_source.get(source.as_str())
                                 {
                                     for sdep in sdeps {
+                                        if !matches!(sdep.kind, DepKind::Registry)
+                                            || !sdep.auto_install
+                                        {
+                                            continue;
+                                        }
                                         let dep_key = sdep
                                             .registry_root
                                             .as_deref()
                                             .unwrap_or(&sdep.local_name);
                                         if !direct_registry_root_names.contains(dep_key)
-                                            && !promoted_workspace_registry_roots.contains(dep_key)
                                             && constrained_deps.contains_key(dep_key)
                                         {
-                                            let entry = promoted_source_parents
+                                            promoted_source_parents
                                                 .entry(dep_key.to_string())
-                                                .or_default();
-                                            let pair = (parent_name.clone(), parent_ver.clone());
-                                            if !entry.contains(&pair) {
-                                                entry.push(pair);
-                                            }
+                                                .or_default()
+                                                .push((parent_name.clone(), parent_ver.clone()));
                                         }
                                     }
                                 }
                             }
                             for name in constrained_deps.keys() {
                                 if !direct_registry_root_names.contains(name)
-                                    && !promoted_workspace_registry_roots.contains(name)
+                                    && (promoted_workspace_registry_roots.contains(name)
+                                        || is_synthetic_override_root(name))
                                 {
                                     promoted_source_parents.entry(name.clone()).or_default();
-                                }
-                            }
-                        }
-                        if !v2_workspace_root_pre_resolve.install_pkgs.is_empty()
-                            && !override_set.is_empty()
-                        {
-                            let v2_pkg_by_source: HashMap<
-                                &str,
-                                (&str, Option<lpm_resolver::NpmVersion>),
-                            > = v2_workspace_root_pre_resolve
-                                .install_pkgs
-                                .iter()
-                                .map(|p| {
-                                    (
-                                        p.source.as_str(),
-                                        (
-                                            p.name.as_str(),
-                                            lpm_resolver::NpmVersion::parse(&p.version).ok(),
-                                        ),
-                                    )
-                                })
-                                .collect();
-                            for (source, sdeps) in &v2_workspace_root_pre_resolve.source_deps {
-                                if let Some(&(parent_name, ref parent_ver)) =
-                                    v2_pkg_by_source.get(source.as_str())
-                                {
-                                    for sdep in sdeps {
-                                        let dep_key = sdep
-                                            .registry_root
-                                            .as_deref()
-                                            .unwrap_or(&sdep.local_name);
-                                        if !direct_registry_root_names.contains(dep_key)
-                                            && promoted_workspace_registry_roots.contains(dep_key)
-                                            && constrained_deps.contains_key(dep_key)
-                                        {
-                                            let entry = promoted_source_parents
-                                                .entry(dep_key.to_string())
-                                                .or_default();
-                                            let pair =
-                                                (parent_name.to_string(), parent_ver.clone());
-                                            if !entry.contains(&pair) {
-                                                entry.push(pair);
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -1365,51 +1370,14 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     let wf_resolve_end_ms = start.elapsed().as_millis();
 
     if requested_v2_mode && !v2_workspace_root_pre_resolve.install_pkgs.is_empty() {
-        let filtered_v2_source_deps: Option<HashMap<String, Vec<SourceDep>>> =
-            if used_lockfile && override_set.has_removals() {
-                let locked_member_deps: HashMap<&str, HashSet<&str>> = packages
-                    .iter()
-                    .filter(|p| v2_source_deps.contains_key(&p.source))
-                    .map(|p| {
-                        (
-                            p.source.as_str(),
-                            p.dependencies
-                                .iter()
-                                .map(|(local, _)| local.as_str())
-                                .collect(),
-                        )
-                    })
-                    .collect();
-                if locked_member_deps.is_empty() {
-                    None
-                } else {
-                    Some(
-                        v2_source_deps
-                            .iter()
-                            .map(|(source, sdeps)| {
-                                let kept = if let Some(locked_deps) =
-                                    locked_member_deps.get(source.as_str())
-                                {
-                                    sdeps
-                                        .iter()
-                                        .filter(|sdep| {
-                                            !(matches!(sdep.kind, DepKind::Registry)
-                                                && matches!(sdep.role, SourceDepRole::Dependency))
-                                                || locked_deps.contains(sdep.local_name.as_str())
-                                        })
-                                        .cloned()
-                                        .collect()
-                                } else {
-                                    sdeps.clone()
-                                };
-                                (source.clone(), kept)
-                            })
-                            .collect(),
-                    )
-                }
-            } else {
-                None
-            };
+        let v2_source_deps = bound_v2_source_deps
+            .as_ref()
+            .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
+        let filtered_v2_source_deps = if used_lockfile && override_set.has_removals() {
+            filter_v2_source_deps_for_locked_replay(&packages, v2_source_deps)
+        } else {
+            None
+        };
         packages.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
         dedupe_install_packages_by_identity(&mut packages)?;
         apply_post_resolve_directory_link_fixup_with_overrides(

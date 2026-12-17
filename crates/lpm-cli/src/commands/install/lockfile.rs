@@ -2208,12 +2208,21 @@ pub(super) async fn run_offline_install_phase(
         .iter()
         .map(install_pkg_key)
         .collect::<HashSet<_>>();
+    let filtered_v2_source_deps = if override_set.has_removals() {
+        filter_v2_source_deps_for_locked_replay(&locked, &v2_workspace_root_pre_resolve.source_deps)
+    } else {
+        None
+    };
     locked.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
     dedupe_install_packages_by_identity(&mut locked)?;
     if !member_keys.is_empty() {
-        apply_post_resolve_directory_link_fixup(
+        apply_post_resolve_directory_link_fixup_with_overrides(
             &mut locked,
-            &v2_workspace_root_pre_resolve.source_deps,
+            filtered_v2_source_deps
+                .as_ref()
+                .unwrap_or(&v2_workspace_root_pre_resolve.source_deps),
+            (!override_set.is_empty()).then_some(override_set),
+            &[],
         )?;
     }
     filter_omitted_packages(
