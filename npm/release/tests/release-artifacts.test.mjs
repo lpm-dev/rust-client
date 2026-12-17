@@ -112,7 +112,7 @@ test("Apple Silicon release builds allow five hours for both PGO passes within t
     .readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8")
     .replaceAll("\r\n", "\n");
   const build = releaseJobSource(releaseWorkflow, "build", "sign-macos");
-  assert.ok(build.includes("timeout-minutes: ${{ matrix.timeout_minutes }}"));
+  assert.ok(build.includes("\n    timeout-minutes: ${{ matrix.timeout_minutes }}\n"));
   const timeout = releaseTargetTimeout(build, "aarch64-apple-darwin");
 
   assert.ok(
