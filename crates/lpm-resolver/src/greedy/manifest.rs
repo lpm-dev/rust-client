@@ -878,8 +878,7 @@ pub(super) fn stale_seed_dependencies(
             let Some(version) = picked else {
                 return dependencies;
             };
-            for dependency in info
-                .dependencies(&version.to_string())
+            for dependency in crate::effective_deps::effective_dependencies(info, &version)
                 .into_iter()
                 .flatten()
             {
@@ -891,7 +890,7 @@ pub(super) fn stale_seed_dependencies(
                 }
                 if let Ok(child_range) = NpmRange::parse_registry_spec(dependency.range) {
                     dependencies.push((
-                        CanonicalKey::from_dep_name(dependency.alias.unwrap_or(dependency.name)),
+                        crate::effective_deps::effective_dependency_canonical_key(&dependency),
                         child_range,
                     ));
                 }

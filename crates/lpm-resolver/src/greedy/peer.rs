@@ -932,7 +932,7 @@ pub(super) fn peers_accept_provided<'a, 'p>(
     provided: impl Fn(&str) -> Option<(&'p str, &'p NpmVersion)>,
     verdicts: &PeerRangeVerdicts<'a>,
 ) -> bool {
-    let Some(mut peers) = info.peer_dependencies_of(version) else {
+    let Some(mut peers) = crate::effective_deps::effective_peer_dependencies(info, version) else {
         return true;
     };
     peers.all(|peer| {

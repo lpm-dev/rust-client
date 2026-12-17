@@ -990,18 +990,16 @@ fn expand_deps_from_info(
     let Some(newest) = info.versions.first() else {
         return;
     };
-    let ver_str = newest.to_string();
-    let Some(dependencies) = info.dependencies(&ver_str) else {
+    let Some(dependencies) = crate::effective_deps::effective_dependencies(info, newest) else {
         return;
     };
     for dependency in dependencies {
         if dependency.bundled {
             continue;
         }
-        let target_name = dependency.alias.unwrap_or(dependency.name);
-        let dep_key = CanonicalKey::from_dep_name(target_name);
+        let dep_key = crate::effective_deps::effective_dependency_canonical_key(&dependency);
         if seen.insert(dep_key) {
-            next_level.push(target_name.to_string());
+            next_level.push(dependency.alias.unwrap_or(dependency.name).to_string());
         }
     }
 }

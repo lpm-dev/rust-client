@@ -160,8 +160,8 @@ where
             return status;
         }
 
-        let version_str = version.to_string();
-        let Some(dependencies) = info.dependencies(&version_str) else {
+        let Some(dependencies) = crate::effective_deps::effective_dependencies(info, version)
+        else {
             visited.remove(&visit_key);
             cache.insert(visit_key, TreeStatus::Compatible);
             return TreeStatus::Compatible;
@@ -177,8 +177,8 @@ where
                 {
                     return None;
                 }
-                Some(CanonicalKey::from_dep_name(
-                    dependency.alias.unwrap_or(dependency.name),
+                Some(crate::effective_deps::effective_dependency_canonical_key(
+                    dependency,
                 ))
             })
             .collect();
@@ -204,7 +204,6 @@ where
             if dependency.bundled || dependency.optional {
                 continue;
             }
-            let local_name = dependency.name;
             let range_str = dependency.range;
             if super::version::is_workspace_specifier(range_str) {
                 continue;
@@ -213,7 +212,7 @@ where
                 continue;
             };
             let child_canonical =
-                CanonicalKey::from_dep_name(dependency.alias.unwrap_or(local_name));
+                crate::effective_deps::effective_dependency_canonical_key(&dependency);
             let child_info = if policy.requires_trust_history() {
                 match provider.ensure_manifest(&child_canonical).await {
                     Ok(info) => info,

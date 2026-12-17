@@ -540,7 +540,7 @@ impl CachedPackageInfo {
 
     #[inline]
     pub(crate) fn version_id_for(&self, version: &NpmVersion) -> Option<usize> {
-        if !version.has_build() {
+        if !version.has_build() && self.versions.len() == self.core.versions.len() {
             let idx = self
                 .versions
                 .binary_search_by(|candidate| version.cmp(candidate))
@@ -632,7 +632,20 @@ impl CachedPackageInfo {
         })
     }
 
-    /// [`Self::peer_dependencies`] without formatting `version`.
+    /// [`Self::dependencies`] without formatting non-build `version` values.
+    #[inline]
+    pub(crate) fn dependencies_of(
+        &self,
+        version: &NpmVersion,
+    ) -> Option<ManifestDependencyIter<'_>> {
+        let version = self.version_id_for(version)?;
+        Some(ManifestDependencyIter {
+            core: &self.core,
+            iter: self.core.dependency_records(version).iter(),
+        })
+    }
+
+    /// [`Self::peer_dependencies`] without formatting non-build `version` values.
     #[inline]
     pub(crate) fn peer_dependencies_of(
         &self,

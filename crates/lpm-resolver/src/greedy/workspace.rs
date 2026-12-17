@@ -815,7 +815,8 @@ fn parsed_peers_for_package<'a>(
         let canonical = CanonicalKey::from(&package.package);
         let mut parsed = Vec::new();
         if let Some(info) = union.cache.get(&canonical)
-            && let Some(peer_dependencies) = info.peer_dependencies_of(&package.version)
+            && let Some(peer_dependencies) =
+                crate::effective_deps::effective_peer_dependencies(info, &package.version)
         {
             for peer in peer_dependencies {
                 let target = peer.alias.unwrap_or(peer.name);
@@ -828,7 +829,7 @@ fn parsed_peers_for_package<'a>(
                 parsed.push(ParsedUnionPeer {
                     peer_name: peer.name.to_owned(),
                     target: target.to_owned(),
-                    target_canonical: CanonicalKey::from_dep_name(target),
+                    target_canonical: crate::effective_deps::effective_peer_canonical_key(&peer),
                     range,
                     optional: peer.optional,
                 });

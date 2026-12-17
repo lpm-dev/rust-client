@@ -209,7 +209,7 @@ pub(super) fn format_solution(
             };
 
             let peer_bindings =
-                compute_resolved_peers(&package, &ver_str, cache, &resolved_peer_versions, policy)?;
+                compute_resolved_peers(&package, &version, cache, &resolved_peer_versions, policy)?;
             let peer_targets = peer_bindings
                 .iter()
                 .filter_map(|(peer, provider)| {
