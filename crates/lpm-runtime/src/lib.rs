@@ -55,6 +55,36 @@ pub enum RuntimeStatus {
         spec: String,
         source: String,
     },
+    /// Auto-download was required (`onFail: "download"`) but failed or is disallowed.
+    Failed {
+        runtime: detect::RuntimeKind,
+        spec: String,
+        source: String,
+        reason: String,
+    },
+}
+
+/// Policy and lockfile-checksum options for runtime resolution/download.
+#[derive(Debug, Clone)]
+pub struct RuntimeEnsureOptions {
+    pub allow_auto_download: bool,
+    pub offline: bool,
+    /// Optional lockfile-pinned runtime checksums keyed by `(runtime, version)` ->
+    /// `archive_filename -> sha256`.
+    pub locked_checksums: std::collections::HashMap<
+        (detect::RuntimeKind, String),
+        std::collections::BTreeMap<String, String>,
+    >,
+}
+
+impl Default for RuntimeEnsureOptions {
+    fn default() -> Self {
+        Self {
+            allow_auto_download: true,
+            offline: false,
+            locked_checksums: std::collections::HashMap::new(),
+        }
+    }
 }
 
 /// Detect required managed runtime versions and auto-install if needed.
@@ -81,13 +111,21 @@ pub async fn ensure_runtime(
 pub fn try_ensure_detected_runtimes_sync(
     detected: &[detect::DetectedRuntimeVersion],
 ) -> Option<Vec<RuntimeStatus>> {
+    try_ensure_detected_runtimes_sync_with_options(detected, &RuntimeEnsureOptions::default())
+}
+
+pub fn try_ensure_detected_runtimes_sync_with_options(
+    detected: &[detect::DetectedRuntimeVersion],
+    options: &RuntimeEnsureOptions,
+) -> Option<Vec<RuntimeStatus>> {
     if detected.is_empty() {
         return Some(Vec::new());
     }
 
     let mut platform_cache: Option<Option<platform::Platform>> = None;
-    let no_auto_install =
-        std::env::var("LPM_NO_AUTO_INSTALL").is_ok_and(|v| v == "true" || v == "1");
+    let no_auto_install = !options.allow_auto_download
+        || options.offline
+        || std::env::var("LPM_NO_AUTO_INSTALL").is_ok_and(|v| v == "true" || v == "1");
     let mut statuses = Vec::with_capacity(detected.len());
 
     for runtime_entry in detected {
@@ -97,14 +135,24 @@ pub fn try_ensure_detected_runtimes_sync(
         let runtime = runtime_entry.runtime;
         let source = runtime_entry.source_label();
         let spec = &runtime_entry.spec;
+        let on_fail = runtime_entry.on_fail;
 
         if let Err(e) = validate_version_spec(runtime, spec) {
             tracing::warn!("invalid version spec from {source}: {e}");
-            statuses.push(RuntimeStatus::NotInstalled {
-                runtime,
-                spec: spec.to_string(),
-                source,
-            });
+            if matches!(on_fail, Some(detect::RuntimeOnFail::Download)) {
+                statuses.push(RuntimeStatus::Failed {
+                    runtime,
+                    spec: spec.to_string(),
+                    source,
+                    reason: e.to_string(),
+                });
+            } else {
+                statuses.push(RuntimeStatus::NotInstalled {
+                    runtime,
+                    spec: spec.to_string(),
+                    source,
+                });
+            }
             continue;
         }
 
@@ -116,11 +164,20 @@ pub fn try_ensure_detected_runtimes_sync(
                 .and_then(platform::Platform::node_unavailable_reason)
             {
                 tracing::warn!("not using a managed Node.js runtime: {reason}");
-                statuses.push(RuntimeStatus::NotInstalled {
-                    runtime,
-                    spec: clean_spec,
-                    source,
-                });
+                if matches!(on_fail, Some(detect::RuntimeOnFail::Download)) {
+                    statuses.push(RuntimeStatus::Failed {
+                        runtime,
+                        spec: clean_spec,
+                        source,
+                        reason: reason.to_string(),
+                    });
+                } else {
+                    statuses.push(RuntimeStatus::NotInstalled {
+                        runtime,
+                        spec: clean_spec,
+                        source,
+                    });
+                }
                 continue;
             }
         }
@@ -139,12 +196,37 @@ pub fn try_ensure_detected_runtimes_sync(
             continue;
         }
 
+        // `onFail: "warn" | "error"` never auto-downloads; PATH validation
+        // enforces the requirement downstream.
+        if matches!(
+            on_fail,
+            Some(detect::RuntimeOnFail::Warn | detect::RuntimeOnFail::Error)
+        ) {
+            continue;
+        }
+
         if no_auto_install {
-            statuses.push(RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            });
+            if matches!(on_fail, Some(detect::RuntimeOnFail::Download)) {
+                let reason = if options.offline {
+                    "offline mode prevents downloading managed runtimes".to_string()
+                } else if !options.allow_auto_download {
+                    "runtime-auto-download is disabled in ~/.lpm/config.toml".to_string()
+                } else {
+                    "LPM_NO_AUTO_INSTALL is set".to_string()
+                };
+                statuses.push(RuntimeStatus::Failed {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason,
+                });
+            } else {
+                statuses.push(RuntimeStatus::NotInstalled {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                });
+            }
             continue;
         }
 
@@ -158,6 +240,13 @@ pub fn try_ensure_detected_runtimes_sync(
 pub async fn ensure_detected_runtimes(
     detected: Vec<detect::DetectedRuntimeVersion>,
 ) -> Vec<RuntimeStatus> {
+    ensure_detected_runtimes_with_options(detected, &RuntimeEnsureOptions::default()).await
+}
+
+pub async fn ensure_detected_runtimes_with_options(
+    detected: Vec<detect::DetectedRuntimeVersion>,
+    options: &RuntimeEnsureOptions,
+) -> Vec<RuntimeStatus> {
     if detected.is_empty() {
         return Vec::new();
     }
@@ -168,7 +257,9 @@ pub async fn ensure_detected_runtimes(
         if !runtime.is_runtime_selector() {
             continue;
         }
-        statuses.push(ensure_one_runtime(runtime, &mut install_context).await);
+        if let Some(status) = ensure_one_runtime(runtime, &mut install_context, options).await {
+            statuses.push(status);
+        }
     }
     statuses
 }
@@ -220,35 +311,45 @@ impl RuntimeInstallContext {
 async fn ensure_one_runtime(
     detected: detect::DetectedRuntimeVersion,
     install_context: &mut RuntimeInstallContext,
-) -> RuntimeStatus {
+    options: &RuntimeEnsureOptions,
+) -> Option<RuntimeStatus> {
     let runtime = detected.runtime;
     let source = detected.source_label();
     let spec = &detected.spec;
+    let on_fail = detected.on_fail;
+    let fail_closed = matches!(on_fail, Some(detect::RuntimeOnFail::Download));
+
+    let not_installed_or_failed = |spec: String, reason: String| {
+        if fail_closed {
+            RuntimeStatus::Failed {
+                runtime,
+                spec,
+                source: source.clone(),
+                reason,
+            }
+        } else {
+            RuntimeStatus::NotInstalled {
+                runtime,
+                spec,
+                source: source.clone(),
+            }
+        }
+    };
 
     if let Err(e) = validate_version_spec(runtime, spec) {
         tracing::warn!("invalid version spec from {source}: {e}");
-        return RuntimeStatus::NotInstalled {
-            runtime,
-            spec: spec.to_string(),
-            source,
-        };
+        return Some(not_installed_or_failed(spec.to_string(), e.to_string()));
     }
 
     let clean_spec = clean_lookup_spec(runtime, spec);
 
-    // A glibc build installed here, by an earlier release or a shared home
-    // directory, would sit first on PATH and fail every script.
     if runtime == detect::RuntimeKind::Node
         && let Some(reason) = install_context
             .platform()
             .and_then(platform::Platform::node_unavailable_reason)
     {
         tracing::warn!("not using a managed Node.js runtime: {reason}");
-        return RuntimeStatus::NotInstalled {
-            runtime,
-            spec: clean_spec,
-            source,
-        };
+        return Some(not_installed_or_failed(clean_spec, reason.to_string()));
     }
 
     if let Ok(installed) = list_installed(runtime)
@@ -256,49 +357,72 @@ async fn ensure_one_runtime(
         && let Ok(bin_dir) = bin_dir(runtime, &version)
         && bin_dir.exists()
     {
-        return RuntimeStatus::Ready {
+        return Some(RuntimeStatus::Ready {
             runtime,
             version,
             source,
             bin_dir,
-        };
+        });
     }
 
-    // Not installed -- check if auto-install is disabled
-    let no_auto_install =
+    if matches!(
+        on_fail,
+        Some(detect::RuntimeOnFail::Warn | detect::RuntimeOnFail::Error)
+    ) {
+        return None;
+    }
+
+    let env_no_auto_install =
         std::env::var("LPM_NO_AUTO_INSTALL").is_ok_and(|v| v == "true" || v == "1");
 
-    if no_auto_install {
-        return RuntimeStatus::NotInstalled {
-            runtime,
-            spec: clean_spec,
-            source,
+    if !options.allow_auto_download || options.offline || env_no_auto_install {
+        let reason = if options.offline {
+            "offline mode prevents downloading managed runtimes".to_string()
+        } else if !options.allow_auto_download {
+            "runtime-auto-download is disabled in ~/.lpm/config.toml".to_string()
+        } else {
+            "LPM_NO_AUTO_INSTALL is set".to_string()
         };
+        return Some(not_installed_or_failed(clean_spec, reason));
     }
 
     let Some(http_client) = install_context.http_client().cloned() else {
-        return RuntimeStatus::NotInstalled {
-            runtime,
-            spec: clean_spec,
-            source,
-        };
+        return Some(not_installed_or_failed(
+            clean_spec,
+            "failed to initialize HTTP client for runtime download".to_string(),
+        ));
     };
     let Some(platform) = install_context.platform().cloned() else {
-        return RuntimeStatus::NotInstalled {
-            runtime,
-            spec: clean_spec,
-            source,
-        };
+        return Some(not_installed_or_failed(
+            clean_spec,
+            "unsupported platform for managed runtime download".to_string(),
+        ));
     };
 
-    match runtime {
+    Some(match runtime {
         detect::RuntimeKind::Node => {
-            ensure_node_installed(&http_client, &platform, clean_spec, source).await
+            ensure_node_installed(
+                &http_client,
+                &platform,
+                clean_spec,
+                source,
+                fail_closed,
+                options,
+            )
+            .await
         }
         detect::RuntimeKind::Bun => {
-            ensure_bun_installed(&http_client, &platform, clean_spec, source).await
+            ensure_bun_installed(
+                &http_client,
+                &platform,
+                clean_spec,
+                source,
+                fail_closed,
+                options,
+            )
+            .await
         }
-    }
+    })
 }
 
 async fn ensure_node_installed(
@@ -306,17 +430,31 @@ async fn ensure_node_installed(
     platform: &platform::Platform,
     clean_spec: String,
     source: String,
+    fail_closed: bool,
+    options: &RuntimeEnsureOptions,
 ) -> RuntimeStatus {
     let runtime = detect::RuntimeKind::Node;
+    let err_status = |reason: String| {
+        if fail_closed {
+            RuntimeStatus::Failed {
+                runtime,
+                spec: clean_spec.clone(),
+                source: source.clone(),
+                reason,
+            }
+        } else {
+            RuntimeStatus::NotInstalled {
+                runtime,
+                spec: clean_spec.clone(),
+                source: source.clone(),
+            }
+        }
+    };
     let releases = match node::fetch_index(http_client).await {
         Ok(releases) => releases,
         Err(e) => {
             tracing::warn!("failed to fetch node.js release index: {e}");
-            return RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            };
+            return err_status(format!("failed to fetch Node.js release index: {e}"));
         }
     };
 
@@ -324,38 +462,46 @@ async fn ensure_node_installed(
         Some(release) => release,
         None => {
             tracing::warn!("no node.js release found matching spec '{clean_spec}'");
-            return RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            };
+            return err_status(format!("no Node.js release found matching '{clean_spec}'"));
         }
     };
 
-    match download::install_node(http_client, &release, platform).await {
-        Ok(version) => match node::node_bin_dir(&version) {
+    let archive_name = download::node_archive_filename(&release, platform);
+    let expected_sha256 = options
+        .locked_checksums
+        .get(&(runtime, release.version_bare().to_string()))
+        .and_then(|map| map.get(&archive_name))
+        .map(String::as_str);
+
+    match download::install_node_with_expected_sha256(
+        http_client,
+        &release,
+        platform,
+        expected_sha256,
+    )
+    .await
+    {
+        Ok(report) => match node::node_bin_dir(&report.version) {
             Ok(bin_dir) if bin_dir.exists() => RuntimeStatus::Installed {
                 runtime,
-                version,
+                version: report.version,
                 source,
                 bin_dir,
             },
-            _ => RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            },
+            _ => err_status(format!(
+                "installed Node.js {} binary directory is missing",
+                report.version
+            )),
         },
         Err(e) => {
             tracing::warn!(
                 "failed to auto-install node {}: {e}",
                 release.version_bare()
             );
-            RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            }
+            err_status(format!(
+                "failed to install Node.js {}: {e}",
+                release.version_bare()
+            ))
         }
     }
 }
@@ -365,17 +511,31 @@ async fn ensure_bun_installed(
     platform: &platform::Platform,
     clean_spec: String,
     source: String,
+    fail_closed: bool,
+    options: &RuntimeEnsureOptions,
 ) -> RuntimeStatus {
     let runtime = detect::RuntimeKind::Bun;
+    let err_status = |reason: String| {
+        if fail_closed {
+            RuntimeStatus::Failed {
+                runtime,
+                spec: clean_spec.clone(),
+                source: source.clone(),
+                reason,
+            }
+        } else {
+            RuntimeStatus::NotInstalled {
+                runtime,
+                spec: clean_spec.clone(),
+                source: source.clone(),
+            }
+        }
+    };
     let releases = match bun::fetch_releases(http_client).await {
         Ok(releases) => releases,
         Err(e) => {
             tracing::warn!("failed to fetch bun release index: {e}");
-            return RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            };
+            return err_status(format!("failed to fetch Bun release index: {e}"));
         }
     };
 
@@ -383,19 +543,11 @@ async fn ensure_bun_installed(
         Ok(Some(release)) => release,
         Ok(None) => {
             tracing::warn!("no Bun release found matching spec '{clean_spec}'");
-            return RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            };
+            return err_status(format!("no Bun release found matching '{clean_spec}'"));
         }
         Err(e) => {
             tracing::warn!("invalid Bun runtime spec '{clean_spec}': {e}");
-            return RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            };
+            return err_status(format!("invalid Bun runtime spec '{clean_spec}': {e}"));
         }
     };
 
@@ -407,35 +559,40 @@ async fn ensure_bun_installed(
                 platform,
                 release.tag_name
             );
-            return RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            };
+            return err_status(format!(
+                "no Bun asset found for platform {platform} in {}",
+                release.tag_name
+            ));
         }
     };
 
-    match download::install_bun(http_client, &release, &asset).await {
-        Ok(version) => match bun::bun_bin_dir(&version) {
+    let expected_sha256 = options
+        .locked_checksums
+        .get(&(runtime, release.version_bare().to_string()))
+        .and_then(|map| map.get(&asset.name))
+        .map(String::as_str);
+
+    match download::install_bun_with_expected_sha256(http_client, &release, &asset, expected_sha256)
+        .await
+    {
+        Ok(report) => match bun::bun_bin_dir(&report.version) {
             Ok(bin_dir) if bin_dir.exists() => RuntimeStatus::Installed {
                 runtime,
-                version,
+                version: report.version,
                 source,
                 bin_dir,
             },
-            _ => RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            },
+            _ => err_status(format!(
+                "installed Bun {} binary directory is missing",
+                report.version
+            )),
         },
         Err(e) => {
             tracing::warn!("failed to auto-install bun {}: {e}", release.version_bare());
-            RuntimeStatus::NotInstalled {
-                runtime,
-                spec: clean_spec,
-                source,
-            }
+            err_status(format!(
+                "failed to install Bun {}: {e}",
+                release.version_bare()
+            ))
         }
     }
 }
@@ -498,6 +655,7 @@ mod tests {
             runtime: detect::RuntimeKind::Node,
             spec: ">=18".to_string(),
             source: detect::VersionSource::PackageJsonEngines,
+            on_fail: None,
         };
 
         let statuses = ensure_detected_runtimes(vec![detected]).await;

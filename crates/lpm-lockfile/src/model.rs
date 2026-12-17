@@ -183,6 +183,20 @@ pub struct LockedRootResolution {
     pub source: Option<String>,
 }
 
+/// Pinned managed runtime metadata stored in `lpm.lock` (`[runtimes.<kind>]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockfileRuntime {
+    /// Resolved runtime version without a leading `v` (e.g., `"22.14.0"`).
+    pub version: String,
+    /// Verified archive SHA-256 checksums keyed by archive filename
+    /// (e.g., `"node-v22.14.0-darwin-arm64.tar.gz" => "sha256-..."`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checksums: BTreeMap<String, String>,
+}
+
+/// Top-level map of managed runtime pins keyed by runtime name (`"node"`, `"bun"`).
+pub type LockfileRuntimes = BTreeMap<String, LockfileRuntime>;
+
 /// One patch file bound to the package bytes it is allowed to modify.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct LockfilePatch {
@@ -665,6 +679,9 @@ pub struct Lockfile {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub removed_peers: BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
+    /// Pinned managed runtime versions and multi-platform archive SHA-256 checksums.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtimes: LockfileRuntimes,
 }
 
 /// A lockfile whose workspace package addresses and importer projections have
@@ -1169,6 +1186,7 @@ impl Lockfile {
             // updates an existing lockfile.
             ambient_peer_installs: Vec::new(),
             removed_peers: BTreeMap::new(),
+            runtimes: BTreeMap::new(),
         }
     }
 
@@ -1752,6 +1770,7 @@ impl Lockfile {
             root_resolutions,
             ambient_peer_installs,
             removed_peers,
+            runtimes,
         } = self;
         Self {
             metadata: metadata.clone(),
@@ -1765,6 +1784,7 @@ impl Lockfile {
             root_resolutions: root_resolutions.clone(),
             ambient_peer_installs: ambient_peer_installs.clone(),
             removed_peers: removed_peers.clone(),
+            runtimes: runtimes.clone(),
         }
     }
 
@@ -1777,6 +1797,7 @@ impl Lockfile {
         );
         projected.metadata.lockfile_version = self.metadata.lockfile_version;
         projected.metadata.auto_isolated_peer_conflicts = snapshot.auto_isolated_peer_conflicts;
+        projected.runtimes = self.runtimes.clone();
         projected.root_aliases = snapshot.root_aliases.clone();
         projected.root_resolutions = snapshot.root_resolutions.clone();
         projected.ambient_peer_installs = snapshot.ambient_peer_installs.clone();
@@ -2865,6 +2886,7 @@ impl ValidatedLockfile {
             root_resolutions,
             ambient_peer_installs,
             removed_peers,
+            runtimes,
         } = &projected;
         *metadata == standalone.metadata
             && *importers == standalone.importers
@@ -2876,6 +2898,7 @@ impl ValidatedLockfile {
             && *root_resolutions == standalone.root_resolutions
             && *ambient_peer_installs == standalone.ambient_peer_installs
             && *removed_peers == standalone.removed_peers
+            && *runtimes == standalone.runtimes
     }
 
     /// Borrow validated package rows in standalone package identity order.

@@ -67,6 +67,36 @@ impl std::str::FromStr for RuntimeKind {
     }
 }
 
+/// `devEngines.runtime[].onFail` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeOnFail {
+    Ignore,
+    Warn,
+    Error,
+    Download,
+}
+
+impl RuntimeOnFail {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Download => "download",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ignore" => Some(Self::Ignore),
+            "warn" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            "download" => Some(Self::Download),
+            _ => None,
+        }
+    }
+}
+
 /// Detected managed runtime version requirement.
 #[derive(Debug, Clone)]
 pub struct DetectedRuntimeVersion {
@@ -76,6 +106,8 @@ pub struct DetectedRuntimeVersion {
     pub spec: String,
     /// Where it was found
     pub source: VersionSource,
+    /// `onFail` behavior for `devEngines.runtime` entries (`None` for legacy files).
+    pub on_fail: Option<RuntimeOnFail>,
 }
 
 impl DetectedRuntimeVersion {
@@ -84,6 +116,12 @@ impl DetectedRuntimeVersion {
         match self.source {
             VersionSource::LpmJson => {
                 format!("lpm.json > runtime.{}", self.runtime.as_str())
+            }
+            VersionSource::DevEnginesRuntime => {
+                format!(
+                    "package.json > devEngines.runtime ({})",
+                    self.runtime.as_str()
+                )
             }
             VersionSource::PackageJsonEngines => "package.json > engines.node".to_string(),
             _ => self.source.to_string(),
@@ -94,6 +132,7 @@ impl DetectedRuntimeVersion {
     #[inline]
     pub fn is_runtime_selector(&self) -> bool {
         !matches!(self.source, VersionSource::PackageJsonEngines)
+            && !matches!(self.on_fail, Some(RuntimeOnFail::Ignore))
     }
 }
 
@@ -104,6 +143,7 @@ pub type DetectedNodeVersion = DetectedRuntimeVersion;
 #[derive(Debug, Clone)]
 pub enum VersionSource {
     LpmJson,
+    DevEnginesRuntime,
     /// Compatibility-only legacy variant. Detection never returns it.
     PackageJsonEngines,
     Nvmrc,
@@ -114,6 +154,7 @@ impl std::fmt::Display for VersionSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VersionSource::LpmJson => write!(f, "lpm.json"),
+            VersionSource::DevEnginesRuntime => write!(f, "package.json devEngines.runtime"),
             VersionSource::PackageJsonEngines => write!(f, "package.json engines"),
             VersionSource::Nvmrc => write!(f, ".nvmrc"),
             VersionSource::NodeVersion => write!(f, ".node-version"),
@@ -133,18 +174,31 @@ pub fn detect_node_version_with_lpm_json_spec(
     project_dir: &Path,
     lpm_json_spec: Option<&str>,
 ) -> DetectionResult<Option<DetectedNodeVersion>> {
+    detect_node_version_with_preloaded(project_dir, lpm_json_spec, None)
+}
+
+fn detect_node_version_with_preloaded(
+    project_dir: &Path,
+    lpm_json_spec: Option<&str>,
+    preloaded_package_json: Option<&str>,
+) -> DetectionResult<Option<DetectedNodeVersion>> {
     if let Some(spec) = lpm_json_spec {
         return Ok(Some(detected_lpm_json_runtime(RuntimeKind::Node, spec)));
+    }
+    if let Some(dev_engine) =
+        detect_dev_engine_runtime(project_dir, RuntimeKind::Node, preloaded_package_json)?
+    {
+        return Ok(Some(dev_engine));
     }
     detect_node_version_files(project_dir)
 }
 
 /// Detect the required Bun version for a project.
-///
-/// Bun is intentionally scoped to `lpm.json > runtime.bun`; `engines.bun`
-/// remains a compatibility warning, not an enforced runtime contract.
 pub fn detect_bun_version(project_dir: &Path) -> DetectionResult<Option<DetectedRuntimeVersion>> {
-    detect_from_lpm_json_runtime(project_dir, RuntimeKind::Bun)
+    if let Some(v) = detect_from_lpm_json_runtime(project_dir, RuntimeKind::Bun)? {
+        return Ok(Some(v));
+    }
+    detect_dev_engine_runtime(project_dir, RuntimeKind::Bun, None)
 }
 
 pub fn detect_bun_version_with_lpm_json_spec(
@@ -156,11 +210,22 @@ pub fn detect_bun_version_with_lpm_json_spec(
 /// Detect every managed runtime requirement in deterministic PATH order.
 /// Missing files are skipped; any other read failure stops detection.
 pub fn detect_runtime_versions(project_dir: &Path) -> DetectionResult<Vec<DetectedRuntimeVersion>> {
+    detect_runtime_versions_with_preloaded(project_dir, None)
+}
+
+/// Detect every managed runtime requirement using an optional preloaded
+/// `package.json` buffer so callers that already read `package.json` avoid a
+/// second disk read.
+pub fn detect_runtime_versions_with_preloaded(
+    project_dir: &Path,
+    preloaded_package_json: Option<&str>,
+) -> DetectionResult<Vec<DetectedRuntimeVersion>> {
     let (node_spec, bun_spec) = read_lpm_json_runtime_specs(project_dir)?;
-    detect_runtime_versions_with_lpm_json_specs(
+    detect_runtime_versions_with_lpm_json_specs_and_package_json(
         project_dir,
         node_spec.as_deref(),
         bun_spec.as_deref(),
+        preloaded_package_json,
     )
 }
 
@@ -170,11 +235,46 @@ pub fn detect_runtime_versions_with_lpm_json_specs(
     node_spec: Option<&str>,
     bun_spec: Option<&str>,
 ) -> DetectionResult<Vec<DetectedRuntimeVersion>> {
+    detect_runtime_versions_with_lpm_json_specs_and_package_json(
+        project_dir,
+        node_spec,
+        bun_spec,
+        None,
+    )
+}
+
+pub fn detect_runtime_versions_with_lpm_json_specs_and_package_json(
+    project_dir: &Path,
+    node_spec: Option<&str>,
+    bun_spec: Option<&str>,
+    preloaded_package_json: Option<&str>,
+) -> DetectionResult<Vec<DetectedRuntimeVersion>> {
+    let dev_engines = if node_spec.is_none() || bun_spec.is_none() {
+        read_dev_engines_runtime_entries(project_dir, preloaded_package_json)?
+    } else {
+        Vec::new()
+    };
+    let dev_node = dev_engines
+        .iter()
+        .find(|entry| entry.runtime == RuntimeKind::Node)
+        .cloned();
+    let dev_bun = dev_engines
+        .iter()
+        .find(|entry| entry.runtime == RuntimeKind::Bun)
+        .cloned();
+
     let mut detected = Vec::with_capacity(2);
-    if let Some(node) = detect_node_version_with_lpm_json_spec(project_dir, node_spec)? {
+    if let Some(spec) = node_spec {
+        detected.push(detected_lpm_json_runtime(RuntimeKind::Node, spec));
+    } else if let Some(node) = dev_node {
+        detected.push(node);
+    } else if let Some(node) = detect_node_version_files(project_dir)? {
         detected.push(node);
     }
+
     if let Some(bun) = detect_bun_version_with_lpm_json_spec(bun_spec) {
+        detected.push(bun);
+    } else if let Some(bun) = dev_bun {
         detected.push(bun);
     }
     Ok(detected)
@@ -194,6 +294,9 @@ pub fn detect_node_version_with_engines(
 
 fn detect_node_version_inner(project_dir: &Path) -> DetectionResult<Option<DetectedNodeVersion>> {
     if let Some(v) = detect_from_lpm_json_runtime(project_dir, RuntimeKind::Node)? {
+        return Ok(Some(v));
+    }
+    if let Some(v) = detect_dev_engine_runtime(project_dir, RuntimeKind::Node, None)? {
         return Ok(Some(v));
     }
 
@@ -217,7 +320,133 @@ fn detected_lpm_json_runtime(runtime: RuntimeKind, spec: &str) -> DetectedRuntim
         runtime,
         spec: spec.to_string(),
         source: VersionSource::LpmJson,
+        on_fail: None,
     }
+}
+
+/// Parse `devEngines.runtime` entries for supported runtimes (`node`, `bun`)
+/// from raw `package.json` content.
+pub fn parse_dev_engines_runtime_from_str(
+    content: &str,
+) -> Result<Vec<DetectedRuntimeVersion>, String> {
+    let content = lpm_common::strip_utf8_bom_str(content);
+    if !content.contains("devEngines") && !content.contains("\\u") {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value = match serde_json::from_str(content) {
+        Ok(value) => value,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let Some(dev_engines) = value.get("devEngines") else {
+        return Ok(Vec::new());
+    };
+    if dev_engines.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(dev_obj) = dev_engines.as_object() else {
+        return Err("package.json > devEngines must be an object".to_string());
+    };
+    let Some(runtime_val) = dev_obj.get("runtime") else {
+        return Ok(Vec::new());
+    };
+    if runtime_val.is_null() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<&serde_json::Value> = match runtime_val {
+        serde_json::Value::Object(_) => vec![runtime_val],
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        _ => {
+            return Err(
+                "package.json > devEngines.runtime must be an object or array of objects"
+                    .to_string(),
+            );
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!(
+                "package.json > devEngines.runtime[{idx}] must be an object"
+            ));
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(format!(
+                "package.json > devEngines.runtime[{idx}].name must be a non-empty string"
+            ));
+        };
+        let Some(runtime) = name.to_ascii_lowercase().parse::<RuntimeKind>().ok() else {
+            continue;
+        };
+        let spec = match obj.get("version") {
+            None | Some(serde_json::Value::Null) => "*".to_string(),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(_) => {
+                return Err(format!(
+                    "package.json > devEngines.runtime[{idx}].version must be a non-empty string"
+                ));
+            }
+        };
+        let on_fail = match obj.get("onFail") {
+            None | Some(serde_json::Value::Null) => RuntimeOnFail::Error,
+            Some(serde_json::Value::String(s)) => RuntimeOnFail::parse(s.trim()).ok_or_else(|| {
+                format!(
+                    "package.json > devEngines.runtime[{idx}].onFail has unsupported value {s:?} (expected ignore, warn, error, or download)"
+                )
+            })?,
+            Some(_) => {
+                return Err(format!(
+                    "package.json > devEngines.runtime[{idx}].onFail must be a string"
+                ));
+            }
+        };
+        out.push(DetectedRuntimeVersion {
+            runtime,
+            spec,
+            source: VersionSource::DevEnginesRuntime,
+            on_fail: Some(on_fail),
+        });
+    }
+    Ok(out)
+}
+
+fn read_dev_engines_runtime_entries(
+    project_dir: &Path,
+    preloaded_package_json: Option<&str>,
+) -> DetectionResult<Vec<DetectedRuntimeVersion>> {
+    let owned_content;
+    let content = if let Some(preloaded) = preloaded_package_json {
+        preloaded
+    } else {
+        let path = project_dir.join("package.json");
+        match read_text_file_capped(&path, CONFIG_FILE_SIZE_CAP_BYTES) {
+            Ok(text) => {
+                owned_content = text;
+                &owned_content
+            }
+            Err(BoundedReadError::NotFound { .. } | BoundedReadError::TooLarge { .. }) => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    parse_dev_engines_runtime_from_str(content).map_err(|message| BoundedReadError::Io {
+        path: project_dir.join("package.json"),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, message),
+    })
+}
+
+fn detect_dev_engine_runtime(
+    project_dir: &Path,
+    runtime: RuntimeKind,
+    preloaded_package_json: Option<&str>,
+) -> DetectionResult<Option<DetectedRuntimeVersion>> {
+    let entries = read_dev_engines_runtime_entries(project_dir, preloaded_package_json)?;
+    Ok(entries.into_iter().find(|entry| entry.runtime == runtime))
 }
 
 fn detect_from_lpm_json_runtime(
@@ -313,6 +542,7 @@ fn detect_from_file(
         runtime: RuntimeKind::Node,
         spec,
         source,
+        on_fail: None,
     }))
 }
 
@@ -623,6 +853,58 @@ mod tests {
             detect_node_version(dir.path()),
             Err(BoundedReadError::InvalidUtf8 { path: error_path, .. }) if error_path == path
         ));
+    }
+
+    #[test]
+    fn dev_engines_runtime_precedence_ranks_between_lpm_json_and_nvmrc_and_supports_bun() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".nvmrc"), "18").unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{
+                "name": "app",
+                "devEngines": {
+                    "runtime": [
+                        { "name": "node", "version": ">=22.0.0", "onFail": "error" },
+                        { "name": "bun", "version": "^1.3.0", "onFail": "warn" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let detected = detect_runtime_versions(dir.path()).unwrap();
+        assert_eq!(detected.len(), 2);
+        assert_eq!(detected[0].runtime, RuntimeKind::Node);
+        assert_eq!(detected[0].spec, ">=22.0.0");
+        assert!(matches!(
+            detected[0].source,
+            VersionSource::DevEnginesRuntime
+        ));
+        assert_eq!(detected[0].on_fail, Some(RuntimeOnFail::Error));
+        assert_eq!(detected[1].runtime, RuntimeKind::Bun);
+        assert_eq!(detected[1].spec, "^1.3.0");
+        assert_eq!(detected[1].on_fail, Some(RuntimeOnFail::Warn));
+
+        // lpm.json overrides devEngines.runtime.
+        fs::write(dir.path().join("lpm.json"), r#"{"runtime":{"node":"20"}}"#).unwrap();
+        let overridden = detect_runtime_versions(dir.path()).unwrap();
+        assert_eq!(overridden[0].spec, "20");
+        assert!(matches!(overridden[0].source, VersionSource::LpmJson));
+        assert_eq!(overridden[0].on_fail, None);
+        assert_eq!(overridden[1].runtime, RuntimeKind::Bun);
+        assert_eq!(overridden[1].spec, "^1.3.0");
+    }
+
+    #[test]
+    fn dev_engines_runtime_rejects_unknown_on_fail_value() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"app","devEngines":{"runtime":{"name":"node","version":"22","onFail":"bogus"}}}"#,
+        )
+        .unwrap();
+        assert!(detect_runtime_versions(dir.path()).is_err());
     }
 
     // .nvmrc parsing -- comments, v prefix, lts/*

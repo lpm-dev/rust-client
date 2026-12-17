@@ -90,6 +90,12 @@ pub struct PackageJson {
     /// Engine version constraints (e.g., `{"node": ">=22.0.0"}`).
     pub engines: HashMap<String, String>,
 
+    /// Declared package manager specification (e.g., `"lpm@0.90.0"`).
+    pub package_manager: Option<String>,
+
+    /// Structured development engine constraints (`devEngines.runtime`, `devEngines.packageManager`).
+    pub dev_engines: Option<DevEngines>,
+
     /// Operating-system allow/deny selectors from package.json.
     pub os: Vec<String>,
 
@@ -205,6 +211,8 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
         publish_config: publish_config_from_value(obj.get("publishConfig")),
         lpm: optional_typed_field(obj, "lpm")?,
         engines: lossy_string_map_from_value(obj.get("engines")),
+        package_manager: string_field(obj, "packageManager"),
+        dev_engines: dev_engines_from_value(obj.get("devEngines")),
         os: lossy_string_vec_from_value(obj.get("os")),
         cpu: lossy_string_vec_from_value(obj.get("cpu")),
         libc: lossy_string_vec_from_value(obj.get("libc")),
@@ -213,6 +221,157 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
         bin: obj.get("bin").and_then(bin_config_from_value),
         catalogs: lossy_nested_string_map_from_value(obj.get("catalogs")),
         pnpm: optional_typed_field(obj, "pnpm")?,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DevEngineOnFail {
+    Ignore,
+    Warn,
+    #[default]
+    Error,
+    Download,
+}
+
+impl DevEngineOnFail {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Download => "download",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ignore" => Some(Self::Ignore),
+            "warn" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            "download" => Some(Self::Download),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevEngineEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, rename = "onFail")]
+    pub on_fail: DevEngineOnFail,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevEngines {
+    #[serde(default)]
+    pub runtime: Vec<DevEngineEntry>,
+    #[serde(default, rename = "packageManager")]
+    pub package_manager: Vec<DevEngineEntry>,
+    #[serde(skip)]
+    pub invalid_fields: Vec<String>,
+}
+
+fn parse_dev_engine_list(
+    field_name: &str,
+    value: Option<&serde_json::Value>,
+    invalid: &mut Vec<String>,
+) -> Vec<DevEngineEntry> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match value {
+        serde_json::Value::Object(_) => vec![value],
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        serde_json::Value::Null => return Vec::new(),
+        _ => {
+            invalid.push(format!(
+                "devEngines.{field_name} must be an object or array of objects"
+            ));
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            invalid.push(format!("devEngines.{field_name}[{idx}] must be an object"));
+            continue;
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            invalid.push(format!(
+                "devEngines.{field_name}[{idx}].name must be a non-empty string"
+            ));
+            continue;
+        };
+        let version = match obj.get("version") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                Some(s.trim().to_string())
+            }
+            Some(_) => {
+                invalid.push(format!(
+                    "devEngines.{field_name}[{idx}].version must be a non-empty string"
+                ));
+                continue;
+            }
+        };
+        let on_fail = match obj.get("onFail") {
+            None | Some(serde_json::Value::Null) => DevEngineOnFail::Error,
+            Some(serde_json::Value::String(s)) => match DevEngineOnFail::parse(s.trim()) {
+                Some(parsed) => parsed,
+                None => {
+                    invalid.push(format!(
+                        "devEngines.{field_name}[{idx}].onFail has unsupported value {s:?} (expected ignore, warn, error, or download)"
+                    ));
+                    continue;
+                }
+            },
+            Some(_) => {
+                invalid.push(format!(
+                    "devEngines.{field_name}[{idx}].onFail must be a string"
+                ));
+                continue;
+            }
+        };
+        out.push(DevEngineEntry {
+            name: name.to_string(),
+            version,
+            on_fail,
+        });
+    }
+    out
+}
+
+fn dev_engines_from_value(value: Option<&serde_json::Value>) -> Option<DevEngines> {
+    let value = value?;
+    if value.is_null() {
+        return None;
+    }
+    let mut invalid_fields = Vec::new();
+    let Some(obj) = value.as_object() else {
+        invalid_fields.push("devEngines must be an object".to_string());
+        return Some(DevEngines {
+            invalid_fields,
+            ..Default::default()
+        });
+    };
+    let runtime = parse_dev_engine_list("runtime", obj.get("runtime"), &mut invalid_fields);
+    let package_manager = parse_dev_engine_list(
+        "packageManager",
+        obj.get("packageManager"),
+        &mut invalid_fields,
+    );
+    Some(DevEngines {
+        runtime,
+        package_manager,
+        invalid_fields,
     })
 }
 
@@ -2494,5 +2653,45 @@ mod tests {
                 "non-object lpm.queries container must fail closed during query evaluation: {non_object}"
             );
         }
+    }
+
+    #[test]
+    fn dev_engines_parses_single_object_array_defaults_and_captures_invalid_entries() {
+        let single = serde_json::json!({
+            "name": "app",
+            "packageManager": "lpm@0.90.0",
+            "devEngines": {
+                "runtime": { "name": "node", "version": ">=22.0.0" },
+                "packageManager": { "name": "lpm", "version": "^0.90.0", "onFail": "warn" }
+            }
+        });
+        let parsed = package_json_from_value(&single).unwrap();
+        assert_eq!(parsed.package_manager.as_deref(), Some("lpm@0.90.0"));
+        let dev = parsed.dev_engines.as_ref().unwrap();
+        assert!(dev.invalid_fields.is_empty());
+        assert_eq!(dev.runtime.len(), 1);
+        assert_eq!(dev.runtime[0].name, "node");
+        assert_eq!(dev.runtime[0].version.as_deref(), Some(">=22.0.0"));
+        assert_eq!(dev.runtime[0].on_fail, DevEngineOnFail::Error);
+        assert_eq!(dev.package_manager.len(), 1);
+        assert_eq!(dev.package_manager[0].on_fail, DevEngineOnFail::Warn);
+
+        let multi = serde_json::json!({
+            "name": "app",
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": "22.5.0", "onFail": "download" },
+                    { "name": "bun", "version": "^1.3.0", "onFail": "ignore" },
+                    { "name": "node", "onFail": "bogus" }
+                ]
+            }
+        });
+        let parsed_multi = package_json_from_value(&multi).unwrap();
+        let dev_multi = parsed_multi.dev_engines.as_ref().unwrap();
+        assert_eq!(dev_multi.runtime.len(), 2);
+        assert_eq!(dev_multi.runtime[0].on_fail, DevEngineOnFail::Download);
+        assert_eq!(dev_multi.runtime[1].on_fail, DevEngineOnFail::Ignore);
+        assert_eq!(dev_multi.invalid_fields.len(), 1);
+        assert!(dev_multi.invalid_fields[0].contains("bogus"));
     }
 }

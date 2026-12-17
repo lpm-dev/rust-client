@@ -470,7 +470,7 @@ async fn prepare_runner_runtime(
                 .map(|entry| entry.runtime)
                 .collect::<Vec<_>>();
             super::run::ensure_detected_runtimes(selected)
-                .await
+                .await?
                 .inherit_unselected_from(root_hint, &runtimes)
         }
     };

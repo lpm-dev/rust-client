@@ -422,6 +422,7 @@ mod tests {
             root_resolutions: Default::default(),
             ambient_peer_installs: Vec::new(),
             removed_peers: Default::default(),
+            runtimes: Default::default(),
         }
     }
 

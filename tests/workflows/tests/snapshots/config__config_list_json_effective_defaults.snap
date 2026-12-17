@@ -5,7 +5,7 @@ expression: snapshot
 {
   "success": true,
   "action": "list",
-  "count": 44,
+  "count": 45,
   "entries": [
     {
       "key": "save-prefix",
@@ -201,6 +201,12 @@ expression: snapshot
     },
     {
       "key": "engine-strict",
+      "value": true,
+      "source": "built-in default",
+      "group": "Installation"
+    },
+    {
+      "key": "runtime-auto-download",
       "value": true,
       "source": "built-in default",
       "group": "Installation"

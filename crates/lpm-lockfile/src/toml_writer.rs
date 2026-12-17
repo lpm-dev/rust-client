@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use crate::model::{
     CatalogSnapshotEntry, CatalogSnapshots, ImporterSnapshot, LockedPackage, LockedProvenance,
     LockedRegistrySignature, LockedRootResolution, Lockfile, LockfileMetadata, LockfilePatch,
-    LockfilePatches, RootResolutions,
+    LockfilePatches, LockfileRuntimes, RootResolutions,
 };
 
 #[inline]
@@ -285,6 +285,20 @@ fn write_root_resolutions(out: &mut String, path: &mut String, resolutions: &Roo
     for (key, resolution) in resolutions {
         let saved = push_child_path(path, key);
         write_root_resolution(out, path, resolution);
+        path.truncate(saved);
+    }
+}
+
+fn write_runtimes(out: &mut String, path: &mut String, runtimes: &LockfileRuntimes) {
+    for (name, runtime) in runtimes {
+        let saved = push_child_path(path, name);
+        write_table_header(out, path);
+        write_kv_bare_str(out, "version", &runtime.version);
+        if !runtime.checksums.is_empty() {
+            let saved_checksums = push_child_path(path, "checksums");
+            write_string_map_table(out, path, &runtime.checksums);
+            path.truncate(saved_checksums);
+        }
         path.truncate(saved);
     }
 }
@@ -717,6 +731,12 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
 
     if !lockfile.removed_peers.is_empty() {
         write_removed_peers_table(&mut out, "removed-peers", &lockfile.removed_peers);
+    }
+
+    if !lockfile.runtimes.is_empty() {
+        path.push_str("runtimes");
+        write_runtimes(&mut out, &mut path, &lockfile.runtimes);
+        path.clear();
     }
 
     out

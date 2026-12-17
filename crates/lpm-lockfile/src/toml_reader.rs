@@ -6,7 +6,7 @@ use crate::error::LockfileError;
 use crate::model::{
     CatalogSnapshotEntry, CatalogSnapshots, ImporterSnapshot, LockedPackage, LockedProvenance,
     LockedRegistrySignature, LockedRootResolution, Lockfile, LockfileMetadata, LockfilePatch,
-    LockfilePatches, RootResolutions,
+    LockfilePatches, LockfileRuntime, RootResolutions,
 };
 
 pub(crate) fn deserialize_lockfile_from_toml(input: &str) -> Result<Lockfile, LockfileError> {
@@ -865,6 +865,8 @@ enum Section {
     ImporterMap(ImporterMapField),
     ImporterCatalogMap(String),
     ImporterRemovedPeers,
+    Runtime(String),
+    RuntimeChecksums(String),
 }
 
 struct ParserState {
@@ -895,6 +897,7 @@ impl ParserState {
                 root_resolutions: RootResolutions::new(),
                 ambient_peer_installs: Vec::new(),
                 removed_peers: BTreeMap::new(),
+                runtimes: BTreeMap::new(),
             },
             root_seen: 0,
             active_pkg: None,
@@ -1002,7 +1005,19 @@ impl ParserState {
             | Section::ImporterBody
             | Section::ImporterMap(_)
             | Section::ImporterCatalogMap(_)
-            | Section::ImporterRemovedPeers => Some(()),
+            | Section::ImporterRemovedPeers
+            | Section::RuntimeChecksums(_) => Some(()),
+            Section::Runtime(name) => {
+                if self
+                    .lockfile
+                    .runtimes
+                    .get(&name)
+                    .is_some_and(|r| r.version.is_empty())
+                {
+                    return None;
+                }
+                Some(())
+            }
             Section::Metadata { seen } => {
                 if (seen & META_VERSION) == 0 {
                     return None;
@@ -1224,6 +1239,28 @@ impl ParserState {
             }
             "importers" if !is_array && segments.len() >= 2 => {
                 self.enter_importer_header(segments, continues_imp_prov_snap)
+            }
+            "runtimes" if !is_array && segments.len() == 2 => {
+                let name = segments[1].as_ref();
+                if self.lockfile.runtimes.contains_key(name) {
+                    return None;
+                }
+                self.lockfile
+                    .runtimes
+                    .insert(name.to_owned(), LockfileRuntime::default());
+                self.section = Section::Runtime(name.to_owned());
+                Some(())
+            }
+            "runtimes"
+                if !is_array && segments.len() == 3 && segments[2].as_ref() == "checksums" =>
+            {
+                let name = segments[1].as_ref();
+                let entry = self.lockfile.runtimes.get(name)?;
+                if !entry.checksums.is_empty() {
+                    return None;
+                }
+                self.section = Section::RuntimeChecksums(name.to_owned());
+                Some(())
             }
             _ => None,
         }
@@ -1484,6 +1521,25 @@ impl ParserState {
                 let peers = cursor.parse_str_array_value()?;
                 let imp = self.active_importer.as_mut()?;
                 if imp.snapshot.removed_peers.insert(id, peers).is_some() {
+                    return None;
+                }
+                Some(())
+            }
+            Section::Runtime(name) => match key.as_ref() {
+                "version" => {
+                    let runtime = self.lockfile.runtimes.get_mut(name)?;
+                    if !runtime.version.is_empty() {
+                        return None;
+                    }
+                    runtime.version = cursor.parse_string_value()?.into_owned();
+                    Some(())
+                }
+                _ => None,
+            },
+            Section::RuntimeChecksums(name) => {
+                let val = cursor.parse_string_value()?.into_owned();
+                let runtime = self.lockfile.runtimes.get_mut(name)?;
+                if runtime.checksums.insert(key.into_owned(), val).is_some() {
                     return None;
                 }
                 Some(())
@@ -2289,5 +2345,50 @@ mod tests {
             .expect("fast reader must parse projected importer lockfile without fallback");
         let projected_ref: Lockfile = toml::from_str(&projected).unwrap();
         assert_eq!(projected_fast, projected_ref);
+    }
+
+    #[test]
+    fn fast_reader_roundtrips_runtimes_section_with_checksums() {
+        let mut lockfile = Lockfile::new();
+        lockfile.runtimes.insert(
+            "node".to_string(),
+            crate::LockfileRuntime {
+                version: "22.14.0".to_string(),
+                checksums: BTreeMap::from([
+                    (
+                        "darwin-arm64".to_string(),
+                        "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            .to_string(),
+                    ),
+                    (
+                        "linux-x64".to_string(),
+                        "sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                            .to_string(),
+                    ),
+                ]),
+            },
+        );
+        lockfile.runtimes.insert(
+            "bun".to_string(),
+            crate::LockfileRuntime {
+                version: "1.2.4".to_string(),
+                checksums: BTreeMap::from([(
+                    "darwin-arm64".to_string(),
+                    "sha256-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                        .to_string(),
+                )]),
+            },
+        );
+
+        let encoded = lockfile.to_toml().unwrap();
+        assert!(encoded.contains("[runtimes.node]"), "{encoded}");
+        assert!(encoded.contains("[runtimes.node.checksums]"), "{encoded}");
+        assert!(encoded.contains("[runtimes.bun]"), "{encoded}");
+
+        let fast = try_parse_lockfile_fast(&encoded)
+            .expect("fast reader must parse [runtimes] section without fallback");
+        let reference: Lockfile = toml::from_str(&encoded).unwrap();
+        assert_eq!(fast, reference);
+        assert_eq!(fast.runtimes, lockfile.runtimes);
     }
 }

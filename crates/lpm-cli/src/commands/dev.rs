@@ -1090,7 +1090,7 @@ async fn prepare_service_runtime_hints(
                 let selected_runtimes: Vec<_> =
                     selectors.iter().map(|selector| selector.runtime).collect();
                 super::run::ensure_detected_runtimes(selectors)
-                    .await
+                    .await?
                     .inherit_unselected_from(root_hint, &selected_runtimes)
             };
             super::run::validate_runtime_with_cache(
@@ -1581,6 +1581,7 @@ pub async fn run(
     )
     .await?;
 
+    let runtime_hint = runtime_hint?;
     startup.env_status = env_status;
     let https_setup: Option<DevCertSetup> = https_setup;
     let script_path =

@@ -497,6 +497,7 @@ mod tests {
             root_resolutions: lpm_lockfile::RootResolutions::new(),
             ambient_peer_installs: Vec::new(),
             removed_peers: std::collections::BTreeMap::new(),
+            runtimes: std::collections::BTreeMap::new(),
         }
     }
 

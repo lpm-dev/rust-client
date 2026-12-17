@@ -2054,6 +2054,7 @@ fn lockfiles_equal_ignoring_version(
         root_resolutions: left_root_resolutions,
         ambient_peer_installs: left_ambient_peer_installs,
         removed_peers: left_removed_peers,
+        runtimes: left_runtimes,
     } = left;
     let lpm_lockfile::Lockfile {
         metadata:
@@ -2072,6 +2073,7 @@ fn lockfiles_equal_ignoring_version(
         root_resolutions: right_root_resolutions,
         ambient_peer_installs: right_ambient_peer_installs,
         removed_peers: right_removed_peers,
+        runtimes: right_runtimes,
     } = right;
     left_resolved_with == right_resolved_with
         && left_auto_isolated == right_auto_isolated
@@ -2085,6 +2087,7 @@ fn lockfiles_equal_ignoring_version(
         && left_root_resolutions == right_root_resolutions
         && left_ambient_peer_installs == right_ambient_peer_installs
         && left_removed_peers == right_removed_peers
+        && left_runtimes == right_runtimes
 }
 
 pub(crate) fn project_lockfile_unchanged(

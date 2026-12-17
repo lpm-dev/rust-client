@@ -495,6 +495,34 @@ pub fn resolve_node_on_path_with_observed(
     PathNodeVersionCache::default().resolve_with_observed(cwd, path, observed)
 }
 
+/// Resolve the Bun executable and version on an explicit script `PATH`.
+pub fn resolve_bun_on_path(cwd: &Path, path: &OsStr) -> PathNodeResolution {
+    let Some(executable) = runtime_executable_in_path(cwd, path, detect::RuntimeKind::Bun) else {
+        return PathNodeResolution {
+            version: None,
+            runtime_fingerprint: None,
+            executable: None,
+        };
+    };
+    let output = Command::new(&executable)
+        .arg("--version")
+        .current_dir(cwd)
+        .env("PATH", path)
+        .output();
+    let version = output.ok().filter(|o| o.status.success()).and_then(|o| {
+        let raw = String::from_utf8_lossy(&o.stdout);
+        let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+        lpm_semver::Version::parse(trimmed)
+            .ok()
+            .map(|v| v.to_string())
+    });
+    PathNodeResolution {
+        version,
+        runtime_fingerprint: None,
+        executable: Some(executable),
+    }
+}
+
 /// Fingerprint the Node executable selected by a script's cwd and `PATH`.
 pub fn probe_node_fingerprint_on_path(cwd: &Path, path: &OsStr) -> Option<String> {
     let executable = node_executable_in_path(cwd, path)?;
@@ -985,6 +1013,7 @@ mod tests {
             runtime: detect::RuntimeKind::Node,
             spec: ">=18".to_string(),
             source: detect::VersionSource::PackageJsonEngines,
+            on_fail: None,
         };
 
         assert!(matches!(
