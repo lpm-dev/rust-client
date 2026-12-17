@@ -445,7 +445,10 @@ impl SessionView {
                 .preview
                 .as_ref()
                 .is_some_and(|preview| preview.listening)
-            && let Some(host) = self.proxy_hosts.first()
+            && let Some(host) = self.proxy_hosts.iter().find(|host| {
+                host.len() > ".localhost".len()
+                    && host[host.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost")
+            })
         {
             return host.clone();
         }
@@ -1776,9 +1779,13 @@ mod tests {
             listeners: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
             owners: vec![1],
         });
-        session.proxy_hosts = vec!["shop.localhost".to_string()];
+        session.proxy_hosts = vec!["shop.test".to_string(), "shop.localhost".to_string()];
         assert_eq!(session.display_address(), "shop.localhost");
 
+        session.proxy_hosts = vec!["shop.test".to_string()];
+        assert_eq!(session.display_address(), "http://localhost:4321/");
+
+        session.proxy_hosts = vec!["shop.localhost".to_string()];
         session.preview.as_mut().unwrap().listening = false;
         assert_eq!(
             session.display_address(),

@@ -1,18 +1,23 @@
-//! Phone reachability planning and crisp BMP QR code rendering for Sessions.
+//! Phone reachability planning and compact 1-bit BMP QR rendering for Sessions.
 
 use crate::model::{LanAccess, SessionState, SessionView};
 use lpm_common::{LocalScheme, LpmRoot};
-use lpm_network::NetworkAddress;
 use lpm_network::qr::QrMatrix;
-use lpm_runner::dev_session::{DevSessionId, TunnelAccess};
-use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use lpm_network::{InterfaceType, NetworkAddress};
+use lpm_runner::dev_session::{DevSessionId, DevSessionState, TunnelAccess};
+use lpm_runner::ports::{ConnectProbe, ListeningAddressFamily, ListeningPort};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 /// Documentation page for trusting LPM's local HTTPS CA on a phone.
 pub const HTTPS_TRUST_DOCS_URL: &str =
     "https://cli.lpm.dev/docs/infra/local-https#use-https-on-another-device";
 
-const MAX_QR_BMP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QR_BMP_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LAN_DESTINATIONS: usize = 5;
+const LISTENER_TABLE_TIMEOUT: Duration = Duration::from_secs(2);
+const DUAL_STACK_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// How a phone reaches a planned destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +26,9 @@ pub enum PhoneAccess {
         domain: String,
     },
     ProtectedTunnel {
+        domain: String,
+    },
+    UnknownTunnel {
         domain: String,
     },
     Lan {
@@ -46,6 +54,18 @@ pub struct PhoneDestination {
     pub requires_tunnel_token: bool,
 }
 
+/// Verified non-loopback listener inventory owned by a session on one `(scheme, port)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedLanTarget {
+    pub scheme: LocalScheme,
+    pub port: u16,
+    pub owned_addresses: Vec<IpAddr>,
+    /// True when an owned `[::]` socket also accepts IPv4 connections (dual-stack).
+    pub dual_stack_v4: bool,
+    /// Addresses on `port` held by a process outside this session.
+    pub contested_addresses: Vec<IpAddr>,
+}
+
 /// Everything the Test-on-phone view needs for one verified session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhonePlan {
@@ -64,111 +84,310 @@ pub fn resolve_phone_plan(
     root: &LpmRoot,
     id: &DevSessionId,
     generation: u64,
+    display_title: Option<String>,
 ) -> Result<PhonePlan, String> {
+    let observation = lpm_runner::dev_session::observe_sessions_with_id(root, id.as_str())
+        .map_err(|error| error.to_string())?;
+    let mut matches = observation.sessions().iter().filter(|observed| {
+        observed
+            .launch()
+            .is_some_and(|launch| &launch.session_id == id)
+    });
+    let observed = matches
+        .next()
+        .ok_or_else(|| format!("no running session has the ID `{}`", &id.as_str()[..8]))?;
+    if matches.next().is_some() {
+        return Err(format!(
+            "more than one session record carries the ID `{}`, so no QR code was shown",
+            &id.as_str()[..8]
+        ));
+    }
+    let launch = observed
+        .launch()
+        .ok_or_else(|| "the session record has no launch metadata".to_string())?;
+    if launch.generation != generation {
+        return Err("the session changed since it was listed; refresh and try again".to_string());
+    }
+    if observed.state() != DevSessionState::Active || !observed.preview_listening() {
+        return Err("the session's server is not listening right now".to_string());
+    }
+
     let snapshot =
         crate::model::snapshot_of(root, id.as_str()).map_err(|error| error.to_string())?;
     let session =
         crate::open::find_exact(&snapshot, id, generation).map_err(|error| error.to_string())?;
-    if session.state != SessionState::Ready {
-        return Err("The session's server is not ready. Refresh and try again.".to_string());
-    }
-    if session.preview.as_ref().is_none_or(|p| !p.listening) {
-        return Err("The session's server is not listening right now.".to_string());
+    if session.state != SessionState::Ready || session.preview.as_ref().is_none_or(|p| !p.listening)
+    {
+        return Err("the session's server is not listening right now".to_string());
     }
 
-    let raw_addresses = lpm_network::interfaces::get_network_addresses().unwrap_or_default();
-    let addresses: Vec<NetworkAddress> = raw_addresses
-        .into_iter()
-        .filter(|addr| {
-            addr.interface_type != lpm_network::InterfaceType::Loopback
-                && addr.interface_type != lpm_network::InterfaceType::Docker
-        })
-        .collect();
+    let mut owned_targets = Vec::new();
+    let mut addresses = Vec::new();
+    let mut vpn_warning = None;
 
-    let mut warnings = Vec::new();
-    if let Some(vpn_info) = lpm_network::vpn::detect_vpn(&addresses) {
-        warnings.push(format!(
-            "VPN active ({vpn_info}) — your phone may not reach local Wi-Fi addresses."
-        ));
-    }
-    if let Some(fw_warning) = lpm_network::firewall::check_firewall() {
-        warnings.push(fw_warning);
+    if let Some(lan) = session.lan {
+        let raw_addresses = lpm_network::interfaces::get_network_addresses().unwrap_or_default();
+        addresses = raw_addresses
+            .into_iter()
+            .filter(|addr| {
+                addr.interface_type != InterfaceType::Loopback
+                    && addr.interface_type != InterfaceType::Docker
+            })
+            .collect();
+        vpn_warning = lpm_network::vpn::detect_vpn(&addresses).map(|vpn_info| {
+            format!("VPN active ({vpn_info}) — your phone may not reach local Wi-Fi addresses.")
+        });
+
+        let owners: Vec<u32> = std::iter::once(observed.session().lpm_pid)
+            .chain(observed.session().owner_pid)
+            .collect();
+        let mut candidate_ports: Vec<(LocalScheme, u16)> = Vec::new();
+        match lan {
+            LanAccess::Lpm { scheme, port } => candidate_ports.push((scheme, port)),
+            LanAccess::Server => {
+                if let Some(preview) = session.preview.as_ref() {
+                    candidate_ports.push((preview.scheme, preview.port));
+                }
+                let target = &observed.session().target;
+                if !candidate_ports.iter().any(|(_, port)| *port == target.port) {
+                    candidate_ports.push((target.scheme, target.port));
+                }
+            }
+        }
+
+        for (scheme, port) in candidate_ports {
+            if let Some(ports) = lpm_runner::ports::list_listening_ports_on_port(
+                port,
+                &owners,
+                LISTENER_TABLE_TIMEOUT,
+            ) {
+                let mut target = classify_port_listeners(scheme, port, &owners, &ports);
+                if target
+                    .owned_addresses
+                    .contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+                    && !target
+                        .owned_addresses
+                        .contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                    && !target
+                        .contested_addresses
+                        .contains(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    && !target
+                        .contested_addresses
+                        .contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                {
+                    let probe = lpm_runner::ports::probe_connection(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                        DUAL_STACK_PROBE_TIMEOUT,
+                    );
+                    target.dual_stack_v4 = probe == ConnectProbe::Accepted;
+                }
+                if !target.owned_addresses.is_empty() {
+                    owned_targets.push(target);
+                }
+            }
+        }
     }
 
-    Ok(plan_phone_targets(
+    let mut plan = plan_phone_targets(
         session,
         id.clone(),
         generation,
+        display_title,
+        &owned_targets,
         &addresses,
-        warnings,
-    ))
+        Vec::new(),
+    );
+
+    // Only invoke the firewall check when we actually have LAN destinations to warn about.
+    let has_lan = plan
+        .destinations
+        .iter()
+        .any(|dest| matches!(dest.access, PhoneAccess::Lan { .. }));
+    if has_lan {
+        if let Some(warning) = vpn_warning {
+            plan.warnings.push(warning);
+        }
+        if let Some(fw_warning) = lpm_network::firewall::check_firewall() {
+            plan.warnings.push(fw_warning);
+        }
+    }
+
+    Ok(plan)
 }
 
-/// Computes phone-reachable destinations from an already-verified session and
-/// discovered network interfaces. Pure and deterministic for unit testing.
+fn listener_ip(listener: &ListeningPort) -> Option<IpAddr> {
+    match listener.address.as_deref() {
+        None => match listener.address_family {
+            Some(ListeningAddressFamily::Ipv4) => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            Some(ListeningAddressFamily::Ipv6) => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            None => None,
+        },
+        Some(raw) => raw.parse::<IpAddr>().ok(),
+    }
+}
+
+fn classify_port_listeners(
+    scheme: LocalScheme,
+    port: u16,
+    owners: &[u32],
+    ports: &[ListeningPort],
+) -> OwnedLanTarget {
+    let mut owned_addresses = Vec::new();
+    let mut contested_addresses = Vec::new();
+
+    for listener in ports {
+        if listener.port != port {
+            continue;
+        }
+        let Some(ip) = listener_ip(listener) else {
+            continue;
+        };
+        let is_owner = listener.pid.is_some_and(|pid| owners.contains(&pid));
+        if is_owner {
+            if !ip.is_loopback() && !owned_addresses.contains(&ip) {
+                owned_addresses.push(ip);
+            }
+        } else if !contested_addresses.contains(&ip) {
+            contested_addresses.push(ip);
+        }
+    }
+
+    OwnedLanTarget {
+        scheme,
+        port,
+        owned_addresses,
+        dual_stack_v4: false,
+        contested_addresses,
+    }
+}
+
+/// Computes phone-reachable destinations from an already-verified session,
+/// owned LAN listener inventory, and discovered network interfaces.
 pub fn plan_phone_targets(
     session: &SessionView,
     session_id: DevSessionId,
     generation: u64,
+    display_title: Option<String>,
+    owned_lan_targets: &[OwnedLanTarget],
     addresses: &[NetworkAddress],
     warnings: Vec<String>,
 ) -> PhonePlan {
-    let mut title = session.title();
-    if let Some(service) = &session.service {
-        title.push_str(" · ");
-        title.push_str(service);
-    }
-    if let Some(script) = &session.script {
-        title.push_str(" · ");
-        title.push_str(script);
-    }
+    let title = display_title.unwrap_or_else(|| {
+        let mut fallback = session.title();
+        if let Some(service) = &session.service {
+            fallback.push_str(" · ");
+            fallback.push_str(service);
+        }
+        if let Some(script) = &session.script {
+            fallback.push_str(" · ");
+            fallback.push_str(script);
+        }
+        fallback
+    });
 
     let base_path = session
         .preview
         .as_ref()
         .map_or_else(|| "/".to_string(), |p| normalize_base_path(&p.base_path));
 
-    let mut destinations = Vec::new();
+    let mut lan_destinations = Vec::new();
     let mut seen_urls = HashSet::new();
 
-    if let Some(lan) = session.lan {
-        let matching = matching_lan_addresses(lan, session.preview.as_ref(), addresses);
-        let (scheme, port) = match lan {
-            LanAccess::Lpm { scheme, port } => (scheme, port),
-            LanAccess::Server => match session.preview.as_ref() {
-                Some(preview) => (preview.scheme, preview.port),
-                None => (LocalScheme::Http, 0),
-            },
-        };
-        if port > 0 {
-            for addr in matching {
-                let Ok(parsed_ip) = addr.ip.parse::<IpAddr>() else {
-                    continue;
-                };
-                if parsed_ip.is_loopback() || parsed_ip.is_unspecified() {
-                    continue;
-                }
-                let url = format_lan_url(scheme, parsed_ip, port, &base_path);
-                if !seen_urls.insert(url.clone()) {
-                    continue;
-                }
-                let label = format!("{} ({})", addr.interface_type, addr.interface_name);
-                destinations.push(PhoneDestination {
-                    label,
-                    url,
-                    access: PhoneAccess::Lan {
-                        interface_name: addr.interface_name.clone(),
-                        interface_type: addr.interface_type.to_string(),
-                        ip: addr.ip.clone(),
-                        scheme,
-                        port,
-                    },
-                    https_untrusted_hint: scheme == LocalScheme::Https,
-                    requires_tunnel_token: false,
-                });
+    // Order IPv4 addresses ahead of IPv6 so phones default to broadly routable Wi-Fi IPv4.
+    let mut usable_addrs: Vec<&NetworkAddress> = addresses
+        .iter()
+        .filter(|addr| {
+            !matches!(
+                addr.interface_type,
+                InterfaceType::Loopback | InterfaceType::Docker | InterfaceType::Vpn
+            )
+        })
+        .collect();
+    usable_addrs.sort_by_key(|addr| (addr.is_ipv6, !addr.is_preferred));
+
+    for target in owned_lan_targets {
+        if target.port == 0 {
+            continue;
+        }
+        let covers_all_v4 = target
+            .owned_addresses
+            .contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            || (target.dual_stack_v4
+                && target
+                    .owned_addresses
+                    .contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        let covers_all_v6 = target
+            .owned_addresses
+            .contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+
+        for addr in &usable_addrs {
+            if lan_destinations.len() >= MAX_LAN_DESTINATIONS {
+                break;
             }
+            let Ok(parsed_ip) = addr.ip.parse::<IpAddr>() else {
+                continue;
+            };
+            if parsed_ip.is_loopback() || parsed_ip.is_unspecified() {
+                continue;
+            }
+            let owned = match parsed_ip {
+                IpAddr::V4(_) => covers_all_v4 || target.owned_addresses.contains(&parsed_ip),
+                IpAddr::V6(_) => covers_all_v6 || target.owned_addresses.contains(&parsed_ip),
+            };
+            if !owned {
+                continue;
+            }
+            let contested = target.contested_addresses.contains(&parsed_ip)
+                || match parsed_ip {
+                    IpAddr::V4(_) => target
+                        .contested_addresses
+                        .contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                    IpAddr::V6(_) => target
+                        .contested_addresses
+                        .contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+                };
+            if contested {
+                continue;
+            }
+            let url = format_lan_url(target.scheme, parsed_ip, target.port, &base_path);
+            if !seen_urls.insert(url.clone()) {
+                continue;
+            }
+            lan_destinations.push(PhoneDestination {
+                label: format!("{} ({})", addr.interface_type, addr.interface_name),
+                url,
+                access: PhoneAccess::Lan {
+                    interface_name: addr.interface_name.clone(),
+                    interface_type: addr.interface_type.to_string(),
+                    ip: addr.ip.clone(),
+                    scheme: target.scheme,
+                    port: target.port,
+                },
+                https_untrusted_hint: target.scheme == LocalScheme::Https,
+                requires_tunnel_token: false,
+            });
         }
     }
+
+    // Disambiguate when multiple addresses share the same interface label.
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for dest in &lan_destinations {
+        *label_counts.entry(dest.label.clone()).or_insert(0) += 1;
+    }
+    for dest in &mut lan_destinations {
+        if label_counts.get(&dest.label).copied().unwrap_or(0) > 1
+            && let PhoneAccess::Lan {
+                interface_name,
+                interface_type,
+                ip,
+                ..
+            } = &dest.access
+        {
+            dest.label = format!("{interface_type} ({interface_name} · {ip})");
+        }
+    }
+
+    let mut destinations = lan_destinations;
 
     if let Some(tunnel) = &session.tunnel
         && let Some(domain) = tunnel.domain.as_deref()
@@ -184,12 +403,19 @@ pub fn plan_phone_targets(
                     },
                     false,
                 ),
-                TunnelAccess::Protected | TunnelAccess::Unknown => (
+                TunnelAccess::Protected => (
                     "Protected tunnel".to_string(),
                     PhoneAccess::ProtectedTunnel {
                         domain: domain.to_string(),
                     },
                     true,
+                ),
+                TunnelAccess::Unknown => (
+                    "Tunnel".to_string(),
+                    PhoneAccess::UnknownTunnel {
+                        domain: domain.to_string(),
+                    },
+                    false,
                 ),
             };
             destinations.push(PhoneDestination {
@@ -202,10 +428,11 @@ pub fn plan_phone_targets(
         }
     }
 
-    let loopback_only = destinations.is_empty();
-    let network_hint_command = loopback_only.then(|| "lpm dev --network".to_string());
+    let loopback_only = destinations.is_empty() && session.lan.is_none();
+    let network_hint_command = destinations
+        .is_empty()
+        .then(|| "lpm dev --network".to_string());
 
-    // VPN/firewall warnings only matter for LAN targets.
     let has_lan = destinations
         .iter()
         .any(|dest| matches!(dest.access, PhoneAccess::Lan { .. }));
@@ -220,42 +447,6 @@ pub fn plan_phone_targets(
         loopback_only,
         network_hint_command,
     }
-}
-
-fn matching_lan_addresses<'a>(
-    lan: LanAccess,
-    preview: Option<&crate::model::Preview>,
-    addresses: &'a [NetworkAddress],
-) -> Vec<&'a NetworkAddress> {
-    let mut usable: Vec<&NetworkAddress> = addresses
-        .iter()
-        .filter(|addr| {
-            addr.interface_type != lpm_network::InterfaceType::Loopback
-                && addr.interface_type != lpm_network::InterfaceType::Docker
-        })
-        .collect();
-
-    match lan {
-        LanAccess::Lpm { .. } => {
-            // `lpm dev --network` binds IPv4 LAN interfaces (or 0.0.0.0 for HTTPS).
-            usable.retain(|addr| !addr.is_ipv6);
-        }
-        LanAccess::Server => {
-            let listeners = preview.map_or(&[][..], |p| p.listeners.as_slice());
-            let covers_all_v4 = listeners.contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-            let covers_all_v6 = listeners.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-            usable.retain(|addr| {
-                let Ok(ip) = addr.ip.parse::<IpAddr>() else {
-                    return false;
-                };
-                match ip {
-                    IpAddr::V4(_) => covers_all_v4 || listeners.contains(&ip),
-                    IpAddr::V6(_) => covers_all_v6 || listeners.contains(&ip),
-                }
-            });
-        }
-    }
-    usable
 }
 
 fn normalize_base_path(base_path: &str) -> String {
@@ -276,20 +467,37 @@ fn format_lan_url(scheme: LocalScheme, ip: IpAddr, port: u16, base_path: &str) -
 }
 
 fn is_safe_public_domain(domain: &str) -> bool {
-    !domain.is_empty()
-        && domain.len() <= 253
-        && !domain.eq_ignore_ascii_case("localhost")
-        && !domain.to_ascii_lowercase().ends_with(".localhost")
-        && domain
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+    let trimmed = domain.trim_end_matches('.');
+    if trimmed.is_empty()
+        || !trimmed.contains('.')
+        || trimmed.parse::<IpAddr>().is_ok()
+        || !crate::model::is_hostname(trimmed)
+    {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    if trimmed.len() > ".localhost".len()
+        && trimmed[trimmed.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost")
+    {
+        return false;
+    }
+    true
 }
 
-/// Encodes `matrix` into a crisp, uncompressed 24-bit BGR BMP with a pure white
-/// `quiet_modules` border (dark modules `#000000`, light modules `#FFFFFF`).
-///
-/// Using an uncompressed BMP lets macOS `NSImage::initWithData` load the QR
-/// bitmap with zero extra image crates or CoreImage/AppKit C-symbol linkage.
+/// Picks an integer module pixel size so the encoded QR bitmap (including quiet
+/// zone) is at least `target_px` wide, avoiding blurry upscaling on Retina displays.
+pub fn recommended_qr_module_px(matrix_width: usize, quiet_modules: u32, target_px: u32) -> u32 {
+    let total_modules = u32::try_from(matrix_width)
+        .unwrap_or(1)
+        .saturating_add(quiet_modules.saturating_mul(2))
+        .max(1);
+    target_px.div_ceil(total_modules).max(4)
+}
+
+/// Encodes `matrix` into a compact, uncompressed 1-bit palettized BMP with a
+/// pure white `quiet_modules` border (palette 0 = `#FFFFFF`, palette 1 = `#000000`).
 pub fn encode_qr_bmp(matrix: &QrMatrix, module_px: u32, quiet_modules: u32) -> Option<Vec<u8>> {
     if matrix.width == 0 || module_px == 0 {
         return None;
@@ -301,10 +509,13 @@ pub fn encode_qr_bmp(matrix: &QrMatrix, module_px: u32, quiet_modules: u32) -> O
     let width_u32 = u32::try_from(matrix.width).ok()?;
     let total_modules = width_u32.checked_add(quiet_modules.checked_mul(2)?)?;
     let img_px = total_modules.checked_mul(module_px)?;
-    let row_bytes = img_px.checked_mul(3)?;
+    // 1 bit per pixel, padded to 4-byte row boundary.
+    let row_bytes = img_px.checked_add(7)? / 8;
     let stride = row_bytes.checked_add(3)? & !3;
     let pixel_bytes = stride.checked_mul(img_px)?;
-    let file_size = 54u32.checked_add(pixel_bytes)?;
+    // 14-byte BITMAPFILEHEADER + 40-byte BITMAPINFOHEADER + 8-byte 2-color palette = 62 bytes.
+    const PIXEL_OFFSET: u32 = 62;
+    let file_size = PIXEL_OFFSET.checked_add(pixel_bytes)?;
     if (file_size as usize) > MAX_QR_BMP_BYTES {
         return None;
     }
@@ -315,34 +526,31 @@ pub fn encode_qr_bmp(matrix: &QrMatrix, module_px: u32, quiet_modules: u32) -> O
     bmp.extend_from_slice(&file_size.to_le_bytes());
     bmp.extend_from_slice(&0u16.to_le_bytes());
     bmp.extend_from_slice(&0u16.to_le_bytes());
-    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&PIXEL_OFFSET.to_le_bytes());
     // BITMAPINFOHEADER (40 bytes)
     bmp.extend_from_slice(&40u32.to_le_bytes());
     bmp.extend_from_slice(&img_px.to_le_bytes());
     bmp.extend_from_slice(&img_px.to_le_bytes());
     bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
-    bmp.extend_from_slice(&24u16.to_le_bytes()); // bits per pixel
-    bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB (uncompressed)
+    bmp.extend_from_slice(&1u16.to_le_bytes()); // 1 bit per pixel
+    bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
     bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
-    bmp.extend_from_slice(&2835u32.to_le_bytes()); // ~72 DPI X
-    bmp.extend_from_slice(&2835u32.to_le_bytes()); // ~72 DPI Y
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&2835u32.to_le_bytes());
+    bmp.extend_from_slice(&2835u32.to_le_bytes());
+    bmp.extend_from_slice(&2u32.to_le_bytes()); // biClrUsed
+    bmp.extend_from_slice(&2u32.to_le_bytes()); // biClrImportant
+    // Color table (BGRA): index 0 = white, index 1 = black
+    bmp.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x00]);
+    bmp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
 
-    // Start all pixel data pure white (0xFF), with zero padding bytes at end of each row.
-    bmp.resize(file_size as usize, 0xFF);
+    // Zero bits map to index 0 (white background + quiet zone + zero row padding).
+    bmp.resize(file_size as usize, 0x00);
+
     let stride_usize = stride as usize;
-    let row_bytes_usize = row_bytes as usize;
     let img_px_usize = img_px as usize;
     let module_px_usize = module_px as usize;
     let quiet_usize = quiet_modules as usize;
-
-    for bmp_row in 0..img_px_usize {
-        let row_start = 54 + bmp_row * stride_usize;
-        for pad in row_bytes_usize..stride_usize {
-            bmp[row_start + pad] = 0;
-        }
-    }
+    let pixel_base = PIXEL_OFFSET as usize;
 
     // Standard bottom-up BMP: visual row `y` maps to BMP row `(img_px - 1 - y)`.
     for my in 0..matrix.width {
@@ -354,10 +562,11 @@ pub fn encode_qr_bmp(matrix: &QrMatrix, module_px: u32, quiet_modules: u32) -> O
             let y0 = (my + quiet_usize) * module_px_usize;
             for dy in 0..module_px_usize {
                 let bmp_row = img_px_usize - 1 - (y0 + dy);
-                let row_start = 54 + bmp_row * stride_usize;
-                let px_start = row_start + x0 * 3;
-                let px_end = px_start + module_px_usize * 3;
-                bmp[px_start..px_end].fill(0x00);
+                let row_start = pixel_base + bmp_row * stride_usize;
+                for dx in 0..module_px_usize {
+                    let x = x0 + dx;
+                    bmp[row_start + (x / 8)] |= 0x80 >> (x % 8);
+                }
             }
         }
     }
@@ -370,7 +579,6 @@ mod tests {
     use super::*;
     use crate::label::ProjectLabel;
     use crate::model::{Preview, Tunnel};
-    use lpm_network::InterfaceType;
     use std::path::PathBuf;
 
     fn sample_id() -> DevSessionId {
@@ -414,12 +622,12 @@ mod tests {
         }
     }
 
-    fn wifi_addr(ip: &str) -> NetworkAddress {
+    fn iface_addr(name: &str, kind: InterfaceType, ip: &str, preferred: bool) -> NetworkAddress {
         NetworkAddress {
             ip: ip.to_string(),
-            interface_name: "en0".to_string(),
-            interface_type: InterfaceType::WiFi,
-            is_preferred: true,
+            interface_name: name.to_string(),
+            interface_type: kind,
+            is_preferred: preferred,
             is_ipv6: ip.contains(':'),
         }
     }
@@ -431,10 +639,13 @@ mod tests {
             &session,
             sample_id(),
             1,
-            &[wifi_addr("192.168.1.42")],
+            Some("storefront · main".to_string()),
+            &[],
+            &[iface_addr("en0", InterfaceType::WiFi, "192.168.1.42", true)],
             vec!["VPN active".to_string()],
         );
         assert!(plan.loopback_only);
+        assert_eq!(plan.title, "storefront · main");
         assert!(plan.destinations.is_empty());
         assert_eq!(
             plan.network_hint_command.as_deref(),
@@ -444,87 +655,149 @@ mod tests {
     }
 
     #[test]
-    fn lan_https_session_builds_lan_url_with_base_path_and_trust_hint() {
+    fn lan_only_advertises_actually_bound_addresses_and_excludes_vpn_and_contested_ports() {
         let mut session = base_session();
         session.lan = Some(LanAccess::Lpm {
-            scheme: LocalScheme::Https,
-            port: 9443,
+            scheme: LocalScheme::Http,
+            port: 3000,
         });
+        // LPM bound 192.168.1.42 at startup, then user joined Ethernet (10.0.0.15) and VPN (10.8.0.2).
+        let owned = vec![OwnedLanTarget {
+            scheme: LocalScheme::Http,
+            port: 3000,
+            owned_addresses: vec![
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99)),
+            ],
+            dual_stack_v4: false,
+            contested_addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99))],
+        }];
         let plan = plan_phone_targets(
             &session,
             sample_id(),
             1,
-            &[wifi_addr("192.168.1.42"), wifi_addr("fe80::1")],
+            None,
+            &owned,
+            &[
+                iface_addr("en0", InterfaceType::WiFi, "192.168.1.42", true),
+                iface_addr("en1", InterfaceType::Ethernet, "10.0.0.15", false),
+                iface_addr("en2", InterfaceType::Ethernet, "192.168.1.99", false),
+                iface_addr("utun3", InterfaceType::Vpn, "10.8.0.2", false),
+            ],
             vec!["VPN warning".to_string()],
         );
         assert!(!plan.loopback_only);
         assert_eq!(plan.destinations.len(), 1);
-        assert_eq!(plan.destinations[0].url, "https://192.168.1.42:9443/app");
-        assert!(plan.destinations[0].https_untrusted_hint);
-        assert!(!plan.destinations[0].requires_tunnel_token);
+        assert_eq!(plan.destinations[0].url, "http://192.168.1.42:3000/app");
         assert_eq!(plan.warnings, vec!["VPN warning"]);
     }
 
     #[test]
-    fn lan_server_respects_specific_listener_family_and_brackets_ipv6() {
+    fn dual_stack_ipv6_wildcard_includes_ipv4_first_while_strict_v6_excludes_ipv4() {
         let mut session = base_session();
         session.lan = Some(LanAccess::Server);
-        session.preview.as_mut().unwrap().listeners = vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)];
-        let plan = plan_phone_targets(
-            &session,
-            sample_id(),
-            1,
-            &[wifi_addr("192.168.1.42"), wifi_addr("fd00::12")],
-            Vec::new(),
-        );
-        assert_eq!(plan.destinations.len(), 1);
-        assert_eq!(plan.destinations[0].url, "http://[fd00::12]:3000/app");
+        let addrs = vec![
+            iface_addr("en0", InterfaceType::WiFi, "fd00::12", false),
+            iface_addr("en0", InterfaceType::WiFi, "192.168.1.42", true),
+        ];
+
+        let dual_stack = vec![OwnedLanTarget {
+            scheme: LocalScheme::Http,
+            port: 3000,
+            owned_addresses: vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)],
+            dual_stack_v4: true,
+            contested_addresses: Vec::new(),
+        }];
+        let plan = plan_phone_targets(&session, sample_id(), 1, None, &dual_stack, &addrs, vec![]);
+        assert_eq!(plan.destinations.len(), 2);
+        assert_eq!(plan.destinations[0].url, "http://192.168.1.42:3000/app");
+        assert_eq!(plan.destinations[1].url, "http://[fd00::12]:3000/app");
+        // Duplicate interface label gets disambiguated with the IP.
+        assert!(plan.destinations[0].label.contains("192.168.1.42"));
+        assert!(plan.destinations[1].label.contains("fd00::12"));
+
+        let v6_only = vec![OwnedLanTarget {
+            scheme: LocalScheme::Http,
+            port: 3000,
+            owned_addresses: vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)],
+            dual_stack_v4: false,
+            contested_addresses: Vec::new(),
+        }];
+        let v6_plan = plan_phone_targets(&session, sample_id(), 1, None, &v6_only, &addrs, vec![]);
+        assert_eq!(v6_plan.destinations.len(), 1);
+        assert_eq!(v6_plan.destinations[0].url, "http://[fd00::12]:3000/app");
     }
 
     #[test]
-    fn protected_and_public_tunnels_produce_expected_flags() {
+    fn tunnel_access_modes_preserve_public_protected_and_unknown_distinctly() {
         let mut session = base_session();
         session.tunnel = Some(Tunnel {
             domain: Some("docs.lpm.fyi".to_string()),
             access: TunnelAccess::Protected,
         });
-        let plan = plan_phone_targets(&session, sample_id(), 1, &[], Vec::new());
-        assert_eq!(plan.destinations.len(), 1);
-        assert_eq!(plan.destinations[0].url, "https://docs.lpm.fyi");
-        assert!(plan.destinations[0].requires_tunnel_token);
-        assert!(!plan.destinations[0].https_untrusted_hint);
+        let protected = plan_phone_targets(&session, sample_id(), 1, None, &[], &[], Vec::new());
+        assert_eq!(protected.destinations.len(), 1);
+        assert!(protected.destinations[0].requires_tunnel_token);
+        assert!(matches!(
+            protected.destinations[0].access,
+            PhoneAccess::ProtectedTunnel { .. }
+        ));
 
         session.tunnel.as_mut().unwrap().access = TunnelAccess::Public;
-        let public_plan = plan_phone_targets(&session, sample_id(), 1, &[], Vec::new());
+        let public_plan = plan_phone_targets(&session, sample_id(), 1, None, &[], &[], Vec::new());
         assert!(!public_plan.destinations[0].requires_tunnel_token);
+        assert!(matches!(
+            public_plan.destinations[0].access,
+            PhoneAccess::PublicTunnel { .. }
+        ));
+
+        session.tunnel.as_mut().unwrap().access = TunnelAccess::Unknown;
+        let unknown_plan = plan_phone_targets(&session, sample_id(), 1, None, &[], &[], Vec::new());
+        assert!(!unknown_plan.destinations[0].requires_tunnel_token);
+        assert!(matches!(
+            unknown_plan.destinations[0].access,
+            PhoneAccess::UnknownTunnel { .. }
+        ));
     }
 
     #[test]
-    fn encode_qr_bmp_writes_valid_header_quiet_zone_and_dark_modules() {
+    fn is_safe_public_domain_rejects_ip_literals_localhost_and_malformed_hosts() {
+        assert!(is_safe_public_domain("docs.lpm.fyi"));
+        assert!(!is_safe_public_domain("127.0.0.1"));
+        assert!(!is_safe_public_domain("192.168.1.42"));
+        assert!(!is_safe_public_domain("localhost"));
+        assert!(!is_safe_public_domain("localhost."));
+        assert!(!is_safe_public_domain("shop.localhost."));
+        assert!(!is_safe_public_domain("singlelabel"));
+        assert!(!is_safe_public_domain("-bad.lpm.fyi"));
+        assert!(!is_safe_public_domain("..."));
+    }
+
+    #[test]
+    fn encode_qr_bmp_writes_valid_1bit_header_quiet_zone_and_dark_modules() {
         let matrix = QrMatrix {
             width: 2,
             dark: vec![true, false, false, true],
         };
-        let bmp = encode_qr_bmp(&matrix, 2, 1).expect("valid bmp");
+        let bmp = encode_qr_bmp(&matrix, 2, 1).expect("valid 1-bit bmp");
         assert_eq!(&bmp[0..2], b"BM");
-        // Total modules = 2 + 2*1 = 4; img_px = 4 * 2 = 8; stride = 24 (aligned to 4).
+        // Total modules = 2 + 2*1 = 4; img_px = 8; 1-bit row_bytes = 1, stride = 4.
         let file_size = u32::from_le_bytes(bmp[2..6].try_into().unwrap());
         let width = u32::from_le_bytes(bmp[18..22].try_into().unwrap());
         let height = u32::from_le_bytes(bmp[22..26].try_into().unwrap());
+        let bpp = u16::from_le_bytes(bmp[28..30].try_into().unwrap());
         assert_eq!(width, 8);
         assert_eq!(height, 8);
-        assert_eq!(file_size as usize, 54 + 24 * 8);
+        assert_eq!(bpp, 1);
+        assert_eq!(file_size as usize, 62 + 4 * 8);
         assert_eq!(bmp.len(), file_size as usize);
 
-        // Top-left pixel (visual x=0, y=0 -> quiet zone -> bmp_row=7) must be pure white.
-        let top_row = 54 + 7 * 24;
-        assert_eq!(&bmp[top_row..top_row + 3], &[0xFF, 0xFF, 0xFF]);
-
-        // Module (0,0) is dark -> visual x=2..4, y=2..4 -> bmp_row=5, offset 6..12 must be black.
-        let mod_row = 54 + 5 * 24;
-        assert_eq!(&bmp[mod_row + 6..mod_row + 12], &[0x00; 6]);
-        // Module (1,0) is light -> visual x=4..6, y=2..4 -> offset 12..18 must be white.
-        assert_eq!(&bmp[mod_row + 12..mod_row + 18], &[0xFF; 6]);
+        // Top-left quiet zone row (visual y=0 -> bmp_row=7): all white (0x00).
+        assert_eq!(bmp[62 + 7 * 4], 0x00);
+        // Module (0,0) dark at visual x=2..4, y=2..4 -> bmp_row=5: bits 2 and 3 set (0b0011_0000 = 0x30).
+        assert_eq!(bmp[62 + 5 * 4], 0x30);
+        // Module (1,1) dark at visual x=4..6, y=4..6 -> bmp_row=3: bits 4 and 5 set (0b0000_1100 = 0x0C).
+        assert_eq!(bmp[62 + 3 * 4], 0x0C);
     }
 
     #[test]
@@ -557,7 +830,7 @@ mod tests {
                     width: 21,
                     dark: vec![false; 21 * 21]
                 },
-                1000,
+                2000,
                 4
             )
             .is_none()
