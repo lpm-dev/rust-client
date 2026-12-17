@@ -106,16 +106,18 @@ test("Windows release builds keep enough timeout headroom for signing", () => {
   );
 });
 
-test("Apple Silicon release builds keep enough timeout headroom for cold builds", () => {
+test("Apple Silicon release builds allow five hours for both PGO passes within the hosted runner limit", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
   const releaseWorkflow = fs
     .readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8")
     .replaceAll("\r\n", "\n");
-  const timeout = releaseTargetTimeout(releaseWorkflow, "aarch64-apple-darwin");
+  const build = releaseJobSource(releaseWorkflow, "build", "sign-macos");
+  assert.ok(build.includes("timeout-minutes: ${{ matrix.timeout_minutes }}"));
+  const timeout = releaseTargetTimeout(build, "aarch64-apple-darwin");
 
   assert.ok(
-    timeout >= 60,
-    `Apple Silicon release timeout must be at least 60 minutes, found ${timeout}`,
+    timeout >= 300 && timeout <= 360,
+    `Apple Silicon release timeout must be 300–360 minutes, found ${timeout}`,
   );
 });
 

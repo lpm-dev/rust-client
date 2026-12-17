@@ -516,7 +516,7 @@ jobs:
             os: macos-15
             binary: lpm-darwin-arm64
             bundle_platform: darwin-arm64
-            timeout_minutes: 180
+            timeout_minutes: 300
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             binary: lpm-linux-x64
