@@ -1042,6 +1042,15 @@ class MultiLibraryAndReproducibilityTests(unittest.TestCase):
                     None,
                 )
 
+    def test_every_exported_library_ships_swift_modulemap_for_its_c_header(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        for name, spec in exporter.LIBRARIES.items():
+            modulemap = repo_root / spec.header_relpath.parent / 'module.modulemap'
+            self.assertTrue(modulemap.is_file(), f'missing {modulemap}')
+            content = modulemap.read_text()
+            self.assertIn(f'module {name}', content)
+            self.assertIn(f'header "{spec.header_relpath.name}"', content)
+
 
 if __name__ == '__main__':
     unittest.main()

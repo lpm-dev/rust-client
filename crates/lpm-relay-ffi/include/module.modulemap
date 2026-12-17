@@ -1,0 +1,4 @@
+module LPMRelayCore {
+    header "lpm_relay_core.h"
+    export *
+}
