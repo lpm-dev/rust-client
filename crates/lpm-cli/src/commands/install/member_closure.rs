@@ -1078,7 +1078,11 @@ fn validate_frozen_project_install(
         return Ok(());
     };
     if workspace.is_none()
-        && lpm_workspace::merge_standalone_pnpm_workspace_config(project_dir, &mut package).is_err()
+        && lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            project_dir,
+            &mut package,
+        )
+        .is_err()
     {
         return Ok(());
     }

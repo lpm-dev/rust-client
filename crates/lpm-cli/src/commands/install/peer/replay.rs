@@ -95,23 +95,23 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
         let mut manifest: PeerManifest =
             serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
         let mut optional_meta: Option<BTreeMap<String, bool>> = None;
-        if !source_backed
-            && !context.package_extensions.is_empty()
-            && let Ok(version) = NpmVersion::parse(&consumer.version)
-        {
-            let mut meta: BTreeMap<String, bool> = manifest
-                .metadata
-                .iter()
-                .map(|(name, entry)| (name.clone(), entry.optional))
-                .collect();
+        if !source_backed && !context.package_extensions.is_empty() {
             let canonical = lpm_resolver::CanonicalKey::from_dep_name(&consumer.name);
-            context.package_extensions.apply_to_peer_manifest(
-                &canonical,
-                &version,
-                &mut manifest.requirements,
-                &mut meta,
-            );
-            optional_meta = Some(meta);
+            if context.package_extensions.has_rules_for(&canonical)
+                && let Ok(version) = NpmVersion::parse(&consumer.version)
+            {
+                let mut meta: BTreeMap<String, bool> = std::mem::take(&mut manifest.metadata)
+                    .into_iter()
+                    .map(|(name, entry)| (name, entry.optional))
+                    .collect();
+                context.package_extensions.apply_to_peer_manifest(
+                    &canonical,
+                    &version,
+                    &mut manifest.requirements,
+                    &mut meta,
+                );
+                optional_meta = Some(meta);
+            }
         }
         let source_specs = if source_backed {
             let value =

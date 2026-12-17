@@ -1339,7 +1339,8 @@ impl CachedPackageInfo {
 
     /// Build an extended [`ManifestCore`] applying `rules` to matched non-workspace
     /// versions while reusing the base string pool and untouched version records.
-    /// Returns `None` when no version in this packument matches any rule.
+    /// Returns `None` when no version matches or when matching rules produce neither
+    /// manifest changes nor conflicts.
     pub(crate) fn build_extended_core(
         &self,
         package: &CanonicalKey,

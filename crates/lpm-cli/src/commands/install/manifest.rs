@@ -2895,8 +2895,11 @@ pub(super) fn refresh_finalized_manifest_lockfile_state(
         workspace
     };
     if effective_workspace.is_none() {
-        lpm_workspace::merge_standalone_pnpm_workspace_config(project_dir, &mut package)
-            .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            project_dir,
+            &mut package,
+        )
+        .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
     }
     let catalogs = match effective_workspace {
         Some(ws) if !catalogs_cleaned && ws.root == project_dir && !package.catalogs.is_empty() => {
@@ -3022,8 +3025,11 @@ pub(super) fn reconcile_finalized_add_install_state(project_dir: &Path) -> Resul
             ))
         })?;
     if workspace.is_none() {
-        lpm_workspace::merge_standalone_pnpm_workspace_config(project_dir, &mut package)
-            .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            project_dir,
+            &mut package,
+        )
+        .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
     }
     let catalogs = workspace.as_ref().map_or(&package.catalogs, |workspace| {
         &workspace.root_package.catalogs

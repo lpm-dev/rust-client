@@ -411,7 +411,7 @@ async fn run_inner(
         || {
             lpm_workspace::read_package_json(&pkg_json_path).map(|mut pkg| {
                 if workspace.is_none() {
-                    let _ = lpm_workspace::merge_standalone_pnpm_workspace_config(
+                    let _ = lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
                         project_dir,
                         &mut pkg,
                     );

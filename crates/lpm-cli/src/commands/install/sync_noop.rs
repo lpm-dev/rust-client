@@ -43,9 +43,6 @@ pub(crate) fn is_up_to_date(
     {
         return Ok(false);
     }
-    if lpm_workspace::merge_standalone_pnpm_workspace_config(project_dir, &mut package).is_err() {
-        return Ok(false);
-    }
     let global = crate::commands::config::GlobalConfig::load_checked()?;
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
@@ -214,6 +211,14 @@ pub(crate) fn is_up_to_date(
     let full_lockfile = if fast_has_node_engines.is_some() {
         None
     } else {
+        if lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+            project_dir,
+            &mut package,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
         let Ok(project_lockfile) = lpm_lockfile::Lockfile::read_for_project(project_dir) else {
             return Ok(false);
         };
@@ -413,6 +418,7 @@ pub(crate) fn is_up_to_date(
         && let Some(project_lockfile) = full_lockfile.as_ref()
         && project_lockfile.path == lock_path
         && !ancestors.has_ancestor_lockfile
+        && !crate::install_state::has_pnpm_workspace_yaml(project_dir)
         && !crate::install_state::package_json_needs_slow_freshness(package_json)
         && let Ok((pkg_check, pkg_stamp)) =
             crate::install_state::read_text_regular_file_capped_with_stamp(
@@ -2300,7 +2306,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn sync_noop_upgrades_v2_proof_to_v3_and_read_with_stamp_captures_regular_file_stamp() {
+    fn sync_noop_replaces_v2_proof_with_v4_and_read_with_stamp_captures_regular_file_stamp() {
         let home = tempfile::tempdir().unwrap();
         let _env = crate::test_env::ScopedEnv::set([
             ("LPM_HOME", home.path().as_os_str().to_owned()),
@@ -2408,16 +2414,16 @@ mod tests {
         let after = std::fs::read_to_string(project.join(".lpm/install-hash")).unwrap();
         assert!(
             after.lines().any(|line| line.starts_with("f:v4:")),
-            "verified v2 proof should upgrade in place to v4 stamps:\n{after}"
+            "slow-path verification should replace v2 proof with v4 stamps:\n{after}"
         );
         let upgraded = crate::install_state::SyncNoopLockfileProof::parse_from_state(&after)
-            .expect("upgraded v4 proof must parse");
+            .expect("replaced v4 proof must parse");
         assert!(upgraded.pkg_stamp.is_some());
         assert_eq!(upgraded.lock_stamp, lock_stamp);
 
         // Force a same-tick collision between `.lpm/install-hash` and `lpm.lock`
         // (while keeping `node_modules` at or before `install-hash` so the mtime
-        // fast path enters and reaches the v3 stamp check): the verified digest
+        // fast path enters and reaches the v4 stamp check): the verified digest
         // fallback must rewrite `.lpm/install-hash` so the next call returns to
         // the strict stamp-only path.
         let hash_path = project.join(".lpm/install-hash");

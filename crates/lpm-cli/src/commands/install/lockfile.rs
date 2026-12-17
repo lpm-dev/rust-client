@@ -2652,8 +2652,12 @@ fn resolve_effective_package_extensions(
             ))
         })?;
         if root_yaml_raw.is_some() {
-            for selector in cfg.entries.keys() {
-                if merged.entries.contains_key(selector) {
+            for (selector, spec) in &cfg.entries {
+                if merged
+                    .entries
+                    .get(selector)
+                    .is_some_and(|prev| prev != spec)
+                {
                     tracing::warn!(
                         selector = %selector,
                         "package.json lpm.packageExtensions entry takes precedence over pnpm-workspace.yaml packageExtensions entry",
@@ -2678,8 +2682,12 @@ fn resolve_effective_package_extensions(
             ))
         })?;
         if pkg_yaml_raw.is_some() {
-            for selector in cfg.entries.keys() {
-                if merged.entries.contains_key(selector) {
+            for (selector, spec) in &cfg.entries {
+                if merged
+                    .entries
+                    .get(selector)
+                    .is_some_and(|prev| prev != spec)
+                {
                     tracing::warn!(
                         selector = %selector,
                         "package.json lpm.packageExtensions entry takes precedence over pnpm-workspace.yaml packageExtensions entry",

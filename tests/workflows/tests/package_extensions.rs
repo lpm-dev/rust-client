@@ -733,6 +733,11 @@ async fn standalone_project_honors_pnpm_workspace_yaml_package_extensions_and_re
         r#"{
             "name": "standalone-yaml-ext",
             "version": "1.0.0",
+            "catalogs": {
+                "default": {
+                    "helper-pkg": "^1.0.0"
+                }
+            },
             "dependencies": {
                 "consumer-pkg": "^1.0.0"
             },
@@ -749,7 +754,7 @@ async fn standalone_project_honors_pnpm_workspace_yaml_package_extensions_and_re
     );
     project.write_file(
         "pnpm-workspace.yaml",
-        "catalog:\n  helper-pkg: '^1.0.0'\npackageExtensions:\n  consumer-pkg:\n    dependencies:\n      helper-pkg: 'catalog:'\n",
+        "packageExtensions:\n  consumer-pkg:\n    dependencies:\n      helper-pkg: 'catalog:'\n",
     );
 
     let ok_out = lpm_with_registry(&project, &mock.url())
@@ -982,7 +987,7 @@ fn package_extensions_json_contracts_for_migrate_and_doctor_drift() {
 }
 
 #[tokio::test]
-async fn legacy_v3_install_proof_without_extension_fingerprint_re_resolves_instead_of_noop() {
+async fn install_re_resolves_when_lockfile_lacks_package_extensions_fingerprint() {
     let mock = MockRegistry::start().await;
     for name in ["consumer-pkg", "helper-pkg"] {
         mock.with_manifest_package(serde_json::json!({ "name": name, "version": "1.0.0" }), &[])

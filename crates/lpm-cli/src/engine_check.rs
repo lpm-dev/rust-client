@@ -780,7 +780,7 @@ fn resolve_root_package(start_dir: &Path) -> Result<Option<(PathBuf, PackageJson
     }
     let mut pkg = read_package_json(&pkg_json)
         .map_err(|e| LpmError::Workspace(format!("could not read package.json: {e}")))?;
-    lpm_workspace::merge_standalone_pnpm_workspace_config(start_dir, &mut pkg)
+    lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(start_dir, &mut pkg)
         .map_err(|e| LpmError::Workspace(format!("could not read pnpm-workspace.yaml: {e}")))?;
     Ok(Some((start_dir.to_path_buf(), pkg)))
 }

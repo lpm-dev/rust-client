@@ -116,10 +116,17 @@ pub fn discover_workspace(start_dir: &Path) -> Result<Option<Workspace>, Workspa
     let mut current = start_dir.to_path_buf();
 
     loop {
-        match read_workspace_root(&current) {
-            Ok((root_package, pnpm_workspace)) => {
+        match read_workspace_root_unmerged(&current) {
+            Ok((mut root_package, pnpm_workspace)) => {
                 let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
                 if !globs.is_empty() {
+                    if let Some(config) = pnpm_workspace.as_ref() {
+                        merge_pnpm_workspace_config(
+                            &mut root_package,
+                            config,
+                            &current.join("pnpm-workspace.yaml"),
+                        )?;
+                    }
                     let members = discover_members(&current, &globs)?;
                     validate_unique_package_names(&current, &root_package, &members)?;
                     warn_on_member_catalogs(&members);
@@ -605,12 +612,19 @@ fn locate_workspace(
     start_dir: &Path,
 ) -> Result<Option<(WorkspaceLocation<'_>, PackageJson)>, WorkspaceError> {
     for current in start_dir.ancestors() {
-        match read_workspace_root(current) {
-            Ok((root_package, pnpm_workspace)) => {
+        match read_workspace_root_unmerged(current) {
+            Ok((mut root_package, pnpm_workspace)) => {
                 let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
                 if !globs.is_empty()
                     && let Some(location) = locate_in_workspace(start_dir, current, &globs)?
                 {
+                    if let Some(config) = pnpm_workspace.as_ref() {
+                        merge_pnpm_workspace_config(
+                            &mut root_package,
+                            config,
+                            &current.join("pnpm-workspace.yaml"),
+                        )?;
+                    }
                     return Ok(Some((location, root_package)));
                 }
             }
@@ -636,7 +650,7 @@ impl WorkspaceMemberMatcher {
     /// Load and compile workspace patterns for `root`. Returns `Ok(None)` when
     /// `root` does not have a workspace root manifest.
     pub fn from_root(root: &Path) -> Result<Option<Self>, WorkspaceError> {
-        let (root_package, pnpm_workspace) = match read_workspace_root(root) {
+        let (root_package, pnpm_workspace) = match read_workspace_root_unmerged(root) {
             Ok(declarations) => declarations,
             Err(WorkspaceError::NotFound(_)) => return Ok(None),
             Err(error) => return Err(error),
@@ -750,7 +764,7 @@ pub fn find_workspace_root_from_open_project(
                 ))
             })?
         };
-        match read_workspace_root_from_open_dir(&current, &directory) {
+        match read_workspace_root_from_open_dir_unmerged(&current, &directory) {
             Ok((root_package, pnpm_workspace)) => {
                 let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
                 if !globs.is_empty()
@@ -1224,22 +1238,29 @@ pub fn read_workspace_root_package(root: &Path) -> Result<PackageJson, Workspace
     read_workspace_root(root).map(|(package, _)| package)
 }
 
+fn read_workspace_root_unmerged(
+    root: &Path,
+) -> Result<(PackageJson, Option<PnpmWorkspaceConfig>), WorkspaceError> {
+    let root_package = read_package_json(&root.join("package.json"))?;
+    let pnpm_workspace = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))?;
+    Ok((root_package, pnpm_workspace))
+}
+
 fn read_workspace_root(
     root: &Path,
 ) -> Result<(PackageJson, Option<PnpmWorkspaceConfig>), WorkspaceError> {
-    let mut root_package = read_package_json(&root.join("package.json"))?;
-    let pnpm_workspace = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))?;
+    let (mut root_package, pnpm_workspace) = read_workspace_root_unmerged(root)?;
     if let Some(config) = pnpm_workspace.as_ref() {
-        merge_pnpm_workspace_config(&mut root_package, config);
+        merge_pnpm_workspace_config(&mut root_package, config, &root.join("pnpm-workspace.yaml"))?;
     }
     Ok((root_package, pnpm_workspace))
 }
 
-fn read_workspace_root_from_open_dir(
+fn read_workspace_root_from_open_dir_unmerged(
     root_path: &Path,
     root_dir: &cap_std::fs::Dir,
 ) -> Result<(PackageJson, Option<PnpmWorkspaceConfig>), WorkspaceError> {
-    let mut root_package = read_package_json_from_open_dir(
+    let root_package = read_package_json_from_open_dir(
         root_dir,
         Path::new("package.json"),
         &root_path.join("package.json"),
@@ -1249,8 +1270,21 @@ fn read_workspace_root_from_open_dir(
         Path::new("pnpm-workspace.yaml"),
         &root_path.join("pnpm-workspace.yaml"),
     )?;
+    Ok((root_package, pnpm_workspace))
+}
+
+fn read_workspace_root_from_open_dir(
+    root_path: &Path,
+    root_dir: &cap_std::fs::Dir,
+) -> Result<(PackageJson, Option<PnpmWorkspaceConfig>), WorkspaceError> {
+    let (mut root_package, pnpm_workspace) =
+        read_workspace_root_from_open_dir_unmerged(root_path, root_dir)?;
     if let Some(config) = pnpm_workspace.as_ref() {
-        merge_pnpm_workspace_config(&mut root_package, config);
+        merge_pnpm_workspace_config(
+            &mut root_package,
+            config,
+            &root_path.join("pnpm-workspace.yaml"),
+        )?;
     }
     Ok((root_package, pnpm_workspace))
 }
@@ -1360,9 +1394,7 @@ fn read_pnpm_workspace_from_open_dir(
                 display_path.display()
             ))
         })?;
-    Ok(Some(
-        manifest.unwrap_or_default().into_config(display_path)?,
-    ))
+    Ok(Some(manifest.unwrap_or_default().into_config()))
 }
 
 fn read_text_from_open_dir(
@@ -1650,11 +1682,11 @@ struct PnpmWorkspaceConfig {
     sync_injected_deps_after_scripts: Option<Vec<String>>,
     overrides: HashMap<String, String>,
     unsupported_override_values: Vec<String>,
-    package_extensions: Option<serde_json::Value>,
+    package_extensions: Option<serde_yaml::Value>,
 }
 
 impl PnpmWorkspaceManifest {
-    fn into_config(self, path: &Path) -> Result<PnpmWorkspaceConfig, WorkspaceError> {
+    fn into_config(self) -> PnpmWorkspaceConfig {
         let mut catalogs = self.catalogs;
         if !self.catalog.is_empty() {
             let default_catalog = catalogs.entry("default".to_string()).or_default();
@@ -1678,15 +1710,10 @@ impl PnpmWorkspaceManifest {
         // parses as YAML null and matches pnpm's behavior of treating it as absent.
         let package_extensions = match self.package_extensions {
             None | Some(serde_yaml::Value::Null) => None,
-            Some(value) => Some(serde_json::to_value(value).map_err(|e| {
-                WorkspaceError::Parse(format!(
-                    "failed to convert packageExtensions in {}: {e}",
-                    path.display()
-                ))
-            })?),
+            Some(value) => Some(value),
         };
 
-        Ok(PnpmWorkspaceConfig {
+        PnpmWorkspaceConfig {
             packages: self.packages,
             catalogs,
             cleanup_unused_catalogs: self.cleanup_unused_catalogs,
@@ -1695,7 +1722,7 @@ impl PnpmWorkspaceManifest {
             overrides,
             unsupported_override_values,
             package_extensions,
-        })
+        }
     }
 }
 
@@ -1719,10 +1746,26 @@ fn read_pnpm_workspace(path: &Path) -> Result<Option<PnpmWorkspaceConfig>, Works
         ))
     })?;
 
-    Ok(Some(manifest.unwrap_or_default().into_config(path)?))
+    Ok(Some(manifest.unwrap_or_default().into_config()))
 }
 
-fn merge_pnpm_workspace_config(root_package: &mut PackageJson, config: &PnpmWorkspaceConfig) {
+fn convert_yaml_package_extensions(
+    value: &serde_yaml::Value,
+    path: &Path,
+) -> Result<serde_json::Value, WorkspaceError> {
+    serde_json::to_value(value).map_err(|e| {
+        WorkspaceError::Parse(format!(
+            "failed to convert packageExtensions in {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn merge_pnpm_workspace_config(
+    root_package: &mut PackageJson,
+    config: &PnpmWorkspaceConfig,
+    yaml_path: &Path,
+) -> Result<(), WorkspaceError> {
     for (catalog_name, catalog) in &config.catalogs {
         let target = root_package
             .catalogs
@@ -1781,24 +1824,34 @@ fn merge_pnpm_workspace_config(root_package: &mut PackageJson, config: &PnpmWork
     }
 
     if let Some(yaml_extensions) = &config.package_extensions {
+        let json_extensions = convert_yaml_package_extensions(yaml_extensions, yaml_path)?;
         let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
-        lpm.workspace_yaml_package_extensions = Some(yaml_extensions.clone());
+        lpm.workspace_yaml_package_extensions = Some(json_extensions);
     }
+    Ok(())
 }
 
-/// Merge settings from `<dir>/pnpm-workspace.yaml` (`catalog`/`catalogs`, `overrides`,
-/// `packageExtensions`, etc.) into `package` for a standalone (non-workspace) project.
+/// Merge only `packageExtensions` from `<dir>/pnpm-workspace.yaml` into `package`
+/// for a standalone (non-workspace) project.
 ///
-/// Callers inside a discovered workspace should read root configuration from
-/// `workspace.root_package` rather than calling this on workspace member directories.
-pub fn merge_standalone_pnpm_workspace_config(
+/// Leaves other workspace-only YAML settings untouched on standalone projects, and
+/// skips all file I/O when `<dir>/pnpm-workspace.yaml` does not exist.
+pub fn merge_standalone_pnpm_workspace_package_extensions(
     dir: &Path,
     package: &mut PackageJson,
 ) -> Result<(), WorkspaceError> {
-    let Some(config) = read_pnpm_workspace(&dir.join("pnpm-workspace.yaml"))? else {
+    let yaml_path = dir.join("pnpm-workspace.yaml");
+    if yaml_path.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let Some(config) = read_pnpm_workspace(&yaml_path)? else {
         return Ok(());
     };
-    merge_pnpm_workspace_config(package, &config);
+    if let Some(yaml_extensions) = &config.package_extensions {
+        let json_extensions = convert_yaml_package_extensions(yaml_extensions, &yaml_path)?;
+        let lpm = package.lpm.get_or_insert_with(LpmConfig::default);
+        lpm.workspace_yaml_package_extensions = Some(json_extensions);
+    }
     Ok(())
 }
 
@@ -4471,24 +4524,20 @@ overrides:
     }
 
     #[test]
-    fn bare_yaml_package_extensions_key_is_treated_as_absent_and_standalone_merges_catalogs() {
+    fn bare_yaml_package_extensions_is_absent_and_member_local_yaml_does_not_break_discovery() {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(dir.path(), r#"{"name":"standalone","version":"1.0.0"}"#);
         fs::write(
             dir.path().join("pnpm-workspace.yaml"),
-            "catalog:\n  helper-pkg: '^1.0.0'\npackageExtensions:\n  # commented out\n",
+            "overrides:\n  foo: '1.0.0'\npackageExtensions:\n  # commented out\n",
         )
         .unwrap();
 
         let mut pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        merge_standalone_pnpm_workspace_config(dir.path(), &mut pkg).unwrap();
-        assert_eq!(
-            pkg.catalogs
-                .get("default")
-                .and_then(|c| c.get("helper-pkg"))
-                .map(String::as_str),
-            Some("^1.0.0"),
-            "standalone merge must pull YAML catalogs"
+        merge_standalone_pnpm_workspace_package_extensions(dir.path(), &mut pkg).unwrap();
+        assert!(
+            pkg.overrides.is_empty(),
+            "standalone packageExtensions merge must not activate YAML overrides"
         );
         assert!(
             pkg.lpm
@@ -4497,5 +4546,26 @@ overrides:
                 .is_none(),
             "bare `packageExtensions:` in YAML must be treated as absent, not null error"
         );
+
+        // A stray settings-only pnpm-workspace.yaml inside a workspace member with
+        // a non-JSON-convertible key under packageExtensions must not break parent
+        // workspace discovery.
+        let ws = tempfile::tempdir().unwrap();
+        let member = ws.path().join("packages/app");
+        fs::create_dir_all(&member).unwrap();
+        create_package_json(
+            ws.path(),
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+        );
+        create_package_json(&member, r#"{"name":"app","version":"1.0.0"}"#);
+        fs::write(
+            member.join("pnpm-workspace.yaml"),
+            "packageExtensions:\n  ? [a, b]\n  : bad\n",
+        )
+        .unwrap();
+        let found = find_workspace_root_package(&member)
+            .expect("stray member YAML must not fail workspace discovery")
+            .expect("must discover parent workspace");
+        assert_eq!(found.0, ws.path());
     }
 }

@@ -284,6 +284,11 @@ impl PackageExtensionSet {
     }
 
     #[inline]
+    pub fn has_rules_for(&self, canonical: &CanonicalKey) -> bool {
+        self.rules_by_package.contains_key(canonical)
+    }
+
+    #[inline]
     pub(crate) fn rules_for(
         &self,
         canonical: &CanonicalKey,
@@ -378,20 +383,21 @@ impl ExtendedManifestOverlay {
         let base_core = base.core_arc();
         {
             let mut guard = self.cache.lock();
-            if let Some(entry) = guard.get_mut(canonical)
-                && Arc::ptr_eq(&entry.base_core, base_core)
-                && entry.workspace_versions == base.workspace_versions
-            {
+            if let Some(entry) = guard.get_mut(canonical) {
                 if Arc::ptr_eq(&entry.last_base, &base) {
                     return Arc::clone(&entry.last_result);
                 }
-                let result = match entry.extended_core.as_ref() {
-                    Some(core) => Arc::new(base.with_core(Arc::clone(core))),
-                    None => Arc::clone(&base),
-                };
-                entry.last_base = base;
-                entry.last_result = Arc::clone(&result);
-                return result;
+                if Arc::ptr_eq(&entry.base_core, base_core)
+                    && entry.workspace_versions == base.workspace_versions
+                {
+                    let result = match entry.extended_core.as_ref() {
+                        Some(core) => Arc::new(base.with_core(Arc::clone(core))),
+                        None => Arc::clone(&base),
+                    };
+                    entry.last_base = base;
+                    entry.last_result = Arc::clone(&result);
+                    return result;
+                }
             }
         }
 
