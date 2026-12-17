@@ -1382,34 +1382,99 @@ mod tests {
     }
 
     #[test]
-    fn record_patched_layout_snapshots_allows_reuse_and_invalidates_when_sibling_changes() {
+    fn record_patched_layout_snapshots_allows_reuse_and_heals_when_sibling_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let (lpm_root, link_dir, package_dir) = populated_lodash_link(dir.path());
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
         let policy = crate::v2::ObjectIntegrityPolicy::Tree;
+        let store = V2Store::from_lpm_root_for_version_with_object_integrity_policy(
+            &lpm_root,
+            crate::StoreVersion::V2,
+            policy,
+        );
+        let sri = synthetic_sri(b"lodash-sibling-test");
+        let object_dir = write_object(
+            &store,
+            &sri,
+            &[
+                ("package.json", br#"{"name":"lodash","version":"4.17.21"}"#),
+                ("index.js", b"module.exports = 'original';\n"),
+                ("sibling.js", b"module.exports = 'sibling';\n"),
+            ],
+        );
+        let graph_key = std::sync::Arc::new(sample_key("lodash", "4.17.21"));
+        let request = || LinkEntryRequest {
+            graph_key: graph_key.clone(),
+            source_sri: sri.clone(),
+            object_dir: object_dir.clone(),
+            deps: vec![],
+            platform: std::sync::Arc::new(sample_meta_platform()),
+        };
 
-        let writes =
-            begin_v2_link_writes_preserving_snapshots([package_dir.as_path()], &lpm_root).unwrap();
-        assert!(!writes.has_matching_layout_snapshots(policy));
-        writes.invalidate_snapshots().unwrap();
-        std::fs::write(
-            package_dir.join("index.js"),
-            "module.exports = 'patched';\n",
-        )
-        .unwrap();
-        writes.record_patched_layout_snapshots(policy).unwrap();
-        assert!(writes.has_matching_layout_snapshots(policy));
-        drop(writes);
-
-        let snapshot = crate::v2::integrity::read_tree_snapshot(&link_dir).unwrap();
+        // 1. Atomic post-stage patch + layout snapshot publishes patched bytes.
+        let initial = store
+            .populate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'patched';\n",
+                )?;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(initial.freshly_populated);
+        let package_dir = initial.link_dir.join("node_modules/lodash");
+        let snapshot = crate::v2::integrity::read_tree_snapshot(&initial.link_dir).unwrap();
         assert!(snapshot.layout_content_integrity.is_some());
         assert!(snapshot.shallow_guard().is_none());
 
-        // A second preserving-snapshot acquisition recognizes the layout snapshot.
-        let warm =
-            begin_v2_link_writes_preserving_snapshots([package_dir.as_path()], &lpm_root).unwrap();
-        assert!(warm.has_matching_layout_snapshots(policy));
-        assert!(link_dir.join(".lpm-tree-snapshot.json").is_file());
-        drop(warm);
+        // 2. Subsequent populate reuses the patched entry in place.
+        let reused = store
+            .populate_link_entry_with_post_stage(request(), |_, _| {
+                panic!("healthy patched entry must be reused without re-staging")
+            })
+            .unwrap();
+        assert!(!reused.freshly_populated);
+
+        // 3. A failing post-stage hook (e.g. EFBIG) under a different integrity
+        // policy MUST leave the existing patched shared entry untouched.
+        let source_store = V2Store::from_lpm_root_for_version_with_object_integrity_policy(
+            &lpm_root,
+            crate::StoreVersion::V2,
+            crate::v2::ObjectIntegrityPolicy::Source,
+        );
+        let err = source_store
+            .populate_link_entry_with_post_stage(request(), |_, _| {
+                Err(lpm_common::LpmError::Io(std::io::Error::other(
+                    "simulated EFBIG during patch write",
+                )))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated EFBIG"));
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'patched';\n",
+            "failed post-stage write must preserve existing shared patched bytes"
+        );
+
+        // 4. Deleting an unpatched sibling file invalidates reuse and triggers a heal.
+        std::fs::remove_file(package_dir.join("sibling.js")).unwrap();
+        let healed = store
+            .populate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'patched';\n",
+                )?;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(healed.freshly_populated);
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("sibling.js")).unwrap(),
+            "module.exports = 'sibling';\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'patched';\n"
+        );
     }
 
     #[cfg(unix)]

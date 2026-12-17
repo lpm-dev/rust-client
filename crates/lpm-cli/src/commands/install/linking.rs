@@ -546,7 +546,11 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     require_locked_applied: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
-    if current_patches.is_empty() {
+    if current_patches.is_empty()
+        || !v2_targets
+            .iter()
+            .any(|t| t.target.patch_fingerprint.is_some())
+    {
         let link_result = if authoritative_peer_context {
             lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,
@@ -596,36 +600,93 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     };
 
     let target_total = plan.augmented_targets.len();
-    let mut materialized = Vec::with_capacity(target_total);
-    let mut linked_count = 0usize;
-
-    // Materialize unpatched entries first so a failure on an unpatched package
-    // never touches any shared patched v2 link entry.
-    for v2t in plan
+    let unpatched_targets: Vec<&lpm_linker::v2::V2Target> = plan
         .augmented_targets
         .iter()
+        .map(Arc::as_ref)
         .filter(|v2t| v2t.target.patch_fingerprint.is_none())
-    {
-        let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
-        if fresh {
-            linked_count += 1;
-        }
-        materialized.push(mat);
-    }
-
-    // Materialize and immediately seal each patched entry (apply patch + record
-    // layout snapshot under its build lock) BEFORE `link_v2_finalize` touches
-    // `project_dir/node_modules`.
-    for v2t in plan
+        .collect();
+    let patched_targets: Vec<&lpm_linker::v2::V2Target> = plan
         .augmented_targets
         .iter()
+        .map(Arc::as_ref)
         .filter(|v2t| v2t.target.patch_fingerprint.is_some())
-    {
-        let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
+        .collect();
+
+    // Materialize unpatched entries first (in parallel above the same
+    // threshold as `link_packages_v2_with_plan`) so a failure on an unpatched
+    // package never touches any shared patched v2 link entry.
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(target_os = "macos")]
+    const PARALLEL_THRESHOLD: usize = 32;
+    #[cfg(not(target_os = "macos"))]
+    const PARALLEL_THRESHOLD: usize = 8;
+
+    let linked_count_atomic = AtomicUsize::new(0);
+    let unpatched_results: Vec<Result<MaterializedPackage, LpmError>> =
+        if unpatched_targets.len() > PARALLEL_THRESHOLD {
+            unpatched_targets
+                .par_iter()
+                .map(|v2t| {
+                    let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
+                    if fresh {
+                        linked_count_atomic.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(mat)
+                })
+                .collect()
+        } else {
+            unpatched_targets
+                .iter()
+                .map(|v2t| {
+                    let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
+                    if fresh {
+                        linked_count_atomic.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(mat)
+                })
+                .collect()
+        };
+    let mut materialized = Vec::with_capacity(target_total);
+    for result in unpatched_results {
+        materialized.push(result?);
+    }
+    let mut linked_count = linked_count_atomic.into_inner();
+
+    // Materialize each patched entry atomically: any fresh populate/heal
+    // applies the patch and records its layout-content snapshot inside the
+    // store's private staging directory BEFORE the atomic swap into
+    // `v2/links/<graph_key>`. If staging fails (e.g. `EFBIG`/`ENOSPC`), the
+    // existing shared entry is left untouched. Reused entries are verified and
+    // sealed before `link_v2_finalize`.
+    for v2t in patched_targets {
+        let mut staged_counts: Option<(usize, usize, usize)> = None;
+        let (mat, fresh) = lpm_linker::v2::link_v2_one_with_post_stage(
+            &plan,
+            v2t,
+            store_v2,
+            |staging_pkg_dir, pristine_object_dir| {
+                let applied = sealer.apply_in_staging(
+                    &v2t.target.name,
+                    &v2t.target.version,
+                    &v2t.source_sri,
+                    staging_pkg_dir,
+                    pristine_object_dir,
+                )?;
+                let modified = applied.is_some();
+                staged_counts = applied;
+                Ok(modified)
+            },
+        )?;
         if fresh {
             linked_count += 1;
+            if let Some(counts) = staged_counts {
+                sealer.record_staged_seal(mat.destination.clone(), counts);
+            }
+        } else {
+            sealer.seal_reused_location(&mat, store_v2, lpm_root)?;
         }
-        sealer.seal_location(&mat, store_v2, lpm_root)?;
         materialized.push(mat);
     }
 

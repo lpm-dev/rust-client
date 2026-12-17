@@ -17,6 +17,8 @@ use lpm_common::integrity::{HashAlgorithm, Integrity};
 use lpm_common::{LpmError, LpmRoot};
 use sha2::{Digest, Sha256};
 
+type PostStageHook<'a> = &'a mut dyn FnMut(&Path, &Path) -> Result<bool, LpmError>;
+
 enum ExistingBuildEntryReadLock {
     Held(
         #[expect(
@@ -2985,7 +2987,36 @@ impl Store {
     /// - On any error mid-way, the tmp dir is cleaned up before
     ///   returning.
     pub fn populate_link_entry(&self, request: LinkEntryRequest) -> Result<LinkEntry, LpmError> {
-        self.populate_link_entry_inner(request, None, None, self.object_integrity_policy)
+        self.populate_link_entry_with_stage_hook(
+            request,
+            None,
+            None,
+            self.object_integrity_policy,
+            None,
+        )
+    }
+
+    /// Populate a link entry, running `post_stage(staging_package_dir, pristine_object_dir)`
+    /// inside the private staging directory before the atomic rename into the
+    /// shared store. If `post_stage` returns `Ok(true)`, a layout-content tree
+    /// snapshot is recorded in staging before publish; if `post_stage` returns
+    /// an error, the staging directory is deleted and any existing shared entry
+    /// is left untouched.
+    pub fn populate_link_entry_with_post_stage<F>(
+        &self,
+        request: LinkEntryRequest,
+        mut post_stage: F,
+    ) -> Result<LinkEntry, LpmError>
+    where
+        F: FnMut(&Path, &Path) -> Result<bool, LpmError>,
+    {
+        self.populate_link_entry_with_stage_hook(
+            request,
+            None,
+            None,
+            self.object_integrity_policy,
+            Some(&mut post_stage),
+        )
     }
 
     /// Populate a link entry using a previously verified object digest.
@@ -2994,11 +3025,32 @@ impl Store {
         request: LinkEntryRequest,
         verified_object_integrity: &VerifiedObjectIntegrity,
     ) -> Result<LinkEntry, LpmError> {
-        self.populate_link_entry_inner(
+        self.populate_link_entry_with_stage_hook(
             request,
             Some(verified_object_integrity),
             None,
             self.object_integrity_policy,
+            None,
+        )
+    }
+
+    /// Populate a link entry using a previously verified object digest and a
+    /// private post-stage transform hook (see [`Self::populate_link_entry_with_post_stage`]).
+    pub fn populate_link_entry_with_verified_object_and_post_stage<F>(
+        &self,
+        request: LinkEntryRequest,
+        verified_object_integrity: &VerifiedObjectIntegrity,
+        mut post_stage: F,
+    ) -> Result<LinkEntry, LpmError>
+    where
+        F: FnMut(&Path, &Path) -> Result<bool, LpmError>,
+    {
+        self.populate_link_entry_with_stage_hook(
+            request,
+            Some(verified_object_integrity),
+            None,
+            self.object_integrity_policy,
+            Some(&mut post_stage),
         )
     }
 
@@ -3008,6 +3060,33 @@ impl Store {
         &self,
         request: LinkEntryRequest,
         fresh_object: &ExtractedObject,
+    ) -> Result<LinkEntry, LpmError> {
+        self.populate_link_entry_with_fresh_object_inner(request, fresh_object, None)
+    }
+
+    /// Populate a link entry from a freshly extracted object with a private
+    /// post-stage transform hook (see [`Self::populate_link_entry_with_post_stage`]).
+    pub fn populate_link_entry_with_fresh_object_and_post_stage<F>(
+        &self,
+        request: LinkEntryRequest,
+        fresh_object: &ExtractedObject,
+        mut post_stage: F,
+    ) -> Result<LinkEntry, LpmError>
+    where
+        F: FnMut(&Path, &Path) -> Result<bool, LpmError>,
+    {
+        self.populate_link_entry_with_fresh_object_inner(
+            request,
+            fresh_object,
+            Some(&mut post_stage),
+        )
+    }
+
+    fn populate_link_entry_with_fresh_object_inner(
+        &self,
+        request: LinkEntryRequest,
+        fresh_object: &ExtractedObject,
+        post_stage: Option<PostStageHook<'_>>,
     ) -> Result<LinkEntry, LpmError> {
         if fresh_object.source_sri != request.source_sri {
             return Err(LpmError::Store(format!(
@@ -3032,11 +3111,12 @@ impl Store {
                 expected_object_dir.display()
             )));
         }
-        self.populate_link_entry_inner(
+        self.populate_link_entry_with_stage_hook(
             request,
             Some(fresh_object.object_integrity.as_verified()),
             Some(&fresh_object.object_integrity),
             self.object_integrity_policy,
+            post_stage,
         )
     }
 
@@ -3165,12 +3245,30 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     fn populate_link_entry_inner(
         &self,
         request: LinkEntryRequest,
         verified_object_digest: Option<&VerifiedObjectIntegrity>,
         fresh_object_digest: Option<&FreshObjectIntegrity>,
         policy: ObjectIntegrityPolicy,
+    ) -> Result<LinkEntry, LpmError> {
+        self.populate_link_entry_with_stage_hook(
+            request,
+            verified_object_digest,
+            fresh_object_digest,
+            policy,
+            None,
+        )
+    }
+
+    fn populate_link_entry_with_stage_hook(
+        &self,
+        request: LinkEntryRequest,
+        verified_object_digest: Option<&VerifiedObjectIntegrity>,
+        fresh_object_digest: Option<&FreshObjectIntegrity>,
+        policy: ObjectIntegrityPolicy,
+        post_stage: Option<PostStageHook<'_>>,
     ) -> Result<LinkEntry, LpmError> {
         let total_start = std::time::Instant::now();
         let mut timings = LinkEntryTimings::default();
@@ -3496,6 +3594,27 @@ impl Store {
                 return Err(e);
             }
         };
+
+        if let Some(hook) = post_stage {
+            let staging_pkg_dir = tmp_dir.join(LINK_NODE_MODULES).join(graph_key.name());
+            let staged_result = (|| -> Result<(), LpmError> {
+                if hook(&staging_pkg_dir, &object_dir)? {
+                    let expected_source =
+                        object_integrity_for_link(&object_dir, &source_sri, policy)?;
+                    let actual_patched = compute_object_tree_integrities(&staging_pkg_dir)?;
+                    write_tree_snapshot_with_layout_content(
+                        &tmp_dir,
+                        &expected_source,
+                        &actual_patched,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = staged_result {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(e);
+            }
+        }
 
         let rename_start = std::time::Instant::now();
         let replacing = stale_entry && final_dir.symlink_metadata().is_ok();

@@ -306,29 +306,36 @@ pub(super) fn compute_patch_fingerprints<'a>(
     Ok(out)
 }
 
-pub(super) type SealedV2PatchCounts = HashMap<PathBuf, (usize, usize, usize)>;
+#[derive(Default)]
+pub(super) struct SealedV2PatchCounts {
+    counts: HashMap<PathBuf, (usize, usize, usize)>,
+    sealed_destinations: HashSet<PathBuf>,
+}
+
+impl SealedV2PatchCounts {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+}
+
+struct MatchedV2Patch {
+    key: String,
+    is_exact: bool,
+    artifact_path: String,
+    expected_integrity: Option<String>,
+}
 
 /// Preflighted v2 patch context that validates baselines and dry-runs every
-/// matched patch against pristine store objects BEFORE linking, and then seals
-/// each patched v2 link entry immediately after `link_v2_one` (before
-/// `link_v2_finalize` touches `project_dir/node_modules`).
-///
-/// Sealing each patched entry right after it is materialized guarantees that a
-/// later failure (such as `link_v2_finalize` failing on a read-only
-/// `node_modules` after a policy switch or sibling-file heal) can never leave
-/// another project's shared v2 link entry pointing at unpatched pristine bytes.
+/// matched patch against pristine store objects BEFORE linking, applies patches
+/// inside each entry's private staging directory before atomic rename, and
+/// heals any reused entry before `link_v2_finalize` touches `node_modules`.
 pub(super) struct V2PatchSealer<'a> {
     project_dir: &'a Path,
-    patch_records: &'a lpm_lockfile::LockfilePatches,
     require_locked_applied: bool,
     multi_patch: bool,
-    parsed_entries: Vec<(
-        String,
-        patch_engine::ParsedPatchKey,
-        &'a PatchedDependencyEntry,
-    )>,
+    matched_by_coord: HashMap<(String, String), MatchedV2Patch>,
     loaded_artifacts: HashMap<String, crate::patch_fs::PatchArtifact>,
-    sealed_counts: SealedV2PatchCounts,
+    sealed: SealedV2PatchCounts,
 }
 
 impl<'a> V2PatchSealer<'a> {
@@ -343,12 +350,11 @@ impl<'a> V2PatchSealer<'a> {
         if patches.is_empty() {
             return Ok(Self {
                 project_dir,
-                patch_records,
                 require_locked_applied,
                 multi_patch: false,
-                parsed_entries: Vec::new(),
+                matched_by_coord: HashMap::new(),
                 loaded_artifacts: HashMap::new(),
-                sealed_counts: HashMap::new(),
+                sealed: SealedV2PatchCounts::new(),
             });
         }
 
@@ -392,12 +398,11 @@ impl<'a> V2PatchSealer<'a> {
         if planned.is_empty() {
             return Ok(Self {
                 project_dir,
-                patch_records,
                 require_locked_applied,
                 multi_patch: false,
-                parsed_entries,
+                matched_by_coord: HashMap::new(),
                 loaded_artifacts: HashMap::new(),
-                sealed_counts: HashMap::new(),
+                sealed: SealedV2PatchCounts::new(),
             });
         }
 
@@ -422,6 +427,7 @@ impl<'a> V2PatchSealer<'a> {
         }
 
         let multi_patch = planned.len() > 1;
+        let mut matched_by_coord = HashMap::with_capacity(planned.len());
         for (name, version, source_sri, key, parsed_key, entry) in planned {
             let record = &patch_records[key];
             let artifact = &loaded_artifacts[entry.path.as_str()];
@@ -436,6 +442,15 @@ impl<'a> V2PatchSealer<'a> {
             } else {
                 None
             };
+
+            matched_by_coord
+                .entry((name.to_string(), version.to_string()))
+                .or_insert_with(|| MatchedV2Patch {
+                    key: key.to_string(),
+                    is_exact: parsed_key.is_exact(),
+                    artifact_path: entry.path.clone(),
+                    expected_integrity: expected_integrity.map(str::to_string),
+                });
 
             if let Some(expected) = expected_integrity
                 && source_sri != expected
@@ -468,55 +483,128 @@ impl<'a> V2PatchSealer<'a> {
 
         Ok(Self {
             project_dir,
-            patch_records,
             require_locked_applied,
             multi_patch,
-            parsed_entries,
+            matched_by_coord,
             loaded_artifacts,
-            sealed_counts: HashMap::new(),
+            sealed: SealedV2PatchCounts::new(),
         })
     }
 
-    pub(super) fn seal_location(
+    /// Apply the matched patch inside a link entry's private staging directory
+    /// BEFORE `populate_link_entry` atomically renames it into the shared store.
+    /// Any error (including `EFBIG`/`ENOSPC`) aborts staging and leaves any
+    /// previously published shared entry untouched.
+    pub(super) fn apply_in_staging(
+        &self,
+        name: &str,
+        version: &str,
+        source_sri: &str,
+        staging_pkg_dir: &Path,
+        pristine_object_dir: &Path,
+    ) -> Result<Option<(usize, usize, usize)>, LpmError> {
+        let Some(matched) = self
+            .matched_by_coord
+            .get(&(name.to_string(), version.to_string()))
+        else {
+            return Ok(None);
+        };
+        let Some(artifact) = self.loaded_artifacts.get(&matched.artifact_path) else {
+            return Ok(None);
+        };
+        if let Some(expected) = matched.expected_integrity.as_deref()
+            && source_sri != expected
+        {
+            if !self.require_locked_applied && !self.multi_patch && matched.is_exact {
+                return Ok(None);
+            }
+            return Err(LpmError::Patch(format!(
+                "patch baseline drift for {} ({name}@{version}): installed source integrity does not match {expected} — regenerate with `lpm patch {}`",
+                matched.key, matched.key
+            )));
+        }
+
+        let staging_mat = MaterializedPackage {
+            instance_id: None,
+            name: name.to_string(),
+            version: version.to_string(),
+            analysis_source: None,
+            destination: staging_pkg_dir.to_path_buf(),
+        };
+        let baseline = lpm_store::InstalledPackageBaseline {
+            pristine_dir: pristine_object_dir.to_path_buf(),
+            package_dir: staging_pkg_dir.to_path_buf(),
+            integrity: source_sri.to_string(),
+            layout: lpm_store::PackageBaselineLayout::V2,
+        };
+        let patch_file = self.project_dir.join(&artifact.relative_path);
+        let locations = [&staging_mat];
+        let applied = patch_engine::apply_patch_bytes_from_baseline(
+            &locations,
+            &patch_file,
+            &artifact.bytes,
+            &baseline,
+            name,
+            version,
+        )?;
+        Ok(Some((
+            applied.files_modified,
+            applied.files_added,
+            applied.files_deleted,
+        )))
+    }
+
+    pub(super) fn record_staged_seal(
+        &mut self,
+        destination: PathBuf,
+        counts: (usize, usize, usize),
+    ) {
+        self.sealed.sealed_destinations.insert(destination.clone());
+        if counts != (0, 0, 0) {
+            let entry = self.sealed.counts.entry(destination).or_insert((0, 0, 0));
+            entry.0 += counts.0;
+            entry.1 += counts.1;
+            entry.2 += counts.2;
+        }
+    }
+
+    /// Seal a reused (`fresh == false`) patched v2 link entry before
+    /// `link_v2_finalize`. On an intact warm entry this verifies the patched
+    /// bytes match without invalidating the snapshot or hashing the full tree;
+    /// on an entry reverted back to pristine bytes it re-applies the patch and
+    /// records the layout snapshot under the build lock.
+    pub(super) fn seal_reused_location(
         &mut self,
         location: &MaterializedPackage,
         store_v2: &lpm_store::v2::Store,
         lpm_root: &lpm_common::LpmRoot,
     ) -> Result<(), LpmError> {
-        if self.loaded_artifacts.is_empty() {
-            return Ok(());
-        }
-        let patch_index = patch_engine::PatchIndex::build(&self.parsed_entries);
-        let Some((key, parsed_key, entry)) =
-            patch_index.resolve(&location.name, &location.version)?
+        let Some(matched) = self
+            .matched_by_coord
+            .get(&(location.name.clone(), location.version.clone()))
         else {
             return Ok(());
         };
-        let Some(artifact) = self.loaded_artifacts.get(entry.path.as_str()) else {
+        let Some(artifact) = self.loaded_artifacts.get(&matched.artifact_path) else {
             return Ok(());
         };
-        let Some(baseline) =
+        let baseline =
             lpm_store::find_v2_baseline_for_package_dir(&location.destination, lpm_root)
-        else {
-            return Ok(());
-        };
-        let record = &self.patch_records[key];
-        let expected_integrity: Option<&str> = if parsed_key.is_exact() {
-            entry.original_integrity.as_deref()
-        } else if let Some(locked_applied) = record.applied.get(&location.version) {
-            Some(locked_applied.original_integrity.as_str())
-        } else {
-            None
-        };
-        if let Some(expected) = expected_integrity
+                .ok_or_else(|| {
+                    LpmError::Patch(format!(
+                        "patch baseline missing for {} ({}@{}): installed package has no store baseline integrity",
+                        matched.key, location.name, location.version
+                    ))
+                })?;
+        if let Some(expected) = matched.expected_integrity.as_deref()
             && baseline.integrity != expected
         {
-            if !self.require_locked_applied && !self.multi_patch && parsed_key.is_exact() {
+            if !self.require_locked_applied && !self.multi_patch && matched.is_exact {
                 return Ok(());
             }
             return Err(LpmError::Patch(format!(
-                "patch baseline drift for {key} ({}@{}): installed source integrity does not match {expected} — regenerate with `lpm patch {key}`",
-                location.name, location.version
+                "patch baseline drift for {} ({}@{}): installed source integrity does not match {expected} — regenerate with `lpm patch {}`",
+                matched.key, location.name, location.version, matched.key
             )));
         }
 
@@ -540,20 +628,19 @@ impl<'a> V2PatchSealer<'a> {
             link_writes.record_patched_layout_snapshots(policy)?;
         }
         drop(link_writes);
-        if applied.touched_anything() {
-            let entry = self
-                .sealed_counts
-                .entry(location.destination.clone())
-                .or_insert((0, 0, 0));
-            entry.0 += applied.files_modified;
-            entry.1 += applied.files_added;
-            entry.2 += applied.files_deleted;
-        }
+        self.record_staged_seal(
+            location.destination.clone(),
+            (
+                applied.files_modified,
+                applied.files_added,
+                applied.files_deleted,
+            ),
+        );
         Ok(())
     }
 
     pub(super) fn into_sealed_counts(self) -> SealedV2PatchCounts {
-        self.sealed_counts
+        self.sealed
     }
 }
 
@@ -785,48 +872,83 @@ pub(super) fn apply_patches_for_install(
             }
         };
 
-        // Hold per-link write locks across the v2 patch application so
-        // concurrent installs targeting the same shared link entry serialize
-        // their mutations. Snapshots are preserved unless a file actually
-        // needs writing so idempotent warm installs skip full-package hashing.
-        let link_writes = if uses_virtual_store {
-            Some(lpm_store::begin_v2_link_writes_preserving_snapshots(
+        // Skip redundant lock/re-parse/re-apply for virtual-store destinations
+        // that were already atomically patched and snapshotted before finalize.
+        let unsealed_locations: Vec<&MaterializedPackage> =
+            if uses_virtual_store && !pre_sealed_counts.sealed_destinations.is_empty() {
                 locations
                     .iter()
-                    .map(|location| location.destination.as_path()),
-                lpm_root,
-            )?)
-        } else {
-            None
-        };
+                    .copied()
+                    .filter(|loc| {
+                        !pre_sealed_counts
+                            .sealed_destinations
+                            .contains(&loc.destination)
+                    })
+                    .collect()
+            } else {
+                locations.to_vec()
+            };
+
         let patch_file = project_dir.join(&artifact.relative_path);
-        let mut applied = patch_engine::apply_patch_bytes_from_baseline_with_before_write(
-            locations,
-            &patch_file,
-            &artifact.bytes,
-            &baseline,
-            name,
-            version,
-            || {
-                if let Some(writes) = &link_writes {
-                    writes.invalidate_snapshots()?;
-                }
-                Ok(())
-            },
-        )?;
-        applied.selector = key.to_string();
-        if let Some(writes) = link_writes {
-            if applied.touched_anything()
-                || !writes.has_matching_layout_snapshots(object_integrity_policy)
-            {
-                writes.record_patched_layout_snapshots(object_integrity_policy)?;
+        let mut applied = if unsealed_locations.is_empty() {
+            patch_engine::AppliedPatch {
+                selector: key.to_string(),
+                name: name.to_string(),
+                version: version.to_string(),
+                patch_path: patch_file,
+                original_integrity: baseline.integrity.clone(),
+                locations_patched: locations.iter().map(|l| l.destination.clone()).collect(),
+                files_modified: 0,
+                files_added: 0,
+                files_deleted: 0,
             }
-            drop(writes);
-        }
-        if !pre_sealed_counts.is_empty() {
+        } else {
+            // Hold per-link write locks across the v2 patch application so
+            // concurrent installs targeting the same shared link entry serialize
+            // their mutations. Snapshots are preserved unless a file actually
+            // needs writing so idempotent warm installs skip full-package hashing.
+            let link_writes = if uses_virtual_store {
+                Some(lpm_store::begin_v2_link_writes_preserving_snapshots(
+                    unsealed_locations
+                        .iter()
+                        .map(|location| location.destination.as_path()),
+                    lpm_root,
+                )?)
+            } else {
+                None
+            };
+            let mut result = patch_engine::apply_patch_bytes_from_baseline_with_before_write(
+                &unsealed_locations,
+                &patch_file,
+                &artifact.bytes,
+                &baseline,
+                name,
+                version,
+                || {
+                    if let Some(writes) = &link_writes {
+                        writes.invalidate_snapshots()?;
+                    }
+                    Ok(())
+                },
+            )?;
+            result.selector = key.to_string();
+            result.locations_patched = locations.iter().map(|l| l.destination.clone()).collect();
+            if let Some(writes) = link_writes {
+                if result.touched_anything()
+                    || !writes.has_matching_layout_snapshots(object_integrity_policy)
+                {
+                    writes.record_patched_layout_snapshots(object_integrity_policy)?;
+                }
+                drop(writes);
+            }
+            result
+        };
+        if !pre_sealed_counts.counts.is_empty() {
+            let mut counted_destinations: HashSet<&Path> = HashSet::new();
             for location in locations {
-                if let Some(&(modified, added, deleted)) =
-                    pre_sealed_counts.get(&location.destination)
+                if counted_destinations.insert(location.destination.as_path())
+                    && let Some(&(modified, added, deleted)) =
+                        pre_sealed_counts.counts.get(&location.destination)
                 {
                     applied.files_modified += modified;
                     applied.files_added += added;

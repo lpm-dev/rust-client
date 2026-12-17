@@ -620,6 +620,33 @@ pub fn link_v2_one_with_timings(
     target: &V2Target,
     store: &Store,
 ) -> Result<(MaterializedPackage, bool, lpm_store::v2::LinkEntryTimings), LpmError> {
+    link_v2_one_inner(plan, target, store, None)
+}
+
+/// Materialize one virtual-store link entry, invoking `post_stage(staging_package_dir, pristine_object_dir)`
+/// inside the store's private staging directory before the atomic rename into
+/// `v2/links/<graph_key>`.
+pub fn link_v2_one_with_post_stage<F>(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+    mut post_stage: F,
+) -> Result<(MaterializedPackage, bool), LpmError>
+where
+    F: FnMut(&Path, &Path) -> Result<bool, LpmError>,
+{
+    link_v2_one_inner(plan, target, store, Some(&mut post_stage))
+        .map(|(materialized, freshly_populated, _)| (materialized, freshly_populated))
+}
+
+type PostStageHook<'a> = &'a mut dyn FnMut(&Path, &Path) -> Result<bool, LpmError>;
+
+fn link_v2_one_inner(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+    post_stage: Option<PostStageHook<'_>>,
+) -> Result<(MaterializedPackage, bool, lpm_store::v2::LinkEntryTimings), LpmError> {
     // Per-package span. Records name+version so Tracy can attribute
     // time to specific slow packages.
     let _span = tracing::info_span!(
@@ -628,7 +655,13 @@ pub fn link_v2_one_with_timings(
         version = %target.target.version,
     )
     .entered();
-    let entry = populate_one(target, store, &plan.key_map, &plan.meta_platform)?;
+    let entry = populate_one_inner(
+        target,
+        store,
+        &plan.key_map,
+        &plan.meta_platform,
+        post_stage,
+    )?;
     if !entry.freshly_populated {
         plan.reused_link_keys
             .lock()
@@ -1270,11 +1303,12 @@ struct PopulatedEntry {
     timings: lpm_store::v2::LinkEntryTimings,
 }
 
-fn populate_one(
+fn populate_one_inner(
     v2t: &V2Target,
     store: &Store,
     key_map: &KeyMap,
     meta_platform: &Arc<LinkMetaPlatform>,
+    post_stage: Option<PostStageHook<'_>>,
 ) -> Result<PopulatedEntry, LpmError> {
     let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
         LpmError::Store(format!(
@@ -1393,10 +1427,20 @@ fn populate_one(
     let entry = match (
         v2t.fresh_object.as_ref(),
         v2t.verified_object_integrity.as_ref(),
+        post_stage,
     ) {
-        (Some(object), _) => store.populate_link_entry_with_fresh_object(request, object)?,
-        (None, Some(digest)) => store.populate_link_entry_with_verified_object(request, digest)?,
-        (None, None) => store.populate_link_entry(request)?,
+        (Some(object), _, Some(hook)) => {
+            store.populate_link_entry_with_fresh_object_and_post_stage(request, object, hook)?
+        }
+        (Some(object), _, None) => store.populate_link_entry_with_fresh_object(request, object)?,
+        (None, Some(digest), Some(hook)) => {
+            store.populate_link_entry_with_verified_object_and_post_stage(request, digest, hook)?
+        }
+        (None, Some(digest), None) => {
+            store.populate_link_entry_with_verified_object(request, digest)?
+        }
+        (None, None, Some(hook)) => store.populate_link_entry_with_post_stage(request, hook)?,
+        (None, None, None) => store.populate_link_entry(request)?,
     };
     Ok(PopulatedEntry {
         key,

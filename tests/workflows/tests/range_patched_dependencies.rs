@@ -1999,6 +1999,11 @@ async fn failed_second_project_finalize_preserves_shared_v2_patch_across_integri
             !out_b.status.success(),
             "project B install ({policy_a} -> {policy_b}, delete_sibling={delete_sibling}) should fail on read-only node_modules"
         );
+        let stderr_b = String::from_utf8_lossy(&out_b.stderr).to_ascii_lowercase();
+        assert!(
+            stderr_b.contains("permission denied") || stderr_b.contains("read-only"),
+            "project B must fail due to read-only node_modules, got: {stderr_b}"
+        );
         assert_eq!(
             std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/lib.js")).unwrap(),
             "module.exports = 'demo-patched';\n",
