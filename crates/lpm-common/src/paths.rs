@@ -2018,8 +2018,10 @@ where
 
 /// Non-blocking shared counterpart to [`with_shared_lock`].
 ///
-/// Returns `Ok(None)` immediately when another process holds the exclusive
-/// lock instead of blocking or printing a wait hint.
+/// Honors the same three-file writer-preference turnstile (`WriterQueue` →
+/// `WriterIntent` → `Data`) as [`with_shared_lock`], returning `Ok(None)`
+/// immediately when another process holds the exclusive lock or a writer is
+/// queued ahead of new readers.
 pub fn try_with_shared_lock<P, F, R>(lock_path: P, body: F) -> Result<Option<R>, LpmError>
 where
     P: AsRef<Path>,
@@ -2029,16 +2031,14 @@ where
     if shared_lock_held_by_caller(lock_path) {
         return body().map(Some);
     }
-    let file = open_lock_file(lock_path)?;
-    let lock = fd_lock::RwLock::new(file);
-    match lock.try_read() {
-        Ok(_guard) => {
-            let _scope = ThreadSharedLockScope::enter(lock_path);
-            body().map(Some)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(e) => Err(LpmError::Io(e)),
-    }
+    let Some(_handle) = try_acquire_shared_from_source(&AmbientLockFileSource {
+        data_path: lock_path,
+    })?
+    else {
+        return Ok(None);
+    };
+    let _scope = ThreadSharedLockScope::enter(lock_path);
+    body().map(Some)
 }
 
 // ─── Project install lock ─────────────────────────────────────────────
@@ -3951,25 +3951,40 @@ mod tests {
     }
 
     #[test]
-    fn try_with_shared_lock_returns_none_when_exclusively_held_and_runs_when_free() {
+    fn try_with_shared_lock_returns_none_when_exclusive_or_writer_queued_and_runs_when_free() {
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("store.lock");
 
         let free_res = try_with_shared_lock(&lock_path, || Ok::<_, LpmError>(42)).unwrap();
         assert_eq!(free_res, Some(42));
 
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .unwrap();
-        let mut excl = fd_lock::RwLock::new(file);
-        let _guard = excl.try_write().unwrap();
+        // Exclusive data lock held -> returns None.
+        {
+            let file = open_lock_file(&lock_path).unwrap();
+            let mut excl = fd_lock::RwLock::new(file);
+            let _guard = excl.try_write().unwrap();
 
-        let busy_res = try_with_shared_lock(&lock_path, || Ok::<_, LpmError>(99)).unwrap();
-        assert_eq!(busy_res, None);
+            let busy_res = try_with_shared_lock(&lock_path, || Ok::<_, LpmError>(99)).unwrap();
+            assert_eq!(busy_res, None);
+        }
+
+        // Active reader holds Data shared while a writer is queued on WriterIntent ->
+        // new reader must yield and return None instead of starving the writer.
+        {
+            let source = AmbientLockFileSource {
+                data_path: &lock_path,
+            };
+            let data_file = source.open(LockFileComponent::Data).unwrap();
+            let data_lock = fd_lock::RwLock::new(data_file);
+            let _reader_guard = data_lock.try_read().unwrap();
+
+            let intent_file = source.open(LockFileComponent::WriterIntent).unwrap();
+            let mut intent_lock = fd_lock::RwLock::new(intent_file);
+            let _writer_intent_guard = intent_lock.try_write().unwrap();
+
+            let queued_res = try_with_shared_lock(&lock_path, || Ok::<_, LpmError>(77)).unwrap();
+            assert_eq!(queued_res, None);
+        }
     }
 }
 

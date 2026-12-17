@@ -493,6 +493,7 @@ pub(super) fn command_needs_global_state(cmd: &Commands) -> bool {
         {
             true
         }
+        Commands::InternalProfileSnapshot(args) if args.prune_store => true,
         // Any `cache clean` invocation, regardless of subcategory.
         // Bare `cache clean` cleans metadata + tasks + dlx + mcp, so the dlx
         // dir is always in scope; the per-subcategory form trivially is

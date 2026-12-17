@@ -648,12 +648,25 @@ fn terminate_then_kill_process_group(child: &mut std::process::Child, child_pid:
         }
         let grace = Instant::now() + Duration::from_millis(500);
         while Instant::now() < grace {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+            // Observe exit with `WNOWAIT` so the leader stays unreaped and its
+            // PGID cannot be recycled before the final group `SIGKILL`.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child_pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 && unsafe { info.si_pid() } == pgid {
+                break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    // Always follow up with `SIGKILL` to the entire process group so descendants
+    // that trap or ignore `SIGTERM` cannot survive after the leader exits.
     kill_process_group_or_child(child, child_pid);
     let _ = child.wait();
 }
@@ -1001,6 +1014,56 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "timeout must not block waiting on grandchild holding stdout"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_descendant_that_ignores_sigterm_after_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "(trap '' TERM; exec sleep 10) & echo $! > '{}'; trap 'exit 0' TERM; wait",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let err = run_with_timeout_and_capped_output(
+            cmd,
+            Duration::from_millis(180),
+            "test term-ignoring descendant",
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Timed out"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must kill term-ignoring descendant holding stdout"
+        );
+
+        let child_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Give the OS a brief moment to complete SIGKILL teardown.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            // SAFETY: signal 0 only probes process existence.
+            let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "descendant PID {child_pid} survived process-group SIGKILL"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[cfg(unix)]

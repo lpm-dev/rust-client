@@ -124,6 +124,9 @@ pub struct StorePruneResult {
 pub struct LogoutOutcome {
     pub ok: bool,
     pub local_cleared: bool,
+    /// True when the UI should refresh the profile regardless of `ok`, such as
+    /// after partial local clearing or a timeout whose final state is unknown.
+    pub should_refresh: bool,
     pub message: String,
 }
 
@@ -162,8 +165,8 @@ pub fn read_cached_profile(root: &LpmRoot) -> Option<ProfileSnapshot> {
     if snapshot.schema_version != PROFILE_SCHEMA_VERSION {
         return None;
     }
-    let current_gen = crate::cache_check::generation(root).unwrap_or_default();
-    if snapshot.account_generation != current_gen {
+    let current_gen = crate::cache_check::generation(root)?;
+    if current_gen.is_empty() || snapshot.account_generation != current_gen {
         return None;
     }
     Some(snapshot)
@@ -328,12 +331,15 @@ pub fn run_store_prune(root: &LpmRoot) -> Result<StorePruneResult, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let (status, stdout_bytes, stderr_bytes) = crate::crons::run_with_timeout_and_capped_output(
+    let run_result = crate::crons::run_with_timeout_and_capped_output(
         command,
         STORE_PRUNE_TIMEOUT,
         "pruning local store",
-    )?;
+    );
+    // Clear the cached profile on every exit path, including timeout/error,
+    // because partial deletions may have already modified the local store.
     clear_cached_profile(root);
+    let (status, stdout_bytes, stderr_bytes) = run_result?;
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     parse_store_prune_output(status.success(), &stdout, &stderr)
@@ -394,6 +400,7 @@ pub fn run_logout(root: &LpmRoot) -> LogoutOutcome {
             return LogoutOutcome {
                 ok: false,
                 local_cleared: false,
+                should_refresh: false,
                 message: format!("Could not locate the lpm executable: {error}"),
             };
         }
@@ -418,9 +425,14 @@ pub fn run_logout(root: &LpmRoot) -> LogoutOutcome {
         ) {
             Ok(res) => res,
             Err(error) => {
+                // On timeout, local credentials may or may not have been cleared
+                // before the subprocess was killed; drop the disk cache and
+                // refresh so the UI reflects the actual state.
+                clear_cached_profile(root);
                 return LogoutOutcome {
                     ok: false,
                     local_cleared: false,
+                    should_refresh: true,
                     message: error,
                 };
             }
@@ -449,6 +461,7 @@ pub fn parse_logout_output(status_success: bool, stdout: &str, stderr: &str) -> 
             return LogoutOutcome {
                 ok: true,
                 local_cleared,
+                should_refresh: true,
                 message: "Logged out of lpm.dev.".to_string(),
             };
         }
@@ -471,6 +484,7 @@ pub fn parse_logout_output(status_success: bool, stdout: &str, stderr: &str) -> 
         return LogoutOutcome {
             ok: false,
             local_cleared,
+            should_refresh: local_cleared,
             message: detail,
         };
     }
@@ -479,6 +493,7 @@ pub fn parse_logout_output(status_success: bool, stdout: &str, stderr: &str) -> 
         LogoutOutcome {
             ok: true,
             local_cleared: true,
+            should_refresh: true,
             message: "Logged out of lpm.dev.".to_string(),
         }
     } else {
@@ -490,6 +505,7 @@ pub fn parse_logout_output(status_success: bool, stdout: &str, stderr: &str) -> 
         LogoutOutcome {
             ok: false,
             local_cleared: false,
+            should_refresh: false,
             message: detail,
         }
     }
@@ -620,10 +636,25 @@ mod tests {
         write_cached_profile(&root, &snap).unwrap();
         assert_eq!(read_cached_profile(&root), Some(snap.clone()));
 
-        // Mismatched account generation is never read back.
+        // Mismatched or empty account generation is never read back.
         let wrong_gen = sample_snapshot("stale-generation-token".to_string());
         write_cached_profile(&root, &wrong_gen).unwrap();
         assert_eq!(read_cached_profile(&root), None);
+
+        let empty_gen = sample_snapshot(String::new());
+        write_cached_profile(&root, &empty_gen).unwrap();
+        assert_eq!(read_cached_profile(&root), None);
+
+        // Corrupt generation file fails closed even when snapshot has empty generation.
+        let remote_cache_dir = root.sessions_dir().join("remote-cache");
+        std::fs::create_dir_all(&remote_cache_dir).unwrap();
+        std::fs::write(
+            remote_cache_dir.join("generation"),
+            "not-a-valid-generation!",
+        )
+        .unwrap();
+        assert_eq!(read_cached_profile(&root), None);
+        std::fs::remove_file(remote_cache_dir.join("generation")).unwrap();
 
         clear_cached_profile(&root);
         assert_eq!(read_cached_profile(&root), None);

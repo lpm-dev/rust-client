@@ -87,9 +87,6 @@ enum WorkerRequest {
     Refresh,
     CheckUpdate,
     RefreshCrons,
-    LoadCachedProfile {
-        request_id: u64,
-    },
     OpenCronLog {
         job_id: String,
         name: String,
@@ -231,9 +228,12 @@ enum MainMessage {
         request_id: u64,
         result: Result<CronLogViewState, String>,
     },
-    ProfileCacheChecked {
+    ProfileCacheHint {
         request_id: u64,
-        cached: Option<ProfileSnapshot>,
+        snapshot: ProfileSnapshot,
+    },
+    ProfileSubprocessStarted {
+        request_id: u64,
     },
     ProfileLoaded {
         request_id: u64,
@@ -424,7 +424,8 @@ struct ViewState {
     profile: Option<ProfileSnapshot>,
     profile_error: Option<String>,
     profile_loading: bool,
-    profile_waiting_cache: bool,
+    profile_in_flight: bool,
+    profile_pending_force: bool,
     profile_request_id: u64,
     profile_verify_epoch: u64,
     store_manage_open: bool,
@@ -489,60 +490,108 @@ impl ViewState {
     }
 
     fn begin_profile_refresh(&mut self, force: bool, now_utc: i64) -> ProfileRefreshPlan {
-        if !force {
-            if self
+        if self.profile_in_flight {
+            if force {
+                // Coalesce repeated forced refreshes (e.g. ⌘R spam, logout, or
+                // store prune) to at most one queued follow-up helper.
+                self.profile_request_id = self.profile_request_id.wrapping_add(1);
+                self.profile_loading = true;
+                self.profile_pending_force = true;
+            }
+            return ProfileRefreshPlan::Skip;
+        }
+        self.profile_in_flight = true;
+        self.profile_pending_force = false;
+        self.profile_request_id = self.profile_request_id.wrapping_add(1);
+        let in_memory_fresh = !force
+            && self
                 .profile
                 .as_ref()
-                .is_some_and(|snap| snap.is_fresh_at(now_utc))
-            {
-                return ProfileRefreshPlan::Skip;
-            }
-            if self.profile_loading {
-                return ProfileRefreshPlan::Skip;
-            }
+                .is_some_and(|snap| snap.is_fresh_at(now_utc));
+        if !in_memory_fresh {
             self.profile_loading = true;
-            self.profile_request_id = self.profile_request_id.wrapping_add(1);
-            if self.profile.is_none() {
-                self.profile_waiting_cache = true;
-                return ProfileRefreshPlan::LoadCache {
-                    request_id: self.profile_request_id,
-                };
-            }
-            self.profile_waiting_cache = false;
-            return ProfileRefreshPlan::SpawnFetch {
-                request_id: self.profile_request_id,
-            };
         }
-        // Forced refreshes always supersede any older in-flight request so
-        // logout, store cleanup, or manual ⌘R is never blocked or dropped.
-        self.profile_loading = true;
-        self.profile_waiting_cache = false;
-        self.profile_request_id = self.profile_request_id.wrapping_add(1);
-        ProfileRefreshPlan::SpawnFetch {
+        ProfileRefreshPlan::Spawn {
             request_id: self.profile_request_id,
+            force,
         }
     }
 
-    fn apply_profile_cache_checked(
+    fn apply_profile_loaded(
         &mut self,
         request_id: u64,
-        cached: Option<ProfileSnapshot>,
-        now_utc: i64,
-    ) -> ProfileCachePlan {
+        result: Result<ProfileSnapshot, String>,
+    ) -> ProfileLoadedOutcome {
+        self.profile_in_flight = false;
         if self.profile_request_id != request_id {
-            return ProfileCachePlan::Ignore;
-        }
-        self.profile_waiting_cache = false;
-        if let Some(snapshot) = cached {
-            let fresh = snapshot.is_fresh_at(now_utc);
-            self.profile = Some(snapshot);
-            if fresh {
+            let retry_force = std::mem::take(&mut self.profile_pending_force);
+            if !retry_force {
                 self.profile_loading = false;
-                return ProfileCachePlan::RenderOnly;
             }
-            return ProfileCachePlan::RenderAndFetch { request_id };
+            return ProfileLoadedOutcome {
+                should_render: false,
+                retry_force,
+            };
         }
-        ProfileCachePlan::FetchOnly { request_id }
+        self.profile_loading = false;
+        let mut changed = false;
+        match result {
+            Ok(snapshot) => {
+                if self.profile_error.take().is_some() {
+                    changed = true;
+                }
+                let account_changed = self.profile.as_ref().is_some_and(|prev| {
+                    prev.logged_in != snapshot.logged_in
+                        || prev.account_generation != snapshot.account_generation
+                        || prev.username != snapshot.username
+                });
+                if account_changed {
+                    self.verifying_connections.clear();
+                    self.profile_verify_epoch = self.profile_verify_epoch.wrapping_add(1);
+                }
+                let content_changed = self
+                    .profile
+                    .as_ref()
+                    .is_none_or(|prev| !prev.same_visible_content(&snapshot));
+                self.profile = Some(snapshot);
+                if content_changed {
+                    changed = true;
+                }
+            }
+            Err(error) => {
+                let clean = lpm_common::sanitize_server_text(&error, 200);
+                if self.profile_error.as_deref() != Some(clean.as_str()) || self.profile.is_none() {
+                    self.profile_error = Some(clean);
+                    changed = true;
+                }
+            }
+        }
+        let retry_force = std::mem::take(&mut self.profile_pending_force);
+        ProfileLoadedOutcome {
+            should_render: self.active_tab == ActiveTab::Profile && changed,
+            retry_force,
+        }
+    }
+
+    fn apply_store_pruned(&mut self, result: Result<StorePruneResult, String>) -> bool {
+        self.store_pruning = false;
+        self.store_manage_open = false;
+        // Invalidate any in-flight pre-prune fetch and expire any in-memory
+        // snapshot so post-prune store totals are always reloaded.
+        self.profile_request_id = self.profile_request_id.wrapping_add(1);
+        if let Some(profile) = self.profile.as_mut() {
+            profile.observed_at_utc = 0;
+        }
+        let msg = match result {
+            Ok(done) => done.message,
+            Err(error) => lpm_common::sanitize_server_text(&error, 200),
+        };
+        if self.phase == PopoverPhase::Shown {
+            self.notice = Some(msg);
+        } else {
+            self.pending_closed_notice = Some(msg);
+        }
+        self.phase == PopoverPhase::Shown && self.active_tab == ActiveTab::Profile
     }
 
     fn apply_logout_finished(&mut self, outcome: LogoutOutcome) -> bool {
@@ -553,10 +602,14 @@ impl ViewState {
             self.profile = None;
             self.profile_error = None;
             self.profile_loading = false;
-            self.profile_waiting_cache = false;
             self.verifying_connections.clear();
             self.profile_request_id = self.profile_request_id.wrapping_add(1);
             self.profile_verify_epoch = self.profile_verify_epoch.wrapping_add(1);
+        } else if outcome.should_refresh {
+            self.profile_request_id = self.profile_request_id.wrapping_add(1);
+            if let Some(profile) = self.profile.as_mut() {
+                profile.observed_at_utc = 0;
+            }
         }
         let msg = lpm_common::sanitize_server_text(&outcome.message, 200);
         if self.phase == PopoverPhase::Shown {
@@ -564,23 +617,22 @@ impl ViewState {
         } else {
             self.pending_closed_notice = Some(msg);
         }
-        cleared && self.phase == PopoverPhase::Shown && self.active_tab == ActiveTab::Profile
+        (cleared || outcome.should_refresh)
+            && self.phase == PopoverPhase::Shown
+            && self.active_tab == ActiveTab::Profile
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileRefreshPlan {
     Skip,
-    LoadCache { request_id: u64 },
-    SpawnFetch { request_id: u64 },
+    Spawn { request_id: u64, force: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProfileCachePlan {
-    Ignore,
-    RenderOnly,
-    RenderAndFetch { request_id: u64 },
-    FetchOnly { request_id: u64 },
+struct ProfileLoadedOutcome {
+    should_render: bool,
+    retry_force: bool,
 }
 
 /// Where the popover is, from its delegate's calls. `isShown` stays true
@@ -1211,10 +1263,6 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             );
                             post(MainMessage::CronsLoaded(loaded));
                         }
-                        WorkerRequest::LoadCachedProfile { request_id } => {
-                            let cached = read_cached_profile(&root);
-                            post(MainMessage::ProfileCacheChecked { request_id, cached });
-                        }
                         WorkerRequest::OpenCronLog {
                             job_id,
                             name,
@@ -1479,42 +1527,67 @@ impl Controller {
     }
 
     fn request_refresh_profile(&self, force: bool) {
-        let plan = self
-            .ivars()
-            .state
-            .borrow_mut()
-            .begin_profile_refresh(force, profile_now_utc_secs());
+        let (plan, needs_loading_render) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let plan = state.begin_profile_refresh(force, profile_now_utc_secs());
+            let needs_loading_render =
+                state.active_tab == ActiveTab::Profile && state.profile.is_none();
+            (plan, needs_loading_render)
+        };
         match plan {
-            ProfileRefreshPlan::Skip => {}
-            ProfileRefreshPlan::LoadCache { request_id } => {
-                self.update_summary();
-                if self
-                    .ivars()
-                    .worker
-                    .send(WorkerRequest::LoadCachedProfile { request_id })
-                    .is_err()
-                {
-                    self.ivars().state.borrow_mut().profile_waiting_cache = false;
-                    self.spawn_profile_fetch(request_id);
+            ProfileRefreshPlan::Skip => {
+                if force && self.popover_shown() {
+                    if needs_loading_render {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
                 }
             }
-            ProfileRefreshPlan::SpawnFetch { request_id } => {
-                self.update_summary();
-                self.spawn_profile_fetch(request_id);
+            ProfileRefreshPlan::Spawn { request_id, force } => {
+                if self.popover_shown() {
+                    if needs_loading_render {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+                self.spawn_profile_fetch(request_id, force);
             }
         }
     }
 
-    fn spawn_profile_fetch(&self, request_id: u64) {
+    fn spawn_profile_fetch(&self, request_id: u64, force: bool) {
         let root = self.ivars().root.clone();
         let spawned = std::thread::Builder::new()
             .name("lpm-sessions-profile-fetch".to_string())
             .spawn(move || {
+                if !force {
+                    // Always validate the disk cache off-main-thread so external
+                    // `lpm login`, `lpm logout`, or `lpm cache prune --apply`
+                    // invalidates stale in-memory snapshots immediately.
+                    if let Some(cached) = read_cached_profile(&root) {
+                        if cached.is_fresh_at(profile_now_utc_secs()) {
+                            post(MainMessage::ProfileLoaded {
+                                request_id,
+                                result: Ok(cached),
+                            });
+                            return;
+                        }
+                        post(MainMessage::ProfileCacheHint {
+                            request_id,
+                            snapshot: cached,
+                        });
+                    }
+                    post(MainMessage::ProfileSubprocessStarted { request_id });
+                }
                 let result = fetch_profile_snapshot(&root, false);
                 post(MainMessage::ProfileLoaded { request_id, result });
             });
         if spawned.is_err() {
             let mut state = self.ivars().state.borrow_mut();
+            state.profile_in_flight = false;
+            state.profile_pending_force = false;
             if state.profile_request_id == request_id {
                 state.profile_loading = false;
                 state.profile_error =
@@ -1929,11 +2002,6 @@ impl Controller {
                     state.crons_loading = false;
                     state.crons_error = Some("The background scan stopped.".to_string());
                     state.cron_busy_ids.clear();
-                    if state.profile_waiting_cache {
-                        state.profile_waiting_cache = false;
-                        state.profile_loading = false;
-                        state.profile_error = Some("The background scan stopped.".to_string());
-                    }
                 }
                 if self.popover_shown() {
                     self.render();
@@ -2117,75 +2185,52 @@ impl Controller {
                 }
                 self.render();
             }
-            MainMessage::ProfileCacheChecked { request_id, cached } => {
-                let plan = self.ivars().state.borrow_mut().apply_profile_cache_checked(
-                    request_id,
-                    cached,
-                    profile_now_utc_secs(),
-                );
-                match plan {
-                    ProfileCachePlan::Ignore => {}
-                    ProfileCachePlan::RenderOnly => {
-                        if self.popover_shown() {
-                            self.render();
-                        }
-                    }
-                    ProfileCachePlan::RenderAndFetch { request_id } => {
-                        if self.popover_shown() {
-                            self.render();
-                        }
-                        self.spawn_profile_fetch(request_id);
-                    }
-                    ProfileCachePlan::FetchOnly { request_id } => {
-                        self.spawn_profile_fetch(request_id);
-                    }
-                }
-            }
-            MainMessage::ProfileLoaded { request_id, result } => {
+            MainMessage::ProfileCacheHint {
+                request_id,
+                snapshot,
+            } => {
                 let should_render = {
                     let mut state = self.ivars().state.borrow_mut();
                     if state.profile_request_id != request_id {
-                        return;
+                        false
+                    } else {
+                        let changed = state
+                            .profile
+                            .as_ref()
+                            .is_none_or(|prev| !prev.same_visible_content(&snapshot));
+                        state.profile = Some(snapshot);
+                        state.active_tab == ActiveTab::Profile && changed
                     }
-                    state.profile_loading = false;
-                    state.profile_waiting_cache = false;
-                    let mut changed = false;
-                    match result {
-                        Ok(snapshot) => {
-                            if state.profile_error.take().is_some() {
-                                changed = true;
-                            }
-                            let signed_out_now =
-                                state.profile.as_ref().is_some_and(|p| p.logged_in)
-                                    && !snapshot.logged_in;
-                            if signed_out_now {
-                                state.verifying_connections.clear();
-                                state.profile_verify_epoch =
-                                    state.profile_verify_epoch.wrapping_add(1);
-                            }
-                            let content_changed = state
-                                .profile
-                                .as_ref()
-                                .is_none_or(|prev| !prev.same_visible_content(&snapshot));
-                            state.profile = Some(snapshot);
-                            if content_changed {
-                                changed = true;
-                            }
-                        }
-                        Err(error) => {
-                            let clean = lpm_common::sanitize_server_text(&error, 200);
-                            if state.profile_error.as_deref() != Some(clean.as_str())
-                                || state.profile.is_none()
-                            {
-                                state.profile_error = Some(clean);
-                                changed = true;
-                            }
-                        }
-                    }
-                    state.active_tab == ActiveTab::Profile && changed
                 };
+                if should_render && self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::ProfileSubprocessStarted { request_id } => {
+                let became_loading = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.profile_request_id == request_id && !state.profile_loading {
+                        state.profile_loading = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if became_loading && self.popover_shown() {
+                    self.update_summary();
+                }
+            }
+            MainMessage::ProfileLoaded { request_id, result } => {
+                let outcome = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_profile_loaded(request_id, result);
+                if outcome.retry_force {
+                    self.request_refresh_profile(true);
+                }
                 if self.popover_shown() {
-                    if should_render {
+                    if outcome.should_render {
                         self.render();
                     } else {
                         self.update_summary();
@@ -2236,31 +2281,12 @@ impl Controller {
                 }
             }
             MainMessage::StorePruned(result) => {
-                let refresh_now = {
-                    let mut state = self.ivars().state.borrow_mut();
-                    state.store_pruning = false;
-                    state.store_manage_open = false;
-                    // Expire any cached in-memory snapshot so returning to the
-                    // Profile tab later always reloads post-prune store totals.
-                    if let Some(profile) = state.profile.as_mut() {
-                        profile.observed_at_utc = 0;
-                    }
-                    let msg = match result {
-                        Ok(done) => done.message,
-                        Err(error) => lpm_common::sanitize_server_text(&error, 200),
-                    };
-                    if state.phase == PopoverPhase::Shown {
-                        state.notice = Some(msg);
-                    } else {
-                        state.pending_closed_notice = Some(msg);
-                    }
-                    state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Profile
-                };
-                if self.popover_shown() {
-                    self.render();
-                }
+                let refresh_now = self.ivars().state.borrow_mut().apply_store_pruned(result);
                 if refresh_now {
                     self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    self.render();
                 }
             }
             MainMessage::LogoutFinished(outcome) => {
@@ -2269,11 +2295,11 @@ impl Controller {
                     .state
                     .borrow_mut()
                     .apply_logout_finished(outcome);
-                if self.popover_shown() {
-                    self.render();
-                }
                 if refresh_now {
                     self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    self.render();
                 }
             }
             MainMessage::Resolved(result, then, checked) => {
@@ -7502,8 +7528,34 @@ mod tests {
         assert_eq!(tab_summary_text(&state), "2 jobs · 1 active");
     }
 
+    fn sample_profile_snapshot(
+        logged_in: bool,
+        username: Option<&str>,
+        generation: &str,
+        observed_at_utc: i64,
+    ) -> ProfileSnapshot {
+        ProfileSnapshot {
+            schema_version: crate::profile::PROFILE_SCHEMA_VERSION,
+            logged_in,
+            username: username.map(str::to_string),
+            email_masked: username.map(|u| format!("{u}@lpm.dev")),
+            plan: logged_in.then(|| "Pro".to_string()),
+            pool_access: Some(false),
+            mfa_enabled: Some(false),
+            secure_storage: "Keychain".to_string(),
+            storage_degraded: false,
+            account_generation: generation.to_string(),
+            usage: Default::default(),
+            local_store: Default::default(),
+            scopes: Vec::new(),
+            connections: Vec::new(),
+            observed_at_utc,
+            error: None,
+        }
+    }
+
     #[test]
-    fn logout_during_inflight_profile_fetch_clears_loading_and_bumps_epochs() {
+    fn logout_during_inflight_profile_fetch_coalesces_followup_and_bumps_epochs() {
         let mut state = ViewState {
             active_tab: ActiveTab::Profile,
             phase: PopoverPhase::Shown,
@@ -7512,108 +7564,166 @@ mod tests {
         state.verifying_connections.insert("lpm.dev".to_string());
 
         let initial = state.begin_profile_refresh(false, 1000);
-        assert_eq!(initial, ProfileRefreshPlan::LoadCache { request_id: 1 });
+        assert_eq!(
+            initial,
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: false
+            }
+        );
+        assert!(state.profile_in_flight);
         assert!(state.profile_loading);
-        assert!(state.profile_waiting_cache);
 
         let verify_epoch_before = state.profile_verify_epoch;
         let refresh_now = state.apply_logout_finished(LogoutOutcome {
             ok: true,
             local_cleared: true,
+            should_refresh: true,
             message: "Logged out of lpm.dev.".to_string(),
         });
         assert!(refresh_now);
-        assert!(!state.profile_loading);
-        assert!(!state.profile_waiting_cache);
         assert!(state.verifying_connections.is_empty());
         assert_ne!(state.profile_verify_epoch, verify_epoch_before);
         assert_eq!(state.profile_request_id, 2);
 
-        // Stale cache reply from request_id 1 must be ignored.
+        // Starting forced refresh while request 1 is still in flight coalesces
+        // instead of spawning a second concurrent subprocess.
         assert_eq!(
-            state.apply_profile_cache_checked(1, None, 1005),
-            ProfileCachePlan::Ignore
-        );
-
-        // Follow-up forced refresh is never blocked.
-        let follow_up = state.begin_profile_refresh(true, 1005);
-        assert_eq!(follow_up, ProfileRefreshPlan::SpawnFetch { request_id: 3 });
-        assert!(state.profile_loading);
-    }
-
-    #[test]
-    fn fresh_cached_profile_clears_loading_and_renders_without_spawning_fetch() {
-        let mut state = ViewState::default();
-        let req = state.begin_profile_refresh(false, 1000);
-        assert_eq!(req, ProfileRefreshPlan::LoadCache { request_id: 1 });
-
-        let fresh_snap = ProfileSnapshot {
-            schema_version: crate::profile::PROFILE_SCHEMA_VERSION,
-            logged_in: true,
-            username: Some("neo".to_string()),
-            email_masked: Some("n***o@lpm.dev".to_string()),
-            plan: Some("Pro".to_string()),
-            pool_access: Some(false),
-            mfa_enabled: Some(false),
-            secure_storage: "Keychain".to_string(),
-            storage_degraded: false,
-            account_generation: "gen-1".to_string(),
-            usage: Default::default(),
-            local_store: Default::default(),
-            scopes: Vec::new(),
-            connections: Vec::new(),
-            observed_at_utc: 990,
-            error: None,
-        };
-        assert_eq!(
-            state.apply_profile_cache_checked(1, Some(fresh_snap), 1000),
-            ProfileCachePlan::RenderOnly
-        );
-        assert!(!state.profile_loading);
-        assert!(!state.profile_waiting_cache);
-
-        // Subsequent non-forced refresh within TTL skips completely.
-        assert_eq!(
-            state.begin_profile_refresh(false, 1020),
+            state.begin_profile_refresh(true, 1005),
             ProfileRefreshPlan::Skip
         );
-        // Forced refresh (⌘R / Refresh) supersedes TTL.
+        assert!(state.profile_loading);
+        assert!(state.profile_pending_force);
+
+        // Stale reply from request 1 is discarded and triggers the queued retry.
+        let stale_outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1001)),
+        );
+        assert!(!stale_outcome.should_render);
+        assert!(stale_outcome.retry_force);
+        assert!(!state.profile_in_flight);
+        assert!(state.profile.is_none());
+
+        // Follow-up forced refresh now spawns cleanly.
         assert_eq!(
-            state.begin_profile_refresh(true, 1020),
-            ProfileRefreshPlan::SpawnFetch { request_id: 2 }
+            state.begin_profile_refresh(true, 1006),
+            ProfileRefreshPlan::Spawn {
+                request_id: 4,
+                force: true
+            }
         );
     }
 
     #[test]
-    fn stale_cached_profile_renders_immediately_and_continues_with_fetch() {
+    fn repeated_forced_profile_refreshes_coalesce_to_a_single_followup() {
         let mut state = ViewState::default();
         assert_eq!(
-            state.begin_profile_refresh(false, 2000),
-            ProfileRefreshPlan::LoadCache { request_id: 1 }
+            state.begin_profile_refresh(true, 1000),
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: true
+            }
         );
-        let stale_snap = ProfileSnapshot {
-            schema_version: crate::profile::PROFILE_SCHEMA_VERSION,
-            logged_in: false,
-            username: None,
-            email_masked: None,
-            plan: None,
-            pool_access: None,
-            mfa_enabled: None,
-            secure_storage: "Keychain".to_string(),
-            storage_degraded: false,
-            account_generation: "gen-1".to_string(),
-            usage: Default::default(),
-            local_store: Default::default(),
-            scopes: Vec::new(),
-            connections: Vec::new(),
-            observed_at_utc: 1000,
-            error: None,
+        for _ in 0..5 {
+            assert_eq!(
+                state.begin_profile_refresh(true, 1001),
+                ProfileRefreshPlan::Skip
+            );
+        }
+        assert!(state.profile_in_flight);
+        assert!(state.profile_pending_force);
+
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1001)),
+        );
+        assert!(!outcome.should_render);
+        assert!(outcome.retry_force);
+        assert!(!state.profile_pending_force);
+    }
+
+    #[test]
+    fn store_prune_while_popover_closed_invalidates_inflight_preprune_fetch() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Sessions,
+            phase: PopoverPhase::Closed,
+            profile: Some(sample_profile_snapshot(true, Some("neo"), "gen-1", 1000)),
+            ..ViewState::default()
         };
         assert_eq!(
-            state.apply_profile_cache_checked(1, Some(stale_snap), 2000),
-            ProfileCachePlan::RenderAndFetch { request_id: 1 }
+            state.begin_profile_refresh(false, 1010),
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: false
+            }
         );
-        assert!(state.profile_loading);
-        assert!(!state.profile_waiting_cache);
+
+        let refresh_now = state.apply_store_pruned(Ok(StorePruneResult {
+            bytes_freed: 1024,
+            message: "Cleaned local store (1 KB freed).".to_string(),
+        }));
+        assert!(!refresh_now);
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+
+        // Pre-prune reply must be discarded and leave observed_at_utc expired.
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1011)),
+        );
+        assert!(!outcome.should_render);
+        assert!(!outcome.retry_force);
+        assert!(!state.profile_loading);
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+    }
+
+    #[test]
+    fn account_switch_bumps_verify_epoch_and_clears_error_on_fresh_load() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            profile: Some(sample_profile_snapshot(true, Some("alice"), "gen-a", 1000)),
+            profile_error: Some("transient error".to_string()),
+            ..ViewState::default()
+        };
+        state.verifying_connections.insert("lpm.dev".to_string());
+        let epoch_before = state.profile_verify_epoch;
+
+        assert_eq!(
+            state.begin_profile_refresh(false, 1010),
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: false
+            }
+        );
+        // Non-forced refresh on fresh in-memory profile does not flash loading state.
+        assert!(!state.profile_loading);
+
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("bob"), "gen-b", 1010)),
+        );
+        assert!(outcome.should_render);
+        assert!(state.profile_error.is_none());
+        assert!(state.verifying_connections.is_empty());
+        assert_ne!(state.profile_verify_epoch, epoch_before);
+    }
+
+    #[test]
+    fn logout_timeout_expires_cached_profile_and_requests_refresh() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            profile: Some(sample_profile_snapshot(true, Some("neo"), "gen-1", 1000)),
+            ..ViewState::default()
+        };
+        let refresh_now = state.apply_logout_finished(LogoutOutcome {
+            ok: false,
+            local_cleared: false,
+            should_refresh: true,
+            message: "Timed out logging out.".to_string(),
+        });
+        assert!(refresh_now);
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
     }
 }

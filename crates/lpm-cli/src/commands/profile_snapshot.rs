@@ -38,11 +38,29 @@ pub async fn run(
         clear_cached_profile(&root);
         let bytes_freed = summary
             .observed_physical_bytes_freed
+            .filter(|&bytes| bytes > 0)
             .unwrap_or(summary.bytes_freed_or_eligible);
+        let removed_count = summary
+            .link_entries_orphaned
+            .len()
+            .saturating_add(summary.object_entries_orphaned.len())
+            .saturating_add(summary.cas_tree_files_orphaned.len())
+            .saturating_add(summary.cas_blob_files_orphaned.len())
+            .saturating_add(summary.cas_source_record_files_orphaned.len())
+            .saturating_add(summary.cas_source_validation_files_orphaned.len())
+            .saturating_add(summary.cas_materialized_entries_orphaned.len())
+            .saturating_add(summary.compat_islands_orphaned.len())
+            .saturating_add(summary.build_artifacts_orphaned.len())
+            .saturating_add(summary.tombstones_swept);
         let message = if bytes_freed > 0 {
             format!(
                 "Cleaned local store ({} freed).",
                 format_decimal_bytes(bytes_freed)
+            )
+        } else if removed_count > 0 {
+            format!(
+                "Cleaned local store ({removed_count} unused {} removed).",
+                if removed_count == 1 { "item" } else { "items" }
             )
         } else {
             "Local store is already clean.".to_string()
@@ -67,12 +85,26 @@ pub async fn run(
         return Ok(());
     }
 
-    let gen_before = lpm_sessions::cache_check::generation(&root).unwrap_or_default();
-    let (snapshot, cacheable) =
-        collect_profile_snapshot(client, &root, &gen_before, skip_store).await;
+    let gen_before = lpm_sessions::cache_check::generation(&root);
+    let (snapshot, cacheable) = collect_profile_snapshot(
+        client,
+        &root,
+        gen_before.as_deref().unwrap_or(""),
+        skip_store,
+    )
+    .await;
+    let gen_after = lpm_sessions::cache_check::generation(&root);
+    if gen_before != gen_after {
+        // An external login or logout changed account state while this fetch was
+        // in flight; fail closed so stale identity data is never cached or shown.
+        return Err(LpmError::Sessions(
+            "Account state changed while refreshing profile; refresh again.".into(),
+        ));
+    }
     if cacheable
         && !skip_store
-        && lpm_sessions::cache_check::generation(&root).unwrap_or_default() == gen_before
+        && let Some(ref current_gen) = gen_before
+        && !current_gen.is_empty()
     {
         let _ = write_cached_profile(&root, &snapshot);
     }
@@ -131,7 +163,7 @@ async fn verify_connection(client: &RegistryClient, target_id: &str) -> Connecti
             }
             Err(error) => {
                 let text = error.to_string();
-                let (status, severity) = if is_auth_rejection(&text) {
+                let (status, severity) = if is_auth_rejection(&error, &text) {
                     (
                         "Session expired — run `lpm login`".to_string(),
                         ConnectionSeverity::Error,
@@ -158,13 +190,29 @@ async fn verify_connection(client: &RegistryClient, target_id: &str) -> Connecti
     }
 }
 
-fn is_auth_rejection(text: &str) -> bool {
+fn is_auth_rejection(error: &LpmError, text: &str) -> bool {
+    if matches!(
+        error,
+        LpmError::AuthRequired
+            | LpmError::CredentialRequired(_)
+            | LpmError::CiReadExchangeFailed(_)
+            | LpmError::EnvTokenRejected
+            | LpmError::Http { status: 401, .. }
+    ) {
+        return true;
+    }
+    if let LpmError::RegistryHttp(reg_err) = error
+        && reg_err.status == 401
+    {
+        return true;
+    }
     let lower = text.to_ascii_lowercase();
     lower.contains("401")
         || lower.contains("unauthorized")
         || lower.contains("session expired")
         || lower.contains("token expired")
         || lower.contains("not logged in")
+        || lower.contains("authentication required")
 }
 
 async fn collect_profile_snapshot(
@@ -175,14 +223,20 @@ async fn collect_profile_snapshot(
 ) -> (ProfileSnapshot, bool) {
     let observed_at_utc = now_utc_secs();
     let cached_prior = read_cached_profile(root);
-    let root_for_store = root.clone();
-    let store_handle = tokio::task::spawn_blocking(move || {
-        if skip_store {
-            LocalStoreSummary::default()
-        } else {
-            collect_local_store_summary(&root_for_store)
-        }
-    });
+    // Run store inspection on a detached OS thread rather than Tokio's blocking
+    // pool so `Runtime::drop` never stalls helper exit past `STORE_SUMMARY_TIMEOUT`.
+    let (store_tx, store_rx) = tokio::sync::oneshot::channel();
+    if skip_store {
+        let _ = store_tx.send((LocalStoreSummary::default(), true));
+    } else {
+        let root_for_store = root.clone();
+        let _ = std::thread::Builder::new()
+            .name("lpm-profile-store".to_string())
+            .spawn(move || {
+                let summary = collect_local_store_summary(&root_for_store);
+                let _ = store_tx.send(summary);
+            });
+    }
 
     let storage_status = whoami::active_auth_storage_status(client)
         .unwrap_or_else(|_| auth::AuthStorageStatus::none());
@@ -306,7 +360,7 @@ async fn collect_profile_snapshot(
                 }
                 Err(err) => {
                     let text = lpm_common::sanitize_server_text(&err.to_string(), 180);
-                    let auth_failed = is_auth_rejection(&text);
+                    let auth_failed = is_auth_rejection(&err, &text);
                     if auth_failed {
                         lpm_connection = ProfileConnection {
                             id: "lpm.dev".to_string(),
@@ -347,11 +401,18 @@ async fn collect_profile_snapshot(
                 }
             }
 
-            if let Ok(Ok((used, limit, status))) = remote_cache_res {
-                usage.remote_cache_used_bytes = used;
-                usage.remote_cache_limit_bytes = limit;
-                usage.remote_cache_status =
-                    status.map(|s| lpm_common::sanitize_server_text(&s, 32));
+            match remote_cache_res {
+                Ok(Ok((used, limit, status))) => {
+                    usage.remote_cache_used_bytes = used;
+                    usage.remote_cache_limit_bytes = limit;
+                    usage.remote_cache_status =
+                        status.map(|s| lpm_common::sanitize_server_text(&s, 32));
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    // Timeout: avoid caching incomplete remote-cache usage for the full TTL.
+                    cacheable = false;
+                }
             }
         }
         Ok(false) => {}
@@ -413,9 +474,21 @@ async fn collect_profile_snapshot(
         });
     }
 
-    let local_store = match tokio::time::timeout(STORE_SUMMARY_TIMEOUT, store_handle).await {
-        Ok(Ok(summary)) => summary,
-        _ => {
+    let local_store = match tokio::time::timeout(STORE_SUMMARY_TIMEOUT, store_rx).await {
+        Ok(Ok((summary, store_cacheable))) => {
+            if !store_cacheable {
+                cacheable = false;
+            }
+            summary
+        }
+        Ok(Err(_)) => {
+            cacheable = false;
+            let mut fallback = cached_prior.map(|p| p.local_store).unwrap_or_default();
+            fallback.registry_warning =
+                Some("Could not inspect local store right now; refresh to retry.".to_string());
+            fallback
+        }
+        Err(_) => {
             cacheable = false;
             let mut fallback = cached_prior.map(|p| p.local_store).unwrap_or_default();
             fallback.registry_warning = Some(
@@ -488,33 +561,39 @@ fn classify_status_text(raw: &str, degraded: bool) -> (String, ConnectionSeverit
     (display, severity)
 }
 
-fn collect_local_store_summary(root: &LpmRoot) -> LocalStoreSummary {
+fn collect_local_store_summary(root: &LpmRoot) -> (LocalStoreSummary, bool) {
     let (total_bytes, truncated) = measure_deduped_store_bytes(&root.store_root());
     match cache_prune::preview_for_profile(root) {
         Ok(Some(summary)) => {
             if summary.registry_corrupt {
-                LocalStoreSummary {
-                    total_bytes,
-                    truncated,
-                    unused_bytes: None,
-                    unused_packages: None,
-                    registry_warning: Some(
-                        "Project registry needs attention; run `lpm cache prune` for details."
-                            .to_string(),
-                    ),
-                }
+                (
+                    LocalStoreSummary {
+                        total_bytes,
+                        truncated,
+                        unused_bytes: None,
+                        unused_packages: None,
+                        registry_warning: Some(
+                            "Project registry needs attention; run `lpm cache prune` for details."
+                                .to_string(),
+                        ),
+                    },
+                    true,
+                )
             } else if summary.registry_missing {
                 let unused_packages = summary
                     .tombstones_pending
                     .saturating_add(summary.compat_islands_orphaned.len())
                     .saturating_add(summary.build_artifacts_orphaned.len());
-                LocalStoreSummary {
-                    total_bytes,
-                    truncated,
-                    unused_bytes: Some(summary.bytes_freed_or_eligible),
-                    unused_packages: Some(unused_packages),
-                    registry_warning: None,
-                }
+                (
+                    LocalStoreSummary {
+                        total_bytes,
+                        truncated,
+                        unused_bytes: Some(summary.bytes_freed_or_eligible),
+                        unused_packages: Some(unused_packages),
+                        registry_warning: None,
+                    },
+                    true,
+                )
             } else {
                 let unused_packages = summary
                     .link_entries_orphaned
@@ -523,43 +602,53 @@ fn collect_local_store_summary(root: &LpmRoot) -> LocalStoreSummary {
                     .saturating_add(summary.compat_islands_orphaned.len())
                     .saturating_add(summary.build_artifacts_orphaned.len())
                     .saturating_add(summary.tombstones_pending);
-                LocalStoreSummary {
-                    total_bytes,
-                    truncated,
-                    unused_bytes: Some(summary.bytes_freed_or_eligible),
-                    unused_packages: Some(unused_packages),
-                    registry_warning: None,
-                }
+                (
+                    LocalStoreSummary {
+                        total_bytes,
+                        truncated,
+                        unused_bytes: Some(summary.bytes_freed_or_eligible),
+                        unused_packages: Some(unused_packages),
+                        registry_warning: None,
+                    },
+                    true,
+                )
             }
         }
-        Ok(None) => LocalStoreSummary {
-            total_bytes,
-            truncated,
-            unused_bytes: None,
-            unused_packages: None,
-            registry_warning: Some(
-                "Local store is in use by another LPM process; refresh in a moment.".to_string(),
-            ),
-        },
-        Err(error) => LocalStoreSummary {
-            total_bytes,
-            truncated,
-            unused_bytes: None,
-            unused_packages: None,
-            registry_warning: Some(lpm_common::sanitize_server_text(&error.to_string(), 160)),
-        },
+        Ok(None) => (
+            LocalStoreSummary {
+                total_bytes,
+                truncated,
+                unused_bytes: None,
+                unused_packages: None,
+                registry_warning: Some(
+                    "Local store is in use by another LPM process; refresh in a moment."
+                        .to_string(),
+                ),
+            },
+            false,
+        ),
+        Err(error) => (
+            LocalStoreSummary {
+                total_bytes,
+                truncated,
+                unused_bytes: None,
+                unused_packages: None,
+                registry_warning: Some(lpm_common::sanitize_server_text(&error.to_string(), 160)),
+            },
+            false,
+        ),
     }
 }
 
 /// Computes the apparent deduplicated size of `store_dir` without following
-/// symlinks (including the store root itself), deduplicating hardlinked files
-/// by `(dev, ino)` on Unix. Returns `(bytes, truncated)` when the walk hits its
-/// time or entry budget.
+/// symlinks or junctions (including the store root itself), deduplicating
+/// hardlinked files (`nlink > 1`) by `(dev, ino)` on Unix. Returns
+/// `(bytes, truncated)` when the walk hits its time or entry budget.
 pub(crate) fn measure_deduped_store_bytes(store_dir: &Path) -> (u64, bool) {
     let Ok(root_meta) = std::fs::symlink_metadata(store_dir) else {
         return (0, false);
     };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    if lpm_common::is_symlink_or_junction(&root_meta) || !root_meta.is_dir() {
         return (0, false);
     }
 
@@ -601,7 +690,7 @@ pub(crate) fn measure_deduped_store_bytes(store_dir: &Path) -> (u64, bool) {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt as _;
-                    if !seen_inodes.insert((meta.dev(), meta.ino())) {
+                    if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
                         continue;
                     }
                 }
@@ -623,6 +712,7 @@ mod tests {
         std::fs::create_dir_all(&v3).unwrap();
         let original = v3.join("blob.bin");
         std::fs::write(&original, vec![42u8; 4096]).unwrap();
+        std::fs::write(v3.join("unique.bin"), vec![1u8; 1024]).unwrap();
 
         #[cfg(unix)]
         {
@@ -636,7 +726,7 @@ mod tests {
             assert_eq!(measure_deduped_store_bytes(&link_root), (0, false));
         }
 
-        assert_eq!(measure_deduped_store_bytes(&v3), (4096, false));
+        assert_eq!(measure_deduped_store_bytes(&v3), (5120, false));
     }
 
     #[test]
@@ -673,5 +763,22 @@ mod tests {
             classify_status_text("token expired", false).1,
             ConnectionSeverity::Error
         );
+    }
+
+    #[test]
+    fn is_auth_rejection_classifies_auth_required_and_env_token_rejected_variants() {
+        assert!(is_auth_rejection(
+            &LpmError::AuthRequired,
+            &LpmError::AuthRequired.to_string()
+        ));
+        assert!(is_auth_rejection(
+            &LpmError::EnvTokenRejected,
+            &LpmError::EnvTokenRejected.to_string()
+        ));
+        let transient = LpmError::Http {
+            status: 503,
+            message: "service unavailable".to_string(),
+        };
+        assert!(!is_auth_rejection(&transient, &transient.to_string()));
     }
 }

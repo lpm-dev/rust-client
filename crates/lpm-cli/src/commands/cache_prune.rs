@@ -242,10 +242,12 @@ pub async fn run(root: &LpmRoot, json_output: bool, flags: PruneFlags<'_>) -> Re
             ));
         }
     }
-    let summary = execute_prune(root, &flags)?;
+    let prune_result = execute_prune(root, &flags);
     if flags.apply {
+        // Clear even on partial failure because earlier deletions may already have landed.
         lpm_sessions::profile::clear_cached_profile(root);
     }
+    let summary = prune_result?;
 
     if json_output {
         emit_json(&summary)?;
@@ -272,10 +274,9 @@ pub(crate) fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError>
         apply: true,
         ..PruneFlags::default()
     };
-    let summary = execute_prune(root, &flags)?;
-    if flags.apply {
-        lpm_sessions::profile::clear_cached_profile(root);
-    }
+    let prune_result = execute_prune(root, &flags);
+    lpm_sessions::profile::clear_cached_profile(root);
+    let summary = prune_result?;
     if prune_had_errors(&summary) {
         return Err(LpmError::Store(
             "cache prune could not complete every requested cleanup step".into(),
@@ -290,7 +291,7 @@ pub(crate) fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError>
 /// exclusive store lock.
 pub(crate) fn preview_for_profile(root: &LpmRoot) -> Result<Option<PruneSummary>, LpmError> {
     if let Ok(meta) = std::fs::symlink_metadata(root.store_root())
-        && meta.file_type().is_symlink()
+        && lpm_common::is_symlink_or_junction(&meta)
     {
         return Err(LpmError::Store(
             "local store root is a symbolic link; inspect it in your terminal".into(),
