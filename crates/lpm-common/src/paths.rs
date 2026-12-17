@@ -2016,6 +2016,31 @@ where
     }
 }
 
+/// Non-blocking shared counterpart to [`with_shared_lock`].
+///
+/// Returns `Ok(None)` immediately when another process holds the exclusive
+/// lock instead of blocking or printing a wait hint.
+pub fn try_with_shared_lock<P, F, R>(lock_path: P, body: F) -> Result<Option<R>, LpmError>
+where
+    P: AsRef<Path>,
+    F: FnOnce() -> Result<R, LpmError>,
+{
+    let lock_path = lock_path.as_ref();
+    if shared_lock_held_by_caller(lock_path) {
+        return body().map(Some);
+    }
+    let file = open_lock_file(lock_path)?;
+    let lock = fd_lock::RwLock::new(file);
+    match lock.try_read() {
+        Ok(_guard) => {
+            let _scope = ThreadSharedLockScope::enter(lock_path);
+            body().map(Some)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(LpmError::Io(e)),
+    }
+}
+
 // ─── Project install lock ─────────────────────────────────────────────
 
 /// Path to the per-project `lpm install` exclusive lock at
@@ -3923,6 +3948,28 @@ mod tests {
                 "search-only 0111 real root must allow verifying known descendants on Linux",
             );
         }
+    }
+
+    #[test]
+    fn try_with_shared_lock_returns_none_when_exclusively_held_and_runs_when_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("store.lock");
+
+        let free_res = try_with_shared_lock(&lock_path, || Ok::<_, LpmError>(42)).unwrap();
+        assert_eq!(free_res, Some(42));
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let mut excl = fd_lock::RwLock::new(file);
+        let _guard = excl.try_write().unwrap();
+
+        let busy_res = try_with_shared_lock(&lock_path, || Ok::<_, LpmError>(99)).unwrap();
+        assert_eq!(busy_res, None);
     }
 }
 

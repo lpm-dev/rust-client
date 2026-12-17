@@ -318,6 +318,7 @@ pub(crate) fn forget_session_checks() {
     if let Err(error) = lpm_sessions::cache_check::forget_all(&root) {
         tracing::debug!(%error, "could not forget the remote cache checks for lpm sessions");
     }
+    lpm_sessions::profile::clear_cached_profile(&root);
 }
 
 /// Whether this run checks the LPM account `lpm run` uses by default: a

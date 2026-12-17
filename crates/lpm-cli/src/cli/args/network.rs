@@ -480,4 +480,7 @@ pub(crate) struct InternalProfileSnapshotArgs {
     /// Skip local store sizing and prune preview.
     #[arg(long)]
     pub(crate) skip_store: bool,
+    /// Apply local store cleanup and emit a compact bounded JSON summary.
+    #[arg(long)]
+    pub(crate) prune_store: bool,
 }

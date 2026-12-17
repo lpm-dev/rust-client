@@ -555,9 +555,22 @@ pub fn toggle_cron_enabled(root: &LpmRoot, job_id: &str, enable: bool) -> Result
 /// concurrently. On timeout, kills the entire process group and bounds the
 /// pipe-reader wait so a leaked descendant FD can never hang the caller.
 pub(crate) fn run_with_timeout_and_capped_output(
+    command: Command,
+    timeout: Duration,
+    action_label: &str,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    run_with_timeout_and_custom_cap(command, timeout, action_label, MAX_CLI_PIPE_BYTES)
+}
+
+/// Runs `command` in its own process group with piped stdout/stderr drained
+/// concurrently up to `cap` bytes per stream. On timeout, gives the process
+/// group a brief `SIGTERM` grace window before `SIGKILL` and bounds the
+/// pipe-reader wait so a leaked descendant FD can never hang the caller.
+pub(crate) fn run_with_timeout_and_custom_cap(
     mut command: Command,
     timeout: Duration,
     action_label: &str,
+    cap: u64,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     #[cfg(unix)]
     {
@@ -574,10 +587,10 @@ pub(crate) fn run_with_timeout_and_capped_output(
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = stdout_tx.send(drain_capped(stdout_pipe, MAX_CLI_PIPE_BYTES));
+        let _ = stdout_tx.send(drain_capped(stdout_pipe, cap));
     });
     std::thread::spawn(move || {
-        let _ = stderr_tx.send(drain_capped(stderr_pipe, MAX_CLI_PIPE_BYTES));
+        let _ = stderr_tx.send(drain_capped(stderr_pipe, cap));
     });
 
     let deadline = Instant::now() + timeout;
@@ -585,8 +598,7 @@ pub(crate) fn run_with_timeout_and_capped_output(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                kill_process_group_or_child(&mut child, child_pid);
-                let _ = child.wait();
+                terminate_then_kill_process_group(&mut child, child_pid);
                 let _ = stdout_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
                 let _ = stderr_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
                 return Err(format!("Timed out {action_label}."));
@@ -623,6 +635,27 @@ pub(crate) fn run_with_timeout_and_capped_output(
         }
     };
     Ok((status, stdout_bytes, stderr_bytes))
+}
+
+fn terminate_then_kill_process_group(child: &mut std::process::Child, child_pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child_pid)
+        && pgid > 1
+    {
+        // SAFETY: `child` was spawned with `process_group(0)`.
+        unsafe {
+            libc::kill(-pgid, libc::SIGTERM);
+        }
+        let grace = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < grace {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    kill_process_group_or_child(child, child_pid);
+    let _ = child.wait();
 }
 
 #[cfg_attr(not(unix), expect(unused_variables))]

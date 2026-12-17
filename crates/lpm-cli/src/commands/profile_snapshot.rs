@@ -7,20 +7,57 @@ use lpm_common::{LpmError, LpmRoot};
 use lpm_registry::{RegistryClient, client::AuthPosture};
 use lpm_sessions::profile::{
     ConnectionSeverity, ConnectionVerifyResult, LocalStoreSummary, PROFILE_SCHEMA_VERSION,
-    ProfileConnection, ProfileScope, ProfileSnapshot, ProfileUsage, now_utc_secs,
+    ProfileConnection, ProfileScope, ProfileSnapshot, ProfileUsage, StorePruneResult,
+    clear_cached_profile, format_decimal_bytes, now_utc_secs, read_cached_profile,
     write_cached_profile,
 };
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-const MAX_STORE_WALK_ENTRIES: usize = 500_000;
+const REMOTE_CACHE_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+const STORE_SUMMARY_TIMEOUT: Duration = Duration::from_secs(6);
+const STORE_WALK_BUDGET: Duration = Duration::from_secs(4);
+const MAX_STORE_WALK_ENTRIES: usize = 2_000_000;
 
 pub async fn run(
     client: &RegistryClient,
     verify: Option<&str>,
     skip_store: bool,
+    prune_store: bool,
 ) -> Result<(), LpmError> {
+    let root = LpmRoot::from_env()?;
+
+    if prune_store {
+        let root_clone = root.clone();
+        let summary =
+            tokio::task::spawn_blocking(move || cache_prune::apply_for_doctor(&root_clone))
+                .await
+                .map_err(|e| LpmError::Sessions(format!("store prune worker panicked: {e}")))??;
+        clear_cached_profile(&root);
+        let bytes_freed = summary
+            .observed_physical_bytes_freed
+            .unwrap_or(summary.bytes_freed_or_eligible);
+        let message = if bytes_freed > 0 {
+            format!(
+                "Cleaned local store ({} freed).",
+                format_decimal_bytes(bytes_freed)
+            )
+        } else {
+            "Local store is already clean.".to_string()
+        };
+        let result = StorePruneResult {
+            bytes_freed,
+            message,
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|e| LpmError::Sessions(e.to_string()))?
+        );
+        return Ok(());
+    }
+
     if let Some(target_id) = verify {
         let result = verify_connection(client, target_id).await;
         println!(
@@ -30,9 +67,15 @@ pub async fn run(
         return Ok(());
     }
 
-    let root = LpmRoot::from_env()?;
-    let snapshot = collect_profile_snapshot(client, &root, skip_store).await;
-    let _ = write_cached_profile(&root, &snapshot);
+    let gen_before = lpm_sessions::cache_check::generation(&root).unwrap_or_default();
+    let (snapshot, cacheable) =
+        collect_profile_snapshot(client, &root, &gen_before, skip_store).await;
+    if cacheable
+        && !skip_store
+        && lpm_sessions::cache_check::generation(&root).unwrap_or_default() == gen_before
+    {
+        let _ = write_cached_profile(&root, &snapshot);
+    }
     println!(
         "{}",
         serde_json::to_string(&snapshot).map_err(|e| LpmError::Sessions(e.to_string()))?
@@ -40,12 +83,34 @@ pub async fn run(
     Ok(())
 }
 
+fn safe_display_handle(profile_username: Option<&str>, username: Option<&str>) -> Option<String> {
+    if let Some(profile) = profile_username.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(lpm_common::sanitize_server_text(profile, 64));
+    }
+    let fallback = username.map(str::trim).filter(|s| !s.is_empty())?;
+    if fallback.contains('@') {
+        Some(lpm_common::sanitize_server_text(
+            &whoami::mask_email_for_display(fallback),
+            64,
+        ))
+    } else {
+        Some(lpm_common::sanitize_server_text(fallback, 64))
+    }
+}
+
 async fn verify_connection(client: &RegistryClient, target_id: &str) -> ConnectionVerifyResult {
     let target = target_id.trim();
     if target.eq_ignore_ascii_case("lpm.dev") {
-        let has_auth = client
-            .has_bearer_for_posture(AuthPosture::AuthRequired)
-            .unwrap_or(false);
+        let has_auth = match client.has_bearer_for_posture(AuthPosture::AuthRequired) {
+            Ok(present) => present,
+            Err(error) => {
+                return ConnectionVerifyResult {
+                    id: "lpm.dev".to_string(),
+                    status: lpm_common::sanitize_server_text(&error.to_string(), 120),
+                    severity: ConnectionSeverity::Warning,
+                };
+            }
+        };
         if !has_auth {
             return ConnectionVerifyResult {
                 id: "lpm.dev".to_string(),
@@ -55,28 +120,18 @@ async fn verify_connection(client: &RegistryClient, target_id: &str) -> Connecti
         }
         return match client.whoami().await {
             Ok(user) => {
-                let handle = user
-                    .profile_username
-                    .as_deref()
-                    .or(user.username.as_deref())
-                    .unwrap_or("authenticated");
+                let handle =
+                    safe_display_handle(user.profile_username.as_deref(), user.username.as_deref())
+                        .unwrap_or_else(|| "authenticated".to_string());
                 ConnectionVerifyResult {
                     id: "lpm.dev".to_string(),
-                    status: format!(
-                        "Verified as {}",
-                        lpm_common::sanitize_server_text(handle, 48)
-                    ),
+                    status: format!("Verified as {handle}"),
                     severity: ConnectionSeverity::Ok,
                 }
             }
             Err(error) => {
                 let text = error.to_string();
-                let lower = text.to_ascii_lowercase();
-                let (status, severity) = if lower.contains("401")
-                    || lower.contains("unauthorized")
-                    || lower.contains("expired")
-                    || lower.contains("not logged in")
-                {
+                let (status, severity) = if is_auth_rejection(&text) {
                     (
                         "Session expired — run `lpm login`".to_string(),
                         ConnectionSeverity::Error,
@@ -96,44 +151,32 @@ async fn verify_connection(client: &RegistryClient, target_id: &str) -> Connecti
         };
     }
 
-    for reg in auth::list_registry_auth_statuses() {
-        if reg.name.eq_ignore_ascii_case(target) {
-            let (status, severity) = classify_status_text(&reg.status, reg.storage.degraded);
-            return ConnectionVerifyResult {
-                id: reg.name,
-                status,
-                severity,
-            };
-        }
-    }
-
-    for integration in whoami::integrations() {
-        if integration.name.eq_ignore_ascii_case(target) {
-            let (status, severity) =
-                classify_status_text(&integration.status, integration.storage.degraded);
-            return ConnectionVerifyResult {
-                id: integration.name.to_string(),
-                status,
-                severity,
-            };
-        }
-    }
-
     ConnectionVerifyResult {
         id: lpm_common::sanitize_server_text(target, 80),
-        status: "Not configured".to_string(),
+        status: "Live verification is only supported for lpm.dev.".to_string(),
         severity: ConnectionSeverity::Warning,
     }
+}
+
+fn is_auth_rejection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("session expired")
+        || lower.contains("token expired")
+        || lower.contains("not logged in")
 }
 
 async fn collect_profile_snapshot(
     client: &RegistryClient,
     root: &LpmRoot,
+    account_generation: &str,
     skip_store: bool,
-) -> ProfileSnapshot {
+) -> (ProfileSnapshot, bool) {
     let observed_at_utc = now_utc_secs();
+    let cached_prior = read_cached_profile(root);
     let root_for_store = root.clone();
-    let store_task = tokio::task::spawn_blocking(move || {
+    let store_handle = tokio::task::spawn_blocking(move || {
         if skip_store {
             LocalStoreSummary::default()
         } else {
@@ -149,9 +192,7 @@ async fn collect_profile_snapshot(
         None => "None".to_string(),
     };
 
-    let has_bearer = client
-        .has_bearer_for_posture(AuthPosture::AuthRequired)
-        .unwrap_or(false);
+    let bearer_check = client.has_bearer_for_posture(AuthPosture::AuthRequired);
 
     let mut logged_in = false;
     let mut username = None;
@@ -162,6 +203,7 @@ async fn collect_profile_snapshot(
     let mut usage = ProfileUsage::default();
     let mut scopes = Vec::new();
     let mut error = None;
+    let mut cacheable = true;
     let mut lpm_connection = ProfileConnection {
         id: "lpm.dev".to_string(),
         name: "lpm.dev".to_string(),
@@ -170,125 +212,170 @@ async fn collect_profile_snapshot(
         verifiable: true,
     };
 
-    if has_bearer {
-        let session = client.session().cloned();
-        let (whoami_res, remote_cache_res) = tokio::join!(
-            client.whoami(),
-            remote_cache::fetch_lpm_account_status(session),
-        );
+    match bearer_check {
+        Ok(true) => {
+            let session = client.session().cloned();
+            let (whoami_res, remote_cache_res) = tokio::join!(
+                client.whoami(),
+                tokio::time::timeout(
+                    REMOTE_CACHE_STATUS_TIMEOUT,
+                    remote_cache::fetch_lpm_account_status(session),
+                ),
+            );
 
-        match whoami_res {
-            Ok(user) => {
-                logged_in = true;
-                let display_name = user
-                    .profile_username
-                    .as_deref()
-                    .or(user.username.as_deref())
-                    .map(|s| lpm_common::sanitize_server_text(s, 64));
-                let raw_email = user
-                    .email
-                    .as_deref()
-                    .or(user.username.as_deref().filter(|u| u.contains('@')));
-                username = display_name;
-                email_masked = raw_email.map(|e| {
-                    lpm_common::sanitize_server_text(&whoami::mask_email_for_display(e), 80)
-                });
-                plan = user.plan_tier.as_deref().map(|tier| {
-                    lpm_common::sanitize_server_text(&whoami::format_plan_tier(tier), 32)
-                });
-                pool_access = user.has_pool_access;
-                mfa_enabled = user.mfa_enabled;
-
-                if let Some(u) = &user.usage {
-                    let counted = u
-                        .counted_storage_bytes
-                        .unwrap_or(u.storage_bytes)
-                        .min(u.storage_bytes);
-                    usage.storage_used_bytes = Some(counted);
-                    usage.private_packages = Some(u.private_packages);
-                }
-                if let Some(l) = &user.limits {
-                    usage.storage_limit_bytes = l.storage_bytes;
-                    usage.private_packages_limit = l
-                        .private_packages
-                        .filter(|&limit| limit > 0 && limit != u32::MAX);
-                }
-
-                if let Some(profile) = &user.profile_username {
-                    scopes.push(ProfileScope {
-                        label: "Personal".to_string(),
-                        pattern: format!(
-                            "@lpm.dev/{}.*",
-                            lpm_common::sanitize_server_text(profile, 48)
-                        ),
-                    });
-                }
-                for org in &user.organizations {
-                    let org_name = org.name.as_deref().unwrap_or(&org.slug);
-                    let label = org.role.as_deref().filter(|r| !r.is_empty()).map_or_else(
-                        || lpm_common::sanitize_server_text(org_name, 32),
-                        |role| {
-                            format!(
-                                "{} ({})",
-                                lpm_common::sanitize_server_text(org_name, 24),
-                                lpm_common::sanitize_server_text(role, 16)
-                            )
-                        },
+            match whoami_res {
+                Ok(user) => {
+                    logged_in = true;
+                    username = safe_display_handle(
+                        user.profile_username.as_deref(),
+                        user.username.as_deref(),
                     );
-                    scopes.push(ProfileScope {
-                        label,
-                        pattern: format!(
-                            "@lpm.dev/{}.*",
-                            lpm_common::sanitize_server_text(&org.slug, 48)
-                        ),
+                    let raw_email = user
+                        .email
+                        .as_deref()
+                        .or(user.username.as_deref().filter(|u| u.contains('@')));
+                    email_masked = raw_email.map(|e| {
+                        lpm_common::sanitize_server_text(&whoami::mask_email_for_display(e), 80)
                     });
-                }
+                    plan = user.plan_tier.as_deref().map(|tier| {
+                        lpm_common::sanitize_server_text(&whoami::format_plan_tier(tier), 32)
+                    });
+                    pool_access = user.has_pool_access;
+                    mfa_enabled = user.mfa_enabled;
 
-                lpm_connection = ProfileConnection {
-                    id: "lpm.dev".to_string(),
-                    name: "lpm.dev".to_string(),
-                    status: if storage_status.degraded {
-                        "Authenticated (file fallback)".to_string()
+                    if let Some(u) = &user.usage {
+                        let counted = u
+                            .counted_storage_bytes
+                            .unwrap_or(u.storage_bytes)
+                            .min(u.storage_bytes);
+                        usage.storage_used_bytes = Some(counted);
+                        usage.private_packages = Some(u.private_packages);
+                    }
+                    if let Some(l) = &user.limits {
+                        usage.storage_limit_bytes = l.storage_bytes;
+                        usage.private_packages_limit = l
+                            .private_packages
+                            .filter(|&limit| limit > 0 && limit != u32::MAX);
+                    }
+
+                    if let Some(profile) = &user.profile_username {
+                        scopes.push(ProfileScope {
+                            label: "Personal".to_string(),
+                            pattern: format!(
+                                "@lpm.dev/{}.*",
+                                lpm_common::sanitize_server_text(profile, 48)
+                            ),
+                        });
+                    }
+                    for org in &user.organizations {
+                        let org_name = org.name.as_deref().unwrap_or(&org.slug);
+                        let label = org.role.as_deref().filter(|r| !r.is_empty()).map_or_else(
+                            || lpm_common::sanitize_server_text(org_name, 32),
+                            |role| {
+                                format!(
+                                    "{} ({})",
+                                    lpm_common::sanitize_server_text(org_name, 24),
+                                    lpm_common::sanitize_server_text(role, 16)
+                                )
+                            },
+                        );
+                        scopes.push(ProfileScope {
+                            label,
+                            pattern: format!(
+                                "@lpm.dev/{}.*",
+                                lpm_common::sanitize_server_text(&org.slug, 48)
+                            ),
+                        });
+                    }
+
+                    lpm_connection = ProfileConnection {
+                        id: "lpm.dev".to_string(),
+                        name: "lpm.dev".to_string(),
+                        status: if storage_status.degraded {
+                            "Authenticated (file fallback)".to_string()
+                        } else {
+                            "Authenticated".to_string()
+                        },
+                        severity: if storage_status.degraded {
+                            ConnectionSeverity::Warning
+                        } else {
+                            ConnectionSeverity::Ok
+                        },
+                        verifiable: true,
+                    };
+                }
+                Err(err) => {
+                    let text = lpm_common::sanitize_server_text(&err.to_string(), 180);
+                    let auth_failed = is_auth_rejection(&text);
+                    if auth_failed {
+                        lpm_connection = ProfileConnection {
+                            id: "lpm.dev".to_string(),
+                            name: "lpm.dev".to_string(),
+                            status: "Session expired — run `lpm login`".to_string(),
+                            severity: ConnectionSeverity::Error,
+                            verifiable: true,
+                        };
+                        error = Some(text);
                     } else {
-                        "Authenticated".to_string()
-                    },
-                    severity: if storage_status.degraded {
-                        ConnectionSeverity::Warning
-                    } else {
-                        ConnectionSeverity::Ok
-                    },
-                    verifiable: true,
-                };
+                        // Transient network/server error: never overwrite the disk
+                        // cache with a signed-out state; preserve the last verified
+                        // identity when available.
+                        cacheable = false;
+                        if let Some(prev) = cached_prior.as_ref().filter(|p| p.logged_in) {
+                            logged_in = true;
+                            username = prev.username.clone();
+                            email_masked = prev.email_masked.clone();
+                            plan = prev.plan.clone();
+                            pool_access = prev.pool_access;
+                            mfa_enabled = prev.mfa_enabled;
+                            usage = prev.usage.clone();
+                            scopes = prev.scopes.clone();
+                        } else {
+                            logged_in = true;
+                        }
+                        lpm_connection = ProfileConnection {
+                            id: "lpm.dev".to_string(),
+                            name: "lpm.dev".to_string(),
+                            status: "Could not reach lpm.dev right now".to_string(),
+                            severity: ConnectionSeverity::Warning,
+                            verifiable: true,
+                        };
+                        error = Some(format!(
+                            "Offline or registry unreachable; showing last verified profile. ({text})"
+                        ));
+                    }
+                }
             }
-            Err(err) => {
-                let text = lpm_common::sanitize_server_text(&err.to_string(), 180);
-                let lower = text.to_ascii_lowercase();
-                let auth_failed = lower.contains("401")
-                    || lower.contains("unauthorized")
-                    || lower.contains("expired");
-                lpm_connection = ProfileConnection {
-                    id: "lpm.dev".to_string(),
-                    name: "lpm.dev".to_string(),
-                    status: if auth_failed {
-                        "Session expired — run `lpm login`".to_string()
-                    } else {
-                        "Could not verify right now".to_string()
-                    },
-                    severity: if auth_failed {
-                        ConnectionSeverity::Error
-                    } else {
-                        ConnectionSeverity::Warning
-                    },
-                    verifiable: true,
-                };
-                error = Some(text);
+
+            if let Ok(Ok((used, limit, status))) = remote_cache_res {
+                usage.remote_cache_used_bytes = used;
+                usage.remote_cache_limit_bytes = limit;
+                usage.remote_cache_status =
+                    status.map(|s| lpm_common::sanitize_server_text(&s, 32));
             }
         }
-
-        if let Ok((used, limit, status)) = remote_cache_res {
-            usage.remote_cache_used_bytes = used;
-            usage.remote_cache_limit_bytes = limit;
-            usage.remote_cache_status = status.map(|s| lpm_common::sanitize_server_text(&s, 32));
+        Ok(false) => {}
+        Err(err) => {
+            cacheable = false;
+            let text = lpm_common::sanitize_server_text(&err.to_string(), 180);
+            if let Some(prev) = cached_prior.as_ref().filter(|p| p.logged_in) {
+                logged_in = true;
+                username = prev.username.clone();
+                email_masked = prev.email_masked.clone();
+                plan = prev.plan.clone();
+                pool_access = prev.pool_access;
+                mfa_enabled = prev.mfa_enabled;
+                usage = prev.usage.clone();
+                scopes = prev.scopes.clone();
+            }
+            lpm_connection = ProfileConnection {
+                id: "lpm.dev".to_string(),
+                name: "lpm.dev".to_string(),
+                status: "Could not read credentials right now".to_string(),
+                severity: ConnectionSeverity::Warning,
+                verifiable: true,
+            };
+            error = Some(text);
         }
     }
 
@@ -297,10 +384,11 @@ async fn collect_profile_snapshot(
     for reg in auth::list_registry_auth_statuses() {
         let mut status = reg.status;
         let mut degraded = reg.storage.degraded;
-        if let Some(warning) = expiry_warnings.iter().find(|w| {
-            w.to_ascii_lowercase()
-                .contains(&reg.name.to_ascii_lowercase())
-        }) {
+        let prefix = format!("{} ", reg.name.to_ascii_lowercase());
+        if let Some(warning) = expiry_warnings
+            .iter()
+            .find(|w| w.to_ascii_lowercase().starts_with(&prefix))
+        {
             status = warning.clone();
             degraded = true;
         }
@@ -310,7 +398,7 @@ async fn collect_profile_snapshot(
             name: lpm_common::sanitize_server_text(&reg.name, 48),
             status: clean_status,
             severity,
-            verifiable: true,
+            verifiable: false,
         });
     }
     for integration in whoami::integrations() {
@@ -321,42 +409,59 @@ async fn collect_profile_snapshot(
             name: integration.name.to_string(),
             status: clean_status,
             severity,
-            verifiable: true,
+            verifiable: false,
         });
     }
 
-    let local_store = store_task.await.unwrap_or_default();
+    let local_store = match tokio::time::timeout(STORE_SUMMARY_TIMEOUT, store_handle).await {
+        Ok(Ok(summary)) => summary,
+        _ => {
+            cacheable = false;
+            let mut fallback = cached_prior.map(|p| p.local_store).unwrap_or_default();
+            fallback.registry_warning = Some(
+                "Store inspection timed out; refresh in a moment to update sizes.".to_string(),
+            );
+            fallback
+        }
+    };
 
-    ProfileSnapshot {
-        schema_version: PROFILE_SCHEMA_VERSION,
-        observed_at_utc,
-        logged_in,
-        username,
-        email_masked,
-        plan,
-        pool_access,
-        mfa_enabled,
-        secure_storage,
-        storage_degraded: storage_status.degraded,
-        usage,
-        local_store,
-        scopes,
-        connections,
-        error,
-    }
+    (
+        ProfileSnapshot {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            account_generation: account_generation.to_string(),
+            observed_at_utc,
+            logged_in,
+            username,
+            email_masked,
+            plan,
+            pool_access,
+            mfa_enabled,
+            secure_storage,
+            storage_degraded: storage_status.degraded,
+            usage,
+            local_store,
+            scopes,
+            connections,
+            error,
+        },
+        cacheable,
+    )
 }
 
 fn classify_status_text(raw: &str, degraded: bool) -> (String, ConnectionSeverity) {
     let clean = lpm_common::sanitize_server_text(raw, 100);
     let lower = clean.to_ascii_lowercase();
-    let severity = if lower.contains("expired")
-        || lower.contains("invalid")
-        || lower.contains("failed")
-        || lower.contains("error")
-        || lower.contains("revoked")
+    let is_uncertain_expiry = lower.contains("may be expired");
+    let severity = if !is_uncertain_expiry
+        && (lower.contains("expired")
+            || lower.contains("invalid")
+            || lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("revoked"))
     {
         ConnectionSeverity::Error
     } else if degraded
+        || is_uncertain_expiry
         || lower.contains("expires")
         || lower.contains("re-login")
         || lower.contains("warning")
@@ -366,21 +471,31 @@ fn classify_status_text(raw: &str, degraded: bool) -> (String, ConnectionSeverit
     } else {
         ConnectionSeverity::Ok
     };
-    let display = if let Some(first) = clean.chars().next() {
+    let display = if clean.is_empty() {
+        "Configured".to_string()
+    } else if clean
+        .split_whitespace()
+        .next()
+        .is_some_and(|first| first.contains('.') || first.contains(':'))
+    {
+        // Keep leading registry hostnames like `npmjs.org` lowercase.
+        clean
+    } else if let Some(first) = clean.chars().next() {
         format!("{}{}", first.to_uppercase(), &clean[first.len_utf8()..])
     } else {
-        "Configured".to_string()
+        clean
     };
     (display, severity)
 }
 
 fn collect_local_store_summary(root: &LpmRoot) -> LocalStoreSummary {
-    let total_bytes = measure_deduped_store_bytes(&root.store_root());
+    let (total_bytes, truncated) = measure_deduped_store_bytes(&root.store_root());
     match cache_prune::preview_for_profile(root) {
-        Ok(summary) => {
+        Ok(Some(summary)) => {
             if summary.registry_corrupt {
                 LocalStoreSummary {
                     total_bytes,
+                    truncated,
                     unused_bytes: None,
                     unused_packages: None,
                     registry_warning: Some(
@@ -389,10 +504,15 @@ fn collect_local_store_summary(root: &LpmRoot) -> LocalStoreSummary {
                     ),
                 }
             } else if summary.registry_missing {
+                let unused_packages = summary
+                    .tombstones_pending
+                    .saturating_add(summary.compat_islands_orphaned.len())
+                    .saturating_add(summary.build_artifacts_orphaned.len());
                 LocalStoreSummary {
                     total_bytes,
-                    unused_bytes: Some(summary.tombstone_bytes_freed),
-                    unused_packages: Some(summary.tombstones_pending),
+                    truncated,
+                    unused_bytes: Some(summary.bytes_freed_or_eligible),
+                    unused_packages: Some(unused_packages),
                     registry_warning: None,
                 }
             } else {
@@ -400,27 +520,50 @@ fn collect_local_store_summary(root: &LpmRoot) -> LocalStoreSummary {
                     .link_entries_orphaned
                     .len()
                     .saturating_add(summary.object_entries_orphaned.len())
+                    .saturating_add(summary.compat_islands_orphaned.len())
+                    .saturating_add(summary.build_artifacts_orphaned.len())
                     .saturating_add(summary.tombstones_pending);
                 LocalStoreSummary {
                     total_bytes,
+                    truncated,
                     unused_bytes: Some(summary.bytes_freed_or_eligible),
                     unused_packages: Some(unused_packages),
                     registry_warning: None,
                 }
             }
         }
-        Err(_) => LocalStoreSummary {
+        Ok(None) => LocalStoreSummary {
             total_bytes,
+            truncated,
             unused_bytes: None,
             unused_packages: None,
-            registry_warning: None,
+            registry_warning: Some(
+                "Local store is in use by another LPM process; refresh in a moment.".to_string(),
+            ),
+        },
+        Err(error) => LocalStoreSummary {
+            total_bytes,
+            truncated,
+            unused_bytes: None,
+            unused_packages: None,
+            registry_warning: Some(lpm_common::sanitize_server_text(&error.to_string(), 160)),
         },
     }
 }
 
-/// Computes the physical disk usage of `store_dir` without following symlinks,
-/// deduplicating hardlinked files by `(dev, ino)` on Unix.
-pub(crate) fn measure_deduped_store_bytes(store_dir: &Path) -> u64 {
+/// Computes the apparent deduplicated size of `store_dir` without following
+/// symlinks (including the store root itself), deduplicating hardlinked files
+/// by `(dev, ino)` on Unix. Returns `(bytes, truncated)` when the walk hits its
+/// time or entry budget.
+pub(crate) fn measure_deduped_store_bytes(store_dir: &Path) -> (u64, bool) {
+    let Ok(root_meta) = std::fs::symlink_metadata(store_dir) else {
+        return (0, false);
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return (0, false);
+    }
+
+    let deadline = Instant::now() + STORE_WALK_BUDGET;
     let mut total: u64 = 0;
     let mut visited_entries: usize = 0;
     #[cfg(unix)]
@@ -428,25 +571,33 @@ pub(crate) fn measure_deduped_store_bytes(store_dir: &Path) -> u64 {
     let mut stack = vec![store_dir.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
+        if Instant::now() >= deadline {
+            return (total, true);
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             visited_entries += 1;
-            if visited_entries > MAX_STORE_WALK_ENTRIES {
-                return total;
+            if visited_entries > MAX_STORE_WALK_ENTRIES
+                || (visited_entries.is_multiple_of(4096) && Instant::now() >= deadline)
+            {
+                return (total, true);
             }
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            // Prefer `d_type` via `entry.file_type()` to skip symlinks and push
+            // subdirectories without an extra `lstat` syscall.
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            let ft = meta.file_type();
             if ft.is_symlink() {
                 continue;
             }
             if ft.is_dir() {
-                stack.push(path);
+                stack.push(entry.path());
             } else if ft.is_file() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt as _;
@@ -458,7 +609,7 @@ pub(crate) fn measure_deduped_store_bytes(store_dir: &Path) -> u64 {
             }
         }
     }
-    total
+    (total, false)
 }
 
 #[cfg(test)]
@@ -466,7 +617,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn measure_deduped_store_bytes_deduplicates_hardlinks_and_skips_symlinks() {
+    fn measure_deduped_store_bytes_deduplicates_hardlinks_and_skips_symlinks_including_root() {
         let dir = tempfile::tempdir().unwrap();
         let v3 = dir.path().join("v3");
         std::fs::create_dir_all(&v3).unwrap();
@@ -479,25 +630,45 @@ mod tests {
             let outside = dir.path().join("outside.bin");
             std::fs::write(&outside, vec![7u8; 8192]).unwrap();
             std::os::unix::fs::symlink(&outside, v3.join("symlink.bin")).unwrap();
+
+            let link_root = dir.path().join("store-link");
+            std::os::unix::fs::symlink(&v3, &link_root).unwrap();
+            assert_eq!(measure_deduped_store_bytes(&link_root), (0, false));
         }
 
-        assert_eq!(measure_deduped_store_bytes(&v3), 4096);
+        assert_eq!(measure_deduped_store_bytes(&v3), (4096, false));
     }
 
     #[test]
-    fn classify_status_text_distinguishes_ok_warning_and_error() {
+    fn safe_display_handle_masks_email_fallback_when_profile_username_is_missing() {
+        assert_eq!(
+            safe_display_handle(Some("neo"), Some("neo@lpm.dev")),
+            Some("neo".to_string())
+        );
+        assert_eq!(
+            safe_display_handle(None, Some("alice@example.com")),
+            Some("a...e@example.com".to_string())
+        );
+        assert_eq!(safe_display_handle(None, None), None);
+    }
+
+    #[test]
+    fn classify_status_text_handles_may_be_expired_and_preserves_hostnames() {
         assert_eq!(
             classify_status_text("authenticated", false),
             ("Authenticated".to_string(), ConnectionSeverity::Ok)
         );
         assert_eq!(
-            classify_status_text("token expires in 3 days", false).1,
+            classify_status_text(
+                "found in .npmrc (may be expired — run `lpm login --npm` to verify)",
+                false
+            )
+            .1,
             ConnectionSeverity::Warning
         );
-        assert_eq!(
-            classify_status_text("authenticated", true).1,
-            ConnectionSeverity::Warning
-        );
+        let (host_msg, sev) = classify_status_text("npmjs.org token expires in 3 days", false);
+        assert_eq!(sev, ConnectionSeverity::Warning);
+        assert!(host_msg.starts_with("npmjs.org "));
         assert_eq!(
             classify_status_text("token expired", false).1,
             ConnectionSeverity::Error

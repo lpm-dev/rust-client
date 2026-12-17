@@ -243,6 +243,9 @@ pub async fn run(root: &LpmRoot, json_output: bool, flags: PruneFlags<'_>) -> Re
         }
     }
     let summary = execute_prune(root, &flags)?;
+    if flags.apply {
+        lpm_sessions::profile::clear_cached_profile(root);
+    }
 
     if json_output {
         emit_json(&summary)?;
@@ -270,6 +273,9 @@ pub(crate) fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError>
         ..PruneFlags::default()
     };
     let summary = execute_prune(root, &flags)?;
+    if flags.apply {
+        lpm_sessions::profile::clear_cached_profile(root);
+    }
     if prune_had_errors(&summary) {
         return Err(LpmError::Store(
             "cache prune could not complete every requested cleanup step".into(),
@@ -278,10 +284,35 @@ pub(crate) fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError>
     Ok(summary)
 }
 
-/// Read-only dry-run prune summary for the menubar Profile tab's Local Store
-/// indicator (takes only the shared store lock and mutates nothing).
-pub(crate) fn preview_for_profile(root: &LpmRoot) -> Result<PruneSummary, LpmError> {
-    execute_prune(root, &PruneFlags::default())
+/// Non-blocking read-only dry-run prune summary for the menubar Profile tab.
+/// Runs the same recovery preflight as `lpm cache prune`, refuses symlinked
+/// store roots, and returns `Ok(None)` immediately if another process holds the
+/// exclusive store lock.
+pub(crate) fn preview_for_profile(root: &LpmRoot) -> Result<Option<PruneSummary>, LpmError> {
+    if let Ok(meta) = std::fs::symlink_metadata(root.store_root())
+        && meta.file_type().is_symlink()
+    {
+        return Err(LpmError::Store(
+            "local store root is a symbolic link; inspect it in your terminal".into(),
+        ));
+    }
+    lpm_global::recover::require_settled(root)?;
+    if root
+        .global_root()
+        .join("local-link-transaction.json")
+        .try_exists()?
+    {
+        return Err(LpmError::Store(
+            "global state needs recovery before a preview; run `lpm global list`, then retry"
+                .into(),
+        ));
+    }
+    let flags = PruneFlags::default();
+    let v2_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V2);
+    let v3_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V3);
+    lpm_common::try_with_shared_lock(root.store_lock(), || {
+        run_all_virtual_stores_locked(root, &v2_store, &v3_store, &flags, flags.max_age)
+    })
 }
 
 fn execute_prune(root: &LpmRoot, flags: &PruneFlags<'_>) -> Result<PruneSummary, LpmError> {

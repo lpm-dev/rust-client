@@ -15,7 +15,7 @@ pub const PROFILE_DOCS_URL: &str = "https://lpm.dev/docs";
 const MAX_PROFILE_CACHE_BYTES: u64 = 256 * 1024;
 const PROFILE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const PROFILE_VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
-const STORE_PRUNE_TIMEOUT: Duration = Duration::from_secs(45);
+const STORE_PRUNE_TIMEOUT: Duration = Duration::from_secs(90);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,8 @@ pub struct ProfileUsage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalStoreSummary {
     pub total_bytes: u64,
+    #[serde(default)]
+    pub truncated: bool,
     pub unused_bytes: Option<u64>,
     pub unused_packages: Option<usize>,
     pub registry_warning: Option<String>,
@@ -63,6 +65,8 @@ pub struct ProfileConnection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileSnapshot {
     pub schema_version: u32,
+    #[serde(default)]
+    pub account_generation: String,
     pub observed_at_utc: i64,
     pub logged_in: bool,
     pub username: Option<String>,
@@ -110,9 +114,16 @@ pub struct ConnectionVerifyResult {
     pub severity: ConnectionSeverity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorePruneResult {
     pub bytes_freed: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoutOutcome {
+    pub ok: bool,
+    pub local_cleared: bool,
     pub message: String,
 }
 
@@ -123,38 +134,61 @@ pub fn now_utc_secs() -> i64 {
 }
 
 pub fn profile_cache_path(root: &LpmRoot) -> PathBuf {
-    root.root().join("sessions").join("profile-snapshot.json")
+    root.sessions_dir().join("profile-snapshot.json")
 }
 
-/// Reads the owner-only cached profile snapshot without following symlinks or
-/// blocking on FIFOs.
+/// Reads the owner-only cached profile snapshot without following symlinks on
+/// either the `sessions/` directory or the file, verifying file ownership,
+/// permissions, schema version, and current account generation.
 pub fn read_cached_profile(root: &LpmRoot) -> Option<ProfileSnapshot> {
+    let sessions_dir = root.sessions_dir();
+    if !crate::private_dir::may_read_private_state_in(&sessions_dir) {
+        return None;
+    }
     let path = profile_cache_path(root);
-    let (bytes, _) = lpm_common::read_file_capped_unlinked(&path, MAX_PROFILE_CACHE_BYTES).ok()?;
-    let snapshot: ProfileSnapshot = serde_json::from_slice(&bytes).ok()?;
-    (snapshot.schema_version == PROFILE_SCHEMA_VERSION).then_some(snapshot)
-}
-
-/// Writes `snapshot` atomically with `0600` owner-only permissions.
-pub fn write_cached_profile(root: &LpmRoot, snapshot: &ProfileSnapshot) -> Result<(), String> {
-    let path = profile_cache_path(root);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("Could not prepare sessions cache directory: {error}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    let (bytes, metadata) =
+        lpm_common::read_file_capped_unlinked(&path, MAX_PROFILE_CACHE_BYTES).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.uid() != crate::private_dir::effective_uid() || (metadata.mode() & 0o077) != 0 {
+            return None;
         }
     }
+    #[cfg(not(unix))]
+    let _ = metadata;
+
+    let snapshot: ProfileSnapshot = serde_json::from_slice(&bytes).ok()?;
+    if snapshot.schema_version != PROFILE_SCHEMA_VERSION {
+        return None;
+    }
+    let current_gen = crate::cache_check::generation(root).unwrap_or_default();
+    if snapshot.account_generation != current_gen {
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// Writes `snapshot` atomically with `0600` owner-only permissions inside a
+/// verified private `sessions/` directory.
+pub fn write_cached_profile(root: &LpmRoot, snapshot: &ProfileSnapshot) -> Result<(), String> {
+    let sessions_dir = root.sessions_dir();
+    crate::private_dir::ensure_private_directory(&sessions_dir)
+        .map_err(|error| format!("Could not prepare private sessions directory: {error}"))?;
+    let path = profile_cache_path(root);
     let bytes = serde_json::to_vec(snapshot)
         .map_err(|error| format!("Could not encode profile cache: {error}"))?;
     write_file_atomic_with_options(&path, bytes, AtomicWriteOptions::new().owner_only())
         .map_err(|error| format!("Could not save profile cache: {error}"))
 }
 
+/// Removes the cached profile snapshot only if `sessions/` is a verified
+/// private directory owned by the current user (never unlinking through a symlink).
 pub fn clear_cached_profile(root: &LpmRoot) {
-    let _ = std::fs::remove_file(profile_cache_path(root));
+    let sessions_dir = root.sessions_dir();
+    if crate::private_dir::may_read_private_state_in(&sessions_dir) {
+        let _ = std::fs::remove_file(profile_cache_path(root));
+    }
 }
 
 /// Refreshes the full profile snapshot off-thread by spawning
@@ -178,10 +212,11 @@ pub fn fetch_profile_snapshot(root: &LpmRoot, skip_store: bool) -> Result<Profil
         command.arg("--skip-store");
     }
 
-    let (status, stdout_bytes, stderr_bytes) = crate::crons::run_with_timeout_and_capped_output(
+    let (status, stdout_bytes, stderr_bytes) = crate::crons::run_with_timeout_and_custom_cap(
         command,
         PROFILE_FETCH_TIMEOUT,
         "loading profile",
+        MAX_PROFILE_CACHE_BYTES,
     )?;
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -214,7 +249,7 @@ pub fn parse_profile_snapshot_output(
     Ok(snapshot)
 }
 
-/// Runs a targeted live verification for one connection (`--verify <id>`).
+/// Runs a targeted live verification for one connection (`--verify=<id>`).
 pub fn verify_connection(
     root: &LpmRoot,
     connection_id: &str,
@@ -232,8 +267,7 @@ pub fn verify_connection(
     let mut command = Command::new(&exe);
     command
         .arg("internal-profile-snapshot")
-        .arg("--verify")
-        .arg(connection_id)
+        .arg(format!("--verify={connection_id}"))
         .arg("--json")
         .current_dir("/")
         .env("LPM_HOME", root.root())
@@ -274,7 +308,9 @@ pub fn parse_verify_connection_output(
         .map_err(|_| "Could not read connection verification result.".to_string())
 }
 
-/// Applies `lpm cache prune --apply --json` off the UI thread.
+/// Applies local store cleanup via `lpm internal-profile-snapshot --prune-store --json`
+/// (which emits a bounded summary without unbounded per-file path arrays) and
+/// clears the cached profile snapshot.
 pub fn run_store_prune(root: &LpmRoot) -> Result<StorePruneResult, String> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
@@ -282,9 +318,8 @@ pub fn run_store_prune(root: &LpmRoot) -> Result<StorePruneResult, String> {
 
     let mut command = Command::new(&exe);
     command
-        .arg("cache")
-        .arg("prune")
-        .arg("--apply")
+        .arg("internal-profile-snapshot")
+        .arg("--prune-store")
         .arg("--json")
         .current_dir("/")
         .env("LPM_HOME", root.root())
@@ -298,6 +333,7 @@ pub fn run_store_prune(root: &LpmRoot) -> Result<StorePruneResult, String> {
         STORE_PRUNE_TIMEOUT,
         "pruning local store",
     )?;
+    clear_cached_profile(root);
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     parse_store_prune_output(status.success(), &stdout, &stderr)
@@ -316,9 +352,13 @@ pub fn parse_store_prune_output(
             });
             return Err(detail);
         }
+        if let Ok(parsed) = serde_json::from_value::<StorePruneResult>(json.clone()) {
+            return Ok(parsed);
+        }
         let bytes_freed = json
             .get("observed_physical_bytes_freed")
             .and_then(|v| v.as_u64())
+            .or_else(|| json.get("bytes_freed").and_then(|v| v.as_u64()))
             .or_else(|| json.get("bytes_freed_or_eligible").and_then(|v| v.as_u64()))
             .unwrap_or(0);
         let message = if bytes_freed > 0 {
@@ -342,15 +382,22 @@ pub fn parse_store_prune_output(
             "Could not clean local store.".to_string()
         });
     }
-    Err("Could not read `lpm cache prune` result.".to_string())
+    Err("Could not read local store cleanup result.".to_string())
 }
 
 /// Logs out the active `lpm.dev` session via `lpm logout --json` and removes
 /// the cached profile snapshot immediately.
-pub fn run_logout(root: &LpmRoot) -> Result<String, String> {
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(|error| format!("Could not locate the lpm executable: {error}"))?;
+pub fn run_logout(root: &LpmRoot) -> LogoutOutcome {
+    let exe = match std::env::current_exe().and_then(std::fs::canonicalize) {
+        Ok(exe) => exe,
+        Err(error) => {
+            return LogoutOutcome {
+                ok: false,
+                local_cleared: false,
+                message: format!("Could not locate the lpm executable: {error}"),
+            };
+        }
+    };
 
     let mut command = Command::new(&exe);
     command
@@ -364,20 +411,87 @@ pub fn run_logout(root: &LpmRoot) -> Result<String, String> {
         .stderr(Stdio::piped());
 
     let (status, stdout_bytes, stderr_bytes) =
-        crate::crons::run_with_timeout_and_capped_output(command, LOGOUT_TIMEOUT, "logging out")?;
-    clear_cached_profile(root);
+        match crate::crons::run_with_timeout_and_capped_output(
+            command,
+            LOGOUT_TIMEOUT,
+            "logging out",
+        ) {
+            Ok(res) => res,
+            Err(error) => {
+                return LogoutOutcome {
+                    ok: false,
+                    local_cleared: false,
+                    message: error,
+                };
+            }
+        };
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
-    if status.success() {
-        Ok("Logged out of lpm.dev.".to_string())
-    } else if let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout.trim())
-        && let Some(err) = crate::update::extract_json_error(&json)
-    {
-        Err(err)
-    } else if !stderr.trim().is_empty() {
-        Err(lpm_common::sanitize_server_text(stderr.trim(), 220))
+    let outcome = parse_logout_output(status.success(), &stdout, &stderr);
+    if outcome.ok || outcome.local_cleared {
+        clear_cached_profile(root);
+    }
+    outcome
+}
+
+pub fn parse_logout_output(status_success: bool, stdout: &str, stderr: &str) -> LogoutOutcome {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        let local_cleared = json
+            .get("local_cleared")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(status_success);
+        let ok = status_success
+            && json
+                .get("success")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+        if ok {
+            return LogoutOutcome {
+                ok: true,
+                local_cleared,
+                message: "Logged out of lpm.dev.".to_string(),
+            };
+        }
+        let errors_joined = json
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(|s| lpm_common::sanitize_server_text(s.trim(), 160))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .filter(|s| !s.is_empty());
+        let detail = errors_joined
+            .or_else(|| crate::update::extract_json_error(&json))
+            .unwrap_or_else(|| "Could not complete logout.".to_string());
+        return LogoutOutcome {
+            ok: false,
+            local_cleared,
+            message: detail,
+        };
+    }
+
+    if status_success {
+        LogoutOutcome {
+            ok: true,
+            local_cleared: true,
+            message: "Logged out of lpm.dev.".to_string(),
+        }
     } else {
-        Err("Could not log out.".to_string())
+        let detail = if !stderr.trim().is_empty() {
+            lpm_common::sanitize_server_text(stderr.trim(), 220)
+        } else {
+            "Could not log out.".to_string()
+        };
+        LogoutOutcome {
+            ok: false,
+            local_cleared: false,
+            message: detail,
+        }
     }
 }
 
@@ -453,9 +567,10 @@ pub fn avatar_initial(username: &str) -> char {
 mod tests {
     use super::*;
 
-    fn sample_snapshot() -> ProfileSnapshot {
+    fn sample_snapshot(generation: String) -> ProfileSnapshot {
         ProfileSnapshot {
             schema_version: PROFILE_SCHEMA_VERSION,
+            account_generation: generation,
             observed_at_utc: 1_700_000_000,
             logged_in: true,
             username: Some("neo".to_string()),
@@ -476,6 +591,7 @@ mod tests {
             },
             local_store: LocalStoreSummary {
                 total_bytes: 850_000_000,
+                truncated: false,
                 unused_bytes: Some(126_000_000),
                 unused_packages: Some(3),
                 registry_warning: None,
@@ -496,23 +612,58 @@ mod tests {
     }
 
     #[test]
-    fn cached_profile_round_trips_and_rejects_symlinks_and_fifos() {
+    fn cached_profile_round_trips_validates_generation_and_rejects_symlinks_and_fifos() {
         let dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(dir.path().to_path_buf());
-        let snap = sample_snapshot();
+        let generation = crate::cache_check::generation(&root).unwrap_or_default();
+        let snap = sample_snapshot(generation);
         write_cached_profile(&root, &snap).unwrap();
-        assert_eq!(read_cached_profile(&root), Some(snap));
+        assert_eq!(read_cached_profile(&root), Some(snap.clone()));
+
+        // Mismatched account generation is never read back.
+        let wrong_gen = sample_snapshot("stale-generation-token".to_string());
+        write_cached_profile(&root, &wrong_gen).unwrap();
+        assert_eq!(read_cached_profile(&root), None);
 
         clear_cached_profile(&root);
         assert_eq!(read_cached_profile(&root), None);
 
         #[cfg(unix)]
         {
+            // Leaf symlink is rejected.
+            let outside_file = dir.path().join("outside.json");
+            std::fs::write(&outside_file, serde_json::to_vec(&snap).unwrap()).unwrap();
             let cache_path = profile_cache_path(&root);
+            std::os::unix::fs::symlink(&outside_file, &cache_path).unwrap();
+            assert_eq!(read_cached_profile(&root), None);
+            std::fs::remove_file(&cache_path).unwrap();
+
+            // Leaf FIFO returns None without blocking.
             let c_path = std::ffi::CString::new(cache_path.to_str().unwrap()).unwrap();
             // SAFETY: creating a temporary FIFO inside tempdir.
             assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
             assert_eq!(read_cached_profile(&root), None);
+            std::fs::remove_file(&cache_path).unwrap();
+
+            // Symlinked `sessions/` parent is rejected for read, write, and clear.
+            let outside_dir = dir.path().join("outside-dir");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::fs::write(
+                outside_dir.join("profile-snapshot.json"),
+                serde_json::to_vec(&snap).unwrap(),
+            )
+            .unwrap();
+            let link_home = dir.path().join("link-home");
+            std::fs::create_dir_all(&link_home).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, link_home.join("sessions")).unwrap();
+            let link_root = LpmRoot::from_dir(link_home);
+            assert_eq!(read_cached_profile(&link_root), None);
+            assert!(write_cached_profile(&link_root, &snap).is_err());
+            clear_cached_profile(&link_root);
+            assert!(
+                outside_dir.join("profile-snapshot.json").exists(),
+                "clear_cached_profile must never unlink through a symlinked sessions dir"
+            );
         }
     }
 
@@ -531,9 +682,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_store_prune_output_reads_freed_bytes_and_handles_failures() {
-        let ok = r#"{"success":true,"applied":true,"bytes_freed_or_eligible":126000000,"observed_physical_bytes_freed":126000000}"#;
-        let parsed = parse_store_prune_output(true, ok, "").unwrap();
+    fn parse_store_prune_and_logout_outputs_handle_compact_and_partial_envelopes() {
+        let compact =
+            r#"{"bytes_freed":126000000,"message":"Cleaned local store (126 MB freed)."}"#;
+        let parsed = parse_store_prune_output(true, compact, "").unwrap();
         assert_eq!(parsed.bytes_freed, 126_000_000);
         assert!(parsed.message.contains("126 MB"));
 
@@ -542,5 +694,12 @@ mod tests {
             parse_store_prune_output(false, err, "").unwrap_err(),
             "store locked"
         );
+
+        let partial_logout =
+            r#"{"success":false,"local_cleared":true,"errors":["offline: server revoke failed"]}"#;
+        let out = parse_logout_output(false, partial_logout, "");
+        assert!(!out.ok);
+        assert!(out.local_cleared);
+        assert_eq!(out.message, "offline: server revoke failed");
     }
 }

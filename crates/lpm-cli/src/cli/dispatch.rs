@@ -3939,7 +3939,13 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
         }
         Commands::InternalProfileSnapshot(args) => {
-            commands::profile_snapshot::run(&client, args.verify.as_deref(), args.skip_store).await
+            commands::profile_snapshot::run(
+                &client,
+                args.verify.as_deref(),
+                args.skip_store,
+                args.prune_store,
+            )
+            .await
         }
         Commands::InternalTsTransform(_)
         | Commands::InternalNestedPm(_)
