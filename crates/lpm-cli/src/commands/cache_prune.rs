@@ -278,6 +278,12 @@ pub(crate) fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError>
     Ok(summary)
 }
 
+/// Read-only dry-run prune summary for the menubar Profile tab's Local Store
+/// indicator (takes only the shared store lock and mutates nothing).
+pub(crate) fn preview_for_profile(root: &LpmRoot) -> Result<PruneSummary, LpmError> {
+    execute_prune(root, &PruneFlags::default())
+}
+
 fn execute_prune(root: &LpmRoot, flags: &PruneFlags<'_>) -> Result<PruneSummary, LpmError> {
     let v2_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V2);
     let v3_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V3);

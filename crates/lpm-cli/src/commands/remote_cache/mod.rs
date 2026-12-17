@@ -18,9 +18,9 @@ use env_policy::*;
 use github::*;
 use integrity::*;
 use redirect::*;
-pub(crate) use status::forget_session_checks;
 use status::*;
 pub use status::{cache_status_json, print_cache_status_human, status_for_project};
+pub(crate) use status::{fetch_lpm_account_status, forget_session_checks};
 use upload::*;
 use vercel::*;
 

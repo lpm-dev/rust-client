@@ -858,6 +858,7 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
         Commands::Doctor(_)
         | Commands::Sessions(_)
         | Commands::InternalSessionTunnel(_)
+        | Commands::InternalProfileSnapshot(_)
         | Commands::Cron(_)
         | Commands::InternalCronTick(_)
         | Commands::InternalCronRun(_) => false,

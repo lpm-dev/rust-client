@@ -471,3 +471,13 @@ pub(crate) struct InternalSessionTunnelArgs {
     #[arg(long)]
     pub(crate) public: bool,
 }
+
+#[derive(Args)]
+pub(crate) struct InternalProfileSnapshotArgs {
+    /// Verify one specific connection identifier and return JSON without walking the local store.
+    #[arg(long)]
+    pub(crate) verify: Option<String>,
+    /// Skip local store sizing and prune preview.
+    #[arg(long)]
+    pub(crate) skip_store: bool,
+}

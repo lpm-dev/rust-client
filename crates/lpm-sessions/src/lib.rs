@@ -12,6 +12,7 @@ pub mod menu;
 pub mod model;
 pub mod open;
 mod private_dir;
+pub mod profile;
 pub mod qr;
 pub mod tunnel;
 pub mod update;

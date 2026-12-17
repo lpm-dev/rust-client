@@ -300,6 +300,14 @@ pub(super) fn remote_status(
     }
 }
 
+pub(crate) async fn fetch_lpm_account_status(
+    session: Option<Arc<lpm_auth::SessionManager>>,
+) -> Result<(Option<u64>, Option<u64>, Option<String>), String> {
+    let client = super::config::resolve_lpm_client(None, session)?;
+    let fetched = client.fetch_status_async().await?;
+    Ok((fetched.usage_bytes, fetched.limit_bytes, fetched.status))
+}
+
 /// Drops the checks `lpm sessions` badges rely on, once a login or logout
 /// may have changed whose account a stored login names. Best effort: a
 /// check left behind only expires a day later.
