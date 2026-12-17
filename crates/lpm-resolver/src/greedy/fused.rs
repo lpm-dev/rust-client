@@ -4172,7 +4172,7 @@ pub(super) async fn resolve_fused_pass(
                     let exact_version = edge
                         .range
                         .exact_version()
-                        .filter(|_| !override_needs_history && !exact_missing_in_partial)
+                        .filter(|_| !override_needs_history)
                         .map(|version| version.to_string());
                     let request = MetadataFetchKey::for_request(
                         canonical.clone(),
@@ -5757,6 +5757,89 @@ mod range_aware_worker_batch_tests {
         .expect("missing preferred version must fall back to full packument once");
         assert_eq!(resolved_missing.packages.len(), 1);
         assert_eq!(resolved_missing.packages[0].version.to_string(), "1.1.0");
+    }
+
+    #[tokio::test]
+    async fn direct_route_second_exact_pin_uses_version_document_instead_of_full_packument() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/dep/1.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "dep",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{}/dep/-/dep-1.0.0.tgz", server.uri()),
+                    "integrity": "sha512-dep100"
+                },
+                "dependencies": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/mid/1.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "mid",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{}/mid/-/mid-1.0.0.tgz", server.uri()),
+                    "integrity": "sha512-mid100"
+                },
+                "dependencies": { "dep": "1.1.0" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dep/1.1.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "dep",
+                "version": "1.1.0",
+                "dist": {
+                    "tarball": format!("{}/dep/-/dep-1.1.0.tgz", server.uri()),
+                    "integrity": "sha512-dep110"
+                },
+                "dependencies": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Full packument `/dep` must NOT be requested when `/dep/1.1.0` suffices.
+        Mock::given(method("GET"))
+            .and(path("/dep"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        );
+        let route_table = RouteTable::from_mode_only(RouteMode::Direct);
+        let root_deps = HashMap::from_iter([
+            ("dep".to_string(), "1.0.0".to_string()),
+            ("mid".to_string(), "1.0.0".to_string()),
+        ]);
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            root_deps,
+            crate::OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("second exact pin on direct route must fetch /dep/1.1.0");
+        assert_eq!(resolved.packages.len(), 3);
     }
 }
 
