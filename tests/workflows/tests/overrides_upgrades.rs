@@ -2389,3 +2389,336 @@ async fn finalize_validation_isolates_multi_version_parents_and_injected_workspa
         String::from_utf8_lossy(&ws_valid_out.stderr)
     );
 }
+
+#[tokio::test]
+async fn injected_workspace_member_ranged_removal_persists_across_lockfile_replay() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "host-v2",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "child": "^2.0.0" } }),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-ranged-replay",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {
+                "member-a": "workspace:*",
+                "host-v2": "1.0.0"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "-"
+                }
+            }
+        }"#,
+    );
+
+    let cold = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--filter",
+            "app",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("cold install");
+    assert!(
+        cold.status.success(),
+        "cold install must succeed:\n{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+
+    std::fs::remove_dir_all(project.path().join("packages/app/node_modules"))
+        .expect("remove app node_modules");
+    let replay = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--filter",
+            "app",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("lockfile replay install");
+    assert!(
+        replay.status.success(),
+        "replay install must succeed:\n{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let member_link = project.path().join("packages/app/node_modules/member-a");
+    assert!(
+        member_link.exists(),
+        "injected member-a must remain linked after lockfile replay"
+    );
+    let injected_dir = std::fs::canonicalize(&member_link).expect("canonicalize member-a");
+    assert!(
+        !injected_dir.parent().unwrap().join("child").exists(),
+        "removed child must stay removed on lockfile replay"
+    );
+}
+
+#[tokio::test]
+async fn ranged_removal_preserves_surviving_alias_and_normalizes_v_prefixed_parent_version() {
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+    publish_versions(
+        &mock,
+        "host-v2",
+        &[(
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "child": "^2.0.0" } }),
+        )],
+    )
+    .await;
+
+    // 1. Same file parent declares both old (removed) and new (surviving) aliases to child.
+    let alias_project = TempProject::empty(
+        r#"{
+            "name": "alias-surviving-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-a": "file:./local-a"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "-"
+                }
+            }
+        }"#,
+    );
+    alias_project.write_file(
+        "local-a/package.json",
+        r#"{
+            "name": "local-a",
+            "version": "1.0.0",
+            "dependencies": {
+                "old": "npm:child@^1.0.0",
+                "new": "npm:child@^2.0.0"
+            }
+        }"#,
+    );
+    let alias_out = lpm_with_registry(&alias_project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install file parent with removed and surviving aliases");
+    assert!(
+        alias_out.status.success(),
+        "surviving alias must not be dropped by ranged removal of sibling alias:\n{}",
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
+    let local_a = std::fs::canonicalize(alias_project.path().join("node_modules/local-a"))
+        .expect("canonicalize local-a");
+    assert!(!local_a.parent().unwrap().join("old").exists());
+    assert!(
+        local_a.parent().unwrap().join("new/package.json").exists(),
+        "surviving alias `new` must remain linked"
+    );
+
+    // 2. v-prefixed parent version ("v1.0.0") must still match normalized via_parent_versions.
+    let v_project = TempProject::empty(
+        r#"{
+            "name": "v-prefix-parent-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-v": "file:./local-v",
+                "host-v2": "1.0.0"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "-"
+                }
+            }
+        }"#,
+    );
+    v_project.write_file(
+        "local-v/package.json",
+        r#"{ "name": "local-v", "version": "v1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let v_out = lpm_with_registry(&v_project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install v-prefixed file parent");
+    assert!(
+        v_out.status.success(),
+        "install must succeed:\n{}",
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+    let local_v = std::fs::canonicalize(v_project.path().join("node_modules/local-v"))
+        .expect("canonicalize local-v");
+    assert!(
+        !local_v.parent().unwrap().join("child").exists(),
+        "v-prefixed parent must not have child@2.0.0 reattached"
+    );
+}
+
+#[tokio::test]
+async fn finalize_isolates_two_injected_members_and_accepts_valid_file_parent_and_unmatched_peer_removal()
+ {
+    let mock = MockRegistry::start().await;
+    publish_versions(&mock, "anchor", &[("1.0.0", serde_json::json!({}))]).await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    // 1. Two injected members: member-a requests old=npm:child@^1, member-b requests child@^2.
+    //    Adding anchor@1 must reject stale member-b -> child@2.0.0.
+    let two_ws = TempProject::empty(
+        r#"{
+            "name": "two-injected-members",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "member-a": "workspace:*",
+                "member-b": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-a": { "injected": true },
+                "member-b": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    two_ws.write_file(
+        "packages/member-a/package.json",
+        r#"{ "name": "member-a", "version": "1.0.0", "dependencies": { "old": "npm:child@^1.0.0" } }"#,
+    );
+    two_ws.write_file(
+        "packages/member-b/package.json",
+        r#"{ "name": "member-b", "version": "1.0.0", "dependencies": { "child": "^2.0.0" } }"#,
+    );
+    let two_ws_out = lpm_with_registry(&two_ws, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "-w",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor -w with two injected members");
+    let two_ws_stderr = String::from_utf8_lossy(&two_ws_out.stderr);
+    assert!(
+        !two_ws_out.status.success() && two_ws_stderr.contains("finalized override"),
+        "member-a hit must not mask stale member-b -> child@2.0.0:\n{two_ws_stderr}"
+    );
+
+    // 2. Valid file: parent override `{ child@1: "2.0.0", child: "$anchor" }` must survive finalize.
+    let file_valid = TempProject::empty(
+        r#"{
+            "name": "file-parent-finalize-valid",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-a": "file:./local-a"
+            },
+            "lpm": {
+                "overrides": {
+                    "child@1": "2.0.0",
+                    "child": "$anchor"
+                }
+            }
+        }"#,
+    );
+    file_valid.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    let file_valid_out = lpm_with_registry(&file_valid, &mock.url())
+        .args([
+            "install",
+            "anchor",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install anchor with valid file parent override");
+    assert!(
+        file_valid_out.status.success(),
+        "valid file: parent override must survive anchor finalize:\n{}",
+        String::from_utf8_lossy(&file_valid_out.stderr)
+    );
+
+    // 3. Nonmatching ranged removal alongside keep override must not split peer co-consumer.
+    let peer_nonmatch = TempProject::empty(
+        r#"{
+            "name": "peer-nonmatching-removal",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-dep": "file:./local-dep",
+                "local-peer": "file:./local-peer"
+            },
+            "lpm": {
+                "overrides": {
+                    "local-dep>child@9": "-",
+                    "local-dep>child": "1.0.0"
+                }
+            }
+        }"#,
+    );
+    peer_nonmatch.write_file(
+        "local-dep/package.json",
+        r#"{ "name": "local-dep", "version": "1.0.0", "dependencies": { "child": "*" } }"#,
+    );
+    peer_nonmatch.write_file(
+        "local-peer/package.json",
+        r#"{ "name": "local-peer", "version": "1.0.0", "peerDependencies": { "child": "*" } }"#,
+    );
+    let peer_out = lpm_with_registry(&peer_nonmatch, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install peer with nonmatching ranged removal");
+    assert!(
+        peer_out.status.success(),
+        "nonmatching ranged removal alongside keep rule must not trigger ambiguous peer split:\n{}",
+        String::from_utf8_lossy(&peer_out.stderr)
+    );
+}

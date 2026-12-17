@@ -281,6 +281,7 @@ pub(super) fn process_edge_with_preferred(
                             Some(parent_name.as_str()),
                             pver.as_ref(),
                         ) && !parent_entry.target.is_remove()
+                            && parent_entry.target.semantically_eq(&entry.target)
                             && let Some(parent_hit) = OverrideHit::changed_selection(
                                 parent_entry,
                                 canonical.as_ref().to_owned(),

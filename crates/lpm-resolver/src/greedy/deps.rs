@@ -75,7 +75,8 @@ pub(super) fn enqueue_child_deps(
                             child_name.into_owned(),
                             None,
                             Some(&parent_name),
-                        );
+                        )
+                        .with_parent_version(Some(version));
                         state.overrides.record_hit(hit);
                         continue;
                     }
@@ -134,7 +135,8 @@ pub(super) fn enqueue_child_deps(
                     {
                         if entry.target.is_remove() {
                             let hit =
-                                OverrideHit::removed(&entry, child_name, None, Some(&parent_name));
+                                OverrideHit::removed(&entry, child_name, None, Some(&parent_name))
+                                    .with_parent_version(Some(version));
                             state.overrides.record_hit(hit);
                             continue;
                         }
@@ -307,7 +309,8 @@ pub(super) fn enqueue_child_deps(
                             peer_canonical_name.into_owned(),
                             None,
                             Some(&parent_name),
-                        );
+                        )
+                        .with_parent_version(Some(version));
                         state.overrides.record_hit(hit);
                         state.removed_peers.insert((
                             lpm_common::ResolutionNodeId::new(parent_id),

@@ -366,8 +366,8 @@ pub struct OverrideHit {
     pub from_version: Option<String>,
     /// What the resolver picked AFTER applying the override.
     pub to_version: String,
-    /// For path selectors, the immediate parent through which the
-    /// override applied (e.g. `"baz"`). `None` for `Name` / `NameRange`.
+    /// Immediate parent package through which the override applied (e.g. `"baz"`),
+    /// or `None` for root-level edges.
     pub via_parent: Option<String>,
     /// Exact resolved versions of `via_parent` for which this hit fired during
     /// the current resolution (in-memory only; omitted from serialized JSON).
@@ -904,8 +904,8 @@ impl OverrideSet {
     /// Record an applied override. Called from `choose_version` after
     /// the resolver changed the selected version. Unchanged selections are
     /// omitted because reporting them as applied work is misleading.
-    /// Idempotent on (raw_key, source, package, from_version, to_version,
-    /// via_parent).
+    /// Deduplicated on `(raw_key, source, package, from_version, to_version,
+    /// via_parent)`, merging `via_parent_versions` into the existing hit.
     pub fn record_hit(&self, hit: OverrideHit) {
         if hit.from_version.as_deref() == Some(hit.to_version.as_str()) {
             return;

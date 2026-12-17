@@ -4974,13 +4974,8 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                     match spec.role {
                         SourceDepRole::Dependency => {
                             let parent_ver = lpm_resolver::NpmVersion::parse(&p.version).ok();
-                            let removed_for_this_parent = applied_overrides.iter().any(|hit| {
-                                hit.package == lookup_name
-                                    && hit.to_version == "-"
-                                    && hit.via_parent.as_deref() == Some(p.name.as_str())
-                                    && (hit.via_parent_versions.is_empty()
-                                        || hit.via_parent_versions.iter().any(|v| v == &p.version))
-                            }) || overrides.is_some_and(|set| {
+                            let parent_ver_norm = parent_ver.as_ref().map(ToString::to_string);
+                            let unconditionally_removed = overrides.is_some_and(|set| {
                                 set.find_unconditional_removal(
                                     lookup_name,
                                     Some(&p.name),
@@ -4988,7 +4983,7 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                 )
                                 .is_some()
                             });
-                            if removed_for_this_parent {
+                            if unconditionally_removed {
                                 continue;
                             }
                             let root_selection = select_local_source_registry_root(
@@ -4998,6 +4993,15 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                 &p.name,
                                 &p.version,
                             )?;
+                            let removed_for_this_parent = applied_overrides.iter().any(|hit| {
+                                hit.package == lookup_name
+                                    && hit.to_version == "-"
+                                    && hit.via_parent.as_deref() == Some(p.name.as_str())
+                                    && (hit.via_parent_versions.is_empty()
+                                        || parent_ver_norm.as_deref().is_some_and(|norm| {
+                                            hit.via_parent_versions.iter().any(|v| v == norm)
+                                        }))
+                            });
                             let removed_unscoped = applied_overrides.iter().any(|hit| {
                                 hit.package == lookup_name
                                     && hit.to_version == "-"
@@ -5015,7 +5019,10 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                 .as_ref()
                                 .map(|(version, _)| version)
                                 .or_else(|| {
-                                    if spec.registry_root.is_some() || removed_unscoped {
+                                    if spec.registry_root.is_some()
+                                        || removed_for_this_parent
+                                        || removed_unscoped
+                                    {
                                         None
                                     } else {
                                         name_to_version.get(lookup_name)

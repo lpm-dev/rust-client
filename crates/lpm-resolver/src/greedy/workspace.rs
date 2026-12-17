@@ -1764,7 +1764,7 @@ fn apply_projected_peer_override(
         &forced,
         Some(&parent),
     ) {
-        overrides.record_hit(hit);
+        overrides.record_hit(hit.with_parent_version(Some(&consumer.version)));
     }
     Ok(Some((forced_range, true)))
 }
