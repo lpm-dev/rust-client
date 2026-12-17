@@ -938,6 +938,20 @@ impl OnlineLockfileWritePhaseResult {
     }
 }
 
+pub(super) fn build_fresh_resolved_lockfile(
+    input: &OnlineLockfileWritePhaseInput<'_>,
+) -> Result<lpm_lockfile::Lockfile, LpmError> {
+    fresh_resolved_lockfile(input)
+}
+
+pub(super) fn persist_lockfile_without_linking(
+    lockfile: &lpm_lockfile::Lockfile,
+    lockfile_path: &Path,
+) -> Result<(), LpmError> {
+    let _ = write_lockfile_and_measure(lockfile, lockfile_path, "write")?;
+    Ok(())
+}
+
 pub(super) fn run_online_lockfile_write_phase(
     input: OnlineLockfileWritePhaseInput<'_>,
 ) -> Result<OnlineLockfileWritePhaseResult, LpmError> {

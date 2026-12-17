@@ -50,6 +50,8 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     /// require, rather than downloading while it runs.
     pub(in crate::commands::install) tarball_prefetch_held: bool,
     pub(in crate::commands::install) force: bool,
+    pub(in crate::commands::install) bypass_lockfile_reuse: bool,
+    pub(in crate::commands::install) skip_tarball_prefetch: bool,
     pub(in crate::commands::install) offline: bool,
     pub(in crate::commands::install) omit_policy: InstallOmitPolicy,
     pub(in crate::commands::install) root_optional_dependency_names: &'a HashSet<String>,
@@ -165,6 +167,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         locked_integrities,
         tarball_prefetch_held,
         force,
+        bypass_lockfile_reuse,
+        skip_tarball_prefetch,
         offline,
         omit_policy,
         root_optional_dependency_names,
@@ -345,6 +349,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 let mut constrained_deps = root_versions::constrain(project_dir, deps)?;
                 let speculation_enabled = !(resolve_ahead
                     || force
+                    || skip_tarball_prefetch
                     || omit_policy.optional
                     || npm_firewall_mode.disables_tarball_prefetch()
                     || tarball_prefetch_held
@@ -374,12 +379,13 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     "greedy-fusion"
                 };
 
-                let incremental_attempt = if fusion_enabled_local {
-                    let fetch_overlap_allowed_local = fetch_overlap_enabled(
-                        fusion_enabled_local,
-                        force,
-                        omit_policy.dev || omit_policy.optional,
-                    );
+                let incremental_attempt = if fusion_enabled_local && !bypass_lockfile_reuse {
+                    let fetch_overlap_allowed_local = !skip_tarball_prefetch
+                        && fetch_overlap_enabled(
+                            fusion_enabled_local,
+                            force,
+                            omit_policy.dev || omit_policy.optional,
+                        );
                     let preflight_disables_tarball_prefetch = npm_firewall_mode
                         .disables_tarball_prefetch()
                         || tarball_prefetch_held
@@ -433,11 +439,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
 
                 match incremental_attempt {
                     Some(super::incremental::IncrementalResolutionAttempt::Hit(outcome)) => {
-                        let fetch_overlap_allowed_local = fetch_overlap_enabled(
-                            fusion_enabled_local,
-                            force,
-                            omit_policy.dev || omit_policy.optional,
-                        );
+                        let fetch_overlap_allowed_local = !skip_tarball_prefetch
+                            && fetch_overlap_enabled(
+                                fusion_enabled_local,
+                                force,
+                                omit_policy.dev || omit_policy.optional,
+                            );
                         if fetch_overlap_allowed_local
                             && (npm_firewall_mode.disables_tarball_prefetch()
                                 || tarball_prefetch_held
@@ -821,11 +828,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             u128,
                             Option<Arc<workspace_resolution::UnionMetadataRelease>>,
                         ) = if fusion_enabled_local {
-                            let fetch_overlap_allowed_local = fetch_overlap_enabled(
-                                fusion_enabled_local,
-                                force,
-                                omit_policy.dev || omit_policy.optional,
-                            );
+                            let fetch_overlap_allowed_local = !skip_tarball_prefetch
+                                && fetch_overlap_enabled(
+                                    fusion_enabled_local,
+                                    force,
+                                    omit_policy.dev || omit_policy.optional,
+                                );
                             let preflight_disables_tarball_prefetch = npm_firewall_mode
                                 .disables_tarball_prefetch()
                                 || tarball_prefetch_held;

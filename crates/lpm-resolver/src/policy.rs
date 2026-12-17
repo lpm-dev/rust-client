@@ -243,6 +243,11 @@ pub const MAX_RELEASE_AGE_CACHE_WINDOW: Duration = Duration::from_secs(24 * 60 *
 /// releases the cutoff is compared with.
 const RELEASE_AGE_CACHE_CLOCK_MARGIN: Duration = Duration::from_secs(5 * 60);
 
+/// Ordered version preferences per package (for example locked versions sorted
+/// descending with exact-pinned patched versions prioritized) used by
+/// lockfile-guided deduplication.
+pub type PreferredVersionMap = HashMap<CanonicalKey, Vec<NpmVersion>>;
+
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
@@ -263,6 +268,7 @@ pub struct ResolverPolicy {
     /// Whether [`Self::cached_metadata_window`] may grant a window.
     cached_metadata_reuse: bool,
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
+    preferred_versions: Option<Arc<PreferredVersionMap>>,
 }
 
 impl Default for ResolverPolicy {
@@ -281,6 +287,7 @@ impl Default for ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
         }
     }
 }
@@ -310,8 +317,27 @@ impl ResolverPolicy {
             "direct"
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
+        let preferred_versions_key = self
+            .preferred_versions
+            .as_deref()
+            .map(|map| {
+                let mut entries: Vec<String> = map
+                    .iter()
+                    .map(|(canonical, versions)| {
+                        let joined = versions
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("{canonical}={joined}")
+                    })
+                    .collect();
+                entries.sort();
+                entries.join(";")
+            })
+            .unwrap_or_default();
         format!(
-            "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}",
+            "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}",
             self.minimum_release_age_secs,
             self.cutoff_unix,
             self.trust_policy,
@@ -322,6 +348,7 @@ impl ResolverPolicy {
             self.trust_policy_ignore_after_cutoff_unix,
             self.block_exotic_subdeps,
             package_extensions_key,
+            preferred_versions_key,
         )
     }
 
@@ -447,6 +474,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
         }
     }
 
@@ -509,6 +537,24 @@ impl ResolverPolicy {
             .and_then(crate::package_extensions::PackageExtensionSet::fingerprint)
     }
 
+    #[must_use]
+    pub fn with_preferred_versions(mut self, versions: Arc<PreferredVersionMap>) -> Self {
+        self.preferred_versions = (!versions.is_empty()).then_some(versions);
+        self
+    }
+
+    #[inline]
+    pub fn has_preferred_versions(&self) -> bool {
+        self.preferred_versions.is_some()
+    }
+
+    #[inline]
+    pub fn preferred_versions_for(&self, package: &CanonicalKey) -> Option<&[NpmVersion]> {
+        self.preferred_versions
+            .as_deref()
+            .and_then(|map| map.get(package).map(Vec::as_slice))
+    }
+
     #[cfg(test)]
     pub fn with_cutoff_unix(
         minimum_release_age_secs: u64,
@@ -529,6 +575,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
         }
     }
 
@@ -553,6 +600,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
         }
     }
 
@@ -577,6 +625,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
         }
     }
 

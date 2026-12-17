@@ -3739,7 +3739,8 @@ pub(super) async fn resolve_fused_pass(
     crate::profile::reset_all();
     lpm_registry::timing::reset();
     let trace_metadata_fetches = lpm_registry::timing::metadata_fetch_detail_enabled();
-    let range_aware_worker_batch = worker_range_aware_batch_enabled();
+    let range_aware_worker_batch =
+        worker_range_aware_batch_enabled() && !policy.has_preferred_versions();
 
     let mut state = ResolveState::new_with_root_dependencies_and_policy(
         root_dependencies,
@@ -4077,8 +4078,14 @@ pub(super) async fn resolve_fused_pass(
                     && state
                         .overrides
                         .may_match_package(&edge.canonical.to_string());
+                let preferred_locked_edge = edge.range.dist_tag().is_none()
+                    && policy.preferred_versions_for(&edge.canonical).is_some();
                 let override_needs_history = !info_arc.versions_complete && overrides_match;
+                let preferred_locked_needs_history = !info_arc.versions_complete
+                    && preferred_locked_edge
+                    && edge.range.exact_version().is_none();
                 let preferred_covers_range = !overrides_match
+                    && !preferred_locked_edge
                     && exact_metadata_fast_path_eligible(
                         &client,
                         &route_table,
@@ -4088,6 +4095,7 @@ pub(super) async fn resolve_fused_pass(
                     && info_arc.preferred_latest_satisfies(&edge.range);
                 if (info_arc.needs_metadata_for_range(&edge.range) && !preferred_covers_range)
                     || override_needs_history
+                    || preferred_locked_needs_history
                 {
                     let canonical = edge.canonical.clone();
                     let exact_version = edge
@@ -4325,8 +4333,11 @@ pub(super) async fn resolve_fused_pass(
                     counted_metadata_edge_misses.insert(request.clone());
                 }
             }
+            let preferred_locked_edge = edge.range.dist_tag().is_none()
+                && policy.preferred_versions_for(&canonical).is_some();
             let preferred_range = (exact_version.is_none()
                 && !overrides_match
+                && !preferred_locked_edge
                 && exact_metadata_fast_path_eligible(&client, &route_table, &canonical, &policy)
                 && edge.range.dist_tag().is_none_or(|tag| tag == "latest"))
             .then(|| edge.range.clone());

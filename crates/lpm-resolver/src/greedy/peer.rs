@@ -122,7 +122,7 @@ fn find_version_satisfying_all(
     policy: &ResolverPolicy,
     accept: &dyn Fn(&NpmVersion) -> bool,
 ) -> Option<NpmVersion> {
-    for v in peer_versions_by_npm_preference(info, reqs) {
+    for v in peer_versions_by_policy_preference(canonical, info, reqs, policy) {
         // Every requirement's range must accept this version.
         if !reqs
             .iter()
@@ -209,7 +209,7 @@ fn find_version_satisfying_most<'a>(
 
     let has_platform = info.has_platform_metadata();
     let mut best: Option<(&NpmVersion, usize)> = None;
-    for v in peer_versions_by_npm_preference(info, reqs) {
+    for v in peer_versions_by_policy_preference(canonical, info, reqs, policy) {
         let platform_ok = !has_platform || info.platform_is_compatible_for(v).unwrap_or(true);
         if !platform_ok || !version_allowed_by_policy(canonical, info, v, policy) {
             continue;
@@ -237,19 +237,30 @@ fn find_version_satisfying_most<'a>(
     Some((chosen.clone(), misses))
 }
 
-fn peer_versions_by_npm_preference<'a>(
+fn peer_versions_by_policy_preference<'a>(
+    canonical: &CanonicalKey,
     info: &'a CachedPackageInfo,
     reqs: &'a [&PeerRequirement],
+    policy: &'a ResolverPolicy,
 ) -> impl Iterator<Item = &'a NpmVersion> {
+    let preferred_locked = policy.preferred_versions_for(canonical);
     let preferred_latest = info.latest_version.as_ref().filter(|latest| {
         reqs.iter()
             .any(|requirement| info.range_satisfies(&requirement.range, latest))
     });
-    preferred_latest.into_iter().chain(
-        info.versions
-            .iter()
-            .filter(move |version| preferred_latest != Some(*version)),
-    )
+    preferred_locked
+        .into_iter()
+        .flatten()
+        .filter(move |version| info.contains_version(version))
+        .chain(
+            preferred_latest
+                .into_iter()
+                .filter(move |latest| !preferred_locked.is_some_and(|list| list.contains(*latest)))
+                .chain(info.versions.iter().filter(move |version| {
+                    preferred_latest != Some(*version)
+                        && !preferred_locked.is_some_and(|list| list.contains(*version))
+                })),
+        )
 }
 
 fn newest_existing_version_for_requirement(

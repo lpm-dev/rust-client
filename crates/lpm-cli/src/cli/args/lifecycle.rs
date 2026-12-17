@@ -1249,3 +1249,40 @@ pub(crate) struct MigrateArgs {
     #[arg(long, short = 'y')]
     pub(crate) yes: bool,
 }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum DedupeStrategyCli {
+    #[default]
+    Locked,
+    Highest,
+}
+
+#[derive(Args)]
+pub(crate) struct DedupeArgs {
+    /// Exit non-zero if deduplication would change lpm.lock without modifying any files.
+    #[arg(long, conflicts_with = "lockfile_only")]
+    pub(crate) check: bool,
+
+    /// Compute and report deduplication changes without writing lpm.lock or node_modules.
+    #[arg(long, conflicts_with = "lockfile_only")]
+    pub(crate) dry_run: bool,
+
+    /// Write the deduplicated lpm.lock without updating node_modules.
+    #[arg(long, conflicts_with_all = ["check", "dry_run"])]
+    pub(crate) lockfile_only: bool,
+
+    /// Deduplication strategy: `locked` (default, collapses duplicates among currently
+    /// locked versions without bumping unrelated packages) or `highest` (fresh re-resolution
+    /// picking highest satisfying versions).
+    #[arg(long, value_enum, default_value_t = DedupeStrategyCli::Locked)]
+    pub(crate) strategy: DedupeStrategyCli,
+
+    /// Prefer cached registry metadata within the 24-hour staleness cap before
+    /// revalidating over the network.
+    #[arg(long, conflicts_with = "no_prefer_offline")]
+    pub(crate) prefer_offline: bool,
+
+    /// Disable `prefer-offline` for this command even if enabled in env or config.
+    #[arg(long, conflicts_with = "prefer_offline")]
+    pub(crate) no_prefer_offline: bool,
+}

@@ -80,6 +80,7 @@ impl MemberClosureOptions<'_> {
             workspace_concurrency: None,
             firewall_bypass_report: None,
             skip_root_lifecycle: self.skip_root_lifecycle,
+            dedupe_options: None,
         }
     }
 }

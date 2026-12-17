@@ -549,6 +549,89 @@ fn find_best_version_release_age_exclude_allows_latest_for_canonical_package() {
     );
 }
 
+#[test]
+fn find_best_version_preferred_versions_pins_locked_and_collapses_compatible_duplicates() {
+    let mut info = mk_info(&["4.17.22", "4.17.21", "4.17.20"], &[]);
+    info.latest_version = Some(NpmVersion::parse("4.17.22").unwrap());
+    let canonical = CanonicalKey::npm("lodash");
+
+    let mut preferred = crate::PreferredVersionMap::new();
+    preferred.insert(
+        canonical.clone(),
+        vec![
+            NpmVersion::parse("4.17.21").unwrap(),
+            NpmVersion::parse("4.17.20").unwrap(),
+        ],
+    );
+    let policy = ResolverPolicy::default().with_preferred_versions(Arc::new(preferred));
+
+    assert_eq!(
+        picked(find_best_version_with_policy(
+            &canonical,
+            &info,
+            &NpmRange::parse("^4.17.0").unwrap(),
+            &policy,
+        ))
+        .to_string(),
+        "4.17.21",
+        "compatible duplicates should collapse to highest locked version without jumping to 4.17.22"
+    );
+    assert_eq!(
+        picked(find_best_version_with_policy(
+            &canonical,
+            &info,
+            &NpmRange::parse("4.17.20").unwrap(),
+            &policy,
+        ))
+        .to_string(),
+        "4.17.20",
+        "exact pin incompatible with 4.17.21 should select locked 4.17.20"
+    );
+    assert_eq!(
+        picked(find_best_version_with_policy(
+            &canonical,
+            &info,
+            &NpmRange::parse("^4.17.22").unwrap(),
+            &policy,
+        ))
+        .to_string(),
+        "4.17.22",
+        "range unsatisfied by locked versions should fall back to registry versions"
+    );
+}
+
+#[test]
+fn find_best_version_preferred_versions_still_enforces_release_age_policy() {
+    let mut info = mk_info(&["1.2.0", "1.1.0", "1.0.0"], &[]);
+    set_published_at(&mut info, "1.2.0", "2025-01-03T00:00:00.000Z");
+    set_published_at(&mut info, "1.1.0", "2025-01-01T00:00:00.000Z");
+    set_published_at(&mut info, "1.0.0", "2024-06-01T00:00:00.000Z");
+    let canonical = CanonicalKey::npm("aged-dedupe");
+
+    let mut preferred = crate::PreferredVersionMap::new();
+    preferred.insert(
+        canonical.clone(),
+        vec![
+            NpmVersion::parse("1.2.0").unwrap(),
+            NpmVersion::parse("1.0.0").unwrap(),
+        ],
+    );
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, 1_735_776_000, Default::default())
+        .with_preferred_versions(Arc::new(preferred));
+
+    assert_eq!(
+        picked(find_best_version_with_policy(
+            &canonical,
+            &info,
+            &NpmRange::parse("^1.0.0").unwrap(),
+            &policy,
+        ))
+        .to_string(),
+        "1.0.0",
+        "blocked preferred version 1.2.0 should fall through to eligible preferred version 1.0.0"
+    );
+}
+
 struct CountingTreeProvider {
     manifests: AHashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     cached: Mutex<AHashSet<CanonicalKey>>,

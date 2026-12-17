@@ -89,6 +89,7 @@ pub(crate) struct RecursiveInstallOptions {
     /// `postinstall`, `prepare`, `pnpm:devPreinstall`). Used by automatic
     /// `verifyDepsBeforeRun` installs so member hooks do not run silently.
     pub(crate) skip_root_lifecycle: bool,
+    pub(crate) dedupe_options: Option<super::DedupeInstallOptions>,
 }
 
 #[cfg(test)]
@@ -122,6 +123,7 @@ pub(super) fn test_options() -> RecursiveInstallOptions {
         workspace_concurrency: None,
         firewall_bypass_report: None,
         skip_root_lifecycle: false,
+        dedupe_options: None,
     }
 }
 
@@ -462,20 +464,36 @@ async fn run_selected_workspace_install(
 
         let replay_check_started = Instant::now();
         let targets_need_materialization = workspace_targets_need_materialization(&targets);
-        let lockfile_replay_ready = crate::workspace_discovery_cache::with_discovery(
-            Arc::clone(&workspace),
-            Arc::clone(&workspace_freshness_cache),
-            || {
-                workspace_targets_are_lockfile_replay_ready(
-                    client,
-                    &workspace,
-                    &targets,
-                    &options,
-                    &workspace_lockfile_coordinator,
-                    root_provider_fingerprint.as_deref(),
-                )
-            },
-        );
+        let dedupe_bypasses_lockfile = options
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.bypass_lockfile_reuse);
+        let dedupe_skip_workspace_mutation = options
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.output_mode != super::InstallOutputMode::Full);
+        let dedupe_capture_only = options
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.output_mode == super::InstallOutputMode::CaptureOnly);
+        let lockfile_replay_ready = if dedupe_bypasses_lockfile || dedupe_skip_workspace_mutation {
+            false
+        } else {
+            crate::workspace_discovery_cache::with_discovery(
+                Arc::clone(&workspace),
+                Arc::clone(&workspace_freshness_cache),
+                || {
+                    workspace_targets_are_lockfile_replay_ready(
+                        client,
+                        &workspace,
+                        &targets,
+                        &options,
+                        &workspace_lockfile_coordinator,
+                        root_provider_fingerprint.as_deref(),
+                    )
+                },
+            )
+        };
         let replay_check_ms = duration_ms(replay_check_started.elapsed());
         let unshared_local_source_roots = scripted_local_source_provider_roots(&targets);
         let explicit_concurrency =
@@ -1070,23 +1088,47 @@ async fn run_selected_workspace_install(
             .iter()
             .map(|outcome| outcome.importer.clone())
             .collect::<Vec<_>>();
-        let lockfile_committed = if frozen_commit_validated || !commits_lockfile {
-            false
-        } else {
-            match workspace_lockfile_coordinator.commit(&required_importers) {
-                Ok(committed) => committed,
-                Err(error) => {
-                    return Err(rollback_workspace_project_state(
-                        &workspace_project_state_coordinator,
-                        error,
-                    ));
+        let (lockfile_committed, captured_workspace_lockfile) =
+            if frozen_commit_validated || !commits_lockfile {
+                (false, None)
+            } else {
+                match workspace_lockfile_coordinator
+                    .commit_with_capture(&required_importers, !dedupe_capture_only)
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        return Err(rollback_workspace_project_state(
+                            &workspace_project_state_coordinator,
+                            error,
+                        ));
+                    }
                 }
-            }
-        };
+            };
+        if let Some(slot) = options
+            .dedupe_options
+            .as_ref()
+            .and_then(|opts| opts.captured_lockfile.as_ref())
+            && let Some(lockfile) = captured_workspace_lockfile
+        {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lockfile);
+        }
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         workspace_project_state_coordinator.commit();
-        if lockfile_committed && !workspace_frozen {
+        if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
             workspace_lockfile::remove_member_lockfiles(&legacy_importers);
+        }
+        if dedupe_skip_workspace_mutation {
+            if !dedupe_capture_only {
+                sync_noop::remove_workspace_sync_noop_state(&workspace_root);
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                client.flush_pending_cache_writes(),
+            )
+            .await;
+            return Ok(completion);
         }
         // The members the targets reached through packages in their graphs
         // get their own installs before the run reports, so a failure among
@@ -1482,7 +1524,12 @@ async fn run_workspace_target_install(
         firewall_bypass_root: None,
         firewall_bypass_report: options.firewall_bypass_report.clone(),
         manifest_finalizer: None,
-        skip_root_lifecycle: options.skip_root_lifecycle,
+        skip_root_lifecycle: options.skip_root_lifecycle
+            || options
+                .dedupe_options
+                .as_ref()
+                .is_some_and(|opts| opts.output_mode != super::InstallOutputMode::Full),
+        dedupe_options: options.dedupe_options.clone(),
     });
     let install = super::boxed_future(|| {
         assert_send(super::defer_dependency_skills(

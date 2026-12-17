@@ -934,6 +934,15 @@ impl WorkspaceLockfileCoordinator {
     }
 
     pub(super) fn commit(&self, required_importers: &[String]) -> Result<bool, LpmError> {
+        self.commit_with_capture(required_importers, true)
+            .map(|(committed, _)| committed)
+    }
+
+    pub(super) fn commit_with_capture(
+        &self,
+        required_importers: &[String],
+        write_to_disk: bool,
+    ) -> Result<(bool, Option<lpm_lockfile::Lockfile>), LpmError> {
         let staged = self
             .staged
             .lock()
@@ -948,7 +957,7 @@ impl WorkspaceLockfileCoordinator {
                 &staged,
                 &non_persisting_importers,
             )?;
-            return Ok(false);
+            return Ok((false, None));
         }
         // Read at commit, once this install's libc answers are in.
         let relabel = self.existing.as_ref().is_some_and(|existing| {
@@ -970,7 +979,7 @@ impl WorkspaceLockfileCoordinator {
                     || non_persisting_importers.contains(importer)
             })
         {
-            return Ok(true);
+            return Ok((true, Some(existing.as_lockfile().clone())));
         }
         for importer in staged.keys() {
             if !self.valid_importers.contains(importer) {
@@ -1027,14 +1036,16 @@ impl WorkspaceLockfileCoordinator {
                 .all(|importer| self.valid_importers.contains(importer))
             && staged_projections_unchanged(existing, &staged)
         {
-            let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
-            lpm_lockfile::remove_obsolete_binary_lockfile(&path).map_err(lockfile_error)?;
-            *self
-                .committed_sync_noop_flags
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(lockfile_sync_noop_flags(existing.as_lockfile()));
-            return Ok(true);
+            if write_to_disk {
+                let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
+                lpm_lockfile::remove_obsolete_binary_lockfile(&path).map_err(lockfile_error)?;
+                *self
+                    .committed_sync_noop_flags
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(lockfile_sync_noop_flags(existing.as_lockfile()));
+            }
+            return Ok((true, Some(existing.as_lockfile().clone())));
         }
 
         let union = if let Some(existing) = &self.existing
@@ -1076,7 +1087,7 @@ impl WorkspaceLockfileCoordinator {
                 projections.insert(importer.clone(), lockfile.as_ref().clone());
             }
             if projections.is_empty() {
-                return Ok(false);
+                return Ok((false, None));
             }
             let resolver = projections
                 .values()
@@ -1096,6 +1107,9 @@ impl WorkspaceLockfileCoordinator {
         drop_unrecordable_tarball_hints(&mut union).map_err(lockfile_error)?;
         let flags = lockfile_sync_noop_flags(&union);
         let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
+        if !write_to_disk {
+            return Ok((true, Some(union)));
+        }
         if !self.migration_pending
             && self
                 .existing
@@ -1107,14 +1121,14 @@ impl WorkspaceLockfileCoordinator {
                 .committed_sync_noop_flags
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
-            return Ok(true);
+            return Ok((true, Some(union)));
         }
         union.write_all(&path).map_err(lockfile_error)?;
         *self
             .committed_sync_noop_flags
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
-        Ok(true)
+        Ok((true, Some(union)))
     }
 }
 

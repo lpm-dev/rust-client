@@ -1942,22 +1942,34 @@ fn select_union_peer_candidate<'a>(
         }
         Ok(None)
     };
+    let preferred_locked = policy.preferred_versions_for(&canonical_key);
     let preferred_latest = info.latest_version.as_ref().filter(|latest| {
         requirements
             .iter()
             .any(|requirement| info.range_satisfies(&requirement.2, latest))
     });
     let registry_versions = || {
-        preferred_latest.into_iter().chain(
-            info.versions
-                .iter()
-                .filter(move |candidate| preferred_latest != Some(*candidate)),
-        )
+        preferred_locked
+            .into_iter()
+            .flatten()
+            .filter(move |candidate| info.contains_version(candidate))
+            .chain(
+                preferred_latest
+                    .into_iter()
+                    .filter(move |latest| {
+                        !preferred_locked.is_some_and(|list| list.contains(*latest))
+                    })
+                    .chain(info.versions.iter().filter(move |candidate| {
+                        preferred_latest != Some(*candidate)
+                            && !preferred_locked.is_some_and(|list| list.contains(*candidate))
+                    })),
+            )
     };
     // Versions known from partial metadata can be chosen only where nothing
     // the history holds could rank above them or change what's allowed.
     let known_versions_settle = !partial
-        || (!policy.trust_policy_applies_to_package(&canonical_key)
+        || (preferred_locked.is_none()
+            && !policy.trust_policy_applies_to_package(&canonical_key)
             && !policy.release_age_applies_to_package(&canonical_key)
             && (overrides.is_empty() || !overrides.may_match_package(canonical)));
     let selected = |version: &crate::NpmVersion| UnionPeerCandidate::Selected {

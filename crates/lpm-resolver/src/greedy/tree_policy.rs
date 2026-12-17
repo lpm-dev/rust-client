@@ -114,7 +114,8 @@ where
 {
     Box::pin(async move {
         let mut saw_candidate = false;
-        for version in super::version::versions_by_npm_preference(info, range) {
+        for version in super::version::versions_by_policy_preference(canonical, info, range, policy)
+        {
             saw_candidate = true;
             if !candidate_allowed(canonical, info, version, policy) {
                 continue;
