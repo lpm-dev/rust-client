@@ -1096,19 +1096,18 @@ test(
 
 test("macOS release signing and install channels verify signed bundle version metadata", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-  const releaseWorkflow = fs.readFileSync(
-    path.join(repoRoot, ".github/workflows/release.yml"),
-    "utf8",
-  );
-  const ciWorkflow = fs.readFileSync(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8");
-  const smokeInstall = fs.readFileSync(
-    path.join(repoRoot, "npm/release/smoke-install.mjs"),
-    "utf8",
-  );
-  const localBuild = fs.readFileSync(
-    path.join(repoRoot, "scripts/build-signed-macos.sh"),
-    "utf8",
-  );
+  const releaseWorkflow = fs
+    .readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8")
+    .replaceAll("\r\n", "\n");
+  const ciWorkflow = fs
+    .readFileSync(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8")
+    .replaceAll("\r\n", "\n");
+  const smokeInstall = fs
+    .readFileSync(path.join(repoRoot, "npm/release/smoke-install.mjs"), "utf8")
+    .replaceAll("\r\n", "\n");
+  const localBuild = fs
+    .readFileSync(path.join(repoRoot, "scripts/build-signed-macos.sh"), "utf8")
+    .replaceAll("\r\n", "\n");
 
   const signStart = releaseWorkflow.indexOf("- name: Sign app bundle (macOS)");
   const signEnd = releaseWorkflow.indexOf("- name: Archive signed macOS notarization inputs", signStart);
