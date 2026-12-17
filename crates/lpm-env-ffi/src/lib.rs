@@ -15,6 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 mod backup;
+mod brokered;
 mod characters;
 mod companion;
 mod files;

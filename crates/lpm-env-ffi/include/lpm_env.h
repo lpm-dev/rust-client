@@ -270,10 +270,11 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * names-only listing in the same scope (other projects' names are ignored),
  * overrides?: {bytes: bytes | null} when the overrides record was read, found or
  * not, protection?: {bytes: bytes | null} when the protection record was read,
- * found or not, accessDamage?: why access was found damaged, unfinished?: why a resume
- * found the interrupted step can never be finished, hasValues?: whether the
- * values item exists, which a caller that reads neither overrides nor
- * protection may leave out, as unknown}. Output {marker: "absent" |
+ * found or not, brokered?: {bytes: bytes | null} when the brokered mirror record
+ * was read, found or not, accessDamage?: why access was found damaged,
+ * unfinished?: why a resume found the interrupted step can never be finished,
+ * hasValues?: whether the values item exists, which a caller that reads neither
+ * overrides nor protection may leave out, as unknown}. Output {marker: "absent" |
  * "invalid" | "valid", state, restorePhase, needsResume, level: "ignore" |
  * "readOnly" | "refuse" (null unless valid), unsupported: {feature, version,
  * level} | null, features: [{name, version, ifUnsupported, kinds, state,
@@ -282,14 +283,16 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * reason?, repair:
  * {action: "discardProject" | "removeFeature" | "removeUnlisted", feature?} |
  * null}], repairs: [{action, feature?}], allows: {readExcludingOverrides,
- * readApplyingOverrides, write}, readsOverrides, readsProtection}. readsOverrides
- * says whether the client reads the overrides record, with the values' approval,
- * and assesses again with it: only when the record's contents decide part of the
- * assessment, inventory shows the record, hasValues is true, and neither
- * accessDamage nor unfinished is given. readsProtection says the same for the
- * protection record (which follows values), only when protected is active at a
- * supported schema version. A record given otherwise is ignored, so its
- * contents never count.
+ * readApplyingOverrides, write}, readsOverrides, readsProtection, readsBrokered}.
+ * readsOverrides says whether the client reads the overrides record, with the
+ * values' approval, and assesses again with it: only when the record's contents
+ * decide part of the assessment, inventory shows the record, hasValues is true,
+ * and neither accessDamage nor unfinished is given. readsProtection says the same
+ * for the protection record (which follows values), only when protected is active
+ * at a supported schema version. readsBrokered says the same for the brokered
+ * mirror record (open access), when protected is active at a supported schema
+ * version and inventory shows the brokered record. A record given otherwise is
+ * ignored, so its contents never count.
  * repairs lists what sets every damage right, each once in the order found: a
  * discardProject alone when any damage needs one, none for damaged access.
  * allows applies the operation matrix to the marker and to every damage listed,
@@ -342,6 +345,69 @@ LPMEnvResult lpm_env_companion_check_move(const uint8_t *input, size_t input_len
  * status: 0=passes, 2=companion.missing_marker or companion.missing_names,
  * 5=refused. */
 LPMEnvResult lpm_env_companion_check_transaction(const uint8_t *input, size_t input_length);
+/* Level-3 brokered credential engine helpers. Each function takes one UTF-8 JSON
+ * document of at most LPM_ENV_INPUT_LIMIT bytes; stored records travel as
+ * standard base64 strings. Nothing here reads or writes a store. Common status
+ * codes: 0=ok, 2=invalid input ({abiVersion, code: "brokered.invalid_input" |
+ * "brokered.invalid_account"}), 3=engine panic ("env.engine_panic"), 4=output
+ * budget exceeded ("env.output_budget"), 5=refused ({abiVersion, code:
+ * "brokered.<reason>", message}).
+ *
+ * Spell and parse broker-group Keychain accounts (bindings:<b64url>,
+ * credentials:<b64url>, protection:<b64url>, session-log).
+ * Input {spell?: [{role: "bindings" | "credentials" | "protection" |
+ * "sessionLog", vaultId?}], parse?: [name]}.
+ * Output {abiVersion, spelled: [name], parsed: [{role, vaultId?} | null]}. */
+LPMEnvResult lpm_env_brokered_accounts(const uint8_t *input, size_t input_length);
+/* Validate ProjectBindingsRecord bytes (PostgreSQL and HTTP binding kinds),
+ * derive canonical shared brokered mirror bytes, and optionally verify an
+ * existing mirror and all values-item invariants.
+ * Input {vaultId, bindings: bytes, existingMirror?: bytes, checkInvariants?:
+ * {valuesItemExists: bool, rawKeys?: {env: [key]}, overrideKeys?: {env: [key]},
+ * protection?: bytes, hasCloudSync?: bool}}.
+ * Output {abiVersion, hasExposedBindings: bool, invariantsChecked: bool,
+ * mirror: bytes}.
+ * Refusal codes: "brokered.invalid_bindings", "brokered.mirror_mismatch",
+ * "brokered.invalid_protection", "brokered.invalid_mirror",
+ * "brokered.values_item_missing", "brokered.raw_value_shadows_brokered_key",
+ * "brokered.override_shadows_brokered_key",
+ * "brokered.brokered_key_in_public_list", "brokered.invalid_brokered_key_name",
+ * "brokered.cloud_sync_incompatible_with_brokered". */
+LPMEnvResult lpm_env_brokered_validate_bindings(const uint8_t *input, size_t input_length);
+/* Validate ProjectCredentialsRecord bytes against ProjectBindingsRecord bytes
+ * (schema, project parity, missing/orphan bindings, HTTP control-char,
+ * whitespace, and admin-class key policy).
+ * Framed ("LPMF", version 1, same wire format as local history) so secret
+ * credential bytes never enter JSON or base64 in the caller:
+ *   Field 0 JSON: {vaultId, bindings: blobIndex, credentials: blobIndex}.
+ *   Blobs: raw ProjectBindingsRecord UTF-8 JSON bytes and canonical unescaped
+ *   ProjectCredentialsRecord UTF-8 JSON bytes (no `\` escapes).
+ * Output on status 0 is an "LPMF" frame with field 0 {abiVersion,
+ * credentialCount}; errors return UTF-8 JSON {abiVersion, code, message?}.
+ * Refusal codes: "brokered.invalid_bindings", "brokered.invalid_credentials". */
+LPMEnvResult lpm_env_brokered_validate_credentials(const uint8_t *input, size_t input_length);
+/* Validate and canonically encode a ProjectCredentialsRecord from raw secret
+ * blobs so Rust remains the single authoritative serializer (no `\` escapes).
+ * Framed ("LPMF", version 1):
+ *   Field 0 JSON: {vaultId, generation, bindings: blobIndex,
+ *     entries: [{bindingId, secret: blobIndex}]}.
+ *   Blobs: raw ProjectBindingsRecord bytes and each entry's raw secret bytes.
+ * Output on status 0 is an "LPMF" frame with field 0 {abiVersion,
+ * credentials: 1, credentialCount} and blob 1 holding canonical unescaped
+ * ProjectCredentialsRecord UTF-8 JSON bytes (wiped when lpm_env_release frees
+ * the result). Refusal codes: "brokered.invalid_bindings",
+ * "brokered.invalid_credentials". */
+LPMEnvResult lpm_env_brokered_encode_credentials(const uint8_t *input, size_t input_length);
+/* Plan crash-safe marker and brokered mirror transactions for enabling/updating
+ * or disabling Level-3 brokered credentials on one project.
+ * Input {action: "enable" | "disable", vaultId, marker: bytes, mirror?: bytes
+ * (required for enable, forbidden for disable), inventory?: [name] (disable
+ * only; malformed companion-namespace names fail with status 2)}.
+ * Output {abiVersion, transactions: [{writes: [{account, bytes}], deletes:
+ * [account]}]}.
+ * Refusal codes: "brokered.invalid_marker", "brokered.invalid_mirror",
+ * "brokered.plan_refused". */
+LPMEnvResult lpm_env_brokered_plan(const uint8_t *input, size_t input_length);
 /* Local history: an encrypted record, on this Mac, of how a project's values
  * changed, decided exactly as the CLI decides it. Nothing here reads or writes
  * a store. Every function takes one frame of at most LPM_ENV_HISTORY_INPUT_LIMIT

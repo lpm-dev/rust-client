@@ -2087,9 +2087,9 @@ fn any_project_protected_readonly_allows_deleted_unprotected_folders_and_orphan_
             "orphan brokered record must fail closed on read: {prot:?}"
         );
         let write_err = with_vault_transaction(|dir| {
-            check_brokered_write_unlocked(
-                dir,
-                VAULT,
+            let brokered = read_brokered_for_write_unlocked(dir, VAULT)?;
+            crate::check_environments_against_brokered(
+                &brokered,
                 &HashMap::from([(
                     "default".to_owned(),
                     HashMap::from([("TOKEN".to_owned(), "overwrite".to_owned())]),
@@ -2098,6 +2098,34 @@ fn any_project_protected_readonly_allows_deleted_unprotected_folders_and_orphan_
         })
         .expect_err("orphan brokered record must refuse writes");
         assert!(write_err.contains("brokered"), "{write_err}");
+
+        // Active `brokered` feature marker with missing mirror record must fail closed.
+        std::fs::remove_file(&brokered_file).expect("remove orphan brokered");
+        let mut brokered_marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        brokered_marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        brokered_marker.features.insert(
+            crate::companion::brokered::BROKERED_FEATURE.to_owned(),
+            crate::companion::brokered::brokered_feature_entry(),
+        );
+        let missing_mirror = with_vault_transaction(|dir| {
+            let mut companion = FileCompanion::open(dir)?;
+            Ok(read_brokered_unlocked(
+                &mut companion,
+                Some(&brokered_marker),
+                VAULT,
+            ))
+        })
+        .expect("read brokered");
+        assert!(
+            matches!(missing_mirror, crate::EffectiveBrokered::FailClosed { .. }),
+            "active brokered feature with missing mirror must fail closed: {missing_mirror:?}"
+        );
     });
 }
 
@@ -2376,4 +2404,89 @@ fn brokered_write_refusal_respects_platform_case_rules() {
         assert!(crate::check_environments_against_brokered(&brokered, &lower_envs).is_ok());
         assert!(crate::check_override_edits_against_brokered(&brokered, &lower_edits).is_ok());
     }
+}
+
+#[test]
+fn env_with_only_brokered_keys_does_not_fall_back_to_default_and_empty_delete_is_noop() {
+    with_temp_vault_home(|home| {
+        force_file_vault();
+        let project = home.join("brokered-fallback-proj");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(
+            project.join("lpm.json"),
+            format!(r#"{{"vault":"{VAULT}"}}"#),
+        )
+        .expect("write lpm.json");
+
+        let source = crate::history::Source::new(crate::history::Action::Set);
+        crate::set_env(&project, "default", &[("DEFAULT_KEY", "dev-val")], &source)
+            .expect("set default env");
+
+        // Empty delete_env is a zero-write no-op and returns empty removed list.
+        let del_source = crate::history::Source::new(crate::history::Action::Delete);
+        let removed = crate::delete_env(&project, "default", &[], &del_source)
+            .expect("empty delete succeeds");
+        assert!(removed.is_empty());
+
+        // Add protected marker + brokered mirror for `production` (no raw keys in `production`).
+        let mut marker = crate::companion::marker::Marker::empty(
+            VAULT,
+            crate::companion::marker::ProjectState::Active,
+        );
+        marker.features.insert(
+            crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+            crate::companion::protection::protected_feature_entry(),
+        );
+        let protection = crate::companion::protection::ProtectionRecord::empty(VAULT);
+        let mut mirror = crate::BrokeredMirror::default();
+        mirror.0.entry("production".to_owned()).or_default().insert(
+            "DATABASE_URL".to_owned(),
+            crate::BrokeredKeyEntry {
+                binding_id: "bind_prod_pg".to_owned(),
+                generation: 1,
+                kind: "postgresql".to_owned(),
+                label: "prod-db".to_owned(),
+                hidden_form: "postgresql://…[hidden]".to_owned(),
+                placeholder_shape: "lpm_pg_placeholder".to_owned(),
+            },
+        );
+        with_vault_transaction(|dir| {
+            commit_unchecked(
+                dir,
+                VAULT,
+                vec![
+                    write(marker_account(), marker.encode().expect("encode marker")),
+                    write(
+                        record(crate::companion::protection::PROTECTION_KIND, None),
+                        protection.encode().expect("encode prot"),
+                    ),
+                    write(
+                        record(crate::companion::protection::BROKERED_KIND, None),
+                        mirror.encode().expect("encode mirror"),
+                    ),
+                ],
+            )
+        })
+        .expect("write marker, protection, and brokered mirror");
+        crate::companion::forget(VAULT);
+
+        // `production` has brokered bindings and no raw values -> must NOT fall back to `default`.
+        let prod = crate::read_secrets_env_with_default_fallback(VAULT, "production")
+            .expect("read production with fallback");
+        assert!(
+            prod.is_none() || prod.as_ref().is_some_and(HashMap::is_empty),
+            "brokered-only environment must not fall back to default: {prod:?}"
+        );
+
+        // `staging` has neither raw values nor brokered bindings -> falls back to `default`.
+        let staging = crate::read_secrets_env_with_default_fallback(VAULT, "staging")
+            .expect("read staging with fallback");
+        assert_eq!(
+            staging
+                .as_ref()
+                .and_then(|m| m.get("DEFAULT_KEY"))
+                .map(String::as_str),
+            Some("dev-val")
+        );
+    });
 }

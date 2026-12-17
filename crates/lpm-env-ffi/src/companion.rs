@@ -12,8 +12,8 @@ use base64::engine::general_purpose::STANDARD;
 use lpm_common::stored_env::is_safe_vault_id;
 use lpm_env_companion::account::CompanionAccount;
 use lpm_env_companion::assessment::{
-    Assessment, Observed, Repair, assess_gate, gate_of, reads_overrides_record,
-    reads_protection_record,
+    Assessment, Observed, Repair, assess_gate, gate_of, reads_brokered_record,
+    reads_overrides_record, reads_protection_record,
 };
 use lpm_env_companion::gate::{Damage, Operation, ProjectGate};
 use lpm_env_companion::graph::{AccessClass, record_access_class};
@@ -308,6 +308,8 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
         #[serde(default)]
         protection: Option<Read>,
         #[serde(default)]
+        brokered: Option<Read>,
+        #[serde(default)]
         access_damage: Option<String>,
         #[serde(default)]
         unfinished: Option<String>,
@@ -379,6 +381,7 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
         allows: Allows,
         reads_overrides: bool,
         reads_protection: bool,
+        reads_brokered: bool,
     }
     fn repair_output(repair: Repair) -> RepairOutput {
         match repair {
@@ -453,6 +456,14 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
                     request.access_damage.as_deref(),
                     request.unfinished.as_deref(),
                 );
+            let reads_brokered = request.has_values == Some(true)
+                && reads_brokered_record(
+                    &request.vault_id,
+                    &gate,
+                    inventory.as_deref(),
+                    request.access_damage.as_deref(),
+                    request.unfinished.as_deref(),
+                );
             let assessment = assess_gate(
                 &request.vault_id,
                 gate,
@@ -468,6 +479,11 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
                         .protection
                         .as_ref()
                         .filter(|_| reads_protection)
+                        .map(|read| read.bytes.as_ref().map(|bytes| bytes.0.as_slice())),
+                    brokered: request
+                        .brokered
+                        .as_ref()
+                        .filter(|_| reads_brokered)
                         .map(|read| read.bytes.as_ref().map(|bytes| bytes.0.as_slice())),
                     access: request.access_damage.as_deref(),
                     unfinished: request.unfinished.as_deref(),
@@ -515,6 +531,7 @@ pub unsafe extern "C" fn lpm_env_companion_assess(input: *const u8, length: usiz
                 },
                 reads_overrides,
                 reads_protection,
+                reads_brokered,
             })
         })
     }

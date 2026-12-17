@@ -71,13 +71,27 @@ pub const PROTECTED: KnownFeature = KnownFeature {
     supported_versions: &[1],
 };
 
-const KNOWN_FEATURES: [KnownFeature; 6] = [
+/// Recordless sentinel kind carried by the `brokered` feature marker entry.
+/// The actual `brokered` mirror record is owned by `protected` so older CLIs'
+/// `env repair --yes` accepts it even before Level 3 is enabled.
+pub const BROKERED_SENTINEL_KIND: &str = "brokered-active";
+
+pub const BROKERED: KnownFeature = KnownFeature {
+    name: "brokered",
+    kinds: &[BROKERED_SENTINEL_KIND],
+    required: &[],
+    minimum: Level::Refuse,
+    supported_versions: &[],
+};
+
+const KNOWN_FEATURES: [KnownFeature; 7] = [
     OVERRIDES,
     HISTORY,
     HISTORY_OFF,
     RELEASES,
     DETAILS,
     PROTECTED,
+    BROKERED,
 ];
 
 pub fn known_feature(name: &str) -> Option<&'static KnownFeature> {
@@ -142,6 +156,7 @@ mod tests {
         assert_eq!(reserved_owner("history-off"), Some("history-off"));
         assert_eq!(reserved_owner("protection"), Some("protected"));
         assert_eq!(reserved_owner("brokered"), Some("protected"));
+        assert_eq!(reserved_owner(BROKERED_SENTINEL_KIND), Some("brokered"));
         assert_eq!(reserved_owner("key"), None);
         assert_eq!(reserved_owner("future-kind"), None);
     }
@@ -182,9 +197,12 @@ mod tests {
     }
 
     #[test]
-    fn protected_v1_is_supported_and_future_versions_are_refused() {
+    fn protected_v1_is_supported_and_brokered_v1_remains_dormant() {
         assert!(is_supported_feature_version(PROTECTED.name, 1));
         assert!(!is_supported_feature_version(PROTECTED.name, 2));
         assert!(!is_supported_feature_version(PROTECTED.name, 0));
+        assert!(!is_supported_feature_version(BROKERED.name, 1));
+        assert!(!is_supported_feature_version(BROKERED.name, 2));
+        assert!(!is_supported_feature_version(BROKERED.name, 0));
     }
 }

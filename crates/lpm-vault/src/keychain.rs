@@ -1870,44 +1870,106 @@ struct EnvironmentsWrapper {
     environments: EnvironmentMap,
 }
 
+/// Result of reading one environment from Keychain storage, distinguishing
+/// "Keychain holds this project (values item or protection marker exists)" from
+/// "project does not exist in Keychain at all" so legacy-file fallback never
+/// fires on protected/brokered projects whose requested env has no raw keys.
+pub(crate) struct KeychainEnvRead {
+    pub(crate) present_in_keychain: bool,
+    pub(crate) secrets: Option<SecretMap>,
+}
+
 pub fn try_read_vault(vault_id: &str) -> Result<Option<SecretMap>, String> {
     try_read_vault_env(vault_id, "default")
 }
 
 pub fn try_read_vault_env(vault_id: &str, env: &str) -> Result<Option<SecretMap>, String> {
-    with_keychain_transaction(|| try_read_vault_env_unlocked(vault_id, env))
+    with_keychain_transaction(|| {
+        try_read_vault_env_unlocked_with_fallback(vault_id, env, false).map(|r| r.secrets)
+    })
 }
 
-fn try_read_vault_env_unlocked(vault_id: &str, env: &str) -> Result<Option<SecretMap>, String> {
-    try_read_vault_env_unlocked_with_fallback(vault_id, env, false)
-}
-
-pub(crate) fn try_read_vault_env_with_default_fallback(
+pub(crate) fn try_read_vault_env_for_dispatch(
     vault_id: &str,
     env: &str,
-) -> Result<Option<SecretMap>, String> {
-    with_keychain_transaction(|| try_read_vault_env_unlocked_with_fallback(vault_id, env, true))
+    default_fallback: bool,
+) -> Result<KeychainEnvRead, String> {
+    with_keychain_transaction(|| {
+        try_read_vault_env_unlocked_with_fallback(vault_id, env, default_fallback)
+    })
 }
 
 fn try_read_vault_env_unlocked_with_fallback(
     vault_id: &str,
     env: &str,
     default_fallback: bool,
-) -> Result<Option<SecretMap>, String> {
-    let Some(json) =
-        companion_gate::read_values_excluding_overrides(&mut KeychainProjectStorage, vault_id)?
-    else {
-        return Ok(None);
+) -> Result<KeychainEnvRead, String> {
+    let (gate, values) = companion_gate::read_values_excluding_overrides_with_gate(
+        &mut KeychainProjectStorage,
+        vault_id,
+    )?;
+    let is_protected_or_brokered = crate::companion::protection::is_protected_marker(gate.marker())
+        || crate::companion::brokered::is_brokered_marker(gate.marker());
+    let Some((json, values_access)) = values else {
+        return Ok(KeychainEnvRead {
+            present_in_keychain: is_protected_or_brokered,
+            secrets: None,
+        });
     };
 
-    let parsed = if default_fallback {
-        crate::selected_environment::parse_with_default_fallback(&json, env)
-    } else {
-        crate::selected_environment::parse(&json, env)
-    };
-    parsed
+    // Fast path: unprotected projects and non-fallback / `default` reads parse
+    // the payload once with zero extra Keychain reads. Only when `default_fallback`
+    // is requested on a protected/brokered project for `env != "default"` and
+    // `env` has no non-empty raw values do we read `brokered`.
+    if !default_fallback || env == lpm_env::DEFAULT_ENVIRONMENT {
+        let own = crate::selected_environment::parse(&json, env)
+            .map(crate::selected_environment::SelectedVaultPayload::into_selected)
+            .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
+        return Ok(KeychainEnvRead {
+            present_in_keychain: true,
+            secrets: own,
+        });
+    }
+    if !is_protected_or_brokered {
+        let fallback = crate::selected_environment::parse_with_default_fallback(&json, env)
+            .map(crate::selected_environment::SelectedVaultPayload::into_selected)
+            .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
+        return Ok(KeychainEnvRead {
+            present_in_keychain: true,
+            secrets: fallback,
+        });
+    }
+
+    let own = crate::selected_environment::parse(&json, env)
         .map(crate::selected_environment::SelectedVaultPayload::into_selected)
-        .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
+        .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
+    if own.as_ref().is_some_and(|map| !map.is_empty()) {
+        return Ok(KeychainEnvRead {
+            present_in_keychain: true,
+            secrets: own,
+        });
+    }
+
+    let brokered = companion_gate::read_keychain_brokered(
+        &mut KeychainProjectStorage,
+        gate.marker(),
+        vault_id,
+        Some(values_access),
+    );
+    if crate::env_has_own_brokered(&brokered, env) {
+        return Ok(KeychainEnvRead {
+            present_in_keychain: true,
+            secrets: own,
+        });
+    }
+
+    let fallback = crate::selected_environment::parse_with_default_fallback(&json, env)
+        .map(crate::selected_environment::SelectedVaultPayload::into_selected)
+        .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
+    Ok(KeychainEnvRead {
+        present_in_keychain: true,
+        secrets: fallback,
+    })
 }
 
 #[cfg(test)]
@@ -2342,26 +2404,45 @@ pub(crate) fn mutate_vault_env<T>(
     })
 }
 
-/// Keychain counterpart of `fallback::mutate_existing_vault_file_env`.
-pub(crate) fn mutate_existing_vault_env<T>(
+/// Deletes `keys` from `env` in Keychain storage, refusing to delete any key
+/// that is converted to a brokered credential in `env` and keeping the values
+/// item intact (as `{"environments":{}}` when empty) when removing raw keys.
+pub(crate) fn delete_vault_env_keys(
     vault_id: &str,
     project_name: &str,
     project_path: &str,
     env: &str,
-    operation: impl FnOnce(&mut SecretMap) -> (T, bool),
+    keys: &[&str],
     source: &crate::history::Source,
-) -> Result<Option<T>, String> {
+) -> Result<Vec<String>, String> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
     crate::storage_transaction::with_vault_transaction(|directory| {
         recover_project_transaction(&mut KeychainProjectStorage)?;
         let recording = crate::history::scope::begin(vault_id, source);
         let (mut environments, _pin) =
             read_mutation_base(&mut KeychainProjectStorage, directory, vault_id)?;
+        let gate =
+            companion_gate::authorize(&mut KeychainProjectStorage, vault_id, Operation::Write)?;
+        // Evaluate `EffectiveBrokered` once for both the deleted-key check and
+        // the commit write check (no duplicate Keychain/XPC reads).
+        let brokered = companion_gate::read_keychain_brokered_for_write_with_gate(
+            &mut KeychainProjectStorage,
+            vault_id,
+            &gate,
+        )?;
+        crate::check_keys_against_brokered(&brokered, env, keys)?;
         let Some(secrets) = environments.get_mut(env) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let (result, changed) = operation(secrets);
-        if changed {
-            write_all_environments_with_storage_after_recovery(
+        let removed: Vec<String> = keys
+            .iter()
+            .filter(|key| secrets.remove(**key).is_some())
+            .map(|key| (*key).to_owned())
+            .collect();
+        if !removed.is_empty() {
+            write_all_environments_with_storage_and_brokered(
                 &mut KeychainProjectStorage,
                 vault_id,
                 project_name,
@@ -2369,9 +2450,10 @@ pub(crate) fn mutate_existing_vault_env<T>(
                 std::borrow::Cow::Owned(environments),
                 &recording,
                 Vec::new(),
+                &brokered,
             )?;
         }
-        Ok(Some(result))
+        Ok(removed)
     })
 }
 
@@ -2403,12 +2485,35 @@ fn write_all_environments_with_storage_after_recovery(
     following: Vec<ProjectStorageMutation>,
 ) -> Result<(), String> {
     let gate = companion_gate::authorize(storage, vault_id, Operation::Write)?;
-    companion_gate::check_keychain_brokered_write_with_gate(
+    let brokered =
+        companion_gate::read_keychain_brokered_for_write_with_gate(storage, vault_id, &gate)?;
+    write_all_environments_with_storage_and_brokered(
         storage,
         vault_id,
-        &gate,
-        &environments,
-    )?;
+        project_name,
+        project_path,
+        environments,
+        recording,
+        following,
+        &brokered,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal commit helper reusing an already-evaluated brokered mirror"
+)]
+fn write_all_environments_with_storage_and_brokered(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+    project_name: &str,
+    project_path: &str,
+    environments: std::borrow::Cow<'_, EnvironmentMap>,
+    recording: &crate::history::scope::Recording,
+    following: Vec<ProjectStorageMutation>,
+    brokered: &crate::EffectiveBrokered,
+) -> Result<(), String> {
+    crate::check_environments_against_brokered(brokered, &environments)?;
     let encoded = crate::selected_environment::serialize(&environments)?;
     warn_if_large(encoded.len());
     let payload =
@@ -2788,16 +2893,17 @@ fn read_for_run_from(
             cross_class_tainted_keys,
         });
     };
+    let allow_fallback = default_fallback && !crate::env_has_own_brokered(&brokered, env);
     let (values, values_environment, other_env_values) =
         crate::selected_environment::extract_run_values(
             &json,
             env,
-            default_fallback,
+            allow_fallback,
             protection.is_protected(),
         )
         .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))?;
     if values_blob_projected
-        && default_fallback
+        && allow_fallback
         && env != lpm_env::DEFAULT_ENVIRONMENT
         && values_environment == lpm_env::DEFAULT_ENVIRONMENT
         && values.is_none()

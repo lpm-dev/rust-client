@@ -67,6 +67,28 @@ impl<S: ProjectStorage> CompanionBackend for KeychainCompanion<'_, S> {
         ))
     }
 
+    /// Never read `brokered` with less approval than the values demand.
+    fn read_brokered_beside_values(
+        &mut self,
+        vault_id: &str,
+    ) -> Result<Option<crate::companion::Checked>, String> {
+        use crate::companion::Checked;
+        let Some(protected) = values_demand_approval(self.0, vault_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            read_record_following_values(
+                self.0,
+                vault_id,
+                crate::companion::protection::BROKERED_KIND,
+                "brokered key mirror",
+                CONTRADICTORY_BROKERED,
+                protected,
+            )?
+            .map_or(Checked::Absent, Checked::Present),
+        ))
+    }
+
     fn inventory(&mut self, vault_id: &str) -> Result<Vec<CompanionAccount>, String> {
         let encoded = lpm_env_companion::account::encode_vault_id(vault_id);
         Ok(self
@@ -103,7 +125,9 @@ pub(super) fn note_authorized_gate(vault_id: &str, gate: &ProjectGate, operation
         };
         crate::broker::note_current_scope_marker(vault_id, marker_state);
     }
-    if crate::companion::protection::is_protected_marker(gate.marker()) {
+    if crate::companion::protection::is_protected_marker(gate.marker())
+        || crate::companion::brokered::is_brokered_marker(gate.marker())
+    {
         crate::broker::mark_current_scope_protected(vault_id);
     }
 }
@@ -210,6 +234,11 @@ pub(super) const CONTRADICTORY_RECORD: &str =
 pub(super) const CONTRADICTORY_PROTECTION: &str =
     "the secret protection record's approval attributes contradict each other";
 
+/// Why the brokered mirror damages a project's access, when its approval
+/// attributes contradict each other.
+pub(super) const CONTRADICTORY_BROKERED: &str =
+    "the brokered key mirror's approval attributes contradict each other";
+
 pub(super) fn contradictory_record() -> String {
     damaged(Damage::Access(CONTRADICTORY_RECORD.to_owned()))
 }
@@ -236,31 +265,49 @@ fn read_values(
     }
 }
 
+pub(super) type ValuesPayloadWithAccess = (zeroize::Zeroizing<String>, ClaimedAccess);
+
+/// The values item's payload for a read that excludes personal overrides,
+/// wiped when dropped, together with its authorized gate and claimed access.
+/// Adds zero extra Keychain reads beyond `read_values_excluding_overrides`.
+pub(super) fn read_values_excluding_overrides_with_gate(
+    storage: &mut impl ProjectStorage,
+    vault_id: &str,
+) -> Result<(ProjectGate, Option<ValuesPayloadWithAccess>), String> {
+    let gate = authorize(storage, vault_id, Operation::ReadExcludingOverrides)?;
+    let values = read_values(storage, vault_id)?
+        .map(|(mut bytes, access)| {
+            let text = crate::zeroizing_text(std::mem::take(&mut *bytes))
+                .map_err(|_| "vault keychain data is not UTF-8".to_owned())?;
+            Ok::<_, String>((text, access))
+        })
+        .transpose()?;
+    Ok((gate, values))
+}
+
 /// The values item's payload for a read that excludes personal overrides,
 /// wiped when dropped. Does not read protection or brokered companion records.
 pub(super) fn read_values_excluding_overrides(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
 ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
-    authorize(storage, vault_id, Operation::ReadExcludingOverrides)?;
-    read_values(storage, vault_id)?
-        .map(|(mut bytes, _)| {
-            crate::zeroizing_text(std::mem::take(&mut *bytes))
-                .map_err(|_| "vault keychain data is not UTF-8".to_owned())
-        })
-        .transpose()
+    let (_, values) = read_values_excluding_overrides_with_gate(storage, vault_id)?;
+    Ok(values.map(|(text, _)| text))
 }
 
 fn marker_declares_brokered(marker: Option<&crate::companion::marker::Marker>) -> bool {
     marker.is_some_and(|marker| {
         marker
-            .feature(crate::companion::protection::PROTECTION_FEATURE)
-            .is_some_and(|entry| {
-                entry
-                    .kinds
-                    .iter()
-                    .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
-            })
+            .feature(crate::companion::brokered::BROKERED_FEATURE)
+            .is_some()
+            || marker
+                .feature(crate::companion::protection::PROTECTION_FEATURE)
+                .is_some_and(|entry| {
+                    entry
+                        .kinds
+                        .iter()
+                        .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
+                })
     })
 }
 
@@ -330,7 +377,15 @@ fn evaluate_batched_protection_and_brokered(
                 Err(reason) => crate::EffectiveBrokered::FailClosed { reason },
             }
         }
-        Some(None) => crate::EffectiveBrokered::None,
+        Some(None) => {
+            if crate::companion::brokered::is_brokered_marker(gate.marker()) {
+                crate::EffectiveBrokered::FailClosed {
+                    reason: "missing brokered key mirror for brokered project".to_owned(),
+                }
+            } else {
+                crate::EffectiveBrokered::None
+            }
+        }
         Some(Some((bytes, access))) => {
             if access == ClaimedAccess::Contradictory {
                 crate::EffectiveBrokered::FailClosed {
@@ -492,6 +547,16 @@ fn read_keychain_protection_and_brokered(
     values_access: Option<ClaimedAccess>,
 ) -> Result<(crate::EffectiveProtection, crate::EffectiveBrokered), String> {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
+        if crate::companion::brokered::is_brokered_marker(gate.marker()) {
+            let reason =
+                "brokered feature is present in the marker without active protection".to_owned();
+            return Ok((
+                crate::EffectiveProtection::FailClosed {
+                    reason: reason.clone(),
+                },
+                crate::EffectiveBrokered::FailClosed { reason },
+            ));
+        }
         let prot_account = record_account(
             crate::companion::protection::PROTECTION_KIND,
             vault_id,
@@ -531,6 +596,12 @@ fn read_keychain_effective_protection(
     values_access: Option<ClaimedAccess>,
 ) -> Result<crate::EffectiveProtection, String> {
     if !crate::companion::protection::is_protected_marker(gate.marker()) {
+        if crate::companion::brokered::is_brokered_marker(gate.marker()) {
+            return Ok(crate::EffectiveProtection::FailClosed {
+                reason: "brokered feature is present in the marker without active protection"
+                    .to_owned(),
+            });
+        }
         return match has_unlisted_protection_or_brokered(storage, vault_id) {
             Ok(false) => Ok(crate::EffectiveProtection::Unprotected),
             Ok(true) => Ok(crate::companion::protection::evaluate(
@@ -577,19 +648,16 @@ pub(super) fn read_keychain_brokered(
     vault_id: &str,
     values_access: Option<ClaimedAccess>,
 ) -> crate::EffectiveBrokered {
-    let marker_declares_brokered = marker.is_some_and(|marker| {
-        marker
-            .feature(crate::companion::protection::PROTECTION_FEATURE)
-            .is_some_and(|entry| {
-                entry
-                    .kinds
-                    .iter()
-                    .any(|kind| kind == crate::companion::protection::BROKERED_KIND)
-            })
-    });
+    let brokered_feature_present = crate::companion::brokered::is_brokered_marker(marker);
+    if brokered_feature_present && !crate::companion::protection::is_protected_marker(marker) {
+        return crate::EffectiveBrokered::FailClosed {
+            reason: "brokered feature is present in the marker without active protection"
+                .to_owned(),
+        };
+    }
     let brokered_account =
         record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
-    if !marker_declares_brokered {
+    if !marker_declares_brokered(marker) {
         return match storage.entry_exists_non_interactive(&brokered_account) {
             Ok(false) => crate::EffectiveBrokered::None,
             Ok(true) => crate::EffectiveBrokered::FailClosed {
@@ -599,7 +667,15 @@ pub(super) fn read_keychain_brokered(
         };
     }
     match storage.read_with_access(&brokered_account) {
-        Ok(None) => crate::EffectiveBrokered::None,
+        Ok(None) => {
+            if brokered_feature_present {
+                crate::EffectiveBrokered::FailClosed {
+                    reason: "missing brokered key mirror for brokered project".to_owned(),
+                }
+            } else {
+                crate::EffectiveBrokered::None
+            }
+        }
         Ok(Some((bytes, access))) => {
             let bytes = zeroize::Zeroizing::new(bytes);
             if access == ClaimedAccess::Contradictory {
@@ -619,29 +695,28 @@ pub(super) fn read_keychain_brokered(
     }
 }
 
-pub(super) fn check_keychain_brokered_write_with_gate(
+/// Evaluates `EffectiveBrokered` once for a write gate so callers performing
+/// key checks + commit do not duplicate Keychain/XPC reads.
+pub(super) fn read_keychain_brokered_for_write_with_gate(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
     gate: &ProjectGate,
-    environments: &crate::EnvironmentMap,
-) -> Result<(), String> {
-    if !crate::companion::protection::is_protected_marker(gate.marker()) {
+) -> Result<crate::EffectiveBrokered, String> {
+    if !crate::companion::protection::is_protected_marker(gate.marker())
+        && !crate::companion::brokered::is_brokered_marker(gate.marker())
+    {
         let brokered_account =
             record_account(crate::companion::protection::BROKERED_KIND, vault_id, None);
-        return match storage.entry_exists_non_interactive(&brokered_account) {
-            Ok(false) => Ok(()),
-            Ok(true) => crate::check_environments_against_brokered(
-                &crate::EffectiveBrokered::FailClosed {
+        return Ok(
+            match storage.entry_exists_non_interactive(&brokered_account) {
+                Ok(false) => crate::EffectiveBrokered::None,
+                Ok(true) => crate::EffectiveBrokered::FailClosed {
                     reason: "unlisted brokered record present without a protecting marker"
                         .to_owned(),
                 },
-                environments,
-            ),
-            Err(reason) => crate::check_environments_against_brokered(
-                &crate::EffectiveBrokered::FailClosed { reason },
-                environments,
-            ),
-        };
+                Err(reason) => crate::EffectiveBrokered::FailClosed { reason },
+            },
+        );
     }
     let values_access = match storage.claimed_access(vault_id)? {
         Some(ClaimedAccess::Contradictory) => {
@@ -649,8 +724,12 @@ pub(super) fn check_keychain_brokered_write_with_gate(
         }
         other => other,
     };
-    let brokered = read_keychain_brokered(storage, gate.marker(), vault_id, values_access);
-    crate::check_environments_against_brokered(&brokered, environments)
+    Ok(read_keychain_brokered(
+        storage,
+        gate.marker(),
+        vault_id,
+        values_access,
+    ))
 }
 
 pub(super) fn read_for_run(

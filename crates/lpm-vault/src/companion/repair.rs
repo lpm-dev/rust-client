@@ -5,10 +5,10 @@
 
 use super::account::CompanionAccount;
 use super::assessment::{
-    Observed, Repair, assess_gate, gate_of, raw_marker_mentions_protected, reads_overrides_record,
-    reads_protection_record,
+    Observed, Repair, assess_gate, gate_of, raw_marker_mentions_protected, reads_brokered_record,
+    reads_overrides_record, reads_protection_record,
 };
-use super::graph::PROTECTED;
+use super::graph::{BROKERED, BROKERED_SENTINEL_KIND, PROTECTED};
 use super::lifecycle::{FoundMarker, execute, plan_discard};
 use super::marker::Marker;
 use super::overrides::OVERRIDES_KIND;
@@ -123,7 +123,7 @@ pub(crate) fn inventory_has_protection(inventory: &[CompanionAccount]) -> bool {
     inventory.iter().any(|account| {
         account
             .kind()
-            .is_some_and(|kind| PROTECTED.kinds.contains(&kind))
+            .is_some_and(|kind| PROTECTED.kinds.contains(&kind) || kind == BROKERED_SENTINEL_KIND)
     })
 }
 
@@ -201,6 +201,23 @@ pub(crate) fn review(
     } else {
         None
     };
+    let brokered_is_judged =
+        reads_brokered_record(vault_id, &gate, Some(&inventory), access, unfinished);
+    let mut unreadable_brokered = None;
+    let brokered = if brokered_is_judged {
+        backend
+            .read_brokered_beside_values(vault_id)?
+            .map(|checked| match checked {
+                Checked::Present(bytes) => Some(bytes),
+                Checked::Absent => None,
+                Checked::Unreadable(reason) => {
+                    unreadable_brokered = Some(reason);
+                    Some(zeroize::Zeroizing::new(Vec::new()))
+                }
+            })
+    } else {
+        None
+    };
     let history = match (unfinished, gate.marker()) {
         (None, Some(parsed)) => history_damage(backend, vault_id, parsed)?,
         _ => Vec::new(),
@@ -215,6 +232,9 @@ pub(crate) fn review(
                 .as_ref()
                 .map(|record| record.as_deref().map(Vec::as_slice)),
             protection: protection
+                .as_ref()
+                .map(|record| record.as_deref().map(Vec::as_slice)),
+            brokered: brokered
                 .as_ref()
                 .map(|record| record.as_deref().map(Vec::as_slice)),
             access,
@@ -238,6 +258,19 @@ pub(crate) fn review(
             if kind == super::protection::PROTECTION_KIND =>
         {
             if let Some(reason) = &unreadable_protection {
+                super::gate::Damage::InvalidRecord {
+                    kind: kind.clone(),
+                    reason: format!("it can't be read: {reason}"),
+                }
+                .to_string()
+            } else {
+                damage.to_string()
+            }
+        }
+        super::gate::Damage::InvalidRecord { kind, .. }
+            if kind == super::protection::BROKERED_KIND =>
+        {
+            if let Some(reason) = &unreadable_brokered {
                 super::gate::Damage::InvalidRecord {
                     kind: kind.clone(),
                     reason: format!("it can't be read: {reason}"),
@@ -359,7 +392,11 @@ pub(crate) fn run_repairs(
                     .to_owned(),
             );
         }
-        if matches!(repair, CompanionRepair::RemoveFeature(feature) if feature == PROTECTED.name) {
+        if matches!(
+            repair,
+            CompanionRepair::RemoveFeature(feature)
+                if feature == PROTECTED.name || feature == BROKERED.name
+        ) {
             return Err(
                 "refusing to remove secret protection from the CLI; repair it in LPM Vault"
                     .to_owned(),
@@ -377,10 +414,11 @@ pub(crate) fn run_repairs(
         let has_protected_marker = match (&raw_marker, &marker) {
             (_, Some(Ok(parsed))) => {
                 parsed.feature(PROTECTED.name).is_some()
-                    || parsed
-                        .restore
-                        .as_ref()
-                        .is_some_and(|r| r.features.contains_key(PROTECTED.name))
+                    || parsed.feature(BROKERED.name).is_some()
+                    || parsed.restore.as_ref().is_some_and(|r| {
+                        r.features.contains_key(PROTECTED.name)
+                            || r.features.contains_key(BROKERED.name)
+                    })
             }
             (Some(Ok(bytes)), Some(Err(()))) => raw_marker_mentions_protected(bytes),
             _ => false,

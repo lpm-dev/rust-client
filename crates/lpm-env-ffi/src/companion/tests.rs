@@ -797,4 +797,26 @@ fn reads_protection_gates_protection_record_judgment_and_suppresses_cli_discard(
         }),
     );
     assert_eq!(invalid_with_prot["repairs"], json!([]));
+
+    // With brokered record in inventory AND hasValues: true -> readsBrokered is true
+    // and malformed brokered bytes report invalidRecord with repair: null (Vault-only).
+    let prot_bytes = lpm_env_companion::protection::ProtectionRecord::empty("proj")
+        .encode()
+        .expect("encode prot");
+    let (_, bad_brokered) = call(
+        lpm_env_companion_assess,
+        &json!({
+            "vaultId": "proj",
+            "marker": base64(protected_marker.as_bytes()),
+            "inventory": [record_name("protection", None), record_name("brokered", None)],
+            "hasValues": true,
+            "protection": { "bytes": base64(&prot_bytes) },
+            "brokered": { "bytes": base64(b"{corrupt") },
+        }),
+    );
+    assert_eq!(bad_brokered["readsBrokered"], true);
+    assert_eq!(bad_brokered["damage"][0]["code"], "invalidRecord");
+    assert_eq!(bad_brokered["damage"][0]["kind"], "brokered");
+    assert_eq!(bad_brokered["damage"][0]["repair"], Value::Null);
+    assert_eq!(bad_brokered["repairs"], json!([]));
 }

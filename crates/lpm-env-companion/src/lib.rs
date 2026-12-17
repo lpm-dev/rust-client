@@ -11,6 +11,7 @@
 pub mod account;
 pub mod append_log;
 pub mod assessment;
+pub mod brokered;
 pub mod budgets;
 pub mod gate;
 pub mod graph;

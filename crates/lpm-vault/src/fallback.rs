@@ -697,13 +697,39 @@ pub(crate) fn read_vault_file_env_unlocked(
     env: &str,
     default_fallback: bool,
 ) -> Result<Option<SecretMap>, String> {
-    crate::authorize_companion(directory, vault_id, Operation::ReadExcludingOverrides)?;
+    let file_gate = if crate::force_file_vault_backend() || cfg!(not(target_os = "macos")) {
+        Some(companion::authorize_unlocked(
+            directory,
+            vault_id,
+            Operation::ReadExcludingOverrides,
+        )?)
+    } else {
+        crate::authorize_companion(directory, vault_id, Operation::ReadExcludingOverrides)?;
+        None
+    };
     let vaults = directory.open_or_create_directory("vaults")?;
     let Some((name, content)) = read_vault_content(&vaults, vault_id)? else {
         return Ok(None);
     };
     let json = decrypt_vault_content(directory, vault_id, &vaults, &name, &content)?;
-    select_environment(&json, env, default_fallback)
+    if !default_fallback || env == lpm_env::DEFAULT_ENVIRONMENT {
+        return select_environment(&json, env, false);
+    }
+    let Some(gate) = file_gate.as_ref().filter(|gate| {
+        crate::companion::protection::is_protected_marker(gate.marker())
+            || crate::companion::brokered::is_brokered_marker(gate.marker())
+    }) else {
+        return select_environment(&json, env, true);
+    };
+    let own = select_environment(&json, env, false)?;
+    if own.as_ref().is_some_and(|map| !map.is_empty()) {
+        return Ok(own);
+    }
+    let brokered = companion::read_brokered_for_fallback_unlocked(directory, vault_id, gate)?;
+    if crate::env_has_own_brokered(&brokered, env) {
+        return Ok(own);
+    }
+    select_environment(&json, env, true)
 }
 
 /// A values file's payload, wiped when dropped.
@@ -784,11 +810,12 @@ pub(crate) fn read_run_environment_unlocked(
         });
     };
     let json = decrypt_vault_content(directory, vault_id, &read.vaults, name, content)?;
+    let allow_fallback = default_fallback && !crate::env_has_own_brokered(&brokered, env);
     let (values, values_environment, other_env_values) =
         crate::selected_environment::extract_run_values(
             &json,
             env,
-            default_fallback,
+            allow_fallback,
             protection.is_protected(),
         )
         .map_err(|error| format!("vault payload is invalid: {error}"))?;
@@ -971,7 +998,18 @@ fn commit_environments(
     environments: std::borrow::Cow<'_, EnvironmentMap>,
     recording: &crate::history::scope::Recording,
 ) -> Result<(), String> {
-    companion::check_brokered_write_unlocked(directory, vault_id, &environments)?;
+    let brokered = companion::read_brokered_for_write_unlocked(directory, vault_id)?;
+    commit_environments_with_brokered(directory, vault_id, environments, recording, &brokered)
+}
+
+fn commit_environments_with_brokered(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+    environments: std::borrow::Cow<'_, EnvironmentMap>,
+    recording: &crate::history::scope::Recording,
+    brokered: &crate::EffectiveBrokered,
+) -> Result<(), String> {
+    crate::check_environments_against_brokered(brokered, &environments)?;
     crate::history::scope::observe_before(recording, || {
         read_environments_with_digest(directory, vault_id).map(|(before, _)| before)
     });
@@ -1023,32 +1061,42 @@ pub(crate) fn mutate_vault_file_env<T>(
     })
 }
 
-/// Runs `operation` on an environment that already exists, writing the vault
-/// only when `operation` reports a change. `None` when there is no such
-/// environment, which is left uncreated.
-pub(crate) fn mutate_existing_vault_file_env<T>(
+/// Deletes `keys` from `env` in encrypted file storage, refusing to delete any
+/// key converted to a brokered credential in `env` and keeping the values file
+/// intact (`{"environments":{}}` when empty) when removing raw keys.
+pub(crate) fn delete_vault_file_env_keys(
     vault_id: &str,
     env: &str,
-    operation: impl FnOnce(&mut SecretMap) -> (T, bool),
+    keys: &[&str],
     source: &crate::history::Source,
-) -> Result<Option<T>, String> {
+) -> Result<Vec<String>, String> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
     crate::storage_transaction::with_vault_transaction(|directory| {
         let recording = crate::history::scope::begin(vault_id, source);
         let mut environments =
             read_all_environments_unlocked(directory, vault_id)?.unwrap_or_default();
+        let brokered = companion::read_brokered_for_write_unlocked(directory, vault_id)?;
+        crate::check_keys_against_brokered(&brokered, env, keys)?;
         let Some(secrets) = environments.get_mut(env) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let (result, changed) = operation(secrets);
-        if changed {
-            commit_environments(
+        let removed: Vec<String> = keys
+            .iter()
+            .filter(|key| secrets.remove(**key).is_some())
+            .map(|key| (*key).to_owned())
+            .collect();
+        if !removed.is_empty() {
+            commit_environments_with_brokered(
                 directory,
                 vault_id,
                 std::borrow::Cow::Owned(environments),
                 &recording,
+                &brokered,
             )?;
         }
-        Ok(Some(result))
+        Ok(removed)
     })
 }
 

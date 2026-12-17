@@ -1535,11 +1535,15 @@ fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_
     assert_eq!(storage.reads.get(&brokered_account).copied(), None);
     let plain_gate = companion_gate::authorize(&mut storage, VAULT, Operation::Write)
         .expect("authorize plain write");
+    let plain_brokered = companion_gate::read_keychain_brokered_for_write_with_gate(
+        &mut storage,
+        VAULT,
+        &plain_gate,
+    )
+    .expect("evaluate plain brokered");
     assert!(
-        companion_gate::check_keychain_brokered_write_with_gate(
-            &mut storage,
-            VAULT,
-            &plain_gate,
+        crate::check_environments_against_brokered(
+            &plain_brokered,
             &HashMap::from([(
                 "default".to_owned(),
                 HashMap::from([("TOKEN".to_owned(), "overwrite".to_owned())]),
@@ -1547,6 +1551,44 @@ fn keychain_brokered_mirror_read_respects_protected_feature_and_fails_closed_on_
         )
         .is_err(),
         "unlisted brokered record must refuse writes even without a protecting marker"
+    );
+
+    // Active `brokered` feature marker with missing mirror record must fail closed.
+    let mut brokered_marker = protected_marker.clone();
+    brokered_marker.features.insert(
+        crate::companion::brokered::BROKERED_FEATURE.to_owned(),
+        crate::companion::brokered::brokered_feature_entry(),
+    );
+    let mut missing_mirror_storage = storage_with_values();
+    let missing = companion_gate::read_keychain_brokered(
+        &mut missing_mirror_storage,
+        Some(&brokered_marker),
+        VAULT,
+        None,
+    );
+    assert!(
+        matches!(missing, crate::EffectiveBrokered::FailClosed { .. }),
+        "active brokered feature with missing mirror must fail closed: {missing:?}"
+    );
+
+    // Brokered feature without `protected` in the marker must fail closed.
+    let mut brokered_only_marker = crate::companion::marker::Marker::empty(
+        VAULT,
+        crate::companion::marker::ProjectState::Active,
+    );
+    brokered_only_marker.features.insert(
+        crate::companion::brokered::BROKERED_FEATURE.to_owned(),
+        crate::companion::brokered::brokered_feature_entry(),
+    );
+    let brokered_only = companion_gate::read_keychain_brokered(
+        &mut missing_mirror_storage,
+        Some(&brokered_only_marker),
+        VAULT,
+        None,
+    );
+    assert!(
+        matches!(brokered_only, crate::EffectiveBrokered::FailClosed { .. }),
+        "brokered marker without protected must fail closed: {brokered_only:?}"
     );
 
     let corrupt =
@@ -1672,6 +1714,14 @@ fn unprotected_keychain_reads_never_read_protection_or_brokered_bodies() {
             .expect("read values excluding overrides");
     assert!(!protection.is_protected());
     assert!(!brokered.is_present());
+    assert_eq!(storage.reads.get(&prot_account).copied(), None);
+    assert_eq!(storage.reads.get(&brokered_account).copied(), None);
+
+    storage.reads.clear();
+    let (_gate, values) =
+        companion_gate::read_values_excluding_overrides_with_gate(&mut storage, VAULT)
+            .expect("read values with gate");
+    assert!(values.is_some());
     assert_eq!(storage.reads.get(&prot_account).copied(), None);
     assert_eq!(storage.reads.get(&brokered_account).copied(), None);
 

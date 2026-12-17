@@ -239,6 +239,15 @@ pub fn plant_debug_companion_state(
 }
 
 pub use broker::{EnvBrokerRefusal, parse_env_broker_error};
+pub use lpm_env_companion::brokered::{
+    BindingKind, BindingPolicy, BindingRecord, BindingState, BrokerAccount, BrokeredKeyNameError,
+    BrokeredKind, HttpBinding, HttpPathPolicy, HttpPathRule, HttpPlaceholderKind, HttpPlacement,
+    HttpUpstreamTrust, PgConnectionMode, PgCredentialMode, PgDiscreteKeys, PgPinMethod, PgProvider,
+    PgReadabilityProbe, PgTrustPreset, PgUpstreamAuth, PgUpstreamTrust, PgUrlSyntax,
+    PlaceholderCharset, PostgresqlBinding, ProjectBindingsRecord, ProjectCredentialsRecord,
+    ValuesItemInvariantError, check_sync_compatible_with_brokered, check_values_item_invariants,
+    validate_brokered_key_name,
+};
 pub use lpm_env_companion::protection::{
     ApprovedDestination, BrokeredKeyEntry, BrokeredMirror, DestinationKind, EffectiveBrokered,
     EffectiveProtection, ProtectionRecord,
@@ -314,6 +323,55 @@ fn brokered_contains_key(
 ) -> bool {
     entries.contains_key(key)
         || (cfg!(windows) && entries.keys().any(|k| k.eq_ignore_ascii_case(key)))
+}
+
+/// Whether `env` has its own Level-3 brokered bindings (or an unreadable
+/// brokered mirror, failing closed), which suppresses raw `default` fallback.
+#[inline]
+pub(crate) fn env_has_own_brokered(brokered: &EffectiveBrokered, env: &str) -> bool {
+    match brokered {
+        EffectiveBrokered::None => false,
+        EffectiveBrokered::Mirror(mirror) => mirror
+            .environment(env)
+            .is_some_and(|entries| !entries.is_empty()),
+        EffectiveBrokered::FailClosed { .. } => true,
+    }
+}
+
+/// Checks whether cloud sync operations are permitted for a project whose
+/// effective brokered state is `brokered`. Level-3 brokered credentials and
+/// cloud sync are mutually exclusive.
+pub fn check_sync_allowed_for_brokered(brokered: &EffectiveBrokered) -> Result<(), String> {
+    match brokered {
+        EffectiveBrokered::None => Ok(()),
+        EffectiveBrokered::Mirror(mirror) => {
+            let has_any = mirror.0.values().any(|keys| !keys.is_empty());
+            check_sync_compatible_with_brokered(true, has_any).map_err(|err| err.to_string())
+        }
+        EffectiveBrokered::FailClosed { .. } => Err(format_unreadable_brokered_refusal("all")),
+    }
+}
+
+pub(crate) fn check_keys_against_brokered(
+    brokered: &EffectiveBrokered,
+    environment: &str,
+    keys: &[&str],
+) -> Result<(), String> {
+    if !brokered.is_present() || keys.is_empty() {
+        return Ok(());
+    }
+    match brokered.environment_entries(environment) {
+        Ok(None) => Ok(()),
+        Ok(Some(entries)) => {
+            for key in keys {
+                if brokered_contains_key(entries, key) {
+                    return Err(format_converted_key_refusal(environment, key));
+                }
+            }
+            Ok(())
+        }
+        Err(_) => Err(format_unreadable_brokered_refusal(environment)),
+    }
 }
 
 pub(crate) fn check_environments_against_brokered(
@@ -1183,7 +1241,17 @@ impl StoredEnvironmentsWithProtection {
     /// Sorted environment names that have stored team values.
     pub fn environment_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.values.keys().map(String::as_str).collect();
+        if let EffectiveBrokered::Mirror(mirror) = &self.brokered {
+            names.extend(
+                mirror
+                    .0
+                    .iter()
+                    .filter(|(_, entries)| !entries.is_empty())
+                    .map(|(env, _)| env.as_str()),
+            );
+        }
         names.sort_unstable();
+        names.dedup();
         names
     }
 
@@ -1192,15 +1260,16 @@ impl StoredEnvironmentsWithProtection {
     /// `other_env_values`, `other_env_overrides` (for cross-layer taint when
     /// `protection` is `Protected(_)`), `protection`, and `brokered`.
     ///
-    /// When `self.values_projected` is `true`, fallback to `default` is
-    /// suppressed because an absent target environment may have been omitted by
-    /// a partial approval window rather than being empty.
+    /// When `self.values_projected` is `true` or `name` has its own brokered
+    /// bindings, fallback to `default` is suppressed.
     pub fn run_environment_excluding_overrides(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
+        let has_own =
+            own.is_some_and(|own| !own.is_empty()) || env_has_own_brokered(&self.brokered, name);
         let fell_back = !self.values_projected
             && environment.is_some()
-            && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()));
+            && lpm_env::reads_default_environment(name, has_own);
         let (values_environment, selected) = if fell_back {
             (
                 lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
@@ -1378,7 +1447,8 @@ pub(crate) fn select_run_environment_excluding_overrides(
     let (values_environment, values) = match env {
         Some(name) => {
             let own = envs.remove(name).unwrap_or_default();
-            if lpm_env::reads_default_environment(name, !own.is_empty()) {
+            let has_own = !own.is_empty() || env_has_own_brokered(&brokered, name);
+            if lpm_env::reads_default_environment(name, has_own) {
                 if values_blob_projected && !envs.contains_key(lpm_env::DEFAULT_ENVIRONMENT) {
                     return Err(broker::format_env_broker_error(&broker::BrokerError::new(
                         broker::BrokerErrorCode::ScopeDenied,
@@ -1825,9 +1895,11 @@ impl AllRunEnvironments {
     pub fn run_environment(&self, environment: Option<&str>) -> RunEnvironment {
         let name = environment.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT);
         let own = self.values.get(name);
+        let has_own =
+            own.is_some_and(|own| !own.is_empty()) || env_has_own_brokered(&self.brokered, name);
         let fell_back = !self.values_projected
             && environment.is_some()
-            && lpm_env::reads_default_environment(name, own.is_some_and(|own| !own.is_empty()));
+            && lpm_env::reads_default_environment(name, has_own);
         let (values_environment, selected) = if fell_back {
             (
                 lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
@@ -1868,9 +1940,22 @@ impl AllRunEnvironments {
         }
     }
 
-    /// See [`run_environment_names`].
+    /// See [`run_environment_names`]. Also includes environments that only have
+    /// Level-3 brokered bindings.
     pub fn environment_names(&self) -> Vec<&str> {
-        run_environment_names(&self.values, &self.overrides)
+        let mut names = run_environment_names(&self.values, &self.overrides);
+        if let EffectiveBrokered::Mirror(mirror) = &self.brokered {
+            names.extend(
+                mirror
+                    .0
+                    .iter()
+                    .filter(|(_, entries)| !entries.is_empty())
+                    .map(|(env, _)| env.as_str()),
+            );
+            names.sort_unstable();
+            names.dedup();
+        }
+        names
     }
 }
 
@@ -1985,7 +2070,10 @@ fn read_all_run_environments_unlocked(
             #[cfg(target_os = "macos")]
             {
                 let mut stored = keychain::read_all_for_run_unlocked(vault_id)?;
-                if stored.values.is_none() {
+                if stored.values.is_none()
+                    && !stored.protection.is_protected()
+                    && !stored.brokered.is_present()
+                {
                     let file_stored =
                         fallback::read_all_run_environments_unlocked(directory, vault_id)?;
                     if file_stored.values.is_some() || file_stored.protection.is_protected() {
@@ -2035,7 +2123,10 @@ fn read_run_environment_unlocked(
             {
                 let mut stored =
                     keychain::read_for_run_unlocked(vault_id, environment, default_fallback)?;
-                if stored.values.is_none() {
+                if stored.values.is_none()
+                    && !stored.protection.is_protected()
+                    && !stored.brokered.is_present()
+                {
                     let file_stored = fallback::read_run_environment_unlocked(
                         directory,
                         vault_id,
@@ -3203,7 +3294,10 @@ fn read_all_environments_excluding_overrides_scoped_unlocked(
                 keychain::try_read_all_environments_excluding_overrides_unlocked(vault_id)?;
             let (values_projected, cross_class_tainted_keys) =
                 broker::take_current_scope_values_projection();
-            if envs.is_some() {
+            if envs.is_some()
+                || keychain_protection.is_protected()
+                || keychain_brokered.is_present()
+            {
                 broker::notify_project_in_use(vault_id, scope, keychain_protection.is_protected());
                 return Ok(StoredEnvironmentsRead {
                     values: envs,
@@ -3532,23 +3626,7 @@ pub fn delete_env(
         .display()
         .to_string();
 
-    let removed = mutate_existing_secrets_env(
-        &vault_id,
-        &project_name,
-        &project_path,
-        env,
-        |secrets| {
-            let removed: Vec<String> = keys
-                .iter()
-                .filter(|key| secrets.remove(**key).is_some())
-                .map(|key| (*key).to_owned())
-                .collect();
-            let changed = !removed.is_empty();
-            (removed, changed)
-        },
-        source,
-    )?;
-    Ok(removed.unwrap_or_default())
+    delete_secrets_env_keys(&vault_id, &project_name, &project_path, env, keys, source)
 }
 
 /// A .env file or pipe to import, opened once, so whether reading it can
@@ -3777,8 +3855,9 @@ fn read_secrets_env(vault_id: &str, env: &str) -> Result<Option<HashMap<String, 
 
         #[cfg(target_os = "macos")]
         {
-            if let Some(secrets) = keychain::try_read_vault_env(vault_id, env)? {
-                return Ok(Some(secrets));
+            let read = keychain::try_read_vault_env_for_dispatch(vault_id, env, false)?;
+            if read.present_in_keychain {
+                return Ok(read.secrets);
             }
         }
 
@@ -3801,10 +3880,9 @@ fn read_secrets_env_with_default_fallback(
 
         #[cfg(target_os = "macos")]
         {
-            if let Some(secrets) =
-                keychain::try_read_vault_env_with_default_fallback(vault_id, env)?
-            {
-                return Ok(Some(secrets));
+            let read = keychain::try_read_vault_env_for_dispatch(vault_id, env, true)?;
+            if read.present_in_keychain {
+                return Ok(read.secrets);
             }
         }
 
@@ -3849,29 +3927,29 @@ fn mutate_secrets_env<T>(
     )
 }
 
-fn mutate_existing_secrets_env<T>(
+fn delete_secrets_env_keys(
     vault_id: &str,
     project_name: &str,
     project_path: &str,
     env: &str,
-    operation: impl FnOnce(&mut HashMap<String, String>) -> (T, bool),
+    keys: &[&str],
     source: &history::Source,
-) -> Result<Option<T>, String> {
+) -> Result<Vec<String>, String> {
     broker::with_operation_scope(
         vault_id,
         broker::EnvironmentScope::AllProjectEnvironments,
         || {
             if force_file_vault_backend() {
-                fallback::mutate_existing_vault_file_env(vault_id, env, operation, source)
+                fallback::delete_vault_file_env_keys(vault_id, env, keys, source)
             } else {
                 #[cfg(target_os = "macos")]
                 {
-                    keychain::mutate_existing_vault_env(
+                    keychain::delete_vault_env_keys(
                         vault_id,
                         project_name,
                         project_path,
                         env,
-                        operation,
+                        keys,
                         source,
                     )
                 }
@@ -3879,7 +3957,7 @@ fn mutate_existing_secrets_env<T>(
                 #[cfg(not(target_os = "macos"))]
                 {
                     let _ = (project_name, project_path);
-                    fallback::mutate_existing_vault_file_env(vault_id, env, operation, source)
+                    fallback::delete_vault_file_env_keys(vault_id, env, keys, source)
                 }
             }
         },
@@ -6482,5 +6560,158 @@ KEY3=no-quotes"#;
         .expect("overrides-only projection must not false-deny when values blob was unprojected");
         assert_eq!(allowed.values_environment, "default");
         assert!(allowed.values.is_empty());
+    }
+
+    fn sample_brokered_mirror(env: &str, key: &str) -> BrokeredMirror {
+        BrokeredMirror(std::collections::BTreeMap::from([(
+            env.to_owned(),
+            std::collections::BTreeMap::from([(
+                key.to_owned(),
+                BrokeredKeyEntry {
+                    binding_id: "b-pg-1".to_owned(),
+                    generation: 1,
+                    kind: "postgresql".to_owned(),
+                    label: "Supabase transaction pooler".to_owned(),
+                    hidden_form: "postgresql://postgres:[hidden]@db.example.test:5432/postgres"
+                        .to_owned(),
+                    placeholder_shape: "pg-uri".to_owned(),
+                },
+            )]),
+        )]))
+    }
+
+    #[test]
+    fn named_environment_with_brokered_binding_does_not_fall_back_to_default_raw_values() {
+        let mirror = sample_brokered_mirror("prod", "DATABASE_URL");
+        let default_values = HashMap::from([(
+            "default".to_owned(),
+            HashMap::from([("DATABASE_URL".to_owned(), "postgres://dev-local".to_owned())]),
+        )]);
+
+        let stored = StoredEnvironmentsWithProtection {
+            values: default_values.clone(),
+            overrides: std::collections::BTreeMap::new(),
+            protection: EffectiveProtection::Protected(ProtectionRecord::empty("proj-1")),
+            brokered: EffectiveBrokered::Mirror(mirror.clone()),
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
+        };
+        assert_eq!(stored.environment_names(), vec!["default", "prod"]);
+
+        let prod_excl = stored.run_environment_excluding_overrides(Some("prod"));
+        assert_eq!(prod_excl.values_environment, "prod");
+        assert!(prod_excl.values.is_empty());
+
+        let prod_selected = select_run_environment_excluding_overrides(stored, false, Some("prod"))
+            .expect("select prod");
+        assert_eq!(prod_selected.values_environment, "prod");
+        assert!(prod_selected.values.is_empty());
+
+        let all_run = AllRunEnvironments {
+            values: default_values,
+            overrides: HashMap::new(),
+            overrides_identity: None,
+            protection: EffectiveProtection::Protected(ProtectionRecord::empty("proj-1")),
+            brokered: EffectiveBrokered::Mirror(mirror),
+            has_brokered_credentials: true,
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
+        };
+        assert_eq!(all_run.environment_names(), vec!["default", "prod"]);
+        let prod_run = all_run.run_environment(Some("prod"));
+        assert_eq!(prod_run.values_environment, "prod");
+        assert!(prod_run.values.is_empty());
+
+        // Named environment without its own bindings does NOT inherit `default` bindings,
+        // and still falls back to `default` raw values when `staging` has none of its own.
+        let staging_run = all_run.run_environment(Some("staging"));
+        assert_eq!(staging_run.values_environment, "default");
+        assert_eq!(
+            staging_run.values.get("DATABASE_URL").map(String::as_str),
+            Some("postgres://dev-local")
+        );
+        assert_eq!(
+            staging_run.brokered.environment_entries("staging"),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn unreadable_brokered_mirror_suppresses_default_fallback_and_blocks_cloud_sync() {
+        let mirror = sample_brokered_mirror("prod", "DATABASE_URL");
+        assert!(check_sync_allowed_for_brokered(&EffectiveBrokered::None).is_ok());
+        assert!(check_sync_allowed_for_brokered(&EffectiveBrokered::Mirror(mirror)).is_err());
+        assert!(
+            check_sync_allowed_for_brokered(&EffectiveBrokered::FailClosed {
+                reason: "corrupt".to_owned(),
+            })
+            .is_err()
+        );
+
+        let stored = StoredEnvironmentsWithProtection {
+            values: HashMap::from([(
+                "default".to_owned(),
+                HashMap::from([("SECRET".to_owned(), "dev-secret".to_owned())]),
+            )]),
+            overrides: std::collections::BTreeMap::new(),
+            protection: EffectiveProtection::Protected(ProtectionRecord::empty("proj-1")),
+            brokered: EffectiveBrokered::FailClosed {
+                reason: "corrupt mirror".to_owned(),
+            },
+            values_projected: false,
+            cross_class_tainted_keys: std::collections::BTreeSet::new(),
+        };
+        let prod = stored.run_environment_excluding_overrides(Some("prod"));
+        assert_eq!(prod.values_environment, "prod");
+        assert!(prod.values.is_empty());
+    }
+
+    #[test]
+    fn delete_env_refuses_converted_brokered_key_and_preserves_values_item_when_emptied() {
+        with_forced_file_vault_backend(|| {
+            let project = tempfile::tempdir().expect("project");
+            std::fs::write(
+                project.path().join("lpm.json"),
+                r#"{"name":"brokered-delete-test","vault":"proj-broker-del"}"#,
+            )
+            .expect("write lpm.json");
+
+            set_env(project.path(), "default", &[("APP_NAME", "acme")]).expect("set raw key");
+
+            let prot = ProtectionRecord::empty("proj-broker-del");
+            let mirror = sample_brokered_mirror("default", "DATABASE_URL");
+            test_protection::plant_protected_project(project.path(), &prot, Some(&mirror))
+                .expect("seed protected + brokered mirror");
+
+            // Deleting a brokered key (even though absent from raw values) must fail closed.
+            let err = delete_env(
+                project.path(),
+                "default",
+                &["DATABASE_URL"],
+                &history::Source::new(history::Action::Delete),
+            )
+            .expect_err("deleting a brokered key must be refused");
+            assert!(
+                parse_env_hidden_weaken_refused(&err).is_some(),
+                "unexpected error: {err}"
+            );
+
+            // Deleting the last raw key succeeds and keeps the values item intact on disk.
+            let removed = delete_env(
+                project.path(),
+                "default",
+                &["APP_NAME"],
+                &history::Source::new(history::Action::Delete),
+            )
+            .expect("delete raw key");
+            assert_eq!(removed, vec!["APP_NAME".to_owned()]);
+
+            let after = fallback::read_all_environments("proj-broker-del").expect("read vault");
+            assert!(
+                after.is_some(),
+                "values item must remain present as empty environments map"
+            );
+            assert!(after.unwrap().get("default").is_none_or(HashMap::is_empty));
+        });
     }
 }

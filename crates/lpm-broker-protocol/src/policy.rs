@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lpm_env_companion::account::CompanionAccount;
-use lpm_env_companion::graph::{AccessClass, record_access_class};
+use lpm_env_companion::brokered::BROKERED_FEATURE;
+use lpm_env_companion::graph::{AccessClass, BROKERED_SENTINEL_KIND, record_access_class};
 use lpm_env_companion::marker::{FeatureState, Level, Marker};
 use lpm_env_companion::protection::{BROKERED_KIND, PROTECTION_FEATURE, PROTECTION_KIND};
 use zeroize::Zeroizing;
@@ -243,8 +244,8 @@ pub fn validate_account_for_vault(
     })
 }
 
-/// Checks that a marker update never removes or weakens `protected` (its
-/// version, `ifUnsupported` floor, `Active` state, or `protection`/`brokered`
+/// Checks that a marker update never removes or weakens `protected` or
+/// `brokered` (version, `ifUnsupported` floor, `Active` state, or required
 /// kinds) through the broker proxy.
 pub fn validate_marker_update_preserves_protection(
     vault_id: &str,
@@ -261,30 +262,55 @@ pub fn validate_marker_update_preserves_protection(
     let Ok(existing) = Marker::parse(vault_id, existing_bytes) else {
         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
     };
-    let Some(existing_prot) = existing.feature(PROTECTION_FEATURE) else {
+    let existing_prot = existing.feature(PROTECTION_FEATURE);
+    let existing_brokered = existing.feature(BROKERED_FEATURE);
+    if existing_prot.is_none() && existing_brokered.is_none() {
         return Ok(());
-    };
+    }
     let Ok(updated) = Marker::parse(vault_id, new_marker_bytes) else {
         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
     };
-    let Some(updated_prot) = updated.feature(PROTECTION_FEATURE) else {
-        return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
-    };
-    if updated.state != existing.state
-        || updated.restore != existing.restore
-        || updated_prot.version < existing_prot.version
-        || updated_prot.if_unsupported < existing_prot.if_unsupported
-        || updated_prot.if_unsupported < Level::Refuse
-        || (existing_prot.state == FeatureState::Active
-            && updated_prot.state != FeatureState::Active)
-    {
+    if updated.state != existing.state || updated.restore != existing.restore {
         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
     }
-    for required_kind in &existing_prot.kinds {
-        if (required_kind == PROTECTION_KIND || required_kind == BROKERED_KIND)
-            && !updated_prot.kinds.iter().any(|k| k == required_kind)
+    if let Some(existing_prot) = existing_prot {
+        let Some(updated_prot) = updated.feature(PROTECTION_FEATURE) else {
+            return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+        };
+        if updated_prot.version < existing_prot.version
+            || updated_prot.if_unsupported < existing_prot.if_unsupported
+            || updated_prot.if_unsupported < Level::Refuse
+            || (existing_prot.state == FeatureState::Active
+                && updated_prot.state != FeatureState::Active)
         {
             return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+        }
+        for required_kind in &existing_prot.kinds {
+            if (required_kind == PROTECTION_KIND || required_kind == BROKERED_KIND)
+                && !updated_prot.kinds.iter().any(|k| k == required_kind)
+            {
+                return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+            }
+        }
+    }
+    if let Some(existing_brokered) = existing_brokered {
+        let Some(updated_brokered) = updated.feature(BROKERED_FEATURE) else {
+            return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+        };
+        if updated_brokered.version < existing_brokered.version
+            || updated_brokered.if_unsupported < existing_brokered.if_unsupported
+            || updated_brokered.if_unsupported < Level::Refuse
+            || (existing_brokered.state == FeatureState::Active
+                && updated_brokered.state != FeatureState::Active)
+        {
+            return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+        }
+        for required_kind in &existing_brokered.kinds {
+            if required_kind == BROKERED_SENTINEL_KIND
+                && !updated_brokered.kinds.iter().any(|k| k == required_kind)
+            {
+                return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
+            }
         }
     }
     Ok(())
@@ -357,7 +383,9 @@ pub fn validate_operation(
             return Err(OperationPolicyViolation::ForbiddenCacheHmacMutation);
         }
         AccountKind::CompanionRecord { kind: rec_kind, .. }
-            if rec_kind == PROTECTION_KIND || rec_kind == BROKERED_KIND =>
+            if rec_kind == PROTECTION_KIND
+                || rec_kind == BROKERED_KIND
+                || rec_kind == BROKERED_SENTINEL_KIND =>
         {
             return Err(
                 OperationPolicyViolation::ForbiddenProtectionRecordMutation {
@@ -375,7 +403,9 @@ pub fn validate_operation(
                     let Ok(parsed) = Marker::parse(&ctx.vault_id, existing) else {
                         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
                     };
-                    if parsed.feature(PROTECTION_FEATURE).is_some() {
+                    if parsed.feature(PROTECTION_FEATURE).is_some()
+                        || parsed.feature(BROKERED_FEATURE).is_some()
+                    {
                         return Err(OperationPolicyViolation::ForbiddenMarkerDowngrade);
                     }
                 }
@@ -1076,6 +1106,72 @@ mod tests {
             Err(OperationPolicyViolation::DuplicateOperationId(
                 "dup".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn marker_update_and_delete_refuse_dropping_brokered_feature_or_sentinel_kind() {
+        let vault_id = "proj-b";
+        let mut marker = Marker::empty(vault_id, lpm_env_companion::marker::ProjectState::Active);
+        marker.features.insert(
+            PROTECTION_FEATURE.to_owned(),
+            lpm_env_companion::protection::protected_feature_entry(),
+        );
+        marker.features.insert(
+            BROKERED_FEATURE.to_owned(),
+            lpm_env_companion::brokered::brokered_feature_entry(),
+        );
+        let existing_bytes = marker.encode().expect("encode marker");
+
+        // Dropping `brokered` while keeping `protected` must be refused.
+        let mut dropped_brokered = marker.clone();
+        dropped_brokered.features.remove(BROKERED_FEATURE);
+        assert_eq!(
+            validate_marker_update_preserves_protection(
+                vault_id,
+                &ExistingMarkerState::Present(existing_bytes.clone()),
+                &dropped_brokered.encode().expect("encode"),
+            ),
+            Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
+        );
+
+        // Switching `brokered` to `removing` must be refused.
+        let mut removing_brokered = marker.clone();
+        removing_brokered
+            .features
+            .get_mut(BROKERED_FEATURE)
+            .unwrap()
+            .state = FeatureState::Removing;
+        assert_eq!(
+            validate_marker_update_preserves_protection(
+                vault_id,
+                &ExistingMarkerState::Present(existing_bytes.clone()),
+                &removing_brokered.encode().expect("encode"),
+            ),
+            Err(OperationPolicyViolation::ForbiddenMarkerDowngrade)
+        );
+
+        // Mutating the sentinel companion record kind is forbidden.
+        let ctx = AccountScopeContext {
+            vault_id: vault_id.to_owned(),
+            values_require_approval: false,
+            allowed_stage_accounts: Vec::new(),
+            existing_marker: ExistingMarkerState::Present(existing_bytes),
+        };
+        let sentinel_op = TypedKeychainOp::Update {
+            operation_id: OperationId::new("op-sentinel").unwrap(),
+            account: record_account(BROKERED_SENTINEL_KIND, vault_id, None),
+            data: Zeroizing::new(b"{}".to_vec()),
+            access: WriteAccessIntent::KeepExisting,
+            environments: EnvironmentScope::AllProjectEnvironments,
+        };
+        assert_eq!(
+            validate_operation(&sentinel_op, &ctx, RequestMode::Normal),
+            Err(
+                OperationPolicyViolation::ForbiddenProtectionRecordMutation {
+                    kind: BROKERED_SENTINEL_KIND.to_owned(),
+                }
+            )
         );
     }
 }
