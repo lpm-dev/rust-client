@@ -2721,7 +2721,7 @@ fn peer_binding_uses_declared_range_when_multiple_unsplit_versions_exist() {
         });
     let bound_peers = compute_resolved_peers(
         &plugin_pkg,
-        "1.0.0",
+        &NpmVersion::new(1, 0, 0),
         &cache,
         &peer_candidates,
         &ResolverPolicy::default(),

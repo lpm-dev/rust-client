@@ -26,7 +26,7 @@ use super::prelude::*;
 /// already does.
 pub(super) fn compute_resolved_peers(
     consumer: &ResolverPackage,
-    consumer_version: &str,
+    consumer_version: &NpmVersion,
     cache: &HashMap<CanonicalKey, std::sync::Arc<CachedPackageInfo>>,
     resolved_versions: &HashMap<String, Vec<(ResolverPackage, String)>>,
     policy: &ResolverPolicy,
@@ -35,7 +35,9 @@ pub(super) fn compute_resolved_peers(
     let Some(info) = cache.get(&key) else {
         return Ok(Vec::new());
     };
-    let Some(peer_dependencies) = info.peer_dependencies(consumer_version) else {
+    let Some(peer_dependencies) =
+        crate::effective_deps::effective_peer_dependencies(info, consumer_version)
+    else {
         return Ok(Vec::new());
     };
     let mut peers = Vec::with_capacity(peer_dependencies.len());
@@ -813,7 +815,6 @@ pub fn check_unmet_peers(
     let mut warnings = Vec::new();
 
     for resolved_pkg in resolved {
-        let ver_str = resolved_pkg.version.to_string();
         let canonical = resolved_pkg.package.canonical_name();
 
         // Look up this package's peer deps for its actual resolved
@@ -823,7 +824,9 @@ pub fn check_unmet_peers(
         let Some(info) = cache.get(&key) else {
             continue;
         };
-        let Some(peer_dependencies) = info.peer_dependencies(&ver_str) else {
+        let Some(peer_dependencies) =
+            crate::effective_deps::effective_peer_dependencies(info, &resolved_pkg.version)
+        else {
             continue;
         };
 
@@ -832,7 +835,8 @@ pub fn check_unmet_peers(
             let peer_range_str = peer.range;
             let target_name = peer.alias.unwrap_or(peer_name);
             let parsed_range = NpmRange::parse_registry_spec(peer_range_str).ok();
-            let target_info = cache.get(&CanonicalKey::from_dep_name(target_name));
+            let target_info =
+                cache.get(&crate::effective_deps::effective_peer_canonical_key(&peer));
             let tagged_version = parsed_range.as_ref().and_then(|range| {
                 target_info.and_then(|info| info.tagged_version_for_range(range))
             });
@@ -905,7 +909,7 @@ pub fn check_unmet_peers(
                     }
                     warnings.push(PeerWarning {
                         package: canonical.clone(),
-                        version: ver_str.clone(),
+                        version: resolved_pkg.version.to_string(),
                         peer: peer_name.to_owned(),
                         target: target_name.to_owned(),
                         required_range: peer_range_str.to_owned(),
@@ -931,7 +935,7 @@ pub fn check_unmet_peers(
                     }
                     warnings.push(PeerWarning {
                         package: canonical.clone(),
-                        version: ver_str.clone(),
+                        version: resolved_pkg.version.to_string(),
                         peer: peer_name.to_owned(),
                         target: target_name.to_owned(),
                         required_range: peer_range_str.to_owned(),

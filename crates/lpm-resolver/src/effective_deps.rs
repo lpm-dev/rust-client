@@ -1,10 +1,11 @@
-//! Shared zero-allocation accessors for a resolved version's effective
-//! dependencies and peer dependencies.
+//! Shared typed accessors for a resolved version's dependencies and peer
+//! dependencies in [`CachedPackageInfo`].
 //!
-//! Centralizes manifest edge reads behind one seam so downstream graph
-//! overlays (`packageExtensions`, transitive removal overrides) apply
-//! consistently across edge expansion, policy lookahead, speculative
-//! prefetch, and PubGrub fallback without duplicating lookup logic.
+//! Routes manifest edge reads across edge expansion, policy lookahead,
+//! speculative prefetch, peer evaluation, and PubGrub fallback through typed
+//! `&NpmVersion` lookups (avoiding `version.to_string()` formatting on the hot
+//! path for non-build versions) while preserving sorted name order,
+//! `ExactSizeIterator`, and peer-shadowing invariants of [`CachedPackageInfo`].
 
 use crate::npm_version::NpmVersion;
 use crate::package::CanonicalKey;
@@ -13,8 +14,8 @@ use crate::provider::{
     ManifestPeerDependencyRef,
 };
 
-/// Return an iterator over the effective regular/optional/bundled dependency
-/// declarations of `version` in `info` without formatting `version`.
+/// Return an iterator over the regular/optional/bundled dependency
+/// declarations of `version` in `info` without formatting non-build versions.
 #[inline]
 pub(crate) fn effective_dependencies<'a>(
     info: &'a CachedPackageInfo,
@@ -23,8 +24,8 @@ pub(crate) fn effective_dependencies<'a>(
     info.dependencies_of(version)
 }
 
-/// Return an iterator over the effective `peerDependencies` declarations of
-/// `version` in `info` without formatting `version`.
+/// Return an iterator over the `peerDependencies` declarations of `version`
+/// in `info` without formatting non-build versions.
 #[inline]
 pub(crate) fn effective_peer_dependencies<'a>(
     info: &'a CachedPackageInfo,
@@ -182,5 +183,74 @@ mod tests {
         assert!(canonicals.contains(&CanonicalKey::from_dep_name("react")));
         assert!(canonicals.contains(&CanonicalKey::from_dep_name("@org/target")));
         assert!(effective_peer_dependencies(&info, &v3).is_none());
+    }
+
+    #[test]
+    fn effective_dependencies_matches_string_lookup_for_build_metadata_and_prereleases() {
+        let versions = vec![
+            ManifestVersion {
+                version: NpmVersion::parse("1.0.0+build.1").unwrap(),
+                dependencies: vec![ManifestDependency {
+                    name: "build-dep".to_string(),
+                    range: "^1.0.0".to_string(),
+                    alias: None,
+                    optional: false,
+                    bundled: false,
+                }],
+                peer_dependencies: Vec::new(),
+                node_engine: None,
+                platform: None,
+                dist: CachedDistInfo::default(),
+            },
+            ManifestVersion {
+                version: NpmVersion::parse("1.0.0-alpha.1").unwrap(),
+                dependencies: vec![ManifestDependency {
+                    name: "pre-dep".to_string(),
+                    range: "^2.0.0".to_string(),
+                    alias: None,
+                    optional: false,
+                    bundled: false,
+                }],
+                peer_dependencies: Vec::new(),
+                node_engine: None,
+                platform: None,
+                dist: CachedDistInfo::default(),
+            },
+        ];
+        let info = CachedPackageInfo::from_manifest_versions(
+            None,
+            true,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            None,
+            versions,
+        );
+
+        for query in [
+            "1.0.0",
+            "1.0.0+build.1",
+            "1.0.0+build.2",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.2",
+        ] {
+            let parsed = NpmVersion::parse(query).unwrap();
+            let typed: Option<Vec<&str>> =
+                effective_dependencies(&info, &parsed).map(|iter| iter.map(|d| d.name).collect());
+            let by_str: Option<Vec<&str>> = info
+                .dependencies(&parsed.to_string())
+                .map(|iter| iter.map(|d| d.name).collect());
+            assert_eq!(typed, by_str, "mismatch for query `{query}`");
+        }
+    }
+
+    #[test]
+    fn effective_dependencies_returns_none_without_panicking_when_versions_mutated_manually() {
+        let mut info = CachedPackageInfo::empty();
+        info.versions = std::sync::Arc::from(vec![NpmVersion::new(1, 0, 0)]);
+        let v1 = NpmVersion::new(1, 0, 0);
+        assert!(effective_dependencies(&info, &v1).is_none());
+        assert!(effective_peer_dependencies(&info, &v1).is_none());
     }
 }

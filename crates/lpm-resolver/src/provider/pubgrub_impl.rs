@@ -429,7 +429,6 @@ impl DependencyProvider for LpmDependencyProvider {
 
         self.ensure_cached(package)?;
 
-        let ver_str = version.to_string();
         let key = CanonicalKey::from(package);
         if let Some(reason) = self
             .unusable_versions
@@ -472,7 +471,7 @@ impl DependencyProvider for LpmDependencyProvider {
             }
             if bundled_count > 0 {
                 tracing::debug!(
-                    "skipping {bundled_count} bundled dep(s) of {package}@{ver_str} \
+                    "skipping {bundled_count} bundled dep(s) of {package}@{version} \
                          — provided by parent's tarball"
                 );
             }

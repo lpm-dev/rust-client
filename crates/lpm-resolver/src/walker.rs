@@ -997,10 +997,9 @@ fn expand_deps_from_info(
         if dependency.bundled {
             continue;
         }
-        let target_name = dependency.alias.unwrap_or(dependency.name);
         let dep_key = crate::effective_deps::effective_dependency_canonical_key(&dependency);
         if seen.insert(dep_key) {
-            next_level.push(target_name.to_string());
+            next_level.push(dependency.alias.unwrap_or(dependency.name).to_string());
         }
     }
 }
