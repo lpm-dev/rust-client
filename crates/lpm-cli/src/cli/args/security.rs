@@ -168,6 +168,18 @@ Secret scans fail on any secret finding. Incomplete scans always fail."
         conflicts_with_all = ["secrets", "fix"]
     )]
     pub(crate) query: Option<commands::query::QuerySelector>,
+
+    /// Ignore `package.json > lpm.audit.ignore` advisory exceptions for this run.
+    #[arg(long, conflicts_with = "secrets")]
+    pub(crate) no_ignores: bool,
+
+    /// Fail if any configured `lpm.audit.ignore` entry is expired or unused.
+    #[arg(long, conflicts_with_all = ["secrets", "fix", "no_ignores"])]
+    pub(crate) strict_ignores: bool,
+
+    /// Fail if any vulnerability was suppressed by `lpm.audit.ignore`.
+    #[arg(long, conflicts_with_all = ["secrets", "fix", "no_ignores"])]
+    pub(crate) fail_on_ignored: bool,
 }
 
 #[derive(Args)]

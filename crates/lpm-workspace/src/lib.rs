@@ -9,6 +9,7 @@
 //! Protocols: `workspace:*`, `catalog:`, and `catalog:{name}`.
 //! `--filter` and workspace-aware `run` are supported.
 
+mod audit_config;
 mod catalog;
 mod compat;
 mod discovery;
@@ -17,6 +18,11 @@ mod package_json;
 mod protocols;
 mod trust;
 
+pub use audit_config::{
+    AuditConfig, AuditIgnoreExpiry, AuditIgnoreOrigin, AuditIgnorePackageSelector, AuditIgnoreRule,
+    PnpmAuditConfigIds, extract_pnpm_audit_config_ids, is_valid_advisory_id, merge_audit_configs,
+    parse_audit_config,
+};
 pub use catalog::{
     CatalogReferences, collect_catalog_references, prune_unused_package_json_catalogs,
     prune_unused_pnpm_workspace_catalogs,
@@ -24,8 +30,9 @@ pub use catalog::{
 pub use compat::{
     ENGINES_BUN_IGNORED_META, ENGINES_NPM_IGNORED_META, ENGINES_PNPM_IGNORED_META,
     ENGINES_YARN_IGNORED_META, MANIFEST_COMPAT_CATALOG, ManifestCompatCatalogEntry,
-    ManifestCompatIssue, ManifestCompatSeverity, PNPM_OVERRIDES_DRIFT_META,
-    PNPM_PATCHES_DRIFT_META, PNPM_PEER_RULES_DRIFT_META, UNSUPPORTED_OVERRIDE_VALUES_META,
+    ManifestCompatIssue, ManifestCompatSeverity, PNPM_AUDIT_CONFIG_DRIFT_META,
+    PNPM_OVERRIDES_DRIFT_META, PNPM_PATCHES_DRIFT_META, PNPM_PEER_RULES_DRIFT_META,
+    UNSUPPORTED_OVERRIDE_VALUES_META,
 };
 pub use discovery::{
     DirectoryIdentity, LpmHomeAtProjectState, OpenWorkspaceRoot, PublishProjectionContext,

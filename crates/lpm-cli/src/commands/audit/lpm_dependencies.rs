@@ -33,13 +33,21 @@ impl<'a> LpmDependencyAdvisories<'a> {
         packages: &'a [DiscoveredPackage],
         vulnerabilities: &'a [OsvVulnerability],
     ) -> Self {
+        let refs: Vec<&'a OsvVulnerability> = vulnerabilities.iter().collect();
+        Self::from_refs(packages, &refs)
+    }
+
+    pub(super) fn from_refs(
+        packages: &'a [DiscoveredPackage],
+        vulnerabilities: &[&'a OsvVulnerability],
+    ) -> Self {
         let mut index = Self {
             by_instance: HashMap::new(),
             by_version: HashMap::new(),
         };
         let mut flagged_versions: HashMap<(&str, &str), Vec<&OsvVulnerability>> =
             HashMap::with_capacity(vulnerabilities.len());
-        for vulnerability in vulnerabilities {
+        for &vulnerability in vulnerabilities {
             flagged_versions
                 .entry((&vulnerability.package, &vulnerability.version))
                 .or_default()

@@ -4,6 +4,7 @@ pub mod inventory;
 
 mod behavior;
 mod fix;
+mod ignore;
 mod install_summary;
 mod lpm_dependencies;
 mod osv;
@@ -27,10 +28,11 @@ use lpm_registry::RegistryClient;
 
 use crate::install_ui;
 
+pub use ignore::AuditIgnoreOptions;
 pub(crate) use policy::FailPolicy;
 use report::{
-    print_behavioral_results, print_discovery_summary, print_json_report, print_lpm_results,
-    print_osv_results, print_osv_status, print_summary,
+    print_behavioral_results, print_discovery_summary, print_ignore_results, print_json_report,
+    print_lpm_results, print_osv_results, print_osv_status, print_summary,
 };
 
 pub use fix::run_fix;
@@ -172,6 +174,9 @@ pub enum AuditCmd {
         /// Show the fixes that would be applied without changing files.
         #[arg(long)]
         dry_run: bool,
+        /// Ignore `lpm.audit.ignore` advisory exceptions for this run.
+        #[arg(long)]
+        no_ignores: bool,
     },
     /// Verify npm registry package signatures for installed packages.
     Signatures,
@@ -184,9 +189,32 @@ pub async fn run(
     level: Option<AuditLevel>,
     fail_on: Option<FailPolicy>,
     query: Option<&crate::commands::query::QuerySelector>,
+    ignore_options: AuditIgnoreOptions,
 ) -> Result<(), LpmError> {
     let store_version = lpm_store::StoreVersion::from_env();
     let fail_policy = fail_on.unwrap_or(FailPolicy::All);
+
+    // Validate `lpm.audit` before running network / behavioral scans so
+    // malformed schemas fail fast (skipped under `--no-ignores` so it works as
+    // an emergency bypass).
+    let pre_owner = (!ignore_options.no_ignores)
+        .then(|| discovery::locate_audit_owner_root(project_dir))
+        .flatten();
+    let preloaded_audit_config = if ignore_options.no_ignores {
+        Some(ignore::LoadedAuditConfig::default())
+    } else {
+        match pre_owner.as_ref() {
+            Some(owner) => Some(ignore::load_project_audit_config(
+                project_dir,
+                Some(owner.lockfile_dir.as_path()),
+                owner.allow_member_config,
+            )?),
+            None if project_dir.join("package.json").is_file() => {
+                Some(ignore::load_project_audit_config(project_dir, None, true)?)
+            }
+            None => None,
+        }
+    };
 
     let (query_match_set, preloaded_audit) = match query {
         Some(selector) => {
@@ -221,7 +249,7 @@ pub async fn run(
         lpm_packages,
         results,
         behavioral: behavioral_results,
-        osv_vulnerabilities: osv_vulns,
+        osv_vulnerabilities: raw_osv_vulns,
         osv_degraded_reason,
         checked_lpm,
     } = scan::run_scan_with_preloaded(
@@ -235,16 +263,89 @@ pub async fn run(
     )
     .await?;
 
+    let lockfile_owner = discovery
+        .lockfile_path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(discovery.project_root.as_path());
+    let allow_member_config = discovery.manager == discovery::ManagerKind::Lpm;
+    let loaded_audit_config = if ignore_options.no_ignores {
+        ignore::LoadedAuditConfig::default()
+    } else {
+        match (pre_owner.as_ref(), preloaded_audit_config) {
+            (Some(owner), Some(cfg))
+                if owner.allow_member_config == allow_member_config
+                    && lpm_workspace::is_same_directory(&owner.lockfile_dir, lockfile_owner) =>
+            {
+                cfg
+            }
+            _ => ignore::load_project_audit_config(
+                project_dir,
+                Some(lockfile_owner),
+                allow_member_config,
+            )?,
+        }
+    };
+    let now_unix = lpm_common::Timestamp::now().unix_seconds();
+    let track_unused = osv_degraded_reason.is_none()
+        && query_match_set.is_none()
+        && !(loaded_audit_config.is_workspace_root_with_members
+            && discovery.manager == discovery::ManagerKind::Lpm);
+    let mut ignore_eval = ignore::evaluate_audit_ignores(
+        raw_osv_vulns,
+        &loaded_audit_config.config,
+        now_unix,
+        ignore_options.no_ignores,
+        track_unused,
+    );
+    let osv_vulns = ignore::filter_osv_by_level(std::mem::take(&mut ignore_eval.active), level);
+    ignore_eval.ignored =
+        ignore::filter_ignored_by_level(std::mem::take(&mut ignore_eval.ignored), level);
+    let apply_ambient_expired_fail = matches!(fail_policy, FailPolicy::Vuln | FailPolicy::All);
+    ignore_eval.policy_failures = ignore::compute_ignore_policy_failures(
+        &ignore_eval,
+        ignore_options,
+        apply_ambient_expired_fail,
+    );
+
     if discovery.packages.is_empty() {
         if json_output {
-            print_json_report(&[], &[], None, &discovery, 0, &behavioral_results);
-        } else if let Some(match_set) = query_match_set.as_ref() {
-            install_ui::warn_untrusted(&format!(
-                "No packages matched selector `{}`.",
-                lpm_common::sanitize_terminal_inline(&match_set.selector)
-            ));
+            print_json_report(
+                &[],
+                &[],
+                None,
+                &discovery,
+                0,
+                &behavioral_results,
+                &ignore_eval,
+            );
         } else {
-            install_ui::warn("No packages found to audit");
+            if let Some(match_set) = query_match_set.as_ref() {
+                install_ui::warn_untrusted(&format!(
+                    "No packages matched selector `{}`.",
+                    lpm_common::sanitize_terminal_inline(&match_set.selector)
+                ));
+            } else {
+                install_ui::warn("No packages found to audit");
+            }
+            print_ignore_results(&ignore_eval);
+            if ignore_options.strict_ignores
+                && !ignore_eval.unused_ignores_checked
+                && !ignore_eval.ignores_disabled
+            {
+                install_ui::warn(
+                    "Unused audit ignore tracking was skipped for this scoped audit (--query or multi-member workspace root).",
+                );
+            }
+            if !ignore_eval.policy_failures.is_empty() {
+                install_ui::warn_untrusted(&format!(
+                    "Audit ignore policy failed · {}",
+                    ignore_eval.format_policy_failures()
+                ));
+            }
+        }
+        if !ignore_eval.policy_failures.is_empty() {
+            return Err(LpmError::ExitCode(1));
         }
         return Ok(());
     }
@@ -258,6 +359,7 @@ pub async fn run(
             &discovery,
             checked_lpm,
             &behavioral_results,
+            &ignore_eval,
         );
     } else {
         // Human-readable output — three-tier separation
@@ -270,6 +372,15 @@ pub async fn run(
 
         // Section 2: Vulnerabilities (OSV)
         print_osv_results(&osv_vulns);
+        print_ignore_results(&ignore_eval);
+        if ignore_options.strict_ignores
+            && !ignore_eval.unused_ignores_checked
+            && !ignore_eval.ignores_disabled
+        {
+            install_ui::warn(
+                "Unused audit ignore tracking was skipped for this scoped audit (--query or multi-member workspace root).",
+            );
+        }
 
         // Section 3: Suspicious behaviors (from behavioral analysis)
         print_behavioral_results(&results, &lpm_packages);
@@ -299,12 +410,15 @@ pub async fn run(
             &discovery,
             checked_lpm,
             osv_degraded_reason.is_some(),
+            &ignore_eval,
         );
     }
 
     if osv_degraded_reason.is_some() || !behavioral_results.coverage.complete {
         return Err(LpmError::ExitCode(1));
     }
+
+    let ignore_policy_failed = !ignore_eval.policy_failures.is_empty();
 
     // ── Exit code: non-zero based on --fail-on policy ──
     let has_vulns = !osv_vulns.is_empty();
@@ -318,23 +432,24 @@ pub async fn run(
         .iter()
         .any(|r| r.issues.iter().any(|i| i.severity == "high"));
 
-    let should_fail = match fail_policy {
-        FailPolicy::Vuln => has_vulns,
-        FailPolicy::Behavior => has_critical_behavior || has_high_behavior,
-        FailPolicy::Secrets => false,
-        // Default (All): critical behaviors + vulns. High behaviors only
-        // trigger failure when --fail-on is explicitly specified, to avoid
-        // breaking existing CI pipelines that tolerate eval() usage.
-        FailPolicy::All => {
-            if fail_on.is_some() {
-                // Explicit --fail-on all: include high behaviors
-                has_vulns || has_critical_behavior || has_high_behavior
-            } else {
-                // Implicit default: backward-compatible (critical + vulns only)
-                has_vulns || has_critical_behavior
+    let should_fail = ignore_policy_failed
+        || match fail_policy {
+            FailPolicy::Vuln => has_vulns,
+            FailPolicy::Behavior => has_critical_behavior || has_high_behavior,
+            FailPolicy::Secrets => false,
+            // Default (All): critical behaviors + vulns. High behaviors only
+            // trigger failure when --fail-on is explicitly specified, to avoid
+            // breaking existing CI pipelines that tolerate eval() usage.
+            FailPolicy::All => {
+                if fail_on.is_some() {
+                    // Explicit --fail-on all: include high behaviors
+                    has_vulns || has_critical_behavior || has_high_behavior
+                } else {
+                    // Implicit default: backward-compatible (critical + vulns only)
+                    has_vulns || has_critical_behavior
+                }
             }
-        }
-    };
+        };
 
     if should_fail {
         return Err(LpmError::ExitCode(1));

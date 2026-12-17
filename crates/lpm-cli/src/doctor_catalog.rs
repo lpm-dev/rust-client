@@ -2048,6 +2048,18 @@ pub static PNPM_PEER_RULES_DRIFT: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static PNPM_AUDIT_CONFIG_DRIFT: CheckEntry = CheckEntry {
+    code: lpm_workspace::PNPM_AUDIT_CONFIG_DRIFT_META.code,
+    name: lpm_workspace::PNPM_AUDIT_CONFIG_DRIFT_META.name,
+    category: Category::ManifestCompat,
+    tier: Tier::Extended,
+    description: lpm_workspace::PNPM_AUDIT_CONFIG_DRIFT_META.description,
+    when_fires: lpm_workspace::PNPM_AUDIT_CONFIG_DRIFT_META.when_fires,
+    remediation: lpm_workspace::PNPM_AUDIT_CONFIG_DRIFT_META.remediation,
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 pub static ENGINES_NPM_IGNORED: CheckEntry = CheckEntry {
     code: lpm_workspace::ENGINES_NPM_IGNORED_META.code,
     name: lpm_workspace::ENGINES_NPM_IGNORED_META.name,
@@ -2200,6 +2212,7 @@ pub static MANIFEST_COMPAT_ENTRIES: &[&CheckEntry] = &[
     &PNPM_OVERRIDES_DRIFT,
     &PNPM_PATCHES_DRIFT,
     &PNPM_PEER_RULES_DRIFT,
+    &PNPM_AUDIT_CONFIG_DRIFT,
     &ENGINES_NPM_IGNORED,
     &ENGINES_PNPM_IGNORED,
     &ENGINES_YARN_IGNORED,
@@ -2388,6 +2401,10 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &CRON_PROJECT_MISSING,
     &CRON_JOB_FAILING,
     &CRON_REGISTRY_CORRUPT,
+    &AUDIT_IGNORE_CONFIG_INVALID,
+    &AUDIT_IGNORE_EXPIRED,
+    &AUDIT_IGNORE_MISSING_METADATA,
+    &AUDIT_IGNORE_PACKAGE_UNMATCHED,
 ];
 
 /// One row in the unified inventory surface used by `lpm doctor list`.
@@ -2518,6 +2535,54 @@ pub static NAMED_QUERY_CHECKS_FAILED: CheckEntry = CheckEntry {
     when_fires: "A configured named query exceeded its expectation, had undecided packages, or failed validation.",
     remediation: "Run `lpm query --check` to inspect failing named checks and fix the offending dependencies or rules.",
     possible_severities: &[Severity::Fail],
+    auto_fix: None,
+};
+
+pub static AUDIT_IGNORE_CONFIG_INVALID: CheckEntry = CheckEntry {
+    code: "audit_ignore_config_invalid",
+    name: "Audit ignore configuration",
+    category: Category::Policy,
+    tier: Tier::Fast,
+    description: "`package.json > lpm > audit` contains invalid fields, advisory IDs, expiry timestamps, or package selectors.",
+    when_fires: "The project declares `lpm.audit` in `package.json` and strict schema validation rejects one or more entries.",
+    remediation: "Fix the reported `lpm.audit` entry in `package.json` and re-run `lpm doctor` or `lpm audit`.",
+    possible_severities: &[Severity::Fail],
+    auto_fix: None,
+};
+
+pub static AUDIT_IGNORE_EXPIRED: CheckEntry = CheckEntry {
+    code: "audit_ignore_expired",
+    name: "Expired audit ignores",
+    category: Category::Policy,
+    tier: Tier::Fast,
+    description: "One or more `package.json > lpm > audit.ignore` rules have passed their `expires` timestamp.",
+    when_fires: "An ignore rule in `lpm.audit.ignore` has an `expires` value in the past; expired rules no longer suppress vulnerabilities.",
+    remediation: "Upgrade the affected dependency and remove the expired rule, or review and extend its expiry with a documented reason.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
+pub static AUDIT_IGNORE_MISSING_METADATA: CheckEntry = CheckEntry {
+    code: "audit_ignore_missing_metadata",
+    name: "Audit ignore metadata",
+    category: Category::Policy,
+    tier: Tier::Fast,
+    description: "One or more `package.json > lpm > audit.ignore` entries omit `reason` or `expires`.",
+    when_fires: "An ignore entry uses bare shorthand (`\"GHSA-...\"`) or an object missing `reason` or `expires`.",
+    remediation: "Document why the advisory is ignored and when to re-evaluate by using `{ \"id\", \"reason\", \"expires\" }`.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
+pub static AUDIT_IGNORE_PACKAGE_UNMATCHED: CheckEntry = CheckEntry {
+    code: "audit_ignore_package_unmatched",
+    name: "Unmatched audit ignore package scope",
+    category: Category::Policy,
+    tier: Tier::Fast,
+    description: "One or more `packages` selectors in `lpm.audit.ignore` do not match any locked package in `lpm.lock`.",
+    when_fires: "A package or exact version listed in `lpm.audit.ignore[].packages` is absent from the current `lpm.lock`.",
+    remediation: "Remove stale ignore entries whose target package or version is no longer installed.",
+    possible_severities: &[Severity::Warn],
     auto_fix: None,
 };
 

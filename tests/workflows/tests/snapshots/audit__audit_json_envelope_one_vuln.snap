@@ -1,6 +1,5 @@
 ---
 source: tests/workflows/tests/audit.rs
-assertion_line: 3460
 expression: envelope
 ---
 {
@@ -23,6 +22,7 @@ expression: envelope
   "total_issues": 1,
   "total_capabilities": 0,
   "osv_vulnerabilities": 1,
+  "ignored_osv_vulnerabilities": 0,
   "counts": {
     "critical": 0,
     "high": 1,
@@ -58,5 +58,8 @@ expression: envelope
       "summary": "Snapshot fixture vuln",
       "severity": "HIGH"
     }
-  ]
+  ],
+  "ignored_vulnerabilities": [],
+  "expired_ignores": [],
+  "unused_ignores": []
 }

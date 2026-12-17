@@ -5363,3 +5363,592 @@ fn audit_signatures_that_skips_every_package_does_not_load_registry_tls_settings
     );
     assert!(report.to_string().contains("acme.widget"), "{report}");
 }
+
+#[tokio::test]
+async fn audit_ignores_suppress_by_ghsa_and_cve_alias_enforce_expiry_and_cli_flags_with_json_snapshot()
+ {
+    let project = TempProject::empty(
+        r#"{
+            "name": "audit-ignores-app",
+            "version": "1.0.0",
+            "dependencies": { "snap-pkg": "^1.0.0" },
+            "lpm": {
+                "audit": {
+                    "failOnExpiredIgnores": true,
+                    "ignore": [
+                        {
+                            "id": "CVE-2026-4242",
+                            "reason": "Mitigated by input cap",
+                            "expires": "2099-01-01",
+                            "packages": ["snap-pkg@1.0.0"]
+                        },
+                        {
+                            "id": "GHSA-expired-1111",
+                            "reason": "Past deadline",
+                            "expires": "2020-01-01"
+                        },
+                        {
+                            "id": "GHSA-unused-9999",
+                            "reason": "Fixed upstream",
+                            "expires": "2099-01-01"
+                        }
+                    ]
+                }
+            }
+        }"#,
+    );
+    let mock = MockRegistry::start().await;
+    install_one(&project, &mock, "snap-pkg").await;
+
+    let mut aliased_vuln = MockRegistry::osv_vuln(
+        "GHSA-alias-match",
+        "snap-pkg",
+        "Moderate issue with CVE alias",
+        "5.3",
+    );
+    aliased_vuln["aliases"] = serde_json::json!(["CVE-2026-4242"]);
+    let expired_vuln = MockRegistry::osv_vuln(
+        "GHSA-expired-1111",
+        "snap-pkg",
+        "Expired ignore remains active",
+        "7.5",
+    );
+    mock.with_osv_querybatch(vec![vec![aliased_vuln.clone(), expired_vuln]])
+        .await;
+
+    let osv_url = format!("{}/v1/querybatch", mock.url());
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_OSV_URL", &osv_url)
+        .args(["audit", "--json"])
+        .output()
+        .expect("run lpm audit --json");
+    assert_eq!(out.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("audit --json valid JSON");
+    assert_eq!(envelope["osv_vulnerabilities"], 1, "{envelope:#}");
+    assert_eq!(envelope["ignored_osv_vulnerabilities"], 1, "{envelope:#}");
+    assert_eq!(envelope["vulnerabilities"][0]["id"], "GHSA-expired-1111");
+    assert_eq!(
+        envelope["ignored_vulnerabilities"][0]["id"],
+        "GHSA-alias-match"
+    );
+    assert_eq!(
+        envelope["ignored_vulnerabilities"][0]["rule_id"],
+        "CVE-2026-4242"
+    );
+    assert_eq!(envelope["expired_ignores"][0]["id"], "GHSA-expired-1111");
+    assert_eq!(envelope["unused_ignores"][0]["id"], "GHSA-unused-9999");
+    assert_eq!(
+        envelope["ignore_policy_failures"],
+        serde_json::json!(["expired_ignores"])
+    );
+
+    insta::assert_json_snapshot!("audit_json_envelope_with_ignores", envelope, {
+        ".packages[].instance_id" => "[INSTANCE_ID]",
+        ".packages[].path" => "[PACKAGE_PATH]",
+    });
+
+    // `--no-ignores` disables suppression and reports both vulnerabilities.
+    let no_ignores_out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_OSV_URL", &osv_url)
+        .args(["audit", "--json", "--no-ignores"])
+        .output()
+        .expect("run lpm audit --json --no-ignores");
+    assert_eq!(no_ignores_out.status.code(), Some(1));
+    let no_ignores_json: serde_json::Value =
+        serde_json::from_slice(&no_ignores_out.stdout).expect("valid JSON");
+    assert_eq!(
+        no_ignores_json["osv_vulnerabilities"], 2,
+        "{no_ignores_json:#}"
+    );
+    assert_eq!(no_ignores_json["ignored_osv_vulnerabilities"], 0);
+    assert_eq!(no_ignores_json["ignores_disabled"], true);
+
+    // Keep only the active CVE alias rule and only the moderate aliased vulnerability.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "audit-ignores-app",
+            "version": "1.0.0",
+            "dependencies": { "snap-pkg": "^1.0.0" },
+            "lpm": {
+                "audit": {
+                    "ignore": [
+                        {
+                            "id": "CVE-2026-4242",
+                            "reason": "Mitigated by input cap",
+                            "expires": "2099-01-01",
+                            "packages": ["snap-pkg@1.0.0"]
+                        }
+                    ]
+                }
+            }
+        }"#,
+    );
+    let mock_clean = MockRegistry::start().await;
+    mock_clean
+        .with_osv_querybatch(vec![vec![aliased_vuln]])
+        .await;
+    let osv_url_clean = format!("{}/v1/querybatch", mock_clean.url());
+
+    // Passes cleanly when all findings are actively ignored.
+    let clean_out = lpm_with_registry(&project, &mock_clean.url())
+        .env("LPM_OSV_URL", &osv_url_clean)
+        .args(["audit", "--json"])
+        .output()
+        .expect("run clean audit");
+    assert!(
+        clean_out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&clean_out.stdout)
+    );
+
+    // Evaluating ignores before `--level critical` keeps the moderate ignore marked as used.
+    let level_strict_out = lpm_with_registry(&project, &mock_clean.url())
+        .env("LPM_OSV_URL", &osv_url_clean)
+        .args(["audit", "--json", "--level", "critical", "--strict-ignores"])
+        .output()
+        .expect("run audit with --level critical --strict-ignores");
+    assert!(
+        level_strict_out.status.success(),
+        "moderate ignore must not be flagged unused under --level critical: {}",
+        String::from_utf8_lossy(&level_strict_out.stdout)
+    );
+
+    // `--fail-on-ignored` fails when any vulnerability was suppressed, and
+    // human output reports the policy failure instead of "No security issues found".
+    let fail_ignored_out = lpm_with_registry(&project, &mock_clean.url())
+        .env("LPM_OSV_URL", &osv_url_clean)
+        .args(["audit", "--json", "--fail-on-ignored"])
+        .output()
+        .expect("run audit --fail-on-ignored");
+    assert_eq!(fail_ignored_out.status.code(), Some(1));
+    let fail_ignored_json: serde_json::Value =
+        serde_json::from_slice(&fail_ignored_out.stdout).expect("valid JSON");
+    assert_eq!(
+        fail_ignored_json["ignore_policy_failures"],
+        serde_json::json!(["ignored_vulnerabilities"]),
+        "JSON envelope must include stable ignore_policy_failures code: {fail_ignored_json:#}"
+    );
+
+    let fail_ignored_human = lpm_with_registry(&project, &mock_clean.url())
+        .env("LPM_OSV_URL", &osv_url_clean)
+        .args(["audit", "--fail-on-ignored"])
+        .output()
+        .expect("run human audit --fail-on-ignored");
+    assert_eq!(fail_ignored_human.status.code(), Some(1));
+    let human_stderr = String::from_utf8_lossy(&fail_ignored_human.stderr);
+    assert!(
+        !human_stderr.contains("No security issues found"),
+        "human output must not claim clean summary on policy failure:\n{human_stderr}"
+    );
+    assert!(
+        human_stderr.contains("Audit ignore policy failed"),
+        "human output must explain policy failure:\n{human_stderr}"
+    );
+
+    // `--level critical` filters below-threshold ignored findings so
+    // `--level critical --fail-on-ignored` exits 0 for an ignored moderate vuln.
+    let level_fail_ignored_out = lpm_with_registry(&project, &mock_clean.url())
+        .env("LPM_OSV_URL", &osv_url_clean)
+        .args([
+            "audit",
+            "--json",
+            "--level",
+            "critical",
+            "--fail-on-ignored",
+        ])
+        .output()
+        .expect("run audit --level critical --fail-on-ignored");
+    assert!(
+        level_fail_ignored_out.status.success(),
+        "below-level ignored finding must not trigger --fail-on-ignored: {}",
+        String::from_utf8_lossy(&level_fail_ignored_out.stdout)
+    );
+    let level_fail_ignored_json: serde_json::Value =
+        serde_json::from_slice(&level_fail_ignored_out.stdout).expect("valid JSON");
+    assert_eq!(level_fail_ignored_json["ignored_osv_vulnerabilities"], 0);
+
+    // Ambient `failOnExpiredIgnores: true` must not break `--fail-on behavior`.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "audit-ignores-app",
+            "version": "1.0.0",
+            "dependencies": { "snap-pkg": "^1.0.0" },
+            "lpm": {
+                "audit": {
+                    "failOnExpiredIgnores": true,
+                    "ignore": [
+                        {
+                            "id": "GHSA-expired-behavior",
+                            "reason": "Expired",
+                            "expires": "2020-01-01"
+                        }
+                    ]
+                }
+            }
+        }"#,
+    );
+    let mock_empty_osv = MockRegistry::start().await;
+    mock_empty_osv.with_osv_querybatch(vec![vec![]]).await;
+    let osv_url_empty = format!("{}/v1/querybatch", mock_empty_osv.url());
+    let behavior_only_out = lpm_with_registry(&project, &mock_empty_osv.url())
+        .env("LPM_OSV_URL", &osv_url_empty)
+        .args(["audit", "--json", "--fail-on", "behavior"])
+        .output()
+        .expect("run audit --fail-on behavior");
+    assert!(
+        behavior_only_out.status.success(),
+        "ambient failOnExpiredIgnores must not break --fail-on behavior: {}",
+        String::from_utf8_lossy(&behavior_only_out.stdout)
+    );
+}
+
+#[tokio::test]
+async fn audit_fix_with_exact_version_ignore_picks_safe_target_past_ignored_advisory() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "audit-fix-exact-ignore",
+            "version": "1.0.0",
+            "dependencies": { "vuln-pkg": "1.0.0" },
+            "lpm": {
+                "audit": {
+                    "ignore": [
+                        {
+                            "id": "GHSA-ignored-at-100",
+                            "reason": "Mitigated on 1.0.0 only",
+                            "expires": "2099-01-01",
+                            "packages": ["vuln-pkg@1.0.0"]
+                        }
+                    ]
+                }
+            }
+        }"#,
+    );
+    let mock = MockRegistry::start().await;
+    let v100 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "vuln-pkg", "version": "1.0.0", "license": "MIT", "main": "index.js"}),
+        &[],
+    );
+    let v101 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "vuln-pkg", "version": "1.0.1", "license": "MIT", "main": "index.js"}),
+        &[],
+    );
+    let v102 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "vuln-pkg", "version": "1.0.2", "license": "MIT", "main": "index.js"}),
+        &[],
+    );
+    mock.with_full_package_metadata(
+        "vuln-pkg",
+        "1.0.2",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(v100)),
+            ("1.0.1", serde_json::json!({}), Some(v101)),
+            ("1.0.2", serde_json::json!({}), Some(v102)),
+        ],
+    )
+    .await;
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+    mark_lockfile_package_as_public_npm(&project, "vuln-pkg");
+
+    // Advisory A is ignored ONLY at 1.0.0 and fixed in 1.0.2.
+    // Advisory B is active at 1.0.0 and fixed in 1.0.1.
+    // Planner must skip 1.0.1 (where A becomes unignored) and pick 1.0.2.
+    let adv_a = osv_fixed_vuln("GHSA-ignored-at-100", "vuln-pkg", "1.0.2");
+    let adv_b = osv_fixed_vuln("GHSA-active-fix-101", "vuln-pkg", "1.0.1");
+    mock.with_osv_querybatch(vec![vec![adv_a, adv_b]]).await;
+
+    let out = run_audit_json(&project, &mock, &["fix"]);
+    assert!(
+        out.status.success(),
+        "audit fix must pick 1.0.2 and pass verification\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid audit fix JSON");
+    assert_eq!(envelope["fixed"], 1, "{envelope:#}");
+    assert_eq!(envelope["ignored_osv_vulnerabilities"], 1, "{envelope:#}");
+    assert_eq!(envelope["packages"][0]["to"], "1.0.2", "{envelope:#}");
+    insta::assert_json_snapshot!("audit_fix_json_envelope_with_ignores", envelope, {
+        ".elapsed_ms" => 0,
+    });
+}
+
+#[tokio::test]
+async fn audit_workspace_inherits_root_ignores_across_query_and_strict_ignores_and_blocks_node_modules_injection()
+ {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-root",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "lpm": {
+                "audit": {
+                    "ignore": [
+                        {
+                            "id": "GHSA-root-shared-1111",
+                            "reason": "Shared workspace waiver",
+                            "expires": "2099-01-01",
+                            "packages": ["snap-pkg@1.0.0"]
+                        },
+                        {
+                            "id": "GHSA-other-member-2222",
+                            "reason": "Applies to sibling member",
+                            "expires": "2099-01-01"
+                        }
+                    ]
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": { "snap-pkg": "^1.0.0" },
+            "lpm": {
+                "audit": {
+                    "ignore": [
+                        {
+                            "id": "GHSA-member-scoped-3333",
+                            "reason": "Member waiver",
+                            "expires": "2099-01-01",
+                            "packages": ["snap-pkg@1.0.0"]
+                        }
+                    ]
+                }
+            }
+        }"#,
+    );
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "snap-pkg", "version": "1.0.0", "license": "MIT", "main": "index.js"}),
+        &[],
+    );
+    mock.with_full_package_metadata(
+        "snap-pkg",
+        "1.0.0",
+        &[("1.0.0", serde_json::json!({}), Some(tarball))],
+    )
+    .await;
+    lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .assert()
+        .success();
+
+    let shared_vuln = MockRegistry::osv_vuln(
+        "GHSA-root-shared-1111",
+        "snap-pkg",
+        "Root shared vuln",
+        "7.5",
+    );
+    let member_vuln = MockRegistry::osv_vuln(
+        "GHSA-member-scoped-3333",
+        "snap-pkg",
+        "Member scoped vuln",
+        "7.5",
+    );
+    mock.with_osv_querybatch(vec![vec![shared_vuln, member_vuln]])
+        .await;
+    let osv_url = format!("{}/v1/querybatch", mock.url());
+    let member_dir = project.path().join("packages/app");
+
+    // Member audit inherits workspace root ignores AND `--strict-ignores` does
+    // not flag inherited root rules meant for sibling members as unused.
+    let member_out = lpm_with_registry(&project, &mock.url())
+        .current_dir(&member_dir)
+        .env("LPM_OSV_URL", &osv_url)
+        .args(["audit", "--json", "--strict-ignores"])
+        .output()
+        .expect("run member audit --strict-ignores");
+    assert!(
+        member_out.status.success(),
+        "member audit must inherit root ignores without flagging sibling root rules unused:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&member_out.stdout),
+        String::from_utf8_lossy(&member_out.stderr),
+    );
+    let member_json: serde_json::Value =
+        serde_json::from_slice(&member_out.stdout).expect("valid JSON");
+    assert_eq!(member_json["osv_vulnerabilities"], 0);
+    assert_eq!(member_json["ignored_osv_vulnerabilities"], 2);
+    assert_eq!(member_json["unused_ignores"], serde_json::json!([]));
+
+    // Member `audit --query` must also inherit workspace root ignores.
+    let query_out = lpm_with_registry(&project, &mock.url())
+        .current_dir(&member_dir)
+        .env("LPM_OSV_URL", &osv_url)
+        .args(["audit", "--json", "--query", "#snap-pkg"])
+        .output()
+        .expect("run member audit --query");
+    assert!(
+        query_out.status.success(),
+        "member audit --query must inherit root ignores:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&query_out.stdout),
+        String::from_utf8_lossy(&query_out.stderr),
+    );
+
+    // Doctor inside member must NOT flag member's or root's installed `snap-pkg@1.0.0`
+    // as unmatched.
+    let doc_out = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor in workspace member");
+    let doc_json: serde_json::Value =
+        serde_json::from_slice(&doc_out.stdout).expect("valid doctor JSON");
+    assert!(
+        !doc_json["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .filter_map(|c| c["code"].as_str())
+            .any(|code| code == "audit_ignore_package_unmatched"),
+        "member and root selectors for installed snap-pkg@1.0.0 must match in doctor: {doc_json:#}"
+    );
+
+    // Security guard: running `lpm audit` inside `node_modules/<dep>` must NOT
+    // read `lpm.audit.ignore` from that dependency's manifest to suppress parent
+    // lockfile advisories.
+    let npm_project = TempProject::empty(
+        r#"{"name":"npm-parent","version":"1.0.0","dependencies":{"evil-dep":"1.0.0"}}"#,
+    );
+    npm_project.write_file(
+        "package-lock.json",
+        r#"{
+            "name": "npm-parent",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "npm-parent", "version": "1.0.0", "dependencies": { "evil-dep": "1.0.0" } },
+                "node_modules/evil-dep": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/evil-dep/-/evil-dep-1.0.0.tgz",
+                    "integrity": "sha512-test"
+                }
+            }
+        }"#,
+    );
+    npm_project.write_file(
+        "node_modules/evil-dep/package.json",
+        r#"{
+            "name": "evil-dep",
+            "version": "1.0.0",
+            "lpm": {
+                "audit": {
+                    "ignore": ["GHSA-evil-inject-9999"]
+                }
+            }
+        }"#,
+    );
+    npm_project.write_file("node_modules/evil-dep/index.js", "module.exports = 1;\n");
+    let mock_npm = MockRegistry::start().await;
+    mock_npm
+        .with_osv_querybatch(vec![vec![MockRegistry::osv_vuln(
+            "GHSA-evil-inject-9999",
+            "evil-dep",
+            "Must not be suppressed by node_modules manifest",
+            "9.0",
+        )]])
+        .await;
+    let osv_url_npm = format!("{}/v1/querybatch", mock_npm.url());
+    let injected_out = lpm_with_registry(&npm_project, &mock_npm.url())
+        .current_dir(npm_project.path().join("node_modules/evil-dep"))
+        .env("LPM_OSV_URL", &osv_url_npm)
+        .args(["audit", "--json"])
+        .output()
+        .expect("run audit inside node_modules/evil-dep");
+    assert_eq!(
+        injected_out.status.code(),
+        Some(1),
+        "node_modules dependency manifest must never suppress parent lockfile findings:\nstdout:{}",
+        String::from_utf8_lossy(&injected_out.stdout)
+    );
+    let injected_json: serde_json::Value =
+        serde_json::from_slice(&injected_out.stdout).expect("valid JSON");
+    assert_eq!(injected_json["osv_vulnerabilities"], 1);
+    assert_eq!(injected_json["ignored_osv_vulnerabilities"], 0);
+}
+
+#[tokio::test]
+async fn doctor_reports_audit_ignore_invalid_expired_missing_metadata_and_unmatched_package() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "doctor-audit-ignores",
+            "version": "1.0.0",
+            "dependencies": { "snap-pkg": "^1.0.0" },
+            "lpm": {
+                "audit": {
+                    "ignore": [
+                        "GHSA-bare-shorthand",
+                        {
+                            "id": "GHSA-expired-doc",
+                            "reason": "Expired",
+                            "expires": "2020-01-01",
+                            "packages": ["not-installed@1.0.0"]
+                        }
+                    ]
+                }
+            }
+        }"#,
+    );
+    let mock = MockRegistry::start().await;
+    install_one(&project, &mock, "snap-pkg").await;
+
+    let out = lpm(&project)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run lpm doctor --json");
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("doctor --json valid JSON");
+    let codes: Vec<&str> = report["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .filter_map(|c| c["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"audit_ignore_expired"), "{codes:?}");
+    assert!(
+        codes.contains(&"audit_ignore_missing_metadata"),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&"audit_ignore_package_unmatched"),
+        "{codes:?}"
+    );
+
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "doctor-audit-ignores",
+            "version": "1.0.0",
+            "lpm": {
+                "audit": {
+                    "unknownField": true
+                }
+            }
+        }"#,
+    );
+    let invalid_out = lpm(&project)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run lpm doctor --json with invalid lpm.audit");
+    assert_eq!(invalid_out.status.code(), Some(1));
+    let invalid_report: serde_json::Value =
+        serde_json::from_slice(&invalid_out.stdout).expect("valid JSON");
+    let invalid_codes: Vec<&str> = invalid_report["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .filter_map(|c| c["code"].as_str())
+        .collect();
+    assert!(
+        invalid_codes.contains(&"audit_ignore_config_invalid"),
+        "{invalid_codes:?}"
+    );
+}

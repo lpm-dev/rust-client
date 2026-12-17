@@ -1201,3 +1201,76 @@ fn migrate_rollback_removes_npmrc_created_before_verification_failure() {
         "rollback must remove an npmrc that did not exist before migration"
     );
 }
+
+#[test]
+fn migrate_translates_pnpm_audit_config_and_emits_structured_json_errors() {
+    let project = TempProject::from_fixture("migrate-npm");
+    let mut pkg: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).expect("parse package.json");
+    pkg["pnpm"] = serde_json::json!({
+        "auditConfig": {
+            "ignoreGhsas": ["GHSA-1111-2222-3333"],
+            "ignoreCves": ["CVE-2026-4444"]
+        }
+    });
+    project.write_file(
+        "package.json",
+        &serde_json::to_string_pretty(&pkg).expect("serialize package.json"),
+    );
+
+    let dry = lpm(&project)
+        .args(["migrate", "--dry-run", "--json"])
+        .output()
+        .expect("run migrate --dry-run --json");
+    assert!(
+        dry.status.success(),
+        "dry run must succeed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr),
+    );
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry.stdout).expect("valid dry-run JSON");
+    assert_eq!(
+        dry_json["pnpm_audit_ignores_to_translate"], 2,
+        "{dry_json:#}"
+    );
+
+    lpm(&project)
+        .args(["migrate", "--no-install", "--force"])
+        .assert()
+        .success();
+    let updated: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).expect("parse updated pkg");
+    assert_eq!(
+        updated["lpm"]["audit"]["ignore"],
+        serde_json::json!(["GHSA-1111-2222-3333", "CVE-2026-4444"])
+    );
+
+    // Invalid pnpm.auditConfig emits structured JSON error payload on stderr.
+    let bad_project = TempProject::from_fixture("migrate-npm");
+    let mut bad_pkg: serde_json::Value =
+        serde_json::from_str(&bad_project.read_file("package.json")).expect("parse package.json");
+    bad_pkg["pnpm"] = serde_json::json!({
+        "auditConfig": {
+            "ignoreGhsas": ["not valid"]
+        }
+    });
+    bad_project.write_file(
+        "package.json",
+        &serde_json::to_string_pretty(&bad_pkg).expect("serialize package.json"),
+    );
+    let err_out = lpm(&bad_project)
+        .args(["migrate", "--dry-run", "--json"])
+        .output()
+        .expect("run failing migrate --json");
+    assert!(!err_out.status.success());
+    let stderr_text = String::from_utf8_lossy(&err_out.stderr);
+    assert!(
+        stderr_text.contains("pnpm-audit-config-translation"),
+        "JSON migrate failure must emit structured translation error payload:\n{stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("not valid"),
+        "JSON migrate failure must include the invalid entry detail:\n{stderr_text}"
+    );
+}

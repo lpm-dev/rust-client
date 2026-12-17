@@ -212,7 +212,6 @@ pub(super) async fn run_scan_with_preloaded(
     let osv_task = tokio::spawn(run_osv_queries(
         collect_osv_queries(&discovery.packages),
         json_output,
-        level,
     ));
 
     let mut behavioral_results = Vec::with_capacity(discovery.packages.len());

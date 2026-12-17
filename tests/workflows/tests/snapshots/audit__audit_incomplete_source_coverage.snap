@@ -1,6 +1,5 @@
 ---
 source: tests/workflows/tests/audit.rs
-assertion_line: 2519
 expression: json
 ---
 {
@@ -34,6 +33,7 @@ expression: json
   "total_issues": 0,
   "total_capabilities": 0,
   "osv_vulnerabilities": 0,
+  "ignored_osv_vulnerabilities": 0,
   "counts": {
     "critical": 0,
     "high": 0,
@@ -42,5 +42,8 @@ expression: json
     "info": 0
   },
   "packages": [],
-  "vulnerabilities": []
+  "vulnerabilities": [],
+  "ignored_vulnerabilities": [],
+  "expired_ignores": [],
+  "unused_ignores": []
 }

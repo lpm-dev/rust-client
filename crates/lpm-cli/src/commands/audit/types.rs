@@ -1,5 +1,9 @@
 use super::osv::OsvVulnerability;
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Audit result attached to an opted-in install report.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AuditCounts {
@@ -8,6 +12,9 @@ pub struct AuditCounts {
     /// OSV advisories across the discovered tree. One affecting an `@lpm.dev`
     /// package's dependency counts once, under the npm package it affects.
     pub vulnerabilities: usize,
+    /// OSV advisories suppressed by active `lpm.audit.ignore` rules.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ignored_vulnerabilities: usize,
     /// Packages with actionable behavioral findings, excluding source capabilities.
     pub suspicious: usize,
     /// Finding counts by normalized audit severity.

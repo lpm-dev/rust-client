@@ -232,7 +232,7 @@ fn explicit_install_targets(command: Option<&Commands>) -> usize {
         }
         Some(Commands::Tidy(args)) => args.fix,
         Some(Commands::Audit(args)) => match &args.action {
-            Some(crate::commands::audit::AuditCmd::Fix { dry_run }) => !dry_run,
+            Some(crate::commands::audit::AuditCmd::Fix { dry_run, .. }) => !dry_run,
             Some(_) => false,
             None => args.fix && !args.dry_run,
         },
