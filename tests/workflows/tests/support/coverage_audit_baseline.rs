@@ -135,6 +135,7 @@ pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "InternalTsTransform",
     "InternalNestedPm",
     "InternalSessionsMenu",
+    "InternalSessionTunnel",
     "InternalCronTick",
     "InternalCronRun",
     "InternalVerifyRelease",
