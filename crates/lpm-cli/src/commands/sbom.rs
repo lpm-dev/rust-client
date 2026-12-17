@@ -265,7 +265,7 @@ async fn build_document(
         });
     }
 
-    let lockfile_patches = lockfile.patches.clone();
+    let lockfile_patches = std::mem::take(&mut lockfile.patches);
 
     let (local_metadata, roots, adjacency, component_scopes) = {
         let initial_indexes = PackageIndexes::new(&lockfile.packages);
@@ -377,13 +377,12 @@ async fn build_document(
         &lpm_lockfile::LockfilePatch,
     )> = lockfile_patches
         .iter()
-        .filter_map(|(k, v)| {
-            crate::patch_engine::parse_persisted_patch_key(k)
-                .ok()
-                .map(|parsed| (k.clone(), parsed, v))
+        .map(|(k, v)| {
+            let parsed = crate::patch_engine::parse_persisted_patch_key(k)?;
+            Ok((k.clone(), parsed, v))
         })
-        .collect();
-    let has_patches = !parsed_patches.is_empty();
+        .collect::<Result<Vec<_>, LpmError>>()?;
+    let patch_index = crate::patch_engine::PatchIndex::build(&parsed_patches);
 
     for (index, (package, bom_ref)) in lockfile.packages.into_iter().zip(bom_refs).enumerate() {
         let key = need_artifact_key.then(|| package_artifact_key(&package));
@@ -397,24 +396,19 @@ async fn build_document(
             metadata.merge_missing_from(registry_meta);
         }
 
-        let patch = if has_patches {
-            crate::patch_engine::resolve_patch_for_package(
-                &parsed_patches,
-                &package.name,
-                &package.version,
-            )
-            .ok()
-            .flatten()
-            .map(|(_, _, record)| PatchMetadata {
-                path: record.path.clone(),
-                original_integrity: record.original_integrity.clone().or_else(|| {
-                    record
-                        .applied
-                        .get(&package.version)
-                        .map(|applied| applied.original_integrity.clone())
-                }),
-                patch_sha256: record.sha256.clone(),
-            })
+        let patch = if !patch_index.is_empty() {
+            patch_index
+                .resolve(&package.name, &package.version)?
+                .map(|(_, _, record)| PatchMetadata {
+                    path: record.path.clone(),
+                    original_integrity: record.original_integrity.clone().or_else(|| {
+                        record
+                            .applied
+                            .get(&package.version)
+                            .map(|applied| applied.original_integrity.clone())
+                    }),
+                    patch_sha256: record.sha256.clone(),
+                })
         } else {
             None
         };

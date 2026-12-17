@@ -437,7 +437,7 @@ fn the_current_lockfile_version_records_optional_peer_edges() {
 }
 
 #[test]
-fn range_patch_metadata_is_rejected_before_version_16_and_v15_upgrades_to_v16() {
+fn range_patch_metadata_validates_schema_invariants_and_v15_upgrades_to_v16() {
     let mut lf = lockfile_with_an_optional_peer_edge();
     lf.metadata.lockfile_version = LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES;
     assert_eq!(
@@ -446,7 +446,8 @@ fn range_patch_metadata_is_rejected_before_version_16_and_v15_upgrades_to_v16() 
         "v15 lockfile with peer edges must upgrade to v16, never downgrade to v14"
     );
 
-    lf.patches.insert(
+    let mut range_lf = Lockfile::new();
+    range_lf.patches.insert(
         "lodash@^4.0.0".to_string(),
         LockfilePatch {
             path: "patches/lodash-range.patch".to_string(),
@@ -460,15 +461,70 @@ fn range_patch_metadata_is_rejected_before_version_16_and_v15_upgrades_to_v16() 
             )]),
         },
     );
-    let err = lf
+    range_lf.metadata.lockfile_version = LOCKFILE_VERSION_WITH_STRUCTURED_PEERS - 1;
+    let err = range_lf
         .to_toml()
-        .expect_err("range patch metadata must be rejected below v16");
+        .expect_err("range patch metadata must be rejected before v12");
     assert!(err.to_string().contains("range-patch metadata"), "{err}");
 
+    range_lf.metadata.lockfile_version = LOCKFILE_VERSION_WITH_STRUCTURED_PEERS;
+    let encoded_v12 = range_lf
+        .to_toml()
+        .expect("v12 migrated lockfile encodes range patch metadata");
+    let decoded_v12 = Lockfile::from_toml(&encoded_v12).expect("v12 decodes range patch metadata");
+    assert_eq!(decoded_v12, range_lf);
+
+    lf.patches = range_lf.patches.clone();
     lf.metadata.lockfile_version = LOCKFILE_VERSION_WITH_RANGE_PATCHES;
     let encoded = lf.to_toml().expect("v16 encodes range patch metadata");
     let decoded = Lockfile::from_toml(&encoded).expect("v16 decodes range patch metadata");
     assert_eq!(decoded, lf);
+
+    let mut both_fields = lf.clone();
+    both_fields
+        .patches
+        .get_mut("lodash@^4.0.0")
+        .unwrap()
+        .original_integrity = Some("sha512-both".to_string());
+    let err = both_fields
+        .to_toml()
+        .expect_err("cannot combine original-integrity and applied");
+    assert!(
+        err.to_string()
+            .contains("cannot set both 'original-integrity' and 'applied'"),
+        "{err}"
+    );
+
+    let mut range_with_orig = lf;
+    let patch = range_with_orig.patches.get_mut("lodash@^4.0.0").unwrap();
+    patch.applied.clear();
+    patch.original_integrity = Some("sha512-wrong".to_string());
+    let err = range_with_orig
+        .to_toml()
+        .expect_err("range key must not set original-integrity");
+    assert!(
+        err.to_string()
+            .contains("must not set 'original-integrity'"),
+        "{err}"
+    );
+
+    let mut exact_missing_orig = Lockfile::new();
+    exact_missing_orig.patches.insert(
+        "lodash@4.17.21".to_string(),
+        LockfilePatch {
+            path: "patches/lodash@4.17.21.patch".to_string(),
+            sha256: "sha256-abc".to_string(),
+            original_integrity: None,
+            applied: BTreeMap::new(),
+        },
+    );
+    let err = exact_missing_orig
+        .to_toml()
+        .expect_err("exact key requires original-integrity");
+    assert!(
+        err.to_string().contains("requires 'original-integrity'"),
+        "{err}"
+    );
 }
 
 fn at_version(mut lockfile: Lockfile, lockfile_version: u32) -> Lockfile {

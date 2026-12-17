@@ -1895,29 +1895,30 @@ fn merge_pnpm_workspace_config(
     Ok(())
 }
 
-/// Read `patchedDependencies` (selector -> relative path) from `<root>/pnpm-workspace.yaml`
-/// if present. Used by `lpm migrate` to import pnpm v10+ YAML patch registrations.
-pub fn read_pnpm_workspace_patched_dependencies(
-    root: &Path,
-) -> Result<HashMap<String, String>, WorkspaceError> {
-    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
-        return Ok(HashMap::new());
-    };
-    Ok(config.patched_dependencies)
+/// Patch settings (`patchedDependencies` and `allowUnusedPatches`) read from
+/// `<root>/pnpm-workspace.yaml` in one pass.
+#[derive(Debug, Default, Clone)]
+pub struct PnpmWorkspacePatchSettings {
+    pub patched_dependencies: HashMap<String, String>,
+    pub allow_unused_patches: Option<bool>,
 }
 
-/// Read `allowUnusedPatches` from `<root>/pnpm-workspace.yaml` if present.
-pub fn read_pnpm_workspace_allow_unused_patches(
+/// Read `patchedDependencies` and `allowUnusedPatches` from `<root>/pnpm-workspace.yaml`
+/// if present, in a single YAML parse.
+pub fn read_pnpm_workspace_patch_settings(
     root: &Path,
-) -> Result<Option<bool>, WorkspaceError> {
+) -> Result<PnpmWorkspacePatchSettings, WorkspaceError> {
     let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
-        return Ok(None);
+        return Ok(PnpmWorkspacePatchSettings::default());
     };
-    Ok(config.allow_unused_patches)
+    Ok(PnpmWorkspacePatchSettings {
+        patched_dependencies: config.patched_dependencies,
+        allow_unused_patches: config.allow_unused_patches,
+    })
 }
 
-/// Merge only `packageExtensions` from `<dir>/pnpm-workspace.yaml` into `package`
-/// for a standalone (non-workspace) project.
+/// Merge `packageExtensions` and `allowUnusedPatches` from `<dir>/pnpm-workspace.yaml`
+/// into `package` for a standalone (non-workspace) project.
 ///
 /// Leaves other workspace-only YAML settings untouched on standalone projects, and
 /// skips all file I/O when `<dir>/pnpm-workspace.yaml` does not exist.
@@ -1936,6 +1937,12 @@ pub fn merge_standalone_pnpm_workspace_package_extensions(
         let json_extensions = convert_yaml_package_extensions(yaml_extensions, &yaml_path)?;
         let lpm = package.lpm.get_or_insert_with(LpmConfig::default);
         lpm.workspace_yaml_package_extensions = Some(json_extensions);
+    }
+    if let Some(allow_unused_patches) = config.allow_unused_patches {
+        let lpm = package.lpm.get_or_insert_with(LpmConfig::default);
+        if lpm.allow_unused_patches.is_none() {
+            lpm.allow_unused_patches = Some(allow_unused_patches);
+        }
     }
     Ok(())
 }

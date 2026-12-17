@@ -2280,15 +2280,24 @@ async fn run_with_options_under_store_lock(
             }
             let mut sorted_keys: Vec<&String> = current_patches.keys().collect();
             sorted_keys.sort();
+            let mut verified_sha256: HashMap<&str, String> = HashMap::new();
             for key in sorted_keys {
                 let entry = &current_patches[key];
-                let artifact = crate::patch_fs::load_patch_artifact(project_dir, &entry.path)?;
+                let actual_sha256 = match verified_sha256.get(entry.path.as_str()) {
+                    Some(sha256) => sha256.as_str(),
+                    None => {
+                        let computed =
+                            crate::patch_fs::patch_artifact_sha256(project_dir, &entry.path)?;
+                        verified_sha256.insert(entry.path.as_str(), computed);
+                        verified_sha256[entry.path.as_str()].as_str()
+                    }
+                };
                 if let Some(record) = current_lockfile_patches.get(key)
-                    && artifact.sha256 != record.sha256
+                    && actual_sha256 != record.sha256
                 {
                     return Err(LpmError::Patch(format!(
                         "patch file `{}` for {key} changed on disk (expected sha256 {}, got {})",
-                        entry.path, record.sha256, artifact.sha256
+                        entry.path, record.sha256, actual_sha256
                     )));
                 }
                 empty_unused_patches.push(key.clone());
@@ -2298,6 +2307,14 @@ async fn run_with_options_under_store_lock(
                     ));
                 }
             }
+            if !frozen_lockfile_active && !offline {
+                for record in current_lockfile_patches.values_mut() {
+                    if record.original_integrity.is_none() {
+                        record.applied.clear();
+                    }
+                }
+            }
+            persist_patch_state(project_dir, &current_patches, &None, &[]);
         }
         workspace_resolution::publish_root_peer_providers_for_empty_install(
             project_dir,
@@ -2802,6 +2819,7 @@ async fn run_with_options_under_store_lock(
             ),
             &current_patches,
             &current_lockfile_patches,
+            frozen_lockfile_active || offline,
             allow_unused_patches,
             &prior_patch_state,
             &current_patch_fingerprint,
@@ -3107,6 +3125,7 @@ async fn run_with_options_under_store_lock(
         gate_stats: gate_stats.clone(),
         current_patches: &current_patches,
         current_lockfile_patches: &current_lockfile_patches,
+        require_locked_applied_patches: frozen_lockfile_active || offline,
         lockfile_provenance: &lockfile_provenance,
         trust_policy: &resolver_policy,
         used_lockfile,
@@ -3283,11 +3302,13 @@ async fn run_with_options_under_store_lock(
     //
     // Apply is unconditional even on the lockfile fast path: see the
     // module-level comment in `patch_engine.rs` for why.
-    let mut omitted_patch_targets = registered_patch_targets(
-        &current_patches,
-        packages_for_lockfile.as_deref().unwrap_or(&packages).iter(),
-    )?;
-    retain_omitted_patch_targets(&mut omitted_patch_targets, packages.iter());
+    let omitted_patch_targets = if let Some(all_packages) = packages_for_lockfile.as_deref() {
+        let mut targets = registered_patch_targets(&current_patches, all_packages.iter())?;
+        retain_omitted_patch_targets(&mut targets, packages.iter());
+        targets
+    } else {
+        HashMap::new()
+    };
     let ApplyPatchesOutcome {
         applied: applied_patches,
         unused: unused_patches,

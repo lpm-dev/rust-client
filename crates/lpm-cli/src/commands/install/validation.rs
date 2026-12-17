@@ -121,26 +121,16 @@ fn peer_rules_fingerprint_for_rules(rules: &lpm_workspace::PeerDependencyRules) 
 }
 
 pub(super) fn resolve_allow_unused_patches(
-    project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     workspace_root: Option<&lpm_workspace::PackageJson>,
-) -> Result<bool, LpmError> {
+) -> bool {
     if let Some(allow) = package.lpm.as_ref().and_then(|l| l.allow_unused_patches) {
-        return Ok(allow);
+        return allow;
     }
-    if let Some(allow) = workspace_root
+    workspace_root
         .and_then(|root| root.lpm.as_ref())
         .and_then(|l| l.allow_unused_patches)
-    {
-        return Ok(allow);
-    }
-    if workspace_root.is_none()
-        && let Some(allow) = lpm_workspace::read_pnpm_workspace_allow_unused_patches(project_dir)
-            .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?
-    {
-        return Ok(allow);
-    }
-    Ok(false)
+        .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,7 +155,8 @@ pub(super) fn importer_snapshot_for_current_manifest(
         resolutions: btree_from_hash_map(resolutions),
         catalogs: nested_btree_from_hash_map(catalogs),
         patches_fingerprint: patches_fingerprint.map(str::to_string),
-        allow_unused_patches: allow_unused_patches.then_some(true),
+        allow_unused_patches: (allow_unused_patches && patches_fingerprint.is_some())
+            .then_some(true),
         peer_dependency_rules_fingerprint: peer_rules_fingerprint(pkg),
         package_extensions_fingerprint: package_extensions_fingerprint.map(str::to_string),
         auto_install_peers: Some(auto_install_peers),
@@ -202,7 +193,7 @@ fn current_importer_state(
         .as_ref()
         .map(|l| l.patched_dependencies.clone())
         .unwrap_or_default();
-    let allow_unused_patches = resolve_allow_unused_patches(project_dir, package, workspace_root)?;
+    let allow_unused_patches = resolve_allow_unused_patches(package, workspace_root);
     let patch_fingerprint = patch_state::compute_fingerprint(&patches);
     let importer_patch_fingerprint = (!patches.is_empty()).then_some(patch_fingerprint.as_str());
     let lockfile_patches = patch_state::lockfile_patches_from_manifest(project_dir, &patches)?;
@@ -339,17 +330,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         .and_then(|lpm| lpm.auto_install_peers)
         .or(global_auto_install_peers)
         .unwrap_or(true);
-    let allow_unused_patches = package
-        .lpm
-        .as_ref()
-        .and_then(|l| l.allow_unused_patches)
-        .or_else(|| {
-            workspace_root
-                .lpm
-                .as_ref()
-                .and_then(|l| l.allow_unused_patches)
-        })
-        .unwrap_or(false);
+    let allow_unused_patches = resolve_allow_unused_patches(package, Some(workspace_root));
     let mut current = importer_snapshot_for_current_manifest(
         package,
         &overrides.lpm_overrides,
@@ -587,6 +568,19 @@ fn first_lockfile_patch_diff(
     current: &lpm_lockfile::LockfilePatches,
     locked: &lpm_lockfile::LockfilePatches,
 ) -> Option<LockfilePatchDiff> {
+    if current.len() == locked.len()
+        && current
+            .iter()
+            .zip(locked.iter())
+            .all(|((ck, cv), (lk, lv))| {
+                ck == lk
+                    && cv.path == lv.path
+                    && cv.sha256 == lv.sha256
+                    && cv.original_integrity == lv.original_integrity
+            })
+    {
+        return None;
+    }
     let selectors: BTreeSet<&String> = current.keys().chain(locked.keys()).collect();
     for selector in selectors {
         match (current.get(selector), locked.get(selector)) {
@@ -698,13 +692,13 @@ fn first_importer_snapshot_diff(
             )
         })
         .or_else(|| {
-            let cur = current.allow_unused_patches.unwrap_or(false).to_string();
-            let lck = locked.allow_unused_patches.unwrap_or(false).to_string();
-            (cur != lck).then_some(MapDiff {
+            let cur = current.allow_unused_patches.unwrap_or(false);
+            let lck = locked.allow_unused_patches.unwrap_or(false);
+            (cur != lck).then(|| MapDiff {
                 kind: "patch policy",
                 name: "allowUnusedPatches".to_string(),
-                manifest: cur,
-                lockfile: lck,
+                manifest: cur.to_string(),
+                lockfile: lck.to_string(),
             })
         })
         .or_else(|| {

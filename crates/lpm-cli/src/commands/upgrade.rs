@@ -1175,12 +1175,14 @@ fn plan_upgrade_dependency(
                     .map(|package| package.version.as_str())
             },
         );
-        let patch_invalidation = upgrade_engine::detect_patch_invalidation(
-            patched_dependencies,
-            &dependency.lookup_name,
-            installed_version.unwrap_or("0.0.0"),
-            &target_version,
-        );
+        let patch_invalidation = installed_version.and_then(|from_version| {
+            upgrade_engine::detect_patch_invalidation(
+                patched_dependencies,
+                &dependency.lookup_name,
+                from_version,
+                &target_version,
+            )
+        });
         let selected_metadata = retain_metadata.then(|| Arc::clone(metadata));
         Ok(Some(EnrichedCandidate {
             name: dependency.name.clone(),

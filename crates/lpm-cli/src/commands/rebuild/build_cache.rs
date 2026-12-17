@@ -266,6 +266,7 @@ impl LockfileClosureIndex {
                     .map(|parsed| (k.clone(), parsed, v))
             })
             .collect();
+        let patch_index = crate::patch_engine::PatchIndex::build(&parsed_patches);
 
         for package in &lockfile.packages {
             let instance_edges = package
@@ -302,19 +303,22 @@ impl LockfileClosureIndex {
                     .or_default()
                     .push((package.version.clone(), index));
             }
-            let patch_row = if parsed_patches.is_empty() {
+            let patch_row = if patch_index.is_empty() {
                 None
             } else {
-                crate::patch_engine::resolve_patch_for_package(
-                    &parsed_patches,
-                    &package.name,
-                    &package.version,
-                )
-                .ok()
-                .flatten()
-                .map(|(selector, _, patch)| {
-                    format_patch_row_for_version(selector, patch, Some(&package.version))
-                })
+                let matches = patch_index.all_matching(&package.name, &package.version);
+                if matches.is_empty() {
+                    None
+                } else {
+                    let combined = matches
+                        .into_iter()
+                        .map(|(selector, _, patch)| {
+                            format_patch_row_for_version(selector, patch, Some(&package.version))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Some(combined)
+                }
             };
             let mut dependencies = package.dependencies.clone();
             dependencies.sort_unstable();

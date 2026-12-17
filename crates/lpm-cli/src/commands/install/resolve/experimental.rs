@@ -308,6 +308,7 @@ pub(in crate::commands::install) async fn run(
     catalog_resolutions: super::super::lockfile::CatalogResolutions<'_>,
     current_patches: &HashMap<String, PatchedDependencyEntry>,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    require_locked_applied_patches: bool,
     allow_unused_patches: bool,
     prior_patch_state: &Option<patch_state::PatchState>,
     current_patch_fingerprint: &str,
@@ -621,9 +622,11 @@ pub(in crate::commands::install) async fn run(
     let patch_fingerprints = compute_patch_fingerprints(
         current_patches,
         current_lockfile_patches,
+        Some(project_dir),
+        require_locked_applied_patches,
         install_packages
             .iter()
-            .map(|p| (p.name.as_str(), p.version.as_str())),
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.integrity.as_deref())),
     )?;
     let link_targets = build_experimental_link_targets(
         project_dir,
@@ -766,7 +769,7 @@ pub(in crate::commands::install) async fn run(
         &omitted_patch_targets,
         store_v2_handle.is_some(),
         lpm_root,
-        false,
+        require_locked_applied_patches,
         allow_unused_patches,
         json_output,
     )?;

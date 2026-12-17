@@ -754,6 +754,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) gate_stats: Arc<GateStats>,
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
+    pub(super) require_locked_applied_patches: bool,
     pub(super) lockfile_provenance:
         &'a std::collections::BTreeMap<String, lpm_lockfile::LockedProvenance>,
     pub(super) trust_policy: &'a lpm_resolver::ResolverPolicy,
@@ -1016,6 +1017,7 @@ pub(super) async fn run_online_fetch_phase(
         gate_stats,
         current_patches,
         current_lockfile_patches,
+        require_locked_applied_patches,
         lockfile_provenance,
         trust_policy,
         used_lockfile,
@@ -1088,9 +1090,15 @@ pub(super) async fn run_online_fetch_phase(
     let patch_fingerprints = compute_patch_fingerprints(
         current_patches,
         current_lockfile_patches,
-        packages
-            .iter()
-            .map(|pkg| (pkg.name.as_str(), pkg.version.as_str())),
+        Some(project_dir),
+        require_locked_applied_patches,
+        packages.iter().map(|pkg| {
+            (
+                pkg.name.as_str(),
+                pkg.version.as_str(),
+                pkg.integrity.as_deref(),
+            )
+        }),
     )?;
 
     if used_lockfile {

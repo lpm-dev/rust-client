@@ -2416,18 +2416,8 @@ fn target_lockfile_is_replay_ready(
     }) else {
         return false;
     };
-    let allow_unused_patches = package
-        .lpm
-        .as_ref()
-        .and_then(|l| l.allow_unused_patches)
-        .or_else(|| {
-            workspace
-                .root_package
-                .lpm
-                .as_ref()
-                .and_then(|l| l.allow_unused_patches)
-        })
-        .unwrap_or(false);
+    let allow_unused_patches =
+        validation::resolve_allow_unused_patches(package, Some(&workspace.root_package));
     let mut current_importer = validation::importer_snapshot_for_current_manifest(
         package,
         &overrides.lpm_overrides,

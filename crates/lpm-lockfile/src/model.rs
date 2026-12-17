@@ -2281,16 +2281,57 @@ impl Lockfile {
                     ));
                 }
             }
-            if lockfile_version < LOCKFILE_VERSION_WITH_RANGE_PATCHES
+            if patch.original_integrity.is_some() && !patch.applied.is_empty() {
+                return Err(format!(
+                    "patch {key:?} cannot set both 'original-integrity' and 'applied' entries"
+                ));
+            }
+            let is_exact_key = match key.rfind('@') {
+                Some(idx) if idx > 0 => {
+                    let spec = &key[idx + 1..];
+                    node_semver::Version::parse(spec).is_ok_and(|parsed| parsed.to_string() == spec)
+                }
+                _ => false,
+            };
+            if is_exact_key {
+                if patch.original_integrity.is_none() {
+                    return Err(format!("exact patch {key:?} requires 'original-integrity'"));
+                }
+                if !patch.applied.is_empty() {
+                    return Err(format!(
+                        "exact patch {key:?} must not contain 'applied' entries"
+                    ));
+                }
+            } else if patch.original_integrity.is_some() {
+                return Err(format!(
+                    "range or unversioned patch {key:?} must not set 'original-integrity'"
+                ));
+            }
+            if lockfile_version < LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
                 && (patch.original_integrity.is_none() || !patch.applied.is_empty())
             {
                 return Err(format!(
                     "patch {key:?} uses range-patch metadata before lockfile version {}",
-                    LOCKFILE_VERSION_WITH_RANGE_PATCHES
+                    LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
                 ));
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_importer_patch_schema(
+        snapshot: &ImporterSnapshot,
+        lockfile_version: u32,
+    ) -> Result<(), String> {
+        if lockfile_version < LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+            && snapshot.allow_unused_patches.is_some()
+        {
+            return Err(format!(
+                "importer uses 'allow-unused-patches' before lockfile version {}",
+                LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+            ));
+        }
+        Self::validate_patch_schema(&snapshot.patches, lockfile_version)
     }
 
     pub fn validate_package_name_and_version(

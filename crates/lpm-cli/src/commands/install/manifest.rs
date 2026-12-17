@@ -3477,11 +3477,8 @@ fn finalized_importer_snapshot(
     let patch_fingerprint =
         (!current_patches.is_empty()).then(|| patch_state::compute_fingerprint(&current_patches));
 
-    let allow_unused_patches = validation::resolve_allow_unused_patches(
-        project_dir,
-        package,
-        workspace_root_for_overrides.as_deref(),
-    )?;
+    let allow_unused_patches =
+        validation::resolve_allow_unused_patches(package, workspace_root_for_overrides.as_deref());
     let snapshot = validation::importer_snapshot_for_current_manifest(
         package,
         &overrides.lpm_overrides,

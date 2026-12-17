@@ -229,10 +229,9 @@ pub fn build_plan(
     lockfile: &Lockfile,
 ) -> Result<PnpmPatchesPlan, LpmError> {
     let mut merged_entries: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-    let workspace_yaml_patches =
-        lpm_workspace::read_pnpm_workspace_patched_dependencies(project_dir)
-            .map_err(|e| LpmError::Migrate(e.to_string()))?;
-    for (k, v) in workspace_yaml_patches {
+    let workspace_yaml_settings = lpm_workspace::read_pnpm_workspace_patch_settings(project_dir)
+        .map_err(|e| LpmError::Migrate(e.to_string()))?;
+    for (k, v) in workspace_yaml_settings.patched_dependencies {
         merged_entries.insert(k, serde_json::Value::String(v));
     }
 
@@ -254,11 +253,7 @@ pub fn build_plan(
         .pnpm
         .as_ref()
         .and_then(|p| p.allow_unused_patches)
-        .or_else(|| {
-            lpm_workspace::read_pnpm_workspace_allow_unused_patches(project_dir)
-                .ok()
-                .flatten()
-        });
+        .or(workspace_yaml_settings.allow_unused_patches);
     let lpm_allow_unused = pkg.lpm.as_ref().and_then(|l| l.allow_unused_patches);
     let allow_unused_to_set = match (pnpm_allow_unused, lpm_allow_unused) {
         (Some(val), None) => Some(val),
@@ -287,6 +282,14 @@ pub fn build_plan(
         for package in &lockfile.packages {
             map.entry((package.name.as_str(), package.version.as_str()))
                 .or_insert(package.integrity.as_deref());
+        }
+        map
+    };
+    let lockfile_by_name: std::collections::HashMap<&str, Vec<&lpm_lockfile::LockedPackage>> = {
+        let mut map: std::collections::HashMap<&str, Vec<&lpm_lockfile::LockedPackage>> =
+            std::collections::HashMap::new();
+        for package in &lockfile.packages {
+            map.entry(package.name.as_str()).or_default().push(package);
         }
         map
     };
@@ -382,15 +385,6 @@ pub fn build_plan(
                 match lookup_integrity_indexed(&lockfile_integrities, name, version) {
                     IntegrityLookup::Found(integrity) => (Some(integrity), BTreeMap::new(), true),
                     IntegrityLookup::NotInLockfile => {
-                        if effective_allow_unused {
-                            plan.integrity_misses.push(IntegrityMiss {
-                                key: raw_key.clone(),
-                                name: name.clone(),
-                                version: version.clone(),
-                                reason: IntegrityMissReason::NotInLockfile,
-                            });
-                            continue;
-                        }
                         plan.integrity_misses.push(IntegrityMiss {
                             key: raw_key.clone(),
                             name: name.clone(),
@@ -415,21 +409,23 @@ pub fn build_plan(
                 let mut applied = BTreeMap::new();
                 let mut missing_integrity_version = None;
                 let mut matched_any = false;
-                for package in &lockfile.packages {
-                    if parsed.matches(&package.name, &package.version) {
-                        matched_any = true;
-                        match package.integrity.as_deref() {
-                            Some(integ) if !integ.is_empty() => {
-                                applied.insert(
-                                    package.version.clone(),
-                                    LockfilePatchApplied {
-                                        original_integrity: integ.to_string(),
-                                    },
-                                );
-                            }
-                            _ => {
-                                missing_integrity_version = Some(package.version.clone());
-                                break;
+                if let Some(packages) = lockfile_by_name.get(name.as_str()) {
+                    for package in packages {
+                        if parsed.matches(&package.name, &package.version) {
+                            matched_any = true;
+                            match package.integrity.as_deref() {
+                                Some(integ) if !integ.is_empty() => {
+                                    applied.insert(
+                                        package.version.clone(),
+                                        LockfilePatchApplied {
+                                            original_integrity: integ.to_string(),
+                                        },
+                                    );
+                                }
+                                _ => {
+                                    missing_integrity_version = Some(package.version.clone());
+                                    break;
+                                }
                             }
                         }
                     }

@@ -486,6 +486,32 @@ async fn run_patch_commit_inner(
         )));
     }
 
+    if let Some(pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json")).ok()
+        && let Some(existing_patches) = pkg.lpm.as_ref().map(|l| &l.patched_dependencies)
+    {
+        let mut candidate_entries: Vec<(String, patch_engine::ParsedPatchKey, ())> =
+            existing_patches
+                .keys()
+                .filter(|existing_key| existing_key.as_str() != key)
+                .filter_map(|existing_key| {
+                    patch_engine::parse_persisted_patch_key(existing_key)
+                        .ok()
+                        .map(|parsed| (existing_key.clone(), parsed, ()))
+                })
+                .collect();
+        candidate_entries.push((key.to_string(), parsed_key.clone(), ()));
+        let candidate_index = patch_engine::PatchIndex::build(&candidate_entries);
+        match candidate_index.resolve(name, version) {
+            Err(err) => return Err(err),
+            Ok(Some((winning_key, _, _))) if winning_key != key => {
+                return Err(LpmError::Patch(format!(
+                    "patch selector `{key}` is shadowed for {name}@{version} by existing higher-precedence patch `{winning_key}`; remove `{winning_key}` first or edit it directly"
+                )));
+            }
+            Ok(_) => {}
+        }
+    }
+
     // 4. Original integrity comes from the v2 link sidecar
     // (`meta.source_sri`) or v1's `.integrity` sentinel — both
     // resolved in step 2's lookup, so no second probe needed.
@@ -550,6 +576,7 @@ async fn run_patch_commit_inner(
                 let lockfile_updated = upsert_lockfile_patch_record(
                     project_dir,
                     key,
+                    &parsed_key,
                     version,
                     &patch_file_rel,
                     &patch_sha256,
@@ -1209,9 +1236,11 @@ fn update_package_json_patches(
     write_package_json_value(project_dir, &plan.manifest)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upsert_lockfile_patch_record(
     project_dir: &Path,
     key: &str,
+    parsed_key: &patch_engine::ParsedPatchKey,
     staged_version: &str,
     patch_file_rel: &str,
     patch_sha256: &str,
@@ -1242,6 +1271,41 @@ fn upsert_lockfile_patch_record(
         }
     } else {
         let mut applied = BTreeMap::new();
+        // Seed matching locked versions for this selector (excluding any version
+        // shadowed by a higher-precedence selector declared in package.json).
+        let manifest_entries: Vec<(String, patch_engine::ParsedPatchKey, ())> =
+            lpm_workspace::read_package_json(&project_dir.join("package.json"))
+                .ok()
+                .and_then(|pkg| pkg.lpm.map(|l| l.patched_dependencies))
+                .unwrap_or_default()
+                .keys()
+                .filter_map(|k| {
+                    patch_engine::parse_persisted_patch_key(k)
+                        .ok()
+                        .map(|parsed| (k.clone(), parsed, ()))
+                })
+                .collect();
+        let manifest_index = patch_engine::PatchIndex::build(&manifest_entries);
+        for pkg in &lockfile.packages {
+            if parsed_key.matches(&pkg.name, &pkg.version) {
+                let shadowed = manifest_index
+                    .resolve(&pkg.name, &pkg.version)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(winner, _, _)| winner != key);
+                if !shadowed
+                    && let Some(pkg_integrity) = pkg.integrity.as_deref()
+                    && !pkg_integrity.is_empty()
+                {
+                    applied.insert(
+                        pkg.version.clone(),
+                        LockfilePatchApplied {
+                            original_integrity: pkg_integrity.to_string(),
+                        },
+                    );
+                }
+            }
+        }
         applied.insert(
             staged_version.to_string(),
             LockfilePatchApplied {

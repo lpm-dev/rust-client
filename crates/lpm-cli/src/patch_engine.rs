@@ -110,13 +110,6 @@ pub const STAGING_BREADCRUMB_FILE: &str = ".lpm-patch.json";
 
 // ── Key parsing ───────────────────────────────────────────────────────
 
-/// Parse a `lpm.patchedDependencies` key like `"lodash@4.17.21"` or
-/// `"@types/node@20.10.0"` into `(name, version)`. **Persisted keys
-/// are always exact pins** — the `lpm patch` author-time selector
-/// resolves ranges and bare names to a concrete version BEFORE the
-/// key is written. This parser enforces that invariant on read paths
-/// (state file, install-time consumer, upgrade engine).
-///
 /// Parsed representation of a persisted `lpm.patchedDependencies` key.
 #[derive(Debug, Clone)]
 pub enum ParsedPatchKey {
@@ -209,11 +202,6 @@ pub fn parse_persisted_patch_key(key: &str) -> Result<ParsedPatchKey, LpmError> 
             &trimmed_spec[1..]
         )));
     }
-    if is_dist_tag(trimmed_spec) {
-        return Err(LpmError::Patch(format!(
-            "patch key {key:?} uses a dist-tag ({spec:?}); dist-tags are not allowed in `lpm.patchedDependencies`"
-        )));
-    }
     if let Ok(parsed) = lpm_semver::Version::parse(trimmed_spec) {
         let canonical = parsed.to_string();
         if canonical != spec {
@@ -232,6 +220,11 @@ pub fn parse_persisted_patch_key(key: &str) -> Result<ParsedPatchKey, LpmError> 
             range: spec,
             req,
         });
+    }
+    if is_dist_tag(trimmed_spec) {
+        return Err(LpmError::Patch(format!(
+            "patch key {key:?} uses a dist-tag ({spec:?}); dist-tags are not allowed in `lpm.patchedDependencies`"
+        )));
     }
     Err(LpmError::Patch(format!(
         "patch key {key:?} has invalid version or range segment {spec:?}"
@@ -267,6 +260,148 @@ pub fn validate_patch_entry(
     Ok(parsed)
 }
 
+struct NamePatchBucket<'a, T> {
+    exact: std::collections::HashMap<&'a str, (&'a str, &'a ParsedPatchKey, &'a T)>,
+    ranges: Vec<(&'a str, &'a ParsedPatchKey, &'a T)>,
+    unversioned: Option<(&'a str, &'a ParsedPatchKey, &'a T)>,
+}
+
+impl<'a, T> Default for NamePatchBucket<'a, T> {
+    fn default() -> Self {
+        Self {
+            exact: std::collections::HashMap::new(),
+            ranges: Vec::new(),
+            unversioned: None,
+        }
+    }
+}
+
+/// Name-indexed lookup table over parsed `patchedDependencies` entries.
+///
+/// Gives O(1) package-name rejection and O(1) exact-version lookup instead of
+/// scanning every patch selector per package in the dependency graph.
+pub struct PatchIndex<'a, T> {
+    by_name: std::collections::HashMap<&'a str, NamePatchBucket<'a, T>>,
+}
+
+impl<'a, T> PatchIndex<'a, T> {
+    pub fn build(entries: &'a [(String, ParsedPatchKey, T)]) -> Self {
+        let mut by_name: std::collections::HashMap<&'a str, NamePatchBucket<'a, T>> =
+            std::collections::HashMap::with_capacity(entries.len());
+        for (key, parsed, value) in entries {
+            let bucket = by_name.entry(parsed.name()).or_default();
+            match parsed {
+                ParsedPatchKey::Exact { version, .. } => {
+                    bucket
+                        .exact
+                        .insert(version.as_str(), (key.as_str(), parsed, value));
+                }
+                ParsedPatchKey::Range { .. } => {
+                    bucket.ranges.push((key.as_str(), parsed, value));
+                }
+                ParsedPatchKey::Unversioned { .. } => {
+                    bucket.unversioned = Some((key.as_str(), parsed, value));
+                }
+            }
+        }
+        Self { by_name }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    #[inline]
+    pub fn contains_name(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    /// Resolve the winning patch selector for `(name, version)`.
+    ///
+    /// Priority: `Exact > Range > Unversioned`.
+    /// Returns [`LpmError::Ambiguous`] if two or more range selectors match
+    /// without an exact override.
+    pub fn resolve(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<(&'a str, &'a ParsedPatchKey, &'a T)>, LpmError> {
+        let Some(bucket) = self.by_name.get(name) else {
+            return Ok(None);
+        };
+        if let Some(&hit) = bucket.exact.get(version) {
+            return Ok(Some(hit));
+        }
+        if !bucket.ranges.is_empty()
+            && let Ok(parsed_version) = lpm_semver::Version::parse(version)
+        {
+            let mut matched: Option<(&'a str, &'a ParsedPatchKey, &'a T)> = None;
+            let mut ambiguous_keys: Vec<&'a str> = Vec::new();
+            for &(key, parsed, value) in &bucket.ranges {
+                let ParsedPatchKey::Range { req, .. } = parsed else {
+                    continue;
+                };
+                if !req.matches(&parsed_version) {
+                    continue;
+                }
+                if let Some((first_key, _, _)) = matched {
+                    if ambiguous_keys.is_empty() {
+                        ambiguous_keys.push(first_key);
+                    }
+                    ambiguous_keys.push(key);
+                } else {
+                    matched = Some((key, parsed, value));
+                }
+            }
+            if !ambiguous_keys.is_empty() {
+                ambiguous_keys.sort_unstable();
+                return Err(LpmError::Ambiguous(format!(
+                    "ambiguous overlapping range patches for {name}@{version}: {}",
+                    ambiguous_keys.join(", ")
+                )));
+            }
+            if let Some(hit) = matched {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(bucket.unversioned)
+    }
+
+    /// Return all matching selectors for `(name, version)` sorted by key.
+    /// Used by infallible cache fingerprinting so overlapping ranges never
+    /// silently collapse to "unpatched".
+    pub fn all_matching(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Vec<(&'a str, &'a ParsedPatchKey, &'a T)> {
+        let Some(bucket) = self.by_name.get(name) else {
+            return Vec::new();
+        };
+        if let Some(&hit) = bucket.exact.get(version) {
+            return vec![hit];
+        }
+        let mut out = Vec::new();
+        if !bucket.ranges.is_empty()
+            && let Ok(parsed_version) = lpm_semver::Version::parse(version)
+        {
+            for &(key, parsed, value) in &bucket.ranges {
+                if let ParsedPatchKey::Range { req, .. } = parsed
+                    && req.matches(&parsed_version)
+                {
+                    out.push((key, parsed, value));
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.sort_unstable_by_key(|(key, _, _)| *key);
+            return out;
+        }
+        bucket.unversioned.into_iter().collect()
+    }
+}
+
 /// Resolve the winning patch selector for a concrete `(name, version)` pair.
 ///
 /// Priority: `Exact > Range > Unversioned`.
@@ -277,40 +412,12 @@ pub fn resolve_patch_for_package<'a, T>(
     name: &str,
     version: &str,
 ) -> Result<Option<(&'a str, &'a ParsedPatchKey, &'a T)>, LpmError> {
-    let mut range_matches: Vec<(&'a str, &'a ParsedPatchKey, &'a T)> = Vec::new();
-    let mut unversioned_match: Option<(&'a str, &'a ParsedPatchKey, &'a T)> = None;
-
-    for (key, parsed, value) in parsed_entries {
-        if !parsed.matches(name, version) {
-            continue;
-        }
-        match parsed {
-            ParsedPatchKey::Exact { .. } => {
-                return Ok(Some((key.as_str(), parsed, value)));
-            }
-            ParsedPatchKey::Range { .. } => {
-                range_matches.push((key.as_str(), parsed, value));
-            }
-            ParsedPatchKey::Unversioned { .. } => {
-                unversioned_match = Some((key.as_str(), parsed, value));
-            }
-        }
-    }
-
-    if range_matches.len() > 1 {
-        let mut names: Vec<&str> = range_matches.iter().map(|(k, _, _)| *k).collect();
-        names.sort_unstable();
-        return Err(LpmError::Ambiguous(format!(
-            "ambiguous overlapping range patches for {name}@{version}: {}",
-            names.join(", ")
-        )));
-    }
-    if let Some(found) = range_matches.into_iter().next() {
-        return Ok(Some(found));
-    }
-    Ok(unversioned_match)
+    PatchIndex::build(parsed_entries).resolve(name, version)
 }
 
+/// Parse an exact-version patch key like `"lodash@4.17.21"` or
+/// `"@types/node@20.10.0"` into `(name, version)`.
+///
 /// **Errors:**
 /// - Empty input.
 /// - Missing `@` separator.
@@ -4050,7 +4157,20 @@ mod tests {
             parse_persisted_patch_key("@scope/pkg").unwrap(),
             ParsedPatchKey::Unversioned { ref name } if name == "@scope/pkg"
         ));
+        assert!(matches!(
+            parse_persisted_patch_key("lodash@x").unwrap(),
+            ParsedPatchKey::Range { ref name, .. } if name == "lodash"
+        ));
+        assert!(matches!(
+            parse_persisted_patch_key("lodash@X").unwrap(),
+            ParsedPatchKey::Range { ref name, .. } if name == "lodash"
+        ));
+        assert!(matches!(
+            parse_persisted_patch_key("lodash@*").unwrap(),
+            ParsedPatchKey::Range { ref name, .. } if name == "lodash"
+        ));
         assert!(parse_persisted_patch_key("lodash@latest").is_err());
+        assert!(parse_persisted_patch_key("lodash@next").is_err());
         assert!(parse_persisted_patch_key("lodash@v4.17.21").is_err());
         assert!(parse_persisted_patch_key("").is_err());
     }

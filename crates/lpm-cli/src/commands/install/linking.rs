@@ -777,7 +777,7 @@ pub(super) async fn run_link_and_finish(
     workspace_member_deps: &[WorkspaceMemberLink],
     own_workspace_peers: &OwnWorkspacePeers,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
-    omitted_patch_targets: &HashSet<(String, String)>,
+    omitted_patch_targets: &HashMap<(String, String), Option<String>>,
     allow_unused_patches: bool,
     // same CLI-side policy override as
     // [`run_with_options`]. Reached via the lockfile fast path when
@@ -842,9 +842,11 @@ pub(super) async fn run_link_and_finish(
     let patch_fingerprints = compute_patch_fingerprints(
         &current_patches_for_link,
         current_lockfile_patches,
+        Some(project_dir),
+        true,
         packages
             .iter()
-            .map(|p| (p.name.as_str(), p.version.as_str())),
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.integrity.as_deref())),
     )?;
 
     let source_index = source_dependency_index(&packages);

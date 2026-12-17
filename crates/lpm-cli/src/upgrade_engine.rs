@@ -195,7 +195,7 @@ pub fn detect_patch_invalidation(
     candidate_from_version: &str,
     candidate_to_version: &str,
 ) -> Option<PatchInvalidation> {
-    if candidate_from_version == candidate_to_version {
+    if patches.is_empty() || candidate_from_version == candidate_to_version {
         return None;
     }
     let parsed_entries: Vec<(
@@ -205,39 +205,38 @@ pub fn detect_patch_invalidation(
     )> = patches
         .iter()
         .filter_map(|(k, v)| {
-            patch_engine::parse_persisted_patch_key(k)
-                .ok()
-                .map(|parsed| (k.clone(), parsed, v))
+            let parsed = patch_engine::parse_persisted_patch_key(k).ok()?;
+            (parsed.name() == candidate_name).then(|| (k.clone(), parsed, v))
         })
         .collect();
-    if let Ok(Some((raw_key, parsed, entry))) = patch_engine::resolve_patch_for_package(
-        &parsed_entries,
-        candidate_name,
-        candidate_from_version,
-    ) {
-        if !parsed.matches(candidate_name, candidate_to_version) {
-            return Some(PatchInvalidation {
+    if parsed_entries.is_empty() {
+        return None;
+    }
+    let index = patch_engine::PatchIndex::build(&parsed_entries);
+    match index.resolve(candidate_name, candidate_from_version) {
+        Ok(Some((raw_key, parsed, entry))) => {
+            if !parsed.matches(candidate_name, candidate_to_version) {
+                return Some(PatchInvalidation {
+                    key: raw_key.to_string(),
+                    patch_path: entry.path.clone(),
+                    from_version: candidate_from_version.to_string(),
+                    to_version: candidate_to_version.to_string(),
+                });
+            }
+            None
+        }
+        Ok(None) => None,
+        Err(_) => index
+            .all_matching(candidate_name, candidate_from_version)
+            .into_iter()
+            .find(|(_, parsed, _)| !parsed.matches(candidate_name, candidate_to_version))
+            .map(|(raw_key, _, entry)| PatchInvalidation {
                 key: raw_key.to_string(),
                 patch_path: entry.path.clone(),
                 from_version: candidate_from_version.to_string(),
                 to_version: candidate_to_version.to_string(),
-            });
-        }
-        return None;
+            }),
     }
-    for (raw_key, parsed, entry) in &parsed_entries {
-        if parsed.matches(candidate_name, candidate_from_version)
-            && !parsed.matches(candidate_name, candidate_to_version)
-        {
-            return Some(PatchInvalidation {
-                key: raw_key.clone(),
-                patch_path: entry.path.clone(),
-                from_version: candidate_from_version.to_string(),
-                to_version: candidate_to_version.to_string(),
-            });
-        }
-    }
-    None
 }
 
 /// True iff the multiselect should pre-check this candidate's row.
