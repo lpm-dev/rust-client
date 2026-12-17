@@ -297,9 +297,38 @@ pub(crate) fn select_override_target_for_edge(
         } => {
             let tagged_version = info.tagged_version_for_range(target_range.inner());
             let mut first_rejection = None;
+            let preferred_locked = target_range
+                .inner()
+                .dist_tag()
+                .is_none()
+                .then(|| policy.preferred_versions_for(package))
+                .flatten();
             let pick_lowest = prefer_lowest && target_range.inner().dist_tag().is_none();
+            if let Some(preferred) = preferred_locked {
+                let iter: Box<dyn Iterator<Item = &NpmVersion>> = if pick_lowest {
+                    Box::new(preferred.iter().rev())
+                } else {
+                    Box::new(preferred.iter())
+                };
+                for version in iter {
+                    if !info.contains_version(version) {
+                        continue;
+                    }
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                        continue;
+                    }
+                    if let Some(rejection) = candidate_rejection(version) {
+                        first_rejection.get_or_insert(rejection);
+                        continue;
+                    }
+                    return Ok(version.clone());
+                }
+            }
             if pick_lowest {
                 for version in info.versions.iter().rev() {
+                    if preferred_locked.is_some_and(|list| list.contains(version)) {
+                        continue;
+                    }
                     if !target_range.satisfies_with_dist_tag(version, tagged_version) {
                         continue;
                     }
@@ -311,6 +340,9 @@ pub(crate) fn select_override_target_for_edge(
                 }
             } else {
                 for version in info.versions.iter() {
+                    if preferred_locked.is_some_and(|list| list.contains(version)) {
+                        continue;
+                    }
                     if !target_range.satisfies_with_dist_tag(version, tagged_version) {
                         continue;
                     }

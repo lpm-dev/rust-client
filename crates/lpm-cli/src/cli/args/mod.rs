@@ -11,6 +11,7 @@ pub(in crate::cli) mod registry;
 pub(in crate::cli) mod release;
 pub(in crate::cli) mod security;
 
+pub(crate) use lifecycle::{DedupeArgs, DedupeStrategyCli};
 pub(crate) use parsers::value_validation_error;
 pub(crate) use registry::{SetupAction, StageCommands};
 pub(crate) use release::{ReleaseCommands, ReleaseSelectionArgs};
@@ -302,6 +303,9 @@ pub(crate) enum Commands {
 
     /// Inspect workspace catalog usage and resolved catalog provenance.
     Catalog(lifecycle::CatalogArgs),
+
+    /// Collapse compatible duplicate package versions in `lpm.lock`.
+    Dedupe(lifecycle::DedupeArgs),
 
     /// Manage globally-installed CLI packages under ~/.lpm/global/.
     ///
