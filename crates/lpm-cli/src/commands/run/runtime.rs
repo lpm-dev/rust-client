@@ -103,12 +103,42 @@ fn selector_spec_provably_satisfies_constraint(
     runtime: lpm_runtime::detect::RuntimeKind,
     selector_spec: &str,
     constraint_spec: &str,
+    locked_pin: Option<&lpm_runtime::LockedRuntimePin>,
 ) -> bool {
+    if let Some(pin) = locked_pin {
+        let locked_ver = pin
+            .version
+            .trim()
+            .strip_prefix("bun-v")
+            .or_else(|| pin.version.trim().strip_prefix('v'))
+            .or_else(|| pin.version.trim().strip_prefix('V'))
+            .unwrap_or_else(|| pin.version.trim());
+        if !locked_ver.is_empty()
+            && matches!(
+                runtime_spec_matches_version(runtime, selector_spec, Some(locked_ver)),
+                Ok(true)
+            )
+        {
+            return matches!(
+                runtime_spec_matches_version(runtime, constraint_spec, Some(locked_ver)),
+                Ok(true)
+            );
+        }
+    }
+
     let trimmed = selector_spec.trim();
-    let stripped = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
+    let (range_op, rest) = if let Some(rest) = trimmed.strip_prefix('^') {
+        (Some('^'), rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix('~') {
+        (Some('~'), rest.trim())
+    } else {
+        (None, trimmed)
+    };
+    let stripped = rest
+        .strip_prefix("bun-v")
+        .or_else(|| rest.strip_prefix('v'))
+        .or_else(|| rest.strip_prefix('V'))
+        .unwrap_or(rest);
     let mut parts = stripped.split('.');
     let Some(major_str) = parts.next() else {
         return false;
@@ -116,42 +146,83 @@ fn selector_spec_provably_satisfies_constraint(
     let Ok(major) = major_str.parse::<u64>() else {
         return false;
     };
-    match (parts.next(), parts.next(), parts.next()) {
-        (None, None, None) => {
-            let low = format!("{major}.0.0");
-            let high = format!("{major}.9999.9999");
-            matches!(
-                runtime_spec_matches_version(runtime, constraint_spec, Some(&low)),
+    let (low, high) = match (range_op, parts.next(), parts.next(), parts.next()) {
+        (None, Some(minor_str), Some(patch_str), None)
+            if minor_str.parse::<u64>().is_ok() && patch_str.parse::<u64>().is_ok() =>
+        {
+            return matches!(
+                runtime_spec_matches_version(runtime, constraint_spec, Some(stripped)),
                 Ok(true)
-            ) && matches!(
-                runtime_spec_matches_version(runtime, constraint_spec, Some(&high)),
-                Ok(true)
-            )
+            );
         }
-        (Some(minor_str), None, None) => {
+        (None | Some('^'), None, None, None) => {
+            (format!("{major}.0.0"), format!("{major}.9999.9999"))
+        }
+        (None | Some('~'), Some(minor_str), None, None) => {
             let Ok(minor) = minor_str.parse::<u64>() else {
                 return false;
             };
-            let low = format!("{major}.{minor}.0");
-            let high = format!("{major}.{minor}.9999");
-            matches!(
-                runtime_spec_matches_version(runtime, constraint_spec, Some(&low)),
-                Ok(true)
-            ) && matches!(
-                runtime_spec_matches_version(runtime, constraint_spec, Some(&high)),
-                Ok(true)
+            (
+                format!("{major}.{minor}.0"),
+                format!("{major}.{minor}.9999"),
             )
         }
-        (Some(minor_str), Some(patch_str), None)
-            if minor_str.parse::<u64>().is_ok() && patch_str.parse::<u64>().is_ok() =>
-        {
-            matches!(
-                runtime_spec_matches_version(runtime, constraint_spec, Some(stripped)),
-                Ok(true)
+        (Some('^'), Some(minor_str), None, None) => {
+            let Ok(minor) = minor_str.parse::<u64>() else {
+                return false;
+            };
+            let high = if major == 0 {
+                format!("0.{minor}.9999")
+            } else {
+                format!("{major}.9999.9999")
+            };
+            (format!("{major}.{minor}.0"), high)
+        }
+        (Some('^'), Some(minor_str), Some(patch_str), None) => {
+            let (Ok(minor), Ok(patch)) = (minor_str.parse::<u64>(), patch_str.parse::<u64>())
+            else {
+                return false;
+            };
+            let high = if major == 0 && minor == 0 {
+                format!("0.0.{patch}")
+            } else if major == 0 {
+                format!("0.{minor}.9999")
+            } else {
+                format!("{major}.9999.9999")
+            };
+            (format!("{major}.{minor}.{patch}"), high)
+        }
+        (Some('~'), Some(minor_str), Some(patch_str), None) => {
+            let (Ok(minor), Ok(patch)) = (minor_str.parse::<u64>(), patch_str.parse::<u64>())
+            else {
+                return false;
+            };
+            (
+                format!("{major}.{minor}.{patch}"),
+                format!("{major}.{minor}.9999"),
             )
         }
-        _ => false,
+        _ => return false,
+    };
+    // Endpoint-only checking is only sound for convex single-branch ranges;
+    // disjunctions (`||`) can contain interior gaps.
+    if constraint_spec.contains("||") {
+        return false;
     }
+    matches!(
+        runtime_spec_matches_version(runtime, constraint_spec, Some(&low)),
+        Ok(true)
+    ) && matches!(
+        runtime_spec_matches_version(runtime, constraint_spec, Some(&high)),
+        Ok(true)
+    )
+}
+
+fn auto_download_enabled_for_filter() -> Result<bool, LpmError> {
+    if std::env::var("LPM_NO_AUTO_INSTALL").is_ok_and(|v| v == "true" || v == "1") {
+        return Ok(false);
+    }
+    load_allow_auto_download()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,7 +240,7 @@ fn filter_redundant_dev_engine_download_selectors(
     path_boundary: Option<&Path>,
     node_versions: &mut PathNodeVersionCache,
     bun_versions: &mut PathBunVersionCache,
-) -> Vec<lpm_runtime::detect::DetectedRuntimeVersion> {
+) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
     if constraints.is_empty()
         || !selectors.iter().any(|s| {
             matches!(
@@ -178,7 +249,7 @@ fn filter_redundant_dev_engine_download_selectors(
             )
         })
     {
-        return selectors;
+        return Ok(selectors);
     }
 
     if !dev_engine_constraints_require_probe(constraints) {
@@ -215,10 +286,10 @@ fn filter_redundant_dev_engine_download_selectors(
                 }
             }
         }
-        return selectors;
+        return Ok(selectors);
     }
     if constraints.len() <= 1 {
-        return selectors;
+        return Ok(selectors);
     }
 
     // Collect any inherited workspace-root non-devEngines selectors when a
@@ -275,19 +346,33 @@ fn filter_redundant_dev_engine_download_selectors(
             &warm_options,
         ) {
             for status in statuses {
-                if let lpm_runtime::RuntimeStatus::Ready {
-                    runtime,
-                    version,
-                    bin_dir,
-                    ..
-                } = status
-                {
-                    ready_non_dev_runtimes.push(runtime);
-                    bin_dirs.push(ManagedRuntimeBin {
+                match status {
+                    lpm_runtime::RuntimeStatus::Ready {
                         runtime,
                         version,
                         bin_dir,
-                    });
+                        ..
+                    } => {
+                        ready_non_dev_runtimes.push(runtime);
+                        bin_dirs.push(ManagedRuntimeBin {
+                            runtime,
+                            version,
+                            bin_dir,
+                        });
+                    }
+                    lpm_runtime::RuntimeStatus::Failed {
+                        runtime,
+                        spec,
+                        source,
+                        reason,
+                        is_security_error: true,
+                    } => {
+                        return Err(LpmError::Runtime(format!(
+                            "{source} requires {} {spec}: {reason}",
+                            runtime_display_name(runtime.as_str()),
+                        )));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -297,12 +382,13 @@ fn filter_redundant_dev_engine_download_selectors(
             ManagedRuntimeHint::Resolved(bin_dirs)
         }
     };
-    // An uninstalled own or inherited non-devEngines selector (e.g. cold root
-    // `.nvmrc = 18` vs member `>=22`, or cold `.nvmrc = 22` vs member `^20`)
-    // that does NOT provably satisfy the member's constraint for that runtime
-    // must not let system PATH mark that runtime satisfied and then download
-    // an incompatible root runtime.
-    let uninstalled_incompatible_runtimes: Vec<_> = own_non_dev_selectors
+    // When auto-downloads are enabled, an uninstalled own or inherited
+    // non-devEngines selector (e.g. cold root `.nvmrc = 18` vs member `>=22`,
+    // or cold `.nvmrc = 22` vs member `^20`) that does NOT provably satisfy
+    // the member's constraint for that runtime must not let system PATH mark
+    // that runtime satisfied and then download an incompatible root runtime.
+    // When downloads are disabled, a cold selector cannot be downloaded anyway.
+    let candidate_uninstalled_incompatible: Vec<_> = own_non_dev_selectors
         .iter()
         .filter(|sel| {
             !ready_non_dev_runtimes.contains(&sel.runtime)
@@ -313,11 +399,18 @@ fn filter_redundant_dev_engine_download_selectors(
                             sel.runtime,
                             &sel.spec,
                             &c.spec,
+                            locked_runtimes.and_then(|map| map.get(&sel.runtime)),
                         )
                 })
         })
         .map(|sel| sel.runtime)
         .collect();
+    let uninstalled_incompatible_runtimes =
+        if !candidate_uninstalled_incompatible.is_empty() && auto_download_enabled_for_filter()? {
+            candidate_uninstalled_incompatible
+        } else {
+            Vec::new()
+        };
     let probe_hint = match preloaded_root_hint {
         Some(root_hint) => {
             own_non_dev_hint.inherit_unselected_from(root_hint, &own_non_dev_runtimes)
@@ -334,7 +427,7 @@ fn filter_redundant_dev_engine_download_selectors(
         }
     };
     let Some(script_path) = script_path else {
-        return selectors;
+        return Ok(selectors);
     };
     let mut cached_node: Option<Option<String>> = None;
     let mut cached_bun: Option<Option<String>> = None;
@@ -373,14 +466,12 @@ fn filter_redundant_dev_engine_download_selectors(
             )
         });
         for inherited in inherited_root_non_dev {
-            if !uninstalled_incompatible_runtimes.contains(&inherited.runtime)
-                && !selectors.iter().any(|own| own.runtime == inherited.runtime)
-            {
+            if !selectors.iter().any(|own| own.runtime == inherited.runtime) {
                 selectors.push(inherited);
             }
         }
     }
-    selectors
+    Ok(selectors)
 }
 
 /// Ensure required managed runtimes are available before running scripts.
@@ -562,7 +653,7 @@ pub fn try_prepare_runtime_sync(
             None,
             &mut node_versions,
             &mut bun_versions,
-        );
+        )?;
         if detected.iter().any(|entry| entry.is_runtime_selector()) {
             let warm_options = lpm_runtime::RuntimeEnsureOptions {
                 allow_auto_download: true,
@@ -581,13 +672,23 @@ pub fn try_prepare_runtime_sync(
     } else {
         Vec::new()
     };
-    let (hint, skipped) = finalize_runtime_statuses_with_warn_fallback_inner(
-        statuses,
-        dev_engine_constraints_warn_only(&constraints),
-    )?;
-    if !skipped.is_empty() && ws_root.is_some() {
+    let warn_only = dev_engine_constraints_warn_only(&constraints);
+    if ws_root.is_some()
+        && warn_only
+        && statuses.iter().any(|s| {
+            matches!(
+                s,
+                lpm_runtime::RuntimeStatus::Failed {
+                    source,
+                    is_security_error: false,
+                    ..
+                } if source.starts_with("package.json > devEngines.runtime")
+            )
+        })
+    {
         return Ok(None);
     }
+    let (hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?;
     validate_runtime_with_constraints_and_caches(
         project_dir,
         &hint,
@@ -629,7 +730,7 @@ pub(crate) fn try_prepare_root_lifecycle_runtime_sync(
             None,
             &mut node_versions,
             &mut bun_versions,
-        );
+        )?;
         if selectors.iter().any(|entry| entry.is_runtime_selector()) {
             let warm_options = lpm_runtime::RuntimeEnsureOptions {
                 allow_auto_download: true,
@@ -648,13 +749,23 @@ pub(crate) fn try_prepare_root_lifecycle_runtime_sync(
     } else {
         Vec::new()
     };
-    let (hint, skipped) = finalize_runtime_statuses_with_warn_fallback_inner(
-        statuses,
-        dev_engine_constraints_warn_only(&constraints),
-    )?;
-    if !skipped.is_empty() && ws_root.is_some() {
+    let warn_only = dev_engine_constraints_warn_only(&constraints);
+    if ws_root.is_some()
+        && warn_only
+        && statuses.iter().any(|s| {
+            matches!(
+                s,
+                lpm_runtime::RuntimeStatus::Failed {
+                    source,
+                    is_security_error: false,
+                    ..
+                } if source.starts_with("package.json > devEngines.runtime")
+            )
+        })
+    {
         return Ok(None);
     }
+    let (hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?;
     if dev_engine_constraints_require_probe(&constraints) {
         validate_runtime_with_constraints_and_caches(
             project_dir,
@@ -700,7 +811,7 @@ pub(crate) fn prepare_root_lifecycle_runtime_sync(
             None,
             &mut node_versions,
             &mut bun_versions,
-        );
+        )?;
         let mut surviving_runtimes: Vec<_> = detected
             .iter()
             .filter(|entry| entry.is_runtime_selector())
@@ -1274,7 +1385,7 @@ async fn ensure_detected_runtimes_inner(
             path_boundary,
             node_cache,
             bun_cache,
-        )
+        )?
     } else {
         detected
     };
@@ -1542,5 +1653,54 @@ mod tests {
             err.to_string().contains("22.12.0") && err.to_string().contains("22.14.0"),
             "standalone dev root must enforce service-local version mismatch against root .nvmrc, got: {err}"
         );
+    }
+
+    #[test]
+    fn selector_spec_provably_satisfies_constraint_handles_ranges_disjunctions_and_locked_pins() {
+        let node = lpm_runtime::detect::RuntimeKind::Node;
+        let bun = lpm_runtime::detect::RuntimeKind::Bun;
+        assert!(selector_spec_provably_satisfies_constraint(
+            node, "^22", ">=20.0.0", None
+        ));
+        assert!(selector_spec_provably_satisfies_constraint(
+            node, "^22.1.0", ">=22.0.0", None
+        ));
+        assert!(selector_spec_provably_satisfies_constraint(
+            bun,
+            "bun-v1.1.0",
+            ">=1.0.0",
+            None
+        ));
+        assert!(!selector_spec_provably_satisfies_constraint(
+            node, "^22", "^20.0.0", None
+        ));
+        // Non-convex disjunctions must not be assumed convex from endpoints alone.
+        assert!(!selector_spec_provably_satisfies_constraint(
+            node,
+            "22",
+            "<22.1.0 || >=22.16.0",
+            None
+        ));
+        // When a lockfile pins an exact matching version, evaluate that version directly.
+        let pin_gap = lpm_runtime::LockedRuntimePin {
+            version: "22.14.0".to_string(),
+            checksums: std::collections::BTreeMap::new(),
+        };
+        assert!(!selector_spec_provably_satisfies_constraint(
+            node,
+            "22",
+            "<22.1.0 || >=22.16.0",
+            Some(&pin_gap)
+        ));
+        let pin_ok = lpm_runtime::LockedRuntimePin {
+            version: "22.16.0".to_string(),
+            checksums: std::collections::BTreeMap::new(),
+        };
+        assert!(selector_spec_provably_satisfies_constraint(
+            node,
+            "22",
+            "<22.1.0 || >=22.16.0",
+            Some(&pin_ok)
+        ));
     }
 }

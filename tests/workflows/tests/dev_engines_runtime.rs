@@ -1265,35 +1265,57 @@ fn dev_engines_runtime_workspace_member_override_succeeds_when_root_lockfile_pin
             "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{override_ver}\"\n\n[runtimes.node.checksums]\n\"node-v{override_ver}-darwin-arm64.tar.gz\" = \"sha256-{override_sha}\"\n"
         ),
     );
-    let dev_engine_filter = lpm(&ws)
-        .env("LPM_HOME", lpm_home.path())
-        .env("LPM_NO_AUTO_INSTALL", "1")
-        .args(["run", "check", "--filter", "pkg-b"])
-        .output()
-        .expect("spawn workspace filter for devEngines override member");
-    assert!(
-        dev_engine_filter.status.success(),
-        "member `devEngines.runtime` override with matching local lock must succeed under --filter: {}",
-        String::from_utf8_lossy(&dev_engine_filter.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&dev_engine_filter.stdout).contains("v22.16.0"),
-        "expected v22.16.0 for devEngines override member, got: {}",
-        String::from_utf8_lossy(&dev_engine_filter.stdout)
-    );
+    for args in [
+        vec!["run", "check", "--filter", "pkg-b"],
+        vec!["run", "check", "--all"],
+    ] {
+        let dev_engine_out = lpm(&ws)
+            .env("LPM_HOME", lpm_home.path())
+            .env("LPM_NO_AUTO_INSTALL", "1")
+            .args(&args)
+            .output()
+            .expect("spawn workspace run for devEngines override member");
+        assert!(
+            dev_engine_out.status.success(),
+            "`lpm {}` must allow member `devEngines.runtime` override with matching local lock: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&dev_engine_out.stderr)
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&dev_engine_out.stdout),
+            String::from_utf8_lossy(&dev_engine_out.stderr)
+        );
+        assert!(
+            combined.contains("v22.16.0"),
+            "expected v22.16.0 for `lpm {}`, got: {combined}",
+            args.join(" "),
+        );
+    }
+}
 
-    // Direct sync run on a member with an unsatisfied download-then-warn array
-    // and `LPM_NO_AUTO_INSTALL=1` must inherit the installed workspace root
-    // Node 22.14.0 rather than dropping back to an older system Node on PATH.
-    let fake_sys_bin = tempfile::tempdir().unwrap();
-    let sys_node = fake_sys_bin.path().join("node");
-    std::fs::write(&sys_node, "#!/bin/sh\necho v18.19.0\n").unwrap();
-    std::fs::set_permissions(&sys_node, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let test_path = format!(
-        "{}:{}",
-        fake_sys_bin.path().display(),
-        std::env::var("PATH").unwrap_or_default()
+#[cfg(unix)]
+#[test]
+fn dev_engines_runtime_direct_sync_warn_fallback_inherits_workspace_root_pin() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lpm_home = tempfile::tempdir().unwrap();
+    let root_ver = "22.14.0";
+    let ver_dir = lpm_home.path().join("runtimes/node").join(root_ver);
+    let bin_dir = ver_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let node_bin = bin_dir.join("node");
+    std::fs::write(&node_bin, format!("#!/bin/sh\necho v{root_ver}\n")).unwrap();
+    std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ws = TempProject::empty(
+        r#"{
+            "name": "ws-warn-fallback",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
     );
+    ws.write_file(".nvmrc", "22\n");
     ws.write_file(
         "packages/w/package.json",
         r#"{
@@ -1308,6 +1330,17 @@ fn dev_engines_runtime_workspace_member_override_succeeds_when_root_lockfile_pin
             }
         }"#,
     );
+
+    let fake_sys_bin = tempfile::tempdir().unwrap();
+    let sys_node = fake_sys_bin.path().join("node");
+    std::fs::write(&sys_node, "#!/bin/sh\necho v18.19.0\n").unwrap();
+    std::fs::set_permissions(&sys_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let test_path = format!(
+        "{}:{}",
+        fake_sys_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
     let warn_direct = lpm(&ws)
         .current_dir(ws.path().join("packages/w"))
         .env("LPM_HOME", lpm_home.path())
@@ -1327,13 +1360,22 @@ fn dev_engines_runtime_workspace_member_override_succeeds_when_root_lockfile_pin
         String::from_utf8_lossy(&warn_direct.stdout),
         String::from_utf8_lossy(&warn_direct.stderr)
     );
+}
 
-    // Cold incompatible root `.nvmrc` (`18`, NOT installed) with system Node 22
-    // and managed Node 22 installed must NOT drop the member's `>=22` download
-    // selector in favor of incompatible root `18`.
+#[cfg(unix)]
+#[test]
+fn dev_engines_runtime_cold_root_pin_respects_disabled_auto_install_and_security_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. With auto-install disabled (`LPM_NO_AUTO_INSTALL=1`), a cold root
+    //    `.nvmrc` (`18`) cannot be downloaded; when system Node 22 already
+    //    satisfies the member's `[node >=22 download, bun >=99 error]` array
+    //    and no managed Node is installed, direct `lpm run` must succeed with
+    //    system Node 22 (matching `lpm run --filter`).
+    let empty_lpm_home = tempfile::tempdir().unwrap();
     let cold_ws = TempProject::empty(
         r#"{
-            "name": "ws-cold-incompatible",
+            "name": "ws-cold-root",
             "private": true,
             "workspaces": ["packages/*"]
         }"#,
@@ -1353,32 +1395,90 @@ fn dev_engines_runtime_workspace_member_override_succeeds_when_root_lockfile_pin
             }
         }"#,
     );
-    let fake_sys_22 = tempfile::tempdir().unwrap();
-    let sys_node_22 = fake_sys_22.path().join("node");
-    std::fs::write(&sys_node_22, "#!/bin/sh\necho v22.0.0\n").unwrap();
-    std::fs::set_permissions(&sys_node_22, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let test_path_22 = format!(
+    let fake_sys = tempfile::tempdir().unwrap();
+    let sys_node = fake_sys.path().join("node");
+    std::fs::write(&sys_node, "#!/bin/sh\necho v22.0.0\n").unwrap();
+    std::fs::set_permissions(&sys_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sys_bun = fake_sys.path().join("bun");
+    std::fs::write(&sys_bun, "#!/bin/sh\necho 1.3.0\n").unwrap();
+    std::fs::set_permissions(&sys_bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let test_path = format!(
         "{}:{}",
-        fake_sys_22.path().display(),
+        fake_sys.path().display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let cold_incompat = lpm(&cold_ws)
+    let cold_disabled = lpm(&cold_ws)
         .current_dir(cold_ws.path().join("packages/a"))
-        .env("LPM_HOME", lpm_home.path())
+        .env("LPM_HOME", empty_lpm_home.path())
         .env("LPM_NO_AUTO_INSTALL", "1")
-        .env("PATH", &test_path_22)
+        .env("PATH", &test_path)
         .args(["run", "check"])
         .output()
-        .expect("spawn direct run with cold incompatible root .nvmrc");
+        .expect("spawn direct run with cold root pin and disabled auto-install");
     assert!(
-        cold_incompat.status.success(),
-        "cold incompatible root .nvmrc must not break satisfied member >=22 array: {}",
-        String::from_utf8_lossy(&cold_incompat.stderr)
+        cold_disabled.status.success(),
+        "cold root pin with auto-install disabled must not reject satisfied system Node 22: {}",
+        String::from_utf8_lossy(&cold_disabled.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&cold_incompat.stdout).contains("v22.16.0"),
-        "expected managed Node 22.16.0 (from kept devEngines selector) rather than falling back to incompatible root 18, got stdout={} stderr={}",
-        String::from_utf8_lossy(&cold_incompat.stdout),
-        String::from_utf8_lossy(&cold_incompat.stderr)
+        String::from_utf8_lossy(&cold_disabled.stdout).contains("v22.0.0"),
+        "expected system Node v22.0.0, got stdout={} stderr={}",
+        String::from_utf8_lossy(&cold_disabled.stdout),
+        String::from_utf8_lossy(&cold_disabled.stderr)
+    );
+
+    // 2. When an inherited root runtime IS installed and pinned in lpm.lock
+    //    with checksums, a missing `.lpm-archive.json` sidecar MUST fail closed
+    //    even if a different alternative (`bun >=1.0.0`) satisfies the array.
+    let tampered_home = tempfile::tempdir().unwrap();
+    let ver = "18.20.0";
+    let bin_dir = tampered_home
+        .path()
+        .join("runtimes/node")
+        .join(ver)
+        .join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let installed_node = bin_dir.join("node");
+    std::fs::write(&installed_node, format!("#!/bin/sh\necho v{ver}\n")).unwrap();
+    std::fs::set_permissions(&installed_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let locked_sha = format!("sha256-{}", "c".repeat(64));
+    cold_ws.write_file(
+        "lpm.lock",
+        &format!(
+            "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{ver}\"\n\n[runtimes.node.checksums]\n\"node-v{ver}-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
+        ),
+    );
+    cold_ws.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "scripts": { "check": "node -v" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=22.0.0", "onFail": "download" },
+                    { "name": "bun", "version": ">=1.0.0", "onFail": "error" }
+                ]
+            }
+        }"#,
+    );
+    let security_fail = lpm(&cold_ws)
+        .current_dir(cold_ws.path().join("packages/a"))
+        .env("LPM_HOME", tampered_home.path())
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .env("PATH", &test_path)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn direct run with missing checksum sidecar and satisfied bun alternative");
+    assert!(
+        !security_fail.status.success(),
+        "missing checksum sidecar on inherited root runtime must fail closed even when bun alternative satisfies array; stdout={} stderr={}",
+        String::from_utf8_lossy(&security_fail.stdout),
+        String::from_utf8_lossy(&security_fail.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&security_fail.stderr).contains(".lpm-archive.json"),
+        "expected missing sidecar diagnostic, got: {}",
+        String::from_utf8_lossy(&security_fail.stderr)
     );
 }

@@ -325,6 +325,7 @@ async fn run_single_runner(
         let root_dev_engine_constraints =
             lpm_runtime::detect::detect_dev_engine_runtime_constraints(&boundary, None)?;
         let mut cached_locked_runtimes = None;
+        let mut cached_root_selectors = None;
         let mut node_versions = crate::engine_check::path_node_versions();
         let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
         prepare_runner_runtime(
@@ -333,6 +334,7 @@ async fn run_single_runner(
             &root_hint,
             &root_dev_engine_constraints,
             &mut cached_locked_runtimes,
+            &mut cached_root_selectors,
             &mut node_versions,
             &mut bun_versions,
             json_output,
@@ -476,6 +478,7 @@ async fn prepare_runner_runtime(
     cached_locked_runtimes: &mut Option<
         std::collections::BTreeMap<lpm_runtime::detect::RuntimeKind, lpm_runtime::LockedRuntimePin>,
     >,
+    cached_root_selectors: &mut Option<Vec<lpm_runtime::detect::DetectedRuntimeVersion>>,
     node_versions: &mut lpm_runtime::effective::PathNodeVersionCache,
     bun_versions: &mut lpm_runtime::effective::PathBunVersionCache,
     json_output: bool,
@@ -485,7 +488,6 @@ async fn prepare_runner_runtime(
     } else {
         let selected = lpm_runtime::detect::detect_runtime_versions(project_dir)?;
         let member_has_local_lock = project_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file();
-        let mut cached_root_selectors = None;
         if selected.is_empty() {
             if member_has_local_lock {
                 let member_locked = super::run::load_locked_runtimes_for_project(project_dir)?;
@@ -494,7 +496,7 @@ async fn prepare_runner_runtime(
                     &[],
                     root_hint,
                     &member_locked,
-                    &mut cached_root_selectors,
+                    cached_root_selectors,
                 )?;
             }
             root_hint.clone()
@@ -520,7 +522,7 @@ async fn prepare_runner_runtime(
                 locked_runtimes,
                 Some(root_dev_engine_constraints),
                 Some(boundary),
-                &mut cached_root_selectors,
+                cached_root_selectors,
                 node_versions,
                 bun_versions,
             )
@@ -1055,6 +1057,7 @@ async fn member_tool_workspace(
         let root_dev_engine_constraints =
             lpm_runtime::detect::detect_dev_engine_runtime_constraints(&workspace.root, None)?;
         let mut cached_locked_runtimes = None;
+        let mut cached_root_selectors = None;
         let mut node_versions = crate::engine_check::path_node_versions();
         let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
         let mut tasks = Vec::with_capacity(workspace.members.len());
@@ -1071,6 +1074,7 @@ async fn member_tool_workspace(
                     &root_hint,
                     &root_dev_engine_constraints,
                     &mut cached_locked_runtimes,
+                    &mut cached_root_selectors,
                     &mut node_versions,
                     &mut bun_versions,
                     json_output,
