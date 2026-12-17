@@ -645,8 +645,8 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 let v2_source_deps_for_check = bound_v2_source_deps
                                     .as_ref()
                                     .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
-                                let v2_has_split_candidate = !v2_source_deps_for_check.is_empty()
-                                    && v2_source_deps_for_check.values().flatten().any(|sdep| {
+                                let v2_has_split_candidate =
+                                    v2_source_deps_for_check.values().flatten().any(|sdep| {
                                         if !matches!(sdep.kind, DepKind::Registry)
                                             || !matches!(sdep.role, SourceDepRole::Dependency)
                                             || sdep.registry_root.is_some()

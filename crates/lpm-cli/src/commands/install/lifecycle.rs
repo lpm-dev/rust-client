@@ -528,6 +528,7 @@ pub(super) struct OnlineAutoBuildPhaseInput<'a> {
     pub(super) object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     pub(super) linker_mode: lpm_linker::LinkerMode,
     pub(super) compatibility_bin_names: &'a [String],
+    pub(super) authoritative_peer_context: bool,
     pub(super) json_output: bool,
     pub(super) no_sandbox: bool,
     pub(super) strict_sandbox: bool,
@@ -562,6 +563,7 @@ pub(super) async fn run_online_auto_build_phase(
         object_integrity_policy,
         linker_mode,
         compatibility_bin_names,
+        authoritative_peer_context,
         json_output,
         no_sandbox,
         strict_sandbox,
@@ -660,6 +662,7 @@ pub(super) async fn run_online_auto_build_phase(
                 package_name,
                 compatibility_bin_names,
                 store_version,
+                authoritative_peer_context,
             )?)
         } else {
             None

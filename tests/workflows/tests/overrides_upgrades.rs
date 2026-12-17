@@ -3628,3 +3628,133 @@ async fn finalize_rejects_stale_root_and_file_edge_when_co_declared_alias_has_di
         "co-declared root alias `old` hit must not mask stale `child@^2.0.0`:\n{stderr}"
     );
 }
+
+#[tokio::test]
+async fn offline_replay_with_applied_patch_preserves_absent_optional_peer_without_derivation_error()
+{
+    let mock = MockRegistry::start().await;
+    publish_versions(
+        &mock,
+        "child",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("2.0.0", serde_json::json!({})),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "offline-patch-absent-optional-peer",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "local-a": "file:./local-a",
+                "member-req": "workspace:*",
+                "member-opt": "workspace:*"
+            },
+            "dependenciesMeta": {
+                "member-req": { "injected": true },
+                "member-opt": { "injected": true }
+            },
+            "lpm": {
+                "overrides": {
+                    "local-a>child": "2.0.0"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-a/package.json",
+        r#"{ "name": "local-a", "version": "1.0.0", "dependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/member-req/package.json",
+        r#"{ "name": "member-req", "version": "1.0.0", "peerDependencies": { "child": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/member-opt/package.json",
+        r#"{
+            "name": "member-opt",
+            "version": "1.0.0",
+            "peerDependencies": { "child": "^2.0.0" },
+            "peerDependenciesMeta": { "child": { "optional": true } }
+        }"#,
+    );
+
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("initial install before patch");
+    assert!(
+        first.status.success(),
+        "initial install failed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let patch_prep = lpm_with_registry(&project, &mock.url())
+        .args(["patch", "child@1.0.0", "--json"])
+        .output()
+        .expect("lpm patch child@1.0.0");
+    assert!(
+        patch_prep.status.success(),
+        "lpm patch failed:\n{}",
+        String::from_utf8_lossy(&patch_prep.stderr)
+    );
+    let prep_json: serde_json::Value =
+        serde_json::from_slice(&patch_prep.stdout).expect("parse lpm patch json");
+    let staging_dir = std::path::PathBuf::from(
+        prep_json["staging_dir"]
+            .as_str()
+            .expect("staging_dir in patch json"),
+    );
+    let package_dir = std::path::PathBuf::from(
+        prep_json["package_dir"]
+            .as_str()
+            .expect("package_dir in patch json"),
+    );
+    let idx_path = package_dir.join("index.js");
+    let orig = std::fs::read_to_string(&idx_path).expect("read edit index.js");
+    std::fs::write(&idx_path, format!("{orig}\n// patched\n")).expect("write patched index.js");
+    let patch_commit = lpm_with_registry(&project, &mock.url())
+        .args(["patch-commit", staging_dir.to_str().unwrap()])
+        .output()
+        .expect("lpm patch-commit");
+    assert!(
+        patch_commit.status.success(),
+        "lpm patch-commit failed:\n{}",
+        String::from_utf8_lossy(&patch_commit.stderr)
+    );
+
+    let patched_cold = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("cold install with patch");
+    assert!(
+        patched_cold.status.success(),
+        "cold install with patch failed:\n{}",
+        String::from_utf8_lossy(&patched_cold.stderr)
+    );
+
+    std::fs::remove_dir_all(project.path().join("node_modules")).expect("rm node_modules");
+    let offline = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("offline replay with patch");
+    assert!(
+        offline.status.success(),
+        "offline replay with applied patch must preserve absent optional peer:\n{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let mo =
+        std::fs::canonicalize(project.path().join("node_modules/member-opt")).expect("member-opt");
+    assert!(
+        !mo.parent().unwrap().join("child").exists(),
+        "member-opt optional peer must remain absent after offline patched replay"
+    );
+}

@@ -3266,6 +3266,7 @@ async fn run_with_options_under_store_lock(
             linker_mode,
             compatibility_bin_names,
             v2_plan.as_deref(),
+            !used_lockfile || lockfile_peer_context_authoritative,
             &applied_patches,
         )?
     {
@@ -3605,6 +3606,7 @@ async fn run_with_options_under_store_lock(
         object_integrity_policy,
         linker_mode,
         compatibility_bin_names,
+        authoritative_peer_context: !used_lockfile || lockfile_peer_context_authoritative,
         json_output,
         no_sandbox,
         strict_sandbox,

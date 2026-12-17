@@ -2971,7 +2971,7 @@ pub(super) async fn refresh_finalized_manifest_lockfile_state(
         validate_installed_packages_against_finalized_overrides(
             client,
             route_table,
-            &package,
+            &finalized_deps,
             packages_for_lockfile,
             applied_overrides,
             override_set,
@@ -3170,7 +3170,7 @@ fn override_target_satisfies(
 async fn validate_installed_packages_against_finalized_overrides(
     client: &lpm_registry::RegistryClient,
     route_table: &lpm_registry::RouteTable,
-    root_package: &lpm_workspace::PackageJson,
+    finalized_root_deps: &HashMap<String, String>,
     packages: &[InstallPackage],
     applied_overrides: &[lpm_resolver::OverrideHit],
     previous: &OverrideSet,
@@ -3239,39 +3239,17 @@ async fn validate_installed_packages_against_finalized_overrides(
         parents.dedup();
     }
 
-    let root_declared_spec = |name: &str| -> Option<&str> {
-        root_package
-            .dependencies
-            .get(name)
-            .or_else(|| root_package.dev_dependencies.get(name))
-            .or_else(|| root_package.optional_dependencies.get(name))
-            .map(String::as_str)
-    };
-    let root_declares_name = |name: &str| root_declared_spec(name).is_some();
+    let root_declares_name = |name: &str| finalized_root_deps.contains_key(name);
     let root_slot_range =
         |local_name: &str, canonical_pkg: &str| -> Option<lpm_resolver::NpmRange> {
-            let raw = root_declared_spec(local_name)?;
-            let resolved_raw = if let Some(catalog_rest) = raw.strip_prefix("catalog:") {
-                let catalog_name = if catalog_rest.is_empty() {
-                    "default"
-                } else {
-                    catalog_rest
-                };
-                root_package
-                    .catalogs
-                    .get(catalog_name)
-                    .and_then(|entries| entries.get(local_name))
-                    .cloned()
-            } else {
-                Some(raw.to_string())
-            }?;
-            if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(&resolved_raw) {
+            let resolved_raw = finalized_root_deps.get(local_name)?;
+            if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(resolved_raw) {
                 if alias.target != canonical_pkg {
                     return None;
                 }
                 lpm_resolver::NpmRange::parse(&alias.range).ok()
             } else if local_name == canonical_pkg {
-                lpm_resolver::NpmRange::parse(&resolved_raw).ok()
+                lpm_resolver::NpmRange::parse(resolved_raw).ok()
             } else {
                 None
             }

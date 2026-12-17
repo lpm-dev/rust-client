@@ -4817,14 +4817,13 @@ pub(super) fn filter_v2_source_deps_for_locked_replay(
     if locked_members.is_empty() {
         return None;
     }
-    Some(
-        v2_source_deps
-            .iter()
-            .map(|(source, sdeps)| {
-                let kept = if let Some((locked_deps, locked_peers)) =
-                    locked_members.get(source.as_str())
-                {
-                    sdeps
+    let mut dropped_any = false;
+    let filtered: HashMap<String, Vec<SourceDep>> = v2_source_deps
+        .iter()
+        .map(|(source, sdeps)| {
+            let kept =
+                if let Some((locked_deps, locked_peers)) = locked_members.get(source.as_str()) {
+                    let kept_vec: Vec<SourceDep> = sdeps
                         .iter()
                         .filter(|sdep| {
                             if !matches!(sdep.kind, DepKind::Registry) {
@@ -4836,20 +4835,24 @@ pub(super) fn filter_v2_source_deps_for_locked_replay(
                                         || locked_deps.contains(sdep.local_name.as_str())
                                 }
                                 SourceDepRole::Peer => {
-                                    !sdep.optional
+                                    (!sdep.optional && sdep.auto_install)
                                         || locked_peers.contains(sdep.local_name.as_str())
                                 }
                             }
                         })
                         .cloned()
-                        .collect()
+                        .collect();
+                    if kept_vec.len() != sdeps.len() {
+                        dropped_any = true;
+                    }
+                    kept_vec
                 } else {
                     sdeps.clone()
                 };
-                (source.clone(), kept)
-            })
-            .collect(),
-    )
+            (source.clone(), kept)
+        })
+        .collect();
+    dropped_any.then_some(filtered)
 }
 
 pub(super) fn strip_internal_source_override_roots(
