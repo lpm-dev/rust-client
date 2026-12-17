@@ -830,3 +830,319 @@ fn catalog_migrate_refuses_non_string_existing_catalog_entry_without_mutating() 
         root_initial
     );
 }
+
+#[test]
+fn catalog_migrate_refuses_to_narrow_existing_catalog_backed_peer_under_allow_conflict_latest() {
+    let root_initial = r#"{
+  "name": "peer-cat-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalogs": {
+    "default": {
+      "react": "^18.0.0"
+    }
+  }
+}
+"#;
+    let project = TempProject::empty(root_initial);
+    project.write_file(
+        "packages/ui/package.json",
+        r#"{
+  "name": "@ws/ui",
+  "peerDependencies": {
+    "react": "catalog:"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/app-a/package.json",
+        r#"{
+  "name": "@ws/app-a",
+  "dependencies": {
+    "react": "^19.0.0"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/app-b/package.json",
+        r#"{
+  "name": "@ws/app-b",
+  "dependencies": {
+    "react": "^19.0.0"
+  }
+}
+"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "catalog", "migrate", "--allow-conflict-latest"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["migrated_count"], 0);
+    assert_eq!(json["conflict_count"], 1);
+    assert_eq!(json["conflicts"][0]["package"], "react");
+    assert_eq!(json["conflicts"][0]["reason"], "existing_catalog_conflict");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("package.json")).unwrap(),
+        root_initial,
+        "root catalog entry backed by a peerDependency must stay untouched"
+    );
+}
+
+#[test]
+fn catalog_migrate_refuses_when_install_recovery_is_pending() {
+    let root_initial = r#"{
+  "name": "recovery-ws",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#;
+    let project = TempProject::empty(root_initial);
+    project.write_file(
+        "packages/a/package.json",
+        r#"{ "name": "@ws/a", "dependencies": { "shared-dep": "^1.0.0" } }"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{ "name": "@ws/b", "dependencies": { "shared-dep": "^1.0.0" } }"#,
+    );
+    project.write_file(".lpm/install-recovery/journal.json", "{}");
+
+    for args in [
+        vec!["--json", "catalog", "migrate", "--dry-run"],
+        vec!["--json", "catalog", "migrate"],
+    ] {
+        let output = lpm(&project).args(&args).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "migrate ({args:?}) must refuse when install recovery is pending"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            combined.contains("install recovery is pending"),
+            "unexpected error output: {combined}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("package.json")).unwrap(),
+        root_initial
+    );
+}
+
+#[test]
+fn catalog_migrate_rejects_duplicate_root_catalog_keys_even_when_root_needs_no_writes() {
+    let root_initial = r#"{
+  "name": "dup-cat-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalogs": {
+    "default": {
+      "react": "^18.0.0",
+      "\u0072eact": "^19.0.0"
+    }
+  }
+}
+"#;
+    let project = TempProject::empty(root_initial);
+    let pkg_a_initial = r#"{ "name": "@ws/a", "dependencies": { "react": "^19.0.0" } }"#;
+    let pkg_b_initial = r#"{ "name": "@ws/b", "dependencies": { "react": "^19.0.0" } }"#;
+    project.write_file("packages/a/package.json", pkg_a_initial);
+    project.write_file("packages/b/package.json", pkg_b_initial);
+
+    let output = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "must reject duplicate root catalog keys even when root needs no catalog writes"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("packages/a/package.json")).unwrap(),
+        pkg_a_initial
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("packages/b/package.json")).unwrap(),
+        pkg_b_initial
+    );
+}
+
+#[test]
+fn catalog_migrate_skips_named_workspace_root_declared_with_plain_semver_ranges() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "@ws/root-pkg",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "dependencies": {
+    "@ws/root-pkg": "^1.0.0",
+    "ext-shared": "^2.0.0"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "dependencies": {
+    "@ws/root-pkg": "^1.0.0",
+    "ext-shared": "^2.0.0"
+  }
+}
+"#,
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["migrated_count"], 1);
+    assert_eq!(json["migrated"][0]["package"], "ext-shared");
+    let pkg_a: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("packages/a/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg_a["dependencies"]["@ws/root-pkg"], "^1.0.0");
+    assert_eq!(pkg_a["dependencies"]["ext-shared"], "catalog:");
+}
+
+#[tokio::test]
+async fn catalog_migrate_skips_lockfile_sync_when_workspace_root_peer_provider_fingerprint_is_present()
+ {
+    let mock = MockRegistry::start().await;
+    mount_pkg(&mock, "root-peer-lib", "1.0.0").await;
+    mount_pkg(&mock, "shared-dep", "1.0.0").await;
+
+    let peer_consumer_tarball = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "peer-consumer",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": {
+                "root-peer-lib": "^1.0.0"
+            }
+        }),
+        &[("index.js", b"module.exports = 'peer-consumer@1.0.0';\n")],
+    );
+    let mut peer_consumer_packument =
+        mock.package_metadata("peer-consumer", "1.0.0", &peer_consumer_tarball);
+    peer_consumer_packument["versions"]["1.0.0"]["peerDependencies"] =
+        serde_json::json!({ "root-peer-lib": "^1.0.0" });
+    Mock::given(method("GET"))
+        .and(path("/peer-consumer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&peer_consumer_packument))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(MockRegistry::tarball_path("peer-consumer", "1.0.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(peer_consumer_tarball)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(mock.server())
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-peer-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "lpm": {
+    "autoInstallPeers": false
+  },
+  "dependencies": {
+    "root-peer-lib": "^1.0.0"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "lpm": {
+    "autoInstallPeers": false
+  },
+  "dependencies": {
+    "peer-consumer": "^1.0.0",
+    "shared-dep": "^1.0.0"
+  }
+}
+"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "dependencies": {
+    "shared-dep": "^1.0.0"
+  }
+}
+"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let lock_before = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lock_before.contains("workspace-root-peer-providers-fingerprint"),
+        "expected initial lockfile to record workspace-root-peer-providers-fingerprint"
+    );
+
+    let migrated = lpm(&project)
+        .args(["--json", "catalog", "migrate"])
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&migrated.stdout).unwrap();
+    assert_eq!(json["migrated_count"], 1);
+    assert_eq!(json["lockfile_updated"], false);
+    assert_eq!(
+        json["lockfile_skipped_reason"],
+        "root_peer_providers_changed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("lpm.lock")).unwrap(),
+        lock_before
+    );
+}

@@ -1764,25 +1764,9 @@ pub fn read_pnpm_workspace_verify_deps_before_run(
 /// Returns `true` when `<root>/pnpm-workspace.yaml` exists and defines one or
 /// more `catalog` / `catalogs` entries.
 pub fn pnpm_workspace_defines_catalogs(root: &Path) -> Result<bool, WorkspaceError> {
-    let path = root.join("pnpm-workspace.yaml");
-    let content = match lpm_common::read_text_file_capped_nofollow(
-        &path,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) {
-        Ok(content) => content,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(false),
-        Err(error) => return Err(WorkspaceError::Io(error.to_string())),
-    };
-    if content.trim().is_empty() {
+    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
         return Ok(false);
-    }
-    let manifest: Option<PnpmWorkspaceManifest> = serde_yaml::from_str(&content).map_err(|e| {
-        WorkspaceError::Parse(format!(
-            "failed to parse pnpm workspace manifest {}: {e}",
-            path.display()
-        ))
-    })?;
-    let config = manifest.unwrap_or_default().into_config();
+    };
     Ok(config.catalogs.values().any(|entries| !entries.is_empty()))
 }
 

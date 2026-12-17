@@ -6,7 +6,7 @@
 //! trailing newline presence, compact spacing, and untouched entries
 //! byte-for-byte.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::utf8_bom::strip_utf8_bom_str;
@@ -38,9 +38,9 @@ impl JsonDocument {
     /// Parse and validate a JSON object document while keeping its exact bytes.
     pub fn parse(raw: &str) -> Result<Self, JsonEditError> {
         let stripped = strip_utf8_bom_str(raw);
-        let value: serde_json::Value = serde_json::from_str(stripped)
+        serde_json::from_str::<serde::de::IgnoredAny>(stripped)
             .map_err(|error| JsonEditError::new(format!("invalid JSON document: {error}")))?;
-        if !value.is_object() {
+        if !stripped.trim_start().starts_with('{') {
             return Err(JsonEditError::new(
                 "JSON document root must be an object".to_string(),
             ));
@@ -117,7 +117,10 @@ impl JsonDocument {
         let eol = detect_eol(&self.raw);
         let indent_unit = detect_indent_unit(&self.raw, &root);
         let root_is_compact = is_single_line_non_empty(&self.raw, &root);
+        let root_colon_sep = detect_colon_sep(&self.raw, &root);
 
+        let mut seen_paths: HashMap<&[&str], &str> = HashMap::with_capacity(edits.len());
+        let mut key_indexes: HashMap<usize, HashMap<&str, usize>> = HashMap::new();
         let mut replacements: BTreeMap<(usize, usize), String> = BTreeMap::new();
         let mut insertions: BTreeMap<usize, ObjectInsertion<'_>> = BTreeMap::new();
 
@@ -125,16 +128,32 @@ impl JsonDocument {
             if path.is_empty() {
                 return Err(JsonEditError::new("JSON edit path must not be empty"));
             }
+            if let Some(&prev_value) = seen_paths.get(path) {
+                if prev_value != value {
+                    return Err(JsonEditError::new(format!(
+                        "conflicting JSON batch edit at `{}`",
+                        path.join(".")
+                    )));
+                }
+                continue;
+            }
+            seen_paths.insert(path, value);
 
             let mut current = &root;
-            ensure_object_has_unique_keys(current)?;
+            let mut inherited_colon = root_colon_sep;
+            let mut enclosing_single_line = root_is_compact;
             let mut depth = 0usize;
             while depth + 1 < path.len() {
                 let segment = path[depth];
-                if let Some(entry) = current.entries.iter().find(|entry| entry.key == segment) {
+                let entry_idx = lookup_unique_key(&mut key_indexes, current, segment)?;
+                if let Some(idx) = entry_idx {
+                    let entry = &current.entries[idx];
                     match &entry.value {
                         JsonNode::Object(child) => {
-                            ensure_object_has_unique_keys(child)?;
+                            if !current.entries.is_empty() {
+                                inherited_colon = detect_colon_sep(&self.raw, current);
+                            }
+                            enclosing_single_line = is_single_line_non_empty(&self.raw, current);
                             current = child;
                             depth += 1;
                         }
@@ -150,9 +169,11 @@ impl JsonDocument {
             }
 
             let leaf_key = path[depth];
+            let leaf_idx = lookup_unique_key(&mut key_indexes, current, leaf_key)?;
             if depth + 1 == path.len()
-                && let Some(entry) = current.entries.iter().find(|entry| entry.key == leaf_key)
+                && let Some(idx) = leaf_idx
             {
+                let entry = &current.entries[idx];
                 match &entry.value {
                     JsonNode::String(existing) => {
                         if existing == value {
@@ -177,6 +198,8 @@ impl JsonDocument {
                     .or_insert_with(|| ObjectInsertion {
                         object: current,
                         depth,
+                        inherited_colon,
+                        enclosing_single_line,
                         tree: BTreeMap::new(),
                     });
             insert_into_tree(&mut entry_ins.tree, remaining, value)?;
@@ -194,13 +217,17 @@ impl JsonDocument {
 
         for ins in insertions.into_values() {
             let obj = ins.object;
-            let colon_sep = detect_colon_sep(&self.raw, obj);
+            let colon_sep = if obj.entries.is_empty() {
+                ins.inherited_colon
+            } else {
+                detect_colon_sep(&self.raw, obj)
+            };
             let compact = is_single_line_non_empty(&self.raw, obj)
-                || (obj.entries.is_empty() && root_is_compact);
+                || (obj.entries.is_empty() && (root_is_compact || ins.enclosing_single_line));
 
             if obj.entries.is_empty() {
                 if compact {
-                    let comma_sep = detect_compact_comma_sep(&self.raw, &root);
+                    let comma_sep = detect_compact_comma_sep(&self.raw, &root, colon_sep);
                     let formatted = format_compact_tree(&ins.tree, colon_sep, comma_sep)?;
                     spans.push((
                         obj.open_brace,
@@ -229,7 +256,7 @@ impl JsonDocument {
                 }
             } else if compact {
                 let last = obj.entries.last().expect("checked non-empty");
-                let comma_sep = detect_compact_comma_sep(&self.raw, obj);
+                let comma_sep = detect_compact_comma_sep(&self.raw, obj, colon_sep);
                 let formatted = format_compact_tree(&ins.tree, colon_sep, comma_sep)?;
                 spans.push((
                     last.value_span.1,
@@ -250,7 +277,12 @@ impl JsonDocument {
         }
 
         spans.sort_by_key(|(start, end, _)| (*start, *end));
-        let mut candidate = String::with_capacity(self.raw.len() + 256);
+        let delta: isize = spans
+            .iter()
+            .map(|(start, end, text)| text.len() as isize - (end - start) as isize)
+            .sum();
+        let estimated_len = (self.raw.len() as isize + delta).max(0) as usize;
+        let mut candidate = String::with_capacity(estimated_len);
         let mut cursor = 0usize;
         for (start, end, text) in spans {
             if start < cursor || end < start || end > self.raw.len() {
@@ -273,6 +305,8 @@ impl JsonDocument {
 struct ObjectInsertion<'a> {
     object: &'a JsonObject,
     depth: usize,
+    inherited_colon: &'a str,
+    enclosing_single_line: bool,
     tree: BTreeMap<String, InsertNode>,
 }
 
@@ -312,17 +346,38 @@ fn insert_into_tree(
 }
 
 fn validate_json_document(raw: &str) -> Result<(), JsonEditError> {
-    serde_json::from_str::<serde_json::Value>(strip_utf8_bom_str(raw))
+    serde_json::from_str::<serde::de::IgnoredAny>(strip_utf8_bom_str(raw))
         .map_err(|error| JsonEditError::new(format!("edited JSON failed validation: {error}")))?;
     Ok(())
 }
 
+fn lookup_unique_key<'a>(
+    indexes: &mut HashMap<usize, HashMap<&'a str, usize>>,
+    object: &'a JsonObject,
+    key: &str,
+) -> Result<Option<usize>, JsonEditError> {
+    let index = match indexes.entry(object.open_brace) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            let mut map = HashMap::with_capacity(object.entries.len());
+            for (idx, entry) in object.entries.iter().enumerate() {
+                if map.insert(entry.key.as_str(), idx).is_some() {
+                    return Err(JsonEditError::new(format!(
+                        "duplicate JSON key `{}` prevents unambiguous editing",
+                        entry.key
+                    )));
+                }
+            }
+            slot.insert(map)
+        }
+    };
+    Ok(index.get(key).copied())
+}
+
 fn ensure_object_has_unique_keys(object: &JsonObject) -> Result<(), JsonEditError> {
-    for (idx, entry) in object.entries.iter().enumerate() {
-        if object.entries[idx + 1..]
-            .iter()
-            .any(|other| other.key == entry.key)
-        {
+    let mut seen = HashSet::with_capacity(object.entries.len());
+    for entry in &object.entries {
+        if !seen.insert(entry.key.as_str()) {
             return Err(JsonEditError::new(format!(
                 "duplicate JSON key `{}` prevents unambiguous editing",
                 entry.key
@@ -361,7 +416,7 @@ fn detect_colon_sep<'a>(raw: &'a str, object: &JsonObject) -> &'a str {
     ": "
 }
 
-fn detect_compact_comma_sep<'a>(raw: &'a str, object: &JsonObject) -> &'a str {
+fn detect_compact_comma_sep<'a>(raw: &'a str, object: &JsonObject, colon_sep: &str) -> &'a str {
     if object.entries.len() >= 2 {
         let prev = &object.entries[object.entries.len() - 2];
         let next = &object.entries[object.entries.len() - 1];
@@ -370,11 +425,7 @@ fn detect_compact_comma_sep<'a>(raw: &'a str, object: &JsonObject) -> &'a str {
             return gap;
         }
     }
-    if detect_colon_sep(raw, object) == ":" {
-        ","
-    } else {
-        ", "
-    }
+    if colon_sep == ":" { "," } else { ", " }
 }
 
 fn is_single_line_non_empty(raw: &str, object: &JsonObject) -> bool {
@@ -830,5 +881,44 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("duplicate"));
         assert_eq!(doc.as_str(), input);
+    }
+
+    #[test]
+    fn rejects_conflicting_duplicate_batch_edit_paths_without_mutating() {
+        let input = "{\n  \"dependencies\": {\n    \"react\": \"^18.0.0\"\n  }\n}\n";
+        let mut doc = JsonDocument::parse(input).unwrap();
+        let err = doc
+            .set_strings_at_paths(&[
+                (&["dependencies", "react"], "^19.0.0"),
+                (&["dependencies", "react"], "^18.0.0"),
+            ])
+            .unwrap_err();
+        assert!(err.to_string().contains("conflicting"));
+        assert_eq!(doc.as_str(), input);
+    }
+
+    #[test]
+    fn empty_nested_object_inherits_compact_colon_and_single_line_parent_style() {
+        let compact = "{\"name\":\"repo\",\"catalogs\":{}}";
+        let mut doc = JsonDocument::parse(compact).unwrap();
+        assert!(
+            doc.set_string_at_path(&["catalogs", "default", "react"], "^18.0.0")
+                .unwrap()
+        );
+        assert_eq!(
+            doc.as_str(),
+            "{\"name\":\"repo\",\"catalogs\":{\"default\":{\"react\":\"^18.0.0\"}}}"
+        );
+
+        let inline_nested = "{\n  \"catalogs\": {\"default\": {}}\n}\n";
+        let mut doc2 = JsonDocument::parse(inline_nested).unwrap();
+        assert!(
+            doc2.set_string_at_path(&["catalogs", "default", "react"], "^18.0.0")
+                .unwrap()
+        );
+        assert_eq!(
+            doc2.as_str(),
+            "{\n  \"catalogs\": {\"default\": {\"react\": \"^18.0.0\"}}\n}\n"
+        );
     }
 }
