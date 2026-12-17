@@ -1687,15 +1687,6 @@ where
     serde_yaml::Value::deserialize(deserializer).map(Some)
 }
 
-fn deserialize_present_yaml_value<'de, D>(
-    deserializer: D,
-) -> Result<Option<serde_yaml::Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    serde_yaml::Value::deserialize(deserializer).map(Some)
-}
-
 fn yaml_value_to_json(value: serde_yaml::Value) -> serde_json::Value {
     match value {
         serde_yaml::Value::Null => serde_json::Value::Null,
