@@ -10,7 +10,10 @@ mod vercel;
 
 use answers::*;
 use config::*;
-pub(crate) use config::{remote_cache_requested, session_cache_account, session_task_cache_policy};
+pub(crate) use config::{
+    remote_cache_requested, session_cache_account, session_task_cache_policy,
+    session_task_cache_policy_from_snapshot,
+};
 use env_policy::*;
 use github::*;
 use integrity::*;

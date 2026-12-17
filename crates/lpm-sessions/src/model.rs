@@ -770,49 +770,52 @@ fn provider_name(provider: &str) -> String {
 /// Shows the folder for sessions whose titles would otherwise match, and
 /// for any whose branch is unknown.
 fn mark_ambiguous_titles(sessions: &mut [SessionView]) {
-    fn title_key(
-        session: &SessionView,
-    ) -> (&str, Option<&BranchLabel>, Option<&str>, Option<&str>) {
-        (
-            session.project.name.as_str(),
-            session.project.branch.as_ref(),
-            session.service.as_deref(),
-            session.script.as_deref(),
-        )
+    fn rendered_qualifier(session: &SessionView) -> Option<String> {
+        match (&session.service, &session.script) {
+            (Some(service), Some(script)) => Some(format!("{service} · {script}")),
+            (Some(label), None) | (None, Some(label)) => Some(label.clone()),
+            (None, None) => None,
+        }
     }
+    let qualifiers: Vec<Option<String>> = sessions.iter().map(rendered_qualifier).collect();
     let shown: Vec<bool> = {
         let mut seen = HashMap::with_capacity(sessions.len());
-        for session in sessions.iter() {
-            *seen.entry(title_key(session)).or_insert(0usize) += 1;
+        for (session, qualifier) in sessions.iter().zip(&qualifiers) {
+            let key = (
+                session.project.name.as_str(),
+                session.project.branch.as_ref(),
+                qualifier.as_deref(),
+            );
+            *seen.entry(key).or_insert(0usize) += 1;
         }
         sessions
             .iter()
-            .map(|session| seen[&title_key(session)] > 1 || session.project.branch.is_none())
+            .zip(&qualifiers)
+            .map(|(session, qualifier)| {
+                let key = (
+                    session.project.name.as_str(),
+                    session.project.branch.as_ref(),
+                    qualifier.as_deref(),
+                );
+                seen[&key] > 1 || session.project.branch.is_none()
+            })
             .collect()
     };
     for (session, show) in sessions.iter_mut().zip(shown) {
         session.show_folder = show;
         session.distinct_folder = None;
     }
-    // Same-named folders under one title get as many parent folders as tell
-    // them apart.
-    /// Name, branch, service, script and folder name: sessions alike in all five.
-    type LookAlike = (
-        String,
-        Option<BranchLabel>,
-        Option<String>,
-        Option<String>,
-        String,
-    );
+    // Same-named folders under one rendered title get as many parent folders
+    // as tell them apart.
+    type LookAlike = (String, Option<BranchLabel>, Option<String>, String);
     let mut groups: HashMap<LookAlike, Vec<usize>> = HashMap::new();
-    for (index, session) in sessions.iter().enumerate() {
+    for (index, (session, qualifier)) in sessions.iter().zip(qualifiers).enumerate() {
         if session.show_folder {
             groups
                 .entry((
                     session.project.name.clone(),
                     session.project.branch.clone(),
-                    session.service.clone(),
-                    session.script.clone(),
+                    qualifier,
                     session.project.folder.clone(),
                 ))
                 .or_default()
@@ -1725,5 +1728,22 @@ mod tests {
 
         assert!(duplicate_scripts[0].show_folder);
         assert!(duplicate_scripts[1].show_folder);
+
+        let mut service_web = row("/code/shop-a", SessionState::Ready, None);
+        service_web.project.branch = Some(BranchLabel::Branch("main".to_string()));
+        service_web.project.folder = "shop-a".to_string();
+        service_web.service = Some("web".to_string());
+        let mut script_web = row("/code/shop-b", SessionState::Ready, None);
+        script_web.project.branch = Some(BranchLabel::Branch("main".to_string()));
+        script_web.project.folder = "shop-b".to_string();
+        script_web.script = Some("web".to_string());
+        let mut mixed = vec![service_web, script_web];
+
+        mark_ambiguous_titles(&mut mixed);
+
+        assert!(
+            mixed[0].show_folder && mixed[1].show_folder,
+            "service and script with the same visible label should disambiguate by folder"
+        );
     }
 }

@@ -234,7 +234,7 @@ pub(crate) fn run_with_signals_observed(
     command: &mut Command,
     signals: &ExecutionSignals,
     arg0: Option<&OsStr>,
-    on_spawn: Option<&mut dyn FnMut(u32)>,
+    on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
     if !lpm_common::secret_mask::has_active_patterns() {
         return run_inherited_fast_path_with_signals(command, signals, on_spawn);
@@ -308,7 +308,7 @@ pub fn run_with_patterns(
 fn run_inherited_fast_path_with_signals(
     command: &mut Command,
     signals: &ExecutionSignals,
-    on_spawn: Option<&mut dyn FnMut(u32)>,
+    on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
     let wait = signals.prepare_wait()?;
     command
@@ -318,9 +318,15 @@ fn run_inherited_fast_path_with_signals(
     let _directory = crate::shell::reach_directory_through_drive(command)?;
     let mut child = crate::env_access::spawn(command)?;
     if let Some(notify) = on_spawn {
-        notify(child.id());
+        let mut on_long_lived = |pid: u32| notify(pid, true);
+        wait.wait_with_long_lived_hook(
+            &mut child,
+            crate::passive_session::INITIAL_DELAY,
+            &mut on_long_lived,
+        )
+    } else {
+        wait.wait(&mut child)
     }
-    wait.wait(&mut child)
 }
 
 fn run_inherited_fast_path_cancellable(
@@ -354,7 +360,7 @@ fn run_interposed(
     patterns: Arc<PatternSet>,
     stop: StopControl<'_>,
     options: ChildIoOptions<'_>,
-    on_spawn: Option<&mut dyn FnMut(u32)>,
+    on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
     #[cfg(unix)]
     {

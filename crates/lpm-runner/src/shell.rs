@@ -406,9 +406,18 @@ pub(crate) fn spawn_shell_observed(
     let signals = crate::execution::ExecutionSignals::new()?;
     let mut passive_guard = None;
     let status = if passive_session.is_some() {
-        let mut on_spawn = |pid: u32| {
+        let started_at_ms = crate::dev_session::unix_time_ms();
+        let mut on_spawn = |pid: u32, already_delayed: bool| {
             if let Some(config) = passive_session.take() {
-                passive_guard = crate::passive_session::PassiveSessionGuard::start(pid, config);
+                passive_guard = if already_delayed {
+                    crate::passive_session::PassiveSessionGuard::start_immediate(
+                        pid,
+                        started_at_ms,
+                        config,
+                    )
+                } else {
+                    crate::passive_session::PassiveSessionGuard::start_delayed(pid, config)
+                };
             }
         };
         signals.run_with_arg0_observed(&mut command, shell_arg0(), Some(&mut on_spawn))
@@ -533,6 +542,7 @@ where
         command.envs(cmd.envs);
     }
     command.env("PATH", cmd.path);
+    command.env(crate::passive_session::LPM_NO_SESSION_ENV, "1");
 
     let _ = crate::child_io::configure_null_stdin_child_hardening(&mut command, true);
     #[cfg(windows)]
@@ -941,6 +951,14 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     cmd: &ShellCommand,
     reserve_stdout: bool,
 ) -> Result<CapturedOutput, LpmError> {
+    spawn_shell_tee_with_reserved_stdout_observed(cmd, reserve_stdout, None)
+}
+
+pub(crate) fn spawn_shell_tee_with_reserved_stdout_observed(
+    cmd: &ShellCommand,
+    reserve_stdout: bool,
+    mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
+) -> Result<CapturedOutput, LpmError> {
     let mut command = shell_process(cmd.command)?;
     command
         .current_dir(cmd.cwd)
@@ -994,7 +1012,7 @@ pub fn spawn_shell_tee_with_reserved_stdout(
         })
     });
 
-    let status = wait.wait(&mut child)?;
+    let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
 
     let stdout = stdout_handle.join().unwrap_or_else(|_| {
         tracing::warn!("stdout reader thread panicked");
@@ -1018,6 +1036,13 @@ pub fn spawn_shell_tee_with_reserved_stdout(
 /// Used by buffered parallel mode where output should only appear after
 /// the task completes.
 pub fn spawn_shell_capture(cmd: &ShellCommand) -> Result<CapturedOutput, LpmError> {
+    spawn_shell_capture_observed(cmd, None)
+}
+
+pub(crate) fn spawn_shell_capture_observed(
+    cmd: &ShellCommand,
+    passive_session: Option<crate::passive_session::PassiveSessionConfig>,
+) -> Result<CapturedOutput, LpmError> {
     let mut command = shell_process(cmd.command)?;
     command
         .current_dir(cmd.cwd)
@@ -1033,14 +1058,22 @@ pub fn spawn_shell_capture(cmd: &ShellCommand) -> Result<CapturedOutput, LpmErro
     }
     command.env("PATH", cmd.path);
 
-    spawn_command_capture(command, cmd.command)
+    spawn_command_capture_observed(command, cmd.command, passive_session)
 }
 
 /// Spawn a configured direct command with null stdin and bounded captured
 /// stdout/stderr.
 pub fn spawn_command_capture(
+    command: Command,
+    display_name: &str,
+) -> Result<CapturedOutput, LpmError> {
+    spawn_command_capture_observed(command, display_name, None)
+}
+
+fn spawn_command_capture_observed(
     mut command: Command,
     display_name: &str,
+    mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
 ) -> Result<CapturedOutput, LpmError> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let detached = crate::child_io::configure_null_stdin_child_hardening(&mut command, false);
@@ -1072,7 +1105,7 @@ pub fn spawn_command_capture(
         })
     });
 
-    let status = wait.wait(&mut child)?;
+    let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
 
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
@@ -1082,6 +1115,35 @@ pub fn spawn_command_capture(
         stdout,
         stderr,
     })
+}
+
+fn wait_with_passive_session(
+    wait: crate::execution::ChildWait<'_>,
+    child: &mut std::process::Child,
+    passive_session: &mut Option<crate::passive_session::PassiveSessionConfig>,
+) -> Result<ExitStatus, LpmError> {
+    let mut passive_guard = None;
+    let status = if passive_session.is_some() {
+        let started_at_ms = crate::dev_session::unix_time_ms();
+        let mut on_long_lived = |pid: u32| {
+            if let Some(config) = passive_session.take() {
+                passive_guard = crate::passive_session::PassiveSessionGuard::start_immediate(
+                    pid,
+                    started_at_ms,
+                    config,
+                );
+            }
+        };
+        wait.wait_with_long_lived_hook(
+            child,
+            crate::passive_session::INITIAL_DELAY,
+            &mut on_long_lived,
+        )
+    } else {
+        wait.wait(child)
+    };
+    drop(passive_guard);
+    status
 }
 
 fn styled_output_prefix(prefix: &str, color: &str) -> String {
@@ -1117,7 +1179,7 @@ pub(crate) fn spawn_shell_prefixed_observed(
     cmd: &ShellCommand,
     prefix: &str,
     color: &str,
-    passive_session: Option<crate::passive_session::PassiveSessionConfig>,
+    mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
 ) -> Result<CapturedOutput, LpmError> {
     let mut command = shell_process(cmd.command)?;
     command
@@ -1139,8 +1201,6 @@ pub(crate) fn spawn_shell_prefixed_observed(
     let _directory = reach_directory_through_drive(&mut command)?;
     let mut child = crate::env_access::spawn(&mut command)
         .map_err(|e| LpmError::Script(format!("failed to execute '{}': {e}", cmd.command)))?;
-    let _passive_guard = passive_session
-        .and_then(|config| crate::passive_session::PassiveSessionGuard::start(child.id(), config));
 
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
@@ -1170,7 +1230,7 @@ pub(crate) fn spawn_shell_prefixed_observed(
         })
     });
 
-    let status = wait.wait(&mut child)?;
+    let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
 
     let stdout = stdout_handle.join().unwrap_or_else(|_| String::new());
     let stderr = stderr_handle.join().unwrap_or_else(|_| String::new());

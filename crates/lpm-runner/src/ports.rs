@@ -1417,6 +1417,14 @@ impl DescendantProcessSnapshot {
         self.identities.contains_key(&pid)
     }
 
+    pub(crate) fn identity(&self, pid: u32) -> Option<&ProcessIdentity> {
+        self.identities.get(&pid).and_then(Option::as_ref)
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.uncertain_descendants
+    }
+
     pub(crate) fn contains_same_process(
         &self,
         pid: u32,

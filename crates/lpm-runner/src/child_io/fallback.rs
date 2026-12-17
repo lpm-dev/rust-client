@@ -32,7 +32,7 @@ pub(super) fn run(
     patterns: Arc<PatternSet>,
     stop: StopControl<'_>,
     _options: ChildIoOptions<'_>,
-    on_spawn: Option<&mut dyn FnMut(u32)>,
+    on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
     if stop.is_stopped() {
         return stop.pre_spawn_stopped_result();
@@ -52,7 +52,7 @@ pub(super) fn run(
     let _directory = crate::shell::reach_directory_through_drive(command)?;
     let mut child = crate::env_access::spawn(command)?;
     if let Some(notify) = on_spawn {
-        notify(child.id());
+        notify(child.id(), false);
     }
 
     let child_stdout = child.stdout.take();

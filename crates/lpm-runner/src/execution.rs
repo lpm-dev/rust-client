@@ -323,7 +323,7 @@ impl ExecutionSignals {
         &self,
         command: &mut Command,
         arg0: Option<&std::ffi::OsStr>,
-        on_spawn: Option<&mut dyn FnMut(u32)>,
+        on_spawn: Option<&mut dyn FnMut(u32, bool)>,
     ) -> Result<ExitStatus, LpmError> {
         crate::child_io::run_with_signals_observed(command, self, arg0, on_spawn)
     }
@@ -396,7 +396,26 @@ impl ChildWait<'_> {
     }
 
     pub fn wait(self, child: &mut std::process::Child) -> Result<ExitStatus, LpmError> {
-        #[cfg(not(unix))]
+        self.wait_inner(child, None)
+    }
+
+    /// Waits for `child` like [`Self::wait`], invoking `on_long_lived(pid)`
+    /// once if `child` is still running after `delay`. Short-lived children
+    /// exit before `delay` without invoking the hook.
+    pub(crate) fn wait_with_long_lived_hook(
+        self,
+        child: &mut std::process::Child,
+        delay: std::time::Duration,
+        on_long_lived: &mut dyn FnMut(u32),
+    ) -> Result<ExitStatus, LpmError> {
+        self.wait_inner(child, Some((delay, on_long_lived)))
+    }
+
+    fn wait_inner(
+        self,
+        child: &mut std::process::Child,
+        mut long_lived: Option<(std::time::Duration, &mut dyn FnMut(u32))>,
+    ) -> Result<ExitStatus, LpmError> {
         let started = std::time::Instant::now();
 
         loop {
@@ -437,16 +456,38 @@ impl ChildWait<'_> {
                     return Err(error.into());
                 }
             }
-            #[cfg(unix)]
-            self.wake.wait();
-            #[cfg(not(unix))]
-            std::thread::sleep(std::time::Duration::from_millis(
-                if started.elapsed() < std::time::Duration::from_millis(100) {
-                    1
+            let wait_limit = if let Some((delay, _)) = &long_lived {
+                let elapsed = started.elapsed();
+                if elapsed >= *delay {
+                    if let Some((_, callback)) = long_lived.take() {
+                        callback(child.id());
+                    }
+                    None
                 } else {
-                    10
-                },
-            ));
+                    Some(delay.saturating_sub(elapsed))
+                }
+            } else {
+                None
+            };
+            #[cfg(unix)]
+            {
+                let timeout_ms = wait_limit.map_or(WAKE_BACKSTOP_MS, |remaining| {
+                    let ms = remaining.as_millis().min(WAKE_BACKSTOP_MS as u128) as libc::c_int;
+                    ms.max(1)
+                });
+                self.wake.wait_up_to(timeout_ms);
+            }
+            #[cfg(not(unix))]
+            {
+                let step = std::time::Duration::from_millis(
+                    if started.elapsed() < std::time::Duration::from_millis(100) {
+                        1
+                    } else {
+                        10
+                    },
+                );
+                std::thread::sleep(wait_limit.map_or(step, |remaining| step.min(remaining)));
+            }
         }
     }
 }
@@ -591,7 +632,7 @@ impl ChildOrStopWake {
         while matches!(std::io::Read::read(&mut &self.read, &mut buffer), Ok(read) if read > 0) {}
     }
 
-    fn wait(&self) {
+    fn wait_up_to(&self, timeout_ms: libc::c_int) {
         use std::os::fd::AsRawFd;
 
         let mut descriptor = libc::pollfd {
@@ -604,7 +645,7 @@ impl ChildOrStopWake {
         // SAFETY: `descriptor` is a valid pollfd for the duration of the call.
         // An interrupted or failed poll only makes the caller check again.
         unsafe {
-            libc::poll(&mut descriptor, 1, WAKE_BACKSTOP_MS);
+            libc::poll(&mut descriptor, 1, timeout_ms);
         }
     }
 }

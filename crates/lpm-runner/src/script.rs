@@ -1020,7 +1020,6 @@ pub fn run_script_with_envs_config_and_package(
         stage: lpm_env::EnvStage::for_script(script_name),
         service: None,
     };
-    let personal_overrides = loaded.layers.override_count() > 0;
     let loaded_env_name = loaded.env_name.clone();
     print_env_context(&loaded);
     let mut env_vars = loaded.layers.take_child_env()?;
@@ -1087,7 +1086,8 @@ pub fn run_script_with_envs_config_and_package(
         project_dir,
         script_name,
         loaded_env_name.as_deref().or(env_mode),
-        personal_overrides,
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
     );
     let status = shell::spawn_shell_observed(
         &ShellCommand {
@@ -1416,8 +1416,10 @@ pub fn run_script_captured_with_reserved_stdout(
         extra_args,
         env_mode,
         bin_hint,
-        false,
-        |command, _| shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout),
+        true,
+        |command, passive| {
+            shell::spawn_shell_tee_with_reserved_stdout_observed(command, reserve_stdout, passive)
+        },
     )
     .map_err(without_echoed_output)
 }
@@ -1452,8 +1454,8 @@ pub fn run_script_buffered(
         extra_args,
         env_mode,
         bin_hint,
-        false,
-        |command, _| shell::spawn_shell_capture(command),
+        true,
+        shell::spawn_shell_capture_observed,
     )
 }
 
@@ -1594,7 +1596,6 @@ fn run_script_with_output_at_path_and_config(
         stage: lpm_env::EnvStage::for_script(script_name),
         service: None,
     };
-    let personal_overrides = loaded.layers.override_count() > 0;
     let loaded_env_name = loaded.env_name.clone();
     let mut environment = loaded.layers.take_child_env()?;
     dotenv::announce_personal_overrides(
@@ -1657,7 +1658,8 @@ fn run_script_with_output_at_path_and_config(
                 project_dir,
                 script_name,
                 loaded_env_name.as_deref().or(env_mode),
-                personal_overrides,
+                || environment.override_count() > 0 || environment.overrides_identity().is_some(),
+                config,
             )
         } else {
             None
@@ -1811,8 +1813,9 @@ fn run_command_buffered_named_with_config(
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
+    let loaded_env_name = loaded.env_name.clone();
     let mut env_vars = loaded.layers.take_child_env()?;
-    dotenv::announce_personal_overrides(&env_vars, loaded.env_name.as_deref().unwrap_or("default"));
+    dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
     }
@@ -1835,13 +1838,23 @@ fn run_command_buffered_named_with_config(
     let full_cmd =
         assemble_shell_command(command, extra_args, project_dir, &path, env_vars.vars())?;
 
-    let captured = shell::spawn_shell_capture(&ShellCommand {
-        command: &full_cmd,
-        cwd: project_dir,
-        path: &path,
-        envs: env_vars.vars(),
-        remove_envs: env_vars.stripped_vault_keys(),
-    })?;
+    let passive_session = crate::passive_session::passive_config_if_eligible(
+        project_dir,
+        task_name,
+        loaded_env_name.as_deref().or(env_mode),
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
+    );
+    let captured = shell::spawn_shell_capture_observed(
+        &ShellCommand {
+            command: &full_cmd,
+            cwd: project_dir,
+            path: &path,
+            envs: env_vars.vars(),
+            remove_envs: env_vars.stripped_vault_keys(),
+        },
+        passive_session,
+    )?;
 
     if !captured.status.success() {
         return Err(LpmError::ScriptWithOutput {
@@ -1989,7 +2002,6 @@ fn run_command_prefixed_named_with_config(
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let personal_overrides = loaded.layers.override_count() > 0;
     let loaded_env_name = loaded.env_name.clone();
     let mut env_vars = loaded.layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
@@ -2016,7 +2028,8 @@ fn run_command_prefixed_named_with_config(
         project_dir,
         task_name,
         loaded_env_name.as_deref().or(env_mode),
-        personal_overrides,
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
     );
     let captured = shell::spawn_shell_prefixed_observed(
         &ShellCommand {
@@ -2164,7 +2177,6 @@ fn run_command_named_with_envs_and_config(
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let personal_overrides = loaded.layers.override_count() > 0;
     let loaded_env_name = loaded.env_name.clone();
     let mut env_vars = loaded.layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
@@ -2194,7 +2206,8 @@ fn run_command_named_with_envs_and_config(
         project_dir,
         task_name,
         loaded_env_name.as_deref().or(env_mode),
-        personal_overrides,
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
     );
     let status = shell::spawn_shell_observed(
         &ShellCommand {
@@ -2678,8 +2691,9 @@ fn run_command_captured_named_with_config(
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
+    let loaded_env_name = loaded.env_name.clone();
     let mut env_vars = loaded.layers.take_child_env()?;
-    dotenv::announce_personal_overrides(&env_vars, loaded.env_name.as_deref().unwrap_or("default"));
+    dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
         env_vars.apply_npm_context(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
@@ -2699,7 +2713,14 @@ fn run_command_captured_named_with_config(
     let full_cmd =
         assemble_shell_command(command, extra_args, project_dir, &path, env_vars.vars())?;
 
-    let captured = shell::spawn_shell_tee_with_reserved_stdout(
+    let passive_session = crate::passive_session::passive_config_if_eligible(
+        project_dir,
+        task_name,
+        loaded_env_name.as_deref().or(env_mode),
+        || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
+        config,
+    );
+    let captured = shell::spawn_shell_tee_with_reserved_stdout_observed(
         &ShellCommand {
             command: &full_cmd,
             cwd: project_dir,
@@ -2708,6 +2729,7 @@ fn run_command_captured_named_with_config(
             remove_envs: env_vars.stripped_vault_keys(),
         },
         reserve_stdout,
+        passive_session,
     )?;
 
     if !captured.status.success() {
@@ -3072,8 +3094,10 @@ pub fn run_script_captured_with_config(
         mode,
         hint,
         config,
-        false,
-        |command, _| shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout),
+        true,
+        |command, passive| {
+            shell::spawn_shell_tee_with_reserved_stdout_observed(command, reserve_stdout, passive)
+        },
     )
     .map_err(without_echoed_output)
 }
@@ -3092,8 +3116,8 @@ pub fn run_script_buffered_with_config(
         mode,
         hint,
         config,
-        false,
-        |command, _| shell::spawn_shell_capture(command),
+        true,
+        shell::spawn_shell_capture_observed,
     )
 }
 #[expect(

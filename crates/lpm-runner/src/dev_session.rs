@@ -392,9 +392,14 @@ pub struct DevLaunchIdentity {
 impl DevLaunchIdentity {
     /// Start identifying a new launch.
     pub fn new() -> Self {
+        Self::new_with_start(unix_time_ms())
+    }
+
+    /// Start identifying a new launch whose child process began at `started_at_ms`.
+    pub(crate) fn new_with_start(started_at_ms: u64) -> Self {
         Self {
             id: DevSessionId::generate(),
-            started_at_ms: unix_time_ms(),
+            started_at_ms,
             generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -521,6 +526,13 @@ enum RecordOrigin {
 }
 
 impl PersistedDevSession {
+    fn is_passive_script(&self) -> bool {
+        self.launch
+            .as_ref()
+            .and_then(|launch| launch.script.as_deref())
+            .is_some()
+    }
+
     fn origin(&self) -> RecordOrigin {
         self.origin_seen_from(host_marker())
     }
@@ -1072,22 +1084,101 @@ fn discover_active_sessions_with(
     system: &dyn SystemProbe,
 ) -> Result<ActiveSessions, LpmError> {
     let (observation, _) = observe_and_prune_with(root, system)?;
-    // Another host's session can't be the one to share from here, so it
-    // never makes the choice uncertain.
+    // Another host's session or a passive script session is never implicitly
+    // auto-selected by `lpm tunnel`, so it never makes the choice uncertain.
     let complete = observation.complete()
         && observation.sessions.iter().all(|observed| {
             observed.state != DevSessionState::Unverified
                 || observed.record.origin() == RecordOrigin::Elsewhere
+                || observed.record.is_passive_script()
         });
     Ok(ActiveSessions {
         sessions: observation
             .sessions
             .into_iter()
-            .filter(|observed| observed.state == DevSessionState::Active)
+            .filter(|observed| {
+                observed.state == DevSessionState::Active && !observed.record.is_passive_script()
+            })
             .map(|observed| observed.record.session)
             .collect(),
         complete,
     })
+}
+
+/// Whether another live LPM process already holds a session record for the
+/// same verified listener owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerClaim {
+    None,
+    /// A native `lpm dev` record claims this owner (passive scripts must yield).
+    Native,
+    /// Another passive script record claims this owner.
+    Passive {
+        /// `true` when the claiming `lpm` process is a descendant of this one.
+        from_descendant: bool,
+    },
+}
+
+/// Read-only check of `root`'s session directory for another live LPM process
+/// already claiming `(owner_pid, owner_identity)` (or a native `lpm dev` record
+/// belonging to a descendant `lpm` process).
+pub(crate) fn existing_claim_for_owner(
+    root: &LpmRoot,
+    my_lpm_pid: u32,
+    descendant_pids: &HashSet<u32>,
+    owner_pid: u32,
+    owner_identity: &ProcessIdentity,
+) -> OwnerClaim {
+    let directory = root.dev_sessions_dir();
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return OwnerClaim::None;
+    };
+    let mut passive_claim: Option<bool> = None;
+    for entry in entries.flatten().take(MAX_SESSION_RECORDS) {
+        let name = entry.file_name();
+        if !is_published_record_name(&name) {
+            continue;
+        }
+        let Ok(bytes) = read_record_bytes(&entry.path()) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<PersistedDevSession>(&bytes) else {
+            continue;
+        };
+        if record.session.lpm_pid == my_lpm_pid || record.origin() != RecordOrigin::Here {
+            continue;
+        }
+        let same_owner = record.session.owner_pid == Some(owner_pid)
+            && record.owner_identity.as_ref() == Some(owner_identity);
+        let native_descendant =
+            !record.is_passive_script() && descendant_pids.contains(&record.session.lpm_pid);
+        if !same_owner && !native_descendant {
+            continue;
+        }
+        let lpm_live = match record.lpm_identity.as_ref() {
+            Some(expected) => {
+                ports::process_identity_for_pid(record.session.lpm_pid).as_ref() == Some(expected)
+            }
+            None => ports::process_is_running(record.session.lpm_pid),
+        };
+        if !lpm_live {
+            continue;
+        }
+        if !record.is_passive_script() {
+            return OwnerClaim::Native;
+        }
+        let from_descendant = descendant_pids.contains(&record.session.lpm_pid);
+        passive_claim = Some(match passive_claim {
+            // An ancestor/peer passive claim (`from_descendant == false`) takes
+            // precedence so inner wrappers deterministically yield to outer ones.
+            Some(existing) => existing && from_descendant,
+            None => from_descendant,
+        });
+    }
+    match passive_claim {
+        Some(from_descendant) => OwnerClaim::Passive { from_descendant },
+        None => OwnerClaim::None,
+    }
 }
 
 fn discover_local_tls_sessions_with(
@@ -2219,7 +2310,7 @@ fn put_back_with(
     }
 }
 
-fn unix_time_ms() -> u64 {
+pub(crate) fn unix_time_ms() -> u64 {
     ms_since_epoch(std::time::SystemTime::now())
 }
 
@@ -5032,5 +5123,97 @@ mod tests {
         let decoded_malformed: DevSessionLaunch = serde_json::from_value(malformed).unwrap();
         assert_eq!(decoded_malformed.script, None);
         assert_eq!(decoded_malformed.session_id, launch.session_id);
+    }
+
+    #[test]
+    fn discover_active_sessions_excludes_passive_script_sessions_from_implicit_tunnel_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(temp.path().join("lpm"));
+        let project_dev = temp.path().join("web");
+        let project_script = temp.path().join("storybook");
+        std::fs::create_dir_all(&project_dev).unwrap();
+        std::fs::create_dir_all(&project_script).unwrap();
+
+        let dev_id = DevLaunchIdentity::new();
+        let _dev_lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project_dev,
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: Some(std::process::id()),
+                owner_identity: ports::process_identity_for_pid(std::process::id()),
+                service: None,
+                https_active: false,
+            },
+            Some(dev_id.next(DevLaunchDetails::new(ReadinessEvidence::Listener))),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
+        let script_id = DevLaunchIdentity::new();
+        let _script_lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project_script,
+                target: LocalTarget::loopback(LocalScheme::Http, 6006),
+                owner_pid: Some(std::process::id()),
+                owner_identity: ports::process_identity_for_pid(std::process::id()),
+                service: None,
+                https_active: false,
+            },
+            Some(script_id.next(DevLaunchDetails {
+                script: Some("storybook".to_string()),
+                ..DevLaunchDetails::new(ReadinessEvidence::Listener)
+            })),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
+        let my_pid = std::process::id();
+        let my_identity = ports::process_identity_for_pid(my_pid).unwrap();
+        let mut system = FakeSystem::healthy();
+        system.identities = HashMap::from([(my_pid, my_identity)]);
+        system.running = HashSet::from([my_pid]);
+        system.listeners = Some(vec![
+            ports::ListeningPort {
+                port: 5173,
+                address: Some("127.0.0.1".to_string()),
+                address_family: Some(ports::ListeningAddressFamily::Ipv4),
+                pid: Some(my_pid),
+                process: None,
+                command: None,
+                cwd: None,
+                project_dir: None,
+                project: None,
+                framework: None,
+                uptime: None,
+            },
+            ports::ListeningPort {
+                port: 6006,
+                address: Some("127.0.0.1".to_string()),
+                address_family: Some(ports::ListeningAddressFamily::Ipv4),
+                pid: Some(my_pid),
+                process: None,
+                command: None,
+                cwd: None,
+                project_dir: None,
+                project: None,
+                framework: None,
+                uptime: None,
+            },
+        ]);
+
+        // `observe_sessions_with` sees BOTH sessions for `lpm sessions`.
+        let observed = observe_sessions_with(&root, &system).unwrap();
+        assert_eq!(observed.sessions().len(), 2);
+
+        // `discover_active_sessions_with` returns ONLY the native `lpm dev` session
+        // so bare `lpm tunnel` never auto-selects or conflicts with passive scripts.
+        let active = discover_active_sessions_with(&root, &system).unwrap();
+        assert!(active.complete);
+        assert_eq!(active.sessions.len(), 1);
+        assert_eq!(active.sessions[0].target.port, 5173);
     }
 }
