@@ -235,7 +235,14 @@ async fn install_dlx_target(
     let expected_version = target
         .expected_identity
         .as_ref()
-        .map(|expected| expected.version.as_str());
+        .map(|expected| expected.version.as_str())
+        .or_else(|| {
+            target
+                .install_spec
+                .strip_prefix(&target.package_name)
+                .and_then(|rest| rest.strip_prefix('@'))
+                .filter(|ver| lpm_semver::Version::parse(ver).is_ok())
+        });
     if options.refresh || !client.prefer_offline() {
         client.invalidate_routed_metadata_cache(
             &lpm_registry::UpstreamRoute::NpmDirect,

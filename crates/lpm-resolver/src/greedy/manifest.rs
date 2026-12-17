@@ -1660,25 +1660,37 @@ pub(super) async fn peer_manifest_with_current_tags(
     fetched: Result<Arc<CachedPackageInfo>, ResolveError>,
     requirements_name_a_tag: bool,
     required_ranges: &[NpmRange],
+    revalidated_peers: &parking_lot::Mutex<AHashSet<CanonicalKey>>,
     client: &RegistryClient,
     route_table: &RouteTable,
     shared_cache: &SharedCache,
     policy: &ResolverPolicy,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
-    match fetched {
-        Ok(info)
-            if (requirements_name_a_tag && info.expired_within_release_age_window)
-                || (client.prefer_offline()
-                    && required_ranges.iter().any(|range| {
-                        super::version::versions_by_npm_preference(&info, range)
-                            .next()
-                            .is_none()
-                    })) =>
-        {
-            revalidate_manifest(canonical, client, route_table, shared_cache, policy).await
-        }
-        other => other,
+    let info = match fetched {
+        Ok(info) => info,
+        Err(error) => return Err(error),
+    };
+    if requirements_name_a_tag && info.expired_within_release_age_window {
+        return revalidate_manifest(canonical, client, route_table, shared_cache, policy).await;
     }
+    let missing_required_under_prefer_offline = client.prefer_offline()
+        && info.workspace_versions.is_empty()
+        && required_ranges.iter().any(|range| {
+            super::version::versions_by_npm_preference(&info, range)
+                .next()
+                .is_none()
+        });
+    if missing_required_under_prefer_offline && revalidated_peers.lock().insert(canonical.clone()) {
+        // Best-effort refresh for stale cached peer manifests: if the registry
+        // is unreachable or rejects the refresh, fall back to the cached
+        // document so `--prefer-offline` never fails where default mode succeeds.
+        return match revalidate_manifest(canonical, client, route_table, shared_cache, policy).await
+        {
+            Ok(refreshed) => Ok(refreshed),
+            Err(_) => Ok(info),
+        };
+    }
+    Ok(info)
 }
 
 pub(super) async fn ensure_policy_metadata_for_cached_manifest(
@@ -1758,7 +1770,7 @@ async fn hydrate_cached_manifest_for_edge_inner(
             shared_fact: None,
         });
     }
-    if !needs_trust && !revalidate_full_metadata {
+    if !needs_trust && !(revalidate_full_metadata && client.prefer_offline()) {
         let mut merged = (*info).clone();
         let supplemental_start = trace_metadata_fetches.then(Instant::now);
         let npm_route = match canonical {

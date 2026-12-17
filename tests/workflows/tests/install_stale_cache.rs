@@ -729,3 +729,85 @@ async fn prefer_offline_resolve_reads_project_lpm_toml_from_subdirectory() {
         "--no-prefer-offline from subdir must override project root lpm.toml"
     );
 }
+
+#[tokio::test]
+async fn prefer_offline_unmatched_required_peer_falls_back_to_cached_manifest_when_registry_errors()
+{
+    let mock = MockRegistry::start().await;
+    let peer_tarball = make_tarball_from_pkg_json(
+        serde_json::json!({ "name": "probe-ghost-peer", "version": "1.0.0" }),
+        &[],
+    );
+    let plugin_tarball = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "probe-plugin",
+            "version": "1.0.0",
+            "peerDependencies": { "probe-ghost-peer": "^9.0.0" }
+        }),
+        &[],
+    );
+    let peer_doc = mock.package_metadata("probe-ghost-peer", "1.0.0", &peer_tarball);
+    let mut plugin_doc = mock.package_metadata("probe-plugin", "1.0.0", &plugin_tarball);
+    plugin_doc["versions"]["1.0.0"]["peerDependencies"] =
+        serde_json::json!({ "probe-ghost-peer": "^9.0.0" });
+
+    for (name, doc, tb) in [
+        ("probe-ghost-peer", &peer_doc, peer_tarball),
+        ("probe-plugin", &plugin_doc, plugin_tarball),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(doc)
+                    .insert_header("etag", format!("\"{name}-1\""))
+                    .insert_header("cache-control", "public, max-age=300"),
+            )
+            .mount(mock.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path(MockRegistry::tarball_path(name, "1.0.0")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(tb)
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(mock.server())
+            .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{"name":"prefer-offline-peer","version":"1.0.0","dependencies":{"probe-ghost-peer":"^1.0.0","probe-plugin":"^1.0.0"}}"#,
+    );
+    install(&project, &mock);
+
+    // Replace mock registry responses with 503 while cached metadata is within 24h.
+    lpm_registry::set_metadata_cache_validation_time(
+        &project.cache_dir(),
+        std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600),
+    );
+    std::fs::remove_file(project.path().join("lpm.lock")).unwrap();
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    mock.server().reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(mock.server())
+        .await;
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--prefer-offline",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("lpm install --prefer-offline with 503 peer refresh");
+    assert!(
+        out.status.success(),
+        "prefer-offline install must fall back to cached peer manifest when revalidation returns 503\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

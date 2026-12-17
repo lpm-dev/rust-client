@@ -592,6 +592,9 @@ impl RegistryClient {
                         LpmError::Internal(format!("latest revalidation task failed: {error}"))
                     })?;
                     if let Some(body) = body {
+                        let stale_reuse_allowed =
+                            Self::metadata_cache_directive(response.headers()).stale_reuse()
+                                != crate::client::cache::StaleReuse::Forbid;
                         self.history_cache.insert(
                             key.to_owned(),
                             generation,
@@ -599,7 +602,7 @@ impl RegistryClient {
                                 body,
                                 expires_at,
                                 etag: None,
-                                stale_reuse_allowed: true,
+                                stale_reuse_allowed,
                             },
                         );
                     }

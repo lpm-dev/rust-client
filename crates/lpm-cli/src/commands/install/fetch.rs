@@ -2268,64 +2268,41 @@ pub(super) async fn run_online_fetch_phase(
                     let timings_ref = provenance_timings.as_ref();
                     let enforce_mode = verify_policy.enforce;
                     let total_jobs = jobs.len();
+                    let fresh_drift_client = arc_client_ref.prefer_offline().then(|| {
+                        arc_client_ref
+                            .clone_with_config()
+                            .with_prefer_offline(false)
+                    });
+                    let drift_client = fresh_drift_client.as_ref().unwrap_or(arc_client_ref);
                     let mut indexed_results: Vec<(usize, FreshProvenanceOutcome)> =
                         futures::stream::iter(jobs.into_iter().map(|(job_idx, job)| async move {
+                            // Provenance drift verification must always read fresh metadata
+                            // (never stale `--prefer-offline` cache entries).
                             let attestation_ref = if job.is_lpm {
                                 match lpm_common::PackageName::parse(&job.name) {
-                                    Ok(pkg_name) => {
-                                        let mut meta = lpm_registry::timing::with_metadata_purpose(
-                                            lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                            arc_client_ref.get_package_metadata(&pkg_name),
-                                        )
-                                        .await
-                                        .ok();
-                                        if arc_client_ref.prefer_offline()
-                                            && meta
-                                                .as_ref()
-                                                .is_some_and(|m| !m.versions.contains_key(&job.version))
-                                        {
-                                            meta = lpm_registry::timing::with_metadata_purpose(
-                                                lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                                arc_client_ref
-                                                    .revalidate_package_metadata_with_timings(
-                                                        &pkg_name,
-                                                    ),
-                                            )
-                                            .await
-                                            .ok()
-                                            .map(|result| result.metadata);
-                                        }
-                                        meta.and_then(|meta| {
-                                            meta.versions
-                                                .get(&job.version)
-                                                .and_then(|v| v.dist.as_ref())
-                                                .and_then(|d| d.attestations.clone())
-                                        })
-                                    }
+                                    Ok(pkg_name) => lpm_registry::timing::with_metadata_purpose(
+                                        lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
+                                        drift_client.get_package_metadata(&pkg_name),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|meta| {
+                                        meta.versions
+                                            .get(&job.version)
+                                            .and_then(|v| v.dist.as_ref())
+                                            .and_then(|d| d.attestations.clone())
+                                    }),
                                     Err(_) => None,
                                 }
                             } else {
                                 let route = route_table_ref.route_for_package(&job.name);
-                                let mut meta = lpm_registry::timing::with_metadata_purpose(
+                                lpm_registry::timing::with_metadata_purpose(
                                     lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                    arc_client_ref.get_npm_metadata_routed(&job.name, route.clone()),
+                                    drift_client.get_npm_metadata_routed(&job.name, route),
                                 )
                                 .await
-                                .ok();
-                                if arc_client_ref.prefer_offline()
-                                    && meta
-                                        .as_ref()
-                                        .is_some_and(|m| !m.versions.contains_key(&job.version))
-                                {
-                                    meta = lpm_registry::timing::with_metadata_purpose(
-                                        lpm_registry::timing::MetadataPurpose::ProvenanceDrift,
-                                        arc_client_ref
-                                            .revalidate_npm_metadata_routed(&job.name, route),
-                                    )
-                                    .await
-                                    .ok();
-                                }
-                                meta.and_then(|meta| {
+                                .ok()
+                                .and_then(|meta| {
                                     meta.versions
                                         .get(&job.version)
                                         .and_then(|v| v.dist.as_ref())

@@ -1726,6 +1726,7 @@ impl RegistryClient {
         if names.is_empty() || !self.prefer_offline() {
             return names;
         }
+        let fallback = names.clone();
         let window = self.prefer_offline_max_staleness;
         let items: Vec<(String, Option<std::path::PathBuf>)> = names
             .into_iter()
@@ -1763,7 +1764,7 @@ impl RegistryClient {
                 .collect()
         })
         .await
-        .unwrap_or_default()
+        .unwrap_or(fallback)
     }
 
     /// Read cached metadata if it exists, is within TTL, and starts with

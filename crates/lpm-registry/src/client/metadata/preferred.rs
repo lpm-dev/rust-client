@@ -1940,6 +1940,131 @@ mod tests {
             )
             .await;
         assert!(!after_cap.unwrap().timings.cache_hit);
+
+        // `no-cache` entry is always invalidated by selective stale invalidation even when recent.
+        let nc_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/nc-pkg/1.0.0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "name": "nc-pkg",
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": "https://registry.npmjs.org/nc-pkg/-/nc-pkg-1.0.0.tgz",
+                            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                        }
+                    }))
+                    .insert_header("cache-control", "no-cache"),
+            )
+            .mount(&nc_server)
+            .await;
+        let nc_cache = tempfile::tempdir().unwrap();
+        let nc_client = RegistryClient::new()
+            .with_npm_registry_url(nc_server.uri())
+            .with_cache_dir(Some(nc_cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+        nc_client
+            .get_npm_selected_version_with_timings(
+                "nc-pkg",
+                "1.0.0",
+                false,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await
+            .0
+            .unwrap();
+        nc_client.invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
+            &crate::UpstreamRoute::NpmDirect,
+            "nc-pkg",
+            Some("1.0.0"),
+        );
+        let (nc_after, _) = nc_client
+            .get_npm_selected_version_with_timings(
+                "nc-pkg",
+                "1.0.0",
+                false,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await;
+        assert!(
+            !nc_after.unwrap().timings.cache_hit,
+            "selective stale invalidation must clear no-cache exact-version entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_revalidate_worker_falls_back_to_direct_npm_on_proxy_miss() {
+        let worker = wiremock::MockServer::start().await;
+        let direct = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/registry/pkg"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&worker)
+            .await;
+        mount_cacheable_history(&direct).await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_base_url(worker.uri())
+            .with_npm_registry_url(direct.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+
+        let meta = client
+            .revalidate_npm_metadata_routed("pkg", crate::UpstreamRoute::LpmWorker)
+            .await
+            .expect("Worker 404 must fall back to direct npm on revalidation");
+        assert_eq!(meta.name, "pkg");
+        assert_eq!(requests_for_pkg(&direct).await, 1);
+    }
+
+    #[tokio::test]
+    async fn prefer_offline_filter_uncached_worker_names_skips_entries_within_24h() {
+        let worker = wiremock::MockServer::start().await;
+        let direct = wiremock::MockServer::start().await;
+        let doc = serde_json::json!({
+            "name": "cached-w",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "cached-w",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": "https://registry.npmjs.org/cached-w/-/cached-w-1.0.0.tgz",
+                        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    }
+                }
+            }
+        });
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/registry/cached-w"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(&doc)
+                    .insert_header("cache-control", "public, max-age=300"),
+            )
+            .mount(&worker)
+            .await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_base_url(worker.uri())
+            .with_npm_registry_url(direct.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()))
+            .with_synchronous_cache_writes(true)
+            .with_prefer_offline(true);
+
+        client.get_npm_package_metadata("cached-w").await.unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        crate::set_metadata_cache_validation_time(cache.path(), two_hours_ago);
+
+        let uncached = client
+            .filter_uncached_worker_names(vec!["cached-w".to_string(), "missing-w".to_string()])
+            .await;
+        assert_eq!(uncached, vec!["missing-w".to_string()]);
     }
 
     #[test]

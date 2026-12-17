@@ -3838,6 +3838,8 @@ pub(super) async fn resolve_fused_pass(
     let mut worker_batch_stream_package_specs: Vec<(String, String)> = Vec::new();
     let mut worker_stream_can_batch_waiting = false;
     let mut worker_stream_waiting: AHashSet<CanonicalKey> = AHashSet::with_capacity(npm_fanout);
+    let revalidated_peers: Arc<parking_lot::Mutex<AHashSet<CanonicalKey>>> =
+        Arc::new(parking_lot::Mutex::new(AHashSet::new()));
 
     let mut seeded_root_names = AHashSet::with_capacity(state.root_deps.len());
     for (local_name, range) in &state.root_deps {
@@ -4867,6 +4869,8 @@ pub(super) async fn resolve_fused_pass(
                     )
                     .is_some_and(|info| {
                         let missing_required = prefer_offline
+                            && info.workspace_versions.is_empty()
+                            && !revalidated_peers.lock().contains(&req.canonical)
                             && peer_required_ranges
                                 .get(&req.canonical)
                                 .is_some_and(|ranges| {
@@ -4900,6 +4904,7 @@ pub(super) async fn resolve_fused_pass(
                             let policy = policy.clone();
                             let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
                             let peer_required_ranges = Arc::clone(&peer_required_ranges);
+                            let revalidated_peers = Arc::clone(&revalidated_peers);
                             async move {
                                 let res = if let Some(info_arc) =
                                     cached_manifest_from_importer_or_facts(
@@ -4965,6 +4970,7 @@ pub(super) async fn resolve_fused_pass(
                                     peer_required_ranges
                                         .get(&canonical)
                                         .map_or(&[][..], Vec::as_slice),
+                                    &revalidated_peers,
                                     &client,
                                     &route_table,
                                     &shared_cache,
@@ -4990,6 +4996,7 @@ pub(super) async fn resolve_fused_pass(
             let shared_fact_cache_drain = shared_fact_cache.clone();
             let policy_drain = policy.clone();
             let prefetched_drain = Arc::clone(&prefetched_peer_results);
+            let revalidated_peers_drain = Arc::clone(&revalidated_peers);
             peer_prefetch_cursor = 0;
             let synthesized = drain_peer_requirements_one_pass(
                 &mut state,
@@ -5003,11 +5010,12 @@ pub(super) async fn resolve_fused_pass(
                     let prefetched = Arc::clone(&prefetched_drain);
                     let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
                     let peer_required_ranges = Arc::clone(&peer_required_ranges);
+                    let revalidated_peers = Arc::clone(&revalidated_peers_drain);
                     async move {
+                        if let Some(result) = prefetched.lock().remove(&canonical) {
+                            return result;
+                        }
                         let fetched = async {
-                            if let Some(result) = prefetched.lock().remove(&canonical) {
-                                return result;
-                            }
                             if let Some(info_arc) = cached_manifest_from_importer_or_facts(
                                 &shared_cache,
                                 shared_fact_cache.as_ref(),
@@ -5070,6 +5078,7 @@ pub(super) async fn resolve_fused_pass(
                             peer_required_ranges
                                 .get(&canonical)
                                 .map_or(&[][..], Vec::as_slice),
+                            &revalidated_peers,
                             &client,
                             &route_table,
                             &shared_cache,
