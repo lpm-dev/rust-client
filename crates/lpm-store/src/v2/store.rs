@@ -5378,18 +5378,6 @@ fn is_complete_link_entry(dir: &Path, key: &GraphKey) -> bool {
 
 const LINK_TOUCH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
 const LINK_BUILD_MARKER: &str = ".lpm-built";
-pub(crate) const LINK_PATCH_APPLIED_MARKER: &str = ".lpm-patch-applied";
-
-fn read_patch_applied_marker(link_dir: &Path) -> Option<String> {
-    let path = link_dir.join(LINK_PATCH_APPLIED_MARKER);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > 256 {
-        return None;
-    }
-    std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.trim().to_string())
-}
 
 fn should_touch_sidecar(mtime: Option<std::time::SystemTime>) -> bool {
     let Some(mtime) = mtime else {
@@ -5599,13 +5587,6 @@ fn link_entry_is_reusable(
         || !dependency_links_match(dir, key, deps, &sidecar.deps)?
     {
         return Ok(None);
-    }
-    // A patched link entry whose graph key already covers the patch fingerprint
-    // and baseline is published atomically via `.lpm-patch-applied` under the
-    // entry's build lock. Reusing it here prevents a second project's failing
-    // install from overwriting another project's patched files with pristine bytes.
-    if read_patch_applied_marker(dir).as_deref() == Some(sidecar.graph_key_digest_hex.as_str()) {
-        return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
     }
     let expected = match verified_object_digest {
         Some(digest) => Cow::Borrowed(digest.as_str()),

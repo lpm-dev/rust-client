@@ -774,6 +774,10 @@ pub(in crate::commands::install) async fn run(
         project_dir,
         &omitted_patch_targets,
         store_v2_handle.is_some(),
+        store_v2_handle.as_deref().map_or(
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            lpm_store::v2::Store::object_integrity_policy,
+        ),
         lpm_root,
         require_locked_applied_patches,
         allow_unused_patches,

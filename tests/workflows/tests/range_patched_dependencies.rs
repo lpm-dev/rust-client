@@ -1760,4 +1760,142 @@ async fn patched_project_with_out_of_range_optional_peer_and_two_peer_versions_k
         .unwrap(),
         "module.exports = 'patched';\n"
     );
+
+    // Warm lockfile replay must also keep authoritative peer context.
+    let warm = run_install(&project, &mock, &[]);
+    assert!(
+        warm.status.success(),
+        "warm patched replay with unmatched optional peer must succeed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+}
+
+#[tokio::test]
+async fn patched_v2_entry_heals_deleted_unpatched_sibling_and_refreshes_edited_file_dependency() {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.2.0",
+            serde_json::json!({}),
+            &[
+                ("lib.js", b"module.exports = 'original';\n"),
+                ("sibling.js", b"module.exports = 'sibling-original';\n"),
+            ],
+        )],
+    )
+    .await;
+
+    let shared_lpm_home = tempfile::tempdir().unwrap();
+    let project_a = TempProject::empty(
+        r#"{
+            "name": "tree-heal-a",
+            "version": "1.0.0",
+            "dependencies": { "demo-lib": "1.2.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "demo-lib@^1.0.0": { "path": "patches/demo.patch" }
+                }
+            }
+        }"#,
+    );
+    project_a.write_file(
+        "patches/demo.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'original';\n+module.exports = 'patched';\n",
+    );
+    let out_a = lpm_with_registry(&project_a, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .env("LPM_V2_OBJECT_INTEGRITY", "tree")
+        .args(["install"])
+        .output()
+        .expect("install project A");
+    assert!(out_a.status.success());
+
+    // Delete an unpatched sibling file from the shared v2 patched entry.
+    let sibling_path =
+        std::fs::canonicalize(project_a.path().join("node_modules/demo-lib/sibling.js")).unwrap();
+    std::fs::remove_file(&sibling_path).unwrap();
+
+    // Project B sharing the store with tree integrity must detect the missing sibling and heal it.
+    let project_b = TempProject::empty(&project_a.read_file("package.json"));
+    project_b.write_file(
+        "patches/demo.patch",
+        &project_a.read_file("patches/demo.patch"),
+    );
+    std::fs::copy(
+        project_a.path().join("lpm.lock"),
+        project_b.path().join("lpm.lock"),
+    )
+    .unwrap();
+    let out_b = lpm_with_registry(&project_b, &mock.url())
+        .env("LPM_HOME", shared_lpm_home.path())
+        .env("LPM_V2_OBJECT_INTEGRITY", "tree")
+        .args(["install", "--frozen-lockfile"])
+        .output()
+        .expect("install project B tree integrity");
+    assert!(
+        out_b.status.success(),
+        "project B tree-integrity frozen install failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_b.path().join("node_modules/demo-lib/sibling.js")).unwrap(),
+        "module.exports = 'sibling-original';\n",
+        "deleted unpatched sibling file in patched v2 entry must be healed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_b.path().join("node_modules/demo-lib/lib.js")).unwrap(),
+        "module.exports = 'patched';\n"
+    );
+
+    // Case 2: Patched `file:` local dependency editing an unpatched source file refreshes cleanly.
+    let local_project = TempProject::empty(
+        r#"{
+            "name": "file-patch-refresh",
+            "version": "1.0.0",
+            "dependencies": { "local-lib": "file:./local-lib" },
+            "lpm": {
+                "patchedDependencies": {
+                    "local-lib@^1.0.0": { "path": "patches/local.patch" }
+                }
+            }
+        }"#,
+    );
+    local_project.write_file(
+        "local-lib/package.json",
+        r#"{"name":"local-lib","version":"1.0.0"}"#,
+    );
+    local_project.write_file("local-lib/lib.js", "module.exports = 'original';\n");
+    local_project.write_file("local-lib/other.js", "module.exports = 'v1';\n");
+    local_project.write_file(
+        "patches/local.patch",
+        "--- a/lib.js\n+++ b/lib.js\n@@ -1 +1 @@\n-module.exports = 'original';\n+module.exports = 'patched';\n",
+    );
+    assert!(run_install(&local_project, &mock, &[]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(local_project.path().join("node_modules/local-lib/other.js"))
+            .unwrap(),
+        "module.exports = 'v1';\n"
+    );
+
+    // Edit the unpatched source file inside `file:./local-lib` and re-install.
+    local_project.write_file("local-lib/other.js", "module.exports = 'v2';\n");
+    let refresh = run_install(&local_project, &mock, &[]);
+    assert!(
+        refresh.status.success(),
+        "re-installing patched file: dependency after editing unpatched file failed: {}",
+        String::from_utf8_lossy(&refresh.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(local_project.path().join("node_modules/local-lib/other.js"))
+            .unwrap(),
+        "module.exports = 'v2';\n",
+        "patched file: dependency must refresh edited unpatched source files"
+    );
+    assert_eq!(
+        std::fs::read_to_string(local_project.path().join("node_modules/local-lib/lib.js"))
+            .unwrap(),
+        "module.exports = 'patched';\n"
+    );
 }

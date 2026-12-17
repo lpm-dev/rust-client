@@ -491,6 +491,7 @@ pub(super) fn apply_patches_for_install(
     project_dir: &Path,
     omitted_targets: &HashMap<(String, String), Option<String>>,
     uses_virtual_store: bool,
+    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     lpm_root: &lpm_common::LpmRoot,
     require_locked_applied: bool,
     allow_unused_patches: bool,
@@ -683,7 +684,7 @@ pub(super) fn apply_patches_for_install(
         )?;
         applied.selector = key.to_string();
         if let Some(writes) = link_writes {
-            writes.mark_patch_applied()?;
+            writes.record_patched_layout_snapshots(object_integrity_policy)?;
             drop(writes);
         }
         tracing::debug!(

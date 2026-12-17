@@ -3328,6 +3328,7 @@ async fn run_with_options_under_store_lock(
         project_dir,
         &omitted_patch_targets,
         store_version.uses_virtual_store(),
+        object_integrity_policy,
         lpm_root,
         frozen_lockfile_active || offline,
         allow_unused_patches,

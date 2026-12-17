@@ -1026,6 +1026,7 @@ pub(super) async fn run_link_and_finish(
         project_dir,
         omitted_patch_targets,
         store_version.uses_virtual_store(),
+        object_integrity_policy,
         lpm_root,
         true,
         allow_unused_patches,

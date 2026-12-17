@@ -1024,24 +1024,35 @@ pub fn find_v2_baseline_for_package_dir(
 /// into in place. Dropping it releases them.
 #[must_use = "the link entries are only protected while this is held"]
 pub struct V2LinkWrites {
-    entries: Vec<(PathBuf, String)>,
+    entries: Vec<LinkEntryForWrite>,
     _locks: Vec<lpm_common::SingleFileExclusiveLockHandle>,
 }
 
 impl V2LinkWrites {
-    /// Atomically mark every locked virtual-store link entry as having its
-    /// graph-keyed patch applied so subsequent installs reuse the patched
-    /// directory instead of overwriting it with pristine object bytes.
-    pub fn mark_patch_applied(&self) -> Result<(), lpm_common::LpmError> {
-        for (link_dir, graph_key_digest_hex) in &self.entries {
-            let marker = link_dir.join(crate::v2::store::LINK_PATCH_APPLIED_MARKER);
-            lpm_common::atomic_write::write_file_atomic(&marker, graph_key_digest_hex.as_bytes())
-                .map_err(|error| {
-                lpm_common::LpmError::Store(format!(
-                    "failed to record applied patch marker at {}: {error}",
-                    marker.display()
-                ))
-            })?;
+    /// Record a layout-content tree snapshot for every locked virtual-store
+    /// link entry after patching succeeds. Subsequent installs reuse the
+    /// patched entry through the store's native metadata/content verification
+    /// (healing any deleted or modified unpatched sibling file and refreshing
+    /// edited local `file:` sources), while preventing a second project's
+    /// failing install from overwriting another project's patched bytes.
+    pub fn record_patched_layout_snapshots(
+        &self,
+        policy: crate::v2::ObjectIntegrityPolicy,
+    ) -> Result<(), lpm_common::LpmError> {
+        for entry in &self.entries {
+            let object_dir = entry.store.paths().object_dir(&entry.meta.source_sri)?;
+            let expected_source = crate::v2::integrity::object_integrity_for_link(
+                &object_dir,
+                &entry.meta.source_sri,
+                policy,
+            )?;
+            let actual_patched =
+                crate::v2::tree_hash::compute_object_tree_integrities(&entry.package_dir)?;
+            crate::v2::integrity::write_tree_snapshot_with_layout_content(
+                &entry.link_dir,
+                &expected_source,
+                &actual_patched,
+            )?;
         }
         Ok(())
     }
@@ -1094,26 +1105,9 @@ pub fn begin_v2_link_writes<'a>(
             )));
         }
         crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
-        let patch_marker = entry
-            .link_dir
-            .join(crate::v2::store::LINK_PATCH_APPLIED_MARKER);
-        match std::fs::remove_file(&patch_marker) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(lpm_common::LpmError::Store(format!(
-                    "failed to clear patch marker {}: {error}",
-                    patch_marker.display()
-                )));
-            }
-        }
     }
-    let marked_entries = entries
-        .into_iter()
-        .map(|entry| (entry.link_dir, entry.meta.graph_key_digest_hex))
-        .collect();
     Ok(V2LinkWrites {
-        entries: marked_entries,
+        entries,
         _locks: locks,
     })
 }
