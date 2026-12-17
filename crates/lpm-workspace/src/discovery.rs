@@ -608,6 +608,14 @@ pub fn find_workspace_location(
     Ok(locate_workspace(start_dir)?.map(|(location, _)| location))
 }
 
+/// Locate a project together with its owning workspace root's `package.json`
+/// (with `pnpm-workspace.yaml` fields merged), without enumerating siblings.
+pub fn find_workspace_location_with_package(
+    start_dir: &Path,
+) -> Result<Option<(WorkspaceLocation<'_>, PackageJson)>, WorkspaceError> {
+    locate_workspace(start_dir)
+}
+
 fn locate_workspace(
     start_dir: &Path,
 ) -> Result<Option<(WorkspaceLocation<'_>, PackageJson)>, WorkspaceError> {
@@ -1654,6 +1662,12 @@ struct PnpmWorkspaceManifest {
     inject_workspace_packages: Option<bool>,
     #[serde(default, rename = "syncInjectedDepsAfterScripts")]
     sync_injected_deps_after_scripts: Option<Vec<String>>,
+    #[serde(
+        default,
+        rename = "verifyDepsBeforeRun",
+        deserialize_with = "deserialize_present_yaml_value"
+    )]
+    verify_deps_before_run: Option<serde_yaml::Value>,
     #[serde(default)]
     overrides: HashMap<String, serde_yaml::Value>,
     #[serde(
@@ -1673,6 +1687,15 @@ where
     serde_yaml::Value::deserialize(deserializer).map(Some)
 }
 
+fn yaml_value_to_json(value: serde_yaml::Value) -> serde_json::Value {
+    match value {
+        serde_yaml::Value::Null => serde_json::Value::Null,
+        serde_yaml::Value::Bool(b) => serde_json::Value::Bool(b),
+        serde_yaml::Value::String(s) => serde_json::Value::String(s),
+        other => serde_json::to_value(other).unwrap_or(serde_json::Value::Null),
+    }
+}
+
 #[derive(Debug, Default)]
 struct PnpmWorkspaceConfig {
     packages: Vec<String>,
@@ -1680,6 +1703,7 @@ struct PnpmWorkspaceConfig {
     cleanup_unused_catalogs: Option<bool>,
     inject_workspace_packages: Option<bool>,
     sync_injected_deps_after_scripts: Option<Vec<String>>,
+    verify_deps_before_run: Option<serde_json::Value>,
     overrides: HashMap<String, String>,
     unsupported_override_values: Vec<String>,
     package_extensions: Option<serde_yaml::Value>,
@@ -1719,11 +1743,22 @@ impl PnpmWorkspaceManifest {
             cleanup_unused_catalogs: self.cleanup_unused_catalogs,
             inject_workspace_packages: self.inject_workspace_packages,
             sync_injected_deps_after_scripts: self.sync_injected_deps_after_scripts,
+            verify_deps_before_run: self.verify_deps_before_run.map(yaml_value_to_json),
             overrides,
             unsupported_override_values,
             package_extensions,
         }
     }
+}
+
+/// Read `verifyDepsBeforeRun` from `<root>/pnpm-workspace.yaml` if present.
+pub fn read_pnpm_workspace_verify_deps_before_run(
+    root: &Path,
+) -> Result<Option<serde_json::Value>, WorkspaceError> {
+    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
+        return Ok(None);
+    };
+    Ok(config.verify_deps_before_run)
 }
 
 /// Read pnpm-workspace.yaml and extract package globs plus root catalogs.
@@ -1800,6 +1835,12 @@ fn merge_pnpm_workspace_config(
         let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
         if lpm.sync_injected_deps_after_scripts.is_none() {
             lpm.sync_injected_deps_after_scripts = Some(scripts.clone());
+        }
+    }
+    if let Some(verify_deps_before_run) = &config.verify_deps_before_run {
+        let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
+        if lpm.verify_deps_before_run.is_none() {
+            lpm.verify_deps_before_run = Some(verify_deps_before_run.clone());
         }
     }
 

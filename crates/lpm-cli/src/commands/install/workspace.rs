@@ -2500,6 +2500,7 @@ pub(super) fn withhold_install_record(project_dir: &Path) -> bool {
         return false;
     }
     let _ = std::fs::remove_file(project_dir.join(".lpm").join("install-hash"));
+    crate::verify_deps::remove_omit_install_state(project_dir);
     true
 }
 

@@ -266,6 +266,9 @@ pub fn execute_exec_plan_with_config_and_signals(
         .pattern_set
         .map(lpm_common::secret_mask::activate_for_session);
     let mut env_vars = layers.take_child_env()?;
+    if let Some(marker) = crate::script::verified_deps_marker() {
+        env_vars.insert_runtime(crate::script::LPM_DEPS_VERIFIED_ENV.to_string(), marker);
+    }
     let validator = config
         .filter(|_| !plan.no_env_check)
         .and_then(|config| config.env_schema.as_ref())

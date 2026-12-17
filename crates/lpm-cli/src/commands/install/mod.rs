@@ -489,6 +489,9 @@ pub(crate) struct InstallCallerContext<'a> {
     /// Optional inline manifest finalizer for add-path installs so `package.json`
     /// is finalized before `lpm.lock` and `.lpm/install-hash` are written once.
     pub(crate) manifest_finalizer: Option<manifest::AddManifestFinalizer<'a>>,
+    /// Skip linked workspace member lifecycle hooks (`preinstall`, `postinstall`,
+    /// `prepare`, `pnpm:devPreinstall`) during automatic installs.
+    pub(crate) skip_root_lifecycle: bool,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -501,6 +504,7 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             firewall_bypass_root: None,
             firewall_bypass_report: None,
             manifest_finalizer: None,
+            skip_root_lifecycle: false,
         }
     }
 }
@@ -517,7 +521,13 @@ impl<'a> InstallCallerContext<'a> {
             firewall_bypass_root: None,
             firewall_bypass_report: Some(report),
             manifest_finalizer: None,
+            skip_root_lifecycle: false,
         }
+    }
+
+    pub(crate) fn with_skip_root_lifecycle(mut self, skip: bool) -> Self {
+        self.skip_root_lifecycle = skip;
+        self
     }
 
     pub(super) fn with_manifest_finalizer(
@@ -947,6 +957,9 @@ pub(crate) async fn run_with_options_with_lpm_root(
         no_sandbox,
         verbose,
         audit_after_install,
+        skip_root_lifecycle: caller_context
+            .as_ref()
+            .is_some_and(|context| context.skip_root_lifecycle),
     };
     member_closure::validate_frozen_member_install(
         project_dir,
@@ -3832,6 +3845,15 @@ async fn run_with_options_under_store_lock(
             dependency_engine_policy.as_ref(),
             release_age_policy_key.as_deref(),
             proof_context,
+        );
+        crate::verify_deps::remove_omit_install_state(project_dir);
+    } else if !workspace::withhold_install_record(project_dir) {
+        crate::verify_deps::record_omit_install_state(
+            project_dir,
+            omit_policy,
+            linker_mode,
+            object_integrity_policy,
+            security_analysis_policy,
         );
     }
 

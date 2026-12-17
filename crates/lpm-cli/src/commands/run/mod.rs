@@ -54,6 +54,7 @@ pub fn try_run_multi_sync(
     continue_on_error: bool,
     stream: bool,
     no_cache: bool,
+    no_verify_deps: bool,
     json_output: bool,
     on_commit: impl FnOnce() -> Result<(), LpmError>,
 ) -> Result<Option<()>, LpmError> {
@@ -62,7 +63,9 @@ pub fn try_run_multi_sync(
         return list_scripts(project_dir, json_output).map(Some);
     }
     reject_direct_hidden_scripts(scripts)?;
-    let plan = prepare_single_package_task_plan(project_dir, scripts)?;
+    let (pkg_content, package) = read_optional_package_with_content(project_dir);
+    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package.clone())?;
     // Remote task cache requires an authenticated SessionManager and async
     // background-upload drain (`finish_background_work`); fall back before
     // probing runtimes so engine warnings are never emitted twice.
@@ -73,8 +76,21 @@ pub fn try_run_multi_sync(
     if sync_injected::may_follow(project_dir, &plan.task_names()) {
         return Ok(None);
     }
-    // Authorize the project folder before probing project-local `node_modules/.bin/node`.
+    // Authorize the project folder before probing project-local `node_modules/.bin/node`
+    // or running dependency freshness checks.
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+    let preloaded = pkg_content.as_deref().zip(package.as_ref());
+    if matches!(
+        crate::verify_deps::verify_deps_sync(
+            crate::verify_deps_config::VerifyDepsCommand::Run,
+            project_dir,
+            no_verify_deps,
+            preloaded,
+        )?,
+        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+    ) {
+        return Ok(None);
+    }
     let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
         return Ok(None);
     };
@@ -327,6 +343,22 @@ fn prepare_single_package_task_plan(
     prepare_single_package_task_plan_with_config(project_dir, scripts, lpm_config)
 }
 
+fn read_optional_package_with_content(
+    project_dir: &Path,
+) -> (Option<String>, Option<lpm_workspace::PackageJson>) {
+    let pkg_json_path = project_dir.join("package.json");
+    let Ok(content) =
+        lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return (None, None);
+    };
+    let parsed = serde_json::from_str::<lpm_workspace::PackageJson>(
+        lpm_common::strip_utf8_bom_str(&content),
+    )
+    .ok();
+    (Some(content), parsed)
+}
+
 fn prepare_single_package_task_plan_with_config(
     project_dir: &Path,
     scripts: &[String],
@@ -531,16 +563,25 @@ pub fn try_run_external_shortcut_sync(
     };
     let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
 
-    let package = {
+    let (pkg_content, package) = {
         let pkg_json_path = project_dir.join("package.json");
-        if pkg_json_path.exists() {
-            Some(
-                lpm_workspace::read_package_json(&pkg_json_path).map_err(|e| {
-                    LpmError::PackageJson(format!("failed to read package.json: {e}"))
-                })?,
-            )
-        } else {
-            None
+        match lpm_common::read_text_file_capped(
+            &pkg_json_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) {
+            Ok(content) => {
+                let parsed = serde_json::from_str::<lpm_workspace::PackageJson>(
+                    lpm_common::strip_utf8_bom_str(&content),
+                )
+                .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
+                (Some(content), Some(parsed))
+            }
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => (None, None),
+            Err(e) => {
+                return Err(LpmError::PackageJson(format!(
+                    "failed to read package.json: {e}"
+                )));
+            }
         }
     };
     let in_pkg_scripts = package
@@ -552,11 +593,23 @@ pub fn try_run_external_shortcut_sync(
         .and_then(|config| config.tasks.get(command_name))
         .is_some_and(|task| task.command.is_some() || !task.depends_on.is_empty());
 
+    let preloaded = pkg_content.as_deref().zip(package.as_ref());
     if in_pkg_scripts || in_lpm_tasks {
         if crate::commands::remote_cache::remote_cache_requested(lpm_config.as_ref()) {
             return Ok(None);
         }
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        if matches!(
+            crate::verify_deps::verify_deps_sync(
+                crate::verify_deps_config::VerifyDepsCommand::Run,
+                project_dir,
+                false,
+                preloaded,
+            )?,
+            crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+        ) {
+            return Ok(None);
+        }
         let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
             return Ok(None);
         };
@@ -584,10 +637,32 @@ pub fn try_run_external_shortcut_sync(
     }
 
     if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
+        if !command_name.starts_with('-')
+            && lpm_common::validate_portable_command_name(command_name).is_ok()
+            && package
+                .as_ref()
+                .is_some_and(|pkg| !crate::verify_deps::package_has_no_dependencies(pkg))
+            && crate::verify_deps::shortcut_missing_bin_needs_install(project_dir, preloaded)?
+        {
+            crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+            return Ok(None);
+        }
         return Err(missing_external_shortcut_error(command_name));
     }
 
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+    if matches!(
+        crate::verify_deps::verify_deps_sync(
+            crate::verify_deps_config::VerifyDepsCommand::Exec,
+            project_dir,
+            false,
+            preloaded,
+        )?,
+        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+    ) {
+        return Ok(None);
+    }
+
     let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
         return Ok(None);
     };
@@ -627,6 +702,15 @@ pub async fn run_external_shortcut(
 
     if script_or_task_exists(project_dir, command_name)? {
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        crate::verify_deps::verify_deps_async(
+            client,
+            crate::verify_deps_config::VerifyDepsCommand::Run,
+            project_dir,
+            false,
+            false,
+            json_output,
+        )
+        .await?;
         return run_multi(
             project_dir,
             std::slice::from_ref(command_name),
@@ -643,11 +727,36 @@ pub async fn run_external_shortcut(
         .await;
     }
 
+    let mut verified_for_bin = false;
     if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
-        return Err(missing_external_shortcut_error(command_name));
+        if !command_name.starts_with('-')
+            && lpm_common::validate_portable_command_name(command_name).is_ok()
+        {
+            verified_for_bin = crate::verify_deps::verify_missing_shortcut_bin_if_needed(
+                client,
+                project_dir,
+                json_output,
+            )
+            .await?;
+        }
+        if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
+            return Err(missing_external_shortcut_error(command_name));
+        }
     }
 
-    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+    if !verified_for_bin {
+        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        crate::verify_deps::verify_deps_async(
+            client,
+            crate::verify_deps_config::VerifyDepsCommand::Exec,
+            project_dir,
+            false,
+            false,
+            json_output,
+        )
+        .await?;
+    }
+
     let bin_hint = prepare_runtime(project_dir, json_output).await?;
     install_ui::phase_line(crate::install_ui::terminal_line!(
         "Executing {}",

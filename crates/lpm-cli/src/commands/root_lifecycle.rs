@@ -296,6 +296,10 @@ impl RootProjectLifecycle {
             &std::env::current_dir()?,
         );
         let mut envs = context.envs(phase, command).to_vec();
+        envs.push((
+            crate::verify_deps::INSTALL_LIFECYCLE_ACTIVE_ENV.to_string(),
+            "1".to_string(),
+        ));
         if let Some(root) = super::install::workspace_lockfile::active_install_root() {
             envs.push(lpm_common::parent_install_lock_environment(&root)?);
         }

@@ -786,6 +786,17 @@ pub struct LpmConfig {
     /// YAML and `package.json` sources are validated independently before merge.
     #[serde(skip)]
     pub workspace_yaml_package_extensions: Option<serde_json::Value>,
+
+    /// Controls dependency freshness verification before running scripts or
+    /// local tools (`off` | `false` | `warn` | `error` | `prompt` | `install`).
+    /// Kept as raw JSON so malformed values fail closed when evaluated without
+    /// breaking unrelated commands.
+    #[serde(
+        default,
+        rename = "verifyDepsBeforeRun",
+        deserialize_with = "deserialize_present_json_value"
+    )]
+    pub verify_deps_before_run: Option<serde_json::Value>,
 }
 
 fn deserialize_present_json_value<'de, D>(

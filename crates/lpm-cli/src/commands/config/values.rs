@@ -15,6 +15,9 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         "prefer-offline" => {
             crate::prefer_offline_config::parse_prefer_offline_bool(value).is_some()
         }
+        "verify-deps-before-run" => {
+            crate::verify_deps_config::VerifyDepsMode::parse_str(value).is_some()
+        }
         "engine-strict"
         | "strict-peer-dependencies"
         | "auto-install-peers"

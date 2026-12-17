@@ -483,9 +483,21 @@ pub fn try_exec_sync(
     extra_args: &[String],
     env_mode: Option<&str>,
     no_env_check: bool,
+    no_verify_deps: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+    if matches!(
+        crate::verify_deps::verify_deps_sync(
+            crate::verify_deps_config::VerifyDepsCommand::Exec,
+            project_dir,
+            no_verify_deps,
+            None,
+        )?,
+        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+    ) {
+        return Ok(None);
+    }
     let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
         return Ok(None);
     };
