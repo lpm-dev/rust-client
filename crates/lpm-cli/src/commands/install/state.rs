@@ -1344,7 +1344,7 @@ pub(super) fn materialize_empty_install_artifacts(
         project_dir,
         prior_runtimes.as_ref(),
         &mut lockfile.runtimes,
-    );
+    )?;
     lockfile
         .importers
         .insert(".".to_string(), current_importer_snapshot.clone());

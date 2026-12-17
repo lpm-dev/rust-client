@@ -1319,10 +1319,6 @@ impl Lockfile {
         snapshot.auto_isolated_peer_conflicts = standalone.metadata.auto_isolated_peer_conflicts;
         if importer == "." {
             self.runtimes = standalone.runtimes;
-        } else {
-            for (kind, runtime) in standalone.runtimes {
-                self.runtimes.entry(kind).or_insert(runtime);
-            }
         }
         if union_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
             for root in snapshot.root_resolutions.values_mut() {
@@ -2905,7 +2901,7 @@ impl ValidatedLockfile {
             && *root_resolutions == standalone.root_resolutions
             && *ambient_peer_installs == standalone.ambient_peer_installs
             && *removed_peers == standalone.removed_peers
-            && *runtimes == standalone.runtimes
+            && (importer != "." || *runtimes == standalone.runtimes)
     }
 
     /// Borrow validated package rows in standalone package identity order.

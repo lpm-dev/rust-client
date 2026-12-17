@@ -281,18 +281,14 @@ pub fn detect_runtime_versions_with_lpm_json_specs_and_package_json(
     Ok(detected)
 }
 
-/// Detect all non-ignored `devEngines.runtime` constraints declared in
-/// `project_dir/package.json` in declaration order (preserving array
-/// alternatives for npm-compatible `checkDevEngines` validation).
+/// Detect all `devEngines.runtime` constraints declared in
+/// `project_dir/package.json` in declaration order (preserving `ignore` entries
+/// and array alternatives for npm-compatible `checkDevEngines` validation).
 pub fn detect_dev_engine_runtime_constraints(
     project_dir: &Path,
     preloaded_package_json: Option<&str>,
 ) -> DetectionResult<Vec<DetectedRuntimeVersion>> {
-    let entries = read_dev_engines_runtime_entries(project_dir, preloaded_package_json)?;
-    Ok(entries
-        .into_iter()
-        .filter(|entry| entry.on_fail != Some(RuntimeOnFail::Ignore))
-        .collect())
+    read_dev_engines_runtime_entries(project_dir, preloaded_package_json)
 }
 
 /// Compatibility shim for callers that already parsed `package.json`.
@@ -910,13 +906,14 @@ mod tests {
         ));
         assert_eq!(detected[1].on_fail, Some(RuntimeOnFail::Download));
 
-        // `detect_dev_engine_runtime_constraints` returns all non-ignored entries in order.
+        // `detect_dev_engine_runtime_constraints` returns all entries in declaration order (including `ignore`).
         let constraints = detect_dev_engine_runtime_constraints(dir.path(), None).unwrap();
-        assert_eq!(constraints.len(), 2);
+        assert_eq!(constraints.len(), 3);
         assert_eq!(constraints[0].runtime, RuntimeKind::Node);
         assert_eq!(constraints[0].on_fail, Some(RuntimeOnFail::Error));
         assert_eq!(constraints[1].runtime, RuntimeKind::Bun);
         assert_eq!(constraints[1].on_fail, Some(RuntimeOnFail::Download));
+        assert_eq!(constraints[2].on_fail, Some(RuntimeOnFail::Ignore));
 
         // Without `.nvmrc` or `lpm.json`, `onFail: "download"` selects Node.
         fs::remove_file(dir.path().join(".nvmrc")).unwrap();

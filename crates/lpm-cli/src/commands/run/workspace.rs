@@ -6,7 +6,9 @@ use super::format::{
     TaskResult, TaskRunReport, format_run_failure_detail, format_workspace_member_scripts_header,
 };
 use super::parallel::run_tasks_parallel;
-use super::runtime::{ensure_runtime, validate_runtime_requirements_with_cache};
+use super::runtime::{
+    ensure_runtime, validate_runtime_requirements_with_cache_and_root_constraints,
+};
 use super::sequential::run_tasks_sequential;
 use super::task::{is_meta_task, reject_direct_hidden_scripts, run_task};
 use crate::install_ui;
@@ -519,6 +521,11 @@ pub async fn run_workspace(
     let mut member_runtime_hints = vec![Arc::clone(&root_hint); ws_graph.members.len()];
     let mut node_versions = crate::engine_check::path_node_versions();
     let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
+    let root_dev_engine_constraints =
+        lpm_runtime::detect::detect_dev_engine_runtime_constraints(&workspace.root, None)?;
+    let mut cached_locked_runtimes: Option<
+        std::collections::BTreeMap<lpm_runtime::detect::RuntimeKind, lpm_runtime::LockedRuntimePin>,
+    > = None;
     for idx in levels
         .iter()
         .flatten()
@@ -532,27 +539,37 @@ pub async fn run_workspace(
                 .iter()
                 .map(|selector| selector.runtime)
                 .collect();
+            let locked_runtimes = match cached_locked_runtimes.as_ref() {
+                Some(cached) => cached,
+                None => {
+                    let loaded = super::load_locked_runtimes_for_project(&workspace.root)?;
+                    cached_locked_runtimes.insert(loaded)
+                }
+            };
             let member_hint =
-                super::ensure_detected_runtimes_for_project(member_dir, member_selectors).await?;
+                super::ensure_detected_runtimes_with_locked(member_selectors, locked_runtimes)
+                    .await?;
             member_runtime_hints[idx] = Arc::new(
                 member_hint.inherit_unselected_from(root_hint.as_ref(), &selected_runtimes),
             );
-            validate_runtime_requirements_with_cache(
+            validate_runtime_requirements_with_cache_and_root_constraints(
                 member_dir,
                 member_runtime_hints[idx].as_ref(),
                 json_output,
                 &mut node_versions,
                 &mut bun_versions,
                 &member_engine_requirements[idx],
+                &root_dev_engine_constraints,
             )?;
         } else {
-            validate_runtime_requirements_with_cache(
+            validate_runtime_requirements_with_cache_and_root_constraints(
                 member_dir,
                 root_hint.as_ref(),
                 json_output,
                 &mut node_versions,
                 &mut bun_versions,
                 &member_engine_requirements[idx],
+                &root_dev_engine_constraints,
             )?;
         }
     }

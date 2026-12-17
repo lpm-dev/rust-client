@@ -495,11 +495,13 @@ pub fn resolve_node_on_path_with_observed(
     PathNodeVersionCache::default().resolve_with_observed(cwd, path, observed)
 }
 
-/// In-memory cache of `bun --version` results keyed by resolved executable path,
-/// avoiding redundant subprocess spawns across workspace members or `lpm dev` services.
+/// In-memory cache of `bun --version` results keyed by resolved executable path
+/// (plus shim selection context for version-manager shims), avoiding redundant
+/// subprocess spawns across workspace members or `lpm dev` services without
+/// cross-contaminating cwd-dependent shims.
 #[derive(Debug, Default)]
 pub struct PathBunVersionCache {
-    by_executable: std::collections::HashMap<PathBuf, PathNodeResolution>,
+    by_executable: std::collections::HashMap<(PathBuf, Option<String>), PathNodeResolution>,
 }
 
 impl PathBunVersionCache {
@@ -512,16 +514,20 @@ impl PathBunVersionCache {
                 executable: None,
             };
         };
-        if let Some(cached) = self.by_executable.get(&executable) {
+        let key = (
+            executable.clone(),
+            crate::node_identity::bun_probe_cache_context(&executable, cwd),
+        );
+        if let Some(cached) = self.by_executable.get(&key) {
             return cached.clone();
         }
         let version = bun_version_on_path(cwd, path, Some(&executable));
         let resolution = PathNodeResolution {
             version,
             runtime_fingerprint: None,
-            executable: Some(executable.clone()),
+            executable: Some(executable),
         };
-        self.by_executable.insert(executable, resolution.clone());
+        self.by_executable.insert(key, resolution.clone());
         resolution
     }
 }

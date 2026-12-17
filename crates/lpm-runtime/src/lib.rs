@@ -125,18 +125,38 @@ fn verify_installed_runtime_against_lock(
     if pin.checksums.is_empty() {
         return Ok(());
     }
-    if let Some(sidecar) = download::read_installed_runtime_checksums(runtime, version) {
-        let expected = download::expected_locked_sha256_for_archive(
-            &pin.checksums,
-            &sidecar.filename,
-            runtime,
-            version,
+    let sidecar = download::read_installed_runtime_checksums(runtime, version).ok_or_else(|| {
+        format!(
+            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — reinstall with `lpm use {runtime}@{version} --force`"
         )
+    })?;
+    let expected = download::expected_locked_sha256_for_archive(
+        &pin.checksums,
+        &sidecar.filename,
+        runtime,
+        version,
+    )
+    .map_err(|e| e.to_string())?;
+    download::verify_locked_expected_sha256(expected, &sidecar.sha256, &sidecar.filename)
         .map_err(|e| e.to_string())?;
-        download::verify_locked_expected_sha256(expected, &sidecar.sha256, &sidecar.filename)
-            .map_err(|e| e.to_string())?;
-    }
     Ok(())
+}
+
+fn match_locked_node_release_against_index<'a>(
+    releases: &'a [node::NodeRelease],
+    spec: &str,
+    locked_candidate: Option<&'a LockedRuntimePin>,
+) -> Option<(&'a node::NodeRelease, &'a LockedRuntimePin)> {
+    let pin = locked_candidate?;
+    let normalized = normalize_locked_runtime_version(detect::RuntimeKind::Node, &pin.version);
+    if normalized.is_empty() {
+        return None;
+    }
+    let release = releases
+        .iter()
+        .find(|r| r.version_bare() == normalized.as_str())?;
+    let single = [release.clone()];
+    node::resolve_version(&single, spec).map(|_| (release, pin))
 }
 
 /// Detect required managed runtime versions and auto-install if needed.
@@ -486,6 +506,7 @@ async fn ensure_one_runtime(
         .map(|(ver, _)| ver.clone())
         .unwrap_or(clean_spec);
     let pin_ref = locked_pin.as_ref().map(|(_, pin)| *pin);
+    let locked_candidate = options.locked_runtimes.get(&runtime);
 
     Some(match runtime {
         detect::RuntimeKind::Node => {
@@ -496,6 +517,7 @@ async fn ensure_one_runtime(
                 source,
                 fail_closed,
                 pin_ref,
+                locked_candidate,
             )
             .await
         }
@@ -520,6 +542,7 @@ async fn ensure_node_installed(
     source: String,
     fail_closed: bool,
     locked_pin: Option<&LockedRuntimePin>,
+    locked_candidate: Option<&LockedRuntimePin>,
 ) -> RuntimeStatus {
     let runtime = detect::RuntimeKind::Node;
     let err_status = |reason: String| {
@@ -546,16 +569,29 @@ async fn ensure_node_installed(
         }
     };
 
-    let release = match node::resolve_version(&releases, &clean_spec) {
-        Some(release) => release,
-        None => {
+    // On a cold index cache, channel specs like `lts/*` could not evaluate
+    // `locked_candidate` before fetching the release index. Re-check against
+    // the freshly fetched index so the locked version and checksums still win.
+    let (release, effective_pin) = if let Some(pin) = locked_pin {
+        let Some(release) = node::resolve_version(&releases, &clean_spec) else {
             tracing::warn!("no node.js release found matching spec '{clean_spec}'");
             return err_status(format!("no Node.js release found matching '{clean_spec}'"));
-        }
+        };
+        (release, Some(pin))
+    } else if let Some((release, pin)) =
+        match_locked_node_release_against_index(&releases, &clean_spec, locked_candidate)
+    {
+        (release.clone(), Some(pin))
+    } else {
+        let Some(release) = node::resolve_version(&releases, &clean_spec) else {
+            tracing::warn!("no node.js release found matching spec '{clean_spec}'");
+            return err_status(format!("no Node.js release found matching '{clean_spec}'"));
+        };
+        (release, None)
     };
 
     let archive_name = download::node_archive_filename(&release, platform);
-    let expected_sha256 = match locked_pin {
+    let expected_sha256 = match effective_pin {
         Some(pin) => match download::expected_locked_sha256_for_archive(
             &pin.checksums,
             &archive_name,
@@ -871,5 +907,27 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn match_locked_node_release_against_index_matches_lts_codename_on_cold_cache() {
+        let releases: Vec<node::NodeRelease> = serde_json::from_value(serde_json::json!([
+            { "version": "v22.15.0", "lts": "Jod", "date": "2025-04-01" },
+            { "version": "v22.14.0", "lts": "Jod", "date": "2025-02-01" },
+            { "version": "v20.18.0", "lts": "Iron", "date": "2024-10-01" }
+        ]))
+        .unwrap();
+        let pin = LockedRuntimePin {
+            version: "22.14.0".to_string(),
+            checksums: std::collections::BTreeMap::from([(
+                "node-v22.14.0-darwin-arm64.tar.gz".to_string(),
+                format!("sha256-{}", "a".repeat(64)),
+            )]),
+        };
+        let matched = match_locked_node_release_against_index(&releases, "lts/*", Some(&pin));
+        assert_eq!(matched.map(|(r, _)| r.version_bare()), Some("22.14.0"));
+
+        let iron_miss = match_locked_node_release_against_index(&releases, "lts/iron", Some(&pin));
+        assert!(iron_miss.is_none());
     }
 }

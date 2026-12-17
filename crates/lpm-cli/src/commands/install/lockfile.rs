@@ -1145,7 +1145,7 @@ fn fresh_resolved_lockfile(
         input.project_dir,
         prior_lockfile.as_deref().map(|lf| &lf.runtimes),
         &mut lockfile.runtimes,
-    );
+    )?;
     lockfile
         .importers
         .insert(".".to_string(), input.current_importer_snapshot.clone());
@@ -1157,17 +1157,17 @@ pub(super) fn record_locked_runtimes(
     project_dir: &Path,
     prior_runtimes: Option<&lpm_lockfile::LockfileRuntimes>,
     out: &mut lpm_lockfile::LockfileRuntimes,
-) {
+) -> Result<(), LpmError> {
     // Workspace-level `[runtimes]` lives on the workspace root importer; skip
     // per-member probes during workspace installs so members don't repeat I/O.
     if workspace_lockfile::active()
         && let Some(root) = workspace_lockfile::active_workspace_root()
-        && root != project_dir
+        && !lpm_workspace::is_same_directory(&root, project_dir)
     {
-        return;
+        return Ok(());
     }
     let Ok(detected) = lpm_runtime::detect::detect_runtime_versions(project_dir) else {
-        return;
+        return Ok(());
     };
     for entry in detected {
         let runtime_key = entry.runtime.as_str();
@@ -1205,15 +1205,27 @@ pub(super) fn record_locked_runtimes(
         if let Some(meta) =
             lpm_runtime::download::read_installed_runtime_checksums(entry.runtime, &version)
         {
-            for (filename, sha) in meta.platform_checksums {
-                if lpm_runtime::download::is_valid_runtime_checksum_entry(&filename, &sha) {
+            let mut merge_checksum = |filename: String, sha: String| -> Result<(), LpmError> {
+                if !lpm_runtime::download::is_valid_runtime_checksum_entry(&filename, &sha) {
+                    return Ok(());
+                }
+                if let Some(existing) = checksums.get(&filename) {
+                    if !existing.eq_ignore_ascii_case(&sha) {
+                        return Err(LpmError::Runtime(format!(
+                            "installed {}@{version} checksum for {filename} ({sha}) conflicts with lpm.lock ({existing}); reinstall with `lpm use {}@{version} --force`",
+                            entry.runtime, entry.runtime
+                        )));
+                    }
+                } else {
                     checksums.insert(filename, sha);
                 }
+                Ok(())
+            };
+            for (filename, sha) in meta.platform_checksums {
+                merge_checksum(filename, sha)?;
             }
             let own_sha = format!("sha256-{}", meta.sha256);
-            if lpm_runtime::download::is_valid_runtime_checksum_entry(&meta.filename, &own_sha) {
-                checksums.insert(meta.filename, own_sha);
-            }
+            merge_checksum(meta.filename, own_sha)?;
         }
         if !checksums.is_empty() {
             out.insert(
@@ -1222,6 +1234,7 @@ pub(super) fn record_locked_runtimes(
             );
         }
     }
+    Ok(())
 }
 
 fn verify_local_manifest_fingerprint(

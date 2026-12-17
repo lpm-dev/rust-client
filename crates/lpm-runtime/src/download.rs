@@ -197,10 +197,26 @@ pub(crate) fn verify_locked_expected_sha256(
         .unwrap_or(expected_raw.trim());
     if !expected.eq_ignore_ascii_case(actual_sha256) {
         return Err(LpmError::Runtime(format!(
-            "checksum mismatch for runtime archive {filename}: lpm.lock expects sha256-{expected}, downloaded sha256-{actual_sha256}"
+            "checksum mismatch for runtime archive {filename}: lpm.lock expects sha256-{expected}, got sha256-{actual_sha256}"
         )));
     }
     Ok(())
+}
+
+pub(crate) fn verify_installed_sidecar_against_expected_sha256(
+    runtime: crate::detect::RuntimeKind,
+    version: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), LpmError> {
+    let Some(expected) = expected_sha256 else {
+        return Ok(());
+    };
+    let sidecar = read_installed_runtime_checksums(runtime, version).ok_or_else(|| {
+        LpmError::Runtime(format!(
+            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — reinstall with `lpm use {runtime}@{version} --force`"
+        ))
+    })?;
+    verify_locked_expected_sha256(Some(expected), &sidecar.sha256, &sidecar.filename)
 }
 
 fn write_runtime_archive_metadata(
@@ -315,6 +331,11 @@ pub async fn install_node_with_expected_sha256(
     });
 
     if runtime_is_complete(&target_dir, executable_relative_path) {
+        verify_installed_sidecar_against_expected_sha256(
+            crate::detect::RuntimeKind::Node,
+            version,
+            expected_sha256,
+        )?;
         tracing::debug!(
             "node {version} already installed at {}",
             target_dir.display()
@@ -325,6 +346,11 @@ pub async fn install_node_with_expected_sha256(
     let lock_path = runtime_install_lock_path(&target_dir)?;
     let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
     if runtime_is_complete(&target_dir, executable_relative_path) {
+        verify_installed_sidecar_against_expected_sha256(
+            crate::detect::RuntimeKind::Node,
+            version,
+            expected_sha256,
+        )?;
         return Ok(RuntimeInstallReport::already_installed(version));
     }
     if target_dir.exists() {
@@ -443,6 +469,11 @@ pub async fn install_bun_with_expected_sha256(
     });
 
     if runtime_is_complete(&target_dir, executable_relative_path) {
+        verify_installed_sidecar_against_expected_sha256(
+            crate::detect::RuntimeKind::Bun,
+            version,
+            expected_sha256,
+        )?;
         tracing::debug!(
             "bun {version} already installed at {}",
             target_dir.display()
@@ -453,6 +484,11 @@ pub async fn install_bun_with_expected_sha256(
     let lock_path = runtime_install_lock_path(&target_dir)?;
     let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
     if runtime_is_complete(&target_dir, executable_relative_path) {
+        verify_installed_sidecar_against_expected_sha256(
+            crate::detect::RuntimeKind::Bun,
+            version,
+            expected_sha256,
+        )?;
         return Ok(RuntimeInstallReport::already_installed(version));
     }
     if target_dir.exists() {

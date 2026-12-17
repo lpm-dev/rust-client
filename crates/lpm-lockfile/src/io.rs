@@ -87,13 +87,25 @@ impl Lockfile {
     }
 
     /// Read only the locked `[runtimes]` pins for `project_dir` without parsing
-    /// `[packages]` or running workspace projections.
+    /// `[packages]` or reading unrelated ancestor lockfiles.
     pub fn read_project_runtimes(
         project_dir: &Path,
     ) -> Result<crate::LockfileRuntimes, LockfileError> {
-        let path = Self::locate_for_project(project_dir)?;
+        let project_root = project_view_root(project_dir);
+        let path = if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_root)
+            && ws_root.join(LOCKFILE_NAME).is_file()
+        {
+            ws_root.join(LOCKFILE_NAME)
+        } else if project_root.join(LOCKFILE_NAME).is_file() {
+            project_root.join(LOCKFILE_NAME)
+        } else {
+            return Err(LockfileError::NotFound(format!(
+                "no {LOCKFILE_NAME} found for {}",
+                project_root.display()
+            )));
+        };
         let content = read_authoritative_toml(&path)?;
-        if !content.contains("[runtimes") {
+        if !content.contains("runtimes") {
             return Ok(crate::LockfileRuntimes::new());
         }
         let mut section = String::new();
@@ -101,30 +113,33 @@ impl Lockfile {
         for line in content.lines() {
             let trimmed = line.trim_start();
             if trimmed.starts_with('[') {
-                in_runtimes = trimmed == "[runtimes]"
-                    || trimmed.starts_with("[runtimes.")
-                    || trimmed.starts_with("[runtimes ");
+                let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
+                let inner = header
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .map(str::trim);
+                in_runtimes =
+                    inner.is_some_and(|key| key == "runtimes" || key.starts_with("runtimes."));
             }
             if in_runtimes {
                 section.push_str(line);
                 section.push('\n');
             }
         }
-        if section.is_empty() {
-            return Ok(crate::LockfileRuntimes::new());
-        }
         #[derive(serde::Deserialize)]
         struct RuntimesSection {
             #[serde(default)]
             runtimes: crate::LockfileRuntimes,
         }
-        match toml::from_str::<RuntimesSection>(&section) {
-            Ok(parsed) => Ok(parsed.runtimes),
-            Err(_) => {
-                let shared = Self::read_shared(&path)?;
-                Ok(shared.runtimes.clone())
-            }
+        if !section.is_empty()
+            && let Ok(parsed) = toml::from_str::<RuntimesSection>(&section)
+        {
+            return Ok(parsed.runtimes);
         }
+        // Handles non-canonical valid TOML spellings such as `["runtimes".node]`
+        // or dotted `runtimes.node.version = ...` without re-reading disk.
+        let shared = Self::from_toml_shared(&content)?;
+        Ok(shared.runtimes.clone())
     }
 
     /// Read only the target project's lockfile view along with its owning

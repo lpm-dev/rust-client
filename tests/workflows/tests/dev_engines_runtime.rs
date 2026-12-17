@@ -384,3 +384,191 @@ fn dev_engines_runtime_root_lifecycle_postinstall_fails_closed_when_auto_downloa
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("postinstall-should-not-run"));
 }
+
+#[test]
+fn dev_engines_runtime_array_honors_ignore_and_last_on_fail_and_skips_download_when_satisfied() {
+    let dir = TempProject::empty(
+        r#"{
+            "name": "dev-engines-npm-array-semantics",
+            "version": "1.0.0",
+            "scripts": { "check": "echo ok-array" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=1.0.0", "onFail": "error" },
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "download" }
+                ]
+            }
+        }"#,
+    );
+    let out = lpm(&dir)
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run check");
+    assert!(
+        out.status.success(),
+        "satisfied Node alternative must skip Bun download even with LPM_NO_AUTO_INSTALL=1: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Array ending in `onFail: "warn"` warns instead of failing (npm checkDevEngines semantics).
+    dir.write_file(
+        "package.json",
+        r#"{
+            "name": "dev-engines-npm-array-semantics",
+            "version": "1.0.0",
+            "scripts": { "check": "echo ok-warn-last" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "bun", "version": ">=99.0.0", "onFail": "error" },
+                    { "name": "node", "version": ">=99.0.0", "onFail": "warn" }
+                ]
+            }
+        }"#,
+    );
+    let warn_out = lpm(&dir)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run check warn");
+    assert!(
+        warn_out.status.success(),
+        "array whose last failing entry is onFail=warn must warn and succeed: {}",
+        String::from_utf8_lossy(&warn_out.stderr)
+    );
+
+    // Array containing an `onFail: "ignore"` alternative passes (npm checkDevEngines semantics).
+    dir.write_file(
+        "package.json",
+        r#"{
+            "name": "dev-engines-npm-array-semantics",
+            "version": "1.0.0",
+            "scripts": { "check": "echo ok-ignore" },
+            "devEngines": {
+                "runtime": [
+                    { "name": "node", "version": ">=99.0.0", "onFail": "error" },
+                    { "name": "node", "version": ">=98.0.0", "onFail": "ignore" }
+                ]
+            }
+        }"#,
+    );
+    let ignore_out = lpm(&dir)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run check ignore");
+    assert!(
+        ignore_out.status.success(),
+        "array with an onFail=ignore alternative must pass: {}",
+        String::from_utf8_lossy(&ignore_out.stderr)
+    );
+}
+
+#[test]
+fn dev_engines_runtime_locked_checksum_conflict_refuses_overwrite_and_missing_sidecar_fails_closed()
+{
+    let lpm_home = tempfile::tempdir().unwrap();
+    let version = "22.14.0";
+    let version_dir = lpm_home.path().join("runtimes/node").join(version);
+    let bin_dir = if cfg!(windows) {
+        version_dir.clone()
+    } else {
+        version_dir.join("bin")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let node_bin = if cfg!(windows) {
+        bin_dir.join("node.exe")
+    } else {
+        bin_dir.join("node")
+    };
+    std::fs::write(&node_bin, "#!/bin/sh\necho v22.14.0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "locked-checksum-integrity",
+            "version": "1.0.0",
+            "scripts": { "check": "echo should-not-run" }
+        }"#,
+    );
+    project.write_file(".nvmrc", "22\n");
+    let locked_sha = format!("sha256-{}", "a".repeat(64));
+    let lock_text = format!(
+        "[metadata]\nlockfile-version = 15\ngenerated-by = \"lpm 0.90.0\"\n\n[runtimes.node]\nversion = \"{version}\"\n\n[runtimes.node.checksums]\n\"node-v{version}-darwin-arm64.tar.gz\" = \"{locked_sha}\"\n"
+    );
+    project.write_file("lpm.lock", &lock_text);
+
+    // 1. Missing .lpm-archive.json sidecar must fail closed on `lpm run`.
+    let missing_sidecar = lpm(&project)
+        .env("LPM_HOME", lpm_home.path())
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run missing sidecar");
+    assert!(
+        !missing_sidecar.status.success(),
+        "missing .lpm-archive.json sidecar must fail closed when lockfile pins checksums"
+    );
+
+    // 2. Conflicting sidecar must NOT be silently overwritten by `lpm install`.
+    let wrong_hex = "b".repeat(64);
+    let sidecar_json = serde_json::json!({
+        "filename": format!("node-v{version}-darwin-arm64.tar.gz"),
+        "sha256": wrong_hex,
+        "platform_checksums": {
+            format!("node-v{version}-darwin-arm64.tar.gz"): format!("sha256-{wrong_hex}")
+        }
+    });
+    std::fs::write(
+        version_dir.join(".lpm-archive.json"),
+        serde_json::to_string(&sidecar_json).unwrap(),
+    )
+    .unwrap();
+
+    let install_out = lpm(&project)
+        .env("LPM_HOME", lpm_home.path())
+        .args(["install"])
+        .output()
+        .expect("spawn lpm install with conflicting sidecar");
+    assert!(
+        !install_out.status.success(),
+        "lpm install must refuse to silently overwrite committed runtime checksums with conflicting local sidecar"
+    );
+    let lock_after = project.read_file("lpm.lock");
+    assert!(
+        lock_after.contains(&locked_sha),
+        "lpm.lock committed checksum must remain unchanged after rejected install"
+    );
+}
+
+#[test]
+fn dev_engines_runtime_ignores_unrelated_broken_ancestor_lockfile() {
+    let outer = tempfile::tempdir().unwrap();
+    std::fs::write(outer.path().join("lpm.lock"), "<<< not valid toml >>>\n").unwrap();
+    let child_dir = outer.path().join("standalone-app");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    std::fs::write(
+        child_dir.join("package.json"),
+        r#"{
+            "name": "standalone-app",
+            "version": "1.0.0",
+            "scripts": { "check": "echo ok-child" }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(child_dir.join(".nvmrc"), "22\n").unwrap();
+
+    let harness = TempProject::empty(r#"{"name":"harness","version":"1.0.0"}"#);
+    let out = lpm(&harness)
+        .current_dir(&child_dir)
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run check in child");
+    assert!(
+        out.status.success(),
+        "unrelated broken ancestor lpm.lock must not break standalone lpm run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
