@@ -43,6 +43,7 @@ members = [
     "crates/lpm-broker-protocol",
     "crates/lpm-broker-client",
     "crates/lpm-pg-broker",
+    "crates/lpm-http-broker",
     "crates/lpm-global",
     "crates/lpm-audit-corpus",
     "crates/lpm-triage-advisor",
@@ -105,6 +106,7 @@ lpm-env-companion = { path = "crates/lpm-env-companion" }
 lpm-broker-protocol = { path = "crates/lpm-broker-protocol" }
 lpm-broker-client = { path = "crates/lpm-broker-client" }
 lpm-pg-broker = { path = "crates/lpm-pg-broker" }
+lpm-http-broker = { path = "crates/lpm-http-broker" }
 lpm-global = { path = "crates/lpm-global" }
 
 # Async runtime

@@ -1,0 +1,63 @@
+[package]
+name = "lpm-http-broker"
+description = "Level-3 HTTPS API key credential broker: shared CONNECT proxy, two-level name-constrained P-256 session CA, ClientHello passthrough, 18-preset catalog, placement-bound substitution, prefiltered response scrubbing, and bounded decoders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aho-corasick = "1"
+aws-lc-rs = "1"
+base64 = { workspace = true }
+brotli-decompressor = "6"
+bytes = "1"
+flate2 = { workspace = true }
+futures-util = "0.3"
+h2 = "0.4"
+hex = { workspace = true }
+http = { workspace = true }
+http-body = "1"
+http-body-util = "0.1"
+httparse = "1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server", "tokio"] }
+lpm-broker-protocol = { workspace = true }
+lpm-env-companion = { workspace = true }
+parking_lot = { workspace = true }
+percent-encoding = "2"
+rand = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = "0.6"
+subtle = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = "0.26"
+tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
+tracing = { workspace = true }
+tungstenite = { version = "0.30", default-features = false }
+url = "2"
+webpki-root-certs = { workspace = true }
+x509-parser = "0.18"
+zeroize = "1"
+zstd-safe = "8"
+
+[features]
+default = []
+test-hooks = []
+
+[dev-dependencies]
+brotli = "9"
+lpm-http-broker = { path = ".", features = ["test-hooks"] }
+proptest = { workspace = true }
+zstd = { workspace = true }
+
+[lints]
+workspace = true
