@@ -1,7 +1,7 @@
 //! Phone reachability planning and compact 1-bit BMP QR rendering for Sessions.
 
 use crate::model::{LanAccess, SessionState, SessionView};
-use crate::open::{canonical, may_take};
+use crate::open::canonical;
 use lpm_common::{LocalScheme, LpmRoot};
 use lpm_network::qr::QrMatrix;
 use lpm_network::{InterfaceType, NetworkAddress};
@@ -92,6 +92,24 @@ pub struct PhonePlan {
     pub network_hint_command: Option<String>,
 }
 
+/// Why phone-target resolution failed, distinguishing definitive session
+/// invalidation from transient listener-table or timeout errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneResolveError {
+    /// The session disappeared, changed generation, duplicated, or stopped listening.
+    Invalidated(String),
+    /// A transient error (such as an unreadable listener table or stale clock).
+    Transient(String),
+}
+
+impl PhoneResolveError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Invalidated(msg) | Self::Transient(msg) => msg.as_str(),
+        }
+    }
+}
+
 /// Re-verifies the exact session (`id` + `generation`) in a single observation
 /// pass and computes its phone-reachable destinations without opening any new
 /// network listener.
@@ -100,44 +118,54 @@ pub fn resolve_phone_plan(
     id: &DevSessionId,
     generation: u64,
     display_title: Option<String>,
-) -> Result<PhonePlan, String> {
+) -> Result<PhonePlan, PhoneResolveError> {
     let observation = lpm_runner::dev_session::observe_sessions_with_id(root, id.as_str())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| PhoneResolveError::Transient(error.to_string()))?;
     let mut matches = observation.sessions().iter().filter(|observed| {
         observed
             .launch()
             .is_some_and(|launch| &launch.session_id == id)
     });
-    let observed = matches
-        .next()
-        .ok_or_else(|| format!("no running session has the ID `{}`", &id.as_str()[..8]))?;
+    let observed = matches.next().ok_or_else(|| {
+        PhoneResolveError::Invalidated(format!(
+            "no running session has the ID `{}`",
+            &id.as_str()[..8]
+        ))
+    })?;
     if matches.next().is_some() {
-        return Err(format!(
+        return Err(PhoneResolveError::Invalidated(format!(
             "more than one session record carries the ID `{}`, so no QR code was shown",
             &id.as_str()[..8]
+        )));
+    }
+    let launch = observed.launch().ok_or_else(|| {
+        PhoneResolveError::Invalidated("the session record has no launch metadata".to_string())
+    })?;
+    if launch.generation != generation {
+        return Err(PhoneResolveError::Invalidated(
+            "the session changed since it was listed; refresh and try again".to_string(),
         ));
     }
-    let launch = observed
-        .launch()
-        .ok_or_else(|| "the session record has no launch metadata".to_string())?;
-    if launch.generation != generation {
-        return Err("the session changed since it was listed; refresh and try again".to_string());
-    }
     if observed.state() != DevSessionState::Active || !observed.preview_listening() {
-        return Err("the session's server is not listening right now".to_string());
+        return Err(PhoneResolveError::Invalidated(
+            "the session's server is not listening right now".to_string(),
+        ));
     }
 
     let snapshot = crate::model::snapshot_from_observation(&observation);
-    let session =
-        crate::open::find_exact(&snapshot, id, generation).map_err(|error| error.to_string())?;
+    let session = crate::open::find_exact(&snapshot, id, generation)
+        .map_err(|error| PhoneResolveError::Invalidated(error.to_string()))?;
     if session.state != SessionState::Ready || session.preview.as_ref().is_none_or(|p| !p.listening)
     {
-        return Err("the session's server is not listening right now".to_string());
+        return Err(PhoneResolveError::Invalidated(
+            "the session's server is not listening right now".to_string(),
+        ));
     }
 
     let mut owned_targets = Vec::new();
     let mut addresses = Vec::new();
     let mut vpn_warning = None;
+    let mut listener_table_unreadable = false;
 
     if let Some(lan) = session.lan {
         let raw_addresses = lpm_network::interfaces::get_network_addresses().unwrap_or_default();
@@ -151,12 +179,6 @@ pub fn resolve_phone_plan(
         vpn_warning = lpm_network::vpn::detect_vpn(&addresses).map(|vpn_info| {
             format!("VPN active ({vpn_info}) — your phone may not reach local Wi-Fi addresses.")
         });
-
-        let first_v4_lan: Option<Ipv4Addr> = addresses
-            .iter()
-            .filter(|addr| !addr.is_ipv6 && addr.interface_type != InterfaceType::Vpn)
-            .find_map(|addr| addr.ip.parse::<Ipv4Addr>().ok())
-            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
 
         let owners: Vec<u32> = std::iter::once(observed.session().lpm_pid)
             .chain(observed.session().owner_pid)
@@ -181,36 +203,43 @@ pub fn resolve_phone_plan(
         }
 
         for (scheme, port, lpm_managed_tls) in candidate_ports {
-            if let Some(ports) = lpm_runner::ports::list_listening_ports_on_port(
+            let Some(ports) = lpm_runner::ports::list_listening_ports_on_port(
                 port,
                 &owners,
                 LISTENER_TABLE_TIMEOUT,
-            ) {
-                let (mut target, owner_holds_ipv4) =
-                    classify_port_listeners(scheme, port, lpm_managed_tls, &owners, &ports);
-                // Only probe IPv4 dual-stack reachability on an actual LAN IPv4 address when the
-                // session owns `[::]`, does NOT already hold any IPv4 listener on `port` (which
-                // could answer a probe on its own), and no foreign listener may take that IPv4.
-                if !target.port_contested_all
-                    && !owner_holds_ipv4
-                    && target
-                        .owned_addresses
-                        .contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED))
-                    && !target
-                        .owned_addresses
-                        .contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-                    && let Some(lan_v4) = first_v4_lan
-                    && !is_contested_in_target(&target, IpAddr::V4(lan_v4))
-                {
-                    let probe = lpm_runner::ports::probe_connection(
-                        SocketAddr::new(IpAddr::V4(lan_v4), port),
-                        DUAL_STACK_PROBE_TIMEOUT,
-                    );
-                    target.dual_stack_v4 = probe == ConnectProbe::Accepted;
-                }
-                if !target.owned_addresses.is_empty() {
-                    owned_targets.push(target);
-                }
+            ) else {
+                listener_table_unreadable = true;
+                continue;
+            };
+            let (mut target, owner_holds_non_loopback_ipv4) =
+                classify_port_listeners(scheme, port, lpm_managed_tls, &owners, &ports);
+            if !target.port_contested_all
+                && !owner_holds_non_loopback_ipv4
+                && target
+                    .owned_addresses
+                    .contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+                && !target
+                    .owned_addresses
+                    .contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                && let Some(lan_v4) = addresses
+                    .iter()
+                    .filter(|addr| !addr.is_ipv6 && addr.interface_type != InterfaceType::Vpn)
+                    .filter_map(|addr| addr.ip.parse::<Ipv4Addr>().ok())
+                    .find(|ip| {
+                        !ip.is_loopback()
+                            && !ip.is_unspecified()
+                            && !is_contested_in_target(&target, IpAddr::V4(*ip))
+                            && !target.owned_addresses.contains(&IpAddr::V4(*ip))
+                    })
+            {
+                let probe = lpm_runner::ports::probe_connection(
+                    SocketAddr::new(IpAddr::V4(lan_v4), port),
+                    DUAL_STACK_PROBE_TIMEOUT,
+                );
+                target.dual_stack_v4 = probe == ConnectProbe::Accepted;
+            }
+            if !target.owned_addresses.is_empty() {
+                owned_targets.push(target);
             }
         }
     }
@@ -224,6 +253,18 @@ pub fn resolve_phone_plan(
         &addresses,
         Vec::new(),
     );
+
+    if listener_table_unreadable && plan.destinations.is_empty() {
+        return Err(PhoneResolveError::Transient(
+            "Could not verify local network listeners right now. Try again.".to_string(),
+        ));
+    }
+    if listener_table_unreadable {
+        plan.warnings.push(
+            "Some local network listeners could not be verified, so Wi-Fi addresses may be missing."
+                .to_string(),
+        );
+    }
 
     let has_lan = plan
         .destinations
@@ -257,7 +298,7 @@ fn classify_port_listeners(
     let mut owned_addresses = Vec::new();
     let mut contested_addresses = Vec::new();
     let mut port_contested_all = false;
-    let mut owner_holds_ipv4 = false;
+    let mut owner_holds_non_loopback_ipv4 = false;
 
     for listener in ports {
         if listener.port != port {
@@ -266,11 +307,13 @@ fn classify_port_listeners(
         let is_owner = listener.pid.is_some_and(|pid| owners.contains(&pid));
         match listener_ip(listener) {
             Some(ip) if is_owner => {
-                if ip.is_ipv4() {
-                    owner_holds_ipv4 = true;
-                }
-                if !ip.is_loopback() && !owned_addresses.contains(&ip) {
-                    owned_addresses.push(ip);
+                if !ip.is_loopback() {
+                    if ip.is_ipv4() {
+                        owner_holds_non_loopback_ipv4 = true;
+                    }
+                    if !owned_addresses.contains(&ip) {
+                        owned_addresses.push(ip);
+                    }
                 }
             }
             Some(ip) => {
@@ -279,8 +322,9 @@ fn classify_port_listeners(
                 }
             }
             None => {
-                // Fail closed if a non-owner listener's address cannot be parsed or attributed.
-                if !is_owner && may_take(listener, IpAddr::V4(Ipv4Addr::UNSPECIFIED)) {
+                if is_owner {
+                    owner_holds_non_loopback_ipv4 = true;
+                } else {
                     port_contested_all = true;
                 }
             }
@@ -297,7 +341,7 @@ fn classify_port_listeners(
             port_contested_all,
             contested_addresses,
         },
-        owner_holds_ipv4,
+        owner_holds_non_loopback_ipv4,
     )
 }
 
@@ -450,7 +494,12 @@ pub fn plan_phone_targets(
                 ..
             } = &dest.access
         {
-            dest.label = format!("{interface_type} ({interface_name} · {ip}:{port})");
+            let host_port = if ip.contains(':') {
+                format!("[{ip}]:{port}")
+            } else {
+                format!("{ip}:{port}")
+            };
+            dest.label = format!("{interface_type} ({interface_name} · {host_port})");
         }
     }
 
@@ -494,7 +543,8 @@ pub fn plan_phone_targets(
         }
     }
 
-    let loopback_only = destinations.is_empty() && session.lan.is_none();
+    let loopback_only =
+        destinations.is_empty() && session.lan.is_none() && session.tunnel.is_none();
     let network_hint_command = loopback_only.then(|| "lpm dev --network".to_string());
 
     let has_lan = destinations
@@ -826,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_holding_loopback_ipv4_sets_owner_holds_ipv4_to_prevent_false_dual_stack_probe() {
+    fn owner_holding_loopback_ipv4_still_allows_lan_dual_stack_probe_while_unattributed_blocks() {
         let ports = vec![
             test_listener(3000, Some(42), None, Some(ListeningAddressFamily::Ipv6)),
             test_listener(
@@ -836,13 +886,34 @@ mod tests {
                 Some(ListeningAddressFamily::Ipv4),
             ),
         ];
-        let (target, owner_v4) =
+        let (target, owner_non_loopback_v4) =
             classify_port_listeners(LocalScheme::Http, 3000, false, &[42], &ports);
-        assert!(owner_v4);
+        assert!(!owner_non_loopback_v4);
         assert_eq!(
             target.owned_addresses,
             vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)]
         );
+
+        let with_unattributed = vec![
+            test_listener(3000, Some(42), None, Some(ListeningAddressFamily::Ipv6)),
+            test_listener(3000, Some(42), None, None),
+        ];
+        let (_, owner_unattributed) =
+            classify_port_listeners(LocalScheme::Http, 3000, false, &[42], &with_unattributed);
+        assert!(owner_unattributed);
+    }
+
+    #[test]
+    fn unreadable_public_tunnel_is_not_classified_as_loopback_only() {
+        let mut session = base_session();
+        session.tunnel = Some(Tunnel {
+            domain: None,
+            access: TunnelAccess::Public,
+        });
+        let plan = plan_phone_targets(&session, sample_id(), 1, None, &[], &[], Vec::new());
+        assert!(!plan.loopback_only);
+        assert!(plan.destinations.is_empty());
+        assert!(plan.network_hint_command.is_none());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::model::{
     CacheBadge, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms, snapshot_and_prune,
 };
 use crate::qr::{
-    HTTPS_TRUST_DOCS_URL, HttpsTrustHint, PhoneAccess, PhonePlan, encode_qr_bmp,
+    HTTPS_TRUST_DOCS_URL, HttpsTrustHint, PhoneAccess, PhonePlan, PhoneResolveError, encode_qr_bmp,
     recommended_qr_module_px, resolve_phone_plan,
 };
 use lpm_common::LpmRoot;
@@ -162,7 +162,7 @@ enum MainMessage {
     Resolved(Result<String, String>, UrlUse, CheckedAt),
     /// Verified phone-reachable destinations, tagged with its presentation
     /// request ID so stale replies after closing or switching are discarded.
-    PhoneResolved(Result<PhonePlan, String>, CheckedAt, u64, bool),
+    PhoneResolved(Result<PhonePlan, PhoneResolveError>, CheckedAt, u64, bool),
     FolderChecked(Result<PathBuf, String>),
     /// Acknowledge through the sender, then show the popover.
     Reveal(Ticket, Option<std::time::Duration>),
@@ -885,7 +885,28 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             mut request_id,
                             mut is_refresh,
                         } => {
-                            // Coalesce queued phone-resolve requests so only the latest runs.
+                            // Coalesce queued phone-resolve requests across both `pending`
+                            // and `receiver` so only the latest request executes.
+                            let mut kept = std::collections::VecDeque::with_capacity(pending.len());
+                            while let Some(queued) = pending.pop_front() {
+                                match queued {
+                                    WorkerRequest::ResolvePhone {
+                                        id: next_id,
+                                        generation: next_gen,
+                                        title: next_title,
+                                        request_id: next_req,
+                                        is_refresh: next_refresh,
+                                    } => {
+                                        id = next_id;
+                                        generation = next_gen;
+                                        title = next_title;
+                                        request_id = next_req;
+                                        is_refresh = next_refresh;
+                                    }
+                                    other => kept.push_back(other),
+                                }
+                            }
+                            pending = kept;
                             while let Ok(next) = receiver.try_recv() {
                                 match next {
                                     WorkerRequest::ResolvePhone {
@@ -1245,7 +1266,9 @@ impl Controller {
                 }
                 let elapsed = checked.elapsed_since_start(continuous_clock());
                 let fresh = if elapsed > RESOLUTION_FRESH_FOR && result.is_ok() {
-                    Err("The session was checked too long ago. Try again.".to_string())
+                    Err(PhoneResolveError::Transient(
+                        "The session was checked too long ago. Try again.".to_string(),
+                    ))
                 } else {
                     result
                 };
@@ -1281,10 +1304,10 @@ impl Controller {
                         }
                     }
                     Err(error) => {
-                        // On a background refresh, keep an active QR view visible if a
-                        // transient scan or timeout occurred; snapshot validation handles
-                        // real session loss or generation changes.
-                        if is_refresh {
+                        // On a background refresh, keep an active QR view visible only on
+                        // transient errors (stale clock / unreadable listener table);
+                        // definitive session invalidation always closes the view immediately.
+                        if is_refresh && matches!(error, PhoneResolveError::Transient(_)) {
                             return;
                         }
                         let mut state = self.ivars().state.borrow_mut();
@@ -1293,7 +1316,7 @@ impl Controller {
                         }
                         state.phone = None;
                         state.saved_scroll_origin = None;
-                        state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
+                        state.notice = Some(lpm_common::sanitize_server_text(error.message(), 200));
                         drop(state);
                         self.request_refresh();
                         self.render();
@@ -1911,9 +1934,10 @@ impl ViewBuilder<'_> {
         }
 
         if phone.plan.destinations.len() > 1 {
-            // Pack pills by measured intrinsic width against LINE_WIDTH so wide IPv6
-            // labels get their own row instead of colliding or truncating.
+            // Pack pills by measured intrinsic width against `LINE_WIDTH - PILL_GAP`
+            // (reserving the trailing spacer's gap) and cap any single pill to `row_budget`.
             const PILL_GAP: CGFloat = 6.0;
+            let row_budget = LINE_WIDTH - PILL_GAP;
             let mut current_row: Vec<Retained<NSView>> = Vec::new();
             let mut current_width: CGFloat = 0.0;
             for (idx, dest) in phone.plan.destinations.iter().enumerate() {
@@ -1929,13 +1953,19 @@ impl ViewBuilder<'_> {
                     format!("{}, {}", dest.label, dest.url)
                 };
                 let pill = self.pill(&text, &description, RowAction::SelectPhoneDestination(idx));
-                let pill_width = pill.intrinsicContentSize().width;
+                let measured_width = pill.intrinsicContentSize().width;
+                let pill_width = measured_width.min(row_budget);
+                if measured_width > row_budget {
+                    pill.widthAnchor()
+                        .constraintLessThanOrEqualToConstant(row_budget)
+                        .setActive(true);
+                }
                 let needed = if current_row.is_empty() {
                     pill_width
                 } else {
                     current_width + PILL_GAP + pill_width
                 };
-                if !current_row.is_empty() && needed > LINE_WIDTH {
+                if !current_row.is_empty() && needed > row_budget {
                     current_row.push(spacer(mtm));
                     let refs: Vec<&NSView> = current_row.iter().map(|v| &**v).collect();
                     container.addArrangedSubview(&full_width(horizontal(mtm, PILL_GAP, &refs)));

@@ -999,7 +999,11 @@ fn tunnel_view(tunnel: &lpm_runner::dev_session::TunnelExposure) -> Tunnel {
 }
 
 fn hostname(raw: &str) -> Option<String> {
-    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let trimmed = raw.trim();
+    let host = trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
     is_hostname(&host).then_some(host)
 }
 

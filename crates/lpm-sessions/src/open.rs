@@ -409,7 +409,7 @@ fn surely_takes(listener: &lpm_runner::ports::ListeningPort, address: IpAddr) ->
 
 /// Whether `listener` could accept connections to `address`: anything the
 /// table doesn't describe precisely could.
-pub(crate) fn may_take(listener: &lpm_runner::ports::ListeningPort, address: IpAddr) -> bool {
+fn may_take(listener: &lpm_runner::ports::ListeningPort, address: IpAddr) -> bool {
     use lpm_runner::ports::ListeningAddressFamily;
 
     match listener.address.as_deref() {

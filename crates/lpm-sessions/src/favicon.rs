@@ -588,17 +588,27 @@ mod tests {
             .load_at(temp.path(), t0 + FOUND_RECHECK_TTL + Duration::from_secs(1))
             .unwrap();
         assert_eq!(&*upgraded, &png[..]);
+    }
 
-        // Unchanged highest-priority icon after TTL keeps the exact same Arc pointer.
-        let kept = cache
-            .load_at(
-                temp.path(),
-                t0 + FOUND_RECHECK_TTL * 2 + Duration::from_secs(2),
-            )
+    #[test]
+    fn unchanged_favicon_preserves_cached_arc_pointer_across_ttl_recheck() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let png = make_png(64, 64);
+        std::fs::write(app.join("icon.png"), &png).unwrap();
+
+        let mut cache = FaviconCache::default();
+        let t0 = Instant::now();
+        let first = cache.load_at(temp.path(), t0).unwrap();
+        let rechecked = cache
+            .load_at(temp.path(), t0 + FOUND_RECHECK_TTL + Duration::from_secs(1))
             .unwrap();
-        assert!(Arc::ptr_eq(&upgraded, &kept));
+        assert!(Arc::ptr_eq(&first, &rechecked));
+    }
 
-        // ICO DIB with BI_JPEG (compression=4) must be rejected.
+    #[test]
+    fn ico_dib_with_compressed_jpeg_or_png_header_is_rejected() {
         let mut jpeg_ico = make_ico_with_dib(32, 32, 32, 64);
         jpeg_ico[22 + 16..22 + 20].copy_from_slice(&4u32.to_le_bytes());
         assert!(!is_supported_raster_image(&jpeg_ico));
