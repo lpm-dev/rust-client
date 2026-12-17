@@ -424,6 +424,7 @@ struct ViewState {
     crons: Option<CronTabSnapshot>,
     crons_error: Option<String>,
     crons_loading: bool,
+    crons_show_loading: bool,
     crons_stale: bool,
     cron_busy_ids: HashSet<String>,
     cron_log: Option<CronLogViewState>,
@@ -1541,7 +1542,7 @@ impl Controller {
             NSApplication::sharedApplication(mtm).terminate(None);
             return;
         };
-        match menu_icon().or_else(|| symbol("square.stack.3d.up", "LPM Sessions")) {
+        match menu_icon().or_else(|| icon_image("monitor", 16.0, "LPM Sessions")) {
             Some(image) => {
                 image.setTemplate(true);
                 button.setImage(Some(&image));
@@ -1597,13 +1598,13 @@ impl Controller {
         }
     }
 
-    fn refresh_active_tab(&self, force_profile: bool) {
+    fn refresh_active_tab(&self, manual: bool) {
         let tab = self.ivars().state.borrow().active_tab;
         match tab {
             ActiveTab::Sessions => self.request_refresh(),
-            ActiveTab::Crons => self.request_refresh_crons(),
+            ActiveTab::Crons => self.request_refresh_crons(manual),
             ActiveTab::Profile => {
-                self.request_refresh_profile(force_profile);
+                self.request_refresh_profile(manual);
                 let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
             }
         }
@@ -1746,16 +1747,20 @@ impl Controller {
         }
     }
 
-    fn request_refresh_crons(&self) {
-        let should_start = {
+    fn request_refresh_crons(&self, show_loading: bool) {
+        let (should_start, visible_loading) = {
             let mut state = self.ivars().state.borrow_mut();
+            let visible = show_loading || state.crons.is_none();
+            if visible {
+                state.crons_show_loading = true;
+            }
             if state.crons_loading {
                 state.crons_stale = true;
-                false
+                (false, visible)
             } else {
                 state.crons_loading = true;
                 state.crons_stale = false;
-                true
+                (true, visible)
             }
         };
         if should_start
@@ -1767,12 +1772,15 @@ impl Controller {
         {
             let mut state = self.ivars().state.borrow_mut();
             state.crons_loading = false;
+            state.crons_show_loading = false;
             state.crons_error = Some("The background scan stopped.".to_string());
             drop(state);
             self.render();
             return;
         }
-        self.update_summary();
+        if visible_loading {
+            self.update_summary();
+        }
     }
 
     fn crons_changed(&self) {
@@ -1782,7 +1790,7 @@ impl Controller {
             state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Crons
         };
         if refresh_now {
-            self.request_refresh_crons();
+            self.request_refresh_crons(false);
         }
     }
 
@@ -2146,6 +2154,7 @@ impl Controller {
                         .refresh
                         .finished(Err("The background scan stopped.".to_string()));
                     state.crons_loading = false;
+                    state.crons_show_loading = false;
                     state.crons_error = Some("The background scan stopped.".to_string());
                     state.cron_busy_ids.clear();
                 }
@@ -2223,6 +2232,7 @@ impl Controller {
                 let (update_changed, should_render, rescan) = {
                     let mut state = self.ivars().state.borrow_mut();
                     state.crons_loading = false;
+                    state.crons_show_loading = false;
                     let mut update_changed = false;
                     let mut changed = false;
                     match result {
@@ -2280,7 +2290,7 @@ impl Controller {
                     }
                 }
                 if rescan {
-                    self.request_refresh_crons();
+                    self.request_refresh_crons(false);
                 }
             }
             MainMessage::CronActionFinished { job_id, result } => {
@@ -2302,7 +2312,7 @@ impl Controller {
                     self.render();
                 }
                 if should_refresh {
-                    self.request_refresh_crons();
+                    self.request_refresh_crons(false);
                 }
             }
             MainMessage::CronLogLoaded { request_id, result } => {
@@ -3618,7 +3628,7 @@ impl ViewBuilder<'_> {
 
     fn update_arrow_button(&mut self, tooltip: &str, accessibility: &str) -> Retained<NSButton> {
         let tag = self.register(RowAction::RunSelfUpdate);
-        let button = match symbol("arrow.up", accessibility) {
+        let button = match icon_image("arrow-up", 11.0, accessibility) {
             // SAFETY: the target implements rowAction: and outlives the button.
             Some(image) => unsafe {
                 NSButton::buttonWithImage_target_action(
@@ -3652,9 +3662,9 @@ impl ViewBuilder<'_> {
     fn segmented_tabs(&mut self, active: ActiveTab) -> Retained<NSView> {
         let mtm = self.mtm;
         let entries = [
-            (ActiveTab::Sessions, "Sessions", "desktopcomputer"),
+            (ActiveTab::Sessions, "Sessions", "monitor"),
             (ActiveTab::Crons, "Crons", "clock"),
-            (ActiveTab::Profile, "Profile", "person"),
+            (ActiveTab::Profile, "Profile", "user"),
         ];
         let mut items: Vec<Retained<NSView>> = Vec::with_capacity(entries.len());
         for (tab, title, sym) in entries {
@@ -3677,8 +3687,7 @@ impl ViewBuilder<'_> {
                 NSFont::systemFontOfSize(12.0)
             };
             button.setFont(Some(&tab_font));
-            if let Some(image) = symbol(sym, title) {
-                image.setTemplate(true);
+            if let Some(image) = icon_image(sym, 13.0, title) {
                 button.setImage(Some(&image));
                 button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -3845,8 +3854,7 @@ impl ViewBuilder<'_> {
             },
             None,
         );
-        if let Some(play) = symbol("play.fill", "Run now") {
-            play.setTemplate(true);
+        if let Some(play) = icon_image("play", 10.0, "Run now") {
             run_now.setImage(Some(&play));
             run_now.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
         }
@@ -3909,7 +3917,7 @@ impl ViewBuilder<'_> {
             return Some(static_cron_badge(
                 mtm,
                 "Running…",
-                Some("arrow.triangle.2.circlepath"),
+                Some("arrows-clockwise"),
                 NSColor::systemBlueColor(),
                 NSColor::quaternaryLabelColor(),
             ));
@@ -3918,7 +3926,7 @@ impl ViewBuilder<'_> {
             return Some(static_cron_badge(
                 mtm,
                 "Paused",
-                Some("pause.fill"),
+                Some("pause"),
                 NSColor::secondaryLabelColor(),
                 NSColor::quaternaryLabelColor(),
             ));
@@ -3927,7 +3935,7 @@ impl ViewBuilder<'_> {
             return Some(static_cron_badge(
                 mtm,
                 "Project missing",
-                Some("exclamationmark.triangle.fill"),
+                Some("warning"),
                 NSColor::systemOrangeColor(),
                 NSColor::quaternaryLabelColor(),
             ));
@@ -3966,7 +3974,7 @@ impl ViewBuilder<'_> {
             return Some(static_cron_badge(
                 mtm,
                 "Stalled",
-                Some("exclamationmark.circle"),
+                Some("warning-circle"),
                 NSColor::systemOrangeColor(),
                 NSColor::quaternaryLabelColor(),
             ));
@@ -4368,10 +4376,16 @@ impl ViewBuilder<'_> {
         // 4. Local store row + optional inline Manage review card
         body.addArrangedSubview(&separator(mtm, width));
         let mut store_left: Vec<Retained<NSView>> = Vec::with_capacity(3);
-        if let Some(drive) = symbol("externaldrive", "Local store") {
-            drive.setTemplate(true);
+        if let Some(drive) = icon_image("hard-drives", 14.0, "Local store") {
             let iv = NSImageView::imageViewWithImage(&drive, mtm);
             iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
             holds(&iv);
             store_left.push(as_view(&iv));
         }
@@ -4524,22 +4538,15 @@ impl ViewBuilder<'_> {
     ) -> Retained<NSStackView> {
         let mtm = self.mtm;
         let (sym_name, sym_color, status_tone) = match conn.severity {
-            ConnectionSeverity::Ok => (
-                "checkmark.circle",
-                NSColor::systemGreenColor(),
-                Tone::Secondary,
-            ),
-            ConnectionSeverity::Warning => (
-                "exclamationmark.triangle",
-                NSColor::systemOrangeColor(),
-                Tone::Warning,
-            ),
-            ConnectionSeverity::Error => ("xmark.circle", NSColor::systemRedColor(), Tone::Warning),
+            ConnectionSeverity::Ok => {
+                ("check-circle", NSColor::systemGreenColor(), Tone::Secondary)
+            }
+            ConnectionSeverity::Warning => ("warning", NSColor::systemOrangeColor(), Tone::Warning),
+            ConnectionSeverity::Error => ("x-circle", NSColor::systemRedColor(), Tone::Warning),
         };
 
         let mut views: Vec<Retained<NSView>> = Vec::with_capacity(5);
-        if let Some(img) = symbol(sym_name, &conn.name) {
-            img.setTemplate(true);
+        if let Some(img) = icon_image(sym_name, 14.0, &conn.name) {
             let iv = NSImageView::imageViewWithImage(&img, mtm);
             iv.setContentTintColor(Some(&sym_color));
             iv.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -4645,9 +4652,23 @@ impl ViewBuilder<'_> {
         gives_way(&name, NAME_GIVES_WAY);
         let mut first: Vec<Retained<NSView>> = vec![as_view(&name)];
         if let Some(branch) = &session.project.branch {
-            let branch = label(mtm, &format!("⎇ {}", branch.display()), Tone::Secondary);
-            gives_way(&branch, BRANCH_GIVES_WAY);
-            first.push(as_view(&branch));
+            let branch_text = label(mtm, &branch.display(), Tone::Secondary);
+            gives_way(&branch_text, BRANCH_GIVES_WAY);
+            if let Some(branch_icon) = icon_image("git-branch", 12.0, "Git branch") {
+                let iv = NSImageView::imageViewWithImage(&branch_icon, mtm);
+                iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+                iv.widthAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                iv.heightAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                holds(&iv);
+                first.push(as_view(&horizontal(mtm, 3.0, &[&iv, &branch_text])));
+            } else {
+                first.push(as_view(&branch_text));
+            }
         }
         if let Some(folder) = session.shown_folder() {
             let folder = label(mtm, &format!("({folder})"), Tone::Secondary);
@@ -4656,10 +4677,12 @@ impl ViewBuilder<'_> {
         }
         let disclosure = self.icon_button(
             if expanded {
-                "chevron.down"
+                "caret-down"
             } else {
-                "chevron.right"
+                "caret-right"
             },
+            11.0,
+            16.0,
             &format!(
                 "{} details for {}",
                 if expanded { "Hide" } else { "Show" },
@@ -4682,7 +4705,9 @@ impl ViewBuilder<'_> {
             && let (Some(id), Some(generation)) = (session.id.clone(), session.generation)
         {
             let open = self.icon_button(
-                "arrow.up.forward.square",
+                "arrow-square-out",
+                15.0,
+                22.0,
                 &format!("Open the preview of {title}"),
                 RowAction::Resolve {
                     id: id.clone(),
@@ -4691,7 +4716,9 @@ impl ViewBuilder<'_> {
                 },
             );
             let qr = self.icon_button(
-                "qrcode",
+                "qr-code",
+                15.0,
+                22.0,
                 &format!("Test {title} on phone"),
                 RowAction::OpenPhone {
                     id: id.clone(),
@@ -4700,7 +4727,9 @@ impl ViewBuilder<'_> {
                 },
             );
             let copy = self.icon_button(
-                "doc.on.doc",
+                "copy",
+                15.0,
+                22.0,
                 &format!("Copy the preview URL of {title}"),
                 RowAction::Resolve {
                     id,
@@ -4713,7 +4742,9 @@ impl ViewBuilder<'_> {
             first.push(as_view(&copy));
         }
         let reveal = self.icon_button(
-            "folder",
+            "folder-simple",
+            15.0,
+            22.0,
             &format!("Show the checkout folder of {title}"),
             RowAction::RevealFolder(session.project_dir.clone()),
         );
@@ -4724,7 +4755,7 @@ impl ViewBuilder<'_> {
             let (text, symbol_name, description, accent) = match &managed_tunnel.phase {
                 ManagedTunnelPhase::Starting => (
                     "Connecting…",
-                    "arrow.triangle.2.circlepath",
+                    "arrows-clockwise",
                     "Opening tunnel for this session".to_string(),
                     false,
                 ),
@@ -4733,7 +4764,7 @@ impl ViewBuilder<'_> {
                     if managed_tunnel.protected {
                         (
                             "Protected",
-                            "lock.fill",
+                            "lock-simple",
                             format!("Protected tunnel at {dom}. Click to show tunnel controls."),
                             true,
                         )
@@ -4748,14 +4779,13 @@ impl ViewBuilder<'_> {
                 }
                 ManagedTunnelPhase::Failed(_) => (
                     "Tunnel…",
-                    "link",
+                    "link-simple",
                     format!("Tunnel failed for {title}. Click to view details."),
                     false,
                 ),
             };
             let pill = self.pill(text, &description, RowAction::ToggleTunnelCard(sid));
-            if let Some(image) = symbol(symbol_name, text) {
-                image.setTemplate(true);
+            if let Some(image) = icon_image(symbol_name, 12.0, text) {
                 pill.setImage(Some(&image));
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -4768,7 +4798,7 @@ impl ViewBuilder<'_> {
             let (text, symbol_name, description) = match tunnel.access {
                 TunnelAccess::Protected => (
                     "Protected",
-                    "lock.fill",
+                    "lock-simple",
                     format!("Tunnel at {domain} that needs its access token"),
                 ),
                 TunnelAccess::Public => (
@@ -4778,13 +4808,12 @@ impl ViewBuilder<'_> {
                 ),
                 TunnelAccess::Unknown => (
                     "Tunnel",
-                    "network",
+                    "globe",
                     format!("Tunnel at {domain}, with access this LPM version can't describe"),
                 ),
             };
             let pill = self.pill(text, &description, RowAction::ToggleDetails(key.clone()));
-            if let Some(image) = symbol(symbol_name, text) {
-                image.setTemplate(true);
+            if let Some(image) = icon_image(symbol_name, 12.0, text) {
                 pill.setImage(Some(&image));
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -4797,8 +4826,7 @@ impl ViewBuilder<'_> {
                 &format!("Start an LPM tunnel for {title}"),
                 RowAction::ToggleTunnelPrompt { id, generation },
             );
-            if let Some(image) = symbol("link", "Tunnel") {
-                image.setTemplate(true);
+            if let Some(image) = icon_image("link-simple", 12.0, "Tunnel") {
                 pill.setImage(Some(&image));
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -4859,16 +4887,12 @@ impl ViewBuilder<'_> {
         }
 
         if expanded {
-            let details = vertical(mtm, 3.0);
-            for line in detail_lines(session, observed_at_ms) {
-                details.addArrangedSubview(&wrapping_to(
-                    mtm,
-                    &line,
-                    Tone::Secondary,
-                    self.row_width,
-                ));
-            }
-            row.addArrangedSubview(&details);
+            row.addArrangedSubview(&session_detail_card(
+                mtm,
+                session,
+                observed_at_ms,
+                self.row_width,
+            ));
         }
         row
     }
@@ -5616,12 +5640,14 @@ impl ViewBuilder<'_> {
 
     fn icon_button(
         &mut self,
-        symbol_name: &str,
+        icon_name: &str,
+        icon_size: CGFloat,
+        button_size: CGFloat,
         description: &str,
         action: RowAction,
     ) -> Retained<NSButton> {
         let tag = self.register(action);
-        let button = match symbol(symbol_name, description) {
+        let button = match icon_image(icon_name, icon_size, description) {
             // SAFETY: the target implements rowAction: and outlives the button.
             Some(image) => unsafe {
                 NSButton::buttonWithImage_target_action(
@@ -5642,6 +5668,17 @@ impl ViewBuilder<'_> {
             },
         };
         button.setBordered(false);
+        button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        button.setTranslatesAutoresizingMaskIntoConstraints(false);
+        button
+            .widthAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
+        button
+            .heightAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
         button.setTag(tag);
         button.setToolTip(Some(&NSString::from_str(description)));
         button.setAccessibilityLabel(Some(&NSString::from_str(description)));
@@ -5727,6 +5764,289 @@ fn row_badges(session: &SessionView, shows_cache: bool) -> Vec<Badge> {
     badges
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailValueStyle {
+    Primary,
+    Secondary,
+    Monospace,
+    Ready,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionDetailRow {
+    label: &'static str,
+    value: String,
+    style: DetailValueStyle,
+    tooltip: Option<String>,
+}
+
+fn session_detail_rows(session: &SessionView, observed_at_ms: u64) -> Vec<SessionDetailRow> {
+    let now = now_ms();
+    let scanned = ago(now, observed_at_ms);
+    let mut rows = Vec::with_capacity(10);
+
+    let (status_text, status_style) = match (session.state, session.readiness, session.ready_at_ms)
+    {
+        (SessionState::Ready, Some(ReadinessEvidence::ReadinessCheck), Some(at)) => (
+            format!("Ready {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, Some(ReadinessEvidence::Listener), Some(at)) => (
+            format!("Listening since {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, _, Some(at)) => (
+            format!("Ready since {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, _, None) => (
+            format!("Ready · verified {scanned}"),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::NotListening, _, _) => (
+            format!("Not listening · process running, port closed ({scanned})"),
+            DetailValueStyle::Warning,
+        ),
+        (SessionState::Unverified, _, _) => (
+            format!("Unverified · listener table unreadable ({scanned})"),
+            DetailValueStyle::Warning,
+        ),
+    };
+    rows.push(SessionDetailRow {
+        label: "Status",
+        value: status_text,
+        style: status_style,
+        tooltip: None,
+    });
+
+    let folder = crate::label::sanitize_path_label(&session.project_dir);
+    rows.push(SessionDetailRow {
+        label: "Folder",
+        value: folder.clone(),
+        style: DetailValueStyle::Monospace,
+        tooltip: Some(folder),
+    });
+
+    if session.state == SessionState::Ready
+        && let Some(preview) = session.preview.as_ref()
+        && preview.listening
+        && session.display_address() != preview.url
+    {
+        rows.push(SessionDetailRow {
+            label: "Preview",
+            value: preview.url.clone(),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if !session.proxy_hosts.is_empty() {
+        rows.push(SessionDetailRow {
+            label: "Routes",
+            value: session.proxy_hosts.join(", "),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if let Some(service) = &session.service {
+        rows.push(SessionDetailRow {
+            label: "Service",
+            value: service.clone(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(script) = &session.script {
+        rows.push(SessionDetailRow {
+            label: "Script",
+            value: script.clone(),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if let Some(environment) = &session.environment {
+        rows.push(SessionDetailRow {
+            label: "Env",
+            value: environment.clone(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(started) = session.started_at_ms {
+        rows.push(SessionDetailRow {
+            label: "Started",
+            value: ago(now, started),
+            style: DetailValueStyle::Secondary,
+            tooltip: None,
+        });
+    }
+    match session.lan {
+        Some(LanAccess::Lpm { scheme, port }) => rows.push(SessionDetailRow {
+            label: "Network",
+            value: format!("LAN via LPM ({scheme} :{port})"),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        }),
+        Some(LanAccess::Server) => rows.push(SessionDetailRow {
+            label: "Network",
+            value: "LAN (server listening on network)".to_string(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        }),
+        None => {}
+    }
+    if let Some(tunnel) = &session.tunnel {
+        let address = tunnel.domain.as_ref().map_or_else(
+            || "unreadable domain".to_string(),
+            |domain| format!("https://{domain}"),
+        );
+        let value = match tunnel.access {
+            TunnelAccess::Protected => format!("Protected · {address}"),
+            TunnelAccess::Public => format!("Public · {address}"),
+            TunnelAccess::Unknown => format!("Tunnel · {address}"),
+        };
+        rows.push(SessionDetailRow {
+            label: "Internet",
+            value,
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(cache) = &session.cache {
+        let mut text = cache.explanation();
+        if let Some(checked) = cache_checked(cache) {
+            text.push_str(&format!(" ({})", ago(now, checked)));
+        }
+        rows.push(SessionDetailRow {
+            label: "Cache",
+            value: text,
+            style: if cache.needs_attention() {
+                DetailValueStyle::Warning
+            } else {
+                DetailValueStyle::Secondary
+            },
+            tooltip: None,
+        });
+    }
+    if let Some(id) = session.short_id() {
+        rows.push(SessionDetailRow {
+            label: "Session",
+            value: format!("{id} · gen {}", session.generation.unwrap_or_default()),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    rows
+}
+
+fn session_detail_card(
+    mtm: MainThreadMarker,
+    session: &SessionView,
+    observed_at_ms: u64,
+    width: CGFloat,
+) -> Retained<NSView> {
+    const KEY_WIDTH: CGFloat = 68.0;
+    const COL_GAP: CGFloat = 10.0;
+    let inner_width = (width - 26.0).max(200.0);
+    let value_width = (inner_width - KEY_WIDTH - COL_GAP).max(120.0);
+
+    let table = vertical(mtm, 5.0);
+    let entries = session_detail_rows(session, observed_at_ms);
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 && entry.label == "Session" {
+            table.addArrangedSubview(&separator(mtm, inner_width));
+        }
+
+        let key = NSTextField::labelWithString(&NSString::from_str(entry.label), mtm);
+        key.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        key.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        key.setTranslatesAutoresizingMaskIntoConstraints(false);
+        key.widthAnchor()
+            .constraintEqualToConstant(KEY_WIDTH)
+            .setActive(true);
+        holds(&key);
+
+        let value_view: Retained<NSView> = match entry.style {
+            DetailValueStyle::Ready | DetailValueStyle::Warning => {
+                let dot = NSBox::new(mtm);
+                dot.setBoxType(NSBoxType::Custom);
+                dot.setCornerRadius(3.0);
+                dot.setBorderWidth(0.0);
+                let dot_color = if entry.style == DetailValueStyle::Ready {
+                    NSColor::systemGreenColor()
+                } else {
+                    NSColor::systemOrangeColor()
+                };
+                dot.setFillColor(&dot_color);
+                dot.setTranslatesAutoresizingMaskIntoConstraints(false);
+                dot.widthAnchor()
+                    .constraintEqualToConstant(6.0)
+                    .setActive(true);
+                dot.heightAnchor()
+                    .constraintEqualToConstant(6.0)
+                    .setActive(true);
+                holds(&dot);
+
+                let text =
+                    NSTextField::wrappingLabelWithString(&NSString::from_str(&entry.value), mtm);
+                text.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                let text_color = if entry.style == DetailValueStyle::Ready {
+                    NSColor::labelColor()
+                } else {
+                    NSColor::systemOrangeColor()
+                };
+                text.setTextColor(Some(&text_color));
+                text.setSelectable(false);
+                text.setPreferredMaxLayoutWidth((value_width - 12.0).max(100.0));
+                as_view(&horizontal(mtm, 6.0, &[&dot, &text]))
+            }
+            DetailValueStyle::Monospace => {
+                let text = NSTextField::labelWithString(&NSString::from_str(&entry.value), mtm);
+                let mono = NSFont::userFixedPitchFontOfSize(11.0)
+                    .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
+                text.setFont(Some(&mono));
+                text.setTextColor(Some(&NSColor::labelColor()));
+                text.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+                if let Some(tip) = entry.tooltip.as_deref() {
+                    text.setToolTip(Some(&NSString::from_str(tip)));
+                }
+                text.setTranslatesAutoresizingMaskIntoConstraints(false);
+                text.widthAnchor()
+                    .constraintLessThanOrEqualToConstant(value_width)
+                    .setActive(true);
+                gives_way(&text, ADDRESS_GIVES_WAY);
+                as_view(&text)
+            }
+            DetailValueStyle::Primary | DetailValueStyle::Secondary => {
+                let text =
+                    NSTextField::wrappingLabelWithString(&NSString::from_str(&entry.value), mtm);
+                text.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                let text_color = if entry.style == DetailValueStyle::Primary {
+                    NSColor::labelColor()
+                } else {
+                    NSColor::secondaryLabelColor()
+                };
+                text.setTextColor(Some(&text_color));
+                text.setSelectable(false);
+                text.setPreferredMaxLayoutWidth(value_width);
+                as_view(&text)
+            }
+        };
+
+        let key_view = as_view(&key);
+        let row =
+            NSStackView::stackViewWithViews(&NSArray::from_slice(&[&*key_view, &*value_view]), mtm);
+        row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        row.setAlignment(NSLayoutAttribute::Top);
+        row.setSpacing(COL_GAP);
+        table.addArrangedSubview(&fixed_width(row, inner_width));
+    }
+
+    card_box(mtm, &table, width)
+}
+
+#[cfg(test)]
 fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
     let now = now_ms();
     let scanned = ago(now, observed_at_ms);
@@ -5828,7 +6148,7 @@ fn tab_refresh_title(state: &ViewState) -> &'static str {
     match state.active_tab {
         ActiveTab::Sessions => refresh_title(state),
         ActiveTab::Crons => {
-            if state.crons_loading {
+            if state.crons_show_loading {
                 "Refreshing…"
             } else {
                 "Refresh"
@@ -5907,7 +6227,7 @@ fn crons_summary_text(state: &ViewState) -> String {
     } else {
         format!("{total} jobs · {active} active")
     };
-    if state.crons_loading || state.crons_stale {
+    if state.crons_show_loading {
         text.push_str(" · refreshing");
     }
     text
@@ -5993,11 +6313,12 @@ fn wrapping_to(
     field
 }
 
+type IconImageCache = HashMap<(String, u16), Option<Retained<NSImage>>>;
 type FaviconImageCache = HashMap<(usize, usize), Option<Retained<NSImage>>>;
 
 thread_local! {
-    static SYMBOLS: RefCell<HashMap<String, Option<Retained<NSImage>>>> =
-        RefCell::new(HashMap::new());
+    static SYMBOLS: RefCell<IconImageCache> = RefCell::new(HashMap::new());
+    static BRAND_ICON: RefCell<Option<Option<Retained<NSImage>>>> = const { RefCell::new(None) };
     static FAVICON_IMAGES: RefCell<FaviconImageCache> = RefCell::new(HashMap::new());
     static QR_IMAGE_CACHE: RefCell<Option<(String, Retained<NSImage>)>> = const { RefCell::new(None) };
 }
@@ -6030,10 +6351,10 @@ fn cached_favicon_image(bytes: &Arc<[u8]>) -> Option<Retained<NSImage>> {
     })
 }
 
-/// An SF Symbol, looked up once per name. Buttons carry their own
-/// accessibility labels, so the image's description is only a fallback.
 /// The LPM mark, an 18 pt template image the menu bar tints.
 const MENU_ICON_PDF: &[u8] = include_bytes!("../../assets/lpm-menu-icon.pdf");
+/// The official blue LPM brand icon (`#2376E3`), vector PDF.
+const BRAND_ICON_PDF: &[u8] = include_bytes!("../../assets/lpm-brand-icon.pdf");
 
 fn menu_icon() -> Option<Retained<NSImage>> {
     let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(MENU_ICON_PDF))?;
@@ -6041,16 +6362,66 @@ fn menu_icon() -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
+fn brand_icon_image() -> Option<Retained<NSImage>> {
+    BRAND_ICON.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let decoded = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(BRAND_ICON_PDF))
+            .inspect(|img| {
+                img.setTemplate(false);
+                img.setSize(NSSize::new(22.0, 22.0));
+                img.setAccessibilityDescription(Some(&NSString::from_str("LPM")));
+            });
+        *slot = Some(decoded.clone());
+        decoded
+    })
+}
+
+fn phosphor_pdf_bytes(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "arrow-square-out" => include_bytes!("../../assets/icons/arrow-square-out.pdf"),
+        "arrow-up" => include_bytes!("../../assets/icons/arrow-up.pdf"),
+        "arrows-clockwise" => include_bytes!("../../assets/icons/arrows-clockwise.pdf"),
+        "caret-down" => include_bytes!("../../assets/icons/caret-down.pdf"),
+        "caret-right" => include_bytes!("../../assets/icons/caret-right.pdf"),
+        "check-circle" => include_bytes!("../../assets/icons/check-circle.pdf"),
+        "clock" => include_bytes!("../../assets/icons/clock.pdf"),
+        "copy" => include_bytes!("../../assets/icons/copy.pdf"),
+        "folder-simple" => include_bytes!("../../assets/icons/folder-simple.pdf"),
+        "git-branch" => include_bytes!("../../assets/icons/git-branch.pdf"),
+        "globe" => include_bytes!("../../assets/icons/globe.pdf"),
+        "hard-drives" => include_bytes!("../../assets/icons/hard-drives.pdf"),
+        "link-simple" => include_bytes!("../../assets/icons/link-simple.pdf"),
+        "lock-simple" => include_bytes!("../../assets/icons/lock-simple.pdf"),
+        "monitor" => include_bytes!("../../assets/icons/monitor.pdf"),
+        "pause" => include_bytes!("../../assets/icons/pause.pdf"),
+        "play" => include_bytes!("../../assets/icons/play.pdf"),
+        "qr-code" => include_bytes!("../../assets/icons/qr-code.pdf"),
+        "user" => include_bytes!("../../assets/icons/user.pdf"),
+        "warning" => include_bytes!("../../assets/icons/warning.pdf"),
+        "warning-circle" => include_bytes!("../../assets/icons/warning-circle.pdf"),
+        "x-circle" => include_bytes!("../../assets/icons/x-circle.pdf"),
+        _ => return None,
+    })
+}
+
+/// Loads a uniform-size Phosphor vector template icon from embedded PDF assets,
+/// cached by `(name, size_half_pt)`.
+fn icon_image(name: &str, size_pt: CGFloat, description: &str) -> Option<Retained<NSImage>> {
+    let key = (name.to_owned(), (size_pt * 2.0).round() as u16);
     SYMBOLS.with(|symbols| {
         symbols
             .borrow_mut()
-            .entry(name.to_owned())
+            .entry(key)
             .or_insert_with(|| {
-                NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    &NSString::from_str(name),
-                    Some(&NSString::from_str(description)),
-                )
+                let bytes = phosphor_pdf_bytes(name)?;
+                let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))?;
+                image.setTemplate(true);
+                image.setSize(NSSize::new(size_pt, size_pt));
+                image.setAccessibilityDescription(Some(&NSString::from_str(description)));
+                Some(image)
             })
             .clone()
     })
@@ -6081,51 +6452,35 @@ fn status_bar_update_dot(mtm: MainThreadMarker, button: &NSView) -> Retained<NSV
 }
 
 fn lpm_brand_icon(mtm: MainThreadMarker) -> Retained<NSView> {
-    let outer = NSBox::new(mtm);
-    outer.setBoxType(NSBoxType::Custom);
-    outer.setCornerRadius(5.5);
-    outer.setBorderWidth(0.0);
-    outer.setFillColor(&NSColor::systemBlueColor());
-    outer.setContentViewMargins(NSSize::new(0.0, 0.0));
-    outer.setTranslatesAutoresizingMaskIntoConstraints(false);
-    outer
+    if let Some(image) = brand_icon_image() {
+        let iv = NSImageView::imageViewWithImage(&image, mtm);
+        iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+        iv.widthAnchor()
+            .constraintEqualToConstant(22.0)
+            .setActive(true);
+        iv.heightAnchor()
+            .constraintEqualToConstant(22.0)
+            .setActive(true);
+        holds(&iv);
+        return as_view(&iv);
+    }
+    let fallback = NSBox::new(mtm);
+    fallback.setBoxType(NSBoxType::Custom);
+    fallback.setCornerRadius(5.5);
+    fallback.setBorderWidth(0.0);
+    fallback.setFillColor(&NSColor::systemBlueColor());
+    fallback.setTranslatesAutoresizingMaskIntoConstraints(false);
+    fallback
         .widthAnchor()
         .constraintEqualToConstant(22.0)
         .setActive(true);
-    outer
+    fallback
         .heightAnchor()
         .constraintEqualToConstant(22.0)
         .setActive(true);
-
-    let inner = NSBox::new(mtm);
-    inner.setBoxType(NSBoxType::Custom);
-    inner.setCornerRadius(2.0);
-    inner.setBorderWidth(2.0);
-    inner.setBorderColor(&NSColor::whiteColor());
-    inner.setFillColor(&NSColor::clearColor());
-    inner.setTranslatesAutoresizingMaskIntoConstraints(false);
-
-    let content = NSView::new(mtm);
-    content.addSubview(&inner);
-    inner
-        .centerXAnchor()
-        .constraintEqualToAnchor(&content.centerXAnchor())
-        .setActive(true);
-    inner
-        .centerYAnchor()
-        .constraintEqualToAnchor(&content.centerYAnchor())
-        .setActive(true);
-    inner
-        .widthAnchor()
-        .constraintEqualToConstant(10.0)
-        .setActive(true);
-    inner
-        .heightAnchor()
-        .constraintEqualToConstant(10.0)
-        .setActive(true);
-    outer.setContentView(Some(&content));
-    holds(&outer);
-    as_view(&outer)
+    holds(&fallback);
+    as_view(&fallback)
 }
 
 fn cron_icon_tile(
@@ -6185,11 +6540,16 @@ fn cron_icon_tile(
     } else if is_global {
         tile.setFillColor(&NSColor::quaternaryLabelColor());
         let tile_content = NSView::new(mtm);
-        if let Some(sym) = symbol("clock", "Global cron") {
-            sym.setTemplate(true);
+        if let Some(sym) = icon_image("clock", 15.0, "Global cron") {
             let iv = NSImageView::imageViewWithImage(&sym, mtm);
             iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
             iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
             tile_content.addSubview(&iv);
             iv.centerXAnchor()
                 .constraintEqualToAnchor(&tile_content.centerXAnchor())
@@ -6236,9 +6596,8 @@ fn static_cron_badge(
     holds(&field);
 
     let inner = if let Some(sym_name) = symbol_name
-        && let Some(sym) = symbol(sym_name, text)
+        && let Some(sym) = icon_image(sym_name, 11.0, text)
     {
-        sym.setTemplate(true);
         let iv = NSImageView::imageViewWithImage(&sym, mtm);
         iv.setContentTintColor(Some(&fg));
         iv.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -7939,5 +8298,92 @@ mod tests {
         });
         assert!(refresh_now);
         assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+    }
+
+    #[test]
+    fn silent_cron_refresh_does_not_flash_refreshing_footer_copy() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Crons,
+            crons_loading: true,
+            crons_show_loading: false,
+            crons_stale: true,
+            crons: Some(CronTabSnapshot {
+                jobs: vec![CronJobItem {
+                    id: "j1".to_string(),
+                    name: "sync".to_string(),
+                    project_label: "Storefront".to_string(),
+                    project_dir: None,
+                    schedule_description: "Every 15 minutes".to_string(),
+                    enabled: true,
+                    state: JobHealthState::Active,
+                    is_running: false,
+                    next_fire_utc: Some(2000),
+                    last_run: None,
+                }],
+                dispatcher_stalled: false,
+                observed_at_utc: 1000,
+            }),
+            ..ViewState::default()
+        };
+        assert_eq!(tab_refresh_title(&state), "Refresh");
+        assert_eq!(tab_summary_text(&state), "1 job · 1 active");
+
+        state.crons_show_loading = true;
+        assert_eq!(tab_refresh_title(&state), "Refreshing…");
+        assert_eq!(tab_summary_text(&state), "1 job · 1 active · refreshing");
+    }
+
+    #[test]
+    fn session_detail_rows_and_embedded_vector_icons_are_well_formed() {
+        let mut session = plain_row(SessionState::Ready);
+        session.script = Some("dev".to_string());
+        session.lan = Some(LanAccess::Lpm {
+            scheme: lpm_common::LocalScheme::Http,
+            port: 4103,
+        });
+        let rows = session_detail_rows(&session, 0);
+        assert_eq!(rows[0].label, "Status");
+        assert_eq!(rows[0].style, DetailValueStyle::Ready);
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Folder" && r.style == DetailValueStyle::Monospace)
+        );
+        assert!(rows.iter().any(|r| r.label == "Script" && r.value == "dev"));
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Network" && r.value.contains("4103"))
+        );
+
+        assert!(BRAND_ICON_PDF.starts_with(b"%PDF-1.4"));
+        for name in [
+            "arrow-square-out",
+            "arrow-up",
+            "arrows-clockwise",
+            "caret-down",
+            "caret-right",
+            "check-circle",
+            "clock",
+            "copy",
+            "folder-simple",
+            "git-branch",
+            "globe",
+            "hard-drives",
+            "link-simple",
+            "lock-simple",
+            "monitor",
+            "pause",
+            "play",
+            "qr-code",
+            "user",
+            "warning",
+            "warning-circle",
+            "x-circle",
+        ] {
+            let pdf = phosphor_pdf_bytes(name).unwrap_or_else(|| panic!("missing icon {name}"));
+            assert!(
+                pdf.starts_with(b"%PDF-1.4"),
+                "invalid PDF header for {name}"
+            );
+        }
     }
 }
