@@ -28,6 +28,7 @@ pub enum PersistentSecuritySetting {
     SocketFirewall(bool),
     TrustPolicy(lpm_resolver::TrustPolicyMode),
     TrustPolicyIgnoreAfterSecs(Option<u64>),
+    BlockExoticSubdeps(bool),
 }
 
 impl PersistentSecuritySetting {
@@ -84,6 +85,10 @@ impl PersistentSecuritySetting {
                 ),
                 sources.trust_policy_ignore_after_secs,
             ),
+            Self::BlockExoticSubdeps(requested) => (
+                !requested && posture.block_exotic_subdeps(),
+                sources.block_exotic_subdeps,
+            ),
         }
     }
 
@@ -101,6 +106,7 @@ impl PersistentSecuritySetting {
             Self::TrustPolicy(_) | Self::TrustPolicyIgnoreAfterSecs(_) => {
                 ApprovalScope::TrustPolicyDisable
             }
+            Self::BlockExoticSubdeps(_) => ApprovalScope::ExoticSubdepsDisable,
         }
     }
 
@@ -164,6 +170,11 @@ impl PersistentSecuritySetting {
                 crate::trust_policy_config::format_trust_policy_ignore_after(
                     posture.trust_policy_ignore_after_secs(),
                 ),
+            ),
+            Self::BlockExoticSubdeps(requested) => (
+                crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
+                requested.to_string(),
+                posture.block_exotic_subdeps().to_string(),
             ),
         }
     }
@@ -312,6 +323,14 @@ pub(super) fn managed_policy_blocks_scope(
         {
             Some(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
         }
+        ApprovalScope::ExoticSubdepsDisable
+            if matches!(
+                effective.sources.block_exotic_subdeps,
+                PostureSourceKind::ManagedPolicy
+            ) =>
+        {
+            Some(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+        }
         _ => None,
     }?;
     Some(managed_policy_scope_error(
@@ -367,6 +386,9 @@ pub(super) fn managed_policy_blocks_scope_direct(
                 .is_some_and(|mode| mode.is_no_downgrade()) =>
         {
             Some(crate::trust_policy_config::TRUST_POLICY_KEY)
+        }
+        ApprovalScope::ExoticSubdepsDisable if policy.block_exotic_subdeps.is_some() => {
+            Some(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
         }
         _ => None,
     }?;
@@ -1221,6 +1243,15 @@ pub fn resolve_runtime_socket_firewall(
     request: crate::socket_config::FirewallRequest,
 ) -> Result<bool, LpmError> {
     let effective = load_effective_authorized_posture()?;
+    resolve_runtime_socket_firewall_with_effective(&effective, project_dir, json_output, request)
+}
+
+pub fn resolve_runtime_socket_firewall_with_effective(
+    effective: &EffectiveAuthorizedPosture,
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::socket_config::FirewallRequest,
+) -> Result<bool, LpmError> {
     let approved = effective.posture.socket_firewall();
     let source = match request.source {
         crate::socket_config::FirewallRequestSource::Default => return Ok(approved),
@@ -1233,7 +1264,7 @@ pub fn resolve_runtime_socket_firewall(
     } else {
         "The persisted global setting turns the Socket.dev firewall off for this project."
     };
-    if let Some(err) = managed_policy_blocks_scope(&effective, ApprovalScope::SocketFirewallDisable)
+    if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::SocketFirewallDisable)
     {
         record_audit_event(
             AuditRecord::new(
@@ -1356,6 +1387,94 @@ pub fn resolve_runtime_trust_policy_with_effective(
         &[],
     )?;
     Ok(request.mode)
+}
+
+pub fn authorize_persistent_block_exotic_subdeps(
+    requested: bool,
+    json_output: bool,
+    command_hint: &str,
+) -> Result<(), LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    let current = effective.posture.block_exotic_subdeps();
+    PersistentSecuritySetting::BlockExoticSubdeps(requested).refuse_where_managed(&effective)?;
+
+    let mut posture = load_authorized_posture()?;
+    let local_current = posture.block_exotic_subdeps();
+    let weakens = !requested && (current || local_current);
+    if weakens {
+        confirm_persistent_weakening(
+            ApprovalScope::ExoticSubdepsDisable,
+            json_output,
+            command_hint,
+            "Disabling block-exotic-subdeps weakens the approved machine posture.",
+        )?;
+    } else if requested == local_current
+        && (matches!(
+            effective.approved_posture_source,
+            PostureSourceKind::ApprovedStore
+        ) || (requested == crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS
+            && effective.sources.block_exotic_subdeps != PostureSourceKind::ManagedPolicy))
+    {
+        return Ok(());
+    }
+    posture.block_exotic_subdeps = requested;
+    persist_authorized_posture(&posture)
+}
+
+#[cfg(test)]
+pub fn resolve_runtime_block_exotic_subdeps(
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::exotic_subdeps_config::ExoticSubdepsRequest,
+) -> Result<bool, LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    resolve_runtime_block_exotic_subdeps_with_effective(
+        &effective,
+        project_dir,
+        json_output,
+        request,
+    )
+}
+
+pub fn resolve_runtime_block_exotic_subdeps_with_effective(
+    effective: &EffectiveAuthorizedPosture,
+    project_dir: &Path,
+    json_output: bool,
+    request: crate::exotic_subdeps_config::ExoticSubdepsRequest,
+) -> Result<bool, LpmError> {
+    let approved = effective.posture.block_exotic_subdeps();
+    match request.source {
+        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Default => return Ok(approved),
+        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Config
+            if request.enabled || !approved =>
+        {
+            return Ok(request.enabled);
+        }
+        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Config => {}
+    }
+    if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::ExoticSubdepsDisable) {
+        record_audit_event(
+            AuditRecord::new(
+                "guarded-attempt",
+                false,
+                vec![ApprovalScope::ExoticSubdepsDisable.as_str().to_string()],
+            )
+            .project_root(canonical_project_root(project_dir))
+            .source(ApprovalSource::GlobalConfig)
+            .detail("runtime block-exotic-subdeps is weaker than managed policy".to_string()),
+        );
+        return Err(err);
+    }
+    ensure_project_unlock(
+        ApprovalScope::ExoticSubdepsDisable,
+        project_dir,
+        json_output,
+        ApprovalSource::GlobalConfig,
+        "The persisted global setting disables block-exotic-subdeps for this project.",
+        None,
+        &[],
+    )?;
+    Ok(false)
 }
 
 pub fn authorize_persistent_trust_policy_ignore_after(
@@ -1629,10 +1748,24 @@ pub fn ensure_runtime_install_time_source_analysis_authorized(
     requested: bool,
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
+    ensure_runtime_install_time_source_analysis_authorized_with_effective(
+        &effective,
+        project_dir,
+        json_output,
+        requested,
+    )
+}
+
+pub fn ensure_runtime_install_time_source_analysis_authorized_with_effective(
+    effective: &EffectiveAuthorizedPosture,
+    project_dir: &Path,
+    json_output: bool,
+    requested: bool,
+) -> Result<(), LpmError> {
     if requested || !effective.posture.install_time_source_analysis() {
         return Ok(());
     }
-    if let Some(err) = managed_policy_blocks_scope(&effective, ApprovalScope::SourceAnalysisDisable)
+    if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::SourceAnalysisDisable)
     {
         record_audit_event(
             AuditRecord::new(

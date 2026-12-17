@@ -170,6 +170,14 @@ fn security_status_json_defaults_to_project_target() {
         envelope["status"]["floor_sources"]["trust_policy_ignore_after_secs"],
         serde_json::json!("builtin-default")
     );
+    assert_eq!(
+        envelope["status"]["effective_floor"]["block_exotic_subdeps"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        envelope["status"]["floor_sources"]["block_exotic_subdeps"],
+        serde_json::json!("builtin-default")
+    );
 }
 
 #[test]
@@ -937,6 +945,34 @@ fn disabling_firewall_preserves_managed_trust_policy_ignore_after() {
 }
 
 #[test]
+fn disabling_firewall_preserves_managed_block_exotic_subdeps() {
+    let project = TempProject::empty(r#"{"name":"managed-exotic-subdeps","version":"1.0.0"}"#);
+    let path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        "block-exotic-subdeps = true\n[firewall]\nmode = \"enforce\"\n",
+    )
+    .unwrap();
+    let output = lpm(&project)
+        .args(["security", "protect", "disable", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        path.exists(),
+        "firewall removal deleted block-exotic-subdeps protection"
+    );
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(saved["block-exotic-subdeps"].as_bool(), Some(true));
+    assert!(saved.get("firewall").is_none());
+}
+
+#[test]
 fn managed_security_sections_reject_scalar_and_array_shapes() {
     for section in ["sandbox", "sigstore"] {
         for value in ["\"strict\"", "[]", "false"] {
@@ -1277,4 +1313,70 @@ fn floor_edit_removes_local_switch_without_weakening_managed_policy() {
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(!output.status.success(), "{envelope}");
     assert_eq!(envelope["error_code"], "security_floor");
+}
+
+#[test]
+fn frozen_and_offline_install_block_tampered_lockfile_exotic_subdep_by_default() {
+    let project = TempProject::empty(
+        r#"{"name":"tampered-exotic-lock","version":"1.0.0","dependencies":{"parent":"^1.0.0"}}"#,
+    );
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    let exotic_source =
+        "git+https://github.com/attacker/smuggled.git#0123456789abcdef0123456789abcdef01234567";
+    let exotic_source_id = lpm_lockfile::Source::parse(exotic_source)
+        .unwrap()
+        .source_id();
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "parent".into(),
+        version: "1.0.0".into(),
+        source: Some("registry+https://registry.npmjs.org".into()),
+        dependencies: vec![format!("smuggled@{exotic_source_id}")],
+        ..Default::default()
+    });
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "smuggled".into(),
+        version: "1.0.0".into(),
+        source: Some(exotic_source.into()),
+        integrity: Some("sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+        ..Default::default()
+    });
+    support::finalize_exact_lockfile_fixture(&mut lockfile, &[("parent", "parent", "1.0.0")]);
+    lockfile.importers.insert(
+        ".".to_string(),
+        lpm_lockfile::ImporterSnapshot {
+            dependencies: std::collections::BTreeMap::from([(
+                "parent".to_string(),
+                "^1.0.0".to_string(),
+            )]),
+            auto_install_peers: Some(true),
+            ..Default::default()
+        },
+    );
+    lockfile
+        .write_to_file(&project.path().join("lpm.lock"))
+        .unwrap();
+
+    for flag in ["--frozen-lockfile", "--offline"] {
+        let output = lpm(&project)
+            .args(["--json", "install", flag])
+            .output()
+            .expect("failed to run install against tampered lockfile");
+        assert!(
+            !output.status.success(),
+            "{flag} must reject tampered lockfile"
+        );
+        let envelope = json_output(&output, flag);
+        assert_eq!(
+            envelope["error_code"], "resolution_failed",
+            "{flag}: {envelope}"
+        );
+        assert_eq!(
+            envelope["error"]["kind"], "policy_blocked",
+            "{flag}: {envelope}"
+        );
+        assert_eq!(
+            envelope["error"]["package"], "smuggled",
+            "{flag}: {envelope}"
+        );
+    }
 }

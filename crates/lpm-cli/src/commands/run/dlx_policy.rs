@@ -160,6 +160,12 @@ pub(super) fn authorize(
         project_dir,
         options.reserve_stdout,
     )?;
+    crate::exotic_subdeps_config::resolve_runtime_block_exotic_subdeps_with_effective(
+        &effective_posture,
+        &global,
+        project_dir,
+        options.reserve_stdout,
+    )?;
     let socket_firewall = crate::commands::install::socket_firewall::SocketFirewall::resolve(
         &global,
         project_dir,

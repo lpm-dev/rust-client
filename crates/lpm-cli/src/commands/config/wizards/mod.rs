@@ -1,5 +1,6 @@
 mod common;
 mod editor;
+mod exotic_subdeps;
 mod firewall;
 mod integrations;
 mod integrity;
@@ -42,6 +43,7 @@ pub(in crate::commands::config) use common::{
     SCRIPT_POLICY_KEY, SCRIPT_POLICY_VALUES, SIGNATURES_KEY, TRIAGE_ADVISOR_KEY,
     TRIAGE_ADVISOR_VALUES, format_bool_enabled, parse_config_bool, read_string_value,
 };
+pub(in crate::commands::config) use exotic_subdeps::run_exotic_subdeps_wizard;
 #[cfg(test)]
 pub(in crate::commands::config) use firewall::persist_firewall_policy_profile_in_config_value;
 #[cfg(test)]

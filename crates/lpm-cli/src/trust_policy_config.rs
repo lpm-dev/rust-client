@@ -231,15 +231,6 @@ pub(crate) fn read_trust_policy_excludes_strings(
     Ok(read_trust_policy_excludes(config)?.0)
 }
 
-pub(crate) fn resolve_runtime_trust_policy_config(
-    config: &GlobalConfig,
-    project_dir: &std::path::Path,
-    json_output: bool,
-) -> Result<ResolvedTrustPolicyConfig, LpmError> {
-    let effective = crate::security_approval::load_effective_authorized_posture()?;
-    resolve_runtime_trust_policy_config_with_effective(&effective, config, project_dir, json_output)
-}
-
 pub(crate) fn resolve_runtime_trust_policy_config_with_effective(
     effective: &crate::security_approval::EffectiveAuthorizedPosture,
     config: &GlobalConfig,
@@ -280,33 +271,6 @@ pub(crate) fn resolve_runtime_trust_policy_config_with_effective(
         excludes,
         ignore_after_secs,
     })
-}
-
-pub(crate) fn authorize_runtime_trust_policy_config(
-    config: &GlobalConfig,
-    project_dir: &std::path::Path,
-    json_output: bool,
-) -> Result<(), LpmError> {
-    let request = trust_policy_request(config)?;
-    let ignore_after_req = trust_policy_ignore_after_request(config)?;
-    let has_excludes = config
-        .get_value(TRUST_POLICY_EXCLUDE_KEY)
-        .and_then(toml::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty());
-    let may_weaken_mode =
-        request.source == TrustPolicyRequestSource::Config && !request.mode.is_no_downgrade();
-    let may_weaken_ignore_after = ignore_after_req.source == TrustPolicyRequestSource::Config
-        && ignore_after_req.secs.is_some();
-    if !may_weaken_mode && !may_weaken_ignore_after && !has_excludes {
-        return Ok(());
-    }
-    let effective = crate::security_approval::load_effective_authorized_posture()?;
-    authorize_runtime_trust_policy_config_with_effective(
-        &effective,
-        config,
-        project_dir,
-        json_output,
-    )
 }
 
 pub(crate) fn authorize_runtime_trust_policy_config_with_effective(

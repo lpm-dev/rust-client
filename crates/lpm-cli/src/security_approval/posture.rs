@@ -159,6 +159,10 @@ pub fn load_effective_authorized_posture() -> Result<EffectiveAuthorizedPosture,
             posture.trust_policy_ignore_after_secs = ignore_after;
             sources.trust_policy_ignore_after_secs = PostureSourceKind::ManagedPolicy;
         }
+        if let Some(block_exotic_subdeps) = policy.block_exotic_subdeps {
+            posture.block_exotic_subdeps = block_exotic_subdeps;
+            sources.block_exotic_subdeps = PostureSourceKind::ManagedPolicy;
+        }
     }
 
     Ok(EffectiveAuthorizedPosture {
@@ -346,6 +350,18 @@ fn active_runtime_overrides(
             control: crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY.to_string(),
             value: unapproved_excludes.join(", "),
             source: "~/.lpm/config.toml trust-policy-exclude".to_string(),
+        });
+    }
+    let requested_exotic_subdeps = crate::exotic_subdeps_config::exotic_subdeps_request(&global)?;
+    if matches!(
+        requested_exotic_subdeps.source,
+        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Config
+    ) && requested_exotic_subdeps.enabled != effective.posture.block_exotic_subdeps()
+    {
+        overrides.push(RuntimeOverride {
+            control: crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string(),
+            value: requested_exotic_subdeps.enabled.to_string(),
+            source: "~/.lpm/config.toml block-exotic-subdeps".to_string(),
         });
     }
     Ok(overrides)

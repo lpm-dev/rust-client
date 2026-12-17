@@ -86,6 +86,23 @@ async fn resolve_with_prefetch(
     overrides: OverrideSet,
     prefetched: Option<HashMap<String, PackageMetadata>>,
 ) -> Result<ResolveResult, ResolveError> {
+    resolve_with_prefetch_and_policy(
+        client,
+        dependencies,
+        overrides,
+        prefetched,
+        ResolverPolicy::default(),
+    )
+    .await
+}
+
+async fn resolve_with_prefetch_and_policy(
+    client: Arc<RegistryClient>,
+    dependencies: HashMap<String, String>,
+    overrides: OverrideSet,
+    prefetched: Option<HashMap<String, PackageMetadata>>,
+    policy: ResolverPolicy,
+) -> Result<ResolveResult, ResolveError> {
     use crate::provider::WalkerDone;
     use dashmap::DashMap;
     use std::sync::atomic::AtomicBool;
@@ -99,7 +116,7 @@ async fn resolve_with_prefetch(
             shared_cache.insert(key, Arc::new(info));
         }
     }
-    resolve_with_shared_cache(
+    resolve_with_shared_cache_options_and_policy(
         client,
         dependencies,
         overrides,
@@ -109,8 +126,9 @@ async fn resolve_with_prefetch(
         Duration::ZERO,
         RouteTable::from_mode_only(RouteMode::Proxy),
         StreamingBfsMetrics::new(),
-        true, // tests default to auto-install on; tests exercising
-              // warn-only behavior pass false explicitly.
+        true,
+        true,
+        policy,
     )
     .await
 }
@@ -724,7 +742,7 @@ async fn pubgrub_reports_the_git_dependency_when_no_other_version_satisfies_the_
 }
 
 #[tokio::test]
-async fn pubgrub_keeps_an_optionally_reached_version_whose_dependency_is_not_a_registry_range() {
+async fn pubgrub_skips_exotic_subdep_under_optional_subtree_even_with_block_exotic_subdeps() {
     let _lock = env_lock().lock().await;
     let _env = PubgrubEnvGuard::new();
     let prefetched = HashMap::from([
@@ -765,7 +783,7 @@ async fn pubgrub_keeps_an_optionally_reached_version_whose_dependency_is_not_a_r
         Some(prefetched),
     )
     .await
-    .expect("an optional subtree may skip a dependency it can't resolve");
+    .expect("an optional subtree skips an exotic dependency without installing it");
 
     let mut selected: Vec<String> = result
         .packages
@@ -774,6 +792,356 @@ async fn pubgrub_keeps_an_optionally_reached_version_whose_dependency_is_not_a_r
         .collect();
     selected.sort();
     assert_eq!(selected, ["extras@1.0.0", "host@1.0.0"]);
+}
+
+#[tokio::test]
+async fn greedy_blocks_required_exotic_subdeps_by_default_skips_optional_and_allows_override_in_both_modes()
+ {
+    let _lock = env_lock().lock().await;
+    let _env = GreedyEnvGuard::new();
+
+    for (spec, expected_kind) in [
+        (
+            "git+https://user:secret@example.invalid/repo.git#main",
+            "git",
+        ),
+        (
+            "https://user:secret@example.invalid/evil.tgz?token=leak",
+            "tarball URL",
+        ),
+        ("file:../escaped", "file:"),
+        ("link:../escaped", "link:"),
+    ] {
+        let prefetched = HashMap::from([(
+            "parent".to_string(),
+            make_package_metadata(
+                "parent",
+                vec![make_version_metadata(
+                    "parent",
+                    "1.0.0",
+                    vec![("child", spec)],
+                    vec![],
+                    vec![],
+                    vec![],
+                )],
+            ),
+        )]);
+
+        let err = match resolve_with_prefetch(
+            Arc::new(lpm_registry::RegistryClient::new().with_base_url("http://127.0.0.1:9")),
+            HashMap::from([("parent".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            Some(prefetched),
+        )
+        .await
+        {
+            Ok(res) => panic!("expected PolicyBlocked for {spec}, got {:?}", res.packages),
+            Err(err) => err,
+        };
+        match err {
+            ResolveError::Resolution(ctx) => {
+                assert_eq!(ctx.kind, lpm_common::ResolutionFailureKind::PolicyBlocked);
+                assert!(
+                    ctx.reason.contains(expected_kind),
+                    "expected {expected_kind} in {}",
+                    ctx.reason
+                );
+                assert!(!ctx.requested.contains("secret"));
+                assert!(!ctx.requested.contains("leak"));
+            }
+            other => panic!("expected PolicyBlocked for {spec}, got {other:?}"),
+        }
+    }
+
+    // Optional exotic subdep is skipped rather than failing the install.
+    let optional_exotic = HashMap::from([(
+        "parent".to_string(),
+        make_package_metadata(
+            "parent",
+            vec![make_version_metadata(
+                "parent",
+                "1.0.0",
+                vec![],
+                vec![("opt-child", "git+https://example.invalid/repo.git#main")],
+                vec![],
+                vec![],
+            )],
+        ),
+    )]);
+    let opt_res = resolve_with_prefetch(
+        Arc::new(lpm_registry::RegistryClient::new().with_base_url("http://127.0.0.1:9")),
+        HashMap::from([("parent".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        Some(optional_exotic),
+    )
+    .await
+    .expect("optional exotic subdep should be skipped cleanly");
+    assert_eq!(opt_res.packages.len(), 1);
+    assert_eq!(opt_res.packages[0].package.canonical_name(), "parent");
+
+    // Registry override rescues exotic subdep regardless of block-exotic-subdeps
+    // and records from_version: None.
+    let prefetched_with_override_target = HashMap::from([
+        (
+            "parent".to_string(),
+            make_package_metadata(
+                "parent",
+                vec![make_version_metadata(
+                    "parent",
+                    "1.0.0",
+                    vec![("child", "github:example/child#main")],
+                    vec![],
+                    vec![],
+                    vec![],
+                )],
+            ),
+        ),
+        (
+            "child".to_string(),
+            make_package_metadata(
+                "child",
+                vec![make_version_metadata(
+                    "child",
+                    "1.2.0",
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                )],
+            ),
+        ),
+    ]);
+    let overrides = OverrideSet::parse(
+        &HashMap::from([("child".to_string(), "^1.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    for block in [true, false] {
+        let rescued = resolve_with_prefetch_and_policy(
+            Arc::new(lpm_registry::RegistryClient::new().with_base_url("http://127.0.0.1:9")),
+            HashMap::from([("parent".to_string(), "^1.0.0".to_string())]),
+            overrides.clone(),
+            Some(prefetched_with_override_target.clone()),
+            ResolverPolicy::default().with_block_exotic_subdeps(block),
+        )
+        .await
+        .expect("registry override should rescue exotic subdep in both policy modes");
+        let mut selected: Vec<String> = rescued
+            .packages
+            .iter()
+            .map(|package| format!("{}@{}", package.package, package.version))
+            .collect();
+        selected.sort();
+        assert_eq!(selected, ["child@1.2.0", "parent@1.0.0"]);
+        assert_eq!(rescued.applied_overrides.len(), 1);
+        assert_eq!(rescued.applied_overrides[0].package, "child");
+        assert_eq!(rescued.applied_overrides[0].from_version, None);
+        assert_eq!(rescued.applied_overrides[0].to_version, "1.2.0");
+    }
+}
+
+#[tokio::test]
+async fn pubgrub_blocks_required_exotic_subdeps_and_peers_and_rescues_via_override_in_both_modes() {
+    let _lock = env_lock().lock().await;
+    let _env = PubgrubEnvGuard::new();
+
+    let prefetched_with_override_target = HashMap::from([
+        (
+            "parent".to_string(),
+            make_package_metadata(
+                "parent",
+                vec![make_version_metadata(
+                    "parent",
+                    "1.0.0",
+                    vec![("child", "github:example/child#main")],
+                    vec![],
+                    vec![],
+                    vec![],
+                )],
+            ),
+        ),
+        (
+            "child".to_string(),
+            make_package_metadata(
+                "child",
+                vec![make_version_metadata(
+                    "child",
+                    "1.2.0",
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                )],
+            ),
+        ),
+    ]);
+    let overrides = OverrideSet::parse(
+        &HashMap::from([("child".to_string(), "^1.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    for block in [true, false] {
+        let rescued = resolve_with_prefetch_and_policy(
+            Arc::new(lpm_registry::RegistryClient::new().with_base_url("http://127.0.0.1:9")),
+            HashMap::from([("parent".to_string(), "^1.0.0".to_string())]),
+            overrides.clone(),
+            Some(prefetched_with_override_target.clone()),
+            ResolverPolicy::default().with_block_exotic_subdeps(block),
+        )
+        .await
+        .expect("PubGrub registry override should rescue exotic subdep in both policy modes");
+        let mut selected: Vec<String> = rescued
+            .packages
+            .iter()
+            .map(|package| format!("{}@{}", package.package, package.version))
+            .collect();
+        selected.sort();
+        assert_eq!(selected, ["child@1.2.0", "parent@1.0.0"]);
+        assert_eq!(rescued.applied_overrides.len(), 1);
+        assert_eq!(rescued.applied_overrides[0].package, "child");
+        assert_eq!(rescued.applied_overrides[0].from_version, None);
+        assert_eq!(rescued.applied_overrides[0].to_version, "1.2.0");
+    }
+
+    // Required exotic peer is blocked with PolicyBlocked in PubGrub too.
+    let mut peer_vm = make_version_metadata("parent", "1.0.0", vec![], vec![], vec![], vec![]);
+    peer_vm.peer_dependencies = HashMap::from([(
+        "peer-git".to_string(),
+        "github:example/peer#main".to_string(),
+    )]);
+    let peer_prefetched = HashMap::from([(
+        "parent".to_string(),
+        make_package_metadata("parent", vec![peer_vm]),
+    )]);
+    let err = match resolve_with_prefetch(
+        Arc::new(lpm_registry::RegistryClient::new().with_base_url("http://127.0.0.1:9")),
+        HashMap::from([("parent".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        Some(peer_prefetched),
+    )
+    .await
+    {
+        Ok(res) => panic!("expected PolicyBlocked, got {:?}", res.packages),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        ResolveError::Resolution(ref ctx)
+            if ctx.kind == lpm_common::ResolutionFailureKind::PolicyBlocked
+    ));
+
+    // A skipped optional exotic dep must not bind to an unrelated same-named registry root.
+    let same_name_prefetched = HashMap::from([
+        (
+            "parent".to_string(),
+            make_package_metadata(
+                "parent",
+                vec![make_version_metadata(
+                    "parent",
+                    "1.0.0",
+                    vec![],
+                    vec![("shared", "github:example/shared#main")],
+                    vec![],
+                    vec![],
+                )],
+            ),
+        ),
+        (
+            "shared".to_string(),
+            make_package_metadata(
+                "shared",
+                vec![make_version_metadata(
+                    "shared",
+                    "2.0.0",
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                )],
+            ),
+        ),
+    ]);
+    let same_name_res = resolve_with_prefetch(
+        Arc::new(lpm_registry::RegistryClient::new().with_base_url("http://127.0.0.1:9")),
+        HashMap::from([
+            ("parent".to_string(), "^1.0.0".to_string()),
+            ("shared".to_string(), "^2.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        Some(same_name_prefetched.clone()),
+    )
+    .await
+    .expect("optional exotic dep should skip without binding to same-named registry root");
+    let parent_pkg = same_name_res
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "parent")
+        .expect("parent resolved");
+    assert!(
+        parent_pkg.dependencies.is_empty(),
+        "skipped optional exotic dep must not appear in parent dependencies: {:?}",
+        parent_pkg.dependencies
+    );
+
+    // Rejected optional exotic override must not reconnect to an unrelated same-named registry root.
+    let unpublished_override = OverrideSet::parse(
+        &HashMap::from([("parent>shared".to_string(), "9.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .expect("parse unpublished override");
+    let rejected_override_res = resolve_with_prefetch(
+        Arc::new(lpm_registry::RegistryClient::new().with_base_url("http://127.0.0.1:9")),
+        HashMap::from([
+            ("parent".to_string(), "^1.0.0".to_string()),
+            ("shared".to_string(), "^2.0.0".to_string()),
+        ]),
+        unpublished_override,
+        Some(same_name_prefetched),
+    )
+    .await
+    .expect("rejected optional exotic override should skip without binding unrelated root");
+    let parent_after_reject = rejected_override_res
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "parent")
+        .expect("parent resolved");
+    assert!(
+        parent_after_reject.dependencies.is_empty(),
+        "rejected optional exotic override must not bind to unrelated registry root: {:?}",
+        parent_after_reject.dependencies
+    );
+
+    // Unusable peer range with URL credentials must redact secrets even when block-exotic-subdeps is off.
+    let mut secret_peer_vm =
+        make_version_metadata("peer-holder", "1.0.0", vec![], vec![], vec![], vec![]);
+    secret_peer_vm.peer_dependencies = HashMap::from([(
+        "secret-peer".to_string(),
+        "git+https://alice:super-secret-token@example.com/org/repo.git".to_string(),
+    )]);
+    let secret_peer_prefetched = HashMap::from([(
+        "peer-holder".to_string(),
+        make_package_metadata("peer-holder", vec![secret_peer_vm]),
+    )]);
+    let secret_err = match resolve_with_prefetch_and_policy(
+        Arc::new(lpm_registry::RegistryClient::new().with_base_url("http://127.0.0.1:9")),
+        HashMap::from([("peer-holder".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        Some(secret_peer_prefetched),
+        ResolverPolicy::default().with_block_exotic_subdeps(false),
+    )
+    .await
+    {
+        Ok(_) => panic!("invalid exotic peer range must fail"),
+        Err(err) => err,
+    };
+    let rendered = secret_err.to_string();
+    assert!(
+        !rendered.contains("super-secret-token"),
+        "peer error must redact URL credentials: {rendered}"
+    );
 }
 
 #[tokio::test]
@@ -2351,11 +2719,17 @@ fn peer_binding_uses_declared_range_when_multiple_unsplit_versions_exist() {
                 .push((pkg.package.clone(), pkg.version.to_string()));
             acc
         });
-    let bound_peers = compute_resolved_peers(&plugin_pkg, "1.0.0", &cache, &peer_candidates)
-        .unwrap()
-        .into_iter()
-        .map(|(peer, _)| peer)
-        .collect::<Vec<_>>();
+    let bound_peers = compute_resolved_peers(
+        &plugin_pkg,
+        "1.0.0",
+        &cache,
+        &peer_candidates,
+        &ResolverPolicy::default(),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|(peer, _)| peer)
+    .collect::<Vec<_>>();
     assert_eq!(
         bound_peers,
         vec![lpm_common::PeerEdge::registry("react", "react", "17.0.2")],
@@ -2407,6 +2781,7 @@ fn peer_binding_from_split_fallback_retains_exact_target_id() {
         &RootDependencies::default(),
         &HashMap::new(),
         Vec::new(),
+        &ResolverPolicy::default(),
     )
     .expect("solution should format");
     let react_id = packages

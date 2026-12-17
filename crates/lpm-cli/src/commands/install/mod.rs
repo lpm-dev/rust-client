@@ -1905,6 +1905,7 @@ async fn run_with_options_under_store_lock(
         resolver_trust_policy,
         trust_policy_exclude,
         trust_policy_ignore_after_secs,
+        block_exotic_subdeps,
         minimum_release_age_exclude,
         auto_install_peers,
         strict_peer_dependencies,
@@ -2002,6 +2003,7 @@ async fn run_with_options_under_store_lock(
         omit_policy,
         strict_integrity,
         strict_peer_dependencies,
+        block_exotic_subdeps,
         linker_mode,
         object_integrity_policy,
         security_analysis_policy,
@@ -2310,6 +2312,7 @@ async fn run_with_options_under_store_lock(
             &root_optional_dependency_names,
             json_output,
             auto_install_peers,
+            block_exotic_subdeps,
         )?
     } else {
         V2WorkspaceRootPreResolveResult {
@@ -2363,10 +2366,8 @@ async fn run_with_options_under_store_lock(
         }
     }
     .with_trust_policy_excludes(trust_policy_exclude)
-    .with_trust_policy_ignore_after_secs(
-        trust_policy_ignore_after_secs,
-        release_age_reference_unix,
-    );
+    .with_trust_policy_ignore_after_secs(trust_policy_ignore_after_secs, release_age_reference_unix)
+    .with_block_exotic_subdeps(block_exotic_subdeps);
 
     if offline {
         return run_offline_install_phase(OfflineInstallInput {
@@ -2387,6 +2388,8 @@ async fn run_with_options_under_store_lock(
             current_lockfile_patches: &current_lockfile_patches,
             auto_install_peers,
             strict_peer_dependencies,
+            block_exotic_subdeps,
+            all_workspace_members,
             omit_policy,
             root_optional_dependency_names: &root_optional_dependency_names,
             production_dependency_names: &production_dependency_names,
@@ -2454,6 +2457,8 @@ async fn run_with_options_under_store_lock(
         members_copies_reach: requested_v2_mode.then_some(all_workspace_members),
         is_add_invocation,
         auto_install_peers,
+        block_exotic_subdeps,
+        workspace_members: all_workspace_members,
         json_output,
     })?;
     let _withheld_record = lockfile_result
@@ -2649,6 +2654,7 @@ async fn run_with_options_under_store_lock(
             &v2_workspace_root_pre_resolve.optional_registry_roots,
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
+            block_exotic_subdeps,
             None,
             &TarballFirewalls {
                 npm: None,
@@ -2717,6 +2723,7 @@ async fn run_with_options_under_store_lock(
             &spike_pre_resolved_install_pkgs,
             &spike_pre_resolved_source_deps,
             &workspace_member_deps,
+            all_workspace_members,
             &own_workspace_peers,
             lockfile::CatalogResolutions::new(
                 &catalog_resolutions,

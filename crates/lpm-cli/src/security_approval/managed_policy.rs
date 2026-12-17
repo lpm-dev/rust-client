@@ -530,6 +530,7 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
     table.contains_key(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
         || table.contains_key(crate::trust_policy_config::TRUST_POLICY_KEY)
         || table.contains_key(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
+        || table.contains_key(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
         || table.contains_key("script-policy")
         || table.contains_key("minimum-release-age-secs")
         || table.contains_key(crate::release_age_config::GLOBAL_POLICY_KEY)
@@ -1589,6 +1590,20 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             )),
         })
         .transpose()?;
+    let block_exotic_subdeps = table
+        .get(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "must set `{}` to a boolean",
+                        crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY
+                    ),
+                )
+            })
+        })
+        .transpose()?;
 
     let mut enforced_controls = Vec::new();
     if script_policy.is_some() {
@@ -1635,6 +1650,9 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         enforced_controls
             .push(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY.to_string());
     }
+    if block_exotic_subdeps.is_some() {
+        enforced_controls.push(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string());
+    }
 
     Ok(Some(ManagedPolicy {
         status: ManagedPolicyStatus {
@@ -1657,6 +1675,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         socket_firewall,
         trust_policy,
         trust_policy_ignore_after_secs,
+        block_exotic_subdeps,
     }))
 }
 

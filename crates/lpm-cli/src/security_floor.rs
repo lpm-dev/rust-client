@@ -439,6 +439,23 @@ fn reject_below_floor(
                 crate::trust_policy_config::format_trust_policy_ignore_after(floor),
             ));
         }
+        Setting::BlockExoticSubdeps(requested) => {
+            let config_floor = crate::exotic_subdeps_config::read_block_exotic_subdeps(global)?;
+            let posture_floor = crate::security_approval::load_effective_authorized_posture()
+                .map_or(
+                    crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS,
+                    |effective| effective.posture.block_exotic_subdeps(),
+                );
+            let floor = config_floor || posture_floor;
+            if requested || !floor {
+                return Ok(());
+            }
+            (
+                crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
+                "false",
+                "true".to_owned(),
+            )
+        }
     };
     Err(security_floor_write_error(knob, requested, floor))
 }
@@ -544,6 +561,16 @@ pub fn reject_trust_policy_exclusion_addition(global: &GlobalConfig) -> Result<(
         "cannot add to `trust-policy-exclude` while `force-security-floor = true` is set in ~/.lpm/config.toml."
             .to_string(),
     ))
+}
+
+pub fn reject_looser_block_exotic_subdeps_write(
+    global: &GlobalConfig,
+    requested: bool,
+) -> Result<(), LpmError> {
+    reject_looser_writes(
+        global,
+        &[PersistentSecuritySetting::BlockExoticSubdeps(requested)],
+    )
 }
 
 pub fn current_firewall_floor(

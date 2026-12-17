@@ -73,7 +73,7 @@ pub use resolve::{
     validate_allowed_versions_selector,
 };
 pub use spec_redaction::{source_without_url_secrets, spec_without_url_secrets};
-pub use specifier::{Specifier, SpecifierParseError, normalize_jsr_dependency};
+pub use specifier::{Specifier, SpecifierParseError, exotic_subdep_kind, normalize_jsr_dependency};
 pub use speculation::SpeculativePackageMetadata;
 pub use walker::{
     BfsWalker, DEFAULT_NPM_FANOUT, LevelTiming, MAX_NPM_FANOUT, WalkerError, WalkerSummary,

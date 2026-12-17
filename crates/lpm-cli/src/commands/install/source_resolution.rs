@@ -890,8 +890,162 @@ impl<'a> WorkspaceOverlapIndex<'a> {
     fn get_by_name(&self, name: &str) -> Option<&'a WorkspaceMemberLink> {
         self.by_name.get(name).copied()
     }
+
+    fn is_workspace_member(&self, source_realpath: &Path) -> bool {
+        if self.by_canonical_path.is_empty() {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.by_canonical_path
+                .contains_key(&canonical_workspace_path_key(source_realpath))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.by_canonical_path.contains_key(source_realpath)
+        }
+    }
 }
 
+struct DeferredBlockedGit {
+    parent_source: String,
+    local_name: String,
+    raw_spec: String,
+    shown: String,
+    mode: WorkspaceTransitiveMode,
+}
+
+struct ExoticGitWalkState<'a> {
+    block_exotic_subdeps: bool,
+    root_declared_git_specs: &'a HashMap<String, Vec<String>>,
+    member_declared_git_specs: HashMap<String, Vec<String>>,
+    deferred_optional_blocked: Vec<DeferredBlockedGit>,
+}
+
+fn git_specs_match(a: &str, b: &str) -> bool {
+    let (
+        Ok(lpm_resolver::Specifier::Git {
+            url: url_a,
+            refspec: ref_a,
+        }),
+        Ok(lpm_resolver::Specifier::Git {
+            url: url_b,
+            refspec: ref_b,
+        }),
+    ) = (
+        lpm_resolver::Specifier::parse(a),
+        lpm_resolver::Specifier::parse(b),
+    )
+    else {
+        return false;
+    };
+    if ref_a != ref_b {
+        return false;
+    }
+    if url_a == url_b {
+        return true;
+    }
+    matches!(
+        (
+            super::github_source::canonicalize_github_repository(&url_a),
+            super::github_source::canonicalize_github_repository(&url_b),
+        ),
+        (Ok(repo_a), Ok(repo_b)) if repo_a == repo_b
+    )
+}
+
+fn declared_git_match<'a>(
+    declared_git_specs: &'a HashMap<String, Vec<String>>,
+    local_name: &str,
+    raw_spec: &str,
+) -> Option<&'a str> {
+    declared_git_specs.get(local_name).and_then(|specs| {
+        specs
+            .iter()
+            .find(|declared| git_specs_match(raw_spec, declared))
+            .map(String::as_str)
+    })
+}
+
+fn blocked_exotic_git_error(
+    local_name: &str,
+    shown: &str,
+    parent_source_string: &str,
+    mode: WorkspaceTransitiveMode,
+) -> LpmError {
+    let reason = match mode {
+        WorkspaceTransitiveMode::SourceGraph => {
+            "exotic git subdependency blocked by block-exotic-subdeps; \
+             declare it directly at the project root or disable via \
+             `lpm config exotic-subdeps`"
+        }
+        WorkspaceTransitiveMode::LinkedMember | WorkspaceTransitiveMode::RootSymlinkOnly => {
+            "exotic git subdependency blocked by block-exotic-subdeps; \
+             declare it directly at the project root"
+        }
+    };
+    LpmError::Resolution(Box::new(lpm_common::ResolutionErrorContext {
+        package: local_name.to_string(),
+        requested: shown.to_string(),
+        dependency: local_name.to_string(),
+        required_by: Some(parent_source_string.to_string()),
+        kind: lpm_common::ResolutionFailureKind::PolicyBlocked,
+        reason: reason.to_string(),
+        available_versions: None,
+        newest_version: None,
+        derivation: None,
+    }))
+}
+
+fn warn_skipped_optional_exotic_git(
+    local_name: &str,
+    shown: &str,
+    parent_source_string: &str,
+    json_output: bool,
+) {
+    tracing::warn!(
+        "optional exotic git subdependency {:?} ({shown}) from {} skipped by block-exotic-subdeps",
+        local_name,
+        parent_source_string,
+    );
+    if !json_output {
+        output::warn(&format!(
+            "optional exotic git subdependency {:?} ({shown}) from {} skipped by block-exotic-subdeps",
+            local_name, parent_source_string,
+        ));
+    }
+}
+
+fn collect_required_local_sources(
+    install_pkgs: &[InstallPackage],
+    source_deps: &HashMap<String, Vec<SourceDep>>,
+) -> HashSet<String> {
+    let mut required = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for pkg in install_pkgs {
+        if !pkg.optional && required.insert(pkg.source.clone()) {
+            queue.push_back(pkg.source.clone());
+        }
+    }
+    while let Some(source) = queue.pop_front() {
+        let Some(specs) = source_deps.get(&source) else {
+            continue;
+        };
+        for spec in specs {
+            if spec.optional {
+                continue;
+            }
+            if let Some(target) = &spec.target_source
+                && required.insert(target.clone())
+            {
+                queue.push_back(target.clone());
+            }
+        }
+    }
+    required
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expand_local_source_install_packages(
     project_dir: &Path,
     deps: &mut HashMap<String, String>,
@@ -900,6 +1054,33 @@ pub(super) fn expand_local_source_install_packages(
     json_output: bool,
     workspace_transitives: WorkspaceTransitiveMode,
     auto_install_peers: bool,
+    block_exotic_subdeps: bool,
+) -> Result<LocalSourceExpansionResult, LpmError> {
+    let empty_root_git = HashMap::new();
+    expand_local_source_install_packages_with_root_git(
+        project_dir,
+        deps,
+        install_pkgs,
+        workspace_members,
+        json_output,
+        workspace_transitives,
+        auto_install_peers,
+        block_exotic_subdeps,
+        &empty_root_git,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expand_local_source_install_packages_with_root_git(
+    project_dir: &Path,
+    deps: &mut HashMap<String, String>,
+    install_pkgs: &mut Vec<InstallPackage>,
+    workspace_members: &[WorkspaceMemberLink],
+    json_output: bool,
+    workspace_transitives: WorkspaceTransitiveMode,
+    auto_install_peers: bool,
+    block_exotic_subdeps: bool,
+    explicit_root_git_specs: &HashMap<String, Vec<String>>,
 ) -> Result<LocalSourceExpansionResult, LpmError> {
     let mut source_deps_out: HashMap<String, Vec<SourceDep>> = HashMap::new();
     let mut visited_realpaths = VisitedFolders::with_capacity(install_pkgs.len());
@@ -941,6 +1122,24 @@ pub(super) fn expand_local_source_install_packages(
             promoted_git_root_names,
         });
     }
+    let mut root_declared_git_specs = explicit_root_git_specs.clone();
+    for (local_name, raw_spec) in deps.iter() {
+        if matches!(
+            lpm_resolver::Specifier::parse(raw_spec),
+            Ok(lpm_resolver::Specifier::Git { .. })
+        ) {
+            root_declared_git_specs
+                .entry(local_name.clone())
+                .or_default()
+                .push(raw_spec.clone());
+        }
+    }
+    let mut exotic_git = ExoticGitWalkState {
+        block_exotic_subdeps,
+        root_declared_git_specs: &root_declared_git_specs,
+        member_declared_git_specs: HashMap::new(),
+        deferred_optional_blocked: Vec::new(),
+    };
     let workspace_index = WorkspaceOverlapIndex::new(workspace_members);
     let project_realpath = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
     for (parent_source_string, parent_abs, inherited_optional) in immediate_dir_link {
@@ -966,7 +1165,34 @@ pub(super) fn expand_local_source_install_packages(
             &mut promoted_git_root_names,
             inherited_optional,
             auto_install_peers,
+            &mut exotic_git,
         )?;
+    }
+    if !exotic_git.deferred_optional_blocked.is_empty() {
+        let required_sources = collect_required_local_sources(install_pkgs, &source_deps_out);
+        for deferred in exotic_git.deferred_optional_blocked {
+            if required_sources.contains(&deferred.parent_source) {
+                return Err(blocked_exotic_git_error(
+                    &deferred.local_name,
+                    &deferred.shown,
+                    &deferred.parent_source,
+                    deferred.mode,
+                ));
+            }
+            warn_skipped_optional_exotic_git(
+                &deferred.local_name,
+                &deferred.shown,
+                &deferred.parent_source,
+                json_output,
+            );
+            if let Some(specs) = source_deps_out.get_mut(&deferred.parent_source) {
+                specs.retain(|spec| {
+                    !(matches!(spec.kind, DepKind::Git)
+                        && spec.local_name == deferred.local_name
+                        && spec.raw_spec == deferred.raw_spec)
+                });
+            }
+        }
     }
 
     Ok(LocalSourceExpansionResult {
@@ -986,6 +1212,7 @@ pub(super) fn replayed_root_symlink_member_links(
     packages: &[InstallPackage],
     workspace_members: &[WorkspaceMemberLink],
     auto_install_peers: bool,
+    block_exotic_subdeps: bool,
 ) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
     if workspace_members.is_empty() {
         return Ok(Vec::new());
@@ -1008,6 +1235,7 @@ pub(super) fn replayed_root_symlink_member_links(
         true,
         WorkspaceTransitiveMode::RootSymlinkOnly,
         auto_install_peers,
+        block_exotic_subdeps,
     )?;
     Ok(expansion.additional_workspace_links)
 }
@@ -1226,6 +1454,7 @@ pub(super) fn workspace_member_root_packages(
     Ok(install_pkgs)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pre_resolve_v2_direct_workspace_member_deps(
     project_dir: &Path,
     deps: &mut HashMap<String, String>,
@@ -1234,6 +1463,7 @@ pub(super) fn pre_resolve_v2_direct_workspace_member_deps(
     root_optional_dependency_names: &HashSet<String>,
     json_output: bool,
     auto_install_peers: bool,
+    block_exotic_subdeps: bool,
 ) -> Result<V2WorkspaceRootPreResolveResult, LpmError> {
     if direct_workspace_member_deps.is_empty() {
         return Ok(V2WorkspaceRootPreResolveResult {
@@ -1261,6 +1491,7 @@ pub(super) fn pre_resolve_v2_direct_workspace_member_deps(
         json_output,
         WorkspaceTransitiveMode::SourceGraph,
         auto_install_peers,
+        block_exotic_subdeps,
     )?;
     let optional_registry_roots = merge_optional_registry_roots(
         &dependency_names_before_expansion,
@@ -1446,6 +1677,7 @@ pub(super) async fn pre_resolve_non_registry_deps(
         &HashSet::new(),
         &HashSet::new(),
         true,
+        true,
         None,
         &TarballFirewalls::OFF,
     )
@@ -1465,6 +1697,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     inherited_optional_registry_roots: &HashSet<String>,
     promoted_git_root_names: &HashSet<String>,
     auto_install_peers: bool,
+    block_exotic_subdeps: bool,
     locked_integrities: Option<&super::LockedIntegrities>,
     firewalls: &TarballFirewalls<'_>,
 ) -> Result<NonRegistryPreResolveResult, LpmError> {
@@ -1618,6 +1851,15 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         link_specs,
         git_specs,
     } = partition_non_registry_dependency_specs(deps, &file_kinds);
+
+    let mut root_declared_git_specs: HashMap<String, Vec<String>> =
+        HashMap::with_capacity(git_specs.len());
+    for (local_name, raw, _, _) in &git_specs {
+        root_declared_git_specs
+            .entry(local_name.clone())
+            .or_default()
+            .push(raw.clone());
+    }
 
     if tarball_url_specs.is_empty()
         && file_tarball_specs.is_empty()
@@ -2487,7 +2729,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         source_deps: mut source_deps_out,
         additional_workspace_links: expanded_workspace_links,
         promoted_git_root_names: _,
-    } = expand_local_source_install_packages(
+    } = expand_local_source_install_packages_with_root_git(
         project_dir,
         deps,
         &mut install_pkgs,
@@ -2499,7 +2741,12 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             WorkspaceTransitiveMode::RootSymlinkOnly
         },
         auto_install_peers,
+        block_exotic_subdeps,
+        &root_declared_git_specs,
     )?;
+    if !resolved_git_sources.is_empty() {
+        bind_resolved_git_source_dependencies(&mut source_deps_out, &resolved_git_sources);
+    }
     additional_workspace_links.extend(expanded_workspace_links);
     source_deps_out.extend(archive_source_deps);
     let optional_registry_roots = merge_optional_registry_roots(
@@ -3816,6 +4063,7 @@ fn promote_workspace_member_source_graph(
     promoted_git_root_names: &mut HashSet<String>,
     inherited_optional: bool,
     auto_install_peers: bool,
+    exotic_git: &mut ExoticGitWalkState<'_>,
 ) -> Result<(), LpmError> {
     let realpath = match crate::workspace_discovery_cache::canonicalize_cached(
         matched_member.resolution_dir(),
@@ -3906,6 +4154,7 @@ fn promote_workspace_member_source_graph(
         promoted_git_root_names,
         inherited_optional || spec.optional,
         auto_install_peers,
+        exotic_git,
     )
 }
 
@@ -3929,6 +4178,7 @@ fn recurse_local_source_deps_with_index(
     promoted_git_root_names: &mut HashSet<String>,
     inherited_optional: bool,
     auto_install_peers: bool,
+    exotic_git: &mut ExoticGitWalkState<'_>,
 ) -> Result<(), LpmError> {
     if current_depth > max_depth {
         return Ok(());
@@ -3942,7 +4192,20 @@ fn recurse_local_source_deps_with_index(
         }
     }
 
-    for spec in specs.iter_mut() {
+    let is_workspace_member = workspace_index.is_workspace_member(source_dir);
+    if is_workspace_member {
+        for spec in &specs {
+            if matches!(spec.kind, DepKind::Git) && spec.auto_install {
+                exotic_git
+                    .member_declared_git_specs
+                    .entry(spec.local_name.clone())
+                    .or_default()
+                    .push(spec.raw_spec.clone());
+            }
+        }
+    }
+    let mut skipped_optional_git: Vec<usize> = Vec::new();
+    for (spec_idx, spec) in specs.iter_mut().enumerate() {
         match spec.kind {
             DepKind::Registry => {
                 if !spec.auto_install {
@@ -3955,6 +4218,61 @@ fn recurse_local_source_deps_with_index(
             DepKind::Git => {
                 if !spec.auto_install {
                     continue;
+                }
+                if let Some(root_raw) = declared_git_match(
+                    exotic_git.root_declared_git_specs,
+                    &spec.local_name,
+                    &spec.raw_spec,
+                ) {
+                    spec.raw_spec = root_raw.to_string();
+                    continue;
+                }
+                let matched_member_raw = (!is_workspace_member)
+                    .then(|| {
+                        declared_git_match(
+                            &exotic_git.member_declared_git_specs,
+                            &spec.local_name,
+                            &spec.raw_spec,
+                        )
+                    })
+                    .flatten()
+                    .map(str::to_string);
+                if exotic_git.block_exotic_subdeps
+                    && !is_workspace_member
+                    && matched_member_raw.is_none()
+                {
+                    let shown = lpm_resolver::spec_without_url_secrets(&spec.raw_spec);
+                    if spec.optional {
+                        warn_skipped_optional_exotic_git(
+                            &spec.local_name,
+                            &shown,
+                            parent_source_string,
+                            json_output,
+                        );
+                        skipped_optional_git.push(spec_idx);
+                        continue;
+                    }
+                    if inherited_optional {
+                        exotic_git
+                            .deferred_optional_blocked
+                            .push(DeferredBlockedGit {
+                                parent_source: parent_source_string.to_string(),
+                                local_name: spec.local_name.clone(),
+                                raw_spec: spec.raw_spec.clone(),
+                                shown: shown.into_owned(),
+                                mode: workspace_transitives,
+                            });
+                        continue;
+                    }
+                    return Err(blocked_exotic_git_error(
+                        &spec.local_name,
+                        &shown,
+                        parent_source_string,
+                        workspace_transitives,
+                    ));
+                }
+                if let Some(member_raw) = matched_member_raw {
+                    spec.raw_spec = member_raw;
                 }
                 if matches!(
                     workspace_transitives,
@@ -4084,6 +4402,7 @@ fn recurse_local_source_deps_with_index(
                     promoted_git_root_names,
                     optional_path,
                     auto_install_peers,
+                    exotic_git,
                 )?;
             }
             DepKind::FileDir | DepKind::Link => {
@@ -4240,6 +4559,7 @@ fn recurse_local_source_deps_with_index(
                                 promoted_git_root_names,
                                 optional_path,
                                 auto_install_peers,
+                                exotic_git,
                             )?;
                         }
                         continue;
@@ -4331,9 +4651,13 @@ fn recurse_local_source_deps_with_index(
                     promoted_git_root_names,
                     inherited_optional || spec.optional,
                     auto_install_peers,
+                    exotic_git,
                 )?;
             }
         }
+    }
+    for idx in skipped_optional_git.into_iter().rev() {
+        specs.remove(idx);
     }
     source_deps_out.insert(parent_source_string.to_string(), specs);
     Ok(())

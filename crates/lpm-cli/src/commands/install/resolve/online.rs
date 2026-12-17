@@ -230,6 +230,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             &v2_workspace_root_pre_resolve.optional_registry_roots,
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
+            resolver_policy.block_exotic_subdeps(),
             locked_integrities,
             &TarballFirewalls {
                 npm: Some(NpmFirewallPrecheck {
@@ -1116,6 +1117,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             &packages,
             all_workspace_members,
             auto_install_peers,
+            resolver_policy.block_exotic_subdeps(),
         )?;
         if omit_policy.optional {
             filter_optional_workspace_member_links(&mut replayed);

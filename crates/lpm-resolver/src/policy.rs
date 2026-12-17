@@ -259,6 +259,7 @@ pub struct ResolverPolicy {
     trust_policy_exclude: Option<Arc<PackagePolicyExclusionSet>>,
     trust_policy_ignore_after_secs: Option<u64>,
     trust_policy_ignore_after_cutoff_unix: Option<i64>,
+    block_exotic_subdeps: bool,
     /// Whether [`Self::cached_metadata_window`] may grant a window.
     cached_metadata_reuse: bool,
 }
@@ -276,6 +277,7 @@ impl Default for ResolverPolicy {
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
+            block_exotic_subdeps: true,
             cached_metadata_reuse: true,
         }
     }
@@ -306,7 +308,7 @@ impl ResolverPolicy {
             "direct"
         };
         format!(
-            "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}",
+            "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}",
             self.minimum_release_age_secs,
             self.cutoff_unix,
             self.trust_policy,
@@ -315,6 +317,7 @@ impl ResolverPolicy {
             release_age_scope,
             trust_excludes_key,
             self.trust_policy_ignore_after_cutoff_unix,
+            self.block_exotic_subdeps,
         )
     }
 
@@ -437,6 +440,7 @@ impl ResolverPolicy {
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
+            block_exotic_subdeps: true,
             cached_metadata_reuse: true,
         }
     }
@@ -466,6 +470,12 @@ impl ResolverPolicy {
         self
     }
 
+    #[must_use]
+    pub fn with_block_exotic_subdeps(mut self, block: bool) -> Self {
+        self.block_exotic_subdeps = block;
+        self
+    }
+
     #[cfg(test)]
     pub fn with_cutoff_unix(
         minimum_release_age_secs: u64,
@@ -483,6 +493,7 @@ impl ResolverPolicy {
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
+            block_exotic_subdeps: true,
             cached_metadata_reuse: true,
         }
     }
@@ -505,6 +516,7 @@ impl ResolverPolicy {
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
+            block_exotic_subdeps: true,
             cached_metadata_reuse: true,
         }
     }
@@ -527,6 +539,7 @@ impl ResolverPolicy {
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
+            block_exotic_subdeps: true,
             cached_metadata_reuse: true,
         }
     }
@@ -726,6 +739,11 @@ impl ResolverPolicy {
         published_at
             .and_then(parse_npm_time_unix)
             .is_some_and(|published_unix| published_unix <= cutoff)
+    }
+
+    #[inline]
+    pub fn block_exotic_subdeps(&self) -> bool {
+        self.block_exotic_subdeps
     }
 
     pub fn release_time_status(&self, published_at: Option<&str>) -> ReleaseTimeStatus {

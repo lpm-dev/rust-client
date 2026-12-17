@@ -72,6 +72,7 @@ impl GlobalConfig {
         self.get_trust_policy()?;
         crate::trust_policy_config::read_trust_policy_ignore_after_secs(self)?;
         crate::trust_policy_config::validate_trust_policy_excludes(self)?;
+        self.get_block_exotic_subdeps()?;
         if self.get_value("force-security-floor").is_some()
             && self.get_bool("force-security-floor").is_none()
         {
@@ -180,6 +181,19 @@ impl GlobalConfig {
             .and_then(lpm_resolver::TrustPolicyMode::parse)
             .map(Some)
             .ok_or_else(|| invalid_security_control(TRUST_POLICY_KEY, "off or no-downgrade"))
+    }
+
+    pub fn get_block_exotic_subdeps(&self) -> Result<Option<bool>, LpmError> {
+        let key = crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY;
+        if self.get_value(key).is_none() {
+            return Ok(None);
+        }
+        self.get_bool(key).map(Some).ok_or_else(|| {
+            invalid_security_control(
+                key,
+                "a Boolean or true/false, 1/0, yes/no, on/off, enabled/disabled string",
+            )
+        })
     }
 
     pub(crate) fn get_typosquat_guard_mode(&self) -> Option<TyposquatGuardSelection> {

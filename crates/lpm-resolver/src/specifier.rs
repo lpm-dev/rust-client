@@ -284,6 +284,30 @@ impl Specifier {
     }
 }
 
+/// Returns a human-readable kind label when `input` classifies as an exotic
+/// (non-registry, non-workspace) dependency specifier such as git, tarball URL,
+/// `file:`, or `link:`.
+pub fn exotic_subdep_kind(input: &str) -> Option<&'static str> {
+    fn classify(spec: &Specifier) -> Option<&'static str> {
+        match spec {
+            Specifier::Git { .. } => Some("git"),
+            Specifier::Tarball { .. } => Some("tarball URL"),
+            Specifier::File { .. } => Some("file:"),
+            Specifier::Link { .. } => Some("link:"),
+            Specifier::SemverRange(_) | Specifier::NpmAlias { .. } | Specifier::Workspace(_) => {
+                None
+            }
+        }
+    }
+
+    match Specifier::parse(input).ok()? {
+        Specifier::NpmAlias { range, .. } => Specifier::parse(&range)
+            .ok()
+            .and_then(|inner| classify(&inner)),
+        other => classify(&other),
+    }
+}
+
 // ── Unknown-protocol detection ──────────────────────────────────────────────
 
 /// Known protocol prefix tokens (the part before `:` only — `git+http`

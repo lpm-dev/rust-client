@@ -303,6 +303,7 @@ pub(in crate::commands::install) async fn run(
     pre_resolved_install_pkgs: &[InstallPackage],
     pre_resolved_source_deps: &HashMap<String, Vec<SourceDep>>,
     workspace_member_deps: &[WorkspaceMemberLink],
+    all_workspace_members: &[WorkspaceMemberLink],
     own_workspace_peers: &OwnWorkspacePeers,
     catalog_resolutions: super::super::lockfile::CatalogResolutions<'_>,
     current_patches: &HashMap<String, PatchedDependencyEntry>,
@@ -539,6 +540,8 @@ pub(in crate::commands::install) async fn run(
                 client.as_ref(),
                 gate_stats.as_ref(),
                 auto_install_peers,
+                all_workspace_members,
+                resolver_policy.block_exotic_subdeps(),
             )?;
             dedupe_install_packages_by_identity(&mut install_packages)?;
             install_packages

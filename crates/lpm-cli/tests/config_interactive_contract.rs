@@ -567,7 +567,7 @@ mod unix {
         let (status, transcript) = run_in_terminal(
             command,
             &[
-                ("What do you want to configure?", b"jjjjjj\r"),
+                ("What do you want to configure?", b"jjjjjjj\r"),
                 ("How should LPM handle suspicious package names?", b"jjjj\r"),
                 ("Are you sure you want typosquat-guard = off", b"n"),
                 ("Aborted. No config change.", b"jjjjjjjjjjjjjjjjjjjj\r"),

@@ -48,8 +48,8 @@ use wizards::{
     parse_firewall_mode_selection, parse_integrity_policy_selection, parse_sigstore_assignment,
     parse_trust_policy_value, parse_typosquat_guard_selection, persist_skill_settings,
     persist_socket_firewall, read_skill_settings, read_socket_settings, read_string_value,
-    run_firewall_wizard, run_integrations_menu, run_integrity_wizard, run_lpm_dev_wizard,
-    run_lpm_insights_wizard, run_lpm_skills_wizard, run_npm_skills_wizard,
+    run_exotic_subdeps_wizard, run_firewall_wizard, run_integrations_menu, run_integrity_wizard,
+    run_lpm_dev_wizard, run_lpm_insights_wizard, run_lpm_skills_wizard, run_npm_skills_wizard,
     run_release_age_configuration_wizard, run_release_age_policy_wizard, run_release_age_wizard,
     run_sandbox_wizard, run_scripts_wizard, run_signatures_wizard, run_sigstore_wizard,
     run_skills_wizard, run_socket_wizard, run_source_analysis_wizard, run_triage_wizard,
@@ -138,6 +138,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "trust-policy",
     "trust-policy-ignore-after",
     "trust-policy-exclude",
+    "exotic-subdeps",
     "typosquat",
     "firewall",
     "integrity",
@@ -163,6 +164,7 @@ pub(crate) const SET_ACTIONS: &[&str] = &[
     "signatures",
     "trust-policy",
     "trust-policy-ignore-after",
+    "exotic-subdeps",
     "typosquat",
     "firewall",
     "integrity",
@@ -194,6 +196,7 @@ enum ConfigAction {
     TrustPolicy,
     TrustPolicyIgnoreAfter,
     TrustPolicyExclude,
+    ExoticSubdeps,
     Typosquat,
     Firewall,
     Integrity,
@@ -233,6 +236,7 @@ impl ConfigAction {
             "trust-policy" => Self::TrustPolicy,
             "trust-policy-ignore-after" => Self::TrustPolicyIgnoreAfter,
             "trust-policy-exclude" => Self::TrustPolicyExclude,
+            "exotic-subdeps" => Self::ExoticSubdeps,
             "typosquat" => Self::Typosquat,
             "firewall" => Self::Firewall,
             "integrity" => Self::Integrity,
@@ -340,6 +344,9 @@ pub async fn run(
                 json_output,
             )
             .await;
+        }
+        ConfigAction::ExoticSubdeps => {
+            return run_exotic_subdeps_wizard(&config_path, set, json_output).await;
         }
         ConfigAction::Typosquat => {
             return run_typosquat_wizard(&config_path, set, json_output).await;
@@ -602,6 +609,15 @@ pub async fn run(
                             &format!("lpm config set {key} {value}"),
                         )?;
                     }
+                    crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY => {
+                        let requested = parse_config_bool(value)
+                            .map_err(|message| LpmError::Config(format!("`{key}` {message}")))?;
+                        crate::security_approval::authorize_persistent_block_exotic_subdeps(
+                            requested,
+                            json_output,
+                            &format!("lpm config set {key} {requested}"),
+                        )?;
+                    }
                     INTEGRITY_KEY => {
                         parse_integrity_policy_selection(value)?;
                     }
@@ -636,6 +652,7 @@ pub async fn run(
                             SIGNATURES_KEY
                                 | FETCH_LPM_SECURITY_INSIGHTS_KEY
                                 | INSTALL_TIME_SOURCE_ANALYSIS_KEY
+                                | crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY
                         ) {
                             toml::Value::Boolean(parse_config_bool(value).map_err(|message| {
                                 LpmError::Config(format!("`{key}` {message}"))
@@ -667,6 +684,7 @@ pub async fn run(
                     SIGNATURES_KEY
                         | FETCH_LPM_SECURITY_INSIGHTS_KEY
                         | INSTALL_TIME_SOURCE_ANALYSIS_KEY
+                        | crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY
                 ) {
                     serde_json::Value::Bool(
                         parse_config_bool(value)
@@ -820,6 +838,13 @@ pub async fn run(
                     }
                     crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY => {
                         crate::security_approval::authorize_persistent_trust_policy_exclude_clear()?;
+                    }
+                    crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY => {
+                        crate::security_approval::authorize_persistent_block_exotic_subdeps(
+                            crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS,
+                            json_output,
+                            &format!("lpm config delete {key}"),
+                        )?;
                     }
                     _ => {}
                 }
@@ -1007,6 +1032,11 @@ async fn run_guided_config_menu(
                 format!("current: {}", summary.trust_policy),
             )
             .item(
+                "exotic-subdeps",
+                "Block exotic subdependencies",
+                format!("current: {}", summary.block_exotic_subdeps),
+            )
+            .item(
                 "typosquat",
                 "Typosquat guard",
                 format!("current: {}", summary.typosquat_guard),
@@ -1062,6 +1092,7 @@ async fn run_guided_config_menu(
             "sigstore" => run_sigstore_wizard(config_path, None, false).await,
             "signatures" => run_signatures_wizard(config_path, None, false).await,
             "trust-policy" => run_trust_policy_wizard(config_path, None, false).await,
+            "exotic-subdeps" => run_exotic_subdeps_wizard(config_path, None, false).await,
             "typosquat" => run_typosquat_wizard(config_path, None, false).await,
             "firewall" => run_firewall_wizard(config_path, None, false).await,
             "integrity" => run_integrity_wizard(config_path, None, false).await,
@@ -1107,6 +1138,7 @@ struct GuidedConfigSummary {
     sigstore_availability: String,
     signatures: &'static str,
     trust_policy: String,
+    block_exotic_subdeps: &'static str,
     typosquat_guard: String,
     firewall_mode: String,
     integrity_mode: String,
@@ -1174,6 +1206,12 @@ fn read_guided_config_summary(
             .as_str()
             .to_string()
         },
+        block_exotic_subdeps: format_bool_enabled(match global.get_block_exotic_subdeps()? {
+            Some(value) => value,
+            None => crate::security_approval::load_effective_authorized_posture()?
+                .posture
+                .block_exotic_subdeps(),
+        }),
         typosquat_guard: format_current_typosquat_guard(global.get_typosquat_guard_mode()),
         firewall_mode: format_current_firewall_mode(crate::npm_firewall_config::config_mode(
             &global,

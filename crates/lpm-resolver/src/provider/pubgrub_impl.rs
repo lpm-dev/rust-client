@@ -4,8 +4,13 @@ use super::types::{PendingOverride, PubGrubSolution};
 /// The versions of a package that declare a required dependency with
 /// something other than a registry range, such as `github:owner/repo`, which
 /// this resolver can't follow. Each maps to the reason PubGrub reports.
-pub(crate) fn unusable_versions_of(info: &CachedPackageInfo) -> HashMap<NpmVersion, String> {
+pub(crate) fn unusable_versions_of(
+    package: &CanonicalKey,
+    info: &CachedPackageInfo,
+    overrides: &OverrideSet,
+) -> HashMap<NpmVersion, String> {
     let mut unusable = HashMap::new();
+    let parent_name = (!overrides.is_empty()).then(|| package.to_string());
     for version in info.versions.iter() {
         let Some(dependencies) = info.dependencies(&version.to_string()) else {
             continue;
@@ -18,11 +23,24 @@ pub(crate) fn unusable_versions_of(info: &CachedPackageInfo) -> HashMap<NpmVersi
                 continue;
             }
             if let Err(error) = NpmRange::parse_registry_spec(dependency.range) {
+                if !info.workspace_versions.contains(version)
+                    && let Some(parent_name) = parent_name.as_deref()
+                    && crate::specifier::exotic_subdep_kind(dependency.range).is_some()
+                {
+                    let child_name = dependency.alias.unwrap_or(dependency.name);
+                    if let Some(entry) =
+                        overrides.find_match_optional(child_name, None, Some(parent_name))
+                        && NpmRange::parse_registry_spec(entry.target.raw()).is_ok()
+                    {
+                        continue;
+                    }
+                }
+                let shown_range = crate::spec_without_url_secrets(dependency.range);
                 unusable.insert(
                     version.clone(),
                     format!(
                         "because {}@{} is not a registry range: {error}",
-                        dependency.name, dependency.range
+                        dependency.name, shown_range
                     ),
                 );
                 break;
@@ -419,7 +437,7 @@ impl DependencyProvider for LpmDependencyProvider {
         {
             return Ok(Dependencies::Unavailable(reason.clone()));
         }
-        let ver_deps = {
+        let (selected_from_workspace, ver_deps) = {
             let info = match self.cache.get(&key) {
                 Some(info) => info,
                 None => {
@@ -428,6 +446,7 @@ impl DependencyProvider for LpmDependencyProvider {
                     )));
                 }
             };
+            let selected_from_workspace = info.workspace_versions.contains(version);
             let dependencies = match info.dependencies(&ver_str) {
                 Some(dependencies) => dependencies,
                 None => return Ok(Dependencies::Available(DependencyConstraints::default())),
@@ -456,7 +475,7 @@ impl DependencyProvider for LpmDependencyProvider {
                          — provided by parent's tarball"
                 );
             }
-            deps
+            (selected_from_workspace, deps)
         };
 
         // Scope key for a child of a split parent must include the parent's
@@ -592,22 +611,59 @@ impl DependencyProvider for LpmDependencyProvider {
             // Other failure shapes (network blips, npm registry 5xx,
             // platform-incompatible) keep the silent debug behavior —
             // they're expected and noisy.
+            let mut rescued_override = None;
             let npm_range = match NpmRange::parse_registry_spec(dep_range_str) {
                 Ok(r) => r,
                 Err(e) => {
-                    let shown_range = crate::spec_without_url_secrets(dep_range_str);
-                    let detail = format!("invalid range for {pkg}@{shown_range}: {e}");
-                    tracing::debug!("provisionally skipping dep {dep_name}@{shown_range}: {e}");
-                    self.record_skipped_dependency(SkippedDependency::new(
-                        package,
-                        version,
-                        &pkg,
-                        dep_name,
-                        dep_range_str,
-                        edge_is_optional,
-                        SkippedDependencyReason::InvalidRange { detail },
-                    ));
-                    continue;
+                    let parent_name = package.canonical_name();
+                    let child_name = pkg.canonical_name();
+                    let exotic_kind = (!selected_from_workspace)
+                        .then(|| crate::specifier::exotic_subdep_kind(dep_range_str))
+                        .flatten();
+                    if exotic_kind.is_some()
+                        && let Some(entry) = self
+                            .overrides
+                            .find_match_optional(&child_name, None, Some(&parent_name))
+                            .cloned()
+                        && let Ok(override_range) =
+                            NpmRange::parse_registry_spec(entry.target.raw())
+                    {
+                        rescued_override = Some(entry);
+                        override_range
+                    } else if !edge_is_optional
+                        && let Some(exotic_kind) =
+                            exotic_kind.filter(|_| self.policy.block_exotic_subdeps())
+                    {
+                        let detail = format!(
+                            "exotic {exotic_kind} subdependency blocked by \
+                             block-exotic-subdeps; override it to a registry version via \
+                             lpm.overrides"
+                        );
+                        self.record_skipped_dependency(SkippedDependency::new(
+                            package,
+                            version,
+                            &pkg,
+                            dep_name,
+                            dep_range_str,
+                            edge_is_optional,
+                            SkippedDependencyReason::ExoticSubdepBlocked { detail },
+                        ));
+                        continue;
+                    } else {
+                        let shown_range = crate::spec_without_url_secrets(dep_range_str);
+                        let detail = format!("invalid range for {pkg}@{shown_range}: {e}");
+                        tracing::debug!("provisionally skipping dep {dep_name}@{shown_range}: {e}");
+                        self.record_skipped_dependency(SkippedDependency::new(
+                            package,
+                            version,
+                            &pkg,
+                            dep_name,
+                            dep_range_str,
+                            edge_is_optional,
+                            SkippedDependencyReason::InvalidRange { detail },
+                        ));
+                        continue;
+                    }
                 }
             };
 
@@ -651,11 +707,78 @@ impl DependencyProvider for LpmDependencyProvider {
                 self.to_pubgrub_ranges_cached(&pkg, &npm_range, &available)
             };
 
-            let range = self.effective_dependency_range(package, version, dep_name, &pkg, range);
+            let range = if let Some(entry) = rescued_override {
+                self.override_edges.lock().remove(&(
+                    package.clone(),
+                    version.clone(),
+                    dep_name.clone(),
+                ));
+                let canonical = pkg.canonical_name();
+                let parent_name = (!package.is_root()).then(|| package.canonical_name());
+                match self.apply_override_target(&pkg, &entry.target) {
+                    Ok(forced) => {
+                        if let Some(hit) = OverrideHit::changed_selection(
+                            &entry,
+                            canonical,
+                            None,
+                            &forced,
+                            parent_name.as_deref(),
+                        ) {
+                            self.override_edges.lock().insert(
+                                (package.clone(), version.clone(), dep_name.clone()),
+                                PendingOverride {
+                                    child: pkg.clone(),
+                                    hit,
+                                },
+                            );
+                        }
+                        Ranges::singleton(forced)
+                    }
+                    Err(rejection) => {
+                        let shown_target = crate::spec_without_url_secrets(entry.target.raw());
+                        let is_policy_block = matches!(
+                            rejection,
+                            OverrideTargetRejection::ReleaseAge { .. }
+                                | OverrideTargetRejection::MissingReleaseTime
+                                | OverrideTargetRejection::NewerThanKeptDocument
+                                | OverrideTargetRejection::TrustPolicy(_)
+                        );
+                        tracing::warn!(
+                            "override {} could not select target {} for {}: {}",
+                            entry.raw_key,
+                            shown_target,
+                            canonical,
+                            rejection,
+                        );
+                        let detail = format!(
+                            "override {} for {pkg} could not select target {shown_target}: {rejection}",
+                            entry.raw_key
+                        );
+                        let reason = if is_policy_block {
+                            SkippedDependencyReason::ExoticSubdepBlocked { detail }
+                        } else {
+                            SkippedDependencyReason::NoMatchingVersion { detail }
+                        };
+                        self.record_skipped_dependency(SkippedDependency::new(
+                            package,
+                            version,
+                            &pkg,
+                            dep_name,
+                            shown_target.as_ref(),
+                            edge_is_optional,
+                            reason,
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                self.effective_dependency_range(package, version, dep_name, &pkg, range)
+            };
             if !available.iter().any(|version| range.contains(version)) {
                 let host = Platform::current();
+                let shown_range = crate::spec_without_url_secrets(dep_range_str);
                 let detail = format!(
-                    "no available version of {pkg} satisfies {dep_range_str} \
+                    "no available version of {pkg} satisfies {shown_range} \
                      (available={}, os={}, cpu={}, libc={})",
                     available.len(),
                     host.os,
@@ -668,7 +791,7 @@ impl DependencyProvider for LpmDependencyProvider {
                     version,
                     &pkg,
                     dep_name,
-                    dep_range_str,
+                    shown_range.as_ref(),
                     edge_is_optional,
                     SkippedDependencyReason::NoMatchingVersion { detail },
                 ));

@@ -399,6 +399,10 @@ pub(super) struct ResolveState {
     /// drains the trace into `ResolveResult.applied_overrides` at the tail of
     /// each resolver arm.
     pub(super) overrides: OverrideSet,
+    /// Overrides matched while rescuing a non-registry exotic subdep so
+    /// [`process_edge_with_preferred`] applies them once with `from_version: None`.
+    pub(super) rescued_exotic_overrides:
+        HashMap<NodeId, Vec<(String, crate::overrides::OverrideEntry)>>,
     /// Per-consumer record of every `peerDependencies` entry observed during
     /// the walk. **Collected here, never enqueued onto [`Self::task_queue`].**
     /// Peers are intentionally distinct from regular deps: they map to
@@ -528,6 +532,7 @@ impl ResolveState {
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             overrides,
+            rescued_exotic_overrides: HashMap::new(),
             // Most installs declare zero peers at any given level. Even
             // bench/fixture-large produces ~10s of total peer entries
             // across 250+ packages. Start small; Vec::push amortizes.

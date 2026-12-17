@@ -49,6 +49,7 @@ pub(super) struct MergeOutcome {
     pub(super) became_required: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_lockfile_graph_packages(
     project_dir: &Path,
     deps: &HashMap<String, String>,
@@ -57,6 +58,8 @@ pub(super) fn load_lockfile_graph_packages(
     client: &RegistryClient,
     gate_stats: &GateStats,
     auto_install_peers: bool,
+    all_workspace_members: &[WorkspaceMemberLink],
+    block_exotic_subdeps: bool,
 ) -> Result<(Vec<InstallPackage>, Vec<String>), LpmError> {
     let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     let fast = try_lockfile_fast_path_with_optional_roots(
@@ -93,6 +96,12 @@ pub(super) fn load_lockfile_graph_packages(
             fast.lockfile.metadata.lockfile_version
         )));
     }
+    super::super::lockfile::enforce_block_exotic_subdeps_on_install_packages(
+        &fast.packages,
+        project_dir,
+        all_workspace_members,
+        block_exotic_subdeps,
+    )?;
     Ok((fast.packages, fast.lockfile.ambient_peer_installs.clone()))
 }
 
