@@ -1271,6 +1271,29 @@ pub fn inspect_and_substitute_request(
     connect_port: u16,
     bindings: &[ActiveHttpBinding],
 ) -> Result<SubstitutionOutcome, RequestRejection> {
+    inspect_and_substitute_request_with_scanner(
+        method,
+        uri,
+        headers,
+        is_http2,
+        connect_host,
+        connect_port,
+        bindings,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inspect_and_substitute_request_with_scanner(
+    method: &Method,
+    uri: &mut Uri,
+    headers: &mut HeaderMap,
+    is_http2: bool,
+    connect_host: &str,
+    connect_port: u16,
+    bindings: &[ActiveHttpBinding],
+    scanner: Option<&StandinScanner>,
+) -> Result<SubstitutionOutcome, RequestRejection> {
     validate_request_authority(uri, headers, is_http2, connect_host, connect_port)?;
 
     let raw_path = uri.path().to_owned();
@@ -1282,41 +1305,70 @@ pub fn inspect_and_substitute_request(
     // (sending a stand-in bound to host B over host A's tunnel) and unauthorized
     // placements anywhere in path, headers, or query.
     let decoded_basics = decode_all_basic_auths(headers);
-    let mut found_any_standin = false;
+    let decoded_query = raw_query
+        .as_deref()
+        .and_then(|q| percent_decode_str(q).decode_utf8().ok());
     let mut matched_bindings: Vec<usize> = Vec::new();
 
-    for (idx, active) in bindings.iter().enumerate() {
-        let s = active.standin.as_str();
-        if s.is_empty() {
-            continue;
-        }
-        let present = request_contains_standin(
+    if let Some(scanner) = scanner {
+        let present_indices = scanner.find_present_bindings_in_request(
             &raw_path,
             &parsed_path.canonical,
             raw_query.as_deref(),
+            decoded_query.as_ref(),
             headers,
             &decoded_basics,
-            s,
+            bindings.len(),
         );
-        if !present {
-            continue;
+        for idx in present_indices {
+            let active = &bindings[idx];
+            if !binding_matches_host(&active.binding, connect_host) {
+                return Err(RequestRejection::new(
+                    StatusCode::FORBIDDEN,
+                    "credential_endpoint_mismatch",
+                    format!(
+                        "stand-in for {} sent to non-bound host {}",
+                        active.env_key, connect_host
+                    ),
+                    Some(active.env_key.clone()),
+                ));
+            }
+            matched_bindings.push(idx);
         }
-        found_any_standin = true;
-        if !binding_matches_host(&active.binding, connect_host) {
-            return Err(RequestRejection::new(
-                StatusCode::FORBIDDEN,
-                "credential_endpoint_mismatch",
-                format!(
-                    "stand-in for {} sent to non-bound host {}",
-                    active.env_key, connect_host
-                ),
-                Some(active.env_key.clone()),
-            ));
+    } else {
+        for (idx, active) in bindings.iter().enumerate() {
+            let s = active.standin.as_str();
+            if s.is_empty() {
+                continue;
+            }
+            let present = request_contains_standin(
+                &raw_path,
+                &parsed_path.canonical,
+                raw_query.as_deref(),
+                decoded_query.as_deref(),
+                headers,
+                &decoded_basics,
+                s,
+            );
+            if !present {
+                continue;
+            }
+            if !binding_matches_host(&active.binding, connect_host) {
+                return Err(RequestRejection::new(
+                    StatusCode::FORBIDDEN,
+                    "credential_endpoint_mismatch",
+                    format!(
+                        "stand-in for {} sent to non-bound host {}",
+                        active.env_key, connect_host
+                    ),
+                    Some(active.env_key.clone()),
+                ));
+            }
+            matched_bindings.push(idx);
         }
-        matched_bindings.push(idx);
     }
 
-    if !found_any_standin {
+    if matched_bindings.is_empty() {
         return Ok(SubstitutionOutcome {
             canonical_path: parsed_path.canonical,
             ..Default::default()
@@ -1548,6 +1600,82 @@ impl StandinScanner {
         self.max_standin_len
     }
 
+    /// Finds all binding indices whose stand-in appears anywhere in the request
+    /// metadata (path, query, headers, or decoded Basic auth credentials) in
+    /// sorted binding-index order using one linear Aho-Corasick pass per field.
+    #[allow(clippy::too_many_arguments)]
+    fn find_present_bindings_in_request(
+        &self,
+        raw_path: &str,
+        canonical_path: &str,
+        raw_query: Option<&str>,
+        decoded_query: Option<&std::borrow::Cow<'_, str>>,
+        headers: &HeaderMap,
+        decoded_basics: &[(String, String)],
+        binding_count: usize,
+    ) -> Vec<usize> {
+        let Some(ref ac) = self.ac else {
+            return Vec::new();
+        };
+        let mut mask: u64 = 0;
+        let mut overflow: Vec<bool> = Vec::new();
+        let mut scan = |haystack: &[u8]| {
+            if haystack.is_empty() {
+                return;
+            }
+            for m in ac.find_overlapping_iter(haystack) {
+                let idx = self.pattern_to_binding[m.pattern().as_usize()];
+                assert!(
+                    idx < binding_count,
+                    "StandinScanner must be constructed from the same bindings slice"
+                );
+                if idx < 64 {
+                    mask |= 1u64 << idx;
+                } else {
+                    if overflow.is_empty() {
+                        overflow.resize(binding_count - 64, false);
+                    }
+                    overflow[idx - 64] = true;
+                }
+            }
+        };
+        scan(raw_path.as_bytes());
+        if canonical_path != raw_path {
+            scan(canonical_path.as_bytes());
+        }
+        if let Some(q) = raw_query {
+            scan(q.as_bytes());
+        }
+        if let Some(std::borrow::Cow::Owned(dq)) = decoded_query {
+            scan(dq.as_bytes());
+        }
+        for val in headers.values() {
+            if let Ok(v) = val.to_str() {
+                scan(v.as_bytes());
+            }
+        }
+        for (u, p) in decoded_basics {
+            scan(u.as_bytes());
+            scan(p.as_bytes());
+        }
+        if mask == 0 && overflow.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(mask.count_ones() as usize + overflow.len().min(8));
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            out.push(idx);
+            bits &= bits - 1;
+        }
+        for (offset, present) in overflow.into_iter().enumerate() {
+            if present {
+                out.push(64 + offset);
+            }
+        }
+        out
+    }
+
     /// Scans `body` in linear time for any session stand-in.
     ///
     /// - Stand-in for another bound host -> `403 credential_endpoint_mismatch`.
@@ -1629,6 +1757,7 @@ fn request_contains_standin(
     raw_path: &str,
     canonical_path: &str,
     raw_query: Option<&str>,
+    decoded_query: Option<&str>,
     headers: &HeaderMap,
     decoded_basics: &[(String, String)],
     standin: &str,
@@ -1636,15 +1765,10 @@ fn request_contains_standin(
     if raw_path.contains(standin) || canonical_path.contains(standin) {
         return true;
     }
-    if let Some(q) = raw_query {
-        if q.contains(standin) {
-            return true;
-        }
-        if let Ok(decoded) = percent_decode_str(q).decode_utf8()
-            && decoded.contains(standin)
-        {
-            return true;
-        }
+    if raw_query.is_some_and(|q| q.contains(standin))
+        || decoded_query.is_some_and(|dq| dq.contains(standin))
+    {
+        return true;
     }
     for val in headers.values() {
         if let Ok(v) = val.to_str()
@@ -2721,5 +2845,111 @@ mod tests {
             let hit = s.push(&input) || s.finish();
             assert_eq!(hit, expected, "scanner result mismatch: {label}");
         }
+    }
+
+    #[test]
+    fn scanner_path_detects_endpoint_mismatch_across_header_query_decoded_query_and_basic_auth() {
+        let standin = "standin_openai_1234567890123456";
+        let bindings = vec![sample_openai_binding(
+            standin,
+            "real_openai_secret_9876543210",
+        )];
+        let scanner = StandinScanner::new(&bindings).unwrap();
+
+        // 1. Wrong-host header leak
+        let mut uri: Uri = "/v1/messages".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("api.anthropic.com"));
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {standin}")).unwrap(),
+        );
+        let err = inspect_and_substitute_request_with_scanner(
+            &Method::POST,
+            &mut uri,
+            &mut headers,
+            false,
+            "api.anthropic.com",
+            443,
+            &bindings,
+            Some(&scanner),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "credential_endpoint_mismatch");
+
+        // 2. Wrong-host raw query leak
+        let mut uri: Uri = format!("/v1/messages?key={standin}").parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("api.anthropic.com"));
+        let err = inspect_and_substitute_request_with_scanner(
+            &Method::GET,
+            &mut uri,
+            &mut headers,
+            false,
+            "api.anthropic.com",
+            443,
+            &bindings,
+            Some(&scanner),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "credential_endpoint_mismatch");
+
+        // 3. Wrong-host percent-encoded query leak
+        let encoded = standin.replace('_', "%5F");
+        let mut uri: Uri = format!("/v1/messages?key={encoded}").parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("api.anthropic.com"));
+        let err = inspect_and_substitute_request_with_scanner(
+            &Method::GET,
+            &mut uri,
+            &mut headers,
+            false,
+            "api.anthropic.com",
+            443,
+            &bindings,
+            Some(&scanner),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "credential_endpoint_mismatch");
+
+        // 4. Wrong-host Basic auth leak
+        use base64::Engine as _;
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("user:{standin}"));
+        let mut uri: Uri = "/v1/messages".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("api.anthropic.com"));
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {basic}")).unwrap(),
+        );
+        let err = inspect_and_substitute_request_with_scanner(
+            &Method::GET,
+            &mut uri,
+            &mut headers,
+            false,
+            "api.anthropic.com",
+            443,
+            &bindings,
+            Some(&scanner),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "credential_endpoint_mismatch");
+
+        // 5. Clean unauthenticated request passes with zero substitutions
+        let mut uri: Uri = "/v1/models".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("api.openai.com"));
+        let outcome = inspect_and_substitute_request_with_scanner(
+            &Method::GET,
+            &mut uri,
+            &mut headers,
+            false,
+            "api.openai.com",
+            443,
+            &bindings,
+            Some(&scanner),
+        )
+        .unwrap();
+        assert!(outcome.substituted_keys.is_empty());
     }
 }

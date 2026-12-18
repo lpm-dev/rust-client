@@ -52,12 +52,13 @@ use crate::decode::{
 use crate::matching::{
     ActiveHttpBinding, BROKER_PORT_BLOCK_END, BROKER_PORT_BLOCK_START, FormOverrideScanner,
     MultipartOverrideScanner, RequestRejection, StandinScanner, binding_matches_host,
-    content_type_may_carry_method_override, extract_media_type, inspect_and_substitute_request,
-    is_multipart_media_type, normalize_host, validate_chained_proxy_target,
-    validate_connect_target, validate_resolved_chained_proxy_addr, validate_resolved_connect_addr,
+    content_type_may_carry_method_override, extract_media_type,
+    inspect_and_substitute_request_with_scanner, is_multipart_media_type, normalize_host,
+    validate_chained_proxy_target, validate_connect_target, validate_resolved_chained_proxy_addr,
+    validate_resolved_connect_addr,
 };
 use crate::placeholder::{InjectedForms, PlaceholderError, generate_placeholder};
-use crate::scrub::{JsonRedactError, ResponseScrubber, StreamScrubber, redact_json_fields};
+use crate::scrub::{CompiledJsonRedactor, JsonRedactError, ResponseScrubber, StreamScrubber};
 use crate::session_log::{
     SessionLog, SessionLogCursor, SessionLogDelta, SessionLogSnapshot, SessionOutcome,
 };
@@ -216,7 +217,7 @@ struct ActiveSession {
     upstream_tls_h1: HashMap<String, Arc<rustls::ClientConfig>>,
     default_upstream_tls_h2: Arc<rustls::ClientConfig>,
     default_upstream_tls_h1: Arc<rustls::ClientConfig>,
-    redact_fields_by_host: HashMap<String, Arc<Vec<String>>>,
+    redact_fields_by_host: HashMap<String, Arc<CompiledJsonRedactor>>,
     revoked: AtomicBool,
     revoke_tx: watch::Sender<bool>,
     next_task_id: AtomicU64,
@@ -274,7 +275,7 @@ impl ActiveSession {
         }
     }
 
-    fn redact_fields_for_host(&self, host: &str) -> Option<Arc<Vec<String>>> {
+    fn redact_fields_for_host(&self, host: &str) -> Option<Arc<CompiledJsonRedactor>> {
         let norm = normalize_host(host);
         if let Some(cached) = self.redact_fields_by_host.get(&norm) {
             return (!cached.is_empty()).then(|| Arc::clone(cached));
@@ -293,7 +294,7 @@ impl ActiveSession {
                 }
             }
         }
-        (!fields.is_empty()).then(|| Arc::new(fields))
+        (!fields.is_empty()).then(|| Arc::new(CompiledJsonRedactor::new(fields)))
     }
 
     /// Adds dynamic Basic-auth scrub forms only when not already present,
@@ -845,7 +846,7 @@ fn add_session_impl(
     };
 
     // Pre-compute effective response JSON redaction field lists per bound exact host.
-    let mut redact_fields_by_host: HashMap<String, Arc<Vec<String>>> = HashMap::new();
+    let mut redact_fields_by_host: HashMap<String, Arc<CompiledJsonRedactor>> = HashMap::new();
     for host in &all_hosts {
         let norm = normalize_host(host);
         if norm.starts_with("*.") {
@@ -865,7 +866,7 @@ fn add_session_impl(
                 }
             }
         }
-        redact_fields_by_host.insert(norm, Arc::new(fields));
+        redact_fields_by_host.insert(norm, Arc::new(CompiledJsonRedactor::new(fields)));
     }
 
     let proxy_token = spec.proxy_token.unwrap_or_else(generate_256bit_hex_token);
@@ -1298,8 +1299,22 @@ async fn handle_authenticated_connect(
     }
 
     let allow_h2 = ch.alpn.iter().any(|p| p == b"h2");
-    let Ok(server_cfg) = session.ca.server_config_for_host(&target_host, allow_h2) else {
-        return;
+    let server_cfg = match session
+        .ca
+        .cached_server_config_for_host(&target_host, allow_h2)
+    {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            let ca = Arc::clone(&session.ca);
+            let host = target_host.clone();
+            match tokio::task::spawn_blocking(move || ca.server_config_for_host(&host, allow_h2))
+                .await
+            {
+                Ok(Ok(cfg)) => cfg,
+                _ => return,
+            }
+        }
+        Err(_) => return,
     };
     let acceptor = TlsAcceptor::from(server_cfg);
     let prefixed = PrefixedIo::new(peeked_bytes, client_stream);
@@ -1385,7 +1400,8 @@ async fn handle_authenticated_connect(
         upstream_h2: Mutex::new(None),
         upstream_h1: Mutex::new(None),
         in_flight: AtomicUsize::new(0),
-        last_activity: Mutex::new(Instant::now()),
+        activity_epoch: Instant::now(),
+        last_activity_ms: AtomicU64::new(0),
         permits: Mutex::new(Some((conn_permit, dec_permit))),
     });
 
@@ -1418,7 +1434,7 @@ async fn handle_authenticated_connect(
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(sleep_until)) => {
                     // Never expire while any request/stream is still in flight.
                     if conn_ctx.in_flight.load(Ordering::Acquire) == 0
-                        && conn_ctx.last_activity.lock().elapsed() >= idle_timeout
+                        && conn_ctx.idle_elapsed() >= idle_timeout
                     {
                         break;
                     }
@@ -1450,7 +1466,7 @@ async fn handle_authenticated_connect(
                 }
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(sleep_until)) => {
                     if conn_ctx.in_flight.load(Ordering::Acquire) == 0
-                        && conn_ctx.last_activity.lock().elapsed() >= idle_timeout
+                        && conn_ctx.idle_elapsed() >= idle_timeout
                     {
                         break;
                     }
@@ -1465,7 +1481,7 @@ fn next_idle_deadline(ctx: &BoundConnectionContext, idle_timeout: Duration) -> I
     if ctx.in_flight.load(Ordering::Acquire) > 0 {
         Instant::now() + idle_timeout
     } else {
-        let last = *ctx.last_activity.lock();
+        let last = ctx.last_activity_instant();
         let target = last + idle_timeout;
         let now = Instant::now();
         if target > now { target } else { now }
@@ -1483,10 +1499,30 @@ struct BoundConnectionContext {
     upstream_h2: Mutex<Option<hyper::client::conn::http2::SendRequest<UpstreamReqBody>>>,
     upstream_h1: Mutex<Option<hyper::client::conn::http1::SendRequest<UpstreamReqBody>>>,
     in_flight: AtomicUsize,
-    last_activity: Mutex<Instant>,
+    activity_epoch: Instant,
+    last_activity_ms: AtomicU64,
     /// Connection & decrypted-connection permits, transferred into WebSocket relay
     /// tasks on upgrade so upgraded WebSockets stay counted against global caps.
     permits: Mutex<Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>>,
+}
+
+impl BoundConnectionContext {
+    #[inline]
+    fn touch_activity(&self) {
+        let elapsed_ms = self.activity_epoch.elapsed().as_millis() as u64;
+        self.last_activity_ms
+            .fetch_max(elapsed_ms, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn last_activity_instant(&self) -> Instant {
+        self.activity_epoch + Duration::from_millis(self.last_activity_ms.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn idle_elapsed(&self) -> Duration {
+        self.last_activity_instant().elapsed()
+    }
 }
 
 struct InFlightGuard {
@@ -1496,7 +1532,7 @@ struct InFlightGuard {
 impl InFlightGuard {
     fn enter(ctx: &Arc<BoundConnectionContext>) -> Self {
         ctx.in_flight.fetch_add(1, Ordering::AcqRel);
-        *ctx.last_activity.lock() = Instant::now();
+        ctx.touch_activity();
         Self {
             ctx: Arc::clone(ctx),
         }
@@ -1505,7 +1541,7 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        *self.ctx.last_activity.lock() = Instant::now();
+        self.ctx.touch_activity();
         self.ctx.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1588,7 +1624,7 @@ impl Body for UpstreamReqBody {
                     }
                     Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(io::Error::other(e)))),
                     Poll::Ready(Some(Ok(frame))) => {
-                        *ctx.last_activity.lock() = Instant::now();
+                        ctx.touch_activity();
                         if let Some(data) = frame.data_ref()
                             && !data.is_empty()
                         {
@@ -1754,7 +1790,7 @@ enum StreamLineMode {
 /// SSE, and binary responses on redaction-required hosts.
 struct StreamLineRedactor {
     mode: StreamLineMode,
-    redact_fields: Arc<Vec<String>>,
+    redact_fields: Arc<CompiledJsonRedactor>,
     pending: Vec<u8>,
     bom_buf: Vec<u8>,
     bom_checked: bool,
@@ -1763,7 +1799,7 @@ struct StreamLineRedactor {
 }
 
 impl StreamLineRedactor {
-    fn new(mode: StreamLineMode, redact_fields: Arc<Vec<String>>) -> Self {
+    fn new(mode: StreamLineMode, redact_fields: Arc<CompiledJsonRedactor>) -> Self {
         Self {
             mode,
             redact_fields,
@@ -2011,7 +2047,7 @@ impl StreamLineRedactor {
 
     fn process_line_content_inner(
         mode: StreamLineMode,
-        redact_fields: &[String],
+        redact_fields: &CompiledJsonRedactor,
         content: &[u8],
         ending: &[u8],
         out: &mut Vec<u8>,
@@ -2024,7 +2060,7 @@ impl StreamLineRedactor {
                     out.extend_from_slice(ending);
                     return Ok(());
                 }
-                match redact_json_fields(trimmed, redact_fields) {
+                match redact_fields.redact(trimmed) {
                     Ok(Some(redacted)) => {
                         out.extend_from_slice(&redacted);
                         out.extend_from_slice(ending);
@@ -2054,7 +2090,7 @@ impl StreamLineRedactor {
                         out.extend_from_slice(ending);
                         return Ok(());
                     }
-                    return match redact_json_fields(trimmed, redact_fields) {
+                    return match redact_fields.redact(trimmed) {
                         Ok(Some(redacted)) => {
                             out.extend_from_slice(b"data: ");
                             out.extend_from_slice(&redacted);
@@ -2266,7 +2302,7 @@ impl Body for ScrubbedResponseBody {
                     return Poll::Ready(Some(Err(io::Error::other(e))));
                 }
                 Poll::Ready(Some(Ok(frame))) => {
-                    *this._in_flight.ctx.last_activity.lock() = Instant::now();
+                    this._in_flight.ctx.touch_activity();
                     match frame.into_data() {
                         Ok(data) => {
                             if data.is_empty() {
@@ -2427,7 +2463,7 @@ async fn handle_bound_http_request(
     let is_ws_upgrade =
         !ctx.is_http2 && method == Method::GET && is_websocket_upgrade_request(&parts.headers);
 
-    let sub_outcome = match inspect_and_substitute_request(
+    let sub_outcome = match inspect_and_substitute_request_with_scanner(
         &method,
         &mut parts.uri,
         &mut parts.headers,
@@ -2435,6 +2471,7 @@ async fn handle_bound_http_request(
         &ctx.connect_host,
         ctx.connect_port,
         &ctx.session.bindings,
+        Some(&ctx.session.standin_scanner),
     ) {
         Ok(out) => out,
         Err(rej) => {
@@ -2926,7 +2963,7 @@ async fn handle_bound_http_request(
             };
             match next_frame {
                 Some(Ok(frame)) => {
-                    *ctx.last_activity.lock() = Instant::now();
+                    ctx.touch_activity();
                     if let Some(data) = frame.data_ref() {
                         // Pre-check Identity chunks before extending `decoded_all` to avoid
                         // `Vec` doubling overshoot right before returning 502.
@@ -3093,12 +3130,15 @@ async fn handle_bound_http_request(
                 // Keep permits owned on the blocking thread so client disconnect
                 // cancellation cannot free the budget while DOM parsing is still live.
                 let _hold = (json_permit, held_byte_permit);
-                redact_json_fields(&scrubbed_buf, &fields).map(|opt| opt.unwrap_or(scrubbed_buf))
+                fields
+                    .redact(&scrubbed_buf)
+                    .map(|opt| opt.unwrap_or(scrubbed_buf))
             })
             .await
             .unwrap_or(Err(JsonRedactError::SerializeFailed))
         } else {
-            let res = redact_json_fields(&scrubbed_buf, redact_list)
+            let res = redact_list
+                .redact(&scrubbed_buf)
                 .map(|opt| opt.unwrap_or(scrubbed_buf));
             drop((json_permit, held_byte_permit));
             res
@@ -3228,7 +3268,7 @@ async fn handle_bound_http_request(
             };
             match next_frame {
                 Some(Ok(frame)) => {
-                    *ctx.last_activity.lock() = Instant::now();
+                    ctx.touch_activity();
                     if let Some(data) = frame.data_ref() {
                         if data.is_empty() {
                             continue;
@@ -3506,7 +3546,7 @@ async fn prepare_inspected_request_body(
         };
         match next {
             Some(Ok(frame)) => {
-                *ctx.last_activity.lock() = Instant::now();
+                ctx.touch_activity();
                 if let Some(data) = frame.data_ref() {
                     prefix.extend_from_slice(data);
                 }

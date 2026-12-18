@@ -6,7 +6,7 @@
 //!
 //! SECURITY: All patterns use the `regex` crate (linear-time).
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
@@ -69,28 +69,61 @@ const TELEMETRY_END: usize = 12;
 const PROTESTWARE_START: usize = 12;
 const PROTESTWARE_END: usize = 14;
 
-fn supply_patterns() -> &'static [Regex] {
-    static INSTANCE: OnceLock<Vec<Regex>> = OnceLock::new();
+const SUPPLY_PATTERN_SOURCES: &[&str; 14] = &[
+    r"\\x[0-9a-fA-F]{2}",
+    r"\b_0x[0-9a-f]{4,}\b",
+    r"String\.fromCharCode\s*\(",
+    r#"Buffer\.from\s*\([^)]*["']base64["']"#,
+    r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["'](?:@?segment(?:/analytics-node)?|analytics-node)["']"#,
+    r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["']mixpanel["']"#,
+    r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["']posthog-node["']"#,
+    r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["'](?:@amplitude/node|amplitude)["']"#,
+    r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["']keen-tracking["']"#,
+    r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["']countly-sdk-nodejs["']"#,
+    r"\bnavigator\.sendBeacon\s*\(",
+    r#"\bnew\s+Image\s*\(\s*\)\s*\.src\s*=\s*["']https?://"#,
+    r"(?:Intl\.DateTimeFormat|resolvedOptions\(\)\.(?:timeZone|locale)|os\.networkInterfaces)[\s\S]{0,200}(?:===?|!==?)[\s\S]{0,100}process\.exit",
+    r"(?:Intl\.DateTimeFormat|resolvedOptions\(\)\.(?:timeZone|locale)|os\.networkInterfaces)[\s\S]{0,200}(?:===?|!==?)[\s\S]{0,100}for\s*\(\s*let\s+\w+\s*=\s*\d+\s*;\s*\w+\s*<\s*Infinity\s*;",
+];
+
+struct CompiledSupplyPatterns {
+    regexes: Vec<Regex>,
+    stripped_set: RegexSet,
+    executable_set: RegexSet,
+}
+
+fn supply_patterns() -> &'static CompiledSupplyPatterns {
+    static INSTANCE: OnceLock<CompiledSupplyPatterns> = OnceLock::new();
     INSTANCE.get_or_init(|| {
-        [
-            r"\\x[0-9a-fA-F]{2}",
-            r"\b_0x[0-9a-f]{4,}\b",
-            r"String\.fromCharCode\s*\(",
-            r#"Buffer\.from\s*\([^)]*["']base64["']"#,
-            r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["'](?:@?segment(?:/analytics-node)?|analytics-node)["']"#,
-            r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["']mixpanel["']"#,
-            r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["']posthog-node["']"#,
-            r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["'](?:@amplitude/node|amplitude)["']"#,
-            r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["']keen-tracking["']"#,
-            r#"(?:\b(?:from|import)\s*|\b(?:require|import)\s*\(\s*)["']countly-sdk-nodejs["']"#,
-            r"\bnavigator\.sendBeacon\s*\(",
-            r#"\bnew\s+Image\s*\(\s*\)\s*\.src\s*=\s*["']https?://"#,
-            r"(?:Intl\.DateTimeFormat|resolvedOptions\(\)\.(?:timeZone|locale)|os\.networkInterfaces)[\s\S]{0,200}(?:===?|!==?)[\s\S]{0,100}process\.exit",
-            r"(?:Intl\.DateTimeFormat|resolvedOptions\(\)\.(?:timeZone|locale)|os\.networkInterfaces)[\s\S]{0,200}(?:===?|!==?)[\s\S]{0,100}for\s*\(\s*let\s+\w+\s*=\s*\d+\s*;\s*\w+\s*<\s*Infinity\s*;",
-        ]
-        .into_iter()
-        .map(|pattern| Regex::new(pattern).expect("supply-chain pattern must compile"))
-        .collect()
+        let regexes = SUPPLY_PATTERN_SOURCES
+            .iter()
+            .map(|pattern| Regex::new(pattern).expect("supply-chain pattern must compile"))
+            .collect();
+        let stripped_sources = [
+            SUPPLY_PATTERN_SOURCES[OBF_HEX_ESCAPES],
+            SUPPLY_PATTERN_SOURCES[OBF_BUFFER_BASE64],
+            SUPPLY_PATTERN_SOURCES[TELEMETRY_START],
+            SUPPLY_PATTERN_SOURCES[TELEMETRY_START + 1],
+            SUPPLY_PATTERN_SOURCES[TELEMETRY_START + 2],
+            SUPPLY_PATTERN_SOURCES[TELEMETRY_START + 3],
+            SUPPLY_PATTERN_SOURCES[TELEMETRY_START + 4],
+            SUPPLY_PATTERN_SOURCES[TELEMETRY_START + 5],
+            SUPPLY_PATTERN_SOURCES[TELEMETRY_START + 6],
+            SUPPLY_PATTERN_SOURCES[TELEMETRY_START + 7],
+        ];
+        let executable_sources = [
+            SUPPLY_PATTERN_SOURCES[OBF_VAR_NAMES],
+            SUPPLY_PATTERN_SOURCES[OBF_FROM_CHAR_CODE],
+            SUPPLY_PATTERN_SOURCES[PROTESTWARE_START],
+            SUPPLY_PATTERN_SOURCES[PROTESTWARE_START + 1],
+        ];
+        CompiledSupplyPatterns {
+            regexes,
+            stripped_set: RegexSet::new(stripped_sources)
+                .expect("supply-chain stripped regex set must compile"),
+            executable_set: RegexSet::new(executable_sources)
+                .expect("supply-chain executable regex set must compile"),
+        }
     })
 }
 
@@ -105,42 +138,52 @@ struct SupplyPatternSummary {
 fn supply_pattern_summary(stripped: &str) -> SupplyPatternSummary {
     let mut buffer = Vec::new();
     let context = super::syntax::SourceContext::new(stripped, "source.tsx", &mut buffer);
-    supply_pattern_summary_with_context(stripped, &context)
+    supply_pattern_summary_with_context(&context.stripped, &context)
 }
 
 fn supply_pattern_summary_with_context(
     stripped: &str,
     context: &super::syntax::SourceContext<'_>,
 ) -> SupplyPatternSummary {
-    let patterns = supply_patterns();
+    let compiled = supply_patterns();
+    let stripped_hits = compiled.stripped_set.matches(&context.stripped);
     let executable = String::from_utf8_lossy(&context.executable);
-    let identifiers = patterns[OBF_VAR_NAMES].find_iter(&executable).count();
+    let exec_hits = compiled.executable_set.matches(&executable);
+    let identifiers = if exec_hits.matched(0) {
+        compiled.regexes[OBF_VAR_NAMES]
+            .find_iter(&executable)
+            .count()
+    } else {
+        0
+    };
     SupplyPatternSummary {
         obfuscation: [
-            if patterns[OBF_HEX_ESCAPES].is_match(stripped) {
+            if stripped_hits.matched(0) {
                 stripped.matches("\\x").count()
             } else {
                 0
             },
             identifiers,
-            if patterns[OBF_FROM_CHAR_CODE].is_match(&executable) {
+            if exec_hits.matched(1) {
                 executable.matches("String.fromCharCode").count()
             } else {
                 0
             },
             usize::from(
-                context
-                    .find_with_context(&patterns[OBF_BUFFER_BASE64], false)
-                    .is_some(),
+                stripped_hits.matched(1)
+                    && context
+                        .find_with_context(&compiled.regexes[OBF_BUFFER_BASE64], false)
+                        .is_some(),
             ),
         ],
         dispatcher: detect_dispatcher_pattern_with_context(stripped, context, identifiers != 0),
-        telemetry: patterns[TELEMETRY_START..TELEMETRY_END]
-            .iter()
-            .any(|pattern| context.find_with_context(pattern, false).is_some()),
-        protestware: patterns[PROTESTWARE_START..PROTESTWARE_END]
-            .iter()
-            .any(|pattern| pattern.is_match(&executable)),
+        telemetry: (0..(TELEMETRY_END - TELEMETRY_START)).any(|offset| {
+            stripped_hits.matched(2 + offset)
+                && context
+                    .find_with_context(&compiled.regexes[TELEMETRY_START + offset], false)
+                    .is_some()
+        }),
+        protestware: exec_hits.matched(2) || exec_hits.matched(3),
     }
 }
 
@@ -300,6 +343,9 @@ fn url_regex() -> &'static Regex {
 
 /// Extract unique domains from URL strings in source code.
 pub fn extract_url_domains(stripped: &str) -> Vec<String> {
+    if !stripped.contains("://") {
+        return Vec::new();
+    }
     let re = url_regex();
     let mut domains: Vec<String> = re
         .captures_iter(stripped)
@@ -309,6 +355,18 @@ pub fn extract_url_domains(stripped: &str) -> Vec<String> {
     domains.sort_unstable();
     domains.dedup();
     domains
+}
+
+fn c_log2_c_table() -> &'static [f64; 256] {
+    static TABLE: OnceLock<[f64; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0.0f64; 256];
+        for (i, slot) in table.iter_mut().enumerate().skip(2) {
+            let c = i as f64;
+            *slot = c * c.log2();
+        }
+        table
+    })
 }
 
 // ── Shannon entropy ───────────────────────────────────────────
@@ -327,17 +385,23 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
         freq[b as usize] += 1;
     }
 
+    let table = c_log2_c_table();
     let len = data.len() as f64;
-    let mut entropy = 0.0;
+    let mut sum_c_log2_c = 0.0;
 
     for &count in &freq {
-        if count > 0 {
-            let p = count as f64 / len;
-            entropy -= p * p.log2();
+        if count > 1 {
+            let idx = count as usize;
+            if idx < table.len() {
+                sum_c_log2_c += table[idx];
+            } else {
+                let c = f64::from(count);
+                sum_c_log2_c += c * c.log2();
+            }
         }
     }
 
-    entropy
+    (len.log2() - sum_c_log2_c / len).max(0.0)
 }
 
 /// Shortest run of encoded text that can look random: a shorter one is too
@@ -980,7 +1044,7 @@ pub(super) fn append_evidence(
                 entry.heuristic_score = Some(tags.obfuscation_confidence);
             }
             "telemetry" => {
-                if let Some(offset) = supply_patterns()[TELEMETRY_START..TELEMETRY_END]
+                if let Some(offset) = supply_patterns().regexes[TELEMETRY_START..TELEMETRY_END]
                     .iter()
                     .find_map(|pattern| context.find_with_context(pattern, false))
                 {
@@ -989,7 +1053,7 @@ pub(super) fn append_evidence(
             }
             "protestware" => {
                 let executable = String::from_utf8_lossy(&context.executable);
-                if let Some(offset) = supply_patterns()[PROTESTWARE_START..PROTESTWARE_END]
+                if let Some(offset) = supply_patterns().regexes[PROTESTWARE_START..PROTESTWARE_END]
                     .iter()
                     .find_map(|pattern| pattern.find(&executable).map(|matched| matched.start()))
                 {

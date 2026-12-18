@@ -533,107 +533,126 @@ impl EscapeView {
         let mut pending_c2: Option<(u32, EscapeState)> = None;
         let mut resolved_c1 = false;
 
-        for (index, &byte) in raw.iter().enumerate() {
-            let offset = index as u32;
-            let prev_state = state;
-            let class = state.step(byte, &mut resolved_c1);
-
-            if let Some((c2_pos, state_before_c2)) = pending_c2.take() {
-                let raw_text_len = (self.text.len() - self.prefix_len) as u32;
-                if resolved_c1 {
-                    record_non_text(&mut self.non_text_spans, c2_pos, raw_text_len);
-                    if open_seg.is_none() {
-                        open_seg = Some(c2_pos);
-                        last_cp = c2_pos;
-                        self.seg_state.push(state_before_c2);
-                        cur_initial_sc = 0;
-                        cur_uniform_sc = match state.mode {
-                            ParserMode::StringControl(false) => SEG_SC_NON_OSC,
-                            ParserMode::StringControl(true) => SEG_SC_OSC,
-                            _ => 0,
-                        };
-                    } else {
-                        cur_uniform_sc = 0;
-                    }
+        let mut index = 0usize;
+        while index < raw.len() {
+            if !state.raw_c1 && open_seg.is_none() && pending_c2.is_none() && state.is_ground() {
+                let next = if state.utf8_c1 {
+                    memchr::memchr2(ESC, 0xc2, &raw[index..])
                 } else {
-                    self.text.push(0xc2);
-                    if open_seg.is_some() {
-                        cur_uniform_sc = 0;
+                    memchr::memchr(ESC, &raw[index..])
+                };
+                let end = match next {
+                    Some(rel) => index + rel,
+                    None => raw.len(),
+                };
+                if end > index {
+                    self.text.extend_from_slice(&raw[index..end]);
+                    if raw[end - 1] >= 0x80 {
+                        let mut lead_pos = end - 1;
+                        while lead_pos > index
+                            && (0x80..=0xbf).contains(&raw[lead_pos])
+                            && (end - 1 - lead_pos) < 3
+                        {
+                            lead_pos -= 1;
+                        }
+                        let conts = (end - 1 - lead_pos) as u8;
+                        state.utf8_need = utf8_continuations(raw[lead_pos]).saturating_sub(conts);
+                    }
+                    index = end;
+                    if index == raw.len() {
+                        break;
                     }
                 }
             }
+            loop {
+                let byte = raw[index];
+                let offset = index as u32;
+                index += 1;
+                let prev_state = state;
+                let class = state.step(byte, &mut resolved_c1);
 
-            match class {
-                ByteClass::PendingC2 => {
-                    pending_c2 = Some((offset, prev_state));
-                }
-                ByteClass::Seq => {
+                if let Some((c2_pos, state_before_c2)) = pending_c2.take() {
                     let raw_text_len = (self.text.len() - self.prefix_len) as u32;
-                    record_non_text(&mut self.non_text_spans, offset, raw_text_len);
-                    if let Some(start) = open_seg {
-                        if cur_uniform_sc == 3 {
-                            cur_uniform_sc = if offset == start + 1 {
-                                match state.mode {
-                                    ParserMode::StringControl(false) => SEG_SC_NON_OSC,
-                                    ParserMode::StringControl(true) => SEG_SC_OSC,
-                                    _ => 0,
+                    if resolved_c1 {
+                        record_non_text(&mut self.non_text_spans, c2_pos, raw_text_len);
+                        if open_seg.is_none() {
+                            open_seg = Some(c2_pos);
+                            last_cp = c2_pos;
+                            self.seg_state.push(state_before_c2);
+                            cur_initial_sc = 0;
+                            cur_uniform_sc = match state.mode {
+                                ParserMode::StringControl(false) => SEG_SC_NON_OSC,
+                                ParserMode::StringControl(true) => SEG_SC_OSC,
+                                _ => 0,
+                            };
+                        } else {
+                            cur_uniform_sc = 0;
+                        }
+                    } else {
+                        self.text.push(0xc2);
+                        if open_seg.is_some() {
+                            cur_uniform_sc = 0;
+                        }
+                    }
+                }
+
+                match class {
+                    ByteClass::PendingC2 => {
+                        pending_c2 = Some((offset, prev_state));
+                    }
+                    ByteClass::Seq => {
+                        let raw_text_len = (self.text.len() - self.prefix_len) as u32;
+                        record_non_text(&mut self.non_text_spans, offset, raw_text_len);
+                        if let Some(start) = open_seg {
+                            if cur_uniform_sc == 3 {
+                                cur_uniform_sc = if offset == start + 1 {
+                                    match state.mode {
+                                        ParserMode::StringControl(false) => SEG_SC_NON_OSC,
+                                        ParserMode::StringControl(true) => SEG_SC_OSC,
+                                        _ => 0,
+                                    }
+                                } else {
+                                    0
+                                };
+                            } else if cur_uniform_sc == SEG_SC_NON_OSC
+                                || cur_uniform_sc == SEG_SC_OSC
+                            {
+                                let expected_osc = cur_uniform_sc == SEG_SC_OSC;
+                                if !matches!(
+                                    state.mode,
+                                    ParserMode::StringControl(o) | ParserMode::StringEscape(o) if o == expected_osc
+                                ) {
+                                    cur_uniform_sc = 0;
                                 }
+                            }
+                        } else {
+                            open_seg = Some(offset);
+                            last_cp = offset;
+                            self.seg_state.push(prev_state);
+                            cur_initial_sc = 0;
+                            cur_uniform_sc = match state.mode {
+                                ParserMode::StringControl(false) => SEG_SC_NON_OSC,
+                                ParserMode::StringControl(true) => SEG_SC_OSC,
+                                ParserMode::Esc => 3, // awaiting 2nd byte at `offset + 1`
+                                _ => 0,
+                            };
+                        }
+
+                        if state.is_ground()
+                            && let Some(start) = open_seg.take()
+                        {
+                            let tag = if cur_uniform_sc <= SEG_SC_OSC {
+                                cur_uniform_sc | cur_initial_sc
                             } else {
                                 0
                             };
-                        } else if cur_uniform_sc == SEG_SC_NON_OSC || cur_uniform_sc == SEG_SC_OSC {
-                            let expected_osc = cur_uniform_sc == SEG_SC_OSC;
-                            if !matches!(
-                                state.mode,
-                                ParserMode::StringControl(o) | ParserMode::StringEscape(o) if o == expected_osc
-                            ) {
-                                cur_uniform_sc = 0;
-                            }
-                        }
-                    } else {
-                        open_seg = Some(offset);
-                        last_cp = offset;
-                        self.seg_state.push(prev_state);
-                        cur_initial_sc = 0;
-                        cur_uniform_sc = match state.mode {
-                            ParserMode::StringControl(false) => SEG_SC_NON_OSC,
-                            ParserMode::StringControl(true) => SEG_SC_OSC,
-                            ParserMode::Esc => 3, // awaiting 2nd byte at `offset + 1`
-                            _ => 0,
-                        };
-                    }
-
-                    if state.is_ground()
-                        && let Some(start) = open_seg.take()
-                    {
-                        let tag = if cur_uniform_sc <= SEG_SC_OSC {
-                            cur_uniform_sc | cur_initial_sc
-                        } else {
-                            0
-                        };
-                        self.segs.push((start, offset + 1));
-                        self.seg_flags.push(tag);
-                        cur_uniform_sc = 0;
-                        cur_initial_sc = 0;
-                    } else if open_seg.is_some()
-                        && pending_c2.is_none()
-                        && offset + 1 >= last_cp + STATE_CHECKPOINT_STRIDE
-                    {
-                        let next_off = offset + 1;
-                        self.checkpoints.push((next_off, state));
-                        last_cp = next_off;
-                    }
-                }
-                ByteClass::Text => {
-                    self.text.push(byte);
-                    if let Some(start) = open_seg {
-                        cur_uniform_sc = 0;
-                        if state.is_ground() {
-                            open_seg = None;
                             self.segs.push((start, offset + 1));
-                            self.seg_flags.push(0);
+                            self.seg_flags.push(tag);
+                            cur_uniform_sc = 0;
                             cur_initial_sc = 0;
-                        } else if pending_c2.is_none()
+                            break;
+                        } else if open_seg.is_some()
+                            && pending_c2.is_none()
                             && offset + 1 >= last_cp + STATE_CHECKPOINT_STRIDE
                         {
                             let next_off = offset + 1;
@@ -641,6 +660,30 @@ impl EscapeView {
                             last_cp = next_off;
                         }
                     }
+                    ByteClass::Text => {
+                        self.text.push(byte);
+                        if let Some(start) = open_seg {
+                            cur_uniform_sc = 0;
+                            if state.is_ground() {
+                                open_seg = None;
+                                self.segs.push((start, offset + 1));
+                                self.seg_flags.push(0);
+                                cur_initial_sc = 0;
+                                break;
+                            } else if pending_c2.is_none()
+                                && offset + 1 >= last_cp + STATE_CHECKPOINT_STRIDE
+                            {
+                                let next_off = offset + 1;
+                                self.checkpoints.push((next_off, state));
+                                last_cp = next_off;
+                            }
+                        } else if !state.raw_c1 && state.is_ground() {
+                            break;
+                        }
+                    }
+                }
+                if index >= raw.len() {
+                    break;
                 }
             }
         }
@@ -861,6 +904,40 @@ pub(crate) fn is_validated_csi_sgr(seq: &[u8]) -> bool {
         && params
             .iter()
             .all(|&b| b.is_ascii_digit() || b == b';' || b == b':')
+}
+
+/// Returns `true` when `buf` contains any escape introducer or C1 control
+/// byte that requires escape-aware scanning. Pure ASCII buffers short-circuit
+/// after a single `ESC` scan via SIMD `is_ascii()`.
+#[inline]
+pub(crate) fn has_escape_activity(buf: &[u8]) -> bool {
+    if has_esc(buf) {
+        return true;
+    }
+    if buf.is_ascii() {
+        return false;
+    }
+    has_utf8_c1(buf) || has_raw_c1(buf)
+}
+
+/// Single-pass escape check for valid UTF-8 buffers: valid UTF-8 cannot contain
+/// unpaired raw 8-bit C1 bytes, so only `ESC` (`0x1b`) and UTF-8 C1 (`0xc2`
+/// followed by `0x80..=0x9f` or EOF) can trigger escape handling.
+#[inline]
+pub(crate) fn has_utf8_escape_activity(buf: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(rel) = memchr::memchr2(ESC, 0xc2, &buf[at..]) {
+        let idx = at + rel;
+        if buf[idx] == ESC {
+            return true;
+        }
+        match buf.get(idx + 1) {
+            None => return true,
+            Some(&next) if (0x80..=0x9f).contains(&next) => return true,
+            _ => at = idx + 1,
+        }
+    }
+    false
 }
 
 /// Returns `true` when `buf` contains an ASCII ESC introducer (`0x1b`).

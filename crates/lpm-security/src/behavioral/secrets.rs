@@ -508,6 +508,11 @@ impl<'a> LineScan<'a> {
 
     /// Scans `content`, all of the file or what is left of it.
     fn scan_rest(&mut self, content: &[u8]) {
+        // Every pattern in `SECRET_PATTERNS` is unanchored with no boundary
+        // assertions, so a whole-buffer miss guarantees no individual line matches.
+        if !self.patterns.set.is_match(content) {
+            return;
+        }
         let mut rest = content;
         while let Some(end) = memchr::memchr(b'\n', rest) {
             self.scan_line(&rest[..end]);
@@ -797,7 +802,21 @@ pub fn scan_file_reader_with_budget(
     let mut arrived: &[u8] = &first;
     loop {
         let mut rest = arrived;
+        let mut piece_matched = false;
         while !rest.is_empty() {
+            if !piece_matched
+                && long.is_none()
+                && pending.is_empty()
+                && let Some(last_nl) = memchr::memrchr(b'\n', rest)
+            {
+                let complete = &rest[..last_nl];
+                if !scan.patterns.set.is_match(complete) {
+                    scan.line += bytecount::count(complete, b'\n') + 1;
+                    rest = &rest[last_nl + 1..];
+                    continue;
+                }
+                piece_matched = true;
+            }
             let end = memchr::memchr(b'\n', rest);
             let (part, after) = match end {
                 Some(end) => (&rest[..end], &rest[end + 1..]),
@@ -1764,5 +1783,71 @@ mod tests {
         assert_eq!(a.files_scanned, 3);
         assert_eq!(a.critical_count(), 1);
         assert_eq!(a.high_count(), 1);
+    }
+
+    #[test]
+    fn streaming_chunk_fast_reject_preserves_exact_line_numbers_across_clean_chunks() {
+        let mut content = String::new();
+        for i in 1..=10_000 {
+            content.push_str(&format!("const line_{i} = 'clean source code';\n"));
+        }
+        let stripe = format!("sk_live_{}", "FAKEFAKEFAKEFAKEFAKE");
+        content.push_str(&format!("const leaked = \"{stripe}\";\n"));
+        for i in 10_002..=12_000 {
+            content.push_str(&format!("const tail_{i} = 'more clean code';\n"));
+        }
+        let whole = scan_file_content(content.as_bytes(), "src/big.js");
+        assert_eq!(found(&whole), [("stripe_live_secret".to_string(), 10_001)]);
+        for piece in [128, 4096, 65_536, READ_PIECE_BYTES] {
+            let mut budget = SecretScanBudget::for_operation();
+            let streamed = scan_file_reader_with_budget(
+                &mut Trickle {
+                    content: content.as_bytes(),
+                    piece,
+                },
+                content.len() as u64,
+                "src/big.js",
+                &mut budget,
+            )
+            .unwrap();
+            assert_eq!(found(&streamed), found(&whole), "{piece}-byte pieces");
+        }
+    }
+
+    #[test]
+    fn streaming_scan_with_late_match_in_large_chunk_does_not_go_quadratic() {
+        // Fill a full 256 KiB read piece with 2-byte clean lines (`a\n`) followed
+        // by a match at the end. Without gating the chunk prefilter to once per
+        // read piece, this rescans ~16 GiB on a single piece.
+        let clean_lines = (READ_PIECE_BYTES - 128) / 2;
+        let mut content = String::with_capacity(READ_PIECE_BYTES);
+        for _ in 0..clean_lines {
+            content.push_str("a\n");
+        }
+        let stripe = format!("sk_live_{}", "FAKEFAKEFAKEFAKEFAKE");
+        content.push_str(&format!("const k = \"{stripe}\";\n"));
+
+        let started = std::time::Instant::now();
+        let mut budget = SecretScanBudget::for_operation();
+        let streamed = scan_file_reader_with_budget(
+            &mut Trickle {
+                content: content.as_bytes(),
+                piece: READ_PIECE_BYTES,
+            },
+            content.len() as u64,
+            "src/late.js",
+            &mut budget,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            found(&streamed),
+            [("stripe_live_secret".to_string(), clean_lines + 1)]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "streaming scan with late chunk match took {elapsed:?}, expected linear scan"
+        );
     }
 }

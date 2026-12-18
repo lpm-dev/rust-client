@@ -19,7 +19,8 @@ use zeroize::Zeroize;
 
 use super::display::GENERIC_HIDDEN_MASK;
 use super::escape::{
-    ByteClass, EscapeState, EscapeView, has_esc, has_raw_c1, has_utf8_c1, is_validated_csi_sgr,
+    ByteClass, EscapeState, EscapeView, has_esc, has_escape_activity, has_raw_c1, has_utf8_c1,
+    has_utf8_escape_activity, is_validated_csi_sgr,
 };
 use super::variants::{
     MIN_PATTERN_BYTES, PatternInfo, PrefixTarget, SecretInput, build_variants, is_any_b64_char,
@@ -1229,9 +1230,7 @@ impl Masker {
                 && st.buf[raw_outcome.mask_hold..]
                     .iter()
                     .any(|&b| (0x80..=0xbf).contains(&b)));
-        let any_escape_activity = has_esc(&st.buf)
-            || has_utf8_c1(&st.buf)
-            || has_raw_c1(&st.buf)
+        let any_escape_activity = has_escape_activity(&st.buf)
             || raw_split_utf8
             || st.slots.iter().any(|s| {
                 s.carried_state.is_some() || !s.carried_prefix.is_empty() || s.left != st.left
@@ -3434,9 +3433,26 @@ impl PatternSet {
         if self.is_empty() || input.is_empty() {
             return true;
         }
-        if has_esc(input) || has_utf8_c1(input) || has_raw_c1(input) {
+        if has_escape_activity(input) {
             return false;
         }
+        self.fast_miss_plain(input)
+    }
+
+    #[inline]
+    pub(crate) fn fast_miss_utf8(&self, input: &str) -> bool {
+        let bytes = input.as_bytes();
+        if self.is_empty() || bytes.is_empty() {
+            return true;
+        }
+        if has_utf8_escape_activity(bytes) {
+            return false;
+        }
+        self.fast_miss_plain(bytes)
+    }
+
+    #[inline]
+    fn fast_miss_plain(&self, input: &[u8]) -> bool {
         let mut state = OverlappingState::start();
         self.nfa
             .try_find_overlapping(&Input::new(input), &mut state)
@@ -3455,6 +3471,10 @@ pub fn mask_bytes_cow<'a>(patterns: &Arc<PatternSet>, input: &'a [u8]) -> Cow<'a
     if patterns.fast_miss(input) {
         return Cow::Borrowed(input);
     }
+    mask_bytes_slow(patterns, input)
+}
+
+fn mask_bytes_slow<'a>(patterns: &Arc<PatternSet>, input: &'a [u8]) -> Cow<'a, [u8]> {
     let mut masker = Masker::with_capacity(
         Arc::clone(patterns),
         input.len().min(TARGET_RETAINED_BUF_CAP),
@@ -3479,7 +3499,10 @@ pub fn mask_bytes(patterns: &Arc<PatternSet>, input: &[u8]) -> Vec<u8> {
 /// when nothing is masked and transferring ownership without re-copying when
 /// the masked bytes are valid UTF-8.
 pub fn mask_str<'a>(patterns: &Arc<PatternSet>, input: &'a str) -> Cow<'a, str> {
-    match mask_bytes_cow(patterns, input.as_bytes()) {
+    if patterns.fast_miss_utf8(input) {
+        return Cow::Borrowed(input);
+    }
+    match mask_bytes_slow(patterns, input.as_bytes()) {
         Cow::Borrowed(_) => Cow::Borrowed(input),
         Cow::Owned(masked) => Cow::Owned(
             String::from_utf8(masked)
