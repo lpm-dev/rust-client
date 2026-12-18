@@ -7,9 +7,9 @@ use zeroize::Zeroizing;
 
 use crate::session::{
     CancelSessionQueriesRequest, CancelSessionQueriesResponse, CloseSessionRequest,
-    CloseSessionResponse, OpenSessionRequest, OpenSessionResponse, RenewSessionRequest,
-    RenewSessionResponse, SessionLogQuery, SessionLogResponse, SessionStatusRequest,
-    SessionStatusResponse,
+    CloseSessionResponse, InspectBindingsRequest, InspectBindingsResponse, OpenSessionRequest,
+    OpenSessionResponse, RenewSessionRequest, RenewSessionResponse, SessionLogQuery,
+    SessionLogResponse, SessionStatusRequest, SessionStatusResponse,
 };
 use crate::{
     MAX_ENVIRONMENTS_PER_REQUEST, MAX_MESSAGE_BYTES, MAX_OPERATION_ID_LEN,
@@ -587,6 +587,7 @@ pub enum BrokerWireRequest {
     SessionStatus(SessionStatusRequest),
     CancelSessionQueries(CancelSessionQueriesRequest),
     SessionLog(SessionLogQuery),
+    InspectBindings(InspectBindingsRequest),
 }
 
 /// Borrowed view of [`BrokerWireRequest`] for zero-clone serialization.
@@ -602,6 +603,7 @@ pub enum BrokerWireRequestRef<'a> {
     SessionStatus(&'a SessionStatusRequest),
     CancelSessionQueries(&'a CancelSessionQueriesRequest),
     SessionLog(&'a SessionLogQuery),
+    InspectBindings(&'a InspectBindingsRequest),
 }
 
 impl BrokerWireRequestRef<'_> {
@@ -621,6 +623,7 @@ impl BrokerWireRequestRef<'_> {
             Self::SessionStatus(r) => BrokerWireRequest::SessionStatus(r.clone()),
             Self::CancelSessionQueries(r) => BrokerWireRequest::CancelSessionQueries(r.clone()),
             Self::SessionLog(r) => BrokerWireRequest::SessionLog(r.clone()),
+            Self::InspectBindings(r) => BrokerWireRequest::InspectBindings(r.clone()),
         }
     }
 }
@@ -637,6 +640,7 @@ impl<'a> From<&'a BrokerWireRequest> for BrokerWireRequestRef<'a> {
             BrokerWireRequest::SessionStatus(r) => Self::SessionStatus(r),
             BrokerWireRequest::CancelSessionQueries(r) => Self::CancelSessionQueries(r),
             BrokerWireRequest::SessionLog(r) => Self::SessionLog(r),
+            BrokerWireRequest::InspectBindings(r) => Self::InspectBindings(r),
         }
     }
 }
@@ -654,6 +658,7 @@ pub enum BrokerWireResponse {
     SessionStatus(SessionStatusResponse),
     CancelSessionQueries(CancelSessionQueriesResponse),
     SessionLog(SessionLogResponse),
+    InspectBindings(InspectBindingsResponse),
 }
 
 /// Stable `env_broker.*` error codes shared across CLI, Agent, and JSON outputs.
@@ -911,7 +916,8 @@ impl BrokerWireRequestRef<'_> {
             | Self::CloseSession(_)
             | Self::SessionStatus(_)
             | Self::CancelSessionQueries(_)
-            | Self::SessionLog(_) => 512,
+            | Self::SessionLog(_)
+            | Self::InspectBindings(_) => 512,
             Self::OpenSession(_) => 2048,
             Self::KeychainBatch(batch) => {
                 let stages_bytes: usize = batch

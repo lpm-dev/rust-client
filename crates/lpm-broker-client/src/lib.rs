@@ -14,11 +14,11 @@ use lpm_broker_protocol::{
     AccountScopeContext, BrokerError, BrokerErrorCode, BrokerWireRequestRef, BrokerWireResponse,
     CancelSessionQueriesRequest, CancelSessionQueriesResponse, CloseSessionRequest,
     CloseSessionResponse, HELLO_AFTER_INTERRUPT_TIMEOUT_MS, HELLO_INITIAL_TIMEOUT_MS, HelloRequest,
-    HelloResponse, KeychainBatchRequest, KeychainBatchResponse, MIN_SUPPORTED_AGENT_PROTOCOL,
-    NoticeRequest, OpenSessionRequest, OpenSessionResponse, OperationPolicyViolation,
-    PROTOCOL_VERSION, RenewSessionRequest, RenewSessionResponse, SessionLogQuery,
-    SessionLogResponse, SessionStatusRequest, SessionStatusResponse, TypedKeychainOp,
-    validate_batch_request,
+    HelloResponse, InspectBindingsRequest, InspectBindingsResponse, KeychainBatchRequest,
+    KeychainBatchResponse, MIN_SUPPORTED_AGENT_PROTOCOL, NoticeRequest, OpenSessionRequest,
+    OpenSessionResponse, OperationPolicyViolation, PROTOCOL_VERSION, RenewSessionRequest,
+    RenewSessionResponse, SessionLogQuery, SessionLogResponse, SessionStatusRequest,
+    SessionStatusResponse, TypedKeychainOp, validate_batch_request,
 };
 
 #[cfg(target_os = "macos")]
@@ -215,8 +215,8 @@ impl BrokerClient {
         }
     }
 
-    /// Overrides the `hello` timeouts (useful in tests for fast timeout checks).
-    #[cfg(any(test, feature = "acceptance-test-hooks"))]
+    /// Overrides the `hello` timeouts (used by best-effort metadata inspection
+    /// and tests to keep offline/hung helper fallback bounded).
     pub fn with_hello_timeouts(mut self, initial: Duration, after_interrupt: Duration) -> Self {
         self.initial_hello_timeout = initial;
         self.retry_hello_timeout = after_interrupt;
@@ -580,6 +580,32 @@ impl BrokerClient {
         })
     }
 
+    /// Queries authoritative read-only Through LPM binding metadata without
+    /// opening a credential session or releasing secrets.
+    pub fn inspect_bindings(
+        &mut self,
+        request: &InspectBindingsRequest,
+    ) -> Result<InspectBindingsResponse, BrokerError> {
+        request
+            .validate()
+            .map_err(|msg| BrokerError::new(BrokerErrorCode::ScopeDenied, msg))?;
+        let caps = self.ensure_hello()?.capabilities;
+        if !caps.level3_sessions {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperIncompatible,
+                "LPM Vault helper does not advertise Level-3 credential brokering support",
+            ));
+        }
+        self.round_trip_level3_once(
+            BrokerWireRequestRef::InspectBindings(request),
+            true,
+            |resp| match resp {
+                BrokerWireResponse::InspectBindings(r) => Ok(r),
+                _ => Err("inspect_bindings"),
+            },
+        )
+    }
+
     fn round_trip_level3_once<T>(
         &mut self,
         wire: BrokerWireRequestRef<'_>,
@@ -897,7 +923,8 @@ mod tests {
                 | BrokerWireRequestRef::CloseSession(_)
                 | BrokerWireRequestRef::SessionStatus(_)
                 | BrokerWireRequestRef::CancelSessionQueries(_)
-                | BrokerWireRequestRef::SessionLog(_) => {
+                | BrokerWireRequestRef::SessionLog(_)
+                | BrokerWireRequestRef::InspectBindings(_) => {
                     Err(TransportError::Broker(BrokerError::new(
                         BrokerErrorCode::HelperIncompatible,
                         "session RPC not scripted in unit test transport",

@@ -1,0 +1,10 @@
+---
+source: tests/workflows/tests/env_inspect.rs
+expression: err_json
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "environment validation failed:\ninvalid environment variable name '1INVALID_KEY'",
+  "error_code": "env_validation"
+}

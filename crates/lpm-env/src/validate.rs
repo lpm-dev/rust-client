@@ -80,6 +80,27 @@ impl ValidationError {
             *got = REDACTED_VALUE.to_owned();
         }
     }
+
+    /// Formats the error with its key and rule details only, never including
+    /// the submitted value even when the schema omits `secret: true`.
+    pub fn format_without_value(&self) -> String {
+        let key = TerminalSafe(&self.key);
+        match &self.kind {
+            ValidationErrorKind::InvalidFormat { expected, .. } => {
+                format!("{key}: invalid format, expected {expected}")
+            }
+            ValidationErrorKind::PatternMismatch { pattern, .. } => {
+                format!("{key}: must match pattern `{}`", TerminalSafe(pattern))
+            }
+            ValidationErrorKind::NotInEnum { allowed, .. } => {
+                let mut out = format!("{key}: must be one of [");
+                let _ = write_allowed_values(&mut out, allowed, self.is_secret);
+                out.push(']');
+                out
+            }
+            _ => self.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Display for ValidationError {
@@ -202,7 +223,7 @@ impl std::fmt::Display for TerminalSafe<'_> {
 }
 
 fn write_allowed_values(
-    f: &mut std::fmt::Formatter<'_>,
+    f: &mut impl std::fmt::Write,
     allowed: &[String],
     is_secret: bool,
 ) -> std::fmt::Result {
@@ -574,6 +595,34 @@ impl<'a> EnvValidator<'a> {
         context: crate::EvalContext<'_>,
         allow_default: impl Fn(&str) -> bool,
     ) -> Vec<ValidationError> {
+        self.validate_with_brokered_policy(env_vars, context, allow_default, |_| false)
+    }
+
+    /// Like [`Self::validate_with_default_policy`], while treating active
+    /// brokered keys (`is_brokered(key) == true`) as present for `required` and
+    /// group checks without evaluating their values or injecting defaults.
+    pub fn validate_with_brokered_policy(
+        &self,
+        env_vars: &mut HashMap<String, String>,
+        context: crate::EvalContext<'_>,
+        allow_default: impl Fn(&str) -> bool,
+        is_brokered: impl Fn(&str) -> bool,
+    ) -> Vec<ValidationError> {
+        self.validate_with_policies(env_vars, context, allow_default, is_brokered, |_| true)
+    }
+
+    /// Like [`Self::validate_with_brokered_policy`], while allowing callers to
+    /// scope required and group-presence checks via `enforce_required` (for
+    /// example, tasks declaring `tasks.<name>.vaultEnv`). Values that are
+    /// explicitly supplied still have their format and constraint rules checked.
+    pub fn validate_with_policies(
+        &self,
+        env_vars: &mut HashMap<String, String>,
+        context: crate::EvalContext<'_>,
+        allow_default: impl Fn(&str) -> bool,
+        is_brokered: impl Fn(&str) -> bool,
+        enforce_required: impl Fn(&str) -> bool,
+    ) -> Vec<ValidationError> {
         if !self.definition_errors.is_empty() {
             return self.definition_errors.clone();
         }
@@ -587,6 +636,9 @@ impl<'a> EnvValidator<'a> {
             )];
         }
         for compiled in &self.rules {
+            if is_brokered(compiled.key) {
+                continue;
+            }
             let missing = env_vars.get(compiled.key).is_none_or(|value| {
                 value.is_empty() && compiled.rule.empty == EmptyPolicy::Missing
             });
@@ -610,6 +662,10 @@ impl<'a> EnvValidator<'a> {
                     rule,
                     ValidationErrorKind::InvalidVariableName,
                 ));
+                continue;
+            }
+
+            if is_brokered(key) {
                 continue;
             }
 
@@ -638,15 +694,23 @@ impl<'a> EnvValidator<'a> {
             let is_missing_or_empty =
                 value.is_none() || (value_is_empty && rule.empty == EmptyPolicy::Missing);
             let is_required = || {
-                rule.required
-                    || rule
-                        .required_in
-                        .iter()
-                        .any(|selector| selector.matches(context))
-                    || rule
-                        .required_when
-                        .as_ref()
-                        .is_some_and(|condition| condition.matches(env_vars))
+                enforce_required(key)
+                    && (rule.required
+                        || rule
+                            .required_in
+                            .iter()
+                            .any(|selector| selector.matches(context))
+                        || rule
+                            .required_when
+                            .as_ref()
+                            .is_some_and(|condition| match condition {
+                                crate::RequiredWhen::Present(present)
+                                    if is_brokered(&present.variable) =>
+                                {
+                                    present.present
+                                }
+                                _ => condition.matches(env_vars),
+                            }))
             };
             if is_missing_or_empty {
                 if is_required() {
@@ -672,9 +736,45 @@ impl<'a> EnvValidator<'a> {
             }
         }
 
-        crate::constraints::validate_groups(self.schema, &self.groups, env_vars, &mut errors);
+        crate::constraints::validate_groups_with_policy(
+            self.schema,
+            &self.groups,
+            env_vars,
+            &is_brokered,
+            &enforce_required,
+            &mut errors,
+        );
         errors.sort_by(|a, b| a.key.cmp(&b.key));
         errors
+    }
+
+    /// Returns whether `key` is effectively required in `context` given the
+    /// evaluated `env_vars` and active brokered keys (combining `required`,
+    /// `requiredIn`, and `requiredWhen`).
+    pub fn is_key_effectively_required(
+        &self,
+        key: &str,
+        env_vars: &HashMap<String, String>,
+        context: crate::EvalContext<'_>,
+        is_brokered: impl Fn(&str) -> bool,
+    ) -> bool {
+        let Some(rule) = self.schema.vars.get(key) else {
+            return false;
+        };
+        rule.required
+            || rule
+                .required_in
+                .iter()
+                .any(|selector| selector.matches(context))
+            || rule
+                .required_when
+                .as_ref()
+                .is_some_and(|condition| match condition {
+                    crate::RequiredWhen::Present(present) if is_brokered(&present.variable) => {
+                        present.present
+                    }
+                    _ => condition.matches(env_vars),
+                })
     }
 
     fn matches_pattern(
@@ -2372,5 +2472,86 @@ mod scope_diagnostic_budget_tests {
             retained < 1024 * 1024,
             "definition diagnostics retained {retained} repeated bytes"
         );
+    }
+
+    #[test]
+    fn validate_with_policies_scopes_required_and_groups_while_still_checking_supplied_values() {
+        let schema: EnvSchema = serde_json::from_value(serde_json::json!({
+            "vars": {
+                "APP_DB": { "required": true, "format": "url" },
+                "APP_POOL": { "required": true, "format": "integer", "min": 1 },
+                "CF_ZONE": { "required": true },
+                "AUTH_A": {},
+                "AUTH_B": {}
+            },
+            "groups": {
+                "db_any": { "mode": "atLeastOne", "vars": ["APP_DB", "APP_POOL"] },
+                "auth_xor": { "mode": "exactlyOne", "vars": ["AUTH_A", "AUTH_B"] },
+                "pair": { "mode": "allOrNone", "vars": ["CF_ZONE", "APP_DB"] }
+            }
+        }))
+        .unwrap();
+        let validator = EnvValidator::new(&schema);
+
+        // Only CF_ZONE is enforced: missing APP_DB/APP_POOL and excluded groups pass.
+        let mut vars = HashMap::from([("CF_ZONE".to_owned(), "zone-1".to_owned())]);
+        let errors = validator.validate_with_policies(
+            &mut vars,
+            crate::EvalContext::default(),
+            |_| true,
+            |_| false,
+            |key| key == "CF_ZONE",
+        );
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+
+        // Supplied invalid value on an excluded key still fails format/constraint checks.
+        let mut bad_vars = HashMap::from([
+            ("CF_ZONE".to_owned(), "zone-1".to_owned()),
+            ("APP_POOL".to_owned(), "0".to_owned()),
+        ]);
+        let bad_errors = validator.validate_with_policies(
+            &mut bad_vars,
+            crate::EvalContext::default(),
+            |_| true,
+            |_| false,
+            |key| key == "CF_ZONE",
+        );
+        assert!(
+            bad_errors.iter().any(|e| e.key == "APP_POOL"),
+            "invalid supplied value on excluded key must still fail: {bad_errors:?}"
+        );
+
+        // Mutual-exclusion conflict (ExactlyOne with 2 present) still fails even when excluded.
+        let mut xor_vars = HashMap::from([
+            ("CF_ZONE".to_owned(), "zone-1".to_owned()),
+            ("AUTH_A".to_owned(), "a".to_owned()),
+            ("AUTH_B".to_owned(), "b".to_owned()),
+        ]);
+        let xor_errors = validator.validate_with_policies(
+            &mut xor_vars,
+            crate::EvalContext::default(),
+            |_| true,
+            |_| false,
+            |key| key == "CF_ZONE",
+        );
+        assert!(
+            xor_errors
+                .iter()
+                .any(|e| matches!(e.kind, ValidationErrorKind::GroupViolation { .. })),
+            "conflicting supplied exactlyOne members must still fail: {xor_errors:?}"
+        );
+
+        // Missing enforced key still fails.
+        let mut empty_vars = HashMap::new();
+        let missing_errors = validator.validate_with_policies(
+            &mut empty_vars,
+            crate::EvalContext::default(),
+            |_| true,
+            |_| false,
+            |key| key == "CF_ZONE",
+        );
+        assert_eq!(missing_errors.len(), 1);
+        assert_eq!(missing_errors[0].key, "CF_ZONE");
+        assert_eq!(missing_errors[0].kind, ValidationErrorKind::Missing);
     }
 }

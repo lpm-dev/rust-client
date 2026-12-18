@@ -57,14 +57,24 @@ pub(super) fn read_all_with_storage(
 /// refuses writes, no values, which overrides need, or a record whose
 /// approval attributes contradict each other. It reads only the marker and
 /// attributes; only finishing an interrupted step first can ask for approval.
-pub(crate) fn check_unlocked(vault_id: &str, edits: &[Edit]) -> Result<(), String> {
-    check_with_storage(&mut super::KeychainProjectStorage, vault_id, edits)
+pub(crate) fn check_unlocked(
+    vault_id: &str,
+    edits: &[Edit],
+    brokered_set_keys: Option<(&str, &[&str])>,
+) -> Result<(), String> {
+    check_with_storage(
+        &mut super::KeychainProjectStorage,
+        vault_id,
+        edits,
+        brokered_set_keys,
+    )
 }
 
 pub(super) fn check_with_storage(
     storage: &mut impl ProjectStorage,
     vault_id: &str,
     edits: &[Edit],
+    brokered_set_keys: Option<(&str, &[&str])>,
 ) -> Result<(), String> {
     super::validate_vault_id(vault_id)?;
     let mut listed = ListedStorage::new(storage);
@@ -82,10 +92,25 @@ pub(super) fn check_with_storage(
                 super::companion_gate::CONTRADICTORY_VALUES.to_owned(),
             ),
         )),
-        Some(_) => match listed.claimed_access(&record_account(OVERRIDES_KIND, vault_id, None))? {
-            Some(ClaimedAccess::Contradictory) => Err(contradictory_record()),
-            _ => Ok(()),
-        },
+        Some(values_access) => {
+            if let Some(ClaimedAccess::Contradictory) =
+                listed.claimed_access(&record_account(OVERRIDES_KIND, vault_id, None))?
+            {
+                return Err(contradictory_record());
+            }
+            if let Some((environment, keys)) = brokered_set_keys
+                && !keys.is_empty()
+            {
+                let brokered = super::companion_gate::read_keychain_brokered(
+                    &mut listed,
+                    gate.marker(),
+                    vault_id,
+                    Some(values_access),
+                );
+                crate::check_keys_against_brokered(&brokered, environment, keys)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -128,7 +153,36 @@ pub(super) fn change_with_storage(
             vault_id,
             values_access,
         );
-        crate::check_override_edits_against_brokered(&brokered, edits)?;
+        let has_non_default_sets = edits.iter().any(|edit| {
+            matches!(edit, Edit::Set { environment, .. } if environment != lpm_env::DEFAULT_ENVIRONMENT)
+        });
+        if has_non_default_sets && brokered.is_present() {
+            let raw_values =
+                super::companion_gate::read_values_excluding_overrides(&mut listed, vault_id)?;
+            let (values_projected, _) = crate::broker::take_current_scope_values_projection();
+            if values_projected {
+                return Err(crate::broker::format_env_broker_error(
+                    &crate::broker::BrokerError::new(
+                        crate::broker::BrokerErrorCode::ScopeDenied,
+                        "refusing to validate personal overrides against a projected partial view; approve all environment classes in LPM Vault",
+                    ),
+                ));
+            }
+            let values_map = raw_values
+                .map(|text| {
+                    crate::selected_environment::parse_all_exact(&text)
+                        .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
+                })
+                .transpose()?
+                .map(crate::ZeroizingEnvironments);
+            crate::check_override_edits_against_effective_brokered(
+                &brokered,
+                edits,
+                values_map.as_ref().map(|z| &z.0),
+            )?;
+        } else {
+            crate::check_override_edits_against_brokered(&brokered, edits)?;
+        }
     }
     let mutations = std::mem::take(&mut plan.mutations);
     let mutated = !mutations.is_empty();

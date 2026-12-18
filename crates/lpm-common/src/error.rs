@@ -478,6 +478,49 @@ pub const ENV_BROKER_RESTART_REQUIRED: &str = "env_broker.restart_required";
 pub const ENV_BROKER_SESSION_NOT_FOUND: &str = "env_broker.session_not_found";
 pub const ENV_BROKER_RELAY_UNAVAILABLE: &str = "env_broker.relay_unavailable";
 
+/// Stable error code when a write (`env set`, `env import`, `env override set`)
+/// fails `envSchema` validation before persistence.
+pub const ENV_WRITE_VALIDATION_FAILED: &str = "env.write_validation_failed";
+/// Stable error code when `lpm.json` or an imported schema file changed before save.
+pub const ENV_SOURCE_CHANGED: &str = "env.source_changed";
+/// Stable error code when stored vault values changed before save.
+pub const ENV_PAYLOAD_CHANGED: &str = "env.payload_changed";
+
+/// A single value-free validation problem blocking a write.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct EnvWriteValidationProblem {
+    pub key: String,
+    pub environment: String,
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal_override: bool,
+}
+
+/// Structured value-free context for write-time env validation rejections.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct EnvWriteValidationErrorContext {
+    pub code: &'static str,
+    pub environment: String,
+    pub message: String,
+    pub personal_override: bool,
+    pub problems: Vec<EnvWriteValidationProblem>,
+}
+
+impl fmt::Display for EnvWriteValidationErrorContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Top-level error type for all LPM operations.
 ///
 /// Integrates with `miette` for rich, user-friendly error display.
@@ -1280,6 +1323,11 @@ pub enum LpmError {
     #[diagnostic(code(lpm::env_broker))]
     EnvBroker(Box<EnvBrokerErrorContext>),
 
+    /// Write-time env validation refused to persist invalid values or stale schema state.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::env_write_validation))]
+    EnvWriteValidation(Box<EnvWriteValidationErrorContext>),
+
     #[error("environment generation failed:\n{reason}")]
     #[diagnostic(code(lpm::env_generation), help("{help}"))]
     EnvGeneration { reason: String, help: &'static str },
@@ -1964,6 +2012,7 @@ impl LpmError {
             LpmError::History { code, .. } => code,
             LpmError::EnvHidden(context) => context.code,
             LpmError::EnvBroker(context) => context.code,
+            LpmError::EnvWriteValidation(context) => context.code,
             LpmError::EnvGeneration { .. } => "env_generation",
             LpmError::EngineMismatch(_) | LpmError::RunEngineMismatch(_) => "engine_mismatch",
             LpmError::SelfUpdatePaused(_) => "self_update_paused",

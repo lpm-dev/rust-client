@@ -540,3 +540,179 @@ fs.writeFileSync('dist/out.json', JSON.stringify({
         "inherited variables must not be stripped just because another environment defines the same name"
     );
 }
+
+#[test]
+fn scoped_dns_task_with_vault_env_runs_despite_unrelated_required_app_keys() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "vault-env-scoped-dns-schema",
+  "version": "1.0.0",
+  "scripts": {
+    "dns-fixture": "node dns.js",
+    "app": "node dns.js"
+  }
+}"#,
+    );
+    project.write_file(
+        "dns.js",
+        r#"const fs = require('fs');
+fs.writeFileSync('out.json', JSON.stringify({
+  token: process.env.CLOUDFLARE_API_TOKEN || null,
+  zone: process.env.CLOUDFLARE_ZONE_ID || null,
+  db: process.env.DATABASE_URL_MIGRATIONS || null,
+  pool: process.env.DB_POOL_MAX_CONNECTIONS || null,
+  stripeDebug: process.env.NEXT_PUBLIC_STRIPE_DEBUG || null,
+}));
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "vault": "vault-env-scoped-dns-schema-test",
+  "tasks": {
+    "dns-fixture": {
+      "env": "live",
+      "vaultEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ZONE_ID"]
+    }
+  },
+  "envSchema": {
+    "vars": {
+      "DATABASE_URL_MIGRATIONS": {
+        "required": true,
+        "format": "url",
+        "protocols": ["postgres", "postgresql"],
+        "secret": true
+      },
+      "DB_POOL_MAX_CONNECTIONS": {
+        "required": true,
+        "format": "integer",
+        "min": 1,
+        "max": 100
+      },
+      "NEXT_PUBLIC_STRIPE_DEBUG": {
+        "required": true,
+        "format": "boolean",
+        "client": true
+      },
+      "CLOUDFLARE_API_TOKEN": {
+        "required": true,
+        "secret": true
+      },
+      "CLOUDFLARE_ZONE_ID": {
+        "required": true,
+        "pattern": "^[a-f0-9]{32}$"
+      }
+    },
+    "groups": {
+      "db_group": {
+        "mode": "atLeastOne",
+        "vars": ["DATABASE_URL_MIGRATIONS", "DB_POOL_MAX_CONNECTIONS"]
+      }
+    }
+  }
+}"#,
+    );
+
+    // Dev holds the unrelated required app keys; live holds Cloudflare DNS keys plus one
+    // unrelated live database URL that `vaultEnv` explicitly excludes from `dns-fixture`.
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "--env",
+            "dev",
+            "DATABASE_URL_MIGRATIONS=postgres://dev.example/app",
+            "DB_POOL_MAX_CONNECTIONS=6",
+            "NEXT_PUBLIC_STRIPE_DEBUG=false",
+        ])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "--env",
+            "live",
+            "DATABASE_URL_MIGRATIONS=postgres://live.example/app",
+            "CLOUDFLARE_API_TOKEN=cf_test_token_value_1234567890",
+            "CLOUDFLARE_ZONE_ID=0123456789abcdef0123456789abcdef",
+        ])
+        .assert()
+        .success();
+
+    // Scoped DNS task must succeed without the unrelated required app keys.
+    lpm(&project)
+        .args(["run", "dns-fixture"])
+        .assert()
+        .success();
+    let out: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.path().join("out.json")).unwrap())
+            .unwrap();
+    assert_eq!(out["token"], "cf_test_token_value_1234567890");
+    assert_eq!(out["zone"], "0123456789abcdef0123456789abcdef");
+    assert!(
+        out["db"].is_null(),
+        "excluded DATABASE_URL_MIGRATIONS must stay stripped"
+    );
+    assert!(out["pool"].is_null());
+    assert!(out["stripeDebug"].is_null());
+
+    // `env inspect` for the excluded key under `--script=dns-fixture` must agree:
+    // filtered by `vaultEnv`, not marked required for this task, and no missing problem.
+    let inspect_out = lpm(&project)
+        .args([
+            "env",
+            "inspect",
+            "DATABASE_URL_MIGRATIONS",
+            "--script=dns-fixture",
+            "--json",
+        ])
+        .output()
+        .expect("inspect excluded db key");
+    assert!(inspect_out.status.success());
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect_out.stdout).expect("parse inspect json");
+    assert_eq!(inspect_json["winning_source"], "filtered_by_vault_env");
+    assert_eq!(inspect_json["schema"]["required"], false);
+    assert_eq!(inspect_json["schema"]["problems"], serde_json::json!([]));
+
+    // Unscoped tasks on `live` must still fail when required app keys are missing.
+    let unscoped = lpm(&project)
+        .args(["run", "--env", "live", "app"])
+        .output()
+        .expect("run unscoped app");
+    assert!(!unscoped.status.success());
+    let unscoped_stderr = String::from_utf8_lossy(&unscoped.stderr);
+    assert!(unscoped_stderr.contains("DB_POOL_MAX_CONNECTIONS"));
+    assert!(unscoped_stderr.contains("NEXT_PUBLIC_STRIPE_DEBUG"));
+
+    // An explicitly supplied invalid value for an excluded key (via .env) must still fail validation.
+    project.write_file(".env.live", "DB_POOL_MAX_CONNECTIONS=0\n");
+    let invalid_dotenv = lpm(&project)
+        .args(["run", "dns-fixture"])
+        .output()
+        .expect("run dns-fixture with invalid dotenv");
+    assert!(
+        !invalid_dotenv.status.success(),
+        "invalid supplied .env value must still be rejected even outside vaultEnv"
+    );
+    fs::remove_file(project.path().join(".env.live")).unwrap();
+
+    // A required key listed inside `vaultEnv` must still fail when missing.
+    lpm(&project)
+        .args(["env", "delete", "--env", "live", "CLOUDFLARE_ZONE_ID"])
+        .assert()
+        .success();
+    let missing_allowed = lpm(&project)
+        .args(["run", "dns-fixture"])
+        .output()
+        .expect("run dns-fixture missing allowed key");
+    assert!(
+        !missing_allowed.status.success(),
+        "missing required key inside vaultEnv must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&missing_allowed.stderr).contains("CLOUDFLARE_ZONE_ID"),
+        "error must name missing allowed key CLOUDFLARE_ZONE_ID"
+    );
+}

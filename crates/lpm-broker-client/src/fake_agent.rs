@@ -91,6 +91,10 @@ pub struct FakeAgentState {
     pub level3_open_requests: Vec<lpm_broker_protocol::OpenSessionRequest>,
     pub level3_renew_requests: Vec<lpm_broker_protocol::RenewSessionRequest>,
     pub level3_close_requests: Vec<lpm_broker_protocol::CloseSessionRequest>,
+    /// Authoritative binding metadata projections keyed by `(vault_id, environment)`.
+    pub level3_inspected_bindings:
+        BTreeMap<(String, String), Vec<lpm_broker_protocol::BindingMetadataProjection>>,
+    pub level3_inspect_requests: Vec<lpm_broker_protocol::InspectBindingsRequest>,
 }
 
 impl FakeAgentState {
@@ -571,6 +575,45 @@ fn handle_connection(
                     _ => unreachable!(),
                 };
                 if encode_frame(&mut stream, &reply).is_err() {
+                    break;
+                }
+            }
+            BrokerWireRequest::InspectBindings(req) => {
+                let resp = if let Err(msg) = req.validate() {
+                    lpm_broker_protocol::InspectBindingsResponse {
+                        ok: false,
+                        environment: None,
+                        environment_class: None,
+                        bindings: Vec::new(),
+                        error: Some(BrokerError::new(BrokerErrorCode::ScopeDenied, msg)),
+                    }
+                } else {
+                    let mut st = state.lock().unwrap();
+                    st.level3_inspect_requests.push(req.clone());
+                    let empty = BTreeSet::new();
+                    let sensitive = st
+                        .sensitive_environments
+                        .get(&req.vault_id)
+                        .unwrap_or(&empty);
+                    let env_class =
+                        lpm_broker_protocol::classify_environment(&req.environment, sensitive);
+                    let bindings = st
+                        .level3_inspected_bindings
+                        .get(&(req.vault_id.clone(), req.environment.clone()))
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|b| req.key.as_deref().is_none_or(|k| b.key == k))
+                        .collect();
+                    lpm_broker_protocol::InspectBindingsResponse {
+                        ok: true,
+                        environment: Some(req.environment),
+                        environment_class: Some(env_class),
+                        bindings,
+                        error: None,
+                    }
+                };
+                if encode_frame(&mut stream, &BrokerWireResponse::InspectBindings(resp)).is_err() {
                     break;
                 }
             }

@@ -1674,10 +1674,17 @@ pub(crate) fn check_overrides_unlocked(
     directory: &VaultStorageDirectory,
     vault_id: &str,
     edits: &[crate::companion::overrides::change::Edit],
+    brokered_set_keys: Option<(&str, &[&str])>,
 ) -> Result<(), String> {
     let mut companion = FileCompanion::open(directory)?;
     let gate = authorize_with(&mut companion, vault_id, Operation::Write)?;
     if companion.has_values(vault_id)? {
+        if let Some((environment, keys)) = brokered_set_keys
+            && !keys.is_empty()
+        {
+            let brokered = read_brokered_unlocked(&mut companion, gate.marker(), vault_id);
+            crate::check_keys_against_brokered(&brokered, environment, keys)?;
+        }
         return Ok(());
     }
     crate::overrides::plan_without_values(&gate, edits, crate::overrides::Expect::Nothing).map(drop)

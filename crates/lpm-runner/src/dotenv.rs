@@ -258,6 +258,9 @@ pub struct ProjectEnvLayers {
     /// Vault/override keys stripped by `tasks.<name>.vaultEnv` so launchers
     /// also remove any copy inherited from the parent process environment.
     stripped_vault_keys: Vec<String>,
+    /// Task `tasks.<name>.vaultEnv` allowlist when set; scopes `envSchema`
+    /// required checks to the task's permitted Vault variable surface.
+    vault_env_allowlist: Option<Vec<String>>,
     /// Optional subset of Level-3 broker binding IDs permitted by `vaultEnv`.
     /// `None` means open all bindings for the environment; `Some(vec![])`
     /// means `vaultEnv` excluded every brokered key for this task.
@@ -287,6 +290,7 @@ impl Default for ProjectEnvLayers {
             raw_vault_read: None,
             cached_classification: None,
             stripped_vault_keys: Vec::new(),
+            vault_env_allowlist: None,
             broker_binding_ids: None,
         }
     }
@@ -336,6 +340,8 @@ pub struct ChildEnv {
     /// Vault/override keys stripped by `tasks.<name>.vaultEnv` so child
     /// launchers also strip inherited copies from the parent environment.
     stripped_vault_keys: Vec<String>,
+    /// Task `tasks.<name>.vaultEnv` allowlist when set.
+    vault_env_allowlist: Option<Vec<String>>,
     /// Effective secret-protection policy for this project (`Unprotected` when
     /// hiding is inactive).
     protection: lpm_vault::EffectiveProtection,
@@ -367,6 +373,7 @@ impl Default for ChildEnv {
             applied_names: Vec::new(),
             validated: Vec::new(),
             stripped_vault_keys: Vec::new(),
+            vault_env_allowlist: None,
             protection: lpm_vault::EffectiveProtection::Unprotected,
             brokered: lpm_vault::EffectiveBrokered::None,
             values_environment: String::new(),
@@ -666,6 +673,7 @@ impl ProjectEnvLayers {
             raw_vault_read: None,
             cached_classification: None,
             stripped_vault_keys: Vec::new(),
+            vault_env_allowlist: None,
             broker_binding_ids: None,
         }
     }
@@ -757,6 +765,26 @@ impl ProjectEnvLayers {
             .map_or(&self.requested_environment, |r| {
                 r.values_environment.as_str()
             })
+    }
+
+    pub(crate) fn vault_values(&self) -> &HashMap<String, String> {
+        &self.vault_values
+    }
+
+    pub(crate) fn overrides(&self) -> &PersonalOverrides {
+        &self.overrides
+    }
+
+    pub(crate) fn stripped_vault_keys(&self) -> &[String] {
+        &self.stripped_vault_keys
+    }
+
+    pub(crate) fn raw_vault_read(&self) -> Option<&lpm_vault::RunEnvironment> {
+        self.raw_vault_read.as_deref()
+    }
+
+    pub(crate) fn requested_environment(&self) -> &str {
+        &self.requested_environment
     }
 
     /// Classifies this environment's unfiltered Vault and personal-override
@@ -971,6 +999,7 @@ impl ProjectEnvLayers {
         vault_keys.sort();
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
         child.stripped_vault_keys = self.stripped_vault_keys;
+        child.vault_env_allowlist = self.vault_env_allowlist;
         child.protection = self.protection;
         child.brokered = self.brokered;
         child.values_environment = values_environment;
@@ -1029,6 +1058,7 @@ impl ProjectEnvLayers {
         vault_keys.sort();
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
         child.stripped_vault_keys = self.stripped_vault_keys.clone();
+        child.vault_env_allowlist = self.vault_env_allowlist.clone();
         child.protection = self.protection.clone();
         child.brokered = self.brokered.clone();
         child.values_environment = values_environment;
@@ -1077,6 +1107,7 @@ fn apply_layer_four(
         applied_names,
         validated: Vec::new(),
         stripped_vault_keys: Vec::new(),
+        vault_env_allowlist: None,
         protection: lpm_vault::EffectiveProtection::Unprotected,
         brokered: lpm_vault::EffectiveBrokered::None,
         values_environment: String::new(),
@@ -1789,6 +1820,65 @@ pub(crate) fn load_project_env_layers_with_vault_env(
     policy: OverridePolicy,
     vault_env: Option<&[String]>,
 ) -> Result<ProjectEnvLayers, LpmError> {
+    let mut cache = DotenvFileCache::default();
+    load_project_env_layers_with_vault_env_cached(
+        project_dir,
+        env_name,
+        configured_file_path,
+        lpm_config,
+        policy,
+        vault_env,
+        &mut cache,
+    )
+}
+
+/// Loads project env layers and also resolves the winning `.env*` filename for
+/// `target_key` from the exact same `DotenvFileCache` snapshot without reading
+/// files twice or cloning secret values.
+pub(crate) fn load_project_env_layers_for_inspect(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    configured_file_path: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+    vault_env: Option<&[String]>,
+    target_key: &str,
+) -> Result<(ProjectEnvLayers, Option<String>), LpmError> {
+    if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
+        && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
+    {
+        return Ok((ProjectEnvLayers::default(), None));
+    }
+    let mut cache = DotenvFileCache::default();
+    let layers = load_project_env_layers_with_vault_env_cached(
+        project_dir,
+        env_name,
+        configured_file_path,
+        lpm_config,
+        policy,
+        vault_env,
+        &mut cache,
+    )?;
+    let source = find_key_in_dotenv_cascade_cached(
+        project_dir,
+        env_name,
+        configured_file_path,
+        lpm_config,
+        target_key,
+        &mut cache,
+    )?;
+    Ok((layers, source))
+}
+
+fn load_project_env_layers_with_vault_env_cached(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    configured_file_path: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+    vault_env: Option<&[String]>,
+    cache: &mut DotenvFileCache,
+) -> Result<ProjectEnvLayers, LpmError> {
     if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
         && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
     {
@@ -1804,11 +1894,12 @@ pub(crate) fn load_project_env_layers_with_vault_env(
         lpm_env::resolver::validate_env_name(env_name).map_err(LpmError::EnvValidation)?;
     }
 
-    let mut loaded = load_project_env_files_with_config(
+    let mut loaded = load_project_env_files_with_config_cached(
         project_dir,
         env_name,
         configured_file_path,
         lpm_config,
+        cache,
     )?;
 
     if !loaded.is_empty() {
@@ -1915,6 +2006,7 @@ pub(crate) fn load_project_env_layers_with_vault_env(
         requested_environment,
         raw_vault_read,
         stripped_vault_keys,
+        vault_env_allowlist: vault_env.map(|allowed| allowed.to_vec()),
         broker_binding_ids,
         cached_classification: None,
     })
@@ -1931,6 +2023,17 @@ pub struct DotenvFileCache {
     bound_project_dir: Option<PathBuf>,
     project_root: Option<Result<PathBuf, String>>,
     files: HashMap<String, Result<HashMap<String, String>, String>>,
+}
+
+impl Drop for DotenvFileCache {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        for map in self.files.values_mut().flatten() {
+            for value in map.values_mut() {
+                value.zeroize();
+            }
+        }
+    }
 }
 
 impl DotenvFileCache {
@@ -2090,6 +2193,79 @@ pub fn load_project_env_files_with_config_cached(
     };
 
     Ok(loaded)
+}
+
+/// Returns the relative filename of the winning `.env*` file defining
+/// `target_key` using the already-populated `cache` (zero extra disk reads and
+/// zero secret value cloning).
+fn find_key_in_dotenv_cascade_cached(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    configured_file_path: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    target_key: &str,
+    cache: &mut DotenvFileCache,
+) -> Result<Option<String>, LpmError> {
+    if is_denied_env_var(target_key) {
+        return Ok(None);
+    }
+    let file_paths: Vec<String> = if let Some(env_name) = env_name
+        && let Some(config) = lpm_config
+        && let Some(envs_config) = &config.environments
+    {
+        match lpm_env::resolve_chain(envs_config, env_name) {
+            Ok(chain) => {
+                let mut paths = Vec::with_capacity(chain.len() * 2);
+                for file_path in chain {
+                    let local = format!("{file_path}.local");
+                    paths.push(file_path);
+                    paths.push(local);
+                }
+                paths
+            }
+            Err(_) if !envs_config.envs.contains_key(env_name) => match configured_file_path {
+                Some(path) => vec![
+                    ".env".to_owned(),
+                    ".env.local".to_owned(),
+                    path.to_owned(),
+                    format!("{path}.local"),
+                ],
+                None => standard_dotenv_paths(Some(env_name)),
+            },
+            Err(e) => return Err(LpmError::EnvValidation(e)),
+        }
+    } else if let Some(file_path) = configured_file_path {
+        vec![
+            ".env".to_owned(),
+            ".env.local".to_owned(),
+            file_path.to_owned(),
+            format!("{file_path}.local"),
+        ]
+    } else {
+        standard_dotenv_paths(env_name)
+    };
+
+    for path in file_paths.into_iter().rev() {
+        let parsed = cache.load_file(project_dir, &path)?;
+        let matches = if cfg!(windows) {
+            parsed.keys().any(|k| k.eq_ignore_ascii_case(target_key))
+        } else {
+            parsed.contains_key(target_key)
+        };
+        if matches {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn standard_dotenv_paths(mode: Option<&str>) -> Vec<String> {
+    let mut paths = vec![".env".to_owned(), ".env.local".to_owned()];
+    if let Some(mode) = mode {
+        paths.push(format!(".env.{mode}"));
+        paths.push(format!(".env.{mode}.local"));
+    }
+    paths
 }
 
 /// Merge stored values using the runner's process-safety and casing policy.
@@ -2276,6 +2452,8 @@ fn evaluate_child_env_with_case_policy(
         vars,
         overrides,
         origins,
+        stripped_vault_keys,
+        vault_env_allowlist,
         protection,
         brokered,
         values_environment,
@@ -2293,11 +2471,21 @@ fn evaluate_child_env_with_case_policy(
         } else {
             std::collections::BTreeMap::new()
         };
+        let is_stripped_key = |key: &str| {
+            stripped_vault_keys.iter().any(|k| {
+                if case_insensitive {
+                    k.eq_ignore_ascii_case(key)
+                } else {
+                    k == key
+                }
+            })
+        };
         let mut inherited_values = Vec::with_capacity(schema.vars.len().min(32));
         // The marker an outer lpm passed this one is LPM's, never a value the
-        // schema checks.
+        // schema checks. Keys stripped by vaultEnv are also removed before spawn.
         let inherited_is_checked = |key: &str| {
-            !crate::shell::inherited_env_is_stripped(key)
+            !is_stripped_key(key)
+                && !crate::shell::inherited_env_is_stripped(key)
                 && !lpm_vault::override_marker::names_the_marker(std::ffi::OsStr::new(key))
         };
         let eligible = |key: &str| !vars.contains_key(key) && inherited_is_checked(key);
@@ -2346,9 +2534,10 @@ fn evaluate_child_env_with_case_policy(
                 }
             }
         }
-        let mut errors =
-            validator.validate_with_default_policy(vars, context, |key| !is_denied_env_var(key));
         let is_brokered_key = |key: &str| {
+            if !protection.is_protected() || is_stripped_key(key) {
+                return false;
+            }
             let in_requested = !requested_environment.is_empty()
                 && matches!(
                     brokered_has_key(brokered, requested_environment, key),
@@ -2361,17 +2550,31 @@ fn evaluate_child_env_with_case_policy(
                 );
             in_requested || in_values
         };
-        if protection.is_protected() {
-            // Converted (brokered) credentials are absent from Vault values by
-            // design and satisfied at runtime by the broker; `env print` checks
-            // brokered required keys directly to report `required_key_hidden`.
-            errors.retain(|error| {
-                !(matches!(error.kind, lpm_env::ValidationErrorKind::Missing)
-                    && is_brokered_key(&error.key))
-            });
-        }
+        let enforce_required = |key: &str| {
+            if is_stripped_key(key) {
+                return false;
+            }
+            vault_env_allowlist.as_ref().is_none_or(|allowed| {
+                allowed.iter().any(|candidate| {
+                    if case_insensitive {
+                        candidate.eq_ignore_ascii_case(key)
+                    } else {
+                        candidate == key
+                    }
+                })
+            })
+        };
+        let mut errors = validator.validate_with_policies(
+            vars,
+            context,
+            |key| !is_denied_env_var(key),
+            is_brokered_key,
+            enforce_required,
+        );
         let inherits = |name: &str| {
-            schema.vars.contains_key(name) && !crate::shell::inherited_env_is_stripped(name)
+            schema.vars.contains_key(name)
+                && !is_stripped_key(name)
+                && !crate::shell::inherited_env_is_stripped(name)
         };
         let from_overrides = origins.attribute(&errors, vars, overrides.layer(), |name, before| {
             let inherited = (before.is_none() && inherits(name))
@@ -3936,6 +4139,7 @@ mod tests {
             requested_environment: "default".into(),
             raw_vault_read: Some(Arc::new(raw)),
             stripped_vault_keys: Vec::new(),
+            vault_env_allowlist: None,
             broker_binding_ids: None,
             cached_classification: None,
         };

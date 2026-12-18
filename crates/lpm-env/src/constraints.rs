@@ -188,19 +188,32 @@ pub(crate) fn group_holds(mode: VarGroupMode, present: usize, members: usize) ->
     }
 }
 
-pub(crate) fn validate_groups(
+pub(crate) fn validate_groups_with_policy(
     schema: &EnvSchema,
     groups: &[(&str, &VarGroup)],
     values: &HashMap<String, String>,
+    is_brokered: impl Fn(&str) -> bool,
+    enforce_required: impl Fn(&str) -> bool,
     errors: &mut Vec<ValidationError>,
 ) {
     for &(name, group) in groups {
         let present = group
             .vars
             .iter()
-            .filter(|key| values.get(*key).is_some_and(|value| !value.is_empty()))
+            .filter(|key| {
+                is_brokered(key.as_str()) || values.get(*key).is_some_and(|value| !value.is_empty())
+            })
             .count();
-        if !group_holds(group.mode, present, group.vars.len()) {
+        let all_members_enforced = group.vars.iter().all(|key| enforce_required(key.as_str()));
+        let holds = if all_members_enforced {
+            group_holds(group.mode, present, group.vars.len())
+        } else {
+            // When any group member is excluded from required checks (e.g. by a task `vaultEnv`
+            // allowlist), never demand missing excluded members, while still catching an explicit
+            // mutual-exclusion conflict when multiple members are supplied.
+            !matches!(group.mode, VarGroupMode::ExactlyOne) || present <= 1
+        };
+        if !holds {
             errors.extend(group.vars.iter().map(|key| ValidationError {
                 key: key.clone(),
                 kind: ValidationErrorKind::GroupViolation {

@@ -65,6 +65,25 @@ uint32_t lpm_env_verify(const LPMEnvSnapshot *snapshot);
  * overrides vaultId included), 3=panic, 4=work or output limit. */
 LPMEnvResult lpm_env_check(const uint8_t *schema, size_t schema_length,
                          const uint8_t *input, size_t input_length);
+/* Preview a proposed batch of edits to one canonical environment against a flat
+ * schema without mutating stored values or persisting defaults.
+ * Input: {
+ *   "environment": "<canonical>",
+ *   "environments": {"<name>": {"<KEY>": "<value>"}},
+ *   "edits": [{"key": "<KEY>", "op": "set"|"remove", "value"?: "<value>"}],
+ *   "brokeredKeys"?: ["<KEY>"],
+ *   "defaultBrokeredKeys"?: ["<KEY>"],
+ *   "stage"?: "development"|"build"|"runtime"|"ci"|"test",
+ *   "service"?: "<name>"
+ * }
+ * Output: {abiVersion, environment, readsDefaultEnvironmentBefore,
+ * readsDefaultEnvironmentAfter, fallbackDroppedKeys, blocking: [Problem],
+ * unrelated: [Problem], ignored: [KEY], shadowedBrokered: [KEY]}.
+ * Output never contains stored or submitted values.
+ * status: 0=previewed, 1=invalid schema or ambiguous casing, 2=invalid input,
+ * 3=panic, 4=work or output limit. */
+LPMEnvResult lpm_env_preview_write(const uint8_t *schema, size_t schema_length,
+                                   const uint8_t *input, size_t input_length);
 /* Characters in values that are hard to see or change how text reads, flagged
  * exactly as the CLI flags them; no schema is needed. A value is never changed
  * unless lpm_env_fix_characters is called for it. Kinds: "leading_whitespace",

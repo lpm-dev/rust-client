@@ -10,7 +10,9 @@ pub(super) fn env_set(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let (resolved_env, _config) = resolve_env_from_flag(env_input, project_dir)?;
+    let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
+    let manifest_snapshot =
+        super::write_validation::ManifestWriteSnapshot::from_config(config.as_ref());
     let env_label = resolved_env.as_deref().unwrap_or("default");
     let request = super::value_input::Request {
         entries: &values.entries,
@@ -31,7 +33,9 @@ pub(super) fn env_set(
     super::links::ensure_folder_linked(project_dir, json_output)?;
     let checked = arguments
         .reads_input
-        .then(|| lpm_vault::check_values_writable(project_dir))
+        .then(|| {
+            lpm_vault::check_values_writable_for_keys(project_dir, env_label, &arguments.keys())
+        })
         .transpose()
         .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
     let assignments =
@@ -41,12 +45,25 @@ pub(super) fn env_set(
         .map(|assignment| (assignment.key.as_str(), assignment.value.as_str()))
         .collect();
 
+    let verify_snapshot = || manifest_snapshot.verify(project_dir, config.as_ref());
+    let check = lpm_vault::SchemaWriteCheck {
+        schema: config.as_ref().and_then(|c| c.env_schema.as_ref()),
+        verify_snapshot: Some(&verify_snapshot),
+        expected_payload_digest: None,
+    };
     let source = lpm_vault::history::Source::new(lpm_vault::history::Action::Set);
-    match &checked {
-        Some(checked) => lpm_vault::set_checked(project_dir, checked, env_label, &pairs, &source),
-        None => lpm_vault::set_env(project_dir, env_label, &pairs, &source),
+    let outcome = match &checked {
+        Some(checked) => lpm_vault::set_checked_with_schema(
+            project_dir,
+            checked,
+            env_label,
+            &pairs,
+            &check,
+            &source,
+        ),
+        None => lpm_vault::set_env_with_schema(project_dir, env_label, &pairs, &check, &source),
     }
-    .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    .map_err(|error| super::write_validation::map_validated_write_error(error, env_label, false))?;
 
     let stored = stored_values(&pairs);
     if json_output {
@@ -63,16 +80,17 @@ pub(super) fn env_set(
                     .map(|found| super::characters::json(key, &found))
             })
             .collect();
-        println!(
-            "{}",
-            super::history::with_history_field(serde_json::json!({
-                "success": true,
-                "stored": keys,
-                "ignored": ignored,
-                "env": env_label,
-                "value_warnings": value_warnings,
-            }))
-        );
+        let mut envelope = super::history::with_history_field(serde_json::json!({
+            "success": true,
+            "stored": keys,
+            "ignored": ignored,
+            "env": env_label,
+            "value_warnings": value_warnings,
+        }));
+        if !outcome.fallback_dropped_keys.is_empty() {
+            envelope["fallback_dropped_keys"] = serde_json::json!(outcome.fallback_dropped_keys);
+        }
+        println!("{envelope}");
     } else {
         super::history::report_write();
         for (key, value) in &stored {
@@ -91,6 +109,7 @@ pub(super) fn env_set(
                 super::characters::warn_stored(key, &found);
             }
         }
+        super::write_validation::warn_fallback_dropped(env_label, &outcome.fallback_dropped_keys);
     }
     Ok(())
 }
@@ -331,8 +350,17 @@ pub(super) fn env_import(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let (resolved_env, _config) = resolve_env_from_flag(env_input, project_dir)?;
+    let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
+    let manifest_snapshot =
+        super::write_validation::ManifestWriteSnapshot::from_config(config.as_ref());
     let env_label = resolved_env.as_deref().unwrap_or("default");
+
+    let verify_snapshot = || manifest_snapshot.verify(project_dir, config.as_ref());
+    let check = lpm_vault::SchemaWriteCheck {
+        schema: config.as_ref().and_then(|c| c.env_schema.as_ref()),
+        verify_snapshot: Some(&verify_snapshot),
+        expected_payload_digest: None,
+    };
 
     // Reading a pipe waits on its writer, so what refuses the write whatever
     // it holds is found first, and the import goes to the project that was
@@ -346,15 +374,18 @@ pub(super) fn env_import(
         let checked = checked_values()?;
         let content = read_piped_env_file()?;
         let source = lpm_vault::history::Source::new(lpm_vault::history::Action::Import);
-        let imported = lpm_vault::import_env_content_checked(
+        let imported = lpm_vault::import_env_content_checked_with_schema(
             project_dir,
             &checked,
             resolved_env.as_deref(),
             &content,
             overwrite,
+            &check,
             &source,
         )
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+        .map_err(|error| {
+            super::write_validation::map_validated_write_error(error, env_label, false)
+        })?;
         (imported, Vec::new())
     } else {
         let path = invocation_relative(file)?;
@@ -373,40 +404,45 @@ pub(super) fn env_import(
             },
         );
         let imported = match &checked {
-            Some(checked) => lpm_vault::import_env_file_checked(
+            Some(checked) => lpm_vault::import_env_file_checked_with_schema(
                 project_dir,
                 checked,
                 resolved_env.as_deref(),
                 opened,
                 overwrite,
+                &check,
                 &source,
             ),
-            None => lpm_vault::import_env_file(
+            None => lpm_vault::import_env_file_with_schema(
                 project_dir,
                 resolved_env.as_deref(),
                 opened,
                 overwrite,
+                &check,
                 &source,
             ),
         }
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+        .map_err(|error| {
+            super::write_validation::map_validated_write_error(error, env_label, false)
+        })?;
         let warnings = keep_env_source_ignored(project_dir, &path)?;
         (imported, warnings)
     };
     let count = imported.count;
 
     if json_output {
-        println!(
-            "{}",
-            super::history::with_history_field(serde_json::json!({
-                "success": true,
-                "imported": count,
-                "from": file,
-                "env": env_label,
-                "warnings": warnings,
-                "value_warnings": super::characters::json_list(&imported.characters),
-            }))
-        );
+        let mut envelope = super::history::with_history_field(serde_json::json!({
+            "success": true,
+            "imported": count,
+            "from": file,
+            "env": env_label,
+            "warnings": warnings,
+            "value_warnings": super::characters::json_list(&imported.characters),
+        }));
+        if !imported.fallback_dropped_keys.is_empty() {
+            envelope["fallback_dropped_keys"] = serde_json::json!(imported.fallback_dropped_keys);
+        }
+        println!("{envelope}");
     } else {
         super::history::report_write();
         print_secret_file_warnings(&warnings);
@@ -424,6 +460,7 @@ pub(super) fn env_import(
         for (key, found) in &imported.characters {
             super::characters::warn_stored(key, found);
         }
+        super::write_validation::warn_fallback_dropped(env_label, &imported.fallback_dropped_keys);
     }
     Ok(())
 }

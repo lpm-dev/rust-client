@@ -448,8 +448,30 @@ pub fn get_or_create_vault_id(project_dir: &Path) -> Result<String, String> {
 /// A new vault ID for `project_dir`, written to its lpm.json in one locked
 /// update; `None` when lpm.json names a vault by then.
 pub fn create_vault_id(project_dir: &Path) -> Result<Option<String>, String> {
-    lpm_common::update_lpm_json(project_dir, |root, _| {
+    create_vault_id_if(project_dir, None).map_err(|error| match error {
+        crate::ValidatedWriteError::Storage(msg)
+        | crate::ValidatedWriteError::SourceChanged(msg)
+        | crate::ValidatedWriteError::PayloadChanged(msg) => msg,
+        crate::ValidatedWriteError::Validation(_) => "validation failed".to_owned(),
+    })
+}
+
+/// Like [`create_vault_id`], but re-verifies `verify_snapshot` while holding
+/// `.config.lock` before mutating `lpm.json` so a concurrent manifest edit
+/// aborts the first write without creating a vault ID.
+pub(crate) fn create_vault_id_if(
+    project_dir: &Path,
+    verify_snapshot: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<Option<String>, crate::ValidatedWriteError> {
+    let mut source_changed: Option<String> = None;
+    let created = lpm_common::update_lpm_json(project_dir, |root, _| {
         if root.get("vault").is_some_and(|value| !value.is_null()) {
+            return Ok(lpm_common::LpmJsonMutation::Unchanged(None));
+        }
+        if let Some(verify) = verify_snapshot
+            && let Err(error) = verify()
+        {
+            source_changed = Some(error);
             return Ok(lpm_common::LpmJsonMutation::Unchanged(None));
         }
         let vault_id = generate_uuid();
@@ -460,7 +482,11 @@ pub fn create_vault_id(project_dir: &Path) -> Result<Option<String>, String> {
         Ok(lpm_common::LpmJsonMutation::Changed(Some(vault_id)))
     })
     .map(lpm_common::LpmJsonMutation::into_inner)
-    .map_err(|error| error.to_string())
+    .map_err(|error| crate::ValidatedWriteError::Storage(error.to_string()))?;
+    if let Some(detail) = source_changed {
+        return Err(crate::ValidatedWriteError::SourceChanged(detail));
+    }
+    Ok(created)
 }
 
 fn validate_vault_id(vault_id: &str) -> Result<(), String> {

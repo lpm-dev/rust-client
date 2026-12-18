@@ -2229,6 +2229,22 @@ fn read_mutation_base(
     ),
     String,
 > {
+    let (environments, _, pin) = read_mutation_base_with_digest(storage, directory, vault_id)?;
+    Ok((environments, pin))
+}
+
+fn read_mutation_base_with_digest(
+    storage: &mut impl ProjectStorage,
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+) -> Result<
+    (
+        EnvironmentMap,
+        Option<[u8; 32]>,
+        crate::storage_transaction::VaultLockPinGuard,
+    ),
+    String,
+> {
     let gen_before = crate::storage_transaction::vault_lock_release_generation();
     let mut read = read_environments_with_digest(storage, vault_id)?;
     let pin = crate::storage_transaction::enter_vault_lock_pin();
@@ -2245,15 +2261,18 @@ fn read_mutation_base(
             ),
         ));
     }
-    let environments = match read.0 {
+    let (environments, digest) = match read.0 {
         Some(environments) => {
             crate::history::scope::observe_read(vault_id, Some(&environments));
-            environments
+            (environments, read.1)
         }
-        None => crate::fallback::read_all_environments_unlocked(directory, vault_id)?
-            .unwrap_or_default(),
+        None => {
+            let (fallback_envs, fallback_digest) =
+                crate::fallback::read_all_environments_with_digest_unlocked(directory, vault_id)?;
+            (fallback_envs.unwrap_or_default(), fallback_digest)
+        }
     };
-    Ok((environments, pin))
+    Ok((environments, digest, pin))
 }
 
 pub(crate) fn vault_payload_digest_unlocked(vault_id: &str) -> Result<Option<[u8; 32]>, String> {
@@ -2375,6 +2394,115 @@ fn write_all_environments_following_with_storage(
         }
     }
     written
+}
+
+pub(crate) fn check_keys_writable_unlocked(
+    vault_id: &str,
+    env: &str,
+    keys: &[&str],
+) -> Result<(), String> {
+    let gate = companion_gate::authorize(&mut KeychainProjectStorage, vault_id, Operation::Write)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let brokered = companion_gate::read_keychain_brokered_for_write_with_gate(
+        &mut KeychainProjectStorage,
+        vault_id,
+        &gate,
+    )?;
+    crate::check_keys_against_brokered(&brokered, env, keys)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_mutate_vault_env_with_brokered<T, E>(
+    project_dir: &std::path::Path,
+    vault_id: &str,
+    project_name: &str,
+    project_path: &str,
+    env: &str,
+    operation: impl FnOnce(
+        &EnvironmentMap,
+        Option<[u8; 32]>,
+        &crate::EffectiveBrokered,
+        &mut SecretMap,
+    ) -> Result<(T, bool), E>,
+    source: &crate::history::Source,
+    map_storage_err: impl Fn(String) -> E,
+) -> Result<T, E> {
+    let mut inner_err: Option<E> = None;
+    let outer = crate::storage_transaction::with_vault_transaction(|directory| {
+        recover_project_transaction(&mut KeychainProjectStorage)?;
+        let folder_path = crate::links::link_folder_path(project_dir);
+        let link_gen_before = crate::storage_transaction::vault_lock_release_generation();
+        let prechecked_listed = if !crate::is_listed(vault_id, &folder_path) {
+            crate::links::require(directory, project_dir, vault_id)?
+        } else {
+            None
+        };
+        let recording = crate::history::scope::begin(vault_id, source);
+        let (environments_raw, payload_digest, _pin) =
+            read_mutation_base_with_digest(&mut KeychainProjectStorage, directory, vault_id)?;
+        let mut environments = crate::ZeroizingEnvironments(environments_raw);
+        let gate =
+            companion_gate::authorize(&mut KeychainProjectStorage, vault_id, Operation::Write)?;
+        let brokered = companion_gate::read_keychain_brokered_for_write_with_gate(
+            &mut KeychainProjectStorage,
+            vault_id,
+            &gate,
+        )?;
+        let mut next_env =
+            crate::ZeroizingSecretMap(environments.0.get(env).cloned().unwrap_or_default());
+        match operation(&environments.0, payload_digest, &brokered, &mut next_env.0) {
+            Ok((result, changed)) => {
+                if changed {
+                    let lock_released = crate::storage_transaction::vault_lock_release_generation()
+                        != link_gen_before;
+                    let current_folder = crate::links::link_folder_path(project_dir);
+                    let newly_linked = if crate::is_listed(vault_id, &current_folder) {
+                        None
+                    } else if let Some(folder) = prechecked_listed
+                        && !lock_released
+                        && current_folder == folder
+                    {
+                        Some(folder)
+                    } else {
+                        Some(crate::links::require_for_write(
+                            directory,
+                            project_dir,
+                            vault_id,
+                        )?)
+                    };
+                    let moved_next = std::mem::take(&mut next_env.0);
+                    if let Some(mut old_env) = environments.0.insert(env.to_owned(), moved_next) {
+                        crate::history::wipe_environment(&mut old_env);
+                    }
+                    write_all_environments_with_storage_and_brokered(
+                        &mut KeychainProjectStorage,
+                        vault_id,
+                        project_name,
+                        project_path,
+                        std::borrow::Cow::Borrowed(&environments.0),
+                        &recording,
+                        Vec::new(),
+                        &brokered,
+                    )?;
+                    if let Some(folder) = newly_linked {
+                        crate::remember_listed(vault_id, folder);
+                    }
+                }
+                Ok(Some(result))
+            }
+            Err(error) => {
+                inner_err = Some(error);
+                Ok(None)
+            }
+        }
+    });
+    match outer {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => Err(inner_err.expect("inner error stored on abort")),
+        Err(error) => Err(map_storage_err(error)),
+    }
 }
 
 pub(crate) fn mutate_vault_env<T>(
@@ -2956,9 +3084,14 @@ fn read_all_for_run_from(
     let values_blob_projected = read.values_blob_projected;
     let values_projected = read.values_projected;
     let cross_class_tainted_keys = read.cross_class_tainted_keys.clone();
+    use sha2::Digest as _;
+    let mut payload_digest = None;
     let values = read
         .into_values_text()?
         .map(|json| {
+            if !values_blob_projected {
+                payload_digest = Some(sha2::Sha256::digest(json.as_bytes()).into());
+            }
             if values_blob_projected {
                 crate::selected_environment::parse_all_exact(&json)
             } else {
@@ -2969,6 +3102,7 @@ fn read_all_for_run_from(
         .transpose()?;
     Ok(crate::StoredRunEnvironments {
         values,
+        payload_digest,
         overrides,
         overrides_identity,
         protection,
@@ -3837,8 +3971,8 @@ mod tests {
         assert!(!found, "a run's read of one environment is wiped");
 
         let (read, found) = watch(|| {
-            let stored = read_all_for_run_from(&mut storage, "proj").expect("read");
-            let mut values = stored.values.expect("stored values");
+            let mut stored = read_all_for_run_from(&mut storage, "proj").expect("read");
+            let mut values = stored.values.take().expect("stored values");
             let read = values["live"]["OTHER"].starts_with(MARKER);
             crate::history::wipe_values(&mut values);
             read

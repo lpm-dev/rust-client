@@ -863,8 +863,13 @@ fn the_check_before_values_neither_probes_nor_reads_the_values() {
     storage.probes.clear();
     {
         let _scope = crate::companion::LockScope::enter();
-        crate::keychain::overrides::check_with_storage(&mut storage, VAULT, &[remove("API_URL")])
-            .expect("a project that can have overrides");
+        crate::keychain::overrides::check_with_storage(
+            &mut storage,
+            VAULT,
+            &[remove("API_URL")],
+            None,
+        )
+        .expect("a project that can have overrides");
     }
     assert!(storage.probes.is_empty(), "{:?}", storage.probes);
     assert_eq!(storage.reads.get(VAULT).copied(), None);
@@ -885,6 +890,7 @@ fn the_check_before_values_refuses_a_record_whose_approval_attributes_contradict
             &mut storage,
             VAULT,
             &[set("API_URL", "fixture-yours")],
+            None,
         )
         .expect_err("damaged")
     };

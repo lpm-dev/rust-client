@@ -1,0 +1,382 @@
+use super::prelude::*;
+use lpm_common::sanitize_terminal_inline;
+use lpm_runner::inspect::{
+    InspectEnvOptions, InspectKeyResult, KeyVisibility, LayerStatus, SchemaEvaluationStatus,
+    inspect_project_env_key,
+};
+use std::path::Path;
+
+pub(super) fn env_inspect(
+    env_input: Option<&str>,
+    scope: &super::arguments::Scope,
+    script: Option<&str>,
+    open: bool,
+    key: &str,
+    project_dir: &Path,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let effective_stage = scope.stage.unwrap_or_else(|| {
+        script.map_or_else(lpm_env::EnvStage::default, lpm_env::EnvStage::for_script)
+    });
+    let result = inspect_project_env_key(
+        project_dir,
+        key,
+        InspectEnvOptions {
+            env: env_input,
+            stage: effective_stage,
+            service: scope.service.as_deref(),
+            script,
+        },
+    )?;
+
+    if open {
+        open_in_vault(&result)?;
+    }
+
+    if json_output {
+        let payload = inspect_json(&result, open);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("serialize env inspect json")
+        );
+    } else {
+        print_human(&result, open);
+    }
+
+    Ok(())
+}
+
+fn open_in_vault(result: &InspectKeyResult) -> Result<(), LpmError> {
+    let Some(url) = result.vault_url.as_deref() else {
+        return Err(LpmError::Env(
+            "this project is not linked to a Vault ID yet; save a value or run `lpm env link` first"
+                .to_owned(),
+        ));
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|err| LpmError::Env(format!("failed to launch LPM Vault: {err}")))?;
+        if !status.success() {
+            return Err(LpmError::Env(
+                "LPM Vault did not accept the open request; ensure LPM Vault is installed on this Mac"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        Err(LpmError::Env(
+            "`lpm env inspect --open` is only supported on macOS where LPM Vault is installed"
+                .to_owned(),
+        ))
+    }
+}
+
+fn inspect_json(result: &InspectKeyResult, opened: bool) -> serde_json::Value {
+    let layers: Vec<serde_json::Value> = result
+        .layers
+        .iter()
+        .map(|layer| {
+            serde_json::json!({
+                "source": layer.source,
+                "label": layer.label,
+                "environment": layer.environment,
+                "status": layer.status,
+            })
+        })
+        .collect();
+
+    let schema = serde_json::json!({
+        "declared": result.schema.declared,
+        "required": result.schema.required,
+        "secret": result.schema.secret,
+        "client": result.schema.client,
+        "format": result.schema.format,
+        "description": result.schema.description,
+        "has_default": result.schema.has_default,
+        "constraints": result.schema.constraints,
+        "evaluation": result.schema.evaluation,
+        "evaluation_note": result.schema.evaluation_note,
+        "problems": result.schema.problems,
+    });
+
+    let brokered = result.brokered.as_ref().map(|b| {
+        serde_json::json!({
+            "binding_id": b.binding_id,
+            "generation": b.generation,
+            "kind": b.kind,
+            "label": b.label,
+            "hidden_form": b.hidden_form,
+            "placeholder_shape": b.placeholder_shape,
+            "context": b.context,
+            "metadata_status": b.metadata_status,
+            "preset_id": b.preset_id,
+            "state": b.state,
+            "held_reason": b.held_reason,
+            "hosts": b.hosts,
+            "placements_summary": b.placements_summary,
+            "path_policy_summary": b.path_policy_summary,
+            "is_admin_class": b.is_admin_class,
+        })
+    });
+
+    let broker_suggestion = result.broker_suggestion.as_ref().map(|s| {
+        serde_json::json!({
+            "preset_id": s.preset_id,
+            "reason": s.reason,
+            "source": s.source,
+        })
+    });
+
+    let mut obj = serde_json::json!({
+        "success": true,
+        "key": result.key,
+        "requested_env": result.requested_env,
+        "alias": result.alias,
+        "canonical_env": result.canonical_env,
+        "resolution_source": result.resolution_source,
+        "winning_env": result.winning_env,
+        "winning_source": result.winning_source,
+        "visibility": result.visibility,
+        "present": result.present,
+        "value": result.value,
+        "fallback_explanation": result.fallback_explanation,
+        "override_unset_passthrough": result.override_unset_passthrough,
+        "override_unset_note": result.override_unset_note,
+        "vault_env_allowlist": result.vault_env_allowlist,
+        "layers": layers,
+        "layer_count": layers.len(),
+        "schema": schema,
+        "brokered": brokered,
+        "broker_suggestion": broker_suggestion,
+        "vault_id": result.vault_id,
+        "vault_url": result.vault_url,
+    });
+    if opened && let Some(map) = obj.as_object_mut() {
+        map.insert("opened".to_owned(), serde_json::Value::Bool(true));
+    }
+    obj
+}
+
+fn print_human(result: &InspectKeyResult, opened: bool) {
+    let env_line = match &result.alias {
+        Some(alias) if alias != &result.canonical_env => format!(
+            "{} (from alias \"{}\" via {})",
+            result.canonical_env,
+            sanitize_terminal_inline(alias),
+            result.resolution_source
+        ),
+        _ => format!(
+            "{} (via {})",
+            result.canonical_env, result.resolution_source
+        ),
+    };
+
+    println!("{}", install_ui::bold(&result.key));
+    println!("  {} {}", "Environment:".dimmed(), env_line);
+    if let Some(winning_env) = &result.winning_env {
+        println!(
+            "  {} {} ({})",
+            "Winner:".dimmed(),
+            result.winning_source.display_label().bold(),
+            sanitize_terminal_inline(winning_env)
+        );
+    } else {
+        println!(
+            "  {} {}",
+            "Winner:".dimmed(),
+            result.winning_source.display_label().bold()
+        );
+    }
+
+    let visibility_label = match result.visibility {
+        KeyVisibility::Public => "public",
+        KeyVisibility::Hidden => "hidden",
+        KeyVisibility::ThroughLpm => "Through LPM",
+    };
+    println!("  {} {}", "Visibility:".dimmed(), visibility_label);
+
+    match (&result.value, result.visibility) {
+        (Some(val), KeyVisibility::Public) => {
+            println!("  {} {}", "Value:".dimmed(), sanitize_terminal_inline(val));
+        }
+        (Some(masked), KeyVisibility::Hidden) => {
+            println!("  {} {}", "Value:".dimmed(), masked.dimmed());
+        }
+        (Some(hidden_form), KeyVisibility::ThroughLpm) => {
+            let ctx = result
+                .brokered
+                .as_ref()
+                .map(|b| format!(" {}", b.context.dimmed()))
+                .unwrap_or_default();
+            println!("  {} {}{}", "Value:".dimmed(), hidden_form.dimmed(), ctx);
+        }
+        (None, _) => {
+            println!("  {} {}", "Value:".dimmed(), "(not set)".dimmed());
+        }
+    }
+
+    if let Some(explanation) = &result.fallback_explanation {
+        println!("  {} {}", "Fallback:".dimmed(), explanation);
+    }
+    if let Some(note) = &result.override_unset_note {
+        println!("  {} {}", "Override:".dimmed(), note);
+    }
+    if let Some(allowlist) = &result.vault_env_allowlist {
+        let sanitized: Vec<String> = allowlist
+            .iter()
+            .map(|entry| sanitize_terminal_inline(entry).into_owned())
+            .collect();
+        println!(
+            "  {} {}",
+            "Task vaultEnv:".dimmed(),
+            if sanitized.is_empty() {
+                "(none)".to_owned()
+            } else {
+                sanitized.join(", ")
+            }
+        );
+    }
+
+    if !result.layers.is_empty() {
+        println!("  {}", "Layers:".dimmed());
+        for layer in &result.layers {
+            let status = match layer.status {
+                LayerStatus::Active => "active",
+                LayerStatus::Shadowed => "shadowed",
+                LayerStatus::Dropped => "dropped",
+                LayerStatus::Filtered => "filtered",
+            };
+            println!(
+                "    - {} [{}]",
+                sanitize_terminal_inline(&layer.label),
+                status.dimmed()
+            );
+        }
+    }
+
+    let schema = &result.schema;
+    if schema.declared {
+        let mut rule_parts: Vec<String> = Vec::new();
+        if schema.required {
+            rule_parts.push("required".to_owned());
+        }
+        if schema.secret {
+            rule_parts.push("secret".to_owned());
+        }
+        if schema.client {
+            rule_parts.push("client".to_owned());
+        }
+        if let Some(fmt) = &schema.format {
+            rule_parts.push(format!("format: {fmt}"));
+        }
+        rule_parts.extend(
+            schema
+                .constraints
+                .iter()
+                .map(|c| sanitize_terminal_inline(c).into_owned()),
+        );
+        if schema.has_default {
+            rule_parts.push("has default".to_owned());
+        }
+        let summary = if rule_parts.is_empty() {
+            "declared".to_owned()
+        } else {
+            rule_parts.join(", ")
+        };
+        println!("  {} {}", "Schema rule:".dimmed(), summary);
+        if let Some(desc) = &schema.description {
+            println!(
+                "  {} {}",
+                "Description:".dimmed(),
+                sanitize_terminal_inline(desc)
+            );
+        }
+    }
+
+    let eval_text = match schema.evaluation {
+        SchemaEvaluationStatus::Valid => "valid",
+        SchemaEvaluationStatus::Invalid => "invalid",
+        SchemaEvaluationStatus::Undeclared => "undeclared",
+        SchemaEvaluationStatus::NotChecked => "no envSchema configured",
+        SchemaEvaluationStatus::NotEvaluatedThroughLpm => "not evaluated (Through LPM)",
+    };
+    println!("  {} {}", "Rule status:".dimmed(), eval_text);
+    for problem in &schema.problems {
+        println!("    - {}", problem);
+    }
+
+    if let Some(brokered) = &result.brokered {
+        match brokered.metadata_status {
+            lpm_runner::inspect::BrokerMetadataStatus::Authoritative => {
+                if let Some(state) = &brokered.state {
+                    println!(
+                        "  {} {}",
+                        "Broker state:".dimmed(),
+                        sanitize_terminal_inline(state)
+                    );
+                }
+                if let Some(held) = &brokered.held_reason {
+                    println!(
+                        "  {} {}",
+                        "Held reason:".dimmed(),
+                        sanitize_terminal_inline(held)
+                    );
+                }
+                if let Some(hosts) = &brokered.hosts
+                    && !hosts.is_empty()
+                {
+                    let sanitized_hosts: Vec<String> = hosts
+                        .iter()
+                        .map(|h| sanitize_terminal_inline(h).into_owned())
+                        .collect();
+                    println!(
+                        "  {} {}",
+                        "Allowed hosts:".dimmed(),
+                        sanitized_hosts.join(", ")
+                    );
+                }
+                if let Some(policy) = &brokered.path_policy_summary {
+                    println!(
+                        "  {} {}",
+                        "Path policy:".dimmed(),
+                        sanitize_terminal_inline(policy)
+                    );
+                }
+            }
+            lpm_runner::inspect::BrokerMetadataStatus::Unavailable => {
+                println!(
+                    "  {} {}",
+                    "Broker details:".dimmed(),
+                    "unavailable (LPM Vault Agent offline; showing shared mirror)".dimmed()
+                );
+            }
+        }
+    }
+    if let Some(suggestion) = &result.broker_suggestion {
+        let reason = suggestion
+            .reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default();
+        println!(
+            "  {} preset '{}' (from {}){}",
+            "Suggested conversion:".dimmed(),
+            suggestion.preset_id,
+            suggestion.source,
+            reason
+        );
+    }
+
+    if opened && let Some(url) = &result.vault_url {
+        println!("  {} {}", "Opened in Vault:".dimmed(), url.dimmed());
+    }
+}

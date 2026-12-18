@@ -852,6 +852,11 @@ pub(crate) fn read_all_run_environments_unlocked(
     let protection = read.effective_protection(vault_id);
     let brokered = read.brokered().clone();
     let has_brokered_credentials = brokered.is_present();
+    use sha2::Digest as _;
+    let payload_digest = read
+        .values
+        .as_ref()
+        .map(|(_, content)| sha2::Sha256::digest(content).into());
     let environments = read
         .values
         .as_ref()
@@ -863,6 +868,7 @@ pub(crate) fn read_all_run_environments_unlocked(
     crate::history::scope::observe_read(vault_id, environments.as_ref());
     Ok(crate::StoredRunEnvironments {
         values: environments,
+        payload_digest,
         overrides,
         overrides_identity,
         protection,
@@ -1038,6 +1044,99 @@ fn remove_legacy_vault_file(
         vaults.remove_file(&legacy, "encrypted vault")?;
     }
     Ok(())
+}
+
+pub(crate) fn check_keys_writable_unlocked(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+    env: &str,
+    keys: &[&str],
+) -> Result<(), String> {
+    if keys.is_empty() {
+        companion::authorize_unlocked(
+            directory,
+            vault_id,
+            crate::companion::gate::Operation::Write,
+        )?;
+        return Ok(());
+    }
+    let brokered = companion::read_brokered_for_write_unlocked(directory, vault_id)?;
+    crate::check_keys_against_brokered(&brokered, env, keys)
+}
+
+pub(crate) fn try_mutate_vault_file_env_with_brokered<T, E>(
+    project_dir: &std::path::Path,
+    vault_id: &str,
+    env: &str,
+    operation: impl FnOnce(
+        &EnvironmentMap,
+        Option<[u8; 32]>,
+        &crate::EffectiveBrokered,
+        &mut SecretMap,
+    ) -> Result<(T, bool), E>,
+    source: &crate::history::Source,
+    map_storage_err: impl Fn(String) -> E,
+) -> Result<T, E> {
+    let mut inner_err: Option<E> = None;
+    let outer = crate::storage_transaction::with_vault_transaction(|directory| {
+        let folder_path = crate::links::link_folder_path(project_dir);
+        let prechecked_listed = if !crate::is_listed(vault_id, &folder_path) {
+            crate::links::require(directory, project_dir, vault_id)?
+        } else {
+            None
+        };
+        let recording = crate::history::scope::begin(vault_id, source);
+        let (environments_opt, payload_digest) =
+            read_all_environments_with_digest_unlocked(directory, vault_id)?;
+        let mut environments = crate::ZeroizingEnvironments(environments_opt.unwrap_or_default());
+        let brokered = companion::read_brokered_for_write_unlocked(directory, vault_id)?;
+        let mut next_env =
+            crate::ZeroizingSecretMap(environments.0.get(env).cloned().unwrap_or_default());
+        match operation(&environments.0, payload_digest, &brokered, &mut next_env.0) {
+            Ok((result, changed)) => {
+                if changed {
+                    let current_folder = crate::links::link_folder_path(project_dir);
+                    let newly_linked = if crate::is_listed(vault_id, &current_folder) {
+                        None
+                    } else if let Some(folder) = prechecked_listed
+                        && current_folder == folder
+                    {
+                        Some(folder)
+                    } else {
+                        Some(crate::links::require_for_write(
+                            directory,
+                            project_dir,
+                            vault_id,
+                        )?)
+                    };
+                    let moved_next = std::mem::take(&mut next_env.0);
+                    if let Some(mut old_env) = environments.0.insert(env.to_owned(), moved_next) {
+                        crate::history::wipe_environment(&mut old_env);
+                    }
+                    commit_environments_with_brokered(
+                        directory,
+                        vault_id,
+                        std::borrow::Cow::Borrowed(&environments.0),
+                        &recording,
+                        &brokered,
+                    )?;
+                    if let Some(folder) = newly_linked {
+                        crate::remember_listed(vault_id, folder);
+                    }
+                }
+                Ok(Some(result))
+            }
+            Err(error) => {
+                inner_err = Some(error);
+                Ok(None)
+            }
+        }
+    });
+    match outer {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => Err(inner_err.expect("inner error stored on abort")),
+        Err(error) => Err(map_storage_err(error)),
+    }
 }
 
 pub(crate) fn mutate_vault_file_env<T>(
@@ -1586,11 +1685,12 @@ pub(crate) mod tests {
             assert_eq!(ENTRY_LISTINGS.with(std::cell::Cell::get), 1);
 
             ENTRY_LISTINGS.with(|listings| listings.set(0));
-            let all = with_storage_directory(|directory| {
+            let mut all = with_storage_directory(|directory| {
                 read_all_run_environments_unlocked(directory, "legacy-run")
             });
             assert_eq!(
                 all.values
+                    .take()
                     .and_then(|mut environments| environments.remove("default")),
                 Some(secrets("value"))
             );

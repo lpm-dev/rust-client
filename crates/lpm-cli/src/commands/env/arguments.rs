@@ -189,6 +189,20 @@ pub(super) enum LocalAction {
         #[arg(long)]
         reveal: bool,
     },
+    /// Explain which value a command will use for a key and where it comes from.
+    Inspect {
+        #[command(flatten)]
+        environment: Environment,
+        #[command(flatten)]
+        scope: Scope,
+        /// Inspect in the context of a named lpm.json task or package.json script.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        script: Option<String>,
+        /// Open this key in LPM Vault (navigation only).
+        #[arg(long)]
+        open: bool,
+        key: String,
+    },
     List {
         #[command(flatten)]
         environment: Environment,
@@ -444,6 +458,7 @@ impl LocalAction {
         match self {
             Self::Set { .. }
             | Self::Get { .. }
+            | Self::Inspect { .. }
             | Self::List { .. }
             | Self::Delete { .. }
             | Self::Import { .. }
@@ -480,9 +495,9 @@ fn source_group(value: &str) -> Result<lpm_vault::history::SourceGroup, String> 
 }
 
 const LOCAL_SYNC_SUBCOMMANDS: &[&str] = &[
-    "set", "get", "list", "delete", "import", "export", "print", "example", "check", "validate",
-    "schema", "generate", "init", "repair", "override", "ls", "copy", "cp", "history", "rollback",
-    "link", "unlink", "links",
+    "set", "get", "inspect", "list", "delete", "import", "export", "print", "example", "check",
+    "validate", "schema", "generate", "init", "repair", "override", "ls", "copy", "cp", "history",
+    "rollback", "link", "unlink", "links",
 ];
 
 const LOCAL_ASYNC_SUBCOMMANDS: &[&str] = &["log", "unpair", "diff"];

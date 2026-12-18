@@ -666,6 +666,16 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None, a
             'PATH', 'HOME', 'TMPDIR', 'CARGO_HOME', 'RUSTUP_HOME', 'DEVELOPER_DIR',
         }}
         sysroot, host, commit = toolchain_identity(full_toolchain, env)
+        # Invoke the pinned toolchain's own cargo/rustc directly when present so
+        # PATH shims (e.g. build cache wrappers) cannot inject non-deterministic
+        # artifacts into reproducible xcframework exports.
+        sysroot_cargo = sysroot / 'bin/cargo'
+        sysroot_rustc = sysroot / 'bin/rustc'
+        if sysroot_cargo.is_file() and sysroot_rustc.is_file():
+            cargo_cmd = [str(sysroot_cargo)]
+            env['RUSTC'] = str(sysroot_rustc)
+        else:
+            cargo_cmd = ['cargo', '+' + full_toolchain]
 
         c_toolchain = probe_c_toolchain(env) if spec.has_c_objects else None
 
@@ -684,6 +694,8 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None, a
         env.update(
             CARGO_TARGET_DIR=str(target_dir),
             CARGO_INCREMENTAL='0',
+            RUSTC_WRAPPER='',
+            RUSTC_WORKSPACE_WRAPPER='',
             ZERO_AR_DATE='1',
             CC='/usr/bin/clang',
             CXX='/usr/bin/clang++',
@@ -714,7 +726,7 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None, a
             if shutil.disk_usage(target_dir).free < 10 * 1024**3:
                 raise RuntimeError('At least 10 GiB free is required on the Cargo target volume')
             subprocess.run(
-                ['cargo', '+' + full_toolchain, 'build', '--locked', '--release', '-p', spec.crate, '--target', target],
+                [*cargo_cmd, 'build', '--locked', '--release', '-p', spec.crate, '--target', target],
                 cwd=frozen,
                 env=target_envs[target],
                 check=True,
@@ -780,7 +792,7 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None, a
         metadata = [
             json.loads(
                 subprocess.check_output(
-                    ['cargo', '+' + full_toolchain, 'metadata', '--locked', '--format-version', '1', '--filter-platform', target],
+                    [*cargo_cmd, 'metadata', '--locked', '--format-version', '1', '--filter-platform', target],
                     cwd=frozen,
                     env=target_envs[target],
                 )
@@ -790,7 +802,7 @@ def export_locked(root, target_dir, output, spec=None, verify_provenance=None, a
         trees = [
             subprocess.check_output(
                 [
-                    'cargo', '+' + full_toolchain, 'tree', '--locked', '--offline',
+                    *cargo_cmd, 'tree', '--locked', '--offline',
                     '-p', spec.crate, '--target', target,
                     '--edges', 'normal,no-proc-macro', '--prefix', 'none', '--format', '{p}', '--color', 'never',
                 ],

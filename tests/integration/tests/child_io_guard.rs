@@ -157,6 +157,11 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cli/src/commands/skills/dashboard.rs",
         "reveal_in_file_manager",
     ),
+    // Opens validated `lpm-vault://` deep link via macOS `/usr/bin/open` with null stdio, no Vault env.
+    (
+        "crates/lpm-cli/src/commands/env/inspect.rs",
+        "open_in_vault",
+    ),
     // Background detached update-check / helper spawn with null stdio, no Vault env.
     (
         "crates/lpm-cli/src/cli/helpers.rs",

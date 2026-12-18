@@ -1,0 +1,21 @@
+---
+source: tests/workflows/tests/env_local.rs
+expression: envelope
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "cannot save to 'default': DB_POOL_MAX_CONNECTIONS: violates min constraint",
+  "error_code": "env.write_validation_failed",
+  "env": "default",
+  "personal_override": false,
+  "problems": [
+    {
+      "key": "DB_POOL_MAX_CONNECTIONS",
+      "environment": "default",
+      "code": "env.constraint",
+      "message": "DB_POOL_MAX_CONNECTIONS: violates min constraint",
+      "constraint": "min"
+    }
+  ]
+}

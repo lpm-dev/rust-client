@@ -369,6 +369,66 @@ pub(crate) fn resolve_and_load_env_with_schema_validation(
     )
 }
 
+pub(crate) struct ResolvedScriptEnv<'a> {
+    pub(crate) resolved: lpm_env::ResolvedEnv,
+    pub(crate) source: &'static str,
+    pub(crate) vault_env: Option<&'a [String]>,
+}
+
+pub(crate) fn resolve_env_for_script<'a>(
+    script_name: Option<&str>,
+    explicit_mode: Option<&str>,
+    config: Option<&'a lpm_json::LpmJsonConfig>,
+) -> Result<ResolvedScriptEnv<'a>, LpmError> {
+    let (resolved, source) = if let Some(m) = explicit_mode {
+        let resolved = match config {
+            Some(c) => lpm_env::resolver::resolve_checked(m, &c.env, c.environments.as_ref())
+                .map_err(LpmError::EnvValidation)?,
+            None => lpm_env::resolver::resolve_checked(m, &Default::default(), None)
+                .map_err(LpmError::EnvValidation)?,
+        };
+        (resolved, "--env flag")
+    } else if let Some(script) = script_name
+        && let Some(task_mode) = config
+            .and_then(|config| config.tasks.get(script))
+            .and_then(|task| task.env.as_deref())
+    {
+        let config = config.expect("task mode requires lpm.json");
+        let resolved = lpm_env::resolver::resolve_checked(
+            task_mode,
+            &config.env,
+            config.environments.as_ref(),
+        )
+        .map_err(LpmError::EnvValidation)?;
+        (resolved, "lpm.json task")
+    } else if let Some(script) = script_name
+        && let Some(resolved) = config.and_then(|c| {
+            lpm_env::resolver::resolve_from_script(script, &c.env, c.environments.as_ref())
+        })
+    {
+        (resolved, "lpm.json")
+    } else {
+        (
+            dotenv::resolve_project_environment(None, config)?,
+            "default",
+        )
+    };
+    lpm_env::resolver::validate_env_name(&resolved.canonical).map_err(|_| {
+        LpmError::EnvValidation(lpm_env::resolver::invalid_identity_message(
+            &resolved.canonical,
+            resolved.alias.as_deref(),
+        ))
+    })?;
+    let vault_env = script_name
+        .and_then(|script| config.and_then(|c| c.tasks.get(script)))
+        .and_then(|task| task.vault_env.as_deref());
+    Ok(ResolvedScriptEnv {
+        resolved,
+        source,
+        vault_env,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_and_load_env_inner(
     project_dir: &Path,
@@ -380,53 +440,15 @@ fn resolve_and_load_env_inner(
     with_patterns: bool,
     activate_session: bool,
 ) -> Result<LoadedEnv, LpmError> {
-    // Determine the canonical env name via the resolver.
-    // Priority: 1. explicit --env flag  2. lpm.json script mapping  3. None
-    let (resolved, source) = if let Some(m) = explicit_mode {
-        let resolved = match config {
-            Some(c) => lpm_env::resolver::resolve_checked(m, &c.env, c.environments.as_ref())
-                .map_err(LpmError::EnvValidation)?,
-            None => lpm_env::resolver::resolve_checked(m, &Default::default(), None)
-                .map_err(LpmError::EnvValidation)?,
-        };
-        (Some(resolved), "--env flag")
-    } else if let Some(task_mode) = config
-        .and_then(|config| config.tasks.get(script_name))
-        .and_then(|task| task.env.as_deref())
-    {
-        let config = config.expect("task mode requires lpm.json");
-        let resolved = lpm_env::resolver::resolve_checked(
-            task_mode,
-            &config.env,
-            config.environments.as_ref(),
-        )
-        .map_err(LpmError::EnvValidation)?;
-        (Some(resolved), "lpm.json task")
-    } else {
-        match config.and_then(|c| {
-            lpm_env::resolver::resolve_from_script(script_name, &c.env, c.environments.as_ref())
-        }) {
-            Some(resolved) => (Some(resolved), "lpm.json"),
-            None => (
-                Some(dotenv::resolve_project_environment(None, config)?),
-                "default",
-            ),
-        }
-    };
-    if let Some(resolved) = &resolved {
-        lpm_env::resolver::validate_env_name(&resolved.canonical).map_err(|_| {
-            LpmError::EnvValidation(lpm_env::resolver::invalid_identity_message(
-                &resolved.canonical,
-                resolved.alias.as_deref(),
-            ))
-        })?;
-    }
+    let ResolvedScriptEnv {
+        resolved,
+        source,
+        vault_env,
+    } = resolve_env_for_script(Some(script_name), explicit_mode, config)?;
+    let resolved = Some(resolved);
     let env_name = resolved.as_ref().map(|env| env.canonical.as_str());
     let load_mode = resolved.as_ref().and_then(dotenv::resolved_load_mode);
     let file_path = resolved.as_ref().and_then(|env| env.file_path.as_deref());
-    let vault_env = config
-        .and_then(|config| config.tasks.get(script_name))
-        .and_then(|task| task.vault_env.as_deref());
     let mut layers = dotenv::load_project_env_layers_with_vault_env(
         project_dir,
         load_mode,
