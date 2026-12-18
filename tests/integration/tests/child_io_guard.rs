@@ -147,6 +147,11 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cli/src/commands/run/nested_pm.rs",
         "exit_with_shim",
     ),
+    // Replaces process with a Sigstore-verified LPM binary before any Vault env is loaded.
+    (
+        "crates/lpm-cli/src/package_manager_switch.rs",
+        "exec_switched_binary",
+    ),
     // Opens local file/directory in OS file manager (`open`/`xdg-open`), no Vault env.
     (
         "crates/lpm-cli/src/commands/skills/dashboard.rs",
