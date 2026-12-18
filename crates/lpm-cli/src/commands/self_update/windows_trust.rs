@@ -152,6 +152,16 @@ pub(super) fn path_is_private_to_account(path: &Path, account_home: &Path) -> bo
     path_chain_has_private_dacl(path, account_home, true)
 }
 
+/// Returns `true` when `path` is not a reparse point, its owner SID is the
+/// current user / SYSTEM / Administrators / TrustedInstaller, and no untrusted
+/// principal has write access in its DACL.
+pub(crate) fn path_entry_is_private_to_current_user(path: &Path) -> bool {
+    let Some(context) = SecurityContext::load(true) else {
+        return false;
+    };
+    path_entry_has_private_dacl(path, &context)
+}
+
 pub(super) fn path_is_trusted_system_install(path: &Path) -> bool {
     system_roots()
         .into_iter()

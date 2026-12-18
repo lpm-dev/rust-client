@@ -44,7 +44,9 @@ use self::sandbox_helper::{
     refresh_stale_sandbox_helper, sandbox_helper_named_elsewhere, stage_sandbox_helper,
 };
 #[cfg(windows)]
-pub(crate) use self::windows_trust::administrators_only_path;
+pub(crate) use self::windows_trust::{
+    administrators_only_path, path_entry_is_private_to_current_user,
+};
 
 /// User-facing self-update reuses the banner cache file but with a much
 /// shorter success TTL: a second `lpm self-update` within 10 minutes

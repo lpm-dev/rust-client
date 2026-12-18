@@ -711,23 +711,55 @@ fn evaluate_classification(
                 && let Some(target_version) = exact_stable_lpm_pin_from_dev_engines(&entries)
             {
                 // Preserve any top-level `packageManager` integrity suffix when it
-                // pins the same exact `lpm@x.y.z` release so SHA-256 constraints
-                // are never silently dropped.
-                let companion_suffix = companion_package_manager
-                    .as_deref()
-                    .and_then(|raw| parse_package_manager_spec(raw).ok())
-                    .and_then(|parsed| {
-                        if !parsed.name.eq_ignore_ascii_case("lpm") {
-                            return None;
+                // pins the same exact `lpm@x.y.z` release, and fail closed if a
+                // companion `lpm@...` entry is malformed or pins a conflicting
+                // integrity hash so declared SHA-256 constraints are never dropped.
+                let companion_suffix = if let Some(raw_companion) =
+                    companion_package_manager.as_deref()
+                {
+                    match parse_package_manager_spec(raw_companion) {
+                        Ok(parsed) if parsed.name.eq_ignore_ascii_case("lpm") => {
+                            match parsed.target {
+                                ParsedPackageManagerTarget::Version {
+                                    version,
+                                    integrity_suffix,
+                                } if version == target_version => integrity_suffix,
+                                ParsedPackageManagerTarget::Version {
+                                    version,
+                                    integrity_suffix: Some(_),
+                                } => {
+                                    return PackageManagerCheckOutcome::Error(
+                                        LpmError::PackageJson(format!(
+                                            "conflicting integrity pin in {}: devEngines.packageManager targets lpm@{target_version}, while packageManager declares \"{raw_companion}\" (lpm@{version}) with an integrity hash",
+                                            manifest_path.display()
+                                        )),
+                                    );
+                                }
+                                _ => None,
+                            }
                         }
-                        match parsed.target {
-                            ParsedPackageManagerTarget::Version {
-                                version,
-                                integrity_suffix,
-                            } if version == target_version => integrity_suffix,
-                            _ => None,
+                        Ok(_) => None,
+                        Err(reason) => {
+                            let trimmed = raw_companion.trim();
+                            if trimmed.len() >= 3
+                                && trimmed[..3].eq_ignore_ascii_case("lpm")
+                                && (trimmed.len() == 3
+                                    || trimmed.as_bytes()[3] == b'@'
+                                    || trimmed.as_bytes()[3] == b'+')
+                            {
+                                return PackageManagerCheckOutcome::Error(LpmError::PackageJson(
+                                    format!(
+                                        "invalid companion packageManager in {}: {reason}",
+                                        manifest_path.display()
+                                    ),
+                                ));
+                            }
+                            None
                         }
-                    });
+                    }
+                } else {
+                    None
+                };
                 return build_switch_outcome(target_version, companion_suffix.as_deref(), ctx);
             }
             let effective_fallback_mode = if mode == PmOnFailMode::Download {
@@ -1559,6 +1591,25 @@ mod tests {
         // Unsupported integrity suffix fails closed instead of silently dropping the pin.
         assert!(matches!(
             eval_with(r#"{"packageManager":"lpm@0.92.0+sha384.deadbeef"}"#, None),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+
+        // Malformed companion packageManager (`lpm@0.92.0+`) or conflicting-version
+        // integrity hash fails closed alongside an exact devEngines pin.
+        assert!(matches!(
+            eval_with(
+                r#"{"packageManager":"lpm@0.92.0+","devEngines":{"packageManager":{"name":"lpm","version":"0.92.0","onFail":"download"}}}"#,
+                None
+            ),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+        assert!(matches!(
+            eval_with(
+                &format!(
+                    r#"{{"packageManager":"lpm@0.92.1+sha256.{sha256_hex}","devEngines":{{"packageManager":{{"name":"lpm","version":"0.92.0","onFail":"download"}}}}}}"#
+                ),
+                None
+            ),
             PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
         ));
 

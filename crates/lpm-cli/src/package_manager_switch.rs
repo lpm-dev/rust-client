@@ -119,13 +119,10 @@ pub fn version_dir(lpm_root: &Path, version: &lpm_semver::Version) -> PathBuf {
     versions_root(lpm_root).join(version.to_string())
 }
 
-/// Resolves the running LPM version for downgrade comparisons, using the higher
-/// of the build version and compatibility base version so nightly builds (e.g.
-/// `0.91.0-nightly.*` with compat `0.90.0`) still classify earlier patch
-/// releases like `0.90.1` as downgrades.
-fn effective_current_version_for_downgrade_check() -> Result<lpm_semver::Version, LpmError> {
-    let raw_build = crate::build_version::version();
-    let raw_compat = crate::build_version::engine_compatibility_version();
+fn effective_current_version_from(
+    raw_build: &str,
+    raw_compat: &str,
+) -> Result<lpm_semver::Version, LpmError> {
     let parsed_build = lpm_semver::Version::parse(raw_build).ok();
     let parsed_compat = lpm_semver::Version::parse(raw_compat).ok();
     match (parsed_build, parsed_compat) {
@@ -137,12 +134,47 @@ fn effective_current_version_for_downgrade_check() -> Result<lpm_semver::Version
     }
 }
 
+/// Resolves the running LPM version for downgrade comparisons, using the higher
+/// of the build version and compatibility base version so nightly builds (e.g.
+/// `0.91.0-nightly.*` with compat `0.90.0`) still classify earlier patch
+/// releases like `0.90.1` as downgrades.
+fn effective_current_version_for_downgrade_check() -> Result<lpm_semver::Version, LpmError> {
+    effective_current_version_from(
+        crate::build_version::version(),
+        crate::build_version::engine_compatibility_version(),
+    )
+}
+
+fn canonicalize_without_verbatim(path: &Path) -> Result<PathBuf, LpmError> {
+    let resolved = std::fs::canonicalize(path).map_err(LpmError::Io)?;
+    #[cfg(windows)]
+    {
+        if let Some(text) = resolved.to_str()
+            && let Some(stripped) = text.strip_prefix(r"\\?\")
+            && stripped.as_bytes().get(1).is_some_and(|b| *b == b':')
+        {
+            return Ok(PathBuf::from(stripped));
+        }
+    }
+    Ok(resolved)
+}
+
 /// Resolves `lpm_root` to its canonical directory path when it already exists,
 /// or canonicalizes the deepest existing ancestor when it does not yet exist,
-/// so symlinked `$HOME` or `$LPM_HOME` mounts work cleanly.
+/// so symlinked `$HOME` mounts (e.g. macOS `/var` -> `/private/var`) work
+/// cleanly while rejecting a Windows symlink/junction at `raw_root` itself.
 fn canonicalize_lpm_root(raw_root: &Path) -> Result<PathBuf, LpmError> {
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::symlink_metadata(raw_root)
+        && lpm_common::is_symlink_or_junction(&meta)
+    {
+        return Err(LpmError::SelfUpdate(format!(
+            "{} must not be a symbolic link or junction",
+            raw_root.display()
+        )));
+    }
     if raw_root.exists() {
-        return std::fs::canonicalize(raw_root).map_err(LpmError::Io);
+        return canonicalize_without_verbatim(raw_root);
     }
     let mut suffix = Vec::new();
     let mut cursor = raw_root;
@@ -156,7 +188,7 @@ fn canonicalize_lpm_root(raw_root: &Path) -> Result<PathBuf, LpmError> {
         };
         cursor = parent;
     }
-    let mut resolved = std::fs::canonicalize(cursor).map_err(LpmError::Io)?;
+    let mut resolved = canonicalize_without_verbatim(cursor)?;
     for part in suffix.into_iter().rev() {
         resolved.push(part);
     }
@@ -172,9 +204,6 @@ fn current_euid() -> u32 {
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum UnixDirModePolicy {
-    /// Rejects world-writable (`0002`); allows standard UPG `umask 0002` `0775`
-    /// on `~/.lpm` itself while requiring owner UID match.
-    NotWorldWritable,
     /// Rejects group- and world-writable (`0022`).
     NotGroupOrWorldWritable,
     /// Strictly owner-only (`0700` or tighter, `mode & 0077 == 0`).
@@ -205,18 +234,11 @@ fn validate_unix_directory_meta(
     }
     let mode = meta.permissions().mode() & 0o777;
     match policy {
-        UnixDirModePolicy::NotWorldWritable => {
-            if mode & 0o002 != 0 {
-                return Err(format!(
-                    "{} must not be world-writable, found mode {mode:04o}",
-                    path.display()
-                ));
-            }
-        }
         UnixDirModePolicy::NotGroupOrWorldWritable => {
             if mode & 0o022 != 0 {
                 return Err(format!(
-                    "{} must not be group- or world-writable, found mode {mode:04o}",
+                    "{} must not be group- or world-writable, found mode {mode:04o} (run `chmod go-w {}`)",
+                    path.display(),
                     path.display()
                 ));
             }
@@ -224,7 +246,8 @@ fn validate_unix_directory_meta(
         UnixDirModePolicy::OwnerOnly => {
             if mode & 0o077 != 0 {
                 return Err(format!(
-                    "{} must be owner-only (0700), found mode {mode:04o}",
+                    "{} must be owner-only (0700), found mode {mode:04o} (remove or `chmod 0700 {}`)",
+                    path.display(),
                     path.display()
                 ));
             }
@@ -299,6 +322,15 @@ fn validate_windows_directory(path: &Path, require_owner_only: bool) -> Result<(
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", path.display()));
     }
+    // Verify the directory owner SID is the current user / SYSTEM /
+    // Administrators / TrustedInstaller and no untrusted principal has write
+    // access (closing foreign-owner DACL spoofing).
+    if !self_update::path_entry_is_private_to_current_user(path) {
+        return Err(format!(
+            "{} is not owned by the current account or grants write access to untrusted principals",
+            path.display()
+        ));
+    }
     if require_owner_only {
         let handle = std::fs::OpenOptions::new()
             .access_mode(READ_CONTROL)
@@ -309,7 +341,7 @@ fn validate_windows_directory(path: &Path, require_owner_only: bool) -> Result<(
             .map_err(|e| format!("could not verify ACL on {}: {e}", path.display()))?;
         if !private {
             return Err(format!(
-                "{} does not have an owner-only ACL",
+                "{} does not have an owner-only protected ACL",
                 path.display()
             ));
         }
@@ -339,13 +371,41 @@ fn validate_windows_regular_file(
     Ok(meta)
 }
 
+/// On Unix with default `umask 0002` (Ubuntu/Debian/Fedora), an existing
+/// `~/.lpm` created by earlier commands may have mode `0775` before
+/// `versions/` has ever been created. Tightens `lpm_root` by clearing group
+/// write (`mode & !0o022`) ONLY when `versions/` does not exist yet, `lpm_root`
+/// is owned by the current euid, and it is not world-writable.
+#[cfg(unix)]
+fn tighten_fresh_umask_group_writable_lpm_root(lpm_root: &Path) -> Result<(), LpmError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let v_root = versions_root(lpm_root);
+    if std::fs::symlink_metadata(&v_root).is_ok() {
+        return Ok(());
+    }
+    let Ok(meta) = std::fs::symlink_metadata(lpm_root) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_euid() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o002 == 0 && mode & 0o020 != 0 {
+        std::fs::set_permissions(lpm_root, std::fs::Permissions::from_mode(mode & !0o022))?;
+    }
+    Ok(())
+}
+
 /// Validates existing `lpm_root` (and `versions_root` if present) BEFORE any
 /// network download or staging begins so invalid roots fail fast without
 /// transferring release binaries.
 fn validate_cache_roots_before_stage(lpm_root: &Path) -> Result<(), LpmError> {
+    #[cfg(unix)]
+    tighten_fresh_umask_group_writable_lpm_root(lpm_root)?;
     if lpm_root.exists() {
         #[cfg(unix)]
-        validate_unix_directory(lpm_root, UnixDirModePolicy::NotWorldWritable)
+        validate_unix_directory(lpm_root, UnixDirModePolicy::NotGroupOrWorldWritable)
             .map_err(LpmError::SelfUpdate)?;
         #[cfg(windows)]
         validate_windows_directory(lpm_root, false).map_err(LpmError::SelfUpdate)?;
@@ -404,7 +464,8 @@ pub fn lookup_verified_cached_version(
 
     #[cfg(unix)]
     {
-        if let Err(reason) = validate_unix_directory(lpm_root, UnixDirModePolicy::NotWorldWritable)
+        if let Err(reason) =
+            validate_unix_directory(lpm_root, UnixDirModePolicy::NotGroupOrWorldWritable)
         {
             return CacheLookup::Invalid(reason);
         }
@@ -978,19 +1039,23 @@ fn publish_staged_version_dir(
     final_dir: &Path,
     versions_root: &Path,
 ) -> Result<(), LpmError> {
-    let staged_path = staging_temp.keep();
     let old_aside = if std::fs::symlink_metadata(final_dir).is_ok() {
         let nanos = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let trash = versions_root.join(format!(".replaced-{}-{nanos}", std::process::id()));
-        std::fs::rename(final_dir, &trash)?;
+        if let Err(err) = std::fs::rename(final_dir, &trash) {
+            let staged_path = staging_temp.keep();
+            let _ = remove_readonly_tree(&staged_path);
+            return Err(LpmError::Io(err));
+        }
         Some(trash)
     } else {
         None
     };
 
+    let staged_path = staging_temp.keep();
     if let Err(err) = std::fs::rename(&staged_path, final_dir) {
         if let Some(ref trash) = old_aside {
             let _ = std::fs::rename(trash, final_dir);
@@ -1007,7 +1072,12 @@ fn publish_staged_version_dir(
 
 fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) {
+        if lpm_common::is_symlink_or_junction(&meta) {
+            // Never traverse or chmod through a symlink/junction; remove the
+            // link/junction entry itself (`remove_dir` for Windows junctions).
+            return lpm_common::remove_path_entry(path);
+        }
+        if meta.is_dir() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -1024,6 +1094,10 @@ fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
         {
             let mut perms = meta.permissions();
             if perms.readonly() {
+                #[expect(
+                    clippy::permissions_set_readonly_false,
+                    reason = "Windows requires clearing read-only before removing staged files"
+                )]
                 perms.set_readonly(false);
                 let _ = std::fs::set_permissions(path, perms);
             }
@@ -1093,17 +1167,41 @@ mod tests {
         assert!(parse_expected_manifest_sha256(Some("build.meta")).is_err());
     }
 
+    #[test]
+    fn effective_current_version_uses_higher_of_nightly_build_and_compat_base() {
+        let effective =
+            effective_current_version_from("0.91.0-nightly.20261218.1", "0.90.0").unwrap();
+        let target_between = lpm_semver::Version::parse("0.90.1").unwrap();
+        assert!(
+            target_between < effective,
+            "0.90.1 must be classified as a downgrade relative to {effective}"
+        );
+
+        let stable = effective_current_version_from("0.91.0", "0.91.0").unwrap();
+        assert_eq!(stable.to_string(), "0.91.0");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn cached_version_lookup_accepts_valid_and_umask0002_root_and_rejects_tampering_and_digest_mismatch()
+    fn cached_version_lookup_hardens_fresh_umask0002_root_and_rejects_group_writable_or_tampered_cache()
      {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let tmp = tempfile::tempdir().unwrap();
         let lpm_root = tmp.path().join(".lpm");
         std::fs::create_dir_all(&lpm_root).unwrap();
-        // Simulate Linux UPG `umask 0002` creating ~/.lpm as 0775.
+        // Fresh ~/.lpm created under Linux umask 0002 (0775) before versions/ exists
+        // is automatically tightened to 0755 on pre-stage validation.
         std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o775)).unwrap();
+        validate_cache_roots_before_stage(&lpm_root).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&lpm_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o022,
+            0
+        );
 
         let ver = lpm_semver::Version::parse("0.91.0").unwrap();
         let v_root = versions_root(&lpm_root);
@@ -1144,7 +1242,7 @@ mod tests {
         )
         .unwrap();
 
-        // Valid entry hits even when ~/.lpm has mode 0775 (umask 0002).
+        // Valid entry hits on tightened 0755 ~/.lpm + 0700 versions/.
         assert_eq!(
             lookup_verified_cached_version(&lpm_root, &ver, Some(&"a".repeat(64))),
             CacheLookup::Hit(exe_path.clone())
@@ -1159,8 +1257,9 @@ mod tests {
             }
         );
 
-        // World-writable ~/.lpm (0777) rejects both pre-stage and lookup.
-        std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // Group-writable ~/.lpm (0775) once versions/ exists is rejected on both
+        // pre-stage and lookup (shared-group swap defense).
+        std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o775)).unwrap();
         assert!(validate_cache_roots_before_stage(&lpm_root).is_err());
         assert!(matches!(
             lookup_verified_cached_version(&lpm_root, &ver, None),
