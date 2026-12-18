@@ -1301,4 +1301,54 @@ mod tests {
             CacheLookup::Invalid(_)
         ));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_lpm_root_tightening_preserves_sticky_bit_and_skips_non_not_found_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Sticky bit (01775 -> 01755) is preserved when clearing group-write.
+        let tmp_sticky = tempfile::tempdir().unwrap();
+        let sticky_root = tmp_sticky.path().join(".lpm");
+        std::fs::create_dir_all(&sticky_root).unwrap();
+        std::fs::set_permissions(&sticky_root, std::fs::Permissions::from_mode(0o1775)).unwrap();
+        let before_mode = std::fs::symlink_metadata(&sticky_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(before_mode, 0o1775);
+
+        tighten_fresh_umask_group_writable_lpm_root(&sticky_root).unwrap();
+        let after_mode = std::fs::symlink_metadata(&sticky_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(after_mode, 0o1755);
+
+        // 2. A non-NotFound error inspecting `versions/` (EACCES when search bit is absent
+        // on non-root accounts) leaves `lpm_root` permissions untouched.
+        if current_euid() != 0 {
+            let tmp_perm = tempfile::tempdir().unwrap();
+            let restricted_root = tmp_perm.path().join(".lpm");
+            std::fs::create_dir_all(&restricted_root).unwrap();
+            std::fs::set_permissions(&restricted_root, std::fs::Permissions::from_mode(0o660))
+                .unwrap();
+
+            let probe_err = std::fs::symlink_metadata(versions_root(&restricted_root)).unwrap_err();
+            assert_eq!(probe_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+            tighten_fresh_umask_group_writable_lpm_root(&restricted_root).unwrap();
+            let unchanged_mode = std::fs::symlink_metadata(&restricted_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            // Restore search bit before TempDir cleanup.
+            std::fs::set_permissions(&restricted_root, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            assert_eq!(unchanged_mode, 0o660);
+        }
+    }
 }
