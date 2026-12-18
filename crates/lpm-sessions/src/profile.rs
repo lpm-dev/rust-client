@@ -636,7 +636,7 @@ mod tests {
         let generation = crate::cache_check::generation(&root).unwrap_or_default();
         let snap = sample_snapshot(generation);
         write_cached_profile(&root, &snap).unwrap();
-        assert_eq!(read_cached_profile(&root), Some(snap.clone()));
+        assert_eq!(read_cached_profile(&root).as_ref(), Some(&snap));
 
         // Mismatched or empty account generation is never read back.
         let wrong_gen = sample_snapshot("stale-generation-token".to_string());
