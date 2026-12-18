@@ -31,8 +31,9 @@ runs:
       env:
         NAME: ${{ inputs.name }}
         TARGET: ${{ inputs.target }}
-        # The toolchain file names the compiler every cached artifact came from.
-        SOURCES: ${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+        # The toolchain, root Cargo.toml (profile overrides), and lockfiles
+        # determine the cached build artifacts.
+        SOURCES: ${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '**/Cargo.lock') }}
         SAVES: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
       run: |
         set -euo pipefail

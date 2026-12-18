@@ -153,5 +153,19 @@ path = "tests/harnesses/workflows_run_tools.rs"
 name = "workflows_cli_skills"
 path = "tests/harnesses/workflows_cli_skills.rs"
 
+# Standalone binaries for tests that mutate process-wide environment variables
+# (`std::env::set_var` / `remove_var`) under module-local locks.
+[[test]]
+name = "env_broker"
+path = "tests/env_broker.rs"
+
+[[test]]
+name = "env_broker_http"
+path = "tests/env_broker_http.rs"
+
+[[test]]
+name = "env_protection"
+path = "tests/env_protection.rs"
+
 [lints]
 workspace = true

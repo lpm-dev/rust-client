@@ -3,8 +3,7 @@
 //! Workflow tests for `lpm env` CLI surfaces when secret hiding (`protected` v1)
 //! is enabled on a project or LPM home.
 
-#[allow(unused_imports)]
-use crate::support;
+mod support;
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;

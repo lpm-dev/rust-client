@@ -57,14 +57,30 @@ mod harness_coverage {
         r#"not(target_os = "linux")"#,
     ];
 
-    fn extract_mounted_modules(harness_src: &str) -> Vec<String> {
+    const MACOS_PRODUCT_TESTS: [&str; 5] = [
+        "sandbox_filesystem_denial",
+        "sandbox_network_denial",
+        "lifecycle_containment",
+        "env_folder_links",
+        "sessions",
+    ];
+
+    fn extract_mounted_modules(harness_name: &str, harness_src: &str) -> Vec<String> {
+        let lines: Vec<&str> = harness_src.lines().collect();
         let mut modules = Vec::new();
-        for line in harness_src.lines() {
+        for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix(r#"#[path = "../"#)
                 && let Some(stem) = rest.strip_suffix(r#".rs"]"#)
                 && !stem.contains('/')
             {
+                let next = lines.get(idx + 1).map(|l| l.trim()).unwrap_or_default();
+                let expected_ident = if stem == "use" { "r#use" } else { stem };
+                let expected_mod = format!("mod {expected_ident};");
+                assert_eq!(
+                    next, expected_mod,
+                    "harness {harness_name} must unconditionally declare `{expected_mod}` immediately after #[path = \"../{stem}.rs\"], found `{next}`"
+                );
                 modules.push(stem.to_string());
             }
         }
@@ -91,9 +107,41 @@ mod harness_coverage {
         false
     }
 
+    fn parse_declared_tests(cargo_toml: &str) -> BTreeMap<String, String> {
+        let value: toml::Value =
+            toml::from_str(cargo_toml).expect("parse tests/workflows/Cargo.toml");
+        let mut targets = BTreeMap::new();
+        let tests = value
+            .get("test")
+            .and_then(toml::Value::as_array)
+            .expect("tests/workflows/Cargo.toml must declare [[test]] entries");
+        for entry in tests {
+            let name = entry
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .expect("[[test]] must have name")
+                .to_string();
+            let path = entry
+                .get("path")
+                .and_then(toml::Value::as_str)
+                .expect("[[test]] must have path")
+                .to_string();
+            let prev = targets.insert(name.clone(), path);
+            assert!(
+                prev.is_none(),
+                "duplicate [[test]] name `{name}` in Cargo.toml"
+            );
+        }
+        targets
+    }
+
     #[test]
     fn every_workflow_test_file_is_registered_once_and_macos_tests_live_in_workflows_macos() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("tests/workflows lives two levels below repo root");
         let tests_dir = manifest_dir.join("tests");
         let harnesses_dir = tests_dir.join("harnesses");
 
@@ -103,6 +151,18 @@ mod harness_coverage {
             cargo_toml.contains("autotests = false"),
             "tests/workflows/Cargo.toml must keep autotests = false so new files cannot silently spawn separate binaries"
         );
+        let declared_tests = parse_declared_tests(&cargo_toml);
+
+        for entry in fs::read_dir(&tests_dir).expect("read tests/workflows/tests subdirs") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                assert!(
+                    !path.join("main.rs").exists(),
+                    "tests/workflows/tests/{}/main.rs is ignored under autotests = false; use a top-level .rs file mounted in a harness",
+                    path.file_name().unwrap().to_string_lossy()
+                );
+            }
+        }
 
         let mut all_test_files = BTreeSet::new();
         for entry in fs::read_dir(&tests_dir).expect("read tests/workflows/tests") {
@@ -117,6 +177,22 @@ mod harness_coverage {
 
         let mut owner_by_module: BTreeMap<String, String> = BTreeMap::new();
         let mut macos_modules = BTreeSet::new();
+
+        for (name, rel_path) in &declared_tests {
+            if let Some(file) = rel_path.strip_prefix("tests/")
+                && !file.contains('/')
+                && let Some(stem) = file.strip_suffix(".rs")
+            {
+                assert!(
+                    all_test_files.contains(stem),
+                    "standalone [[test]] `{name}` points to missing file tests/workflows/{rel_path}"
+                );
+                if let Some(prev) = owner_by_module.insert(stem.to_string(), name.clone()) {
+                    panic!("workflow test {stem}.rs is registered in both {prev} and {name}");
+                }
+            }
+        }
+
         for entry in fs::read_dir(&harnesses_dir).expect("read tests/workflows/tests/harnesses") {
             let path = entry.expect("dir entry").path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
@@ -127,17 +203,25 @@ mod harness_coverage {
                 .and_then(|s| s.to_str())
                 .expect("valid UTF-8 harness name")
                 .to_string();
-            let expected_target_entry = format!("name = \"{harness_name}\"");
-            assert!(
-                cargo_toml.contains(&expected_target_entry),
-                "harness {harness_name}.rs must be declared as a [[test]] in tests/workflows/Cargo.toml"
+            let expected_path = format!("tests/harnesses/{harness_name}.rs");
+            assert_eq!(
+                declared_tests.get(&harness_name).map(String::as_str),
+                Some(expected_path.as_str()),
+                "harness {harness_name}.rs must be declared as a [[test]] in tests/workflows/Cargo.toml with path = \"{expected_path}\""
             );
 
             let src = fs::read_to_string(&path).expect("read harness file");
-            for module in extract_mounted_modules(&src) {
+            for module in extract_mounted_modules(&harness_name, &src) {
                 assert!(
                     all_test_files.contains(&module),
                     "harness {harness_name} mounts missing file tests/workflows/tests/{module}.rs"
+                );
+                let mod_src = fs::read_to_string(tests_dir.join(format!("{module}.rs")))
+                    .expect("read mounted workflow test file");
+                assert!(
+                    !mod_src.contains("std::env::set_var")
+                        && !mod_src.contains("std::env::remove_var"),
+                    "workflow test {module}.rs mutates process-wide env vars and must be a standalone [[test]] binary instead of sharing harness {harness_name}"
                 );
                 if let Some(prev) = owner_by_module.insert(module.clone(), harness_name.clone()) {
                     panic!(
@@ -157,7 +241,7 @@ mod harness_coverage {
             .collect();
         assert!(
             missing.is_empty(),
-            "every tests/workflows/tests/*.rs file must be mounted in a harness under tests/workflows/tests/harnesses/: missing {missing:?}"
+            "every tests/workflows/tests/*.rs file must be mounted in a harness under tests/workflows/tests/harnesses/ or declared as a standalone [[test]]: missing {missing:?}"
         );
 
         let mut macos_dirs = BTreeSet::new();
@@ -181,17 +265,50 @@ mod harness_coverage {
         for stem in &all_test_files {
             let src = fs::read_to_string(tests_dir.join(format!("{stem}.rs")))
                 .expect("read workflow test file");
+            let is_product = MACOS_PRODUCT_TESTS.contains(&stem.as_str());
             let has_direct_marker = MACOS_MARKERS.iter().any(|marker| src.contains(marker));
             let loads_macos_dir = macos_dirs.iter().any(|dir| {
                 src.contains(&format!("#[path = \"{dir}/")) || src.contains(&format!("mod {dir};"))
             });
-            if (has_direct_marker || loads_macos_dir) && !macos_modules.contains(stem) {
+            if (is_product || has_direct_marker || loads_macos_dir) && !macos_modules.contains(stem)
+            {
                 missing_macos.push(stem.clone());
+            }
+
+            if owner_by_module
+                .get(stem)
+                .is_some_and(|owner| owner.starts_with("workflows_"))
+                && src.contains("current_exe()")
+                && src.contains("\"--exact\"")
+            {
+                let lines: Vec<&str> = src.lines().collect();
+                for (idx, line) in lines.iter().enumerate() {
+                    if line.contains("\"--exact\"") {
+                        let window = lines[idx..lines.len().min(idx + 3)].join(" ");
+                        assert!(
+                            !window.contains("\"--exact\", \""),
+                            "{stem}.rs passes a bare string literal after `--exact` to current_exe(); qualify it via module_path!()"
+                        );
+                    }
+                }
             }
         }
         assert!(
             missing_macos.is_empty(),
-            "workflow tests with macOS markers must be mounted in workflows_macos.rs: {missing_macos:?}"
+            "workflow tests with macOS markers or macOS product coverage must be mounted in workflows_macos.rs: {missing_macos:?}"
         );
+
+        let nextest_toml =
+            fs::read_to_string(repo_root.join(".config/nextest.toml")).expect("read nextest.toml");
+        for line in nextest_toml.lines() {
+            if let Some(rest) = line.split("binary_id(lpm-workflows::").nth(1)
+                && let Some(target) = rest.split(')').next()
+            {
+                assert!(
+                    declared_tests.contains_key(target),
+                    ".config/nextest.toml references missing lpm-workflows target `{target}`"
+                );
+            }
+        }
     }
 }

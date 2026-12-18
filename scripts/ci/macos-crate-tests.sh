@@ -1,23 +1,49 @@
 #!/bin/bash
 # Prints, one per line, the workspace crates the focused macOS suite builds and tests.
 # Linux runs every workspace crate on each pull request, so focused macOS builds
-# only the crates whose manifest or source has macOS-specific or non-Linux Unix
-# code, plus `lpm-cli` (whose feature-built `lpm-rs` binary also serves the
-# focused macOS workflow tests). Release verification (`suite: full`) still runs
-# the entire workspace on macOS.
+# only the crates whose manifest, build script, or source has macOS-specific or
+# non-Linux Unix code, plus required crates that exercise macOS filesystem/CLI
+# behavior without a cfg marker (`lpm-cli`, `lpm-workspace`, `lpm-integration-tests`).
+# Release verification (`suite: full`) still runs the entire workspace on macOS.
 set -euo pipefail
 
-root="${1:-crates}"
+root="${1:-.}"
 cd "$root"
 
 REQUIRED_CRATES=(
 	lpm-cli
+	lpm-integration-tests
+	lpm-workspace
 )
 markers=(-e 'target_os = "macos"' -e 'target_vendor = "apple"' -e 'not(target_os = "linux")')
 
-for name in "${REQUIRED_CRATES[@]}"; do
-	if [ ! -f "$name/Cargo.toml" ]; then
-		echo "error: $name/Cargo.toml is required by the focused macOS suite but does not exist" >&2
+package_name() {
+	awk '
+		/^\[package\]/ { in_pkg = 1; next }
+		/^\[/ { in_pkg = 0 }
+		in_pkg && /^name[[:space:]]*=/ {
+			sub(/^[^"]*"/, "")
+			sub(/".*$/, "")
+			print
+			exit
+		}
+	' "$1"
+}
+
+manifests=()
+for manifest in crates/*/Cargo.toml tests/integration/Cargo.toml; do
+	[ -f "$manifest" ] && manifests+=("$manifest")
+done
+
+all_names=()
+for manifest in "${manifests[@]}"; do
+	name="$(package_name "$manifest")"
+	[ -n "$name" ] && all_names+=("$name")
+done
+
+for req in "${REQUIRED_CRATES[@]}"; do
+	if ! printf '%s\n' "${all_names[@]}" | grep -qxF "$req"; then
+		echo "error: required focused macOS crate '$req' was not found under $root" >&2
 		exit 1
 	fi
 done
@@ -25,13 +51,14 @@ done
 selected=$(
 	{
 		printf '%s\n' "${REQUIRED_CRATES[@]}"
-		for manifest in */Cargo.toml; do
-			crate="${manifest%/Cargo.toml}"
+		for manifest in "${manifests[@]}"; do
+			dir="${manifest%/Cargo.toml}"
 			paths=("$manifest")
-			[ -d "$crate/src" ] && paths+=("$crate/src")
-			[ -d "$crate/tests" ] && paths+=("$crate/tests")
+			[ -f "$dir/build.rs" ] && paths+=("$dir/build.rs")
+			[ -d "$dir/src" ] && paths+=("$dir/src")
+			[ -d "$dir/tests" ] && paths+=("$dir/tests")
 			if grep -rqF "${markers[@]}" "${paths[@]}"; then
-				echo "$crate"
+				package_name "$manifest"
 			fi
 		done
 	} | sort -u

@@ -1,7 +1,7 @@
 //! Live OSV contract checks, excluded from deterministic workspace tests.
 //!
-//! Run explicitly with `cargo nextest run --locked -p lpm-workflows --test osv_live
-//! --run-ignored only`. Scheduled and manual CI run these against the production endpoint.
+//! Run explicitly with `cargo nextest run --locked -p lpm-workflows --test workflows_security
+//! -E 'test(/^osv_live::/)' --run-ignored only`. Scheduled and manual CI run these against the production endpoint.
 
 #[allow(unused_imports)]
 use crate::support;

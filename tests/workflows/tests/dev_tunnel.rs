@@ -171,15 +171,19 @@ fn read_bounded_stream(mut reader: impl Read, stream: &str) -> std::io::Result<V
     Ok(output)
 }
 
+fn exact_test_name(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, rest)) => format!("{rest}::{name}"),
+        None => name.to_string(),
+    }
+}
+
 #[test]
 fn deadline_helper_drains_output_while_the_child_is_running() {
+    let helper = exact_test_name("emit_large_output_for_deadline_helper");
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            "--exact",
-            "emit_large_output_for_deadline_helper",
-            "--nocapture",
-        ])
+        .args(["--exact", &helper, "--nocapture"])
         .env("LPM_TEST_EMIT_LARGE_DEADLINE_OUTPUT", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -208,13 +212,10 @@ fn deadline_helper_drains_output_while_the_child_is_running() {
 fn deadline_helper_does_not_spool_output_to_unbounded_files() {
     use std::os::unix::process::CommandExt as _;
 
+    let helper = exact_test_name("emit_large_output_for_deadline_helper");
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            "--exact",
-            "emit_large_output_for_deadline_helper",
-            "--nocapture",
-        ])
+        .args(["--exact", &helper, "--nocapture"])
         .env("LPM_TEST_EMIT_LARGE_DEADLINE_OUTPUT", "1");
     unsafe {
         command.pre_exec(|| {
@@ -233,6 +234,13 @@ fn deadline_helper_does_not_spool_output_to_unbounded_files() {
     let output = command_output_with_deadline(command, Duration::from_secs(10));
 
     assert!(output.status.success());
+    assert!(
+        output
+            .stdout
+            .windows(b"<stdout truncated:".len())
+            .any(|window| window == b"<stdout truncated:"),
+        "deadline helper test must actually run the child helper"
+    );
 }
 
 #[test]
@@ -249,13 +257,10 @@ fn emit_large_output_for_deadline_helper() {
 fn deadline_helper_cleans_a_descendant_that_inherits_output_handles() {
     let fixture = tempfile::tempdir().unwrap();
     let pid_file = fixture.path().join("descendant.pid");
+    let helper = exact_test_name("spawn_inherited_pipe_holder_for_deadline_helper");
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            "--exact",
-            "spawn_inherited_pipe_holder_for_deadline_helper",
-            "--nocapture",
-        ])
+        .args(["--exact", &helper, "--nocapture"])
         .env("LPM_TEST_SPAWN_INHERITED_PIPE_HOLDER", "1")
         .env("LPM_TEST_DESCENDANT_PID_FILE", &pid_file)
         .stdout(Stdio::piped())
@@ -289,12 +294,9 @@ fn spawn_inherited_pipe_holder_for_deadline_helper() {
         return;
     }
     let pid_file = std::env::var_os("LPM_TEST_DESCENDANT_PID_FILE").unwrap();
+    let holder = exact_test_name("hold_inherited_pipes_for_deadline_helper");
     std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "hold_inherited_pipes_for_deadline_helper",
-            "--nocapture",
-        ])
+        .args(["--exact", &holder, "--nocapture"])
         .env("LPM_TEST_HOLD_INHERITED_PIPES", "1")
         .env("LPM_TEST_DESCENDANT_PID_FILE", &pid_file)
         .spawn()

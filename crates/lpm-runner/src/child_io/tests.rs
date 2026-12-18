@@ -923,7 +923,7 @@ mod unix_tests {
             }
             "tstp_exit_race" => String::from(
                 "sleep 30 & bg=$!; \
-                 trap 'kill $bg 2>/dev/null; exit 7' TSTP; \
+                 trap 'kill -9 $bg 2>/dev/null; exit 7' TSTP; \
                  printf 'READY_TSTP_EXIT\\n'; \
                  wait; exit 0",
             ),

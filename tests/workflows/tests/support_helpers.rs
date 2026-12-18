@@ -159,12 +159,15 @@ fn commands_launch_the_lpm_under_test_once_and_a_staged_binary_only_when_warmed(
             .unwrap();
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let exact = match module_path!().split_once("::") {
+            Some((_, rest)) => format!(
+                "{rest}::commands_launch_the_lpm_under_test_once_and_a_staged_binary_only_when_warmed"
+            ),
+            None => "commands_launch_the_lpm_under_test_once_and_a_staged_binary_only_when_warmed"
+                .to_string(),
+        };
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "commands_launch_the_lpm_under_test_once_and_a_staged_binary_only_when_warmed",
-                "--nocapture",
-            ])
+            .args(["--exact", &exact, "--nocapture"])
             .env("CARGO_BIN_EXE_lpm-rs", directory.path().join("lpm-rs"))
             .env(LAUNCH_LOGS, directory.path())
             .output()

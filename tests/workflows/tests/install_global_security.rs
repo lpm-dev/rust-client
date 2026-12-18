@@ -332,9 +332,18 @@ commands = []
 fn assert_validator_no_longer_rejects(args: &[&str]) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local 404 listener");
     let addr = listener.local_addr().expect("listener addr");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_server = std::sync::Arc::clone(&stop);
     let server = std::thread::spawn(move || {
         use std::io::{Read, Write};
-        if let Ok((mut stream, _)) = listener.accept() {
+        while !stop_server.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_server.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf);
             let _ = stream.write_all(
@@ -349,6 +358,7 @@ fn assert_validator_no_longer_rejects(args: &[&str]) {
         .args(args)
         .output()
         .expect("spawn lpm install");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::net::TcpStream::connect(addr);
     let _ = server.join();
 

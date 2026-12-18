@@ -15,7 +15,7 @@ test("live OSV contracts run separately, on the weekly schedule and by hand", ()
   assert.ok(job, "missing separate live OSV job");
   assert.match(job, /^    if: github\.event_name == 'workflow_dispatch' \|\| github\.event\.schedule == '0 9 \* \* 1'$/m);
   assert.match(job, /cargo build --locked -p lpm-cli --bin lpm-rs/);
-  assert.match(job, /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows --test osv_live --run-ignored only/);
+  assert.match(job, /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows --test workflows_security -E 'test\(\/\^osv_live::\/\)' --run-ignored only/);
   assert.doesNotMatch(job, /continue-on-error|LPM_OSV_URL/);
 });
 
@@ -99,21 +99,24 @@ test("macOS workspace tests compile lpm-rs once, with the hermetic test feature"
     new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${full} `, "m"),
   );
 
-  const crates = escapeRegExp(`--locked --workspace --exclude lpm-workflows ${feature}`);
+  const chooseCrates = ciStep(job, "Choose the macOS crate tests") ?? "";
+  assert.match(chooseCrates, /scripts\/ci\/macos-crate-tests\.sh\b/);
+
+  const crates = escapeRegExp(`--locked "\${crates[@]}" ${feature}`);
   assert.match(
     ciStep(job, "Build crate tests") ?? "",
-    new RegExp(`^        run: cargo nextest run ${crates} --no-run$`, "m"),
+    new RegExp(`cargo nextest run ${crates} --no-run$`, "m"),
   );
   assert.match(
     ciStep(job, "Crate tests") ?? "",
-    new RegExp(`^        run: scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${crates} `, "m"),
+    new RegExp(`scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${crates} `, "m"),
   );
   const workflows = ciStep(job, "Build macOS workflow tests") ?? "";
-  assert.match(workflows, /cargo nextest run --locked -p lpm-workflows "\$\{tests\[@\]\}" --no-run$/m);
+  assert.match(workflows, /cargo nextest run --locked -p lpm-workflows --test workflows_macos --no-run$/m);
   assert.doesNotMatch(workflows, /--features/, "a feature here would rebuild lpm-rs without the mock");
   assert.match(
     ciStep(job, "macOS workflow tests") ?? "",
-    /scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows "\$\{tests\[@\]\}" /,
+    /scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows --test workflows_macos /,
   );
 });
 
@@ -168,7 +171,10 @@ test("the focused macOS suite runs the workflow tests with macOS-specific code, 
   assert.match(stale.stderr, /lifecycle_containment\.rs is listed as a macOS product test but no longer exists/);
 
   const job = macosWorkspaceTests();
-  assert.match(ciStep(job, "Choose the macOS workflow tests") ?? "", /scripts\/ci\/macos-workflow-tests\.sh\b/);
+  assert.match(
+    ciStep(job, "Verify macOS workflow harness coverage") ?? "",
+    /scripts\/ci\/macos-workflow-tests\.sh --verify-harness\b/,
+  );
 });
 
 test("macOS clippy, release warnings, keychain and app bundle checks run beside the workspace tests", () => {

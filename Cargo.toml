@@ -471,12 +471,10 @@ opt-level = 3
 [profile.dev.package.poly1305]
 opt-level = 3
 
-# Source-scanner AST tests, 96-252 MiB tarball/JSON publish-limit tests, and
-# deep-nesting parser tests spend minutes in unoptimized third-party crates.
-[profile.dev.package.syn]
-opt-level = 2
-
-[profile.dev.package.proc-macro2]
+# Source-scanner AST tests (syn 3 only; host proc-macros stay on syn 1/2 at
+# opt-level 0) and 96-252 MiB tarball/JSON publish-limit tests spend minutes
+# in unoptimized third-party crates.
+[profile.dev.package."syn:3.0.10"]
 opt-level = 2
 
 [profile.dev.package.flate2]
@@ -498,9 +496,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.serde_json]
-opt-level = 2
-
-[profile.dev.package.oxc_parser]
 opt-level = 2
 
 # oxc_parser can stop at a stack floor instead of overflowing the stack on
