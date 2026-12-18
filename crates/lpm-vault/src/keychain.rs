@@ -2433,9 +2433,8 @@ pub(crate) fn try_mutate_vault_env_with_brokered<T, E>(
     let outer = crate::storage_transaction::with_vault_transaction(|directory| {
         recover_project_transaction(&mut KeychainProjectStorage)?;
         let folder_path = crate::links::link_folder_path(project_dir);
-        let already_listed = crate::is_listed(vault_id, &folder_path);
         let link_gen_before = crate::storage_transaction::vault_lock_release_generation();
-        let prechecked_listed = if !already_listed {
+        let prechecked_listed = if !crate::is_listed(vault_id, &folder_path) {
             crate::links::require(directory, project_dir, vault_id)?
         } else {
             None
@@ -2458,10 +2457,12 @@ pub(crate) fn try_mutate_vault_env_with_brokered<T, E>(
                 if changed {
                     let lock_released = crate::storage_transaction::vault_lock_release_generation()
                         != link_gen_before;
-                    let newly_linked = if already_listed {
+                    let current_folder = crate::links::link_folder_path(project_dir);
+                    let newly_linked = if crate::is_listed(vault_id, &current_folder) {
                         None
                     } else if let Some(folder) = prechecked_listed
                         && !lock_released
+                        && current_folder == folder
                     {
                         Some(folder)
                     } else {

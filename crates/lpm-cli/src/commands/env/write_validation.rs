@@ -183,7 +183,10 @@ pub(super) fn warn_fallback_dropped(env_label: &str, dropped_keys: &[String]) {
         dropped_keys.join(", ")
     } else {
         let remaining = dropped_keys.len() - MAX_LISTED;
-        format!("{}, and {remaining} more", dropped_keys[..MAX_LISTED].join(", "))
+        format!(
+            "{}, and {remaining} more",
+            dropped_keys[..MAX_LISTED].join(", ")
+        )
     };
     let noun = if dropped_keys.len() == 1 {
         "key"

@@ -1104,9 +1104,7 @@ impl InspectBindingsRequest {
         if let Some(key) = &self.key
             && (key.is_empty()
                 || key.len() > 256
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         {
             return Err("invalid key name".to_owned());
         }

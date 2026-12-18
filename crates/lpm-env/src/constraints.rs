@@ -200,8 +200,7 @@ pub(crate) fn validate_groups(
             .vars
             .iter()
             .filter(|key| {
-                is_brokered(key.as_str())
-                    || values.get(*key).is_some_and(|value| !value.is_empty())
+                is_brokered(key.as_str()) || values.get(*key).is_some_and(|value| !value.is_empty())
             })
             .count();
         if !group_holds(group.mode, present, group.vars.len()) {

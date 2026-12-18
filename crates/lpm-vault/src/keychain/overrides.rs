@@ -153,7 +153,27 @@ pub(super) fn change_with_storage(
             vault_id,
             values_access,
         );
-        crate::check_override_edits_against_brokered(&brokered, edits)?;
+        let has_non_default_sets = edits.iter().any(|edit| {
+            matches!(edit, Edit::Set { environment, .. } if environment != lpm_env::DEFAULT_ENVIRONMENT)
+        });
+        if has_non_default_sets && brokered.is_present() {
+            let values_map =
+                super::companion_gate::read_values_excluding_overrides(&mut listed, vault_id)?
+                    .map(|text| {
+                        crate::selected_environment::parse_all_exact(&text).map_err(|error| {
+                            format!("vault keychain data is not valid JSON: {error}")
+                        })
+                    })
+                    .transpose()?
+                    .map(crate::ZeroizingEnvironments);
+            crate::check_override_edits_against_effective_brokered(
+                &brokered,
+                edits,
+                values_map.as_ref().map(|z| &z.0),
+            )?;
+        } else {
+            crate::check_override_edits_against_brokered(&brokered, edits)?;
+        }
     }
     let mutations = std::mem::take(&mut plan.mutations);
     let mutated = !mutations.is_empty();

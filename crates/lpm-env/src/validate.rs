@@ -684,16 +684,17 @@ impl<'a> EnvValidator<'a> {
                         .required_in
                         .iter()
                         .any(|selector| selector.matches(context))
-                    || rule.required_when.as_ref().is_some_and(|condition| {
-                        match condition {
+                    || rule
+                        .required_when
+                        .as_ref()
+                        .is_some_and(|condition| match condition {
                             crate::RequiredWhen::Present(present)
                                 if is_brokered(&present.variable) =>
                             {
                                 present.present
                             }
                             _ => condition.matches(env_vars),
-                        }
-                    })
+                        })
             };
             if is_missing_or_empty {
                 if is_required() {
@@ -748,16 +749,15 @@ impl<'a> EnvValidator<'a> {
                 .required_in
                 .iter()
                 .any(|selector| selector.matches(context))
-            || rule.required_when.as_ref().is_some_and(|condition| {
-                match condition {
-                    crate::RequiredWhen::Present(present)
-                        if is_brokered(&present.variable) =>
-                    {
+            || rule
+                .required_when
+                .as_ref()
+                .is_some_and(|condition| match condition {
+                    crate::RequiredWhen::Present(present) if is_brokered(&present.variable) => {
                         present.present
                     }
                     _ => condition.matches(env_vars),
-                }
-            })
+                })
     }
 
     fn matches_pattern(

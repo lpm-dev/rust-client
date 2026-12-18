@@ -1992,7 +1992,7 @@ mod tests {
 
     #[test]
     fn preview_write_ffi_returns_value_free_blocking_diagnostics_brokered_shadows_and_fallback_drops()
-    {
+     {
         let schema = br#"{
             "vars": {
                 "DB_POOL_MAX_CONNECTIONS": {"format": "integer", "min": "1"},
@@ -2015,12 +2015,7 @@ mod tests {
         })
         .to_string();
         let res = unsafe {
-            lpm_env_preview_write(
-                schema.as_ptr(),
-                schema.len(),
-                input.as_ptr(),
-                input.len(),
-            )
+            lpm_env_preview_write(schema.as_ptr(), schema.len(), input.as_ptr(), input.len())
         };
         assert_eq!(res.status, 0);
         let body = unsafe { std::slice::from_raw_parts(res.data, res.length) };
@@ -2031,7 +2026,10 @@ mod tests {
         assert!(!body_str.contains("overwrite-attempt"));
         let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap();
         assert_eq!(parsed["environment"], "dev");
-        assert_eq!(parsed["shadowedBrokered"], serde_json::json!(["BROKERED_KEY"]));
+        assert_eq!(
+            parsed["shadowedBrokered"],
+            serde_json::json!(["BROKERED_KEY"])
+        );
         let blocking = parsed["blocking"].as_array().unwrap();
         assert_eq!(blocking.len(), 2);
         assert_eq!(blocking[0]["key"], "API_KEY");
@@ -2055,12 +2053,7 @@ mod tests {
         })
         .to_string();
         let res = unsafe {
-            lpm_env_preview_write(
-                schema.as_ptr(),
-                schema.len(),
-                input.as_ptr(),
-                input.len(),
-            )
+            lpm_env_preview_write(schema.as_ptr(), schema.len(), input.as_ptr(), input.len())
         };
         assert_eq!(res.status, 2);
         let body = unsafe { std::slice::from_raw_parts(res.data, res.length) };

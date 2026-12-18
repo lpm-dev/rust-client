@@ -1053,7 +1053,11 @@ pub(crate) fn check_keys_writable_unlocked(
     keys: &[&str],
 ) -> Result<(), String> {
     if keys.is_empty() {
-        companion::authorize_unlocked(directory, vault_id, crate::companion::gate::Operation::Write)?;
+        companion::authorize_unlocked(
+            directory,
+            vault_id,
+            crate::companion::gate::Operation::Write,
+        )?;
         return Ok(());
     }
     let brokered = companion::read_brokered_for_write_unlocked(directory, vault_id)?;
@@ -1076,8 +1080,7 @@ pub(crate) fn try_mutate_vault_file_env_with_brokered<T, E>(
     let mut inner_err: Option<E> = None;
     let outer = crate::storage_transaction::with_vault_transaction(|directory| {
         let folder_path = crate::links::link_folder_path(project_dir);
-        let already_listed = crate::is_listed(vault_id, &folder_path);
-        let prechecked_listed = if !already_listed {
+        let prechecked_listed = if !crate::is_listed(vault_id, &folder_path) {
             crate::links::require(directory, project_dir, vault_id)?
         } else {
             None
@@ -1092,9 +1095,12 @@ pub(crate) fn try_mutate_vault_file_env_with_brokered<T, E>(
         match operation(&environments.0, payload_digest, &brokered, &mut next_env.0) {
             Ok((result, changed)) => {
                 if changed {
-                    let newly_linked = if already_listed {
+                    let current_folder = crate::links::link_folder_path(project_dir);
+                    let newly_linked = if crate::is_listed(vault_id, &current_folder) {
                         None
-                    } else if let Some(folder) = prechecked_listed {
+                    } else if let Some(folder) = prechecked_listed
+                        && current_folder == folder
+                    {
                         Some(folder)
                     } else {
                         Some(crate::links::require_for_write(

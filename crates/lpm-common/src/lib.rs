@@ -109,11 +109,11 @@ pub use error::{
     ENV_HIDDEN_REVEAL_UNAVAILABLE, ENV_HIDDEN_REVEAL_UNAVAILABLE_MESSAGE,
     ENV_HIDDEN_WEAKEN_REFUSED, ENV_PAYLOAD_CHANGED, ENV_SOURCE_CHANGED,
     ENV_WRITE_VALIDATION_FAILED, EngineMismatchErrorContext, EnvBrokerErrorContext,
-    EnvHiddenErrorContext, EnvWriteValidationErrorContext, EnvWriteValidationProblem, LpmError, NpmFirewallBlockSource, NpmFirewallBlockedErrorContext,
-    NpmFirewallBlockedPackage, NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry,
-    ResolutionErrorContext, ResolutionFailureKind, SecurityApprovalRequiredErrorContext,
-    SocketFirewallBlockedErrorContext, SocketFirewallBlockedPackage, TyposquatErrorContext,
-    TyposquatErrorFinding, UsageKind,
+    EnvHiddenErrorContext, EnvWriteValidationErrorContext, EnvWriteValidationProblem, LpmError,
+    NpmFirewallBlockSource, NpmFirewallBlockedErrorContext, NpmFirewallBlockedPackage,
+    NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry, ResolutionErrorContext,
+    ResolutionFailureKind, SecurityApprovalRequiredErrorContext, SocketFirewallBlockedErrorContext,
+    SocketFirewallBlockedPackage, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
 };
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, open_global_directory,

@@ -493,7 +493,10 @@ fn preview_stored_write_env_with_case_policy(
     }
     let touched_keys: BTreeSet<&str> = final_edits.keys().copied().collect();
     let touched_folded: BTreeSet<crate::EnvName> = if case_insensitive {
-        touched_keys.iter().map(|k| crate::EnvName::new(k)).collect()
+        touched_keys
+            .iter()
+            .map(|k| crate::EnvName::new(k))
+            .collect()
     } else {
         BTreeSet::new()
     };
@@ -562,11 +565,8 @@ fn preview_stored_write_env_with_case_policy(
         true,
     )?;
     let reads_default_before = before.reads_default_environment;
-    let before_signatures: BTreeSet<(String, String)> = before
-        .errors
-        .iter()
-        .map(problem_signature)
-        .collect();
+    let before_signatures: BTreeSet<(String, String)> =
+        before.errors.iter().map(problem_signature).collect();
     wipe_stored_check(&mut before);
 
     let mut candidate_own = ZeroizingSecretMap::new(own.cloned().unwrap_or_default());
@@ -751,7 +751,10 @@ pub fn preview_override_write_env(
 ) -> Result<WritePreview, CasingConflict> {
     let case_insensitive = cfg!(windows);
     let touched_folded: BTreeSet<crate::EnvName> = if case_insensitive {
-        touched_keys.iter().map(|k| crate::EnvName::new(k)).collect()
+        touched_keys
+            .iter()
+            .map(|k| crate::EnvName::new(k))
+            .collect()
     } else {
         BTreeSet::new()
     };
@@ -1728,7 +1731,7 @@ mod tests {
 
     #[test]
     fn write_preview_blocks_invalid_pool_size_and_allows_valid_update_with_unrelated_missing_required()
-    {
+     {
         let schema: crate::EnvSchema = serde_json::from_str(
             r#"{
                 "vars": {
@@ -1958,7 +1961,10 @@ mod tests {
             unset: &[],
         };
         let mut candidate_set = HashMap::new();
-        candidate_set.insert("DATABASE_URL".to_owned(), "https://raw.example.com".to_owned());
+        candidate_set.insert(
+            "DATABASE_URL".to_owned(),
+            "https://raw.example.com".to_owned(),
+        );
         let candidate_ov = PersonalOverrideLayer {
             set: &candidate_set,
             unset: &[],
@@ -2002,7 +2008,7 @@ mod tests {
 
     #[test]
     fn write_preview_fails_closed_on_invalid_service_context_and_allows_rotating_preexisting_group_member()
-    {
+     {
         let schema: crate::EnvSchema = serde_json::from_str(
             r#"{
                 "vars": {

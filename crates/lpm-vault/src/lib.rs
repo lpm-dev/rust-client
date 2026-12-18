@@ -242,11 +242,11 @@ pub use broker::{EnvBrokerRefusal, home_scope_for_current_process, parse_env_bro
 pub use lpm_env_companion::brokered::{
     BindingKind, BindingPolicy, BindingRecord, BindingState, BrokerAccount, BrokeredKeyNameError,
     BrokeredKind, HttpBinding, HttpPathPolicy, HttpPathRule, HttpPlaceholderKind, HttpPlacement,
-    HttpUpstreamTrust, KNOWN_HTTP_PRESETS, PgConnectionMode, PgCredentialMode, PgDiscreteKeys, PgPinMethod, PgProvider,
-    PgReadabilityProbe, PgTrustPreset, PgUpstreamAuth, PgUpstreamTrust, PgUrlSyntax,
-    PlaceholderCharset, PostgresqlBinding, ProjectBindingsRecord, ProjectCredentialsRecord,
-    ValuesItemInvariantError, check_sync_compatible_with_brokered, check_values_item_invariants,
-    validate_brokered_key_name,
+    HttpUpstreamTrust, KNOWN_HTTP_PRESETS, PgConnectionMode, PgCredentialMode, PgDiscreteKeys,
+    PgPinMethod, PgProvider, PgReadabilityProbe, PgTrustPreset, PgUpstreamAuth, PgUpstreamTrust,
+    PgUrlSyntax, PlaceholderCharset, PostgresqlBinding, ProjectBindingsRecord,
+    ProjectCredentialsRecord, ValuesItemInvariantError, check_sync_compatible_with_brokered,
+    check_values_item_invariants, validate_brokered_key_name,
 };
 pub use lpm_env_companion::protection::{
     ApprovedDestination, BrokeredKeyEntry, BrokeredMirror, DestinationKind, EffectiveBrokered,
@@ -433,8 +433,7 @@ pub(crate) fn check_override_edits_against_effective_brokered(
                 .and_then(|envs| envs.get(environment))
                 .is_some_and(|m| !m.is_empty());
             let has_own_brokered = env_entries.is_some_and(|entries| !entries.is_empty());
-            if lpm_env::reads_default_environment(environment, has_own_values || has_own_brokered)
-            {
+            if lpm_env::reads_default_environment(environment, has_own_values || has_own_brokered) {
                 match brokered.environment_entries(lpm_env::DEFAULT_ENVIRONMENT) {
                     Ok(Some(default_entries)) if brokered_contains_key(default_entries, key) => {
                         return Err(format_converted_key_refusal(environment, key));
@@ -2427,7 +2426,8 @@ fn validate_edits_against_state(
     if let Some(verify) = check.verify_snapshot {
         verify().map_err(ValidatedWriteError::SourceChanged)?;
     }
-    let env_brokered = brokered_keys_for_env(brokered, env).map_err(ValidatedWriteError::Storage)?;
+    let env_brokered =
+        brokered_keys_for_env(brokered, env).map_err(ValidatedWriteError::Storage)?;
     let default_brokered = brokered_keys_for_env(brokered, lpm_env::DEFAULT_ENVIRONMENT)
         .map_err(ValidatedWriteError::Storage)?;
 
@@ -4246,11 +4246,7 @@ fn import_parsed_validated(
     check: &SchemaWriteCheck<'_>,
     source: &history::Source,
 ) -> Result<EnvFileImport, ValidatedWriteError> {
-    if let Some(bad) = parsed
-        .keys()
-        .filter(|key| !is_valid_vault_key(key))
-        .min()
-    {
+    if let Some(bad) = parsed.keys().filter(|key| !is_valid_vault_key(key)).min() {
         let shown = lpm_env::show_hidden_characters(bad).text;
         return Err(ValidatedWriteError::Storage(format!(
             "env keys must match [A-Za-z_][A-Za-z0-9_]* (rejected: \"{shown}\")"
@@ -7524,7 +7520,10 @@ KEY3=no-quotes"#;
                 &source,
             )
             .expect_err("mismatched payload digest must abort write");
-            assert!(matches!(payload_err, ValidatedWriteError::PayloadChanged(_)));
+            assert!(matches!(
+                payload_err,
+                ValidatedWriteError::PayloadChanged(_)
+            ));
 
             let stored = try_get_env(project.path(), "default", "POOL").expect("read back");
             assert_eq!(stored.as_deref(), Some("6"));
@@ -7541,8 +7540,11 @@ KEY3=no-quotes"#;
             )
             .expect("write");
             set_env(race_dir.path(), "other", &[("KEPT", "precious")]).expect("seed KEPT");
-            std::fs::write(race_dir.path().join("lpm.json"), r#"{"name":"race-single"}"#)
-                .expect("strip vault id");
+            std::fs::write(
+                race_dir.path().join("lpm.json"),
+                r#"{"name":"race-single"}"#,
+            )
+            .expect("strip vault id");
 
             let race_path = race_dir.path().to_path_buf();
             let inject_vault_id = move || {
@@ -7586,8 +7588,11 @@ KEY3=no-quotes"#;
     fn rejected_write_and_invalid_key_import_never_create_vault_id_or_folder_link() {
         with_forced_file_vault_backend(|| {
             let project = tempfile::tempdir().expect("project");
-            std::fs::write(project.path().join("lpm.json"), r#"{"name":"clean-reject"}"#)
-                .expect("write lpm.json");
+            std::fs::write(
+                project.path().join("lpm.json"),
+                r#"{"name":"clean-reject"}"#,
+            )
+            .expect("write lpm.json");
             let source = history::Source::new(history::Action::Import);
             let err = import_env_content_with_schema(
                 project.path(),
@@ -7704,7 +7709,12 @@ KEY3=no-quotes"#;
                 r#"{"name":"owner-proj","vault":"proj-unlinked-oracle"}"#,
             )
             .expect("write owner");
-            set_env(owner.path(), "default", &[("STRIPE_SECRET_KEY", "sk_live_1")]).expect("seed");
+            set_env(
+                owner.path(),
+                "default",
+                &[("STRIPE_SECRET_KEY", "sk_live_1")],
+            )
+            .expect("seed");
 
             let intruder = tempfile::tempdir().expect("intruder");
             std::fs::write(
@@ -7840,12 +7850,9 @@ KEY3=no-quotes"#;
             test_protection::plant_protected_project(project.path(), &record, Some(&mirror))
                 .expect("plant protection");
 
-            let checked = overrides::check_before_values(
-                project.path(),
-                "stage",
-                &["DATABASE_URL"],
-            )
-            .expect("preflight without decrypting");
+            let checked =
+                overrides::check_before_values(project.path(), "stage", &["DATABASE_URL"])
+                    .expect("preflight without decrypting");
 
             let err = overrides::change_checked(
                 project.path(),

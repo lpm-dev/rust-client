@@ -184,8 +184,7 @@ pub const MAX_BROKER_SUGGESTIONS: usize = 64;
 pub const MAX_BROKER_SUGGESTION_REASON_BYTES: usize = 240;
 
 pub fn is_known_broker_suggestion_preset(preset_id: &str) -> bool {
-    preset_id == "postgresql"
-        || lpm_vault::KNOWN_HTTP_PRESETS.contains(&preset_id)
+    preset_id == "postgresql" || lpm_vault::KNOWN_HTTP_PRESETS.contains(&preset_id)
 }
 
 fn validate_broker_suggestions(

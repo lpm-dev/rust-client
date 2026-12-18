@@ -4943,10 +4943,7 @@ fn env_set_rejects_pool_size_below_min_without_changing_value_or_history_and_acc
             .expect("history before"),
         "history before",
     );
-    let count_before = history_before["entries"]
-        .as_array()
-        .expect("entries")
-        .len();
+    let count_before = history_before["entries"].as_array().expect("entries").len();
     assert_eq!(count_before, 1);
 
     // Invalid value 0 fails with structured value-free diagnostics.
@@ -5068,7 +5065,12 @@ fn env_set_resolves_alias_inherited_schema_and_never_echoes_hidden_canary() {
             cmd.arg("--json");
         }
         let out = cmd
-            .args(["env", "set", "--env=prod", &format!("API_ENDPOINT={canary}")])
+            .args([
+                "env",
+                "set",
+                "--env=prod",
+                &format!("API_ENDPOINT={canary}"),
+            ])
             .output()
             .expect("rejected url set");
         assert!(!out.status.success(), "json={json}");
@@ -5115,7 +5117,11 @@ fn env_import_rejects_invalid_values_atomically_and_respects_overwrite_flag() {
             }
         }"#,
     );
-    write_dotenv(&project, ".env.bad", "GOOD_KEY=ok\nDB_POOL_MAX_CONNECTIONS=0\n");
+    write_dotenv(
+        &project,
+        ".env.bad",
+        "GOOD_KEY=ok\nDB_POOL_MAX_CONNECTIONS=0\n",
+    );
 
     let rejected = lpm(&project)
         .args(["--json", "env", "import", ".env.bad"])

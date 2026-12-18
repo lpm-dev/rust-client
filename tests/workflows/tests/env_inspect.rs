@@ -57,7 +57,11 @@ fn parse_json(output: &std::process::Output, context: &str) -> Value {
     support::assertions::parse_json_output(&output.stdout)
 }
 
-fn run_echo_key(project: &TempProject, extra_args: &[&str], env_override: Option<(&str, &str)>) -> String {
+fn run_echo_key(
+    project: &TempProject,
+    extra_args: &[&str],
+    env_override: Option<(&str, &str)>,
+) -> String {
     let mut cmd = lpm(project);
     cmd.args(["run", "print-val"]);
     cmd.args(extra_args);
@@ -360,7 +364,9 @@ fn env_inspect_enforces_hidden_brokered_and_oracle_boundaries() {
     );
     assert_eq!(public_json["visibility"], "public");
     assert_eq!(public_json["value"], "zone_public_abc");
-    let vault_url = public_json["vault_url"].as_str().expect("vault_url present");
+    let vault_url = public_json["vault_url"]
+        .as_str()
+        .expect("vault_url present");
     assert_eq!(
         vault_url,
         format!("lpm-vault://open?vault={vault_id}&env=default&key=CLOUDFLARE_ZONE_ID")
@@ -404,7 +410,10 @@ fn env_inspect_enforces_hidden_brokered_and_oracle_boundaries() {
         broker_json["value"],
         "postgres://app:[hidden]@db.example.com:5432/app"
     );
-    assert_eq!(broker_json["schema"]["evaluation"], "not_evaluated_through_lpm");
+    assert_eq!(
+        broker_json["schema"]["evaluation"],
+        "not_evaluated_through_lpm"
+    );
     assert_eq!(
         broker_json["schema"]["evaluation_note"],
         "not evaluated (Through LPM)"
@@ -461,7 +470,10 @@ fn env_inspect_json_snapshots_for_success_and_error() {
     assert_eq!(success_json["visibility"], "public");
     assert_eq!(success_json["schema"]["evaluation"], "valid");
     if let Some(obj) = success_json.as_object_mut() {
-        obj.insert("vault_id".to_owned(), Value::String("<VAULT_ID>".to_owned()));
+        obj.insert(
+            "vault_id".to_owned(),
+            Value::String("<VAULT_ID>".to_owned()),
+        );
         if let Some(url) = obj.get("vault_url").and_then(Value::as_str) {
             obj.insert(
                 "vault_url".to_owned(),
@@ -654,15 +666,11 @@ fn env_inspect_queries_authoritative_agent_metadata_and_validates_broker_suggest
 
 #[test]
 fn env_inspect_masks_unprotected_secrets_sanitizes_control_bytes_and_matches_stage_default_and_required_when()
-{
+ {
     let project = TempProject::empty(r#"{"name":"security-inspect","version":"1.0.0"}"#);
     let secret_canary = "sk_live_UNPROTECTED_CANARY_424242";
     let seed = lpm(&project)
-        .args([
-            "env",
-            "set",
-            &format!("STRIPE_SECRET_KEY={secret_canary}"),
-        ])
+        .args(["env", "set", &format!("STRIPE_SECRET_KEY={secret_canary}")])
         .output()
         .expect("seed unprotected secret");
     assert!(seed.status.success());
@@ -690,7 +698,12 @@ fn env_inspect_masks_unprotected_secrets_sanitizes_control_bytes_and_matches_sta
 
     // 2. Invalid key argument containing `KEY=SECRET` must never echo the secret value.
     let typo_out = lpm(&project)
-        .args(["env", "inspect", "API_KEY=sk_live_TYPO_SECRET_CANARY", "--json"])
+        .args([
+            "env",
+            "inspect",
+            "API_KEY=sk_live_TYPO_SECRET_CANARY",
+            "--json",
+        ])
         .output()
         .expect("inspect typo");
     assert!(!typo_out.status.success());
@@ -926,4 +939,69 @@ fn env_inspect_masks_unprotected_secrets_sanitizes_control_bytes_and_matches_sta
     );
     assert_eq!(defaulted_json["winning_source"], "schema_default");
     assert_eq!(defaulted_json["value"], "from-schema");
+
+    // 7. Even when the stripped parent shell value equals the schema default string,
+    //    `inspect` must still report `schema_default` and `present: true`.
+    let same_val_default_json = parse_json(
+        &lpm(&project)
+            .env("DEFAULTED_FILTERED", "from-schema")
+            .args([
+                "env",
+                "inspect",
+                "DEFAULTED_FILTERED",
+                "--script=filtered",
+                "--json",
+            ])
+            .output()
+            .expect("inspect filtered equal default"),
+        "inspect filtered equal default",
+    );
+    assert_eq!(same_val_default_json["winning_source"], "schema_default");
+    assert_eq!(same_val_default_json["present"], true);
+    assert_eq!(same_val_default_json["value"], "from-schema");
+
+    // 8. Recognizable secrets in a client-prefixed schema default or with trailing newline
+    //    must still be hidden in both human and JSON output.
+    let newline_secret = "sk_live_NEWLINE_CLIENT_SECRET_77\n";
+    let default_secret = "sk_live_SCHEMA_DEFAULT_SECRET_88";
+    let set_nl = lpm(&project)
+        .args(["env", "set", &format!("VITE_NL_SECRET={newline_secret}")])
+        .output()
+        .expect("set VITE_NL_SECRET");
+    assert!(set_nl.status.success());
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{
+            "vault": "{vault_id}",
+            "envSchema": {{
+                "vars": {{
+                    "VITE_DEFAULT_SECRET": {{ "client": true, "default": "{default_secret}" }}
+                }}
+            }}
+        }}"#
+        ),
+    );
+
+    let nl_json = parse_json(
+        &lpm(&project)
+            .env_remove("VITE_NL_SECRET")
+            .args(["env", "inspect", "VITE_NL_SECRET", "--json"])
+            .output()
+            .expect("inspect VITE_NL_SECRET"),
+        "inspect VITE_NL_SECRET",
+    );
+    assert_eq!(nl_json["visibility"], "hidden");
+    assert_ne!(nl_json["value"], newline_secret);
+
+    let def_sec_json = parse_json(
+        &lpm(&project)
+            .env_remove("VITE_DEFAULT_SECRET")
+            .args(["env", "inspect", "VITE_DEFAULT_SECRET", "--json"])
+            .output()
+            .expect("inspect VITE_DEFAULT_SECRET"),
+        "inspect VITE_DEFAULT_SECRET",
+    );
+    assert_eq!(def_sec_json["visibility"], "hidden");
+    assert_ne!(def_sec_json["value"], default_secret);
 }

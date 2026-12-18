@@ -408,7 +408,10 @@ pub(crate) fn resolve_env_for_script<'a>(
     {
         (resolved, "lpm.json")
     } else {
-        (dotenv::resolve_project_environment(None, config)?, "default")
+        (
+            dotenv::resolve_project_environment(None, config)?,
+            "default",
+        )
     };
     lpm_env::resolver::validate_env_name(&resolved.canonical).map_err(|_| {
         LpmError::EnvValidation(lpm_env::resolver::invalid_identity_message(

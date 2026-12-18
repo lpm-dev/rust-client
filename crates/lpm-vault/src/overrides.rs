@@ -682,7 +682,8 @@ fn validate_override_edits_unlocked(
             .map_err(crate::ValidatedWriteError::Storage)?;
     }
 
-    if (check.schema.is_some() || check.expected_payload_digest.is_some()) && stored.values_projected
+    if (check.schema.is_some() || check.expected_payload_digest.is_some())
+        && stored.values_projected
     {
         return Err(crate::ValidatedWriteError::Storage(
             crate::broker::format_env_broker_error(&crate::broker::BrokerError::new(

@@ -16,10 +16,7 @@ pub(super) fn env_inspect(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let effective_stage = scope.stage.unwrap_or_else(|| {
-        script.map_or_else(
-            lpm_env::EnvStage::default,
-            lpm_env::EnvStage::for_script,
-        )
+        script.map_or_else(lpm_env::EnvStage::default, lpm_env::EnvStage::for_script)
     });
     let result = inspect_project_env_key(
         project_dir,
@@ -174,7 +171,10 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
             sanitize_terminal_inline(alias),
             result.resolution_source
         ),
-        _ => format!("{} (via {})", result.canonical_env, result.resolution_source),
+        _ => format!(
+            "{} (via {})",
+            result.canonical_env, result.resolution_source
+        ),
     };
 
     println!("{}", install_ui::bold(&result.key));
