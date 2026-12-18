@@ -242,7 +242,7 @@ pub use broker::{EnvBrokerRefusal, home_scope_for_current_process, parse_env_bro
 pub use lpm_env_companion::brokered::{
     BindingKind, BindingPolicy, BindingRecord, BindingState, BrokerAccount, BrokeredKeyNameError,
     BrokeredKind, HttpBinding, HttpPathPolicy, HttpPathRule, HttpPlaceholderKind, HttpPlacement,
-    HttpUpstreamTrust, PgConnectionMode, PgCredentialMode, PgDiscreteKeys, PgPinMethod, PgProvider,
+    HttpUpstreamTrust, KNOWN_HTTP_PRESETS, PgConnectionMode, PgCredentialMode, PgDiscreteKeys, PgPinMethod, PgProvider,
     PgReadabilityProbe, PgTrustPreset, PgUpstreamAuth, PgUpstreamTrust, PgUrlSyntax,
     PlaceholderCharset, PostgresqlBinding, ProjectBindingsRecord, ProjectCredentialsRecord,
     ValuesItemInvariantError, check_sync_compatible_with_brokered, check_values_item_invariants,

@@ -214,6 +214,48 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
         println!("    - {}", problem);
     }
 
+    if let Some(brokered) = &result.brokered {
+        match brokered.metadata_status {
+            lpm_runner::inspect::BrokerMetadataStatus::Authoritative => {
+                if let Some(state) = &brokered.state {
+                    println!("  {} {}", "Broker state:".dimmed(), state);
+                }
+                if let Some(held) = &brokered.held_reason {
+                    println!("  {} {}", "Held reason:".dimmed(), held);
+                }
+                if let Some(hosts) = &brokered.hosts
+                    && !hosts.is_empty()
+                {
+                    println!("  {} {}", "Allowed hosts:".dimmed(), hosts.join(", "));
+                }
+                if let Some(policy) = &brokered.path_policy_summary {
+                    println!("  {} {}", "Path policy:".dimmed(), policy);
+                }
+            }
+            lpm_runner::inspect::BrokerMetadataStatus::Unavailable => {
+                println!(
+                    "  {} {}",
+                    "Broker details:".dimmed(),
+                    "unavailable (LPM Vault Agent offline; showing shared mirror)".dimmed()
+                );
+            }
+        }
+    }
+    if let Some(suggestion) = &result.broker_suggestion {
+        let reason = suggestion
+            .reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default();
+        println!(
+            "  {} preset '{}' (from {}){}",
+            "Suggested conversion:".dimmed(),
+            suggestion.preset_id,
+            suggestion.source,
+            reason
+        );
+    }
+
     if opened && let Some(url) = &result.vault_url {
         println!("  {} {}", "Opened in Vault:".dimmed(), url.dimmed());
     }

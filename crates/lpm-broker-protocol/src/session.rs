@@ -1072,6 +1072,91 @@ pub enum RelayWireResponse {
     },
 }
 
+/// Read-only CLI request for authoritative broker binding metadata for one
+/// project environment without opening a credential session or releasing secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InspectBindingsRequest {
+    pub home: HomeScope,
+    pub vault_id: String,
+    pub environment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl InspectBindingsRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        self.home.validate()?;
+        if !crate::policy::is_valid_vault_id(&self.vault_id) {
+            return Err("invalid vault_id".to_owned());
+        }
+        if self.environment.is_empty()
+            || self.environment.len() > 64
+            || self.environment == "."
+            || self.environment == ".."
+            || !self
+                .environment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err("invalid environment name".to_owned());
+        }
+        if let Some(key) = &self.key
+            && (key.is_empty()
+                || key.len() > 256
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return Err("invalid key name".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Strictly allowlisted safe metadata projection of one Through LPM binding
+/// returned by the Agent from `ProjectBindingsRecord`. Omits all secrets,
+/// session tokens, and unread/unenforced policy fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BindingMetadataProjection {
+    pub binding_id: String,
+    pub generation: u64,
+    pub environment: String,
+    pub key: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    pub label: String,
+    pub hidden_form: String,
+    pub placeholder_shape: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub placements_summary: Vec<String>,
+    pub path_policy_summary: String,
+    #[serde(default)]
+    pub is_admin_class: bool,
+}
+
+/// Reply to [`InspectBindingsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InspectBindingsResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_class: Option<EnvironmentClass>,
+    #[serde(default)]
+    pub bindings: Vec<BindingMetadataProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<BrokerError>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

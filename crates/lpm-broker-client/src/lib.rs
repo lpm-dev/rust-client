@@ -14,11 +14,11 @@ use lpm_broker_protocol::{
     AccountScopeContext, BrokerError, BrokerErrorCode, BrokerWireRequestRef, BrokerWireResponse,
     CancelSessionQueriesRequest, CancelSessionQueriesResponse, CloseSessionRequest,
     CloseSessionResponse, HELLO_AFTER_INTERRUPT_TIMEOUT_MS, HELLO_INITIAL_TIMEOUT_MS, HelloRequest,
-    HelloResponse, KeychainBatchRequest, KeychainBatchResponse, MIN_SUPPORTED_AGENT_PROTOCOL,
-    NoticeRequest, OpenSessionRequest, OpenSessionResponse, OperationPolicyViolation,
-    PROTOCOL_VERSION, RenewSessionRequest, RenewSessionResponse, SessionLogQuery,
-    SessionLogResponse, SessionStatusRequest, SessionStatusResponse, TypedKeychainOp,
-    validate_batch_request,
+    HelloResponse, InspectBindingsRequest, InspectBindingsResponse, KeychainBatchRequest,
+    KeychainBatchResponse, MIN_SUPPORTED_AGENT_PROTOCOL, NoticeRequest, OpenSessionRequest,
+    OpenSessionResponse, OperationPolicyViolation, PROTOCOL_VERSION, RenewSessionRequest,
+    RenewSessionResponse, SessionLogQuery, SessionLogResponse, SessionStatusRequest,
+    SessionStatusResponse, TypedKeychainOp, validate_batch_request,
 };
 
 #[cfg(target_os = "macos")]
@@ -578,6 +578,32 @@ impl BrokerClient {
                 _ => Err("session_log"),
             }
         })
+    }
+
+    /// Queries authoritative read-only Through LPM binding metadata without
+    /// opening a credential session or releasing secrets.
+    pub fn inspect_bindings(
+        &mut self,
+        request: &InspectBindingsRequest,
+    ) -> Result<InspectBindingsResponse, BrokerError> {
+        request
+            .validate()
+            .map_err(|msg| BrokerError::new(BrokerErrorCode::ScopeDenied, msg))?;
+        let caps = self.ensure_hello()?.capabilities;
+        if !caps.level3_sessions {
+            return Err(BrokerError::new(
+                BrokerErrorCode::HelperIncompatible,
+                "LPM Vault helper does not advertise Level-3 credential brokering support",
+            ));
+        }
+        self.round_trip_level3_once(
+            BrokerWireRequestRef::InspectBindings(request),
+            true,
+            |resp| match resp {
+                BrokerWireResponse::InspectBindings(r) => Ok(r),
+                _ => Err("inspect_bindings"),
+            },
+        )
     }
 
     fn round_trip_level3_once<T>(

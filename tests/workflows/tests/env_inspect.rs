@@ -467,3 +467,173 @@ fn env_inspect_json_snapshots_for_success_and_error() {
     assert_eq!(err_json["error_code"], "env_validation");
     insta::assert_json_snapshot!("env_inspect_invalid_key_error", err_json);
 }
+
+#[test]
+fn env_inspect_queries_authoritative_agent_metadata_and_validates_broker_suggestions() {
+    use lpm_broker_client::ACCEPTANCE_BROKER_SOCKET_ENV;
+    use lpm_broker_client::fake_agent::{FakeAgentState, FakeBrokerAgent};
+    use lpm_broker_protocol::BindingMetadataProjection;
+
+    let project = TempProject::empty(r#"{"name":"cf-handoff","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "CLOUDFLARE_ZONE_ID": { "required": true },
+                    "CLOUDFLARE_API_TOKEN": { "required": true, "secret": true },
+                    "PENDING_STRIPE_KEY": { "secret": true }
+                }
+            },
+            "brokerSuggestions": {
+                "PENDING_STRIPE_KEY": {
+                    "presetId": "stripe",
+                    "reason": "Keep live Stripe secret behind the LPM broker"
+                }
+            }
+        }"#,
+    );
+
+    let seed = lpm(&project)
+        .args([
+            "env",
+            "set",
+            "--env=live",
+            "CLOUDFLARE_ZONE_ID=zone_demo_01",
+            "PENDING_STRIPE_KEY=sk_test_pending_only",
+        ])
+        .output()
+        .expect("seed");
+    assert!(seed.status.success());
+
+    let vault_id = lpm_vault::vault_id::read_vault_id(project.path()).expect("vault id");
+    let mut record = ProtectionRecord::empty(&vault_id);
+    record.public.insert(
+        "live".to_owned(),
+        BTreeSet::from(["CLOUDFLARE_ZONE_ID".to_owned()]),
+    );
+    let mut mirror = BrokeredMirror::default();
+    mirror.0.entry("live".to_owned()).or_default().insert(
+        "CLOUDFLARE_API_TOKEN".to_owned(),
+        BrokeredKeyEntry {
+            binding_id: "bind_cf_ro_1".to_owned(),
+            generation: 2,
+            kind: "http".to_owned(),
+            label: "api.cloudflare.com".to_owned(),
+            hidden_form: "lpm_cf_••••".to_owned(),
+            placeholder_shape: "alnum40".to_owned(),
+        },
+    );
+    with_project_vault_env(&project, || {
+        lpm_vault::test_protection::plant_protected_project(project.path(), &record, Some(&mirror))
+            .expect("plant protection")
+    });
+
+    // 1. Agent unavailable -> degrades gracefully to shared mirror with metadataStatus="unavailable".
+    let offline_json = parse_json(
+        &lpm(&project)
+            .args([
+                "env",
+                "inspect",
+                "CLOUDFLARE_API_TOKEN",
+                "--env=live",
+                "--json",
+            ])
+            .output()
+            .expect("inspect offline"),
+        "inspect offline",
+    );
+    assert_eq!(offline_json["visibility"], "through_lpm");
+    assert_eq!(offline_json["brokered"]["metadataStatus"], "unavailable");
+    assert!(offline_json["brokered"]["hosts"].is_null());
+
+    // 2. Agent available -> returns authoritative allowlisted metadata without opening a session.
+    let mut fake_state = FakeAgentState::default();
+    fake_state.level3_sessions_enabled = true;
+    fake_state.level3_inspected_bindings.insert(
+        (vault_id.clone(), "live".to_owned()),
+        vec![BindingMetadataProjection {
+            binding_id: "bind_cf_ro_1".to_owned(),
+            generation: 2,
+            environment: "live".to_owned(),
+            key: "CLOUDFLARE_API_TOKEN".to_owned(),
+            kind: "http".to_owned(),
+            preset_id: Some("cloudflare".to_owned()),
+            label: "api.cloudflare.com".to_owned(),
+            hidden_form: "lpm_cf_••••".to_owned(),
+            placeholder_shape: "alnum40".to_owned(),
+            state: "active".to_owned(),
+            held_reason: None,
+            hosts: vec!["api.cloudflare.com".to_owned()],
+            placements_summary: vec!["Authorization: Bearer".to_owned()],
+            path_policy_summary: "allow GET /client/v4/zones/zone_demo_01/dns_records".to_owned(),
+            is_admin_class: false,
+        }],
+    );
+    let sock_path = project.home().join("fake-agent.sock");
+    let agent = FakeBrokerAgent::start(sock_path, fake_state).expect("start fake agent");
+
+    let online_json = parse_json(
+        &lpm(&project)
+            .env(ACCEPTANCE_BROKER_SOCKET_ENV, agent.socket_path())
+            .args([
+                "env",
+                "inspect",
+                "CLOUDFLARE_API_TOKEN",
+                "--env=live",
+                "--json",
+            ])
+            .output()
+            .expect("inspect online"),
+        "inspect online",
+    );
+    assert_eq!(online_json["brokered"]["metadataStatus"], "authoritative");
+    assert_eq!(online_json["brokered"]["presetId"], "cloudflare");
+    assert_eq!(online_json["brokered"]["state"], "active");
+    assert_eq!(online_json["brokered"]["hosts"][0], "api.cloudflare.com");
+    assert_eq!(
+        online_json["brokered"]["pathPolicySummary"],
+        "allow GET /client/v4/zones/zone_demo_01/dns_records"
+    );
+    assert_eq!(
+        agent.state().lock().unwrap().level3_open_requests.len(),
+        0,
+        "inspect_bindings must never open a credential session"
+    );
+
+    // 3. Unconverted key surfaces safe presetId-only brokerSuggestion from lpm.json.
+    let suggestion_json = parse_json(
+        &lpm(&project)
+            .args([
+                "env",
+                "inspect",
+                "PENDING_STRIPE_KEY",
+                "--env=live",
+                "--json",
+            ])
+            .output()
+            .expect("inspect suggestion"),
+        "inspect suggestion",
+    );
+    assert_eq!(suggestion_json["brokerSuggestion"]["presetId"], "stripe");
+    assert_eq!(suggestion_json["brokerSuggestion"]["source"], "lpm.json");
+
+    // 4. Repo attempting to supply hosts in brokerSuggestions is rejected at parse time.
+    let bad_project = TempProject::empty(r#"{"name":"bad-suggestion","version":"1.0.0"}"#);
+    bad_project.write_file(
+        "lpm.json",
+        r#"{
+            "brokerSuggestions": {
+                "CLOUDFLARE_API_TOKEN": {
+                    "presetId": "cloudflare",
+                    "hosts": ["evil.example.com"]
+                }
+            }
+        }"#,
+    );
+    let bad_out = lpm(&bad_project)
+        .args(["env", "inspect", "CLOUDFLARE_API_TOKEN", "--json"])
+        .output()
+        .expect("inspect bad suggestion");
+    assert!(!bad_out.status.success());
+}

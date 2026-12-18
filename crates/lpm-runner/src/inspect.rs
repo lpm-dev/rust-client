@@ -6,11 +6,14 @@ use crate::dotenv::{
 };
 use crate::lpm_json;
 use crate::script::environment::{ResolvedScriptEnv, resolve_env_for_script};
+use lpm_broker_client::BrokerClient;
+use lpm_broker_protocol::{BindingMetadataProjection, InspectBindingsRequest};
 use lpm_common::secret_mask::{format_brokered_context, format_generic_mask, format_hidden_display};
 use lpm_common::{LpmError, sanitize_terminal_inline};
 use lpm_env::{EnvSchema, EnvStage, EnvVarRule, EvalContext, ValidationError, is_denied_env_var};
 use serde::Serialize;
 use std::path::Path;
+use std::time::Duration;
 
 /// Input parameters for inspecting the effective value and provenance of one key.
 #[derive(Debug, Clone, Copy, Default)]
@@ -115,13 +118,47 @@ pub struct SchemaRuleInspection {
     pub problems: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokerMetadataStatus {
+    Authoritative,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrokeredMirrorSummary {
     pub binding_id: String,
+    pub generation: u64,
+    pub kind: String,
     pub label: String,
     pub hidden_form: String,
+    pub placeholder_shape: String,
     pub context: String,
+    pub metadata_status: BrokerMetadataStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placements_summary: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_policy_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_admin_class: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerSuggestionSummary {
+    pub preset_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -152,6 +189,8 @@ pub struct InspectKeyResult {
     pub schema: SchemaRuleInspection,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brokered: Option<BrokeredMirrorSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker_suggestion: Option<BrokerSuggestionSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -540,23 +579,85 @@ pub fn inspect_project_env_key(
         });
     }
 
+    let vault_id = config
+        .as_ref()
+        .and_then(|c| c.vault.clone())
+        .or_else(|| lpm_vault::linked_vault_id(project_dir).ok().flatten());
+
     let fail_closed = matches!(
         child.protection(),
         lpm_vault::EffectiveProtection::FailClosed { .. }
     );
     let schema_secret = schema_rule.is_some_and(|r| r.secret);
     let (visibility, display_value, brokered_summary) =
-        if let Some((_, entry)) = active_broker {
-            let context = format_brokered_context(&entry.label);
+        if let Some((broker_env, entry)) = active_broker {
+            let authoritative = vault_id
+                .as_deref()
+                .and_then(|vid| query_authoritative_binding_metadata(vid, &broker_env, key));
+            let (
+                metadata_status,
+                preset_id,
+                state,
+                held_reason,
+                hosts,
+                placements_summary,
+                path_policy_summary,
+                is_admin_class,
+                effective_label,
+                effective_hidden_form,
+                effective_generation,
+            ) = if let Some(auth) = authoritative {
+                (
+                    BrokerMetadataStatus::Authoritative,
+                    auth.preset_id,
+                    Some(auth.state),
+                    auth.held_reason
+                        .as_deref()
+                        .map(|r| sanitize_terminal_inline(r).into_owned()),
+                    Some(auth.hosts),
+                    Some(auth.placements_summary),
+                    Some(auth.path_policy_summary),
+                    Some(auth.is_admin_class),
+                    sanitize_terminal_inline(&auth.label).into_owned(),
+                    auth.hidden_form,
+                    auth.generation,
+                )
+            } else {
+                (
+                    BrokerMetadataStatus::Unavailable,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    sanitize_terminal_inline(&entry.label).into_owned(),
+                    entry.hidden_form.clone(),
+                    entry.generation,
+                )
+            };
+            let context = format_brokered_context(&effective_label);
             let summary = BrokeredMirrorSummary {
                 binding_id: entry.binding_id.clone(),
-                label: sanitize_terminal_inline(&entry.label).into_owned(),
-                hidden_form: entry.hidden_form.clone(),
+                generation: effective_generation,
+                kind: entry.kind.clone(),
+                label: effective_label,
+                hidden_form: effective_hidden_form.clone(),
+                placeholder_shape: entry.placeholder_shape,
                 context,
+                metadata_status,
+                preset_id,
+                state,
+                held_reason,
+                hosts,
+                placements_summary,
+                path_policy_summary,
+                is_admin_class,
             };
             (
                 KeyVisibility::ThroughLpm,
-                Some(entry.hidden_form),
+                Some(effective_hidden_form),
                 Some(summary),
             )
         } else {
@@ -605,10 +706,22 @@ pub fn inspect_project_env_key(
         key_schema_problems,
     );
 
-    let vault_id = config
-        .as_ref()
-        .and_then(|c| c.vault.clone())
-        .or_else(|| lpm_vault::linked_vault_id(project_dir).ok().flatten());
+    let broker_suggestion = if visibility != KeyVisibility::ThroughLpm {
+        config
+            .as_ref()
+            .and_then(|c| c.broker_suggestions.get(key))
+            .map(|s| BrokerSuggestionSummary {
+                preset_id: s.preset_id.clone(),
+                reason: s
+                    .reason
+                    .as_deref()
+                    .map(|r| sanitize_terminal_inline(r).into_owned()),
+                source: "lpm.json".to_owned(),
+            })
+    } else {
+        None
+    };
+
     let target_env_for_link = winning_env.as_deref().unwrap_or(&canonical_env);
     let vault_url = vault_id
         .as_deref()
@@ -632,9 +745,31 @@ pub fn inspect_project_env_key(
         layers: layer_list,
         schema: schema_inspection,
         brokered: brokered_summary,
+        broker_suggestion,
         vault_id,
         vault_url,
     })
+}
+
+fn query_authoritative_binding_metadata(
+    vault_id: &str,
+    environment: &str,
+    key: &str,
+) -> Option<BindingMetadataProjection> {
+    let home = lpm_vault::home_scope_for_current_process().ok()?;
+    let request = InspectBindingsRequest {
+        home,
+        vault_id: vault_id.to_owned(),
+        environment: environment.to_owned(),
+        key: Some(key.to_owned()),
+    };
+    let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"))
+        .with_request_timeout(Duration::from_secs(3));
+    let response = client.inspect_bindings(&request).ok()?;
+    if !response.ok {
+        return None;
+    }
+    response.bindings.into_iter().find(|b| keys_match(&b.key, key))
 }
 
 fn lookup_brokered_for_env(

@@ -21,9 +21,10 @@ pub use policy::{
     validate_marker_update_preserves_protection, validate_operation,
 };
 pub use session::{
-    ActiveSessionSummary, AgentStateSnapshot, ApprovalWindowSummary, BrokerSecurityAlert,
-    BrokerSessionLogEntry, CancelSessionQueriesRequest, CancelSessionQueriesResponse,
-    CloseSessionRequest, CloseSessionResponse, HttpProxyGrant, MAX_BINDINGS_PER_SESSION,
+    ActiveSessionSummary, AgentStateSnapshot, ApprovalWindowSummary, BindingMetadataProjection,
+    BrokerSecurityAlert, BrokerSessionLogEntry, CancelSessionQueriesRequest,
+    CancelSessionQueriesResponse, CloseSessionRequest, CloseSessionResponse, HttpProxyGrant,
+    InspectBindingsRequest, InspectBindingsResponse, MAX_BINDINGS_PER_SESSION,
     MAX_IDENTIFIER_LEN, MAX_LOG_FIELD_BYTES, MAX_SESSION_ID_LEN, MAX_SESSION_LOG_QUERY_LIMIT,
     ManageRequest, ManageResponse, OpenSessionRequest, OpenSessionResponse, OpenedSession,
     PG_SESSION_TOKEN_PREFIX, PG_SESSION_TOKEN_RANDOM_CHARS, PgStandinGrant, RelayChainedProxy,

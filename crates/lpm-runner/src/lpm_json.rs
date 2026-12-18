@@ -107,6 +107,16 @@ pub struct LpmJsonConfig {
     #[schemars(skip)]
     pub env_schema_resolution: Option<std::sync::Arc<lpm_env_source::SchemaSnapshot>>,
 
+    /// Optional advisory broker conversion hints (`key -> { presetId, reason? }`).
+    /// Strictly preset-ID-only: Vault loads hosts, placements, and trust roots
+    /// exclusively from its built-in catalog.
+    #[serde(
+        default,
+        rename = "brokerSuggestions",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub broker_suggestions: HashMap<String, BrokerSuggestion>,
+
     /// Named environment definitions with inheritance.
     /// e.g., `{"environments": {"staging": {"extends": "base", "file": ".env.staging"}}}`
     #[serde(default)]
@@ -152,6 +162,65 @@ where
     }
 
     deserializer.deserialize_map(UniqueServicesVisitor)
+}
+
+/// Advisory repo hint suggesting a built-in Through LPM preset for a key.
+/// Never accepts hosts, placements, path policies, or custom CAs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct BrokerSuggestion {
+    /// Built-in broker preset identifier (e.g. `"cloudflare"`, `"stripe"`, `"postgresql"`).
+    pub preset_id: String,
+    /// Optional short sanitized explanation shown in Vault before user review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+pub const MAX_BROKER_SUGGESTIONS: usize = 64;
+pub const MAX_BROKER_SUGGESTION_REASON_BYTES: usize = 240;
+
+pub fn is_known_broker_suggestion_preset(preset_id: &str) -> bool {
+    preset_id == "postgresql"
+        || lpm_vault::KNOWN_HTTP_PRESETS.contains(&preset_id)
+}
+
+fn validate_broker_suggestions(
+    suggestions: &HashMap<String, BrokerSuggestion>,
+) -> Result<(), ConfigReadError> {
+    if suggestions.len() > MAX_BROKER_SUGGESTIONS {
+        return Err(format!(
+            "invalid lpm.json data: brokerSuggestions may declare at most {MAX_BROKER_SUGGESTIONS} entries"
+        )
+        .into());
+    }
+    for (key, suggestion) in suggestions {
+        if !lpm_env::is_valid_env_var_name(key) {
+            return Err(format!(
+                "invalid lpm.json data: brokerSuggestions key {key:?} is not a valid environment variable name"
+            )
+            .into());
+        }
+        if !is_known_broker_suggestion_preset(&suggestion.preset_id) {
+            return Err(format!(
+                "invalid lpm.json data: brokerSuggestions.{key}.presetId {:?} is not a built-in LPM preset",
+                suggestion.preset_id
+            )
+            .into());
+        }
+        if let Some(reason) = &suggestion.reason
+            && (reason.len() > MAX_BROKER_SUGGESTION_REASON_BYTES
+                || reason
+                    .chars()
+                    .any(lpm_broker_protocol::is_disallowed_ui_char))
+        {
+            return Err(format!(
+                "invalid lpm.json data: brokerSuggestions.{key}.reason must be at most {MAX_BROKER_SUGGESTION_REASON_BYTES} bytes without control or bidi characters"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Cloud sync metadata maintained by `lpm env`.
@@ -1121,6 +1190,8 @@ fn finalize_parsed_lpm_json(
     validate_dev_services(&config.services)?;
 
     validate_and_normalize_local_domain_hosts(&mut config)?;
+
+    validate_broker_suggestions(&config.broker_suggestions)?;
 
     if let Some(definition) = &config.env_schema_source {
         if project_dir.is_some() || root.is_some() {
