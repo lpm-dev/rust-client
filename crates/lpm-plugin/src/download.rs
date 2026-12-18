@@ -20,7 +20,7 @@ use crate::store;
 use lpm_common::LpmError;
 use lpm_runtime::platform::Platform;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, Write};
+use std::io::Write;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadReport {
@@ -180,17 +180,22 @@ pub async fn download_plugin(
         lpm_common::AtomicWriteOptions::new().unix_mode(0o755),
         |temporary| -> Result<String, LpmError> {
             if def.is_archive {
+                let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, temporary);
+                let mut writer = HashingWriter::new(&mut buffered);
                 if asset_name.ends_with(".zip") || is_zip_magic(&bytes) {
-                    extract_binary_from_zip(&bytes, temporary, def.binary_name)?;
+                    extract_binary_from_zip(&bytes, &mut writer, def.binary_name)?;
                 } else {
-                    extract_binary_from_tarball(&bytes, temporary, def.binary_name)?;
+                    extract_binary_from_tarball(&bytes, &mut writer, def.binary_name)?;
                 }
+                writer.flush()?;
+                Ok(writer.finish())
             } else {
                 temporary
                     .write_all(&bytes)
                     .map_err(|e| LpmError::Plugin(format!("failed to write plugin binary: {e}")))?;
+                temporary.flush()?;
+                Ok(asset_sha256.clone())
             }
-            hash_open_file(temporary)
         },
     )?;
 
@@ -229,19 +234,34 @@ pub async fn download_plugin(
     })
 }
 
-fn hash_open_file(file: &mut std::fs::File) -> Result<String, LpmError> {
-    file.flush()?;
-    file.rewind()?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
+struct HashingWriter<'a, W> {
+    inner: &'a mut W,
+    hasher: Sha256,
+}
+
+impl<'a, W: Write> HashingWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
         }
-        hasher.update(&buffer[..read]);
     }
-    Ok(hex::encode(hasher.finalize()))
+
+    fn finish(self) -> String {
+        hex::encode(self.hasher.finalize())
+    }
+}
+
+impl<W: Write> Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Decide how this download is verified — bundled, upstream-fetched, or
@@ -1231,5 +1251,36 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  asset.tar.gz";
             Some(v) => unsafe { std::env::set_var(key, v) },
             None => unsafe { std::env::remove_var(key) },
         }
+    }
+
+    #[test]
+    fn hashing_writer_handles_short_writes_and_matches_full_payload_sha256() {
+        struct ShortWriter {
+            max_chunk: usize,
+            out: Vec<u8>,
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.max_chunk);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload = b"plugin-binary-payload-with-multiple-short-write-chunks";
+        let mut sink = ShortWriter {
+            max_chunk: 5,
+            out: Vec::new(),
+        };
+        let mut writer = HashingWriter::new(&mut sink);
+        writer.write_all(payload).unwrap();
+        writer.flush().unwrap();
+        let digest = writer.finish();
+
+        assert_eq!(sink.out, payload);
+        assert_eq!(digest, compute_sha256(payload));
     }
 }

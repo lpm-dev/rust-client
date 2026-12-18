@@ -261,16 +261,18 @@ fn compute_cache_key_inner(
     // custom input globs. Hash the project config independently so changes to
     // outputs, environments, or dependency edges cannot reuse an older entry.
     let project = open_project_directory(project_dir)?;
-    hash_implicit_project_file(&mut hasher, &project, "config", "lpm.json")?;
+    let mut read_buf = Vec::new();
+    hash_implicit_project_file(&mut hasher, &project, "config", "lpm.json", &mut read_buf)?;
     hash_implicit_project_file(
         &mut hasher,
         &project,
         "workspace-config",
         "pnpm-workspace.yaml",
+        &mut read_buf,
     )?;
-    hash_implicit_project_file(&mut hasher, &project, "lockfile", "lpm.lock")?;
+    hash_implicit_project_file(&mut hasher, &project, "lockfile", "lpm.lock", &mut read_buf)?;
     for name in ECOSYSTEM_LOCKFILES {
-        hash_implicit_project_file(&mut hasher, &project, "lockfile", name)?;
+        hash_implicit_project_file(&mut hasher, &project, "lockfile", name, &mut read_buf)?;
     }
     if let Some(workspace_contract) = workspace_contract {
         hash_record(&mut hasher, 9, &[&workspace_contract.0]);
@@ -308,7 +310,7 @@ fn compute_cache_key_inner(
     }
 
     // 4. Source file contents matching input globs
-    let files = collect_input_files(project_dir, input_globs)?;
+    let files = collect_input_files_with_buf(project_dir, input_globs, &mut read_buf)?;
     for (path, content_hash) in &files {
         let path_bytes = encode_relative_path(path)?;
         hash_record(&mut hasher, 6, &[&path_bytes, content_hash.as_bytes()]);
@@ -349,12 +351,31 @@ fn compute_workspace_contract_fingerprint_inner(
     let mut hasher = Sha256::new();
     hash_record(&mut hasher, 0, &[b"workspace-contract-v1"]);
     let workspace = open_project_directory(workspace_root)?;
+    let mut read_buf = Vec::new();
     for name in ["package.json", "lpm.json", "pnpm-workspace.yaml"] {
-        hash_implicit_project_file(&mut hasher, &workspace, "workspace-config", name)?;
+        hash_implicit_project_file(
+            &mut hasher,
+            &workspace,
+            "workspace-config",
+            name,
+            &mut read_buf,
+        )?;
     }
-    hash_implicit_project_file(&mut hasher, &workspace, "workspace-lockfile", "lpm.lock")?;
+    hash_implicit_project_file(
+        &mut hasher,
+        &workspace,
+        "workspace-lockfile",
+        "lpm.lock",
+        &mut read_buf,
+    )?;
     for name in ECOSYSTEM_LOCKFILES {
-        hash_implicit_project_file(&mut hasher, &workspace, "workspace-lockfile", name)?;
+        hash_implicit_project_file(
+            &mut hasher,
+            &workspace,
+            "workspace-lockfile",
+            name,
+            &mut read_buf,
+        )?;
     }
     Ok(WorkspaceContractFingerprint(hasher.finalize().into()))
 }
@@ -853,9 +874,19 @@ fn hash_record(hasher: &mut Sha256, kind: u8, fields: &[&[u8]]) {
 /// Collect input files matching glob patterns and hash their contents.
 ///
 /// Returns sorted (relative_path, content_sha256_hex) pairs.
+#[cfg(test)]
 fn collect_input_files(
     project_dir: &Path,
     globs: &[String],
+) -> Result<Vec<(PathBuf, String)>, LpmError> {
+    let mut read_buf = Vec::new();
+    collect_input_files_with_buf(project_dir, globs, &mut read_buf)
+}
+
+fn collect_input_files_with_buf(
+    project_dir: &Path,
+    globs: &[String],
+    read_buf: &mut Vec<u8>,
 ) -> Result<Vec<(PathBuf, String)>, LpmError> {
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -915,13 +946,16 @@ fn collect_input_files(
                                 entry.display()
                             ))
                         })?;
-                    let mut file = directories.open_file(&project, resolved_relative)?;
-                    let content_hash = file_content_hash(&mut file).map_err(|error| {
-                        LpmError::Task(format!(
-                            "failed to hash task cache input {}: {error}",
-                            entry.display()
-                        ))
-                    })?;
+                    let (mut file, file_metadata) =
+                        directories.open_file(&project, resolved_relative)?;
+                    let content_hash =
+                        file_content_hash_with_metadata(&mut file, &file_metadata, read_buf)
+                            .map_err(|error| {
+                                LpmError::Task(format!(
+                                    "failed to hash task cache input {}: {error}",
+                                    entry.display()
+                                ))
+                            })?;
                     let identity_hash = if unlinked {
                         hash_unlinked_input_identity(&metadata, &content_hash)
                     } else {
@@ -1003,7 +1037,11 @@ struct InputDirectories {
 }
 
 impl InputDirectories {
-    fn open_file(&mut self, project: &Dir, relative: &Path) -> Result<std::fs::File, LpmError> {
+    fn open_file(
+        &mut self,
+        project: &Dir,
+        relative: &Path,
+    ) -> Result<(std::fs::File, std::fs::Metadata), LpmError> {
         let invalid_path = || {
             LpmError::Task(format!(
                 "invalid task cache input path: {}",
@@ -1054,13 +1092,15 @@ impl InputDirectories {
                 relative.display()
             ))
         })?;
-        if !file.metadata()?.is_file() {
+        let file = file.into_std();
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(LpmError::Task(format!(
                 "task cache input is not a real file: {}",
                 relative.display()
             )));
         }
-        Ok(file.into_std())
+        Ok((file, metadata))
     }
 }
 
@@ -1247,6 +1287,7 @@ fn hash_implicit_project_file(
     project: &Dir,
     kind: &str,
     name: &str,
+    read_buf: &mut Vec<u8>,
 ) -> Result<(), LpmError> {
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
@@ -1259,6 +1300,7 @@ fn hash_implicit_project_file(
             )));
         }
     };
+    let mut file = file.into_std();
     let metadata = file.metadata().map_err(|error| {
         LpmError::Task(format!(
             "failed to inspect task cache {kind} file '{name}': {error}"
@@ -1269,11 +1311,12 @@ fn hash_implicit_project_file(
             "task cache {kind} file '{name}' is not a regular file"
         )));
     }
-    let hash = file_content_hash(&mut file.into_std()).map_err(|error| {
-        LpmError::Task(format!(
-            "failed to hash task cache {kind} file '{name}': {error}"
-        ))
-    })?;
+    let hash =
+        file_content_hash_with_metadata(&mut file, &metadata, read_buf).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to hash task cache {kind} file '{name}': {error}"
+            ))
+        })?;
     hash_implicit_file_value(hasher, kind, name, &hash);
     Ok(())
 }
@@ -1286,18 +1329,32 @@ fn hash_implicit_file_value(hasher: &mut Sha256, kind: &str, name: &str, value: 
     );
 }
 
+const HASH_READ_BUF_SIZE: usize = 64 * 1024;
+
+#[cfg(test)]
+fn file_content_hash(file: &mut std::fs::File) -> std::io::Result<String> {
+    let metadata = file.metadata()?;
+    let mut buf = Vec::new();
+    file_content_hash_with_metadata(file, &metadata, &mut buf)
+}
+
 /// The SHA-256 of an open input file. A file hashed earlier in this process
 /// that still has the same device, inode, size and change times reuses that
 /// hash: a run hashes its inputs before and after each task, and tasks share
 /// the default inputs.
-fn file_content_hash(file: &mut std::fs::File) -> std::io::Result<String> {
+fn file_content_hash_with_metadata(
+    file: &mut std::fs::File,
+    metadata: &std::fs::Metadata,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<String> {
     #[cfg(unix)]
     {
-        content_memo::hash(file, std::time::SystemTime::now())
+        content_memo::hash_with_metadata(file, metadata, std::time::SystemTime::now(), buf)
     }
     #[cfg(not(unix))]
     {
-        sha256_hex_reader(file)
+        let _ = metadata;
+        sha256_hex_reader_with_buf(file, buf)
     }
 }
 
@@ -1351,8 +1408,20 @@ mod content_memo {
     pub(super) static MEMO: LazyLock<Mutex<HashMap<ContentIdentity, String>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
+    #[cfg(test)]
     pub(super) fn hash(file: &mut std::fs::File, now: SystemTime) -> std::io::Result<String> {
-        let identity = ContentIdentity::of(&file.metadata()?);
+        let metadata = file.metadata()?;
+        let mut buf = Vec::new();
+        hash_with_metadata(file, &metadata, now, &mut buf)
+    }
+
+    pub(super) fn hash_with_metadata(
+        file: &mut std::fs::File,
+        metadata: &std::fs::Metadata,
+        now: SystemTime,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<String> {
+        let identity = ContentIdentity::of(metadata);
         if let Some(hash) = MEMO
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1360,7 +1429,7 @@ mod content_memo {
         {
             return Ok(hash.clone());
         }
-        let hash = super::sha256_hex_reader(file)?;
+        let hash = super::sha256_hex_reader_with_buf(file, buf)?;
         if identity.settled_at(now) && ContentIdentity::of(&file.metadata()?) == identity {
             let mut memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
             if memo.len() >= MAX_ENTRIES {
@@ -1372,14 +1441,17 @@ mod content_memo {
     }
 }
 
-/// Compute SHA-256 hex string of a file using streaming reads.
-///
-/// Reads in 8 KiB chunks to avoid loading large files entirely into memory.
-fn sha256_hex_reader(reader: &mut impl std::io::Read) -> std::io::Result<String> {
+/// Compute SHA-256 hex string of a file using streaming reads into a lazily-allocated `buf`.
+fn sha256_hex_reader_with_buf(
+    reader: &mut impl std::io::Read,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<String> {
+    if buf.is_empty() {
+        buf.resize(HASH_READ_BUF_SIZE, 0);
+    }
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(buf)?;
         if n == 0 {
             break;
         }
@@ -1390,7 +1462,8 @@ fn sha256_hex_reader(reader: &mut impl std::io::Read) -> std::io::Result<String>
 
 #[cfg(test)]
 fn sha256_hex_file(path: &Path) -> std::io::Result<String> {
-    sha256_hex_reader(&mut std::fs::File::open(path)?)
+    let mut buf = Vec::new();
+    sha256_hex_reader_with_buf(&mut std::fs::File::open(path)?, &mut buf)
 }
 
 /// Canonicalize a JSON string so key ordering is deterministic.

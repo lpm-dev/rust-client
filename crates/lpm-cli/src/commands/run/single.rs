@@ -558,6 +558,39 @@ fn exec_with_hint(
     Ok(())
 }
 
+/// Synchronous fast path for `lpm <file>` when dependencies are verified and no managed runtime needs downloading.
+#[allow(clippy::too_many_arguments)]
+pub fn try_run_file_sync(
+    project_dir: &Path,
+    file_path: &str,
+    extra_args: &[String],
+    env_mode: Option<&str>,
+    no_env_check: bool,
+    no_verify_deps: bool,
+    plain_node: bool,
+    json_output: bool,
+) -> Result<Option<()>, LpmError> {
+    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+    if matches!(
+        crate::verify_deps::verify_deps_sync(
+            crate::verify_deps_config::VerifyDepsCommand::Run,
+            project_dir,
+            no_verify_deps,
+            None,
+        )?,
+        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+    ) {
+        return Ok(None);
+    }
+    let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
+        return Ok(None);
+    };
+    lpm_runner::script::set_skip_env_validation(no_env_check);
+    let options = exec_options(env_mode, no_env_check, plain_node, bin_hint);
+    exec_once(project_dir, file_path, extra_args, &options)?;
+    Ok(Some(()))
+}
+
 /// Execute a source file directly, auto-detecting the runtime.
 pub async fn run_file(
     project_dir: &Path,

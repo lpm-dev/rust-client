@@ -577,16 +577,9 @@ async fn run_inner(
     }
 
     // === Virtual-store orphan stats (Extended) ===
-    if let Some(store_orphans) = store_orphan_task {
-        match store_orphans.await {
-            Ok(Some(check)) => checks.push(check),
-            Ok(None) => {}
-            Err(error) => checks.push(Check::warn(
-                &doctor_catalog::STORE_ORPHAN_ANALYSIS_UNAVAILABLE,
-                &format!("store scan failed: {error}"),
-            )),
-        }
-    }
+    // Record the output slot now and join after the network/runtime probes so
+    // the sidecar scan overlaps with the rest of `doctor --all`.
+    let mut store_orphan_slot = checks.len();
 
     // 6. Lockfile? (Fast — load-bearing for install)
     let diagnostic_lockfile = lockfile_task
@@ -1123,7 +1116,9 @@ async fn run_inner(
         if let Some(auth_check) = auth_check {
             infrastructure_checks.push(auth_check);
         }
+        let infrastructure_checks_len = infrastructure_checks.len();
         checks.splice(0..0, infrastructure_checks);
+        store_orphan_slot += infrastructure_checks_len;
 
         checks.extend(tunnel_checks);
         match lint_result {
@@ -1216,6 +1211,20 @@ async fn run_inner(
                 )
             });
             checks.push(check);
+        }
+    }
+
+    if let Some(store_orphans) = store_orphan_task {
+        match store_orphans.await {
+            Ok(Some(check)) => checks.insert(store_orphan_slot, check),
+            Ok(None) => {}
+            Err(error) => checks.insert(
+                store_orphan_slot,
+                Check::warn(
+                    &doctor_catalog::STORE_ORPHAN_ANALYSIS_UNAVAILABLE,
+                    &format!("store scan failed: {error}"),
+                ),
+            ),
         }
     }
 
