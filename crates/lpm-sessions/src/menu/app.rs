@@ -16,6 +16,13 @@ use crate::label::LabelCache;
 use crate::model::{
     CacheBadge, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms, snapshot_and_prune,
 };
+use crate::profile::{
+    ConnectionSeverity, ConnectionVerifyResult, LogoutOutcome, PROFILE_DASHBOARD_URL,
+    PROFILE_DOCS_URL, ProfileConnection, ProfileSnapshot, StorePruneResult, avatar_initial,
+    fetch_profile_snapshot, format_binary_bytes, format_decimal_bytes,
+    now_utc_secs as profile_now_utc_secs, read_cached_profile, run_logout, run_store_prune,
+    usage_ratio, verify_connection,
+};
 use crate::qr::{
     HTTPS_TRUST_DOCS_URL, HttpsTrustHint, PhoneAccess, PhoneDestination, PhonePlan,
     PhoneResolveError, encode_qr_bmp, recommended_qr_module_px, resolve_phone_plan,
@@ -221,6 +228,31 @@ enum MainMessage {
         request_id: u64,
         result: Result<CronLogViewState, String>,
     },
+    ProfileAccountInvalidated {
+        request_id: u64,
+    },
+    ProfileCacheHint {
+        request_id: u64,
+        snapshot: ProfileSnapshot,
+    },
+    ProfileSubprocessStarted {
+        request_id: u64,
+    },
+    ProfileValidationUnchanged {
+        request_id: u64,
+    },
+    ProfileLoaded {
+        request_id: u64,
+        result: Result<ProfileSnapshot, String>,
+        disk_cached: bool,
+    },
+    ConnectionVerified {
+        connection_id: String,
+        verify_epoch: u64,
+        result: Result<ConnectionVerifyResult, String>,
+    },
+    StorePruned(Result<StorePruneResult, String>),
+    LogoutFinished(LogoutOutcome),
     /// A checked preview URL, with when the check ran.
     Resolved(Result<String, String>, UrlUse, CheckedAt),
     /// Verified phone-reachable destinations, tagged with its presentation
@@ -262,6 +294,11 @@ enum RowAction {
         job_id: String,
         log_file: String,
     },
+    ToggleStoreManage,
+    RunStorePrune,
+    VerifyConnection(String),
+    ToggleLogoutPrompt,
+    ConfirmLogout,
     Resolve {
         id: DevSessionId,
         generation: u64,
@@ -387,10 +424,25 @@ struct ViewState {
     crons: Option<CronTabSnapshot>,
     crons_error: Option<String>,
     crons_loading: bool,
+    crons_show_loading: bool,
     crons_stale: bool,
     cron_busy_ids: HashSet<String>,
     cron_log: Option<CronLogViewState>,
     cron_log_request_id: u64,
+    profile: Option<ProfileSnapshot>,
+    profile_was_disk_cached: bool,
+    profile_error: Option<String>,
+    profile_loading: bool,
+    profile_in_flight_request_id: Option<u64>,
+    profile_in_flight_forced: bool,
+    profile_pending_force: bool,
+    profile_request_id: u64,
+    profile_verify_epoch: u64,
+    store_manage_open: bool,
+    store_pruning: bool,
+    logout_prompt_open: bool,
+    logging_out: bool,
+    verifying_connections: HashSet<String>,
     phone: Option<PhoneViewState>,
     /// Explicit opt-in inside the phone view to encode a menubar-owned
     /// protected tunnel's `?__tunnel_auth=` access link; always reset on close/wake.
@@ -446,6 +498,225 @@ impl ViewState {
         }
         had_log
     }
+
+    fn begin_profile_refresh(&mut self, force: bool, now_utc: i64) -> ProfileRefreshPlan {
+        if let Some(in_flight_id) = self.profile_in_flight_request_id {
+            if in_flight_id != self.profile_request_id {
+                // An earlier logout or store prune invalidated the running fetch;
+                // queue a single follow-up for forced and non-forced callers alike.
+                self.profile_loading = true;
+                self.profile_pending_force = true;
+            } else if force && !self.profile_in_flight_forced {
+                self.profile_request_id = self.profile_request_id.wrapping_add(1);
+                self.profile_loading = true;
+                self.profile_pending_force = true;
+            }
+            return ProfileRefreshPlan::Skip;
+        }
+        self.profile_request_id = self.profile_request_id.wrapping_add(1);
+        self.profile_in_flight_request_id = Some(self.profile_request_id);
+        self.profile_in_flight_forced = force;
+        self.profile_pending_force = false;
+        let fresh_in_memory = (!force)
+            .then(|| {
+                self.profile
+                    .as_ref()
+                    .filter(|snap| snap.is_fresh_at(now_utc))
+                    .map(|snap| FreshInMemoryProfile {
+                        generation: snap.account_generation.clone(),
+                        observed_at_utc: snap.observed_at_utc,
+                        had_disk_cache: self.profile_was_disk_cached,
+                    })
+            })
+            .flatten();
+        if fresh_in_memory.is_none() {
+            self.profile_loading = true;
+        }
+        ProfileRefreshPlan::Spawn {
+            request_id: self.profile_request_id,
+            force,
+            fresh_in_memory,
+        }
+    }
+
+    fn install_profile_snapshot(&mut self, snapshot: ProfileSnapshot, disk_cached: bool) -> bool {
+        let account_changed = self.profile.as_ref().is_some_and(|prev| {
+            prev.logged_in != snapshot.logged_in
+                || prev.account_generation != snapshot.account_generation
+                || prev.username != snapshot.username
+        });
+        if account_changed {
+            self.verifying_connections.clear();
+            self.profile_verify_epoch = self.profile_verify_epoch.wrapping_add(1);
+        }
+        let content_changed = self
+            .profile
+            .as_ref()
+            .is_none_or(|prev| !prev.same_visible_content(&snapshot));
+        self.profile = Some(snapshot);
+        self.profile_was_disk_cached = disk_cached;
+        content_changed
+    }
+
+    fn apply_profile_account_invalidated(&mut self, request_id: u64) -> bool {
+        if self.profile_request_id != request_id {
+            return false;
+        }
+        let had_profile = self.profile.take().is_some();
+        self.profile_was_disk_cached = false;
+        self.profile_error = None;
+        self.profile_loading = true;
+        self.verifying_connections.clear();
+        self.profile_verify_epoch = self.profile_verify_epoch.wrapping_add(1);
+        had_profile && self.active_tab == ActiveTab::Profile
+    }
+
+    fn apply_profile_cache_hint(&mut self, request_id: u64, snapshot: ProfileSnapshot) -> bool {
+        if self.profile_request_id != request_id || self.profile.is_some() {
+            return false;
+        }
+        let changed = self.install_profile_snapshot(snapshot, true);
+        self.active_tab == ActiveTab::Profile && changed
+    }
+
+    fn apply_profile_validation_unchanged(&mut self, request_id: u64) -> ProfileLoadedOutcome {
+        self.profile_in_flight_request_id = None;
+        self.profile_in_flight_forced = false;
+        let retry_force = std::mem::take(&mut self.profile_pending_force);
+        if self.profile_request_id != request_id {
+            if !retry_force {
+                self.profile_loading = false;
+            }
+            return ProfileLoadedOutcome {
+                should_render: false,
+                retry_force,
+            };
+        }
+        self.profile_loading = false;
+        ProfileLoadedOutcome {
+            should_render: false,
+            retry_force,
+        }
+    }
+
+    fn apply_profile_loaded(
+        &mut self,
+        request_id: u64,
+        result: Result<ProfileSnapshot, String>,
+        disk_cached: bool,
+    ) -> ProfileLoadedOutcome {
+        self.profile_in_flight_request_id = None;
+        self.profile_in_flight_forced = false;
+        if self.profile_request_id != request_id {
+            let retry_force = std::mem::take(&mut self.profile_pending_force);
+            if !retry_force {
+                self.profile_loading = false;
+            }
+            return ProfileLoadedOutcome {
+                should_render: false,
+                retry_force,
+            };
+        }
+        self.profile_loading = false;
+        let mut changed = false;
+        match result {
+            Ok(snapshot) => {
+                if self.profile_error.take().is_some() {
+                    changed = true;
+                }
+                if self.install_profile_snapshot(snapshot, disk_cached) {
+                    changed = true;
+                }
+            }
+            Err(error) => {
+                let clean = lpm_common::sanitize_server_text(&error, 200);
+                if self.profile_error.as_deref() != Some(clean.as_str()) || self.profile.is_none() {
+                    self.profile_error = Some(clean);
+                    changed = true;
+                }
+            }
+        }
+        let retry_force = std::mem::take(&mut self.profile_pending_force);
+        ProfileLoadedOutcome {
+            should_render: self.active_tab == ActiveTab::Profile && changed,
+            retry_force,
+        }
+    }
+
+    fn apply_store_pruned(&mut self, result: Result<StorePruneResult, String>) -> bool {
+        self.store_pruning = false;
+        self.store_manage_open = false;
+        // Invalidate any in-flight pre-prune fetch and expire any in-memory
+        // snapshot so post-prune store totals are always reloaded.
+        self.profile_request_id = self.profile_request_id.wrapping_add(1);
+        self.profile_was_disk_cached = false;
+        if let Some(profile) = self.profile.as_mut() {
+            profile.observed_at_utc = 0;
+        }
+        let msg = match result {
+            Ok(done) => done.message,
+            Err(error) => lpm_common::sanitize_server_text(&error, 200),
+        };
+        if self.phase == PopoverPhase::Shown {
+            self.notice = Some(msg);
+        } else {
+            self.pending_closed_notice = Some(msg);
+        }
+        self.phase == PopoverPhase::Shown && self.active_tab == ActiveTab::Profile
+    }
+
+    fn apply_logout_finished(&mut self, outcome: LogoutOutcome) -> bool {
+        self.logging_out = false;
+        self.logout_prompt_open = false;
+        let cleared = outcome.ok || outcome.local_cleared;
+        if cleared {
+            self.profile = None;
+            self.profile_was_disk_cached = false;
+            self.profile_error = None;
+            self.profile_loading = false;
+            self.verifying_connections.clear();
+            self.profile_request_id = self.profile_request_id.wrapping_add(1);
+            self.profile_verify_epoch = self.profile_verify_epoch.wrapping_add(1);
+        } else if outcome.should_refresh {
+            self.profile_request_id = self.profile_request_id.wrapping_add(1);
+            self.profile_was_disk_cached = false;
+            if let Some(profile) = self.profile.as_mut() {
+                profile.observed_at_utc = 0;
+            }
+        }
+        let msg = lpm_common::sanitize_server_text(&outcome.message, 200);
+        if self.phase == PopoverPhase::Shown {
+            self.notice = Some(msg);
+        } else {
+            self.pending_closed_notice = Some(msg);
+        }
+        (cleared || outcome.should_refresh)
+            && self.phase == PopoverPhase::Shown
+            && self.active_tab == ActiveTab::Profile
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FreshInMemoryProfile {
+    generation: String,
+    observed_at_utc: i64,
+    had_disk_cache: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileRefreshPlan {
+    Skip,
+    Spawn {
+        request_id: u64,
+        force: bool,
+        fresh_in_memory: Option<FreshInMemoryProfile>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProfileLoadedOutcome {
+    should_render: bool,
+    retry_force: bool,
 }
 
 /// Where the popover is, from its delegate's calls. `isShown` stays true
@@ -549,7 +820,7 @@ define_class!(
         fn popover_will_show(&self, _notification: &NSNotification) {
             self.ivars().state.borrow_mut().phase = PopoverPhase::Shown;
             self.keep_reachable();
-            self.refresh_active_tab();
+            self.refresh_active_tab(false);
         }
 
         #[unsafe(method(popoverWillClose:))]
@@ -561,6 +832,8 @@ define_class!(
                 state.close_phone(false);
                 let had_log = state.close_cron_log(false);
                 state.tunnel_prompt_for = None;
+                state.store_manage_open = false;
+                state.logout_prompt_open = false;
                 had_log
             };
             if had_log && let Some(ui) = self.ivars().ui.borrow().as_ref() {
@@ -601,7 +874,7 @@ define_class!(
 
         #[unsafe(method(refreshSessions:))]
         fn refresh_sessions(&self, _sender: Option<&AnyObject>) {
-            self.refresh_active_tab();
+            self.refresh_active_tab(true);
         }
 
         #[unsafe(method(quitMenu:))]
@@ -1269,7 +1542,7 @@ impl Controller {
             NSApplication::sharedApplication(mtm).terminate(None);
             return;
         };
-        match menu_icon().or_else(|| symbol("square.stack.3d.up", "LPM Sessions")) {
+        match menu_icon().or_else(|| icon_image("monitor", 16.0, "LPM Sessions")) {
             Some(image) => {
                 image.setTemplate(true);
                 button.setImage(Some(&image));
@@ -1325,27 +1598,169 @@ impl Controller {
         }
     }
 
-    fn refresh_active_tab(&self) {
+    fn refresh_active_tab(&self, manual: bool) {
         let tab = self.ivars().state.borrow().active_tab;
         match tab {
             ActiveTab::Sessions => self.request_refresh(),
-            ActiveTab::Crons => self.request_refresh_crons(),
+            ActiveTab::Crons => self.request_refresh_crons(manual),
             ActiveTab::Profile => {
+                self.request_refresh_profile(manual);
                 let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
             }
         }
     }
 
-    fn request_refresh_crons(&self) {
-        let should_start = {
+    fn request_refresh_profile(&self, force: bool) {
+        let (plan, needs_loading_render, is_loading) = {
             let mut state = self.ivars().state.borrow_mut();
+            let plan = state.begin_profile_refresh(force, profile_now_utc_secs());
+            let needs_loading_render =
+                state.active_tab == ActiveTab::Profile && state.profile.is_none();
+            let is_loading = state.profile_loading;
+            (plan, needs_loading_render, is_loading)
+        };
+        match plan {
+            ProfileRefreshPlan::Skip => {
+                if self.popover_shown() && (force || (needs_loading_render && is_loading)) {
+                    if needs_loading_render {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+            }
+            ProfileRefreshPlan::Spawn {
+                request_id,
+                force,
+                fresh_in_memory,
+            } => {
+                if self.popover_shown() {
+                    if needs_loading_render && is_loading {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+                self.spawn_profile_fetch(request_id, force, fresh_in_memory);
+            }
+        }
+    }
+
+    fn spawn_profile_fetch(
+        &self,
+        request_id: u64,
+        force: bool,
+        fresh_in_memory: Option<FreshInMemoryProfile>,
+    ) {
+        struct ProfileFetchPanicGuard {
+            request_id: u64,
+            posted: bool,
+        }
+        impl Drop for ProfileFetchPanicGuard {
+            fn drop(&mut self) {
+                if !self.posted {
+                    post(MainMessage::ProfileLoaded {
+                        request_id: self.request_id,
+                        result: Err("Profile refresh stopped unexpectedly.".to_string()),
+                        disk_cached: false,
+                    });
+                }
+            }
+        }
+
+        let root = self.ivars().root.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lpm-sessions-profile-fetch".to_string())
+            .spawn(move || {
+                let mut guard = ProfileFetchPanicGuard {
+                    request_id,
+                    posted: false,
+                };
+                if !force {
+                    let current_gen = crate::cache_check::generation(&root);
+                    if let Some(mem) = fresh_in_memory {
+                        let gen_changed = !mem.generation.is_empty()
+                            && current_gen.as_deref() != Some(mem.generation.as_str());
+                        if gen_changed {
+                            post(MainMessage::ProfileAccountInvalidated { request_id });
+                        } else if let Some(cached) = read_cached_profile(&root) {
+                            if cached.is_fresh_at(profile_now_utc_secs()) {
+                                guard.posted = true;
+                                if cached.observed_at_utc <= mem.observed_at_utc {
+                                    post(MainMessage::ProfileValidationUnchanged { request_id });
+                                } else {
+                                    post(MainMessage::ProfileLoaded {
+                                        request_id,
+                                        result: Ok(cached),
+                                        disk_cached: true,
+                                    });
+                                }
+                                return;
+                            }
+                        } else if !mem.had_disk_cache {
+                            // Uncacheable snapshot (e.g. offline) with unchanged
+                            // generation stays within its 60s TTL without re-spawning.
+                            guard.posted = true;
+                            post(MainMessage::ProfileValidationUnchanged { request_id });
+                            return;
+                        }
+                    } else if let Some(cached) = read_cached_profile(&root) {
+                        if cached.is_fresh_at(profile_now_utc_secs()) {
+                            guard.posted = true;
+                            post(MainMessage::ProfileLoaded {
+                                request_id,
+                                result: Ok(cached),
+                                disk_cached: true,
+                            });
+                            return;
+                        }
+                        post(MainMessage::ProfileCacheHint {
+                            request_id,
+                            snapshot: cached,
+                        });
+                    }
+                    post(MainMessage::ProfileSubprocessStarted { request_id });
+                }
+                let result = fetch_profile_snapshot(&root, false);
+                let disk_cached = result.is_ok() && read_cached_profile(&root).is_some();
+                guard.posted = true;
+                post(MainMessage::ProfileLoaded {
+                    request_id,
+                    result,
+                    disk_cached,
+                });
+            });
+        if spawned.is_err() {
+            let mut state = self.ivars().state.borrow_mut();
+            state.profile_in_flight_request_id = None;
+            state.profile_in_flight_forced = false;
+            state.profile_pending_force = false;
+            if state.profile_request_id == request_id {
+                state.profile_loading = false;
+                state.profile_error =
+                    Some("Could not start background thread to load profile.".to_string());
+            }
+            drop(state);
+            if self.popover_shown() {
+                self.render();
+            }
+        }
+    }
+
+    fn request_refresh_crons(&self, show_loading: bool) {
+        let (should_start, visible_loading) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let visible = show_loading || state.crons.is_none();
+            if visible {
+                state.crons_show_loading = true;
+            }
             if state.crons_loading {
                 state.crons_stale = true;
-                false
+                (false, visible)
             } else {
                 state.crons_loading = true;
                 state.crons_stale = false;
-                true
+                (true, visible)
             }
         };
         if should_start
@@ -1357,12 +1772,15 @@ impl Controller {
         {
             let mut state = self.ivars().state.borrow_mut();
             state.crons_loading = false;
+            state.crons_show_loading = false;
             state.crons_error = Some("The background scan stopped.".to_string());
             drop(state);
             self.render();
             return;
         }
-        self.update_summary();
+        if visible_loading {
+            self.update_summary();
+        }
     }
 
     fn crons_changed(&self) {
@@ -1372,7 +1790,7 @@ impl Controller {
             state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Crons
         };
         if refresh_now {
-            self.request_refresh_crons();
+            self.request_refresh_crons(false);
         }
     }
 
@@ -1736,6 +2154,7 @@ impl Controller {
                         .refresh
                         .finished(Err("The background scan stopped.".to_string()));
                     state.crons_loading = false;
+                    state.crons_show_loading = false;
                     state.crons_error = Some("The background scan stopped.".to_string());
                     state.cron_busy_ids.clear();
                 }
@@ -1813,6 +2232,7 @@ impl Controller {
                 let (update_changed, should_render, rescan) = {
                     let mut state = self.ivars().state.borrow_mut();
                     state.crons_loading = false;
+                    state.crons_show_loading = false;
                     let mut update_changed = false;
                     let mut changed = false;
                     match result {
@@ -1870,7 +2290,7 @@ impl Controller {
                     }
                 }
                 if rescan {
-                    self.request_refresh_crons();
+                    self.request_refresh_crons(false);
                 }
             }
             MainMessage::CronActionFinished { job_id, result } => {
@@ -1892,7 +2312,7 @@ impl Controller {
                     self.render();
                 }
                 if should_refresh {
-                    self.request_refresh_crons();
+                    self.request_refresh_crons(false);
                 }
             }
             MainMessage::CronLogLoaded { request_id, result } => {
@@ -1920,6 +2340,142 @@ impl Controller {
                     *ui.scroll.borrow_mut() = None;
                 }
                 self.render();
+            }
+            MainMessage::ProfileAccountInvalidated { request_id } => {
+                let should_render = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_profile_account_invalidated(request_id);
+                if should_render && self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::ProfileCacheHint {
+                request_id,
+                snapshot,
+            } => {
+                let should_render = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_profile_cache_hint(request_id, snapshot);
+                if should_render && self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::ProfileSubprocessStarted { request_id } => {
+                let became_loading = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.profile_request_id == request_id && !state.profile_loading {
+                        state.profile_loading = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if became_loading && self.popover_shown() {
+                    self.update_summary();
+                }
+            }
+            MainMessage::ProfileValidationUnchanged { request_id } => {
+                let outcome = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_profile_validation_unchanged(request_id);
+                if outcome.retry_force {
+                    self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    self.update_summary();
+                }
+            }
+            MainMessage::ProfileLoaded {
+                request_id,
+                result,
+                disk_cached,
+            } => {
+                let outcome = self.ivars().state.borrow_mut().apply_profile_loaded(
+                    request_id,
+                    result,
+                    disk_cached,
+                );
+                if outcome.retry_force {
+                    self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    if outcome.should_render {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+            }
+            MainMessage::ConnectionVerified {
+                connection_id,
+                verify_epoch,
+                result,
+            } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.profile_verify_epoch != verify_epoch {
+                        return;
+                    }
+                    state.verifying_connections.remove(&connection_id);
+                    match result {
+                        Ok(verified) => {
+                            if let Some(profile) = state.profile.as_mut()
+                                && let Some(conn) = profile
+                                    .connections
+                                    .iter_mut()
+                                    .find(|c| c.id.eq_ignore_ascii_case(&connection_id))
+                            {
+                                conn.status = verified.status.clone();
+                                conn.severity = verified.severity;
+                            }
+                            let msg = format!("{}: {}", verified.id, verified.status);
+                            if state.phase == PopoverPhase::Shown {
+                                state.notice = Some(msg);
+                            } else {
+                                state.pending_closed_notice = Some(msg);
+                            }
+                        }
+                        Err(error) => {
+                            let msg = lpm_common::sanitize_server_text(&error, 200);
+                            if state.phase == PopoverPhase::Shown {
+                                state.notice = Some(msg);
+                            } else {
+                                state.pending_closed_notice = Some(msg);
+                            }
+                        }
+                    }
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::StorePruned(result) => {
+                let refresh_now = self.ivars().state.borrow_mut().apply_store_pruned(result);
+                if refresh_now {
+                    self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::LogoutFinished(outcome) => {
+                let refresh_now = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_logout_finished(outcome);
+                if refresh_now {
+                    self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
             }
             MainMessage::Resolved(result, then, checked) => {
                 let result = still_fresh(result, checked.age(continuous_clock()));
@@ -2227,6 +2783,11 @@ impl Controller {
                     job_id: job_id.clone(),
                     log_file: log_file.clone(),
                 },
+                Some(RowAction::ToggleStoreManage) => RowAction::ToggleStoreManage,
+                Some(RowAction::RunStorePrune) => RowAction::RunStorePrune,
+                Some(RowAction::VerifyConnection(id)) => RowAction::VerifyConnection(id.clone()),
+                Some(RowAction::ToggleLogoutPrompt) => RowAction::ToggleLogoutPrompt,
+                Some(RowAction::ConfirmLogout) => RowAction::ConfirmLogout,
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -2294,20 +2855,19 @@ impl Controller {
         };
         match action {
             RowAction::SelectTab(tab) => {
-                let (changed, had_drilldown, should_refresh) = {
+                let (changed, had_drilldown) = {
                     let mut state = self.ivars().state.borrow_mut();
                     let changed = state.active_tab != tab;
                     state.active_tab = tab;
                     let had_phone = state.close_phone(false);
                     let had_log = state.close_cron_log(false);
                     let had_prompt = state.tunnel_prompt_for.take().is_some();
+                    let had_store = std::mem::take(&mut state.store_manage_open);
+                    let had_logout = std::mem::take(&mut state.logout_prompt_open);
                     let had_notice = state.notice.take().is_some();
-                    let had_drilldown = had_phone || had_log || had_prompt || had_notice;
-                    // Always rescan Sessions and Crons on tab switch so liveness
-                    // and relative timestamps ("Next in X min") stay current.
-                    let should_refresh =
-                        changed && matches!(tab, ActiveTab::Sessions | ActiveTab::Crons);
-                    (changed, had_drilldown, should_refresh)
+                    let had_drilldown =
+                        had_phone || had_log || had_prompt || had_store || had_logout || had_notice;
+                    (changed, had_drilldown)
                 };
                 if changed || had_drilldown {
                     if let Some(ui) = self.ivars().ui.borrow().as_ref() {
@@ -2315,8 +2875,8 @@ impl Controller {
                     }
                     self.render();
                 }
-                if should_refresh {
-                    self.refresh_active_tab();
+                if changed {
+                    self.refresh_active_tab(false);
                 }
             }
             RowAction::RunSelfUpdate => {
@@ -2467,6 +3027,110 @@ impl Controller {
                 {
                     self.ivars().state.borrow_mut().notice =
                         Some("The background scan stopped.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::ToggleStoreManage => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.store_manage_open = !state.store_manage_open;
+                    state.logout_prompt_open = false;
+                }
+                self.render();
+            }
+            RowAction::RunStorePrune => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.store_pruning {
+                        return;
+                    }
+                    state.store_pruning = true;
+                    state.notice = Some("Cleaning unused local store files…".to_string());
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-store-prune".to_string())
+                    .spawn(move || {
+                        let result = run_store_prune(&root);
+                        post(MainMessage::StorePruned(result));
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.store_pruning = false;
+                    state.notice =
+                        Some("Could not start background thread for store cleanup.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::VerifyConnection(connection_id) => {
+                let verify_epoch = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.verifying_connections.insert(connection_id.clone()) {
+                        return;
+                    }
+                    state.notice = None;
+                    state.profile_verify_epoch
+                };
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-verify-conn".to_string())
+                    .spawn({
+                        let connection_id = connection_id.clone();
+                        move || {
+                            let result = verify_connection(&root, &connection_id);
+                            post(MainMessage::ConnectionVerified {
+                                connection_id,
+                                verify_epoch,
+                                result,
+                            });
+                        }
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.profile_verify_epoch == verify_epoch {
+                        state.verifying_connections.remove(&connection_id);
+                    }
+                    state.notice =
+                        Some("Could not start background thread to verify connection.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::ToggleLogoutPrompt => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.logout_prompt_open = !state.logout_prompt_open;
+                    state.store_manage_open = false;
+                }
+                self.render();
+            }
+            RowAction::ConfirmLogout => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.logging_out {
+                        return;
+                    }
+                    state.logging_out = true;
+                    state.logout_prompt_open = false;
+                    state.notice = Some("Logging out…".to_string());
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-logout".to_string())
+                    .spawn(move || {
+                        let result = run_logout(&root);
+                        post(MainMessage::LogoutFinished(result));
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.logging_out = false;
+                    state.notice =
+                        Some("Could not start background thread to log out.".to_string());
+                    drop(state);
                     self.render();
                 }
             }
@@ -2921,7 +3585,7 @@ impl ViewBuilder<'_> {
                 }
             }
             ActiveTab::Profile => {
-                root.addArrangedSubview(&self.profile_placeholder_view());
+                self.append_profile_tab(&root, state);
             }
         }
         root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
@@ -2964,7 +3628,7 @@ impl ViewBuilder<'_> {
 
     fn update_arrow_button(&mut self, tooltip: &str, accessibility: &str) -> Retained<NSButton> {
         let tag = self.register(RowAction::RunSelfUpdate);
-        let button = match symbol("arrow.up", accessibility) {
+        let button = match icon_image("arrow-up", 11.0, accessibility) {
             // SAFETY: the target implements rowAction: and outlives the button.
             Some(image) => unsafe {
                 NSButton::buttonWithImage_target_action(
@@ -2998,9 +3662,9 @@ impl ViewBuilder<'_> {
     fn segmented_tabs(&mut self, active: ActiveTab) -> Retained<NSView> {
         let mtm = self.mtm;
         let entries = [
-            (ActiveTab::Sessions, "Sessions", "desktopcomputer"),
+            (ActiveTab::Sessions, "Sessions", "monitor"),
             (ActiveTab::Crons, "Crons", "clock"),
-            (ActiveTab::Profile, "Profile", "person"),
+            (ActiveTab::Profile, "Profile", "user"),
         ];
         let mut items: Vec<Retained<NSView>> = Vec::with_capacity(entries.len());
         for (tab, title, sym) in entries {
@@ -3023,8 +3687,7 @@ impl ViewBuilder<'_> {
                 NSFont::systemFontOfSize(12.0)
             };
             button.setFont(Some(&tab_font));
-            if let Some(image) = symbol(sym, title) {
-                image.setTemplate(true);
+            if let Some(image) = icon_image(sym, 13.0, title) {
                 button.setImage(Some(&image));
                 button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -3191,8 +3854,7 @@ impl ViewBuilder<'_> {
             },
             None,
         );
-        if let Some(play) = symbol("play.fill", "Run now") {
-            play.setTemplate(true);
+        if let Some(play) = icon_image("play", 10.0, "Run now") {
             run_now.setImage(Some(&play));
             run_now.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
         }
@@ -3255,7 +3917,7 @@ impl ViewBuilder<'_> {
             return Some(static_cron_badge(
                 mtm,
                 "Running…",
-                Some("arrow.triangle.2.circlepath"),
+                Some("arrows-clockwise"),
                 NSColor::systemBlueColor(),
                 NSColor::quaternaryLabelColor(),
             ));
@@ -3264,7 +3926,7 @@ impl ViewBuilder<'_> {
             return Some(static_cron_badge(
                 mtm,
                 "Paused",
-                Some("pause.fill"),
+                Some("pause"),
                 NSColor::secondaryLabelColor(),
                 NSColor::quaternaryLabelColor(),
             ));
@@ -3273,7 +3935,7 @@ impl ViewBuilder<'_> {
             return Some(static_cron_badge(
                 mtm,
                 "Project missing",
-                Some("exclamationmark.triangle.fill"),
+                Some("warning"),
                 NSColor::systemOrangeColor(),
                 NSColor::quaternaryLabelColor(),
             ));
@@ -3312,7 +3974,7 @@ impl ViewBuilder<'_> {
             return Some(static_cron_badge(
                 mtm,
                 "Stalled",
-                Some("exclamationmark.circle"),
+                Some("warning-circle"),
                 NSColor::systemOrangeColor(),
                 NSColor::quaternaryLabelColor(),
             ));
@@ -3447,16 +4109,486 @@ impl ViewBuilder<'_> {
         container
     }
 
-    fn profile_placeholder_view(&self) -> Retained<NSStackView> {
+    fn append_profile_tab(&mut self, root: &NSStackView, state: &ViewState) {
+        if let Some(error) = state.profile_error.as_deref() {
+            let text = if state.profile.is_some() {
+                format!("Couldn't refresh profile; showing the last snapshot. {error}")
+            } else {
+                format!("Couldn't load profile. {error}")
+            };
+            root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
+        }
+        let Some(snapshot) = state.profile.as_ref() else {
+            if state.profile_loading {
+                root.addArrangedSubview(&label(self.mtm, "Loading profile…", Tone::Secondary));
+            }
+            return;
+        };
+        let actions_before = self.actions.len();
+        let mut body = self.profile_body(snapshot, state);
+        let scrolls = taller_than_the_list(&body);
+        if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
+            self.actions.truncate(actions_before);
+            self.row_width = LINE_WIDTH
+                - NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                    NSControlSize::Regular,
+                    NSScrollerStyle::Legacy,
+                    self.mtm,
+                );
+            body = self.profile_body(snapshot, state);
+        }
+        root.addArrangedSubview(&self.scrolling(&body, scrolls));
+    }
+
+    fn profile_body(
+        &mut self,
+        snapshot: &ProfileSnapshot,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
         let mtm = self.mtm;
-        let stack = vertical(mtm, 6.0);
-        stack.addArrangedSubview(&label(mtm, "Profile", Tone::Strong));
-        stack.addArrangedSubview(&wrapping(
+        let width = self.row_width;
+        let body = vertical(mtm, 12.0);
+
+        // 1. Account header row
+        if snapshot.logged_in {
+            let handle = snapshot.username.as_deref().unwrap_or("account");
+            let avatar = profile_avatar_circle(mtm, avatar_initial(handle));
+
+            let name = label(mtm, handle, Tone::Title);
+            gives_way(&name, NAME_GIVES_WAY);
+            let mut line1_views: Vec<Retained<NSView>> = vec![as_view(&name)];
+            if let Some(plan) = snapshot.plan.as_deref().filter(|p| !p.is_empty()) {
+                line1_views.push(plan_badge_pill(mtm, plan));
+            }
+            let line1_refs: Vec<&NSView> = line1_views.iter().map(|v| &**v).collect();
+            let line1 = horizontal(mtm, 6.0, &line1_refs);
+
+            let identity_col = vertical(mtm, 2.0);
+            identity_col.addArrangedSubview(&line1);
+            if let Some(email) = snapshot.email_masked.as_deref() {
+                let email_lbl = label(mtm, email, Tone::Secondary);
+                gives_way(&email_lbl, ADDRESS_GIVES_WAY);
+                identity_col.addArrangedSubview(&email_lbl);
+            }
+
+            let dashboard = self.action_button(
+                "Dashboard ↗",
+                RowAction::OpenExternalUrl(PROFILE_DASHBOARD_URL),
+                None,
+            );
+            dashboard.setControlSize(NSControlSize::Small);
+            let docs =
+                self.action_button("Docs ↗", RowAction::OpenExternalUrl(PROFILE_DOCS_URL), None);
+            docs.setControlSize(NSControlSize::Small);
+            let logout = self.action_button(
+                if state.logging_out {
+                    "Logging out…"
+                } else {
+                    "Log out"
+                },
+                RowAction::ToggleLogoutPrompt,
+                None,
+            );
+            logout.setBordered(false);
+            logout.setContentTintColor(Some(&NSColor::systemRedColor()));
+            logout.setEnabled(!state.logging_out);
+            logout.setAccessibilityLabel(Some(&NSString::from_str("Log out of lpm.dev")));
+
+            body.addArrangedSubview(&fixed_width(
+                horizontal(
+                    mtm,
+                    8.0,
+                    &[
+                        &avatar,
+                        &identity_col,
+                        &spacer(mtm),
+                        &dashboard,
+                        &docs,
+                        &logout,
+                    ],
+                ),
+                width,
+            ));
+
+            if state.logout_prompt_open {
+                let prompt = vertical(mtm, 6.0);
+                prompt.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    "Log out of lpm.dev on this Mac? Local dev servers and cron jobs keep running.",
+                    Tone::Secondary,
+                    (width - 26.0).max(200.0),
+                ));
+                let confirm = self.action_button("Confirm log out", RowAction::ConfirmLogout, None);
+                confirm.setHasDestructiveAction(true);
+                confirm.setControlSize(NSControlSize::Small);
+                let cancel = self.action_button("Cancel", RowAction::ToggleLogoutPrompt, None);
+                cancel.setControlSize(NSControlSize::Small);
+                prompt.addArrangedSubview(&horizontal(
+                    mtm,
+                    8.0,
+                    &[&confirm, &cancel, &spacer(mtm)],
+                ));
+                body.addArrangedSubview(&card_box(mtm, &prompt, width));
+            }
+        } else {
+            let signed_out_text = vertical(mtm, 3.0);
+            signed_out_text.addArrangedSubview(&label(
+                mtm,
+                "Not logged in to lpm.dev",
+                Tone::Strong,
+            ));
+            signed_out_text.addArrangedSubview(&wrapping_to(
+                mtm,
+                "Run `lpm login` in your terminal to view plan usage and scopes.",
+                Tone::Secondary,
+                (width - 100.0).max(180.0),
+            ));
+            let docs =
+                self.action_button("Docs ↗", RowAction::OpenExternalUrl(PROFILE_DOCS_URL), None);
+            docs.setControlSize(NSControlSize::Small);
+            body.addArrangedSubview(&fixed_width(
+                horizontal(mtm, 8.0, &[&signed_out_text, &spacer(mtm), &docs]),
+                width,
+            ));
+        }
+
+        if let Some(err) = snapshot.error.as_deref() {
+            body.addArrangedSubview(&wrapping_to(mtm, err, Tone::Warning, width));
+        }
+
+        // 2. Info strip card: Pool access | MFA | Secure storage
+        let pool_val = match snapshot.pool_access {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "—",
+        };
+        let mfa_val = match snapshot.mfa_enabled {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "—",
+        };
+        let info_strip = profile_info_strip(
             mtm,
-            "Account, usage, local store, and connection status are coming in the next update.",
-            Tone::Secondary,
+            width,
+            pool_val,
+            mfa_val,
+            &snapshot.secure_storage,
+            snapshot.storage_degraded,
+        );
+        body.addArrangedSubview(&info_strip);
+
+        // 3. Usage 2×2 grid (when logged in)
+        if snapshot.logged_in {
+            let usage_title = label(mtm, "Usage", Tone::Secondary);
+            body.addArrangedSubview(&usage_title);
+
+            let col_w = ((width - 16.0) / 2.0).floor().max(140.0);
+            let storage_val = match (
+                snapshot.usage.storage_used_bytes,
+                snapshot.usage.storage_limit_bytes,
+            ) {
+                (Some(used), Some(limit)) => {
+                    format!(
+                        "{} / {}",
+                        format_binary_bytes(used),
+                        format_binary_bytes(limit)
+                    )
+                }
+                (Some(used), None) => format_binary_bytes(used),
+                _ => "—".to_string(),
+            };
+            let storage_ratio = match (
+                snapshot.usage.storage_used_bytes,
+                snapshot.usage.storage_limit_bytes,
+            ) {
+                (Some(used), Some(limit)) => Some(usage_ratio(used, limit)),
+                _ => None,
+            };
+
+            let cache_val = match (
+                snapshot.usage.remote_cache_used_bytes,
+                snapshot.usage.remote_cache_limit_bytes,
+            ) {
+                (Some(used), Some(limit)) => {
+                    format!(
+                        "{} / {}",
+                        format_binary_bytes(used),
+                        format_binary_bytes(limit)
+                    )
+                }
+                (Some(used), None) => format_binary_bytes(used),
+                (None, _) => snapshot
+                    .usage
+                    .remote_cache_status
+                    .clone()
+                    .unwrap_or_else(|| "—".to_string()),
+            };
+            let cache_ratio = match (
+                snapshot.usage.remote_cache_used_bytes,
+                snapshot.usage.remote_cache_limit_bytes,
+            ) {
+                (Some(used), Some(limit)) => Some(usage_ratio(used, limit)),
+                _ => None,
+            };
+
+            let active_tunnels = active_tunnel_count(state);
+            let tunnels_val = if active_tunnels == 1 {
+                "1 active".to_string()
+            } else {
+                format!("{active_tunnels} active")
+            };
+
+            let pkgs_val = match (
+                snapshot.usage.private_packages,
+                snapshot.usage.private_packages_limit,
+            ) {
+                (Some(used), Some(limit)) => format!("{used} / {limit}"),
+                (Some(used), None) => used.to_string(),
+                _ => "—".to_string(),
+            };
+
+            let row1 = fixed_width(
+                horizontal(
+                    mtm,
+                    16.0,
+                    &[
+                        &usage_metric_block(mtm, "Storage", &storage_val, storage_ratio, col_w),
+                        &usage_metric_block(mtm, "Remote cache", &cache_val, cache_ratio, col_w),
+                    ],
+                ),
+                width,
+            );
+            let row2 = fixed_width(
+                horizontal(
+                    mtm,
+                    16.0,
+                    &[
+                        &usage_metric_block(mtm, "Tunnels", &tunnels_val, None, col_w),
+                        &usage_metric_block(mtm, "Private packages", &pkgs_val, None, col_w),
+                    ],
+                ),
+                width,
+            );
+            body.addArrangedSubview(&row1);
+            body.addArrangedSubview(&row2);
+        }
+
+        // 4. Local store row + optional inline Manage review card
+        body.addArrangedSubview(&separator(mtm, width));
+        let mut store_left: Vec<Retained<NSView>> = Vec::with_capacity(3);
+        if let Some(drive) = icon_image("hard-drives", 14.0, "Local store") {
+            let iv = NSImageView::imageViewWithImage(&drive, mtm);
+            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            holds(&iv);
+            store_left.push(as_view(&iv));
+        }
+        let store_total_text = if snapshot.local_store.truncated {
+            format!(
+                "Local store ≥ {}",
+                format_decimal_bytes(snapshot.local_store.total_bytes)
+            )
+        } else {
+            format!(
+                "Local store {}",
+                format_decimal_bytes(snapshot.local_store.total_bytes)
+            )
+        };
+        let store_total = label(mtm, &store_total_text, Tone::Strong);
+        holds(&store_total);
+        store_left.push(as_view(&store_total));
+        if let Some(unused) = snapshot.local_store.unused_bytes {
+            let unused_text = if unused == 0
+                && let Some(count) = snapshot.local_store.unused_packages.filter(|&c| c > 0)
+            {
+                format!(
+                    "{count} pending cleanup {}",
+                    if count == 1 { "item" } else { "items" }
+                )
+            } else {
+                format!("{} unused", format_decimal_bytes(unused))
+            };
+            let unused_lbl = label(mtm, &unused_text, Tone::Secondary);
+            gives_way(&unused_lbl, ADDRESS_GIVES_WAY);
+            store_left.push(as_view(&unused_lbl));
+        }
+        let manage = self.action_button(
+            if state.store_pruning {
+                "Cleaning…"
+            } else {
+                "Manage…"
+            },
+            RowAction::ToggleStoreManage,
+            None,
+        );
+        manage.setControlSize(NSControlSize::Small);
+        manage.setEnabled(!state.store_pruning);
+        let left_refs: Vec<&NSView> = store_left.iter().map(|v| &**v).collect();
+        let left_stack = horizontal(mtm, 6.0, &left_refs);
+        body.addArrangedSubview(&fixed_width(
+            horizontal(mtm, 8.0, &[&left_stack, &spacer(mtm), &manage]),
+            width,
         ));
-        stack
+
+        if state.store_manage_open {
+            let card = vertical(mtm, 6.0);
+            if let Some(warning) = snapshot.local_store.registry_warning.as_deref() {
+                card.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    warning,
+                    Tone::Warning,
+                    (width - 26.0).max(200.0),
+                ));
+            }
+            let detail = match (
+                snapshot.local_store.unused_bytes,
+                snapshot.local_store.unused_packages,
+            ) {
+                (Some(0), Some(count)) if count > 0 => format!(
+                    "{count} pending cleanup {} can be swept safely.",
+                    if count == 1 { "item" } else { "items" }
+                ),
+                (Some(0), _) => "No unused entries are eligible for cleanup right now.".to_string(),
+                (Some(bytes), Some(count)) if count > 0 => format!(
+                    "{} across {} unused store entries can be freed safely.",
+                    format_decimal_bytes(bytes),
+                    count
+                ),
+                (Some(bytes), _) => format!(
+                    "{} of unused store entries can be freed safely.",
+                    format_decimal_bytes(bytes)
+                ),
+                (None, _) => {
+                    "Run `lpm cache prune --apply` to clean unreferenced store entries.".to_string()
+                }
+            };
+            card.addArrangedSubview(&wrapping_to(
+                mtm,
+                &detail,
+                Tone::Secondary,
+                (width - 26.0).max(200.0),
+            ));
+            let clean = self.action_button("Clean unused", RowAction::RunStorePrune, None);
+            clean.setControlSize(NSControlSize::Small);
+            let has_reclaimable = snapshot.local_store.unused_bytes.unwrap_or(0) > 0
+                || snapshot.local_store.unused_packages.unwrap_or(0) > 0;
+            clean.setEnabled(
+                !state.store_pruning
+                    && snapshot.local_store.registry_warning.is_none()
+                    && has_reclaimable,
+            );
+            let reveal = self.action_button(
+                "Reveal store",
+                RowAction::RevealFolder(self.target.ivars().root.store_root()),
+                None,
+            );
+            reveal.setControlSize(NSControlSize::Small);
+            let cancel = self.action_button("Cancel", RowAction::ToggleStoreManage, None);
+            cancel.setControlSize(NSControlSize::Small);
+            card.addArrangedSubview(&horizontal(
+                mtm,
+                8.0,
+                &[&clean, &reveal, &cancel, &spacer(mtm)],
+            ));
+            body.addArrangedSubview(&card_box(mtm, &card, width));
+        }
+
+        // 5. Scopes section (when any scopes exist)
+        if !snapshot.scopes.is_empty() {
+            body.addArrangedSubview(&separator(mtm, width));
+            for (idx, scope) in snapshot.scopes.iter().enumerate() {
+                let left_title = if idx == 0 {
+                    label(mtm, "Scopes", Tone::Secondary)
+                } else {
+                    label(mtm, "", Tone::Secondary)
+                };
+                let kind = label(mtm, &scope.label, Tone::Secondary);
+                gives_way(&kind, FOLDER_GIVES_WAY);
+                let pill = scope_pattern_pill(mtm, &scope.pattern, (width * 0.56).min(240.0));
+                body.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 6.0, &[&left_title, &spacer(mtm), &kind, &pill]),
+                    width,
+                ));
+            }
+        }
+
+        // 6. Connections section
+        if !snapshot.connections.is_empty() {
+            body.addArrangedSubview(&separator(mtm, width));
+            body.addArrangedSubview(&label(mtm, "Connections", Tone::Secondary));
+            for conn in &snapshot.connections {
+                body.addArrangedSubview(&self.profile_connection_row(conn, state, width));
+            }
+        }
+
+        body
+    }
+
+    fn profile_connection_row(
+        &mut self,
+        conn: &ProfileConnection,
+        state: &ViewState,
+        width: CGFloat,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let (sym_name, sym_color, status_tone) = match conn.severity {
+            ConnectionSeverity::Ok => {
+                ("check-circle", NSColor::systemGreenColor(), Tone::Secondary)
+            }
+            ConnectionSeverity::Warning => ("warning", NSColor::systemOrangeColor(), Tone::Warning),
+            ConnectionSeverity::Error => ("x-circle", NSColor::systemRedColor(), Tone::Warning),
+        };
+
+        let mut views: Vec<Retained<NSView>> = Vec::with_capacity(5);
+        if let Some(img) = icon_image(sym_name, 14.0, &conn.name) {
+            let iv = NSImageView::imageViewWithImage(&img, mtm);
+            iv.setContentTintColor(Some(&sym_color));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            holds(&iv);
+            views.push(as_view(&iv));
+        }
+        let name_lbl = label(mtm, &conn.name, Tone::Strong);
+        gives_way(&name_lbl, FOLDER_GIVES_WAY);
+        views.push(as_view(&name_lbl));
+
+        let status_lbl = label(mtm, &conn.status, status_tone);
+        if conn.severity == ConnectionSeverity::Error {
+            status_lbl.setTextColor(Some(&NSColor::systemRedColor()));
+        }
+        gives_way(&status_lbl, ADDRESS_GIVES_WAY);
+        views.push(as_view(&status_lbl));
+        views.push(spacer(mtm));
+
+        if conn.verifiable {
+            let busy = state.verifying_connections.contains(&conn.id);
+            let verify = self.action_button(
+                if busy { "Verifying…" } else { "Verify" },
+                RowAction::VerifyConnection(conn.id.clone()),
+                None,
+            );
+            verify.setControlSize(NSControlSize::Small);
+            verify.setEnabled(!busy);
+            verify.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                "Verify {} connection",
+                conn.name
+            ))));
+            views.push(as_view(&verify));
+        }
+
+        let refs: Vec<&NSView> = views.iter().map(|v| &**v).collect();
+        fixed_width(horizontal(mtm, 8.0, &refs), width)
     }
 
     fn rows(&mut self, snapshot: &Snapshot, state: &ViewState) -> Retained<NSStackView> {
@@ -3520,9 +4652,23 @@ impl ViewBuilder<'_> {
         gives_way(&name, NAME_GIVES_WAY);
         let mut first: Vec<Retained<NSView>> = vec![as_view(&name)];
         if let Some(branch) = &session.project.branch {
-            let branch = label(mtm, &format!("⎇ {}", branch.display()), Tone::Secondary);
-            gives_way(&branch, BRANCH_GIVES_WAY);
-            first.push(as_view(&branch));
+            let branch_text = label(mtm, &branch.display(), Tone::Secondary);
+            gives_way(&branch_text, BRANCH_GIVES_WAY);
+            if let Some(branch_icon) = icon_image("git-branch", 12.0, "Git branch") {
+                let iv = NSImageView::imageViewWithImage(&branch_icon, mtm);
+                iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+                iv.widthAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                iv.heightAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                holds(&iv);
+                first.push(as_view(&horizontal(mtm, 3.0, &[&iv, &branch_text])));
+            } else {
+                first.push(as_view(&branch_text));
+            }
         }
         if let Some(folder) = session.shown_folder() {
             let folder = label(mtm, &format!("({folder})"), Tone::Secondary);
@@ -3531,10 +4677,12 @@ impl ViewBuilder<'_> {
         }
         let disclosure = self.icon_button(
             if expanded {
-                "chevron.down"
+                "caret-down"
             } else {
-                "chevron.right"
+                "caret-right"
             },
+            11.0,
+            16.0,
             &format!(
                 "{} details for {}",
                 if expanded { "Hide" } else { "Show" },
@@ -3557,7 +4705,9 @@ impl ViewBuilder<'_> {
             && let (Some(id), Some(generation)) = (session.id.clone(), session.generation)
         {
             let open = self.icon_button(
-                "arrow.up.forward.square",
+                "arrow-square-out",
+                15.0,
+                22.0,
                 &format!("Open the preview of {title}"),
                 RowAction::Resolve {
                     id: id.clone(),
@@ -3566,7 +4716,9 @@ impl ViewBuilder<'_> {
                 },
             );
             let qr = self.icon_button(
-                "qrcode",
+                "qr-code",
+                15.0,
+                22.0,
                 &format!("Test {title} on phone"),
                 RowAction::OpenPhone {
                     id: id.clone(),
@@ -3575,7 +4727,9 @@ impl ViewBuilder<'_> {
                 },
             );
             let copy = self.icon_button(
-                "doc.on.doc",
+                "copy",
+                15.0,
+                22.0,
                 &format!("Copy the preview URL of {title}"),
                 RowAction::Resolve {
                     id,
@@ -3588,7 +4742,9 @@ impl ViewBuilder<'_> {
             first.push(as_view(&copy));
         }
         let reveal = self.icon_button(
-            "folder",
+            "folder-simple",
+            15.0,
+            22.0,
             &format!("Show the checkout folder of {title}"),
             RowAction::RevealFolder(session.project_dir.clone()),
         );
@@ -3599,7 +4755,7 @@ impl ViewBuilder<'_> {
             let (text, symbol_name, description, accent) = match &managed_tunnel.phase {
                 ManagedTunnelPhase::Starting => (
                     "Connecting…",
-                    "arrow.triangle.2.circlepath",
+                    "arrows-clockwise",
                     "Opening tunnel for this session".to_string(),
                     false,
                 ),
@@ -3608,7 +4764,7 @@ impl ViewBuilder<'_> {
                     if managed_tunnel.protected {
                         (
                             "Protected",
-                            "lock.fill",
+                            "lock-simple",
                             format!("Protected tunnel at {dom}. Click to show tunnel controls."),
                             true,
                         )
@@ -3623,14 +4779,13 @@ impl ViewBuilder<'_> {
                 }
                 ManagedTunnelPhase::Failed(_) => (
                     "Tunnel…",
-                    "link",
+                    "link-simple",
                     format!("Tunnel failed for {title}. Click to view details."),
                     false,
                 ),
             };
             let pill = self.pill(text, &description, RowAction::ToggleTunnelCard(sid));
-            if let Some(image) = symbol(symbol_name, text) {
-                image.setTemplate(true);
+            if let Some(image) = icon_image(symbol_name, 12.0, text) {
                 pill.setImage(Some(&image));
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -3643,7 +4798,7 @@ impl ViewBuilder<'_> {
             let (text, symbol_name, description) = match tunnel.access {
                 TunnelAccess::Protected => (
                     "Protected",
-                    "lock.fill",
+                    "lock-simple",
                     format!("Tunnel at {domain} that needs its access token"),
                 ),
                 TunnelAccess::Public => (
@@ -3653,13 +4808,12 @@ impl ViewBuilder<'_> {
                 ),
                 TunnelAccess::Unknown => (
                     "Tunnel",
-                    "network",
+                    "globe",
                     format!("Tunnel at {domain}, with access this LPM version can't describe"),
                 ),
             };
             let pill = self.pill(text, &description, RowAction::ToggleDetails(key.clone()));
-            if let Some(image) = symbol(symbol_name, text) {
-                image.setTemplate(true);
+            if let Some(image) = icon_image(symbol_name, 12.0, text) {
                 pill.setImage(Some(&image));
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -3672,8 +4826,7 @@ impl ViewBuilder<'_> {
                 &format!("Start an LPM tunnel for {title}"),
                 RowAction::ToggleTunnelPrompt { id, generation },
             );
-            if let Some(image) = symbol("link", "Tunnel") {
-                image.setTemplate(true);
+            if let Some(image) = icon_image("link-simple", 12.0, "Tunnel") {
                 pill.setImage(Some(&image));
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -3734,16 +4887,12 @@ impl ViewBuilder<'_> {
         }
 
         if expanded {
-            let details = vertical(mtm, 3.0);
-            for line in detail_lines(session, observed_at_ms) {
-                details.addArrangedSubview(&wrapping_to(
-                    mtm,
-                    &line,
-                    Tone::Secondary,
-                    self.row_width,
-                ));
-            }
-            row.addArrangedSubview(&details);
+            row.addArrangedSubview(&session_detail_card(
+                mtm,
+                session,
+                observed_at_ms,
+                self.row_width,
+            ));
         }
         row
     }
@@ -4491,12 +5640,14 @@ impl ViewBuilder<'_> {
 
     fn icon_button(
         &mut self,
-        symbol_name: &str,
+        icon_name: &str,
+        icon_size: CGFloat,
+        button_size: CGFloat,
         description: &str,
         action: RowAction,
     ) -> Retained<NSButton> {
         let tag = self.register(action);
-        let button = match symbol(symbol_name, description) {
+        let button = match icon_image(icon_name, icon_size, description) {
             // SAFETY: the target implements rowAction: and outlives the button.
             Some(image) => unsafe {
                 NSButton::buttonWithImage_target_action(
@@ -4517,6 +5668,17 @@ impl ViewBuilder<'_> {
             },
         };
         button.setBordered(false);
+        button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        button.setTranslatesAutoresizingMaskIntoConstraints(false);
+        button
+            .widthAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
+        button
+            .heightAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
         button.setTag(tag);
         button.setToolTip(Some(&NSString::from_str(description)));
         button.setAccessibilityLabel(Some(&NSString::from_str(description)));
@@ -4602,6 +5764,289 @@ fn row_badges(session: &SessionView, shows_cache: bool) -> Vec<Badge> {
     badges
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailValueStyle {
+    Primary,
+    Secondary,
+    Monospace,
+    Ready,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionDetailRow {
+    label: &'static str,
+    value: String,
+    style: DetailValueStyle,
+    tooltip: Option<String>,
+}
+
+fn session_detail_rows(session: &SessionView, observed_at_ms: u64) -> Vec<SessionDetailRow> {
+    let now = now_ms();
+    let scanned = ago(now, observed_at_ms);
+    let mut rows = Vec::with_capacity(10);
+
+    let (status_text, status_style) = match (session.state, session.readiness, session.ready_at_ms)
+    {
+        (SessionState::Ready, Some(ReadinessEvidence::ReadinessCheck), Some(at)) => (
+            format!("Ready {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, Some(ReadinessEvidence::Listener), Some(at)) => (
+            format!("Listening since {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, _, Some(at)) => (
+            format!("Ready since {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, _, None) => (
+            format!("Ready · verified {scanned}"),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::NotListening, _, _) => (
+            format!("Not listening · process running, port closed ({scanned})"),
+            DetailValueStyle::Warning,
+        ),
+        (SessionState::Unverified, _, _) => (
+            format!("Unverified · listener table unreadable ({scanned})"),
+            DetailValueStyle::Warning,
+        ),
+    };
+    rows.push(SessionDetailRow {
+        label: "Status",
+        value: status_text,
+        style: status_style,
+        tooltip: None,
+    });
+
+    let folder = crate::label::sanitize_path_label(&session.project_dir);
+    rows.push(SessionDetailRow {
+        label: "Folder",
+        value: folder.clone(),
+        style: DetailValueStyle::Monospace,
+        tooltip: Some(folder),
+    });
+
+    if session.state == SessionState::Ready
+        && let Some(preview) = session.preview.as_ref()
+        && preview.listening
+        && session.display_address() != preview.url
+    {
+        rows.push(SessionDetailRow {
+            label: "Preview",
+            value: preview.url.clone(),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if !session.proxy_hosts.is_empty() {
+        rows.push(SessionDetailRow {
+            label: "Routes",
+            value: session.proxy_hosts.join(", "),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if let Some(service) = &session.service {
+        rows.push(SessionDetailRow {
+            label: "Service",
+            value: service.clone(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(script) = &session.script {
+        rows.push(SessionDetailRow {
+            label: "Script",
+            value: script.clone(),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if let Some(environment) = &session.environment {
+        rows.push(SessionDetailRow {
+            label: "Env",
+            value: environment.clone(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(started) = session.started_at_ms {
+        rows.push(SessionDetailRow {
+            label: "Started",
+            value: ago(now, started),
+            style: DetailValueStyle::Secondary,
+            tooltip: None,
+        });
+    }
+    match session.lan {
+        Some(LanAccess::Lpm { scheme, port }) => rows.push(SessionDetailRow {
+            label: "Network",
+            value: format!("LAN via LPM ({scheme} :{port})"),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        }),
+        Some(LanAccess::Server) => rows.push(SessionDetailRow {
+            label: "Network",
+            value: "LAN (server listening on network)".to_string(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        }),
+        None => {}
+    }
+    if let Some(tunnel) = &session.tunnel {
+        let address = tunnel.domain.as_ref().map_or_else(
+            || "unreadable domain".to_string(),
+            |domain| format!("https://{domain}"),
+        );
+        let value = match tunnel.access {
+            TunnelAccess::Protected => format!("Protected · {address}"),
+            TunnelAccess::Public => format!("Public · {address}"),
+            TunnelAccess::Unknown => format!("Tunnel · {address}"),
+        };
+        rows.push(SessionDetailRow {
+            label: "Internet",
+            value,
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(cache) = &session.cache {
+        let mut text = cache.explanation();
+        if let Some(checked) = cache_checked(cache) {
+            text.push_str(&format!(" ({})", ago(now, checked)));
+        }
+        rows.push(SessionDetailRow {
+            label: "Cache",
+            value: text,
+            style: if cache.needs_attention() {
+                DetailValueStyle::Warning
+            } else {
+                DetailValueStyle::Secondary
+            },
+            tooltip: None,
+        });
+    }
+    if let Some(id) = session.short_id() {
+        rows.push(SessionDetailRow {
+            label: "Session",
+            value: format!("{id} · gen {}", session.generation.unwrap_or_default()),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    rows
+}
+
+fn session_detail_card(
+    mtm: MainThreadMarker,
+    session: &SessionView,
+    observed_at_ms: u64,
+    width: CGFloat,
+) -> Retained<NSView> {
+    const KEY_WIDTH: CGFloat = 68.0;
+    const COL_GAP: CGFloat = 10.0;
+    let inner_width = (width - 26.0).max(200.0);
+    let value_width = (inner_width - KEY_WIDTH - COL_GAP).max(120.0);
+
+    let table = vertical(mtm, 5.0);
+    let entries = session_detail_rows(session, observed_at_ms);
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 && entry.label == "Session" {
+            table.addArrangedSubview(&separator(mtm, inner_width));
+        }
+
+        let key = NSTextField::labelWithString(&NSString::from_str(entry.label), mtm);
+        key.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        key.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        key.setTranslatesAutoresizingMaskIntoConstraints(false);
+        key.widthAnchor()
+            .constraintEqualToConstant(KEY_WIDTH)
+            .setActive(true);
+        holds(&key);
+
+        let value_view: Retained<NSView> = match entry.style {
+            DetailValueStyle::Ready | DetailValueStyle::Warning => {
+                let dot = NSBox::new(mtm);
+                dot.setBoxType(NSBoxType::Custom);
+                dot.setCornerRadius(3.0);
+                dot.setBorderWidth(0.0);
+                let dot_color = if entry.style == DetailValueStyle::Ready {
+                    NSColor::systemGreenColor()
+                } else {
+                    NSColor::systemOrangeColor()
+                };
+                dot.setFillColor(&dot_color);
+                dot.setTranslatesAutoresizingMaskIntoConstraints(false);
+                dot.widthAnchor()
+                    .constraintEqualToConstant(6.0)
+                    .setActive(true);
+                dot.heightAnchor()
+                    .constraintEqualToConstant(6.0)
+                    .setActive(true);
+                holds(&dot);
+
+                let text =
+                    NSTextField::wrappingLabelWithString(&NSString::from_str(&entry.value), mtm);
+                text.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                let text_color = if entry.style == DetailValueStyle::Ready {
+                    NSColor::labelColor()
+                } else {
+                    NSColor::systemOrangeColor()
+                };
+                text.setTextColor(Some(&text_color));
+                text.setSelectable(false);
+                text.setPreferredMaxLayoutWidth((value_width - 12.0).max(100.0));
+                as_view(&horizontal(mtm, 6.0, &[&dot, &text]))
+            }
+            DetailValueStyle::Monospace => {
+                let text = NSTextField::labelWithString(&NSString::from_str(&entry.value), mtm);
+                let mono = NSFont::userFixedPitchFontOfSize(11.0)
+                    .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
+                text.setFont(Some(&mono));
+                text.setTextColor(Some(&NSColor::labelColor()));
+                text.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+                if let Some(tip) = entry.tooltip.as_deref() {
+                    text.setToolTip(Some(&NSString::from_str(tip)));
+                }
+                text.setTranslatesAutoresizingMaskIntoConstraints(false);
+                text.widthAnchor()
+                    .constraintLessThanOrEqualToConstant(value_width)
+                    .setActive(true);
+                gives_way(&text, ADDRESS_GIVES_WAY);
+                as_view(&text)
+            }
+            DetailValueStyle::Primary | DetailValueStyle::Secondary => {
+                let text =
+                    NSTextField::wrappingLabelWithString(&NSString::from_str(&entry.value), mtm);
+                text.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                let text_color = if entry.style == DetailValueStyle::Primary {
+                    NSColor::labelColor()
+                } else {
+                    NSColor::secondaryLabelColor()
+                };
+                text.setTextColor(Some(&text_color));
+                text.setSelectable(false);
+                text.setPreferredMaxLayoutWidth(value_width);
+                as_view(&text)
+            }
+        };
+
+        let key_view = as_view(&key);
+        let row =
+            NSStackView::stackViewWithViews(&NSArray::from_slice(&[&*key_view, &*value_view]), mtm);
+        row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        row.setAlignment(NSLayoutAttribute::Top);
+        row.setSpacing(COL_GAP);
+        table.addArrangedSubview(&fixed_width(row, inner_width));
+    }
+
+    card_box(mtm, &table, width)
+}
+
+#[cfg(test)]
 fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
     let now = now_ms();
     let scanned = ago(now, observed_at_ms);
@@ -4703,13 +6148,19 @@ fn tab_refresh_title(state: &ViewState) -> &'static str {
     match state.active_tab {
         ActiveTab::Sessions => refresh_title(state),
         ActiveTab::Crons => {
-            if state.crons_loading {
+            if state.crons_show_loading {
                 "Refreshing…"
             } else {
                 "Refresh"
             }
         }
-        ActiveTab::Profile => "Refresh",
+        ActiveTab::Profile => {
+            if state.profile_loading {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            }
+        }
     }
 }
 
@@ -4717,8 +6168,52 @@ fn tab_summary_text(state: &ViewState) -> String {
     match state.active_tab {
         ActiveTab::Sessions => summary_text(state),
         ActiveTab::Crons => crons_summary_text(state),
-        ActiveTab::Profile => String::new(),
+        ActiveTab::Profile => profile_summary_text(state),
     }
+}
+
+fn profile_summary_text(state: &ViewState) -> String {
+    let Some(snapshot) = state.profile.as_ref() else {
+        return if state.profile_loading {
+            "Loading…".to_string()
+        } else {
+            String::new()
+        };
+    };
+    let mut text = match (
+        snapshot.logged_in,
+        snapshot.username.as_deref(),
+        snapshot.plan.as_deref(),
+    ) {
+        (true, Some(user), Some(plan)) => format!("{user} · {plan}"),
+        (true, Some(user), None) => user.to_string(),
+        (true, None, _) => "Signed in".to_string(),
+        (false, _, _) => "Not signed in".to_string(),
+    };
+    if state.profile_loading {
+        text.push_str(" · refreshing");
+    }
+    text
+}
+
+fn active_tunnel_count(state: &ViewState) -> usize {
+    let managed = state
+        .managed_tunnels
+        .values()
+        .filter(|(_, t)| t.is_live())
+        .count();
+    let cli_tunnels = state.refresh.snapshot.as_ref().map_or(0, |snap| {
+        snap.sessions
+            .iter()
+            .filter(|s| {
+                s.tunnel.is_some()
+                    && s.id
+                        .as_ref()
+                        .is_none_or(|id| !state.managed_tunnels.contains_key(id))
+            })
+            .count()
+    });
+    managed + cli_tunnels
 }
 
 fn crons_summary_text(state: &ViewState) -> String {
@@ -4732,7 +6227,7 @@ fn crons_summary_text(state: &ViewState) -> String {
     } else {
         format!("{total} jobs · {active} active")
     };
-    if state.crons_loading || state.crons_stale {
+    if state.crons_show_loading {
         text.push_str(" · refreshing");
     }
     text
@@ -4818,11 +6313,12 @@ fn wrapping_to(
     field
 }
 
+type IconImageCache = HashMap<(String, u16), Option<Retained<NSImage>>>;
 type FaviconImageCache = HashMap<(usize, usize), Option<Retained<NSImage>>>;
 
 thread_local! {
-    static SYMBOLS: RefCell<HashMap<String, Option<Retained<NSImage>>>> =
-        RefCell::new(HashMap::new());
+    static SYMBOLS: RefCell<IconImageCache> = RefCell::new(HashMap::new());
+    static BRAND_ICON: RefCell<Option<Option<Retained<NSImage>>>> = const { RefCell::new(None) };
     static FAVICON_IMAGES: RefCell<FaviconImageCache> = RefCell::new(HashMap::new());
     static QR_IMAGE_CACHE: RefCell<Option<(String, Retained<NSImage>)>> = const { RefCell::new(None) };
 }
@@ -4855,10 +6351,10 @@ fn cached_favicon_image(bytes: &Arc<[u8]>) -> Option<Retained<NSImage>> {
     })
 }
 
-/// An SF Symbol, looked up once per name. Buttons carry their own
-/// accessibility labels, so the image's description is only a fallback.
 /// The LPM mark, an 18 pt template image the menu bar tints.
 const MENU_ICON_PDF: &[u8] = include_bytes!("../../assets/lpm-menu-icon.pdf");
+/// The official blue LPM brand icon (`#2376E3`), vector PDF.
+const BRAND_ICON_PDF: &[u8] = include_bytes!("../../assets/lpm-brand-icon.pdf");
 
 fn menu_icon() -> Option<Retained<NSImage>> {
     let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(MENU_ICON_PDF))?;
@@ -4866,16 +6362,66 @@ fn menu_icon() -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
+fn brand_icon_image() -> Option<Retained<NSImage>> {
+    BRAND_ICON.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let decoded = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(BRAND_ICON_PDF))
+            .inspect(|img| {
+                img.setTemplate(false);
+                img.setSize(NSSize::new(22.0, 22.0));
+                img.setAccessibilityDescription(Some(&NSString::from_str("LPM")));
+            });
+        *slot = Some(decoded.clone());
+        decoded
+    })
+}
+
+fn phosphor_pdf_bytes(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "arrow-square-out" => include_bytes!("../../assets/icons/arrow-square-out.pdf"),
+        "arrow-up" => include_bytes!("../../assets/icons/arrow-up.pdf"),
+        "arrows-clockwise" => include_bytes!("../../assets/icons/arrows-clockwise.pdf"),
+        "caret-down" => include_bytes!("../../assets/icons/caret-down.pdf"),
+        "caret-right" => include_bytes!("../../assets/icons/caret-right.pdf"),
+        "check-circle" => include_bytes!("../../assets/icons/check-circle.pdf"),
+        "clock" => include_bytes!("../../assets/icons/clock.pdf"),
+        "copy" => include_bytes!("../../assets/icons/copy.pdf"),
+        "folder-simple" => include_bytes!("../../assets/icons/folder-simple.pdf"),
+        "git-branch" => include_bytes!("../../assets/icons/git-branch.pdf"),
+        "globe" => include_bytes!("../../assets/icons/globe.pdf"),
+        "hard-drives" => include_bytes!("../../assets/icons/hard-drives.pdf"),
+        "link-simple" => include_bytes!("../../assets/icons/link-simple.pdf"),
+        "lock-simple" => include_bytes!("../../assets/icons/lock-simple.pdf"),
+        "monitor" => include_bytes!("../../assets/icons/monitor.pdf"),
+        "pause" => include_bytes!("../../assets/icons/pause.pdf"),
+        "play" => include_bytes!("../../assets/icons/play.pdf"),
+        "qr-code" => include_bytes!("../../assets/icons/qr-code.pdf"),
+        "user" => include_bytes!("../../assets/icons/user.pdf"),
+        "warning" => include_bytes!("../../assets/icons/warning.pdf"),
+        "warning-circle" => include_bytes!("../../assets/icons/warning-circle.pdf"),
+        "x-circle" => include_bytes!("../../assets/icons/x-circle.pdf"),
+        _ => return None,
+    })
+}
+
+/// Loads a uniform-size Phosphor vector template icon from embedded PDF assets,
+/// cached by `(name, size_half_pt)`.
+fn icon_image(name: &str, size_pt: CGFloat, description: &str) -> Option<Retained<NSImage>> {
+    let key = (name.to_owned(), (size_pt * 2.0).round() as u16);
     SYMBOLS.with(|symbols| {
         symbols
             .borrow_mut()
-            .entry(name.to_owned())
+            .entry(key)
             .or_insert_with(|| {
-                NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    &NSString::from_str(name),
-                    Some(&NSString::from_str(description)),
-                )
+                let bytes = phosphor_pdf_bytes(name)?;
+                let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))?;
+                image.setTemplate(true);
+                image.setSize(NSSize::new(size_pt, size_pt));
+                image.setAccessibilityDescription(Some(&NSString::from_str(description)));
+                Some(image)
             })
             .clone()
     })
@@ -4906,51 +6452,35 @@ fn status_bar_update_dot(mtm: MainThreadMarker, button: &NSView) -> Retained<NSV
 }
 
 fn lpm_brand_icon(mtm: MainThreadMarker) -> Retained<NSView> {
-    let outer = NSBox::new(mtm);
-    outer.setBoxType(NSBoxType::Custom);
-    outer.setCornerRadius(5.5);
-    outer.setBorderWidth(0.0);
-    outer.setFillColor(&NSColor::systemBlueColor());
-    outer.setContentViewMargins(NSSize::new(0.0, 0.0));
-    outer.setTranslatesAutoresizingMaskIntoConstraints(false);
-    outer
+    if let Some(image) = brand_icon_image() {
+        let iv = NSImageView::imageViewWithImage(&image, mtm);
+        iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+        iv.widthAnchor()
+            .constraintEqualToConstant(22.0)
+            .setActive(true);
+        iv.heightAnchor()
+            .constraintEqualToConstant(22.0)
+            .setActive(true);
+        holds(&iv);
+        return as_view(&iv);
+    }
+    let fallback = NSBox::new(mtm);
+    fallback.setBoxType(NSBoxType::Custom);
+    fallback.setCornerRadius(5.5);
+    fallback.setBorderWidth(0.0);
+    fallback.setFillColor(&NSColor::systemBlueColor());
+    fallback.setTranslatesAutoresizingMaskIntoConstraints(false);
+    fallback
         .widthAnchor()
         .constraintEqualToConstant(22.0)
         .setActive(true);
-    outer
+    fallback
         .heightAnchor()
         .constraintEqualToConstant(22.0)
         .setActive(true);
-
-    let inner = NSBox::new(mtm);
-    inner.setBoxType(NSBoxType::Custom);
-    inner.setCornerRadius(2.0);
-    inner.setBorderWidth(2.0);
-    inner.setBorderColor(&NSColor::whiteColor());
-    inner.setFillColor(&NSColor::clearColor());
-    inner.setTranslatesAutoresizingMaskIntoConstraints(false);
-
-    let content = NSView::new(mtm);
-    content.addSubview(&inner);
-    inner
-        .centerXAnchor()
-        .constraintEqualToAnchor(&content.centerXAnchor())
-        .setActive(true);
-    inner
-        .centerYAnchor()
-        .constraintEqualToAnchor(&content.centerYAnchor())
-        .setActive(true);
-    inner
-        .widthAnchor()
-        .constraintEqualToConstant(10.0)
-        .setActive(true);
-    inner
-        .heightAnchor()
-        .constraintEqualToConstant(10.0)
-        .setActive(true);
-    outer.setContentView(Some(&content));
-    holds(&outer);
-    as_view(&outer)
+    holds(&fallback);
+    as_view(&fallback)
 }
 
 fn cron_icon_tile(
@@ -5010,11 +6540,16 @@ fn cron_icon_tile(
     } else if is_global {
         tile.setFillColor(&NSColor::quaternaryLabelColor());
         let tile_content = NSView::new(mtm);
-        if let Some(sym) = symbol("clock", "Global cron") {
-            sym.setTemplate(true);
+        if let Some(sym) = icon_image("clock", 15.0, "Global cron") {
             let iv = NSImageView::imageViewWithImage(&sym, mtm);
             iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
             iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
             tile_content.addSubview(&iv);
             iv.centerXAnchor()
                 .constraintEqualToAnchor(&tile_content.centerXAnchor())
@@ -5061,9 +6596,8 @@ fn static_cron_badge(
     holds(&field);
 
     let inner = if let Some(sym_name) = symbol_name
-        && let Some(sym) = symbol(sym_name, text)
+        && let Some(sym) = icon_image(sym_name, 11.0, text)
     {
-        sym.setTemplate(true);
         let iv = NSImageView::imageViewWithImage(&sym, mtm);
         iv.setContentTintColor(Some(&fg));
         iv.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -5094,6 +6628,245 @@ fn static_cron_badge(
         .setActive(true);
     pill.heightAnchor()
         .constraintEqualToConstant((inner_size.height + 4.0).ceil())
+        .setActive(true);
+    holds(&pill);
+    as_view(&pill)
+}
+
+fn profile_avatar_circle(mtm: MainThreadMarker, initial: char) -> Retained<NSView> {
+    let circle = NSBox::new(mtm);
+    circle.setBoxType(NSBoxType::Custom);
+    circle.setCornerRadius(18.0);
+    circle.setBorderWidth(0.0);
+    circle.setFillColor(&NSColor::systemBlueColor().colorWithAlphaComponent(0.14));
+    circle.setContentViewMargins(NSSize::new(0.0, 0.0));
+    circle.setTranslatesAutoresizingMaskIntoConstraints(false);
+    circle
+        .widthAnchor()
+        .constraintEqualToConstant(36.0)
+        .setActive(true);
+    circle
+        .heightAnchor()
+        .constraintEqualToConstant(36.0)
+        .setActive(true);
+
+    let letter = NSTextField::labelWithString(&NSString::from_str(&initial.to_string()), mtm);
+    letter.setFont(Some(&NSFont::boldSystemFontOfSize(15.0)));
+    letter.setTextColor(Some(&NSColor::systemBlueColor()));
+    letter.setAlignment(NSTextAlignment::Center);
+    letter.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let content = NSView::new(mtm);
+    content.addSubview(&letter);
+    letter
+        .centerXAnchor()
+        .constraintEqualToAnchor(&content.centerXAnchor())
+        .setActive(true);
+    letter
+        .centerYAnchor()
+        .constraintEqualToAnchor(&content.centerYAnchor())
+        .setActive(true);
+    circle.setContentView(Some(&content));
+    holds(&circle);
+    as_view(&circle)
+}
+
+fn plan_badge_pill(mtm: MainThreadMarker, plan: &str) -> Retained<NSView> {
+    let field = NSTextField::labelWithString(&NSString::from_str(plan), mtm);
+    field.setFont(Some(&NSFont::boldSystemFontOfSize(11.0)));
+    field.setTextColor(Some(&NSColor::windowBackgroundColor()));
+    holds(&field);
+    let size = field.fittingSize();
+
+    let pill = NSBox::new(mtm);
+    pill.setBoxType(NSBoxType::Custom);
+    pill.setCornerRadius(4.0);
+    pill.setBorderWidth(0.0);
+    pill.setFillColor(&NSColor::labelColor());
+    pill.setContentViewMargins(NSSize::new(6.0, 1.5));
+    pill.setContentView(Some(&field));
+    pill.setTranslatesAutoresizingMaskIntoConstraints(false);
+    pill.widthAnchor()
+        .constraintEqualToConstant((size.width + 12.0).ceil())
+        .setActive(true);
+    pill.heightAnchor()
+        .constraintEqualToConstant((size.height + 3.0).ceil())
+        .setActive(true);
+    holds(&pill);
+    as_view(&pill)
+}
+
+fn profile_info_strip(
+    mtm: MainThreadMarker,
+    width: CGFloat,
+    pool: &str,
+    mfa: &str,
+    storage: &str,
+    storage_degraded: bool,
+) -> Retained<NSView> {
+    let inner_w = (width - 24.0).max(200.0);
+    let col_w = (inner_w / 3.0).floor();
+    let make_col = |caption: &str, value: &str, warning: bool| -> Retained<NSStackView> {
+        let col = vertical(mtm, 2.0);
+        let cap = NSTextField::labelWithString(&NSString::from_str(caption), mtm);
+        cap.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        cap.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let val = NSTextField::labelWithString(&NSString::from_str(value), mtm);
+        val.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
+        let val_color = if warning {
+            NSColor::systemOrangeColor()
+        } else {
+            NSColor::labelColor()
+        };
+        val.setTextColor(Some(&val_color));
+        val.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        col.addArrangedSubview(&cap);
+        col.addArrangedSubview(&val);
+        col.setTranslatesAutoresizingMaskIntoConstraints(false);
+        col.widthAnchor()
+            .constraintEqualToConstant(col_w)
+            .setActive(true);
+        col
+    };
+    let c1 = make_col("Pool access", pool, false);
+    let c2 = make_col("MFA", mfa, false);
+    let c3 = make_col("Secure storage", storage, storage_degraded);
+    let row = horizontal(mtm, 0.0, &[&c1, &c2, &c3]);
+    row.layoutSubtreeIfNeeded();
+    let row_h = row.fittingSize().height;
+
+    let strip = NSBox::new(mtm);
+    strip.setBoxType(NSBoxType::Custom);
+    strip.setCornerRadius(8.0);
+    strip.setBorderWidth(0.0);
+    strip.setFillColor(&NSColor::quaternaryLabelColor());
+    strip.setContentViewMargins(NSSize::new(12.0, 8.0));
+    strip.setContentView(Some(&row));
+    strip.setTranslatesAutoresizingMaskIntoConstraints(false);
+    strip
+        .widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    strip
+        .heightAnchor()
+        .constraintEqualToConstant((row_h + 16.0).ceil())
+        .setActive(true);
+    as_view(&strip)
+}
+
+fn usage_metric_block(
+    mtm: MainThreadMarker,
+    title: &str,
+    value: &str,
+    ratio: Option<f64>,
+    width: CGFloat,
+) -> Retained<NSStackView> {
+    let stack = vertical(mtm, 4.0);
+    let name = NSTextField::labelWithString(&NSString::from_str(title), mtm);
+    name.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
+    name.setTextColor(Some(&NSColor::labelColor()));
+    holds(&name);
+    let val = NSTextField::labelWithString(&NSString::from_str(value), mtm);
+    val.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    val.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    val.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    gives_way(&val, VERSION_GIVES_WAY);
+
+    stack.addArrangedSubview(&fixed_width(
+        horizontal(mtm, 4.0, &[&name, &spacer(mtm), &val]),
+        width,
+    ));
+
+    if let Some(ratio) = ratio {
+        let track = NSBox::new(mtm);
+        track.setBoxType(NSBoxType::Custom);
+        track.setCornerRadius(2.5);
+        track.setBorderWidth(0.0);
+        track.setFillColor(&NSColor::quaternaryLabelColor());
+        track.setContentViewMargins(NSSize::new(0.0, 0.0));
+        track.setTranslatesAutoresizingMaskIntoConstraints(false);
+        track
+            .widthAnchor()
+            .constraintEqualToConstant(width)
+            .setActive(true);
+        track
+            .heightAnchor()
+            .constraintEqualToConstant(5.0)
+            .setActive(true);
+
+        let fill_w = if ratio > 0.0 {
+            (width * ratio).clamp(6.0, width)
+        } else {
+            0.0
+        };
+        if fill_w > 0.0 {
+            let fill = NSBox::new(mtm);
+            fill.setBoxType(NSBoxType::Custom);
+            fill.setCornerRadius(2.5);
+            fill.setBorderWidth(0.0);
+            let fill_color = if ratio >= 0.95 {
+                NSColor::systemRedColor()
+            } else if ratio >= 0.8 {
+                NSColor::systemOrangeColor()
+            } else {
+                NSColor::systemBlueColor()
+            };
+            fill.setFillColor(&fill_color);
+            fill.setTranslatesAutoresizingMaskIntoConstraints(false);
+            let host = NSView::new(mtm);
+            host.addSubview(&fill);
+            fill.leadingAnchor()
+                .constraintEqualToAnchor(&host.leadingAnchor())
+                .setActive(true);
+            fill.topAnchor()
+                .constraintEqualToAnchor(&host.topAnchor())
+                .setActive(true);
+            fill.bottomAnchor()
+                .constraintEqualToAnchor(&host.bottomAnchor())
+                .setActive(true);
+            fill.widthAnchor()
+                .constraintEqualToConstant(fill_w)
+                .setActive(true);
+            track.setContentView(Some(&host));
+        }
+        stack.addArrangedSubview(&track);
+    }
+
+    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    stack
+        .widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    stack
+}
+
+fn scope_pattern_pill(
+    mtm: MainThreadMarker,
+    pattern: &str,
+    max_width: CGFloat,
+) -> Retained<NSView> {
+    let field = NSTextField::labelWithString(&NSString::from_str(pattern), mtm);
+    let mono =
+        NSFont::userFixedPitchFontOfSize(11.0).unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
+    field.setFont(Some(&mono));
+    field.setTextColor(Some(&NSColor::labelColor()));
+    field.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+    field.setToolTip(Some(&NSString::from_str(pattern)));
+    let size = field.fittingSize();
+    let pill_w = (size.width + 14.0).ceil().min(max_width.max(60.0));
+
+    let pill = NSBox::new(mtm);
+    pill.setBoxType(NSBoxType::Custom);
+    pill.setCornerRadius(5.0);
+    pill.setBorderWidth(0.0);
+    pill.setFillColor(&NSColor::quaternaryLabelColor());
+    pill.setContentViewMargins(NSSize::new(7.0, 2.0));
+    pill.setContentView(Some(&field));
+    pill.setTranslatesAutoresizingMaskIntoConstraints(false);
+    pill.widthAnchor()
+        .constraintEqualToConstant(pill_w)
+        .setActive(true);
+    pill.heightAnchor()
+        .constraintEqualToConstant((size.height + 4.0).ceil())
         .setActive(true);
     holds(&pill);
     as_view(&pill)
@@ -6277,5 +8050,340 @@ mod tests {
             ..ViewState::default()
         };
         assert_eq!(tab_summary_text(&state), "2 jobs · 1 active");
+    }
+
+    fn sample_profile_snapshot(
+        logged_in: bool,
+        username: Option<&str>,
+        generation: &str,
+        observed_at_utc: i64,
+    ) -> ProfileSnapshot {
+        ProfileSnapshot {
+            schema_version: crate::profile::PROFILE_SCHEMA_VERSION,
+            logged_in,
+            username: username.map(str::to_string),
+            email_masked: username.map(|u| format!("{u}@lpm.dev")),
+            plan: logged_in.then(|| "Pro".to_string()),
+            pool_access: Some(false),
+            mfa_enabled: Some(false),
+            secure_storage: "Keychain".to_string(),
+            storage_degraded: false,
+            account_generation: generation.to_string(),
+            usage: Default::default(),
+            local_store: Default::default(),
+            scopes: Vec::new(),
+            connections: Vec::new(),
+            observed_at_utc,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn logout_during_inflight_profile_fetch_coalesces_followup_and_bumps_epochs() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            ..ViewState::default()
+        };
+        state.verifying_connections.insert("lpm.dev".to_string());
+
+        let initial = state.begin_profile_refresh(false, 1000);
+        assert_eq!(
+            initial,
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: false,
+                fresh_in_memory: None,
+            }
+        );
+        assert_eq!(state.profile_in_flight_request_id, Some(1));
+        assert!(state.profile_loading);
+
+        let verify_epoch_before = state.profile_verify_epoch;
+        let refresh_now = state.apply_logout_finished(LogoutOutcome {
+            ok: true,
+            local_cleared: true,
+            should_refresh: true,
+            message: "Logged out of lpm.dev.".to_string(),
+        });
+        assert!(refresh_now);
+        assert!(state.verifying_connections.is_empty());
+        assert_ne!(state.profile_verify_epoch, verify_epoch_before);
+        assert_eq!(state.profile_request_id, 2);
+
+        // Starting forced refresh while superseded request 1 is still in flight
+        // coalesces into a single queued retry instead of spawning concurrently.
+        assert_eq!(
+            state.begin_profile_refresh(true, 1005),
+            ProfileRefreshPlan::Skip
+        );
+        assert!(state.profile_loading);
+        assert!(state.profile_pending_force);
+
+        // Stale reply from request 1 is discarded and triggers the queued retry.
+        let stale_outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1001)),
+            true,
+        );
+        assert!(!stale_outcome.should_render);
+        assert!(stale_outcome.retry_force);
+        assert_eq!(state.profile_in_flight_request_id, None);
+        assert!(state.profile.is_none());
+
+        // Follow-up forced refresh now spawns cleanly.
+        assert_eq!(
+            state.begin_profile_refresh(true, 1006),
+            ProfileRefreshPlan::Spawn {
+                request_id: 3,
+                force: true,
+                fresh_in_memory: None,
+            }
+        );
+    }
+
+    #[test]
+    fn repeated_forced_profile_refreshes_do_not_discard_inflight_forced_fetch() {
+        let mut state = ViewState::default();
+        assert_eq!(
+            state.begin_profile_refresh(true, 1000),
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: true,
+                fresh_in_memory: None,
+            }
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                state.begin_profile_refresh(true, 1001),
+                ProfileRefreshPlan::Skip
+            );
+        }
+        assert_eq!(state.profile_in_flight_request_id, Some(1));
+        assert!(!state.profile_pending_force);
+
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1001)),
+            true,
+        );
+        assert!(!outcome.retry_force);
+        assert!(state.profile.is_some());
+    }
+
+    #[test]
+    fn reopening_profile_while_superseded_fetch_is_in_flight_queues_followup() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Sessions,
+            phase: PopoverPhase::Closed,
+            profile: Some(sample_profile_snapshot(true, Some("neo"), "gen-1", 1000)),
+            profile_was_disk_cached: true,
+            ..ViewState::default()
+        };
+        assert!(matches!(
+            state.begin_profile_refresh(false, 1010),
+            ProfileRefreshPlan::Spawn { request_id: 1, .. }
+        ));
+
+        // Prune finishes while closed -> invalidates request 1 without queuing yet.
+        assert!(!state.apply_store_pruned(Ok(StorePruneResult {
+            bytes_freed: 1024,
+            message: "Cleaned local store (1 KB freed).".to_string(),
+        })));
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+
+        // User reopens Profile before request 1 finishes (non-forced refresh).
+        state.active_tab = ActiveTab::Profile;
+        state.phase = PopoverPhase::Shown;
+        assert_eq!(
+            state.begin_profile_refresh(false, 1011),
+            ProfileRefreshPlan::Skip
+        );
+        assert!(state.profile_pending_force);
+        assert!(state.profile_loading);
+
+        // When stale request 1 finishes, it is discarded AND triggers the queued refresh.
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1011)),
+            true,
+        );
+        assert!(!outcome.should_render);
+        assert!(outcome.retry_force);
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+    }
+
+    #[test]
+    fn account_switch_and_external_invalidation_bump_verify_epoch_and_clear_stale_identity() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            profile: Some(sample_profile_snapshot(true, Some("alice"), "gen-a", 1000)),
+            profile_was_disk_cached: true,
+            profile_error: Some("transient error".to_string()),
+            ..ViewState::default()
+        };
+        state.verifying_connections.insert("lpm.dev".to_string());
+        let epoch_before = state.profile_verify_epoch;
+
+        assert_eq!(
+            state.begin_profile_refresh(false, 1010),
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: false,
+                fresh_in_memory: Some(FreshInMemoryProfile {
+                    generation: "gen-a".to_string(),
+                    observed_at_utc: 1000,
+                    had_disk_cache: true,
+                }),
+            }
+        );
+        // Non-forced refresh on fresh in-memory profile does not flash loading state.
+        assert!(!state.profile_loading);
+
+        // External generation change clears Alice immediately before subprocess finishes.
+        assert!(state.apply_profile_account_invalidated(1));
+        assert!(state.profile.is_none());
+        assert!(state.profile_loading);
+        assert!(state.verifying_connections.is_empty());
+        assert_ne!(state.profile_verify_epoch, epoch_before);
+
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("bob"), "gen-b", 1010)),
+            true,
+        );
+        assert!(outcome.should_render);
+        assert!(state.profile_error.is_none());
+        assert_eq!(
+            state.profile.as_ref().and_then(|p| p.username.as_deref()),
+            Some("bob")
+        );
+    }
+
+    #[test]
+    fn cache_hint_does_not_overwrite_existing_in_memory_snapshot() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            profile: Some(sample_profile_snapshot(true, Some("neo"), "gen-1", 1050)),
+            ..ViewState::default()
+        };
+        assert!(matches!(
+            state.begin_profile_refresh(false, 1200),
+            ProfileRefreshPlan::Spawn { request_id: 1, .. }
+        ));
+        assert!(
+            !state.apply_profile_cache_hint(
+                1,
+                sample_profile_snapshot(true, Some("neo"), "gen-1", 900),
+            )
+        );
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 1050);
+    }
+
+    #[test]
+    fn logout_timeout_expires_cached_profile_and_requests_refresh() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            profile: Some(sample_profile_snapshot(true, Some("neo"), "gen-1", 1000)),
+            ..ViewState::default()
+        };
+        let refresh_now = state.apply_logout_finished(LogoutOutcome {
+            ok: false,
+            local_cleared: false,
+            should_refresh: true,
+            message: "Timed out logging out.".to_string(),
+        });
+        assert!(refresh_now);
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+    }
+
+    #[test]
+    fn silent_cron_refresh_does_not_flash_refreshing_footer_copy() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Crons,
+            crons_loading: true,
+            crons_show_loading: false,
+            crons_stale: true,
+            crons: Some(CronTabSnapshot {
+                jobs: vec![CronJobItem {
+                    id: "j1".to_string(),
+                    name: "sync".to_string(),
+                    project_label: "Storefront".to_string(),
+                    project_dir: None,
+                    schedule_description: "Every 15 minutes".to_string(),
+                    enabled: true,
+                    state: JobHealthState::Active,
+                    is_running: false,
+                    next_fire_utc: Some(2000),
+                    last_run: None,
+                }],
+                dispatcher_stalled: false,
+                observed_at_utc: 1000,
+            }),
+            ..ViewState::default()
+        };
+        assert_eq!(tab_refresh_title(&state), "Refresh");
+        assert_eq!(tab_summary_text(&state), "1 job · 1 active");
+
+        state.crons_show_loading = true;
+        assert_eq!(tab_refresh_title(&state), "Refreshing…");
+        assert_eq!(tab_summary_text(&state), "1 job · 1 active · refreshing");
+    }
+
+    #[test]
+    fn session_detail_rows_and_embedded_vector_icons_are_well_formed() {
+        let mut session = plain_row(SessionState::Ready);
+        session.script = Some("dev".to_string());
+        session.lan = Some(LanAccess::Lpm {
+            scheme: lpm_common::LocalScheme::Http,
+            port: 4103,
+        });
+        let rows = session_detail_rows(&session, 0);
+        assert_eq!(rows[0].label, "Status");
+        assert_eq!(rows[0].style, DetailValueStyle::Ready);
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Folder" && r.style == DetailValueStyle::Monospace)
+        );
+        assert!(rows.iter().any(|r| r.label == "Script" && r.value == "dev"));
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Network" && r.value.contains("4103"))
+        );
+
+        assert!(BRAND_ICON_PDF.starts_with(b"%PDF-1.4"));
+        for name in [
+            "arrow-square-out",
+            "arrow-up",
+            "arrows-clockwise",
+            "caret-down",
+            "caret-right",
+            "check-circle",
+            "clock",
+            "copy",
+            "folder-simple",
+            "git-branch",
+            "globe",
+            "hard-drives",
+            "link-simple",
+            "lock-simple",
+            "monitor",
+            "pause",
+            "play",
+            "qr-code",
+            "user",
+            "warning",
+            "warning-circle",
+            "x-circle",
+        ] {
+            let pdf = phosphor_pdf_bytes(name).unwrap_or_else(|| panic!("missing icon {name}"));
+            assert!(
+                pdf.starts_with(b"%PDF-1.4"),
+                "invalid PDF header for {name}"
+            );
+        }
     }
 }

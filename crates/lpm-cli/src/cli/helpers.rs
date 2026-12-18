@@ -493,6 +493,7 @@ pub(super) fn command_needs_global_state(cmd: &Commands) -> bool {
         {
             true
         }
+        Commands::InternalProfileSnapshot(args) if args.prune_store => true,
         // Any `cache clean` invocation, regardless of subcategory.
         // Bare `cache clean` cleans metadata + tasks + dlx + mcp, so the dlx
         // dir is always in scope; the per-subcategory form trivially is
@@ -859,6 +860,7 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
         Commands::Doctor(_)
         | Commands::Sessions(_)
         | Commands::InternalSessionTunnel(_)
+        | Commands::InternalProfileSnapshot(_)
         | Commands::Cron(_)
         | Commands::InternalCronTick(_)
         | Commands::InternalCronRun(_) => false,
@@ -1409,6 +1411,15 @@ mod tests {
         ])));
         assert!(command_needs_global_state(&parse(&[
             "lpm", "cache", "prune", "--apply"
+        ])));
+        assert!(!command_needs_global_state(&parse(&[
+            "lpm",
+            "internal-profile-snapshot"
+        ])));
+        assert!(command_needs_global_state(&parse(&[
+            "lpm",
+            "internal-profile-snapshot",
+            "--prune-store"
         ])));
     }
 

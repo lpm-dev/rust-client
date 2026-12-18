@@ -555,9 +555,22 @@ pub fn toggle_cron_enabled(root: &LpmRoot, job_id: &str, enable: bool) -> Result
 /// concurrently. On timeout, kills the entire process group and bounds the
 /// pipe-reader wait so a leaked descendant FD can never hang the caller.
 pub(crate) fn run_with_timeout_and_capped_output(
+    command: Command,
+    timeout: Duration,
+    action_label: &str,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    run_with_timeout_and_custom_cap(command, timeout, action_label, MAX_CLI_PIPE_BYTES)
+}
+
+/// Runs `command` in its own process group with piped stdout/stderr drained
+/// concurrently up to `cap` bytes per stream. On timeout, gives the process
+/// group a brief `SIGTERM` grace window before `SIGKILL` and bounds the
+/// pipe-reader wait so a leaked descendant FD can never hang the caller.
+pub(crate) fn run_with_timeout_and_custom_cap(
     mut command: Command,
     timeout: Duration,
     action_label: &str,
+    cap: u64,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     #[cfg(unix)]
     {
@@ -574,10 +587,10 @@ pub(crate) fn run_with_timeout_and_capped_output(
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = stdout_tx.send(drain_capped(stdout_pipe, MAX_CLI_PIPE_BYTES));
+        let _ = stdout_tx.send(drain_capped(stdout_pipe, cap));
     });
     std::thread::spawn(move || {
-        let _ = stderr_tx.send(drain_capped(stderr_pipe, MAX_CLI_PIPE_BYTES));
+        let _ = stderr_tx.send(drain_capped(stderr_pipe, cap));
     });
 
     let deadline = Instant::now() + timeout;
@@ -585,8 +598,7 @@ pub(crate) fn run_with_timeout_and_capped_output(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                kill_process_group_or_child(&mut child, child_pid);
-                let _ = child.wait();
+                terminate_then_kill_process_group(&mut child, child_pid);
                 let _ = stdout_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
                 let _ = stderr_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
                 return Err(format!("Timed out {action_label}."));
@@ -623,6 +635,43 @@ pub(crate) fn run_with_timeout_and_capped_output(
         }
     };
     Ok((status, stdout_bytes, stderr_bytes))
+}
+
+fn terminate_then_kill_process_group(child: &mut std::process::Child, child_pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child_pid)
+        && pgid > 1
+    {
+        // SAFETY: `child` was spawned with `process_group(0)`.
+        unsafe {
+            libc::kill(-pgid, libc::SIGTERM);
+        }
+        let grace = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < grace {
+            // Observe exit with `WNOWAIT` so the leader stays unreaped and its
+            // PGID cannot be recycled before the final group `SIGKILL`.
+            // SAFETY: Zeroed `siginfo_t` is valid output storage for `waitid`.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `child` is our owned child process and `WNOWAIT` leaves it unreaped.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child_pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            // SAFETY: `waitid` returned 0, so `info` holds populated signal metadata.
+            if rc == 0 && unsafe { info.si_pid() } == pgid {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    // Always follow up with `SIGKILL` to the entire process group so descendants
+    // that trap or ignore `SIGTERM` cannot survive after the leader exits.
+    kill_process_group_or_child(child, child_pid);
+    let _ = child.wait();
 }
 
 #[cfg_attr(not(unix), expect(unused_variables))]
@@ -968,6 +1017,67 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "timeout must not block waiting on grandchild holding stdout"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_descendant_that_ignores_sigterm_after_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "(trap '' TERM; exec sleep 10) & echo $! > '{}'; trap 'exit 0' TERM; wait",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let err = run_with_timeout_and_capped_output(
+            cmd,
+            Duration::from_millis(400),
+            "test term-ignoring descendant",
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Timed out"));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must kill term-ignoring descendant holding stdout"
+        );
+
+        let child_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Give the OS a brief moment to complete SIGKILL teardown; treat Linux
+        // unreaped zombies (`Z`) as terminated too.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            // SAFETY: signal 0 only probes process existence.
+            let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            #[cfg(target_os = "linux")]
+            let is_zombie = std::fs::read_to_string(format!("/proc/{child_pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .map(|(_, rest)| rest.starts_with('Z'))
+                })
+                .unwrap_or(false);
+            #[cfg(not(target_os = "linux"))]
+            let is_zombie = false;
+            if !alive || is_zombie {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "descendant PID {child_pid} survived process-group SIGKILL"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[cfg(unix)]

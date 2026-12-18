@@ -805,14 +805,19 @@ async fn async_main(cli: Cli) -> Result<()> {
     // suppression scoped to this invocation only; the next command still
     // sees the banner.
     let is_self_update_command = matches!(command, Commands::SelfUpdate(_));
-    let is_internal_session_tunnel = matches!(command, Commands::InternalSessionTunnel(_));
+    let is_internal_session_tunnel = matches!(
+        command,
+        Commands::InternalSessionTunnel(_) | Commands::InternalProfileSnapshot(_)
+    );
     let allow_background_update = command_allows_background_update(&command);
     let suppress_banner =
         should_suppress_update_banner(is_self_update_command) || is_internal_session_tunnel;
     let needs_update_check = (!cli.json && !suppress_banner) || allow_background_update;
     let update_check = (!matches!(
         command,
-        Commands::InternalUpdateCheck | Commands::InternalSessionTunnel(_)
+        Commands::InternalUpdateCheck
+            | Commands::InternalSessionTunnel(_)
+            | Commands::InternalProfileSnapshot(_)
     ) && needs_update_check)
         .then(update_check::PendingUpdateCheck::start);
 
@@ -3995,6 +4000,15 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 Err(lpm_common::LpmError::ExitCode(code))
             }
+        }
+        Commands::InternalProfileSnapshot(args) => {
+            commands::profile_snapshot::run(
+                &client,
+                args.verify.as_deref(),
+                args.skip_store,
+                args.prune_store,
+            )
+            .await
         }
         Commands::InternalTsTransform(_)
         | Commands::InternalNestedPm(_)
