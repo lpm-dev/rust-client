@@ -1,0 +1,469 @@
+#![cfg(debug_assertions)]
+
+//! Workflow tests for `lpm env inspect <KEY>` provenance, `lpm run` parity,
+//! visibility / oracle boundaries, and `--json` contract snapshots.
+
+mod support;
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use lpm_vault::{BrokeredKeyEntry, BrokeredMirror, ProtectionRecord};
+use serde_json::Value;
+use support::{TempProject, lpm};
+
+static VAULT_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_project_vault_env<T>(project: &TempProject, f: impl FnOnce() -> T) -> T {
+    let _guard = VAULT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev_home = std::env::var_os("HOME");
+    let prev_lpm_home = std::env::var_os("LPM_HOME");
+    let prev_force = std::env::var_os("LPM_FORCE_FILE_VAULT");
+    // SAFETY: Serialized by `VAULT_ENV_LOCK` for in-process `lpm_vault` setup calls.
+    unsafe {
+        std::env::set_var("HOME", project.home());
+        std::env::set_var("LPM_HOME", project.home().join(".lpm"));
+        std::env::set_var("LPM_FORCE_FILE_VAULT", "1");
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    unsafe {
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_lpm_home {
+            Some(v) => std::env::set_var("LPM_HOME", v),
+            None => std::env::remove_var("LPM_HOME"),
+        }
+        match prev_force {
+            Some(v) => std::env::set_var("LPM_FORCE_FILE_VAULT", v),
+            None => std::env::remove_var("LPM_FORCE_FILE_VAULT"),
+        }
+    }
+    match result {
+        Ok(val) => val,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn parse_json(output: &std::process::Output, context: &str) -> Value {
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!("{context} failed:\nstdout: {stdout}\nstderr: {stderr}");
+    }
+    support::assertions::parse_json_output(&output.stdout)
+}
+
+fn run_echo_key(project: &TempProject, extra_args: &[&str], env_override: Option<(&str, &str)>) -> String {
+    let mut cmd = lpm(project);
+    cmd.args(["run", "print-val"]);
+    cmd.args(extra_args);
+    cmd.env_remove("DB_POOL_SIZE");
+    if let Some((k, v)) = env_override {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("lpm run print-val");
+    assert!(
+        out.status.success(),
+        "lpm run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("VAL="))
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[test]
+fn env_inspect_winner_shifts_across_layers_and_matches_lpm_run() {
+    let project = TempProject::empty(r#"{"name":"inspect-test","version":"1.0.0"}"#);
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "inspect-layers",
+            "version": "1.0.0",
+            "scripts": {
+                "print-val": "node -e \"console.log('VAL=' + (process.env.DB_POOL_SIZE ?? '<unset>'))\""
+            }
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "env": { "staging": "staging" },
+            "envSchema": {
+                "vars": {
+                    "DB_POOL_SIZE": {
+                        "format": "integer",
+                        "min": 1,
+                        "description": "Database pool max connections"
+                    }
+                }
+            }
+        }"#,
+    );
+
+    // 1. Seed `default` only -> inspecting `--env staging` falls back to `default`.
+    let set_default = lpm(&project)
+        .args(["env", "set", "DB_POOL_SIZE=4"])
+        .output()
+        .expect("set default");
+    assert!(set_default.status.success());
+
+    let fallback_out = lpm(&project)
+        .env_remove("DB_POOL_SIZE")
+        .args(["env", "inspect", "DB_POOL_SIZE", "--env=staging", "--json"])
+        .output()
+        .expect("inspect fallback");
+    let fallback_json = parse_json(&fallback_out, "inspect fallback");
+    assert_eq!(fallback_json["winningSource"], "vault_default_fallback");
+    assert_eq!(fallback_json["winningEnv"], "default");
+    assert_eq!(fallback_json["canonicalEnv"], "staging");
+    assert_eq!(fallback_json["value"], "4");
+    assert!(fallback_json["fallbackExplanation"].as_str().is_some());
+    assert_eq!(run_echo_key(&project, &["--env=staging"], None), "4");
+
+    // 2. Set `staging` value -> winner shifts to `vault_env`.
+    let set_staging = lpm(&project)
+        .args(["env", "set", "--env=staging", "DB_POOL_SIZE=8"])
+        .output()
+        .expect("set staging");
+    assert!(set_staging.status.success());
+
+    let vault_env_out = lpm(&project)
+        .env_remove("DB_POOL_SIZE")
+        .args(["env", "inspect", "DB_POOL_SIZE", "--env=staging", "--json"])
+        .output()
+        .expect("inspect vault_env");
+    let vault_env_json = parse_json(&vault_env_out, "inspect vault_env");
+    assert_eq!(vault_env_json["winningSource"], "vault_env");
+    assert_eq!(vault_env_json["winningEnv"], "staging");
+    assert_eq!(vault_env_json["value"], "8");
+    assert!(vault_env_json["fallbackExplanation"].is_null());
+    assert_eq!(run_echo_key(&project, &["--env=staging"], None), "8");
+
+    // 3. Personal override set -> winner shifts to `personal_override_set`.
+    let override_set = lpm(&project)
+        .args(["env", "override", "set", "--env=staging", "DB_POOL_SIZE=12"])
+        .output()
+        .expect("override set");
+    assert!(override_set.status.success());
+
+    let ov_set_out = lpm(&project)
+        .env_remove("DB_POOL_SIZE")
+        .args(["env", "inspect", "DB_POOL_SIZE", "--env=staging", "--json"])
+        .output()
+        .expect("inspect override set");
+    let ov_set_json = parse_json(&ov_set_out, "inspect override set");
+    assert_eq!(ov_set_json["winningSource"], "personal_override_set");
+    assert_eq!(ov_set_json["value"], "12");
+    assert_eq!(run_echo_key(&project, &["--env=staging"], None), "12");
+
+    // 4. Personal override unset -> drops Vault value cleanly when parent shell has no var.
+    let override_unset = lpm(&project)
+        .args(["env", "override", "unset", "--env=staging", "DB_POOL_SIZE"])
+        .output()
+        .expect("override unset");
+    assert!(override_unset.status.success());
+
+    let ov_unset_out = lpm(&project)
+        .env_remove("DB_POOL_SIZE")
+        .args(["env", "inspect", "DB_POOL_SIZE", "--env=staging", "--json"])
+        .output()
+        .expect("inspect override unset");
+    let ov_unset_json = parse_json(&ov_unset_out, "inspect override unset");
+    assert_eq!(ov_unset_json["winningSource"], "personal_override_unset");
+    assert_eq!(ov_unset_json["present"], false);
+    assert_eq!(ov_unset_json["overrideUnsetPassthrough"], false);
+    assert_eq!(run_echo_key(&project, &["--env=staging"], None), "<unset>");
+
+    // 5. Personal override unset WITH parent shell variable -> `process_env` passes through.
+    let ov_pass_out = lpm(&project)
+        .env("DB_POOL_SIZE", "24")
+        .args(["env", "inspect", "DB_POOL_SIZE", "--env=staging", "--json"])
+        .output()
+        .expect("inspect override unset passthrough");
+    let ov_pass_json = parse_json(&ov_pass_out, "inspect override unset passthrough");
+    assert_eq!(ov_pass_json["winningSource"], "process_env");
+    assert_eq!(ov_pass_json["value"], "24");
+    assert_eq!(ov_pass_json["overrideUnsetPassthrough"], true);
+    assert!(
+        ov_pass_json["overrideUnsetNote"]
+            .as_str()
+            .is_some_and(|s| s.contains("inherited shell"))
+    );
+    assert_eq!(
+        run_echo_key(&project, &["--env=staging"], Some(("DB_POOL_SIZE", "24"))),
+        "24"
+    );
+}
+
+#[test]
+fn env_inspect_respects_task_vault_env_allowlist_and_service_env() {
+    let project = TempProject::empty(r#"{"name":"inspect-test","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "dns-check": {
+                    "command": "echo ok",
+                    "env": "live",
+                    "vaultEnv": ["CLOUDFLARE_ZONE_ID"]
+                }
+            },
+            "services": {
+                "api": {
+                    "command": "echo api",
+                    "env": {
+                        "SERVICE_PORT": "4010"
+                    }
+                }
+            }
+        }"#,
+    );
+
+    let set_live = lpm(&project)
+        .args([
+            "env",
+            "set",
+            "--env=live",
+            "CLOUDFLARE_ZONE_ID=zone_123",
+            "OTHER_LIVE_KEY=other_secret_val",
+        ])
+        .output()
+        .expect("set live");
+    assert!(set_live.status.success());
+
+    let allowed = parse_json(
+        &lpm(&project)
+            .args([
+                "env",
+                "inspect",
+                "CLOUDFLARE_ZONE_ID",
+                "--script=dns-check",
+                "--json",
+            ])
+            .output()
+            .expect("inspect allowed"),
+        "inspect allowed",
+    );
+    assert_eq!(allowed["canonicalEnv"], "live");
+    assert_eq!(allowed["winningSource"], "vault_env");
+    assert_eq!(allowed["value"], "zone_123");
+
+    let filtered = parse_json(
+        &lpm(&project)
+            .args([
+                "env",
+                "inspect",
+                "OTHER_LIVE_KEY",
+                "--script=dns-check",
+                "--json",
+            ])
+            .output()
+            .expect("inspect filtered"),
+        "inspect filtered",
+    );
+    assert_eq!(filtered["winningSource"], "filtered_by_vault_env");
+    assert_eq!(filtered["present"], false);
+    assert!(filtered["value"].is_null());
+
+    let service_key = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "SERVICE_PORT", "--service=api", "--json"])
+            .output()
+            .expect("inspect service"),
+        "inspect service",
+    );
+    assert_eq!(service_key["winningSource"], "service_env");
+    assert_eq!(service_key["value"], "4010");
+}
+
+#[test]
+fn env_inspect_enforces_hidden_brokered_and_oracle_boundaries() {
+    let project = TempProject::empty(r#"{"name":"inspect-test","version":"1.0.0"}"#);
+    let hidden_canary = "sk_test_INSPECT_CANARY_NEVER_LEAK_998877";
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "CLOUDFLARE_ZONE_ID": { "required": true, "description": "Cloudflare zone identifier" },
+                    "STRIPE_SECRET_KEY": { "required": true, "secret": true },
+                    "BROKERED_DB_URL": { "required": true, "format": "url", "protocols": ["https"] }
+                }
+            }
+        }"#,
+    );
+
+    let seed = lpm(&project)
+        .args([
+            "env",
+            "set",
+            "CLOUDFLARE_ZONE_ID=zone_public_abc",
+            &format!("STRIPE_SECRET_KEY={hidden_canary}"),
+        ])
+        .output()
+        .expect("seed vault");
+    assert!(seed.status.success());
+
+    let vault_id = lpm_vault::vault_id::read_vault_id(project.path()).expect("vault id");
+    let mut record = ProtectionRecord::empty(&vault_id);
+    record.public.insert(
+        "default".to_owned(),
+        BTreeSet::from(["CLOUDFLARE_ZONE_ID".to_owned()]),
+    );
+    let mut mirror = BrokeredMirror::default();
+    mirror.0.entry("default".to_owned()).or_default().insert(
+        "BROKERED_DB_URL".to_owned(),
+        BrokeredKeyEntry {
+            binding_id: "bind_pg_1".to_owned(),
+            generation: 1,
+            kind: "postgresql".to_owned(),
+            label: "db.example.com:5432/app".to_owned(),
+            hidden_form: "postgres://app:[hidden]@db.example.com:5432/app".to_owned(),
+            placeholder_shape: "lpm_pg_placeholder".to_owned(),
+        },
+    );
+    with_project_vault_env(&project, || {
+        lpm_vault::test_protection::plant_protected_project(project.path(), &record, Some(&mirror))
+            .expect("plant protection")
+    });
+
+    // 1. Public key exposes value and safe Vault deep link (zero paths/secrets).
+    let public_json = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "CLOUDFLARE_ZONE_ID", "--json"])
+            .output()
+            .expect("inspect public"),
+        "inspect public",
+    );
+    assert_eq!(public_json["visibility"], "public");
+    assert_eq!(public_json["value"], "zone_public_abc");
+    let vault_url = public_json["vaultUrl"].as_str().expect("vaultUrl present");
+    assert_eq!(
+        vault_url,
+        format!("lpm-vault://open?vault={vault_id}&env=default&key=CLOUDFLARE_ZONE_ID")
+    );
+    assert!(!vault_url.contains(project.path().to_str().unwrap()));
+
+    // 2. Hidden key never leaks canary and never provides an equality oracle when process.env matches or differs.
+    let hidden_same_raw = lpm(&project)
+        .env("STRIPE_SECRET_KEY", hidden_canary)
+        .args(["env", "inspect", "STRIPE_SECRET_KEY", "--json"])
+        .output()
+        .expect("inspect hidden same");
+    let hidden_diff_raw = lpm(&project)
+        .env("STRIPE_SECRET_KEY", "sk_test_OTHER_GUESS_11111")
+        .args(["env", "inspect", "STRIPE_SECRET_KEY", "--json"])
+        .output()
+        .expect("inspect hidden diff");
+    let hidden_same_str = String::from_utf8_lossy(&hidden_same_raw.stdout);
+    let hidden_diff_str = String::from_utf8_lossy(&hidden_diff_raw.stdout);
+    assert!(!hidden_same_str.contains(hidden_canary));
+    assert!(!hidden_diff_str.contains(hidden_canary));
+    assert_eq!(
+        hidden_same_str, hidden_diff_str,
+        "hidden inspect output must be identical whether caller process.env matches or differs"
+    );
+    let hidden_json = parse_json(&hidden_same_raw, "inspect hidden");
+    assert_eq!(hidden_json["visibility"], "hidden");
+    assert_eq!(hidden_json["winningSource"], "vault_env");
+
+    // 3. Through LPM brokered key is never re-evaluated against lpm.json and emits broker hidden form.
+    let broker_json = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "BROKERED_DB_URL", "--json"])
+            .output()
+            .expect("inspect brokered"),
+        "inspect brokered",
+    );
+    assert_eq!(broker_json["visibility"], "through_lpm");
+    assert_eq!(broker_json["winningSource"], "broker_standin");
+    assert_eq!(
+        broker_json["value"],
+        "postgres://app:[hidden]@db.example.com:5432/app"
+    );
+    assert_eq!(broker_json["schema"]["evaluation"], "not_evaluated_through_lpm");
+    assert_eq!(
+        broker_json["schema"]["evaluationNote"],
+        "not evaluated (Through LPM)"
+    );
+    assert!(broker_json["schema"]["problems"].is_null());
+
+    // 4. Missing key reports missing cleanly.
+    let missing_json = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "UNSET_VAR", "--json"])
+            .output()
+            .expect("inspect missing"),
+        "inspect missing",
+    );
+    assert_eq!(missing_json["winningSource"], "missing");
+    assert_eq!(missing_json["present"], false);
+}
+
+#[test]
+fn env_inspect_json_snapshots_for_success_and_error() {
+    let project = TempProject::empty(r#"{"name":"inspect-test","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "DB_POOL_MAX_CONNECTIONS": {
+                        "required": true,
+                        "format": "integer",
+                        "min": 1,
+                        "description": "Maximum database pool connections"
+                    }
+                }
+            }
+        }"#,
+    );
+    let seed = lpm(&project)
+        .args(["env", "set", "DB_POOL_MAX_CONNECTIONS=6"])
+        .output()
+        .expect("seed");
+    assert!(seed.status.success());
+
+    let mut success_json = parse_json(
+        &lpm(&project)
+            .env_remove("DB_POOL_MAX_CONNECTIONS")
+            .args(["env", "inspect", "DB_POOL_MAX_CONNECTIONS", "--json"])
+            .output()
+            .expect("inspect success"),
+        "inspect success",
+    );
+    let vault_id = lpm_vault::vault_id::read_vault_id(project.path()).expect("vault id");
+    assert_eq!(success_json["success"], true);
+    assert_eq!(success_json["winningSource"], "vault_env");
+    assert_eq!(success_json["visibility"], "public");
+    assert_eq!(success_json["schema"]["evaluation"], "valid");
+    if let Some(obj) = success_json.as_object_mut() {
+        obj.insert("vaultId".to_owned(), Value::String("<VAULT_ID>".to_owned()));
+        if let Some(url) = obj.get("vaultUrl").and_then(Value::as_str) {
+            obj.insert(
+                "vaultUrl".to_owned(),
+                Value::String(url.replace(&vault_id, "<VAULT_ID>")),
+            );
+        }
+    }
+    insta::assert_json_snapshot!("env_inspect_public_success", success_json);
+
+    let err_out = lpm(&project)
+        .args(["env", "inspect", "1INVALID_KEY", "--json"])
+        .output()
+        .expect("inspect invalid key");
+    assert!(!err_out.status.success());
+    let err_json = support::assertions::parse_json_output(&err_out.stdout);
+    assert_eq!(err_json["success"], false);
+    assert_eq!(err_json["error_code"], "env_validation");
+    insta::assert_json_snapshot!("env_inspect_invalid_key_error", err_json);
+}

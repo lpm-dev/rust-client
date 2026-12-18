@@ -1,0 +1,39 @@
+---
+source: tests/workflows/tests/env_inspect.rs
+expression: success_json
+---
+{
+  "key": "DB_POOL_MAX_CONNECTIONS",
+  "canonicalEnv": "default",
+  "resolutionSource": "default",
+  "winningEnv": "default",
+  "winningSource": "vault_env",
+  "visibility": "public",
+  "present": true,
+  "value": "6",
+  "overrideUnsetPassthrough": false,
+  "layers": [
+    {
+      "source": "vault_env",
+      "label": "Vault (default)",
+      "environment": "default",
+      "status": "active"
+    }
+  ],
+  "schema": {
+    "declared": true,
+    "required": true,
+    "secret": false,
+    "client": false,
+    "format": "integer",
+    "description": "Maximum database pool connections",
+    "hasDefault": false,
+    "constraints": [
+      "min: 1"
+    ],
+    "evaluation": "valid"
+  },
+  "vaultId": "<VAULT_ID>",
+  "vaultUrl": "lpm-vault://open?vault=<VAULT_ID>&env=default&key=DB_POOL_MAX_CONNECTIONS",
+  "success": true
+}

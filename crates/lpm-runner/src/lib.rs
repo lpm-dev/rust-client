@@ -31,6 +31,7 @@ pub mod env_access;
 pub mod exec;
 pub mod execution;
 pub mod hooks;
+pub mod inspect;
 pub mod isolate;
 pub mod local_domains;
 pub mod lpm_json;

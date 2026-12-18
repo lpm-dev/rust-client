@@ -759,6 +759,26 @@ impl ProjectEnvLayers {
             })
     }
 
+    pub(crate) fn vault_values(&self) -> &HashMap<String, String> {
+        &self.vault_values
+    }
+
+    pub(crate) fn overrides(&self) -> &PersonalOverrides {
+        &self.overrides
+    }
+
+    pub(crate) fn stripped_vault_keys(&self) -> &[String] {
+        &self.stripped_vault_keys
+    }
+
+    pub(crate) fn raw_vault_read(&self) -> Option<&lpm_vault::RunEnvironment> {
+        self.raw_vault_read.as_deref()
+    }
+
+    pub(crate) fn requested_environment(&self) -> &str {
+        &self.requested_environment
+    }
+
     /// Classifies this environment's unfiltered Vault and personal-override
     /// values (plus cross-environment hidden values for taint) under
     /// `self.protection` and `schema`.
@@ -2090,6 +2110,74 @@ pub fn load_project_env_files_with_config_cached(
     };
 
     Ok(loaded)
+}
+
+/// Maps each key defined in the project's `.env` file cascade to the relative
+/// filename of the winning `.env` file, before `process.env` filtering.
+pub(crate) fn load_project_env_file_sources(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    configured_file_path: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<HashMap<String, String>, LpmError> {
+    let file_paths: Vec<String> = if let Some(env_name) = env_name
+        && let Some(config) = lpm_config
+        && let Some(envs_config) = &config.environments
+    {
+        match lpm_env::resolve_chain(envs_config, env_name) {
+            Ok(chain) => {
+                let mut paths = Vec::with_capacity(chain.len() * 2);
+                for file_path in chain {
+                    paths.push(format!("{file_path}.local"));
+                    let local = paths.pop().unwrap();
+                    paths.push(file_path);
+                    paths.push(local);
+                }
+                paths
+            }
+            Err(_) if !envs_config.envs.contains_key(env_name) => match configured_file_path {
+                Some(path) => vec![
+                    ".env".to_owned(),
+                    ".env.local".to_owned(),
+                    path.to_owned(),
+                    format!("{path}.local"),
+                ],
+                None => standard_dotenv_paths(Some(env_name)),
+            },
+            Err(e) => return Err(LpmError::EnvValidation(e)),
+        }
+    } else if let Some(file_path) = configured_file_path {
+        vec![
+            ".env".to_owned(),
+            ".env.local".to_owned(),
+            file_path.to_owned(),
+            format!("{file_path}.local"),
+        ]
+    } else {
+        standard_dotenv_paths(env_name)
+    };
+
+    let mut cache = DotenvFileCache::default();
+    let mut sources = HashMap::new();
+    for path in file_paths {
+        let mut parsed = HashMap::new();
+        merge_cached_env_file(&mut parsed, project_dir, &path, &mut cache)?;
+        for key in parsed.into_keys() {
+            if !is_denied_env_var(&key) {
+                insert_project_env(&mut sources, key, path.clone());
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn standard_dotenv_paths(mode: Option<&str>) -> Vec<String> {
+    let mut paths = vec![".env".to_owned(), ".env.local".to_owned()];
+    if let Some(mode) = mode {
+        paths.push(format!(".env.{mode}"));
+        paths.push(format!(".env.{mode}.local"));
+    }
+    paths
 }
 
 /// Merge stored values using the runner's process-safety and casing policy.

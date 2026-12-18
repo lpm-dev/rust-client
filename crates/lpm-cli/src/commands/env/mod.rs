@@ -9,6 +9,7 @@ mod debug_companion;
 mod generate;
 mod github;
 mod history;
+mod inspect;
 mod inventory;
 pub(crate) mod links;
 mod local;
@@ -176,6 +177,21 @@ fn run_local_sync_action(
             environment.env.as_deref(),
             &key,
             reveal,
+            project_dir,
+            json_output,
+        ),
+        LocalAction::Inspect {
+            environment,
+            scope,
+            script,
+            open,
+            key,
+        } => inspect::env_inspect(
+            environment.env.as_deref(),
+            &scope,
+            script.as_deref(),
+            open,
+            &key,
             project_dir,
             json_output,
         ),

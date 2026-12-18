@@ -8,7 +8,7 @@
 //! 5. Runs the script via shell
 //! 6. Checks for and runs post-hooks
 
-mod environment;
+pub(crate) mod environment;
 use environment::print_env_context;
 pub(crate) use environment::resolve_and_load_env_with_schema_validation;
 pub use environment::{
