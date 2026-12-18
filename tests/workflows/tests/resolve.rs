@@ -1,5 +1,7 @@
+#[path = "resolve_contract/mod.rs"]
 mod resolve_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, compute_integrity, make_tarball};
 use support::{TempProject, lpm, lpm_with_registry};

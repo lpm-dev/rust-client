@@ -1,7 +1,8 @@
 //! `lpm sessions`: listing, opening and closing the view of running
 //! `lpm dev` sessions.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};

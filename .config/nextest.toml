@@ -32,11 +32,11 @@ filter = "package(lpm-vault) & test(~tests::)"
 test-group = "keychain-serial"
 
 [[profile.default.overrides]]
-filter = "package(lpm-workflows) & binary_id(/install_real_registry/)"
+filter = "package(lpm-workflows) & binary_id(lpm-workflows::workflows_install_core) & test(/^install_real_registry::/)"
 test-group = "verdaccio"
 
 [[profile.default.overrides]]
-filter = "package(lpm-workflows) & binary_id(/self_update/)"
+filter = "package(lpm-workflows) & binary_id(lpm-workflows::workflows_macos) & test(/^self_update::/)"
 test-group = "self-update-processes"
 
 [[profile.default.overrides]]

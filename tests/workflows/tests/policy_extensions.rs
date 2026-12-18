@@ -1,6 +1,7 @@
 //! Workflow tests for install-time policy extensions.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions;
 use support::mock_registry::{MockRegistry, compute_integrity, make_tarball};

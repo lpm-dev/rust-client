@@ -11,7 +11,8 @@
 //! - output dir must be empty without `--force`
 //! - human + JSON envelope shape for the dry-run path
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

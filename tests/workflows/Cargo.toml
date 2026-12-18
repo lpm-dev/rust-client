@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+autotests = false
 
 [features]
 swift-tests = []
@@ -119,6 +120,56 @@ path = "src/bin/policy_extension_fixture.rs"
 [[bin]]
 name = "workflows-swift-fixture"
 path = "src/bin/swift_fixture.rs"
+
+[[test]]
+name = "workflows_macos"
+path = "tests/harnesses/workflows_macos.rs"
+
+[[test]]
+name = "workflows_install_core"
+path = "tests/harnesses/workflows_install_core.rs"
+
+[[test]]
+name = "workflows_registry_store"
+path = "tests/harnesses/workflows_registry_store.rs"
+
+[[test]]
+name = "workflows_workspace"
+path = "tests/harnesses/workflows_workspace.rs"
+
+[[test]]
+name = "workflows_env_dev"
+path = "tests/harnesses/workflows_env_dev.rs"
+
+[[test]]
+name = "workflows_security"
+path = "tests/harnesses/workflows_security.rs"
+
+[[test]]
+name = "workflows_run_tools"
+path = "tests/harnesses/workflows_run_tools.rs"
+
+[[test]]
+name = "workflows_cli_skills"
+path = "tests/harnesses/workflows_cli_skills.rs"
+
+# Standalone binaries for tests that mutate process-wide environment variables
+# (`std::env::set_var` / `remove_var`) under module-local locks.
+[[test]]
+name = "env_broker"
+path = "tests/env_broker.rs"
+
+[[test]]
+name = "env_broker_http"
+path = "tests/env_broker_http.rs"
+
+[[test]]
+name = "env_inspect"
+path = "tests/env_inspect.rs"
+
+[[test]]
+name = "env_protection"
+path = "tests/env_protection.rs"
 
 [lints]
 workspace = true

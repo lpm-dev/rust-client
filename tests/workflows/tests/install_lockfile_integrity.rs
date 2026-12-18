@@ -1,7 +1,8 @@
 //! Workflow coverage for what an install writes back to the lockfile it
 //! replays: a package's integrity and the URL that serves it.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use lpm_common::integrity::{HashAlgorithm, Integrity};
 use support::mock_registry::{

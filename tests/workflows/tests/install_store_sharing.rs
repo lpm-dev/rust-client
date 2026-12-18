@@ -1,6 +1,7 @@
 //! Workflow coverage for what two projects share in one package store.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::{Path, PathBuf};
 

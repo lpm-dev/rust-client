@@ -1,6 +1,7 @@
 //! Local archive installs through the default virtual store and frozen replay.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball_from_pkg_json};
 use support::{TempProject, lpm, lpm_v1_with_registry, lpm_with_registry};

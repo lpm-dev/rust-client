@@ -2,7 +2,8 @@
 //! under the virtual-store layouts is linked from a copy of the folder,
 //! and every install path refreshes that copy from the folder's files.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm_with_registry};
 

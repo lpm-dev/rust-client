@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions::parse_json_output;
 use support::{TempProject, lpm};

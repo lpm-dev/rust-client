@@ -11,7 +11,8 @@
 //! - JSON envelope shape (path, content, uses_env_var, oidc, proxy)
 //! - missing-token failure leaves the project unchanged
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::auth_state::{SessionSeed, seed_sessions};
 use support::mock_registry::MockRegistry;

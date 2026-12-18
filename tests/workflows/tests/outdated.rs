@@ -5,7 +5,8 @@
 //! npm packages; `--registry-only lpm` preserves the narrower
 //! LPM-only scan for callers that want it.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball};
 use support::request_gate::{RequestGate, query_value, run_while};

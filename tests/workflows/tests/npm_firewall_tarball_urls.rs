@@ -2,7 +2,8 @@
 //! registry: the version the URL names is checked before it downloads, on a
 //! fresh install, an install from `lpm.lock`, and `lpm fetch`.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball};
 use support::{

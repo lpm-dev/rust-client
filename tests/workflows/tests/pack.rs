@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 use std::collections::BTreeSet;

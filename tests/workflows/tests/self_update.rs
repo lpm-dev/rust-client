@@ -9,8 +9,10 @@
 //! every freshly signed `SHA256SUMS.txt` before publishing it.
 
 #[cfg(unix)]
+#[path = "self_update_maintenance/mod.rs"]
 mod self_update_maintenance;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 use std::process::{Child, Command, Output};

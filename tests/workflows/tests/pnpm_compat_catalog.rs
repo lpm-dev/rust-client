@@ -1,7 +1,9 @@
 //! Workflow tests for pnpm-sourced catalog compatibility scenarios.
 
+#[path = "catalog_contract/mod.rs"]
 mod catalog_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::process::Output;
 use support::mock_registry::{MockRegistry, make_tarball};

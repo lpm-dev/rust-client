@@ -1,6 +1,7 @@
 //! Install options must apply to both standalone and workspace package additions.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball, make_tarball_with_files};
 use support::{TempProject, lpm, lpm_with_registry, write_signed_unlock_for};

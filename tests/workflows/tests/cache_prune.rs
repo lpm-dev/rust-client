@@ -10,7 +10,8 @@
 //! - The orphan walk + apply path with an explicit `--project` argument.
 //! - Dry-run reports without mutating anything.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use serde_json::Value;
 use support::{TempProject, lpm};

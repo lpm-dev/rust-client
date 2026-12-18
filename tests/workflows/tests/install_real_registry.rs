@@ -4,7 +4,8 @@
 //! project `.npmrc`, and asserts the lockfile records the actual registry
 //! mirror URL rather than npmjs.org.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::process::Output;
 

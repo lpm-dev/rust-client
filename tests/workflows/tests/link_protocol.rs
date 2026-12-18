@@ -3,7 +3,8 @@
 //! peers come from the folder's own `node_modules`, and the lockfile records
 //! the link without them, as pnpm does.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::Path;
 use std::process::Output;

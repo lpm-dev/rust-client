@@ -1,6 +1,7 @@
 //! Workflow coverage for reinstalling mixed cached and local package entries.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, compute_integrity, make_tarball_with_files};
 use support::{TempProject, lpm_v1_with_registry, lpm_with_registry};

@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::Path;
 use support::{TempProject, lpm};

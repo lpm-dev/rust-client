@@ -1,6 +1,7 @@
 //! Explicit Windows sandbox permission setup through the CLI.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(not(windows))]
 use support::{TempProject, lpm};

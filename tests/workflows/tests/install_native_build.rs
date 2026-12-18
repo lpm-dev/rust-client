@@ -1,6 +1,7 @@
 //! Workflow coverage for the native build a package gets without naming it.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::MockRegistry;
 #[cfg(unix)]

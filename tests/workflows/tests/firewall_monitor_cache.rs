@@ -5,7 +5,8 @@
 //! member gets there first, and later commands within the cache lifetime reuse
 //! the answers every member wrote.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 

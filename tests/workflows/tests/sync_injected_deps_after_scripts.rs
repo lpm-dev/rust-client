@@ -3,7 +3,8 @@
 //! that member (injected workspace dependencies) are refreshed from its
 //! files, without an install.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm_spawnable, lpm_with_registry};
 

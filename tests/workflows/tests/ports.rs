@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use lpm_runner::dlx::deterministic_hash;
 use std::net::{TcpListener, TcpStream};

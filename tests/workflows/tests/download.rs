@@ -1,5 +1,7 @@
+#[path = "download_contract/mod.rs"]
 mod download_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions::{JsonType, assert_json_field, parse_json_output};
 use support::mock_registry::{

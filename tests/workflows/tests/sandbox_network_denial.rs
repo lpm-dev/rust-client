@@ -74,7 +74,8 @@
 //! integration-test layer (this file), not in the advisor layer
 //! (per the locked Q3 methodology).
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::PathBuf;
 

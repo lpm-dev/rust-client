@@ -12,7 +12,8 @@
 //! version-notice path below is the regression guard that proves the
 //! policy initializes before *any* styled output.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

@@ -3,9 +3,12 @@
 //! Tests the full migration path from npm/yarn/pnpm/bun lockfiles to LPM,
 //! including backup creation, rollback, and dry-run.
 
+#[path = "migrate_contract/mod.rs"]
 mod migrate_contract;
+#[path = "migrate_registry/mod.rs"]
 mod migrate_registry;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions;
 use support::{TempProject, configure_fake_node, lpm};

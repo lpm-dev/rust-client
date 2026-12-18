@@ -3,7 +3,8 @@
 //! so behavior pinned here also locks the dispatch contract for `run`,
 //! `lint`, `fmt`, `check`, `test`, `bench`, `install`, `uninstall`, etc.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

@@ -27,7 +27,7 @@ Run targeted tests while iterating:
 ```bash
 cargo test -p lpm-common --locked
 cargo test -p lpm-cli -- self_update
-cargo nextest run --locked -p lpm-workflows --test install -E 'test(install_updates_lockfile)'
+cargo nextest run --locked -p lpm-workflows --test workflows_install_core -E 'test(/^install::/) & test(install_single_package_via_mock_registry)'
 ```
 
 For a bug, add a regression test that fails before the fix, then implement the fix. A feature or behavior change must include tests.
@@ -36,7 +36,7 @@ Use the correct test tier:
 
 | Tier | Location | Purpose |
 | --- | --- | --- |
-| Workflow | `tests/workflows/tests/` | Default for multi-step CLI workflows; use `TempProject`, `lpm()`, and `MockRegistry`. |
+| Workflow | `tests/workflows/tests/` | Default for multi-step CLI workflows; use `TempProject`, `lpm()`, and `MockRegistry`, and mount new files in a harness under `tests/workflows/tests/harnesses/` (or as a standalone `[[test]]` in `tests/workflows/Cargo.toml` if mutating process-wide env). |
 | CLI binary | `crates/lpm-cli/tests/` | TTY/stdin, global state, parser/schema corpora, or minimal binary-only reproductions. |
 | Integration | `tests/integration/tests/` | Cross-crate local pipelines that do not need the CLI binary. |
 | Unit | Inline `#[cfg(test)]` modules | Pure helpers and internal invariants. |

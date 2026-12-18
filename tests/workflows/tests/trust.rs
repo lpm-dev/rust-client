@@ -5,7 +5,9 @@
 //! `.lpm/trust-snapshot.json` and (for prune) `lpm.lock`, then asserts
 //! the human + JSON outputs and the mutated manifest state.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
+#[path = "trust_contract/mod.rs"]
 mod trust_contract;
 
 use serde_json::json;

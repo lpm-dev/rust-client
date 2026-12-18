@@ -3,7 +3,8 @@
 //! marks is installed from a copy of the member's files in the store under
 //! the virtual-store layouts, instead of a link to the member's folder.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::{Path, PathBuf};
 

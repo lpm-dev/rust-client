@@ -16,7 +16,8 @@
 //! - `lpm uninstall -g <pkg>` error path (alias parity)
 //! - `lpm global update --dry-run` on an empty manifest (idempotent)
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use lpm_common::Timestamp;
 use lpm_global::{GlobalManifest, PackageEntry, PackageSource, WalReader, WalRecord};

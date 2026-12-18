@@ -4,7 +4,8 @@
 //! the all-subcategory blanket form, which also removes the npm MCP runtime an
 //! older `lpm mcp serve` left behind. No registry, no network.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::auth_state::{SessionSeed, seed_sessions};
 use support::mock_registry::MockRegistry;

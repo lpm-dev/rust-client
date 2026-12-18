@@ -3,8 +3,10 @@
 //! Tests that exercise the full install pipeline through the real binary.
 //! Network-dependent tests use MockRegistry; local-only tests use fixtures.
 
+#[path = "install_save_policy/mod.rs"]
 mod install_save_policy;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions;
 use support::libc_native::{

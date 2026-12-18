@@ -4,7 +4,8 @@
 //! mock answers as the cache service and its Azure storage did when probed
 //! from GitHub's runners.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};

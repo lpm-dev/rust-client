@@ -3,7 +3,8 @@
 //! can't establish, and a standalone rebuild runs a trusted package's
 //! scripts only when the lockfile holds its provenance evidence.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use lpm_common::integrity::HashAlgorithm;
 use support::mock_registry::{MockRegistry, compute_integrity, make_tarball_from_pkg_json};

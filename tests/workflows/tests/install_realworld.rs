@@ -58,7 +58,8 @@
 //! should produce a clean skip, not a test failure — same posture
 //! as the existing `flow_lpm_vs_npm_install_lodash_diff_within_documented_tolerance`.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 use std::path::Path;

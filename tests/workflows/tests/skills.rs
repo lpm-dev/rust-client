@@ -1,6 +1,7 @@
 //! Workflow coverage for package-published, managed, and external skills.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::io::{BufRead, BufReader};
 use std::process::Child;

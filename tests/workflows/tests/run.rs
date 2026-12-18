@@ -3,7 +3,8 @@
 //! These tests spawn the real `lpm-rs` binary against fixture projects
 //! and verify exit codes, stdout/stderr, and task execution behavior.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 use support::auth_state::{SessionSeed, seed_sessions};

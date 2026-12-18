@@ -2,7 +2,8 @@
 
 #![cfg(unix)]
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 

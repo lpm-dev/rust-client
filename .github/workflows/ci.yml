@@ -209,6 +209,12 @@ jobs:
       - name: Test fail-closed artifact download lifecycle
         run: bash scripts/ci/test-download-verified-artifact.sh
 
+      - name: Test macOS crate test selector
+        run: bash scripts/ci/test-macos-crate-tests.sh
+
+      - name: Verify macOS workflow harness coverage
+        run: bash scripts/ci/macos-workflow-tests.sh --verify-harness
+
       - name: Test immutable env engine exporter
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
@@ -590,12 +596,12 @@ jobs:
 
       - name: Audit-scale workflow fixtures
         if: github.event_name != 'pull_request'
-        run: cargo nextest run --locked -P audit -p lpm-workflows --test install_realworld --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
+        run: cargo nextest run --locked -P audit -p lpm-workflows --test workflows_macos -E 'default() & test(/^install_realworld::/)' --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Native Swift publication workflow
         run: |
           swift --version
-          scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --features swift-tests --test publish -E 'test(/native_swift/)' --no-fail-fast --status-level slow --final-status-level fail
+          scripts/ci/with-hermetic-workflow-cli.sh python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --features swift-tests --test workflows_macos -E 'test(/^publish::/) & test(/native_swift/)' --no-fail-fast --status-level slow --final-status-level fail
 
       - name: PostgreSQL credential broker against live PostgreSQL 14-18 & Supabase Postgres (TLS + SCRAM-SHA-256-PLUS)
         if: github.event_name != 'pull_request' || needs.plan.outputs.mode == 'pr' || contains(format(' {0} ', needs.plan.outputs.packages), ' lpm-pg-broker ')
@@ -710,7 +716,7 @@ jobs:
         run: cargo build --locked -p lpm-cli --bin lpm-rs
 
       - name: Verify production OSV batch queries and advisory hydration
-        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test osv_live --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-workflows --test workflows_security -E 'test(/^osv_live::/)' --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
 
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save
@@ -916,35 +922,35 @@ jobs:
 
       - name: Windows script PATH runtime workflow tests
         run: |
-          cargo test --locked -p lpm-workflows --test run_runtime workspace_resolves_windows_current_directory_node_before_path
-          cargo test --locked -p lpm-workflows --test run_runtime workspace_does_not_reuse_shared_node_shim_version_across_member_cwds
-          cargo test --locked -p lpm-workflows --test run run_keeps_a_quoted_inherited_path_entry_that_holds_a_semicolon
+          cargo test --locked -p lpm-workflows --test workflows_run_tools run_runtime::workspace_resolves_windows_current_directory_node_before_path
+          cargo test --locked -p lpm-workflows --test workflows_run_tools run_runtime::workspace_does_not_reuse_shared_node_shim_version_across_member_cwds
+          cargo test --locked -p lpm-workflows --test workflows_run_tools run::run_keeps_a_quoted_inherited_path_entry_that_holds_a_semicolon
 
       - name: Windows script argument quoting
         run: |
           cargo test --locked -p lpm-runner script::tests::windows_
-          cargo test --locked -p lpm-workflows --test run run_passes_cmd_metacharacters_as_literal_arguments
-          cargo test --locked -p lpm-workflows --test run run_refuses_arguments_cmd_would_read_again_on_the_way
-          cargo test --locked -p lpm-workflows --test run run_refuses_arguments_that_would_make_their_own_command
-          cargo test --locked -p lpm-workflows --test run run_passes_arguments_past_part_of_a_variable_and_a_lone_parenthesis
+          cargo test --locked -p lpm-workflows --test workflows_run_tools run::run_passes_cmd_metacharacters_as_literal_arguments
+          cargo test --locked -p lpm-workflows --test workflows_run_tools run::run_refuses_arguments_cmd_would_read_again_on_the_way
+          cargo test --locked -p lpm-workflows --test workflows_run_tools run::run_refuses_arguments_that_would_make_their_own_command
+          cargo test --locked -p lpm-workflows --test workflows_run_tools run::run_passes_arguments_past_part_of_a_variable_and_a_lone_parenthesis
 
       - name: Windows scoped environment workflows
         run: |
-          cargo test --locked -p lpm-workflows --test env_local sparse_and_bulk_inherited_lookup_match_windows_canonical_names
-          cargo test --locked -p lpm-workflows --test env_local scoped_direct_files_and_local_bins_use_the_canonical_environment_and_final_values
-          cargo test --locked -p lpm-workflows --test tools detected_test_runners_validate_test_scopes_for_single_and_workspace_packages
+          cargo test --locked -p lpm-workflows --test workflows_env_dev env_local::sparse_and_bulk_inherited_lookup_match_windows_canonical_names
+          cargo test --locked -p lpm-workflows --test workflows_env_dev env_local::scoped_direct_files_and_local_bins_use_the_canonical_environment_and_final_values
+          cargo test --locked -p lpm-workflows --test workflows_run_tools tools::detected_test_runners_validate_test_scopes_for_single_and_workspace_packages
 
       - name: Windows package-manager shim workflow tests
-        run: cargo test --locked -p lpm-workflows --test exec exec_tool_spawning_npm_without_a_shell_on_windows_is_routed_through_lpm
+        run: cargo test --locked -p lpm-workflows --test workflows_run_tools exec::exec_tool_spawning_npm_without_a_shell_on_windows_is_routed_through_lpm
 
       - name: Windows dev environment workflow tests
-        run: cargo test --locked -p lpm-workflows --test dev dev_schema_
+        run: cargo test --locked -p lpm-workflows --test workflows_env_dev dev::dev_schema_
 
       - name: Windows live port kill workflow test
-        run: cargo test --locked -p lpm-workflows --test ports ports_kill_range_json_with_yes_terminates_live_listener_process
+        run: cargo test --locked -p lpm-workflows --test workflows_macos ports::ports_kill_range_json_with_yes_terminates_live_listener_process
 
       - name: Windows project roots in security status
-        run: cargo test --locked -p lpm-workflows --test security security_status_json_defaults_to_project_target
+        run: cargo test --locked -p lpm-workflows --test workflows_security security::security_status_json_defaults_to_project_target
 
 
       - name: Save cargo cache

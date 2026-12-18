@@ -6,7 +6,8 @@
 //! `EnforceMode::resolve_from_chain`, `GlobalConfig::get_sigstore_verify`,
 //! and the doctor catalog surfaces here.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use serde_json::Value;
 use support::{TempProject, lpm_with_registry};

@@ -4,7 +4,8 @@
 //! and scripting tools depend on. Each test parses stdout as JSON and
 //! validates required fields and types.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions::{JsonType, assert_json_field, parse_json_output};
 use support::auth_state::write_credentials_store;

@@ -5,8 +5,10 @@
 //! All OSV interactions go through `MockRegistry::with_osv_querybatch`
 //! via the `LPM_OSV_URL` env hook so tests never reach `api.osv.dev`.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
+#[path = "audit_contract/mod.rs"]
 mod audit_contract;
 
 use support::libc_native::{

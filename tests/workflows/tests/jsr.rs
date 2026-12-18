@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball_with_files};
 use support::{TempProject, lpm_with_registry};

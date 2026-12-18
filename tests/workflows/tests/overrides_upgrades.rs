@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{
     MockRegistry, compute_integrity, make_tarball, make_tarball_from_pkg_json,

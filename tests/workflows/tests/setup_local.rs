@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use sha2::{Digest, Sha256};
 use support::auth_state::{SessionSeed, seed_sessions};

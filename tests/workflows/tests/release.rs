@@ -1,5 +1,7 @@
+#[path = "release_contract/mod.rs"]
 mod release_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions::{assert_fault_injection_aborted, parse_json_output};
 use support::mock_registry::{

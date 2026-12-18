@@ -5,7 +5,8 @@
 
 #[path = "store_maintenance/mod.rs"]
 mod store_maintenance;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use base64::Engine as _;
 use base64::engine::general_purpose;
@@ -970,4 +971,5 @@ fn store_help_scopes_verify_flags_to_verify_subcommand() {
     );
 }
 
+#[path = "store_contract/mod.rs"]
 mod store_contract;

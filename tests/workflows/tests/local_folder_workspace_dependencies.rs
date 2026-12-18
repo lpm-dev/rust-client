@@ -3,7 +3,8 @@
 //! the store, so the member must be linked from the copy's own entry, as a
 //! live link to the member's folder that the member's own install serves.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::process::Output;
 

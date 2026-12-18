@@ -471,6 +471,33 @@ opt-level = 3
 [profile.dev.package.poly1305]
 opt-level = 3
 
+# Source-scanner AST tests (syn 3, shared with syn-3 host proc-macros; syn 1/2
+# stay at opt-level 0) and 96-252 MiB tarball/JSON publish-limit tests spend
+# minutes in unoptimized third-party crates.
+[profile.dev.package."syn@3"]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
 # oxc_parser can stop at a stack floor instead of overflowing the stack on
 # deeply nested source. See vendor/oxc_parser/LPM-PATCH.md.
 # zxcvbn's factorial saturates instead of overflowing. See

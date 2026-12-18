@@ -3,7 +3,8 @@
 //! These exercise the real binary across startup token loading, silent refresh,
 //! logout, and command execution, using isolated file-backed auth state.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions::parse_json_output;
 use support::auth_state::{

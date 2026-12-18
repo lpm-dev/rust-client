@@ -1,5 +1,6 @@
 //! Cached registry installs must recheck access and version state before linking.
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::{
     Arc,

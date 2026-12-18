@@ -10,7 +10,7 @@
 //! baseline, not to broaden coverage in the same step.
 
 #[path = "support/coverage_audit_baseline.rs"]
-mod coverage_audit_baseline;
+pub(crate) mod coverage_audit_baseline;
 
 use coverage_audit_baseline::{
     EXPECTED_COMMAND_VARIANTS, EXPECTED_SURFACE_COUNT, JsonContractStatus, SURFACES,

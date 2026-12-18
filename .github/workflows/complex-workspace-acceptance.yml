@@ -66,7 +66,7 @@ jobs:
           LPM_WORKSPACE_ACCEPTANCE_EVIDENCE: ${{ runner.temp }}/workspace-evidence
         run: |
           set -o pipefail
-          cargo test --locked -p lpm-workflows --test workspace_acceptance -- --test-threads=2 2>&1 | tee "$RUNNER_TEMP/workspace-matrix.log"
+          cargo test --locked -p lpm-workflows --test workflows_macos workspace_acceptance:: -- --test-threads=2 2>&1 | tee "$RUNNER_TEMP/workspace-matrix.log"
       - name: Replay the macOS lockfile with native npm dependencies
         if: always()
         run: |

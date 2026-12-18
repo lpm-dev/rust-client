@@ -15,7 +15,8 @@
 //! Companion: patch authoring (`patch` + `patch-commit`) lives in
 //! `patch.rs`; graph `--why` + patch decoration lives in `graph.rs`.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::PathBuf;
 use support::{TempProject, lpm_v1_with_registry};

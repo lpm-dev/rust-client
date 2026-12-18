@@ -1,6 +1,7 @@
 //! Workflow tests for frozen lockfile install semantics.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball};
 use support::{TempProject, assertions, lpm, lpm_with_registry};

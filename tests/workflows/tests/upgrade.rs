@@ -7,7 +7,8 @@
 //! Non-TTY subprocess mode resolves to `NonInteractive` automatically;
 //! `--json` and `-y` also force non-interactive. No TTY-mocking needed.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, compute_integrity, make_tarball};
 use support::request_gate::{RequestGate, run_while};

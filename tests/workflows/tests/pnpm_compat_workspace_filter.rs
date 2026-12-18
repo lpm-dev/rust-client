@@ -1,6 +1,7 @@
 //! PNPM compatibility contracts for workspace filtering and recursive runs.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

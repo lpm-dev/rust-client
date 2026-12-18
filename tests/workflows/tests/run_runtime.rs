@@ -1,6 +1,7 @@
 //! Workflow coverage for managed Node selection and engines.node compatibility.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 use support::lpm_spawnable;

@@ -4,7 +4,8 @@
 //! trustworthy, without loading the TLS files of a registry it doesn't
 //! contact.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::TempProject;
 use support::auth_state::{SessionSeed, credentials_path, seed_sessions};

@@ -9,8 +9,10 @@
 //! actually see — unit tests at the renderer layer can't pin the
 //! file-write side effect or the `output::warn` stderr surface.
 
+#[path = "graph_contract/mod.rs"]
 mod graph_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::TempProject;
 use support::lpm;

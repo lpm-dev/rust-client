@@ -33,7 +33,8 @@
 //! Keep the verified architectural facts close to the behavior each test
 //! protects.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::process::Child;
 use std::time::{Duration, Instant};

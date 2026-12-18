@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{
     LOCK_CONTENTION_MARKER_ENV, TempProject, assertions, lpm, lpm_spawnable,

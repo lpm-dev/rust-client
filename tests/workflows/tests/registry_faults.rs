@@ -1,6 +1,7 @@
 //! Workflow tests for deterministic registry fault handling.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::PathBuf;
 

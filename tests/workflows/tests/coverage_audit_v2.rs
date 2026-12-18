@@ -37,13 +37,7 @@
 //! cross-command-flow implementation move at different speeds and
 //! gating them on the same flag would couple unrelated work items.
 
-// Re-import the v1 baseline via `#[path]`. v2 only consumes
-// `SURFACES` + `SurfaceBaseline::{id, name, workflow, cli_binary}`;
-// the other v1 helpers (count constants, variant enums) are dead in
-// this test binary but live in `coverage_audit.rs`. Suppress here.
-#[path = "support/coverage_audit_baseline.rs"]
-#[allow(dead_code)]
-mod v1;
+use crate::coverage_audit::coverage_audit_baseline as v1;
 
 #[path = "support/coverage_audit_v2_baseline.rs"]
 mod v2;

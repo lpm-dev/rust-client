@@ -7,7 +7,8 @@
 //! The warm-up decides nothing: a failed one changes neither the verdict nor
 //! the report.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 

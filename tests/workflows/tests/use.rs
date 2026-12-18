@@ -7,7 +7,8 @@
 //! `lpm_runtime::node::list_installed()` reads `<HOME>/.lpm/runtimes/node/`,
 //! which is empty in a fresh isolated HOME.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;

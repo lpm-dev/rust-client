@@ -8,7 +8,8 @@
 //! print / copy / diff / validate / check / init / ls — which act on
 //! files in the project directory and `lpm_vault`'s local store.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

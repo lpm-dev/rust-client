@@ -10,7 +10,8 @@
 //! the constructor would refuse to compile, and any future
 //! refactor that loosens that signature is caught here.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::collections::{BTreeMap, HashSet};
 use support::assertions::parse_json_output;

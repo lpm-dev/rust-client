@@ -1,7 +1,8 @@
 //! Workflow coverage for artifact-bound provenance lockfile evidence and
 //! opt-in verification scope/availability.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use lpm_common::integrity::HashAlgorithm;
 use support::mock_registry::{MockRegistry, compute_integrity, make_tarball};

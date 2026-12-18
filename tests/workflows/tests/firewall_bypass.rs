@@ -2,7 +2,8 @@
 //! Firewall blocks, how installs apply and report them, and the hint a block
 //! gives.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 use support::lpm_spawnable_with_registry;
