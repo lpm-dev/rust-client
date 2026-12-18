@@ -49,6 +49,7 @@ pub(super) struct LockfileValidationInput<'a> {
     pub(super) project_dir: &'a Path,
     pub(super) lockfile_path: &'a Path,
     pub(super) package: &'a lpm_workspace::PackageJson,
+    pub(super) workspace_root_package: Option<&'a lpm_workspace::PackageJson>,
     pub(super) lpm_overrides: &'a HashMap<String, String>,
     pub(super) overrides: &'a HashMap<String, String>,
     pub(super) resolutions: &'a HashMap<String, String>,
@@ -62,6 +63,7 @@ pub(super) struct LockfileValidationInput<'a> {
 
 pub(super) struct LockfileValidationState {
     pub(super) current_patches: HashMap<String, PatchedDependencyEntry>,
+    pub(super) allow_unused_patches: bool,
     pub(super) current_patch_fingerprint: String,
     pub(super) current_lockfile_patches: lpm_lockfile::LockfilePatches,
     pub(super) current_importer_snapshot: lpm_lockfile::ImporterSnapshot,
@@ -119,6 +121,19 @@ fn peer_rules_fingerprint_for_rules(rules: &lpm_workspace::PeerDependencyRules) 
     format!("sha256-{}", hex::encode(Sha256::digest(bytes)))
 }
 
+pub(super) fn resolve_allow_unused_patches(
+    package: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+) -> bool {
+    if let Some(allow) = package.lpm.as_ref().and_then(|l| l.allow_unused_patches) {
+        return allow;
+    }
+    workspace_root
+        .and_then(|root| root.lpm.as_ref())
+        .and_then(|l| l.allow_unused_patches)
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn importer_snapshot_for_current_manifest(
     pkg: &lpm_workspace::PackageJson,
@@ -127,6 +142,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
     resolutions: &HashMap<String, String>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     patches_fingerprint: Option<&str>,
+    allow_unused_patches: bool,
     package_extensions_fingerprint: Option<&str>,
     resolution_mode: Option<&str>,
     auto_install_peers: bool,
@@ -141,6 +157,8 @@ pub(super) fn importer_snapshot_for_current_manifest(
         resolutions: btree_from_hash_map(resolutions),
         catalogs: nested_btree_from_hash_map(catalogs),
         patches_fingerprint: patches_fingerprint.map(str::to_string),
+        allow_unused_patches: (allow_unused_patches && patches_fingerprint.is_some())
+            .then_some(true),
         peer_dependency_rules_fingerprint: peer_rules_fingerprint(pkg),
         package_extensions_fingerprint: package_extensions_fingerprint.map(str::to_string),
         resolution_mode: resolution_mode.map(str::to_string),
@@ -155,6 +173,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
 /// importer snapshot of the manifest as it stands.
 struct CurrentImporterState {
     patches: HashMap<String, PatchedDependencyEntry>,
+    allow_unused_patches: bool,
     patch_fingerprint: String,
     lockfile_patches: lpm_lockfile::LockfilePatches,
     importer_snapshot: lpm_lockfile::ImporterSnapshot,
@@ -164,6 +183,7 @@ struct CurrentImporterState {
 fn current_importer_state(
     project_dir: &Path,
     package: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
     lpm_overrides: &HashMap<String, String>,
     overrides: &HashMap<String, String>,
     resolutions: &HashMap<String, String>,
@@ -177,6 +197,7 @@ fn current_importer_state(
         .as_ref()
         .map(|l| l.patched_dependencies.clone())
         .unwrap_or_default();
+    let allow_unused_patches = resolve_allow_unused_patches(package, workspace_root);
     let patch_fingerprint = patch_state::compute_fingerprint(&patches);
     let importer_patch_fingerprint = (!patches.is_empty()).then_some(patch_fingerprint.as_str());
     let lockfile_patches = patch_state::lockfile_patches_from_manifest(project_dir, &patches)?;
@@ -187,12 +208,14 @@ fn current_importer_state(
         resolutions,
         catalogs,
         importer_patch_fingerprint,
+        allow_unused_patches,
         package_extensions_fingerprint,
         resolution_mode,
         auto_install_peers,
     );
     Ok(CurrentImporterState {
         patches,
+        allow_unused_patches,
         patch_fingerprint,
         lockfile_patches,
         importer_snapshot,
@@ -274,6 +297,7 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
     let current = current_importer_state(
         project_dir,
         package,
+        workspace.map(|workspace| &workspace.root_package),
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
@@ -317,6 +341,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         .and_then(|lpm| lpm.auto_install_peers)
         .or(global_auto_install_peers)
         .unwrap_or(true);
+    let allow_unused_patches = resolve_allow_unused_patches(package, Some(workspace_root));
     let mut current = importer_snapshot_for_current_manifest(
         package,
         &overrides.lpm_overrides,
@@ -324,6 +349,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         overrides.resolutions.as_ref(),
         overrides.override_catalogs,
         importer_patch_fingerprint,
+        allow_unused_patches,
         overrides.package_extensions.fingerprint(),
         crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
@@ -367,6 +393,7 @@ pub(super) fn validate_install_lockfile_state(
     let current = current_importer_state(
         input.project_dir,
         input.package,
+        input.workspace_root_package,
         input.lpm_overrides,
         input.overrides,
         input.resolutions,
@@ -397,12 +424,20 @@ pub(super) fn validate_install_lockfile_state(
     };
     let CurrentImporterState {
         patches: current_patches,
+        allow_unused_patches,
         patch_fingerprint: current_patch_fingerprint,
-        lockfile_patches: current_lockfile_patches,
+        lockfile_patches: mut current_lockfile_patches,
         importer_snapshot: current_importer_snapshot,
     } = current.with_locked_root_providers(input.project_dir, lockfile_for_validation.as_deref());
     if let Some(lockfile) = lockfile_for_validation.as_ref() {
         validate_lockfile_patch_records(input.lockfile_path, lockfile, &current_lockfile_patches)?;
+        for (selector, record) in &mut current_lockfile_patches {
+            if record.original_integrity.is_none()
+                && let Some(locked) = lockfile.patches.get(selector)
+            {
+                record.applied = locked.applied.clone();
+            }
+        }
     }
     if input.frozen_lockfile_active {
         if input.force {
@@ -445,6 +480,7 @@ pub(super) fn validate_install_lockfile_state(
 
     Ok(LockfileValidationState {
         current_patches,
+        allow_unused_patches,
         current_patch_fingerprint,
         current_lockfile_patches,
         current_importer_snapshot,
@@ -521,18 +557,9 @@ fn validate_lockfile_patch_records(
     lockfile: &lpm_lockfile::Lockfile,
     current: &lpm_lockfile::LockfilePatches,
 ) -> Result<(), LpmError> {
-    if lockfile.patches == *current {
+    let Some(diff) = first_lockfile_patch_diff(current, &lockfile.patches) else {
         return Ok(());
-    }
-
-    let diff = first_lockfile_patch_diff(current, &lockfile.patches).unwrap_or_else(|| {
-        LockfilePatchDiff {
-            selector: "<unknown>".to_string(),
-            field: "patches",
-            current: "<unknown>".to_string(),
-            lockfile: "<unknown>".to_string(),
-        }
-    });
+    };
     Err(LpmError::Lockfile(format!(
         "Patch lockfile mismatch\n  patch       {}\n  field       {}\n  current     {}\n  lockfile    {}\n  file        {}\n  hint        restore the patch file recorded in lpm.lock, or re-run `lpm patch` and `lpm patch-commit`",
         diff.selector,
@@ -554,6 +581,19 @@ fn first_lockfile_patch_diff(
     current: &lpm_lockfile::LockfilePatches,
     locked: &lpm_lockfile::LockfilePatches,
 ) -> Option<LockfilePatchDiff> {
+    if current.len() == locked.len()
+        && current
+            .iter()
+            .zip(locked.iter())
+            .all(|((ck, cv), (lk, lv))| {
+                ck == lk
+                    && cv.path == lv.path
+                    && cv.sha256 == lv.sha256
+                    && cv.original_integrity == lv.original_integrity
+            })
+    {
+        return None;
+    }
     let selectors: BTreeSet<&String> = current.keys().chain(locked.keys()).collect();
     for selector in selectors {
         match (current.get(selector), locked.get(selector)) {
@@ -578,8 +618,14 @@ fn first_lockfile_patch_diff(
                     return Some(LockfilePatchDiff {
                         selector: selector.clone(),
                         field: "original-integrity",
-                        current: current.original_integrity.clone(),
-                        lockfile: locked.original_integrity.clone(),
+                        current: current
+                            .original_integrity
+                            .clone()
+                            .unwrap_or_else(|| "<absent>".to_string()),
+                        lockfile: locked
+                            .original_integrity
+                            .clone()
+                            .unwrap_or_else(|| "<absent>".to_string()),
                     });
                 }
             }
@@ -589,7 +635,9 @@ fn first_lockfile_patch_diff(
                     field: "record",
                     current: format!(
                         "{} {} {}",
-                        current.path, current.sha256, current.original_integrity
+                        current.path,
+                        current.sha256,
+                        current.original_integrity.as_deref().unwrap_or("<range>")
                     ),
                     lockfile: "<absent>".to_string(),
                 });
@@ -601,7 +649,9 @@ fn first_lockfile_patch_diff(
                     current: "<absent>".to_string(),
                     lockfile: format!(
                         "{} {} {}",
-                        locked.path, locked.sha256, locked.original_integrity
+                        locked.path,
+                        locked.sha256,
+                        locked.original_integrity.as_deref().unwrap_or("<range>")
                     ),
                 });
             }
@@ -653,6 +703,16 @@ fn first_importer_snapshot_diff(
                 &current.patches_fingerprint,
                 &locked.patches_fingerprint,
             )
+        })
+        .or_else(|| {
+            let cur = current.allow_unused_patches.unwrap_or(false);
+            let lck = locked.allow_unused_patches.unwrap_or(false);
+            (cur != lck).then(|| MapDiff {
+                kind: "patch policy",
+                name: "allowUnusedPatches".to_string(),
+                manifest: cur.to_string(),
+                lockfile: lck.to_string(),
+            })
         })
         .or_else(|| {
             compare_option(

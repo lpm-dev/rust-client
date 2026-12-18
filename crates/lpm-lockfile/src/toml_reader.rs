@@ -6,7 +6,7 @@ use crate::error::LockfileError;
 use crate::model::{
     CatalogSnapshotEntry, CatalogSnapshots, ImporterSnapshot, LockedPackage, LockedProvenance,
     LockedRegistrySignature, LockedRootResolution, Lockfile, LockfileMetadata, LockfilePatch,
-    LockfilePatches, LockfileRuntime, RootResolutions,
+    LockfilePatchApplied, LockfilePatches, LockfileRuntime, RootResolutions,
 };
 
 pub(crate) fn deserialize_lockfile_from_toml(input: &str) -> Result<Lockfile, LockfileError> {
@@ -558,7 +558,10 @@ const ROOT_RES_REQUIRED: u32 = ROOT_RES_PACKAGE | ROOT_RES_VERSION;
 const PATCH_PATH: u32 = 1 << 0;
 const PATCH_SHA256: u32 = 1 << 1;
 const PATCH_ORIG_INTEGRITY: u32 = 1 << 2;
-const PATCH_REQUIRED: u32 = PATCH_PATH | PATCH_SHA256 | PATCH_ORIG_INTEGRITY;
+const PATCH_REQUIRED: u32 = PATCH_PATH | PATCH_SHA256;
+
+const PATCH_APPLIED_ORIG_INTEGRITY: u32 = 1 << 0;
+const PATCH_APPLIED_REQUIRED: u32 = PATCH_APPLIED_ORIG_INTEGRITY;
 
 const CAT_SPECIFIER: u32 = 1 << 0;
 const CAT_VERSION: u32 = 1 << 1;
@@ -603,6 +606,7 @@ const IMP_SUB_ROOT_ALIASES: u32 = 1 << 15;
 const IMP_PACKAGE_EXTENSIONS_FP: u32 = 1 << 16;
 const IMP_SUB_REMOVED_PEERS: u32 = 1 << 17;
 const IMP_RESOLUTION_MODE: u32 = 1 << 18;
+const IMP_ALLOW_UNUSED_PATCHES: u32 = 1 << 19;
 
 #[derive(Clone, Copy)]
 enum ImporterMapField {
@@ -747,6 +751,33 @@ impl ActivePatch {
     }
 }
 
+struct ActivePatchApplied {
+    owner: CollectionOwner,
+    patch_key: String,
+    version: String,
+    entry: LockfilePatchApplied,
+    seen: u32,
+}
+
+impl ActivePatchApplied {
+    fn new(owner: CollectionOwner, patch_key: String, version: String) -> Self {
+        Self {
+            owner,
+            patch_key,
+            version,
+            entry: LockfilePatchApplied::default(),
+            seen: 0,
+        }
+    }
+
+    fn finish(self) -> Option<(CollectionOwner, String, String, LockfilePatchApplied)> {
+        if (self.seen & PATCH_APPLIED_REQUIRED) != PATCH_APPLIED_REQUIRED {
+            return None;
+        }
+        Some((self.owner, self.patch_key, self.version, self.entry))
+    }
+}
+
 struct ActiveCatalogEntry {
     owner: CollectionOwner,
     catalog: String,
@@ -878,6 +909,7 @@ enum Section {
     RootRemovedPeers,
     RootResolution(ActiveRootResolution),
     Patch(ActivePatch),
+    PatchApplied(ActivePatchApplied),
     EmptyCatalog,
     CatalogEntry(ActiveCatalogEntry),
     Provenance,
@@ -1079,6 +1111,20 @@ impl ParserState {
                 }
                 Some(())
             }
+            Section::PatchApplied(active) => {
+                let (owner, patch_key, version, entry) = active.finish()?;
+                let map = match owner {
+                    CollectionOwner::Root => &mut self.lockfile.patches,
+                    CollectionOwner::Importer => {
+                        &mut self.active_importer.as_mut()?.snapshot.patches
+                    }
+                };
+                let patch = map.get_mut(&patch_key)?;
+                if patch.applied.insert(version, entry).is_some() {
+                    return None;
+                }
+                Some(())
+            }
             Section::CatalogEntry(active) => {
                 let (owner, cat, pkg, entry) = active.finish()?;
                 let catalogs = match owner {
@@ -1203,6 +1249,20 @@ impl ParserState {
                 }
                 self.section =
                     Section::Patch(ActivePatch::new(CollectionOwner::Root, key.to_owned()));
+                Some(())
+            }
+            "patches" if !is_array && segments.len() == 4 && segments[2].as_ref() == "applied" => {
+                let patch_key = segments[1].as_ref();
+                let version = segments[3].as_ref();
+                let patch = self.lockfile.patches.get(patch_key)?;
+                if patch.applied.contains_key(version) {
+                    return None;
+                }
+                self.section = Section::PatchApplied(ActivePatchApplied::new(
+                    CollectionOwner::Root,
+                    patch_key.to_owned(),
+                    version.to_owned(),
+                ));
                 Some(())
             }
             "catalogs" if !is_array && segments.len() == 2 => {
@@ -1441,6 +1501,21 @@ impl ParserState {
                     Section::Patch(ActivePatch::new(CollectionOwner::Importer, key.to_owned()));
                 Some(())
             }
+            (6, "patches") if segments[4].as_ref() == "applied" => {
+                let imp = self.ensure_active_importer(imp_key)?;
+                let patch_key = segments[3].as_ref();
+                let version = segments[5].as_ref();
+                let patch = imp.snapshot.patches.get(patch_key)?;
+                if patch.applied.contains_key(version) {
+                    return None;
+                }
+                self.section = Section::PatchApplied(ActivePatchApplied::new(
+                    CollectionOwner::Importer,
+                    patch_key.to_owned(),
+                    version.to_owned(),
+                ));
+                Some(())
+            }
             (4, "catalog_resolutions") => {
                 let imp = self.ensure_active_importer(imp_key)?;
                 let cat = segments[3].as_ref();
@@ -1626,7 +1701,16 @@ impl ParserState {
                 }
                 "original-integrity" => {
                     mark_bit(&mut active.seen, PATCH_ORIG_INTEGRITY)?;
-                    active.patch.original_integrity = cursor.parse_string_value()?.into_owned();
+                    active.patch.original_integrity =
+                        Some(cursor.parse_string_value()?.into_owned());
+                    Some(())
+                }
+                _ => None,
+            },
+            Section::PatchApplied(active) => match key.as_ref() {
+                "original-integrity" => {
+                    mark_bit(&mut active.seen, PATCH_APPLIED_ORIG_INTEGRITY)?;
+                    active.entry.original_integrity = cursor.parse_string_value()?.into_owned();
                     Some(())
                 }
                 _ => None,
@@ -1803,6 +1887,11 @@ impl ParserState {
                         mark_bit(&mut imp.seen, IMP_PATCHES_FP)?;
                         imp.snapshot.patches_fingerprint =
                             Some(cursor.parse_string_value()?.into_owned());
+                        Some(())
+                    }
+                    "allow-unused-patches" => {
+                        mark_bit(&mut imp.seen, IMP_ALLOW_UNUSED_PATCHES)?;
+                        imp.snapshot.allow_unused_patches = Some(cursor.parse_bool_value()?);
                         Some(())
                     }
                     "peer-dependency-rules-fingerprint" => {
@@ -2107,6 +2196,7 @@ mod tests {
                     BTreeMap::from([("zod".to_string(), "^3.24.0".to_string())]),
                 )]),
                 patches_fingerprint: Some("sha256-pfp".to_string()),
+                allow_unused_patches: Some(true),
                 peer_dependency_rules_fingerprint: Some("sha256-pdr".to_string()),
                 package_extensions_fingerprint: Some("sha256-ext".to_string()),
                 resolution_mode: Some("lowest-direct".to_string()),
@@ -2124,14 +2214,31 @@ mod tests {
                     },
                 )]),
                 ambient_peer_installs: vec!["scheduler".to_string()],
-                patches: BTreeMap::from([(
-                    "lodash@4.17.21".to_string(),
-                    LockfilePatch {
-                        path: "patches/lodash@4.17.21.patch".to_string(),
-                        sha256: format!("sha256-{}", "b".repeat(64)),
-                        original_integrity: "sha512-orig==".to_string(),
-                    },
-                )]),
+                patches: BTreeMap::from([
+                    (
+                        "lodash@4.17.21".to_string(),
+                        LockfilePatch {
+                            path: "patches/lodash@4.17.21.patch".to_string(),
+                            sha256: format!("sha256-{}", "b".repeat(64)),
+                            original_integrity: Some("sha512-orig==".to_string()),
+                            applied: BTreeMap::new(),
+                        },
+                    ),
+                    (
+                        "zod@^3.0.0".to_string(),
+                        LockfilePatch {
+                            path: "patches/zod-range.patch".to_string(),
+                            sha256: format!("sha256-{}", "c".repeat(64)),
+                            original_integrity: None,
+                            applied: BTreeMap::from([(
+                                "3.24.2".to_string(),
+                                LockfilePatchApplied {
+                                    original_integrity: "sha512-zod3242==".to_string(),
+                                },
+                            )]),
+                        },
+                    ),
+                ]),
                 catalog_resolutions: BTreeMap::from([
                     ("empty-cat".to_string(), BTreeMap::new()),
                     (
@@ -2185,7 +2292,22 @@ mod tests {
             LockfilePatch {
                 path: "patches/foo.patch".to_string(),
                 sha256: "sha256-123".to_string(),
-                original_integrity: "sha512-foo==".to_string(),
+                original_integrity: Some("sha512-foo==".to_string()),
+                applied: BTreeMap::new(),
+            },
+        );
+        lockfile.patches.insert(
+            "bar@^2.0.0".to_string(),
+            LockfilePatch {
+                path: "patches/bar-range.patch".to_string(),
+                sha256: "sha256-456".to_string(),
+                original_integrity: None,
+                applied: BTreeMap::from([(
+                    "2.1.0".to_string(),
+                    LockfilePatchApplied {
+                        original_integrity: "sha512-bar210==".to_string(),
+                    },
+                )]),
             },
         );
         lockfile.catalogs.insert(

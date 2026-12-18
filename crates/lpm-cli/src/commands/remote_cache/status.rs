@@ -300,6 +300,14 @@ pub(super) fn remote_status(
     }
 }
 
+pub(crate) async fn fetch_lpm_account_status(
+    session: Option<Arc<lpm_auth::SessionManager>>,
+) -> Result<(Option<u64>, Option<u64>, Option<String>), String> {
+    let client = super::config::resolve_lpm_client(None, session)?;
+    let fetched = client.fetch_status_async().await?;
+    Ok((fetched.usage_bytes, fetched.limit_bytes, fetched.status))
+}
+
 /// Drops the checks `lpm sessions` badges rely on, once a login or logout
 /// may have changed whose account a stored login names. Best effort: a
 /// check left behind only expires a day later.
@@ -310,6 +318,7 @@ pub(crate) fn forget_session_checks() {
     if let Err(error) = lpm_sessions::cache_check::forget_all(&root) {
         tracing::debug!(%error, "could not forget the remote cache checks for lpm sessions");
     }
+    lpm_sessions::profile::clear_cached_profile(&root);
 }
 
 /// Whether this run checks the LPM account `lpm run` uses by default: a

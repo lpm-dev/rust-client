@@ -312,6 +312,8 @@ pub(in crate::commands::install) async fn run(
     catalog_resolutions: super::super::lockfile::CatalogResolutions<'_>,
     current_patches: &HashMap<String, PatchedDependencyEntry>,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    require_locked_applied_patches: bool,
+    allow_unused_patches: bool,
     prior_patch_state: &Option<patch_state::PatchState>,
     current_patch_fingerprint: &str,
     dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
@@ -331,7 +333,6 @@ pub(in crate::commands::install) async fn run(
     let metadata_queue = Arc::new(Semaphore::new(metadata_concurrency));
     let metadata_caches = MetadataCaches::new();
     let store = PackageStore::from_root(lpm_root);
-    let patch_fingerprints = compute_patch_fingerprints(current_patches, current_lockfile_patches)?;
     let gate_stats = Arc::new(GateStats::default());
 
     let setup_ms = start.elapsed().as_millis();
@@ -622,6 +623,15 @@ pub(in crate::commands::install) async fn run(
     stage_timings.parity_ms = parity_start.elapsed().as_millis();
 
     let link_targets_start = Instant::now();
+    let patch_fingerprints = compute_patch_fingerprints(
+        current_patches,
+        current_lockfile_patches,
+        Some(project_dir),
+        require_locked_applied_patches,
+        install_packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.integrity.as_deref())),
+    )?;
     let link_targets = build_experimental_link_targets(
         project_dir,
         &store,
@@ -633,7 +643,10 @@ pub(in crate::commands::install) async fn run(
         populate_v2_local_source_objects(project_dir, &link_targets, store_v2)?;
     }
     let v2_event_plan = match store_v2_handle.as_ref() {
-        Some(store_v2) if stored_integrities_known(&install_packages, &link_targets) => {
+        Some(store_v2)
+            if current_patches.is_empty()
+                && stored_integrities_known(&install_packages, &link_targets) =>
+        {
             let v2_targets_start = Instant::now();
             let v2_targets = build_v2_targets(&install_packages, &link_targets)?;
             stage_timings.v2_targets_ms = v2_targets_start.elapsed().as_millis();
@@ -708,6 +721,7 @@ pub(in crate::commands::install) async fn run(
     stage_timings.fetch_join_ms = fetch_ms;
 
     let link_start = Instant::now();
+    let mut pre_sealed_patch_counts = SealedV2PatchCounts::new();
     let link_outcome = if let (Some((plan, _)), Some(store_v2)) =
         (v2_event_plan.as_ref(), store_v2_handle.as_deref())
     {
@@ -722,8 +736,9 @@ pub(in crate::commands::install) async fn run(
         )
         .await?
     } else {
-        let result = link_experimental_targets(
+        let (result, sealed) = link_experimental_targets(
             project_dir,
+            lpm_root,
             store_v2_handle.as_deref(),
             &install_packages,
             &link_targets,
@@ -731,7 +746,11 @@ pub(in crate::commands::install) async fn run(
             force,
             pkg.name.as_deref(),
             compatibility_bin_names,
+            current_patches,
+            current_lockfile_patches,
+            require_locked_applied_patches,
         )?;
+        pre_sealed_patch_counts = sealed;
         LinkOutcomeWithTimings {
             result,
             task_await_ms: 0,
@@ -751,15 +770,26 @@ pub(in crate::commands::install) async fn run(
         ));
     }
     retain_omitted_patch_targets(&mut omitted_patch_targets, install_packages.iter());
-    let applied_patches = apply_patches_for_install(
+    let ApplyPatchesOutcome {
+        applied: applied_patches,
+        unused: unused_patches,
+    } = apply_patches_for_install(
         current_patches,
         current_lockfile_patches,
         &link_result,
+        &pre_sealed_patch_counts,
         &store,
         project_dir,
         &omitted_patch_targets,
         store_v2_handle.is_some(),
+        store_v2_handle.as_deref().map_or(
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            lpm_store::v2::Store::object_integrity_policy,
+        ),
         lpm_root,
+        require_locked_applied_patches,
+        allow_unused_patches,
+        json_output,
     )?;
     if !applied_patches.is_empty()
         && let Some(store_v2) = store_v2_handle.as_deref()
@@ -887,6 +917,9 @@ pub(in crate::commands::install) async fn run(
         json["patches_count"] = serde_json::json!(current_patches.len());
         json["patches_fingerprint"] =
             fingerprint_json_value(current_patches.len(), current_patch_fingerprint);
+        if !unused_patches.is_empty() {
+            json["unused_patches"] = serde_json::json!(unused_patches);
+        }
         crate::security_floor::attach_security_posture(&mut json, false);
         report_capture::emit_install_json(&json);
     } else if reports {
@@ -1182,6 +1215,7 @@ fn build_experimental_link_targets(
 #[allow(clippy::too_many_arguments)]
 fn link_experimental_targets(
     project_dir: &Path,
+    lpm_root: &lpm_common::LpmRoot,
     store_v2: Option<&lpm_store::v2::Store>,
     packages: &[InstallPackage],
     link_targets: &[Arc<LinkTarget>],
@@ -1189,28 +1223,37 @@ fn link_experimental_targets(
     force: bool,
     self_package_name: Option<&str>,
     compatibility_bin_names: &[String],
-) -> Result<LinkResult, LpmError> {
+    current_patches: &HashMap<String, PatchedDependencyEntry>,
+    current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    require_locked_applied_patches: bool,
+) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
     if let Some(store_v2) = store_v2 {
         let v2_targets = build_v2_targets(packages, link_targets)?;
-        return lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+        return link_v2_packages_with_patched_entries_sealed(
             project_dir,
             v2_targets,
             store_v2,
+            lpm_root,
             linker_mode,
             self_package_name,
             compatibility_bin_names,
+            true,
+            current_patches,
+            current_lockfile_patches,
+            require_locked_applied_patches,
         );
     }
 
     let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
-    match linker_mode {
+    let result = match linker_mode {
         lpm_linker::LinkerMode::Hoisted => {
-            lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, self_package_name)
+            lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, self_package_name)?
         }
         lpm_linker::LinkerMode::Isolated => {
-            lpm_linker::link_packages(project_dir, &v1_targets, force, self_package_name)
+            lpm_linker::link_packages(project_dir, &v1_targets, force, self_package_name)?
         }
-    }
+    };
+    Ok((result, SealedV2PatchCounts::new()))
 }
 
 async fn finish_v2_event_driven_link(

@@ -11950,7 +11950,10 @@ async fn a_lockfile_from_before_optional_peer_edges_keeps_them_required_until_th
         let context = format!("version {aged_version}");
         let project = peer_on_an_optional_root_project();
         install_succeeds(&project, &mock, &[], &context);
-        assert_eq!(locked_peer_consumer_edge(&project), (15, true));
+        assert_eq!(
+            locked_peer_consumer_edge(&project),
+            (lpm_lockfile::LOCKFILE_VERSION, true)
+        );
         age_lockfile_to(&project, aged_version);
 
         install_succeeds(&project, &mock, &[], &context);
@@ -11971,7 +11974,11 @@ async fn a_lockfile_from_before_optional_peer_edges_keeps_them_required_until_th
         );
 
         install_succeeds(&project, &mock, &["--force"], &context);
-        assert_eq!(locked_peer_consumer_edge(&project), (15, true), "{context}");
+        assert_eq!(
+            locked_peer_consumer_edge(&project),
+            (lpm_lockfile::LOCKFILE_VERSION, true),
+            "{context}"
+        );
         install_succeeds(
             &project,
             &mock,
@@ -12022,7 +12029,10 @@ async fn adding_a_package_records_optional_peer_edges_on_the_rows_an_older_lockf
         "the add resolves only the added package and keeps the locked rows: {report}"
     );
 
-    assert_eq!(locked_peer_consumer_edge(&project), (15, true));
+    assert_eq!(
+        locked_peer_consumer_edge(&project),
+        (lpm_lockfile::LOCKFILE_VERSION, true)
+    );
     install_succeeds(
         &project,
         &mock,
@@ -23023,7 +23033,8 @@ async fn adding_a_package_records_optional_dependency_slots_on_the_rows_an_older
         lpm_lockfile::Lockfile::read_from_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
     assert_eq!(
-        lockfile.metadata.lockfile_version, 15,
+        lockfile.metadata.lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION,
         "every kept row now records its optional slots"
     );
     let host = lockfile

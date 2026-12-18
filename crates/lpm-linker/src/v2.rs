@@ -299,14 +299,10 @@ fn link_packages_v2_with_plan(
     // the parallelism gain.
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    #[cfg(target_os = "macos")]
-    const PARALLEL_THRESHOLD: usize = 32;
-    #[cfg(not(target_os = "macos"))]
-    const PARALLEL_THRESHOLD: usize = 8;
 
     let linked_count_atomic = AtomicUsize::new(0);
     let materialized_results: Vec<Result<MaterializedPackage, LpmError>> =
-        if augmented_slice.len() > PARALLEL_THRESHOLD {
+        if augmented_slice.len() > V2_LINK_PARALLEL_THRESHOLD {
             augmented_slice
                 .par_iter()
                 .map(|v2t| {
@@ -609,16 +605,68 @@ pub fn link_v2_one(
         .map(|(materialized, freshly_populated, _)| (materialized, freshly_populated))
 }
 
+#[cfg(target_os = "macos")]
+const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 32;
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 8;
+
+/// Minimum target count before virtual-store link materialization fans out on
+/// rayon. Below this threshold, thread-pool overhead exceeds parallelism gains.
+pub const V2_LINK_PARALLEL_THRESHOLD: usize = DEFAULT_V2_LINK_PARALLEL_THRESHOLD;
+
+pub fn link_v2_one_with_timings(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+) -> Result<(MaterializedPackage, bool, lpm_store::v2::LinkEntryTimings), LpmError> {
+    link_v2_one_inner(plan, target, store, None, false)
+}
+
+/// Materialize one virtual-store link entry, invoking `post_stage(staging_package_dir, pristine_object_dir)`
+/// inside the store's private staging directory before the atomic rename into
+/// `v2/links/<graph_key>`.
+pub fn link_v2_one_with_post_stage<F>(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+    mut post_stage: F,
+) -> Result<(MaterializedPackage, bool), LpmError>
+where
+    F: FnMut(&Path, &Path) -> Result<bool, LpmError>,
+{
+    link_v2_one_inner(plan, target, store, Some(&mut post_stage), false)
+        .map(|(materialized, freshly_populated, _)| (materialized, freshly_populated))
+}
+
+/// Force an atomic re-stage of one virtual-store link entry through
+/// `post_stage` inside a private staging directory before swapping it in.
+pub fn link_v2_one_with_post_stage_force_restage<F>(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+    mut post_stage: F,
+) -> Result<(MaterializedPackage, bool), LpmError>
+where
+    F: FnMut(&Path, &Path) -> Result<bool, LpmError>,
+{
+    link_v2_one_inner(plan, target, store, Some(&mut post_stage), true)
+        .map(|(materialized, freshly_populated, _)| (materialized, freshly_populated))
+}
+
+type PostStageHook<'a> = &'a mut dyn FnMut(&Path, &Path) -> Result<bool, LpmError>;
+
 #[tracing::instrument(
     target = "lpm_install_timeline",
     level = "trace",
     name = "link_one",
     skip_all
 )]
-pub fn link_v2_one_with_timings(
+fn link_v2_one_inner(
     plan: &LinkPlanV2,
     target: &V2Target,
     store: &Store,
+    post_stage: Option<PostStageHook<'_>>,
+    force_restage: bool,
 ) -> Result<(MaterializedPackage, bool, lpm_store::v2::LinkEntryTimings), LpmError> {
     // Per-package span. Records name+version so Tracy can attribute
     // time to specific slow packages.
@@ -628,12 +676,24 @@ pub fn link_v2_one_with_timings(
         version = %target.target.version,
     )
     .entered();
-    let entry = populate_one(target, store, &plan.key_map, &plan.meta_platform)?;
+    let entry = populate_one_inner(
+        target,
+        store,
+        &plan.key_map,
+        &plan.meta_platform,
+        post_stage,
+        force_restage,
+    )?;
     if !entry.freshly_populated {
         plan.reused_link_keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(entry.key.dir_name().to_string());
+    } else if force_restage {
+        plan.reused_link_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(entry.key.dir_name());
     }
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
@@ -1270,11 +1330,13 @@ struct PopulatedEntry {
     timings: lpm_store::v2::LinkEntryTimings,
 }
 
-fn populate_one(
+fn populate_one_inner(
     v2t: &V2Target,
     store: &Store,
     key_map: &KeyMap,
     meta_platform: &Arc<LinkMetaPlatform>,
+    post_stage: Option<PostStageHook<'_>>,
+    force_restage: bool,
 ) -> Result<PopulatedEntry, LpmError> {
     let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
         LpmError::Store(format!(
@@ -1391,12 +1453,28 @@ fn populate_one(
         platform: Arc::clone(meta_platform),
     };
     let entry = match (
+        force_restage,
         v2t.fresh_object.as_ref(),
         v2t.verified_object_integrity.as_ref(),
+        post_stage,
     ) {
-        (Some(object), _) => store.populate_link_entry_with_fresh_object(request, object)?,
-        (None, Some(digest)) => store.populate_link_entry_with_verified_object(request, digest)?,
-        (None, None) => store.populate_link_entry(request)?,
+        (true, _, _, Some(hook)) => store.repopulate_link_entry_with_post_stage(request, hook)?,
+        (false, Some(object), _, Some(hook)) => {
+            store.populate_link_entry_with_fresh_object_and_post_stage(request, object, hook)?
+        }
+        (_, Some(object), _, None) => {
+            store.populate_link_entry_with_fresh_object(request, object)?
+        }
+        (false, None, Some(digest), Some(hook)) => {
+            store.populate_link_entry_with_verified_object_and_post_stage(request, digest, hook)?
+        }
+        (_, None, Some(digest), None) => {
+            store.populate_link_entry_with_verified_object(request, digest)?
+        }
+        (false, None, None, Some(hook)) => {
+            store.populate_link_entry_with_post_stage(request, hook)?
+        }
+        (_, None, None, None) => store.populate_link_entry(request)?,
     };
     Ok(PopulatedEntry {
         key,

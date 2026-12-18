@@ -43,8 +43,8 @@ pub mod v3;
 
 pub use baseline::{
     InstalledPackageBaseline, PackageBaselineLayout, V2BaselineIndex, V2LinkWrites,
-    begin_v2_link_writes, drop_v2_link_guard, find_installed_package_baseline,
-    find_installed_package_baseline_by_identity,
+    begin_v2_link_writes, begin_v2_link_writes_preserving_snapshots, drop_v2_link_guard,
+    find_installed_package_baseline, find_installed_package_baseline_by_identity,
     find_installed_package_baseline_by_identity_indexed, find_installed_package_baseline_indexed,
     find_unique_installed_package_baseline, find_v2_baseline_for_package_dir,
     forget_v2_link_snapshot,

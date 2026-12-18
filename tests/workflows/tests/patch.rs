@@ -702,7 +702,7 @@ fn patch_commit_updates_lockfile_patch_checksum_record() {
     let lockfile = lpm_lockfile::Lockfile::read_fast(&project.path().join("lpm.lock")).unwrap();
     let record = lockfile.patches.get("lodash@4.17.21").unwrap();
     assert_eq!(record.path, "patches/lodash@4.17.21.patch");
-    assert_eq!(record.original_integrity, integrity);
+    assert_eq!(record.original_integrity, Some(integrity));
     assert_eq!(
         record.sha256,
         patch_sha256(&project, "patches/lodash@4.17.21.patch")
@@ -961,7 +961,8 @@ fn workspace_member_patch_commit_and_remove_change_only_its_root_projection() {
         lpm_lockfile::LockfilePatch {
             path: "patches/sibling.patch".into(),
             sha256: "sha256-sibling".into(),
-            original_integrity: "sha512-sibling".into(),
+            original_integrity: Some("sha512-sibling".into()),
+            applied: Default::default(),
         },
     );
     root_lockfile
@@ -1985,21 +1986,32 @@ fn patch_dist_tag_selector_is_a_usage_error_with_the_parser_exit_status() {
 }
 
 #[test]
-fn patch_remove_range_selector_is_a_usage_error_that_leaves_the_manifest_alone() {
+fn patch_remove_unregistered_range_selector_reports_not_found_and_leaves_manifest_alone() {
     let project = TempProject::empty(TWO_LODASH_PATCHES);
 
     let (status, envelope) = json_failure(&project, &["patch-remove", "lodash@^4.0.0"]);
 
-    assert_eq!(status, Some(2), "{envelope}");
-    assert_eq!(envelope["error_code"], "usage", "{envelope}");
-    assert_eq!(envelope["kind"], "value_validation", "{envelope}");
+    assert_eq!(status, Some(1), "{envelope}");
+    assert_eq!(envelope["error_code"], "not_found", "{envelope}");
     assert!(
         envelope["error"]
             .as_str()
             .unwrap()
-            .contains("does not accept range selector lodash@^4.0.0"),
+            .contains("no patch entry found for lodash@^4.0.0"),
         "{envelope}"
     );
+    assert_eq!(project.read_file("package.json"), TWO_LODASH_PATCHES);
+}
+
+#[test]
+fn patch_remove_dist_tag_selector_is_a_usage_error_that_leaves_the_manifest_alone() {
+    let project = TempProject::empty(TWO_LODASH_PATCHES);
+
+    let (status, envelope) = json_failure(&project, &["patch-remove", "lodash@latest"]);
+
+    assert_eq!(status, Some(2), "{envelope}");
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert_eq!(envelope["kind"], "value_validation", "{envelope}");
     assert_eq!(project.read_file("package.json"), TWO_LODASH_PATCHES);
 }
 

@@ -101,9 +101,9 @@ pub fn build_snapshot_from_registry(
             (None, None)
         };
 
-        let last_run = read_recent_runs(&store.runs_dir(), &job.id, 1)?
-            .into_iter()
-            .last();
+        let last_run = read_recent_runs(&store.runs_dir(), &job.id, 1)
+            .ok()
+            .and_then(|runs| runs.into_iter().last());
 
         let project_missing = match &job.scope {
             JobScope::Global => false,

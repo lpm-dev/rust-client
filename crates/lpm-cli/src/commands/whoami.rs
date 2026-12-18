@@ -338,14 +338,14 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
 }
 
 /// A service other than a registry that LPM holds a credential for.
-struct Integration {
-    name: &'static str,
-    status: String,
-    storage: auth::AuthStorageStatus,
+pub(crate) struct Integration {
+    pub(crate) name: &'static str,
+    pub(crate) status: String,
+    pub(crate) storage: auth::AuthStorageStatus,
 }
 
 /// Socket.dev and Vercel, each when LPM has a credential for it.
-fn integrations() -> Vec<Integration> {
+pub(crate) fn integrations() -> Vec<Integration> {
     let mut integrations = Vec::with_capacity(2);
     if let Some(credential) = lpm_auth::resolve_socket_credential() {
         let source = credential.source();
@@ -401,7 +401,7 @@ fn build_registries_json(lpm_storage: auth::AuthStorageStatus) -> Vec<serde_json
     regs
 }
 
-fn active_auth_storage_status(
+pub(crate) fn active_auth_storage_status(
     client: &RegistryClient,
 ) -> Result<auth::AuthStorageStatus, LpmError> {
     let Some(session) = client.session() else {
@@ -423,7 +423,7 @@ fn login_command_for_registry(registry_url: &str) -> String {
 }
 
 /// The plan's name as lpm.dev shows it: the free plan is Hobby.
-fn format_plan_tier(tier: &str) -> String {
+pub(crate) fn format_plan_tier(tier: &str) -> String {
     match tier.to_ascii_lowercase().as_str() {
         "free" => "Hobby".to_string(),
         "org" => "Organization".to_string(),
@@ -437,7 +437,7 @@ fn format_plan_tier(tier: &str) -> String {
     }
 }
 
-fn mask_email_for_display(email: &str) -> String {
+pub(crate) fn mask_email_for_display(email: &str) -> String {
     let Some((local, domain)) = email.split_once('@') else {
         return email.to_string();
     };

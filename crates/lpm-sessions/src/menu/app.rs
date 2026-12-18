@@ -6,11 +6,37 @@ use super::launch::ReadySignal;
 use super::main_queue::run_on_main;
 use super::refresh::RefreshState;
 use crate::control::{ControlServer, MenuIdentity, Operation};
+use crate::crons::{
+    CronJobItem, CronTabSnapshot, format_failed_relative, format_future_relative,
+    load_crons_snapshot, now_utc_secs, read_cron_log_content, toggle_cron_enabled,
+    trigger_cron_run_detached, verify_cron_log_for_reveal,
+};
+use crate::favicon::{FaviconCache, project_monogram};
 use crate::label::LabelCache;
 use crate::model::{
     CacheBadge, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms, snapshot_and_prune,
 };
+use crate::profile::{
+    ConnectionSeverity, ConnectionVerifyResult, LogoutOutcome, PROFILE_DASHBOARD_URL,
+    PROFILE_DOCS_URL, ProfileConnection, ProfileSnapshot, StorePruneResult, avatar_initial,
+    fetch_profile_snapshot, format_binary_bytes, format_decimal_bytes,
+    now_utc_secs as profile_now_utc_secs, read_cached_profile, run_logout, run_store_prune,
+    usage_ratio, verify_connection,
+};
+use crate::qr::{
+    HTTPS_TRUST_DOCS_URL, HttpsTrustHint, PhoneAccess, PhoneDestination, PhonePlan,
+    PhoneResolveError, encode_qr_bmp, recommended_qr_module_px, resolve_phone_plan,
+};
+use crate::tunnel::{
+    ManagedTunnel, ManagedTunnelPhase, ManagedTunnelSupervisor, SessionTunnelEvent, TunnelFailure,
+    validate_loopback_inspector_url,
+};
+use crate::update::{
+    SelfUpdateOutcome, UpdateAvailable, cached_update_for_current_version, format_header_version,
+    is_version_newer, run_self_update,
+};
 use lpm_common::LpmRoot;
+use lpm_cron::{JobHealthState, RunStatus};
 use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -21,30 +47,53 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSBezelStyle, NSBox, NSBoxType, NSButton, NSColor, NSControlSize, NSEvent,
-    NSEventModifierFlags, NSFont, NSImage, NSLayoutAttribute, NSLineBreakMode, NSPasteboard,
-    NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSScrollView, NSScroller, NSScrollerStyle,
-    NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSUserInterfaceLayoutOrientation,
-    NSVariableStatusItemLength, NSView, NSViewController, NSWorkspace,
+    NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute,
+    NSLineBreakMode, NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPopover,
+    NSPopoverBehavior, NSPopoverDelegate, NSScrollView, NSScroller, NSScrollerStyle, NSStackView,
+    NSStatusBar, NSStatusItem, NSSwitch, NSTextAlignment, NSTextField,
+    NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSViewController,
+    NSWorkspace,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
-    NSArray, NSData, NSNotification, NSPoint, NSRect, NSRectEdge, NSString, NSURL,
+    NSArray, NSData, NSNotification, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURL,
 };
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
-const CONTENT_WIDTH: CGFloat = 400.0;
+const CONTENT_WIDTH: CGFloat = 480.0;
 const MAX_ROWS_HEIGHT: CGFloat = 460.0;
 /// The width of a line inside the popover's margins.
 const LINE_WIDTH: CGFloat = CONTENT_WIDTH - 32.0;
+const PROJECT_ICON_SIZE: CGFloat = 28.0;
+const PROJECT_TILE_BOX: CGFloat = 30.0;
+const PROJECT_TILE_GAP: CGFloat = 10.0;
+const QR_IMAGE_SIZE: CGFloat = 176.0;
 const PASTEBOARD_STRING_TYPE: &str = "public.utf8-plain-text";
 const WAKE_NOTIFICATION: &str = "NSWorkspaceDidWakeNotification";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ActiveTab {
+    #[default]
+    Sessions,
+    Crons,
+    Profile,
+}
 
 /// Work the main thread hands the worker.
 enum WorkerRequest {
     Refresh,
+    CheckUpdate,
+    RefreshCrons,
+    OpenCronLog {
+        job_id: String,
+        name: String,
+        log_file: Option<String>,
+        fallback_message: Option<String>,
+        request_id: u64,
+    },
     /// Keep the control socket reachable; off the main thread, so a home on
     /// a mount that stops answering never stalls the menu bar.
     KeepReachable(std::sync::Weak<crate::control::ServedControl>),
@@ -53,7 +102,38 @@ enum WorkerRequest {
         generation: u64,
         then: UrlUse,
     },
+    ResolvePhone {
+        id: DevSessionId,
+        generation: u64,
+        title: String,
+        request_id: u64,
+        is_refresh: bool,
+    },
     RevealFolder(PathBuf),
+    RevealCronLog {
+        job_id: String,
+        log_file: String,
+    },
+}
+
+struct SnapshotWithIcons {
+    snapshot: Snapshot,
+    favicons: HashMap<PathBuf, Arc<[u8]>>,
+    update_available: Option<UpdateAvailable>,
+}
+
+struct CronsWithIcons {
+    snapshot: CronTabSnapshot,
+    favicons: HashMap<PathBuf, Arc<[u8]>>,
+    update_available: Option<UpdateAvailable>,
+}
+
+struct CronLogViewState {
+    job_id: String,
+    name: String,
+    content: String,
+    log_file: Option<String>,
+    scroll_to_bottom: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +172,15 @@ impl CheckedAt {
             _ => std::time::Duration::MAX,
         }
     }
+
+    /// Total time since the check began, including any worker time spent in
+    /// subprocesses or table scans; unknown counts as too old.
+    fn elapsed_since_start(self, now: Option<std::time::Duration>) -> std::time::Duration {
+        match (self.began, now) {
+            (Some(began), Some(now)) => now.saturating_sub(began),
+            _ => std::time::Duration::MAX,
+        }
+    }
 }
 
 /// The time on a clock that keeps counting while the Mac sleeps.
@@ -126,48 +215,255 @@ fn after_resolution(
 
 /// What the worker or the control socket hands back.
 enum MainMessage {
-    Snapshot(Result<Snapshot, String>),
+    Snapshot(Result<SnapshotWithIcons, String>),
+    WorkerStopped,
+    UpdateChecked(Option<UpdateAvailable>),
+    SelfUpdateFinished(SelfUpdateOutcome, Option<UpdateAvailable>),
+    CronsLoaded(Result<CronsWithIcons, String>),
+    CronActionFinished {
+        job_id: String,
+        result: Result<(), String>,
+    },
+    CronLogLoaded {
+        request_id: u64,
+        result: Result<CronLogViewState, String>,
+    },
+    ProfileAccountInvalidated {
+        request_id: u64,
+    },
+    ProfileCacheHint {
+        request_id: u64,
+        snapshot: ProfileSnapshot,
+    },
+    ProfileSubprocessStarted {
+        request_id: u64,
+    },
+    ProfileValidationUnchanged {
+        request_id: u64,
+    },
+    ProfileLoaded {
+        request_id: u64,
+        result: Result<ProfileSnapshot, String>,
+        disk_cached: bool,
+    },
+    ConnectionVerified {
+        connection_id: String,
+        verify_epoch: u64,
+        result: Result<ConnectionVerifyResult, String>,
+    },
+    StorePruned(Result<StorePruneResult, String>),
+    LogoutFinished(LogoutOutcome),
     /// A checked preview URL, with when the check ran.
     Resolved(Result<String, String>, UrlUse, CheckedAt),
+    /// Verified phone-reachable destinations, tagged with its presentation
+    /// request ID so stale replies after closing or switching are discarded.
+    PhoneResolved(Result<PhonePlan, PhoneResolveError>, CheckedAt, u64, bool),
+    /// Status or telemetry update from a menubar-managed tunnel child.
+    TunnelEvent(DevSessionId, u64, SessionTunnelEvent),
     FolderChecked(Result<PathBuf, String>),
     /// Acknowledge through the sender, then show the popover.
     Reveal(Ticket, Option<std::time::Duration>),
     /// Take the ticket, then quit.
     Quit(Ticket),
     RecordsChanged,
+    CronsChanged,
+    HomeChanged,
     /// The LPM home the menu locked was replaced.
     Orphaned,
 }
 
 /// What a button in the popover does, by its tag.
 enum RowAction {
+    SelectTab(ActiveTab),
+    RunSelfUpdate,
+    ToggleCron {
+        job_id: String,
+        enable: bool,
+    },
+    RunCronNow {
+        job_id: String,
+    },
+    OpenCronLog {
+        job_id: String,
+        name: String,
+        log_file: Option<String>,
+        fallback_message: Option<String>,
+    },
+    CloseCronLog,
+    RevealCronLog {
+        job_id: String,
+        log_file: String,
+    },
+    ToggleStoreManage,
+    RunStorePrune,
+    VerifyConnection(String),
+    ToggleLogoutPrompt,
+    ConfirmLogout,
     Resolve {
         id: DevSessionId,
         generation: u64,
         then: UrlUse,
     },
+    OpenPhone {
+        id: DevSessionId,
+        generation: u64,
+        title: String,
+    },
+    ClosePhone,
+    SelectPhoneDestination {
+        index: usize,
+        url: String,
+    },
+    TogglePhoneTokenQr,
+    CopyDirect {
+        text: String,
+        notice: Option<String>,
+        secret: bool,
+    },
+    OpenExternalUrl(&'static str),
+    OpenInspectorUrl(String),
+    OpenLatestTunnelError(DevSessionId),
+    ToggleTunnelPrompt {
+        id: DevSessionId,
+        generation: u64,
+    },
+    StartManagedTunnel {
+        id: DevSessionId,
+        generation: u64,
+        public: bool,
+    },
+    StopManagedTunnel(DevSessionId),
+    ToggleTunnelCard(DevSessionId),
+    DismissTunnelFailure(DevSessionId),
     RevealFolder(PathBuf),
     ToggleDetails(String),
 }
 
+struct PhoneViewState {
+    plan: PhonePlan,
+    selected: usize,
+    selected_url: Option<String>,
+}
+
+impl PhoneViewState {
+    fn still_matches(&self, snapshot: &Snapshot) -> bool {
+        let mut matches = snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.id.as_ref() == Some(&self.plan.session_id));
+        let Some(session) = matches.next() else {
+            return false;
+        };
+        if matches.next().is_some() {
+            return false;
+        }
+        if session.generation != Some(self.plan.generation)
+            || session.state != SessionState::Ready
+            || session.preview.as_ref().is_none_or(|p| !p.listening)
+        {
+            return false;
+        }
+        let had_lan = self
+            .plan
+            .destinations
+            .iter()
+            .any(|d| matches!(d.access, PhoneAccess::Lan { .. }));
+        let had_tunnel = self.plan.destinations.iter().any(|d| {
+            matches!(
+                d.access,
+                PhoneAccess::PublicTunnel { .. }
+                    | PhoneAccess::ProtectedTunnel { .. }
+                    | PhoneAccess::UnknownTunnel { .. }
+            )
+        });
+        if had_lan && session.lan.is_none() {
+            return false;
+        }
+        if had_tunnel && session.tunnel.is_none() {
+            return false;
+        }
+        true
+    }
+}
+
+struct LiveTunnelWidgets {
+    requests: Retained<NSTextField>,
+    error_button: Option<Retained<NSButton>>,
+    error_label: Option<Retained<NSTextField>>,
+    websockets: Option<Retained<NSTextField>>,
+}
+
 struct Ui {
     status_item: Retained<NSStatusItem>,
+    /// Tiny blue badge dot anchored to the menu bar icon when an update is cached.
+    update_dot: RefCell<Option<Retained<NSView>>>,
     popover: Retained<NSPopover>,
     view_controller: Retained<NSViewController>,
     /// The popover's one content view; a render replaces what it holds.
     container: Retained<NSView>,
-    /// The header's count, updated in place while a scan runs.
+    /// The contextual summary count, updated in place while a scan runs.
     summary: RefCell<Option<Retained<NSTextField>>>,
     /// The footer's Refresh button, whose title follows the scan in place.
     refresh_button: RefCell<Option<Retained<NSButton>>>,
     /// The rows' scroll view, whose position survives a re-render.
     scroll: RefCell<Option<Retained<NSScrollView>>>,
+    /// Retained metric labels for expanded live tunnel cards, updated in place
+    /// so request bursts never tear down buttons or drop clicks.
+    live_tunnels: RefCell<HashMap<DevSessionId, LiveTunnelWidgets>>,
 }
 
 #[derive(Default)]
 struct ViewState {
+    active_tab: ActiveTab,
+    update_available: Option<UpdateAvailable>,
+    installed_update_version: Option<String>,
+    updating: bool,
     refresh: RefreshState,
+    favicons: HashMap<PathBuf, Arc<[u8]>>,
+    cron_favicons: HashMap<PathBuf, Arc<[u8]>>,
+    crons: Option<CronTabSnapshot>,
+    crons_error: Option<String>,
+    crons_loading: bool,
+    crons_show_loading: bool,
+    crons_stale: bool,
+    cron_busy_ids: HashSet<String>,
+    cron_log: Option<CronLogViewState>,
+    cron_log_request_id: u64,
+    profile: Option<ProfileSnapshot>,
+    profile_was_disk_cached: bool,
+    profile_error: Option<String>,
+    profile_loading: bool,
+    profile_in_flight_request_id: Option<u64>,
+    profile_in_flight_forced: bool,
+    profile_pending_force: bool,
+    profile_request_id: u64,
+    profile_verify_epoch: u64,
+    store_manage_open: bool,
+    store_pruning: bool,
+    logout_prompt_open: bool,
+    logging_out: bool,
+    verifying_connections: HashSet<String>,
+    phone: Option<PhoneViewState>,
+    /// Explicit opt-in inside the phone view to encode a menubar-owned
+    /// protected tunnel's `?__tunnel_auth=` access link; always reset on close/wake.
+    phone_reveal_token: bool,
+    /// Incremented whenever the phone view opens, closes, or the popover
+    /// hides/wakes, so late worker replies cannot resurrect a dismissed view.
+    phone_request_id: u64,
+    /// Scroll offset saved when entering `phone_view` so returning restores it.
+    saved_scroll_origin: Option<NSPoint>,
+    /// Menubar-managed tunnels keyed by `DevSessionId` with their `run_id`.
+    managed_tunnels: HashMap<DevSessionId, (u64, ManagedTunnel)>,
+    /// Explicitly stopped `(session_id, run_id)` pairs awaiting terminal events so
+    /// capture-cleanup errors can still surface as notices.
+    stopping_tunnels: HashSet<(DevSessionId, u64)>,
+    /// Session `(id, generation)` currently showing the inline Start Protected / Public chooser.
+    tunnel_prompt_for: Option<(DevSessionId, u64)>,
+    /// Sessions whose live tunnel card (or upgrade/failure card) is expanded.
+    expanded_tunnel_cards: HashSet<DevSessionId>,
     notice: Option<String>,
+    /// Notice recorded while the popover was closed, promoted on next open.
+    pending_closed_notice: Option<String>,
     expanded: HashSet<String>,
     actions: Vec<RowAction>,
     /// Counts renders. A button's tag carries the render that made it, so a
@@ -180,6 +476,247 @@ struct ViewState {
     phase: PopoverPhase,
     /// A click or reveal that came while the popover was closing.
     show_when_closed: bool,
+}
+
+impl ViewState {
+    fn close_phone(&mut self, preserve_saved_scroll: bool) -> bool {
+        let had_phone = self.phone.take().is_some();
+        self.phone_reveal_token = false;
+        self.phone_request_id = self.phone_request_id.wrapping_add(1);
+        if !preserve_saved_scroll {
+            self.saved_scroll_origin = None;
+        }
+        QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+        had_phone
+    }
+
+    fn close_cron_log(&mut self, preserve_saved_scroll: bool) -> bool {
+        let had_log = self.cron_log.take().is_some();
+        self.cron_log_request_id = self.cron_log_request_id.wrapping_add(1);
+        if !preserve_saved_scroll {
+            self.saved_scroll_origin = None;
+        }
+        had_log
+    }
+
+    fn begin_profile_refresh(&mut self, force: bool, now_utc: i64) -> ProfileRefreshPlan {
+        if let Some(in_flight_id) = self.profile_in_flight_request_id {
+            if in_flight_id != self.profile_request_id {
+                // An earlier logout or store prune invalidated the running fetch;
+                // queue a single follow-up for forced and non-forced callers alike.
+                self.profile_loading = true;
+                self.profile_pending_force = true;
+            } else if force && !self.profile_in_flight_forced {
+                self.profile_request_id = self.profile_request_id.wrapping_add(1);
+                self.profile_loading = true;
+                self.profile_pending_force = true;
+            }
+            return ProfileRefreshPlan::Skip;
+        }
+        self.profile_request_id = self.profile_request_id.wrapping_add(1);
+        self.profile_in_flight_request_id = Some(self.profile_request_id);
+        self.profile_in_flight_forced = force;
+        self.profile_pending_force = false;
+        let fresh_in_memory = (!force)
+            .then(|| {
+                self.profile
+                    .as_ref()
+                    .filter(|snap| snap.is_fresh_at(now_utc))
+                    .map(|snap| FreshInMemoryProfile {
+                        generation: snap.account_generation.clone(),
+                        observed_at_utc: snap.observed_at_utc,
+                        had_disk_cache: self.profile_was_disk_cached,
+                    })
+            })
+            .flatten();
+        if fresh_in_memory.is_none() {
+            self.profile_loading = true;
+        }
+        ProfileRefreshPlan::Spawn {
+            request_id: self.profile_request_id,
+            force,
+            fresh_in_memory,
+        }
+    }
+
+    fn install_profile_snapshot(&mut self, snapshot: ProfileSnapshot, disk_cached: bool) -> bool {
+        let account_changed = self.profile.as_ref().is_some_and(|prev| {
+            prev.logged_in != snapshot.logged_in
+                || prev.account_generation != snapshot.account_generation
+                || prev.username != snapshot.username
+        });
+        if account_changed {
+            self.verifying_connections.clear();
+            self.profile_verify_epoch = self.profile_verify_epoch.wrapping_add(1);
+        }
+        let content_changed = self
+            .profile
+            .as_ref()
+            .is_none_or(|prev| !prev.same_visible_content(&snapshot));
+        self.profile = Some(snapshot);
+        self.profile_was_disk_cached = disk_cached;
+        content_changed
+    }
+
+    fn apply_profile_account_invalidated(&mut self, request_id: u64) -> bool {
+        if self.profile_request_id != request_id {
+            return false;
+        }
+        let had_profile = self.profile.take().is_some();
+        self.profile_was_disk_cached = false;
+        self.profile_error = None;
+        self.profile_loading = true;
+        self.verifying_connections.clear();
+        self.profile_verify_epoch = self.profile_verify_epoch.wrapping_add(1);
+        had_profile && self.active_tab == ActiveTab::Profile
+    }
+
+    fn apply_profile_cache_hint(&mut self, request_id: u64, snapshot: ProfileSnapshot) -> bool {
+        if self.profile_request_id != request_id || self.profile.is_some() {
+            return false;
+        }
+        let changed = self.install_profile_snapshot(snapshot, true);
+        self.active_tab == ActiveTab::Profile && changed
+    }
+
+    fn apply_profile_validation_unchanged(&mut self, request_id: u64) -> ProfileLoadedOutcome {
+        self.profile_in_flight_request_id = None;
+        self.profile_in_flight_forced = false;
+        let retry_force = std::mem::take(&mut self.profile_pending_force);
+        if self.profile_request_id != request_id {
+            if !retry_force {
+                self.profile_loading = false;
+            }
+            return ProfileLoadedOutcome {
+                should_render: false,
+                retry_force,
+            };
+        }
+        self.profile_loading = false;
+        ProfileLoadedOutcome {
+            should_render: false,
+            retry_force,
+        }
+    }
+
+    fn apply_profile_loaded(
+        &mut self,
+        request_id: u64,
+        result: Result<ProfileSnapshot, String>,
+        disk_cached: bool,
+    ) -> ProfileLoadedOutcome {
+        self.profile_in_flight_request_id = None;
+        self.profile_in_flight_forced = false;
+        if self.profile_request_id != request_id {
+            let retry_force = std::mem::take(&mut self.profile_pending_force);
+            if !retry_force {
+                self.profile_loading = false;
+            }
+            return ProfileLoadedOutcome {
+                should_render: false,
+                retry_force,
+            };
+        }
+        self.profile_loading = false;
+        let mut changed = false;
+        match result {
+            Ok(snapshot) => {
+                if self.profile_error.take().is_some() {
+                    changed = true;
+                }
+                if self.install_profile_snapshot(snapshot, disk_cached) {
+                    changed = true;
+                }
+            }
+            Err(error) => {
+                let clean = lpm_common::sanitize_server_text(&error, 200);
+                if self.profile_error.as_deref() != Some(clean.as_str()) || self.profile.is_none() {
+                    self.profile_error = Some(clean);
+                    changed = true;
+                }
+            }
+        }
+        let retry_force = std::mem::take(&mut self.profile_pending_force);
+        ProfileLoadedOutcome {
+            should_render: self.active_tab == ActiveTab::Profile && changed,
+            retry_force,
+        }
+    }
+
+    fn apply_store_pruned(&mut self, result: Result<StorePruneResult, String>) -> bool {
+        self.store_pruning = false;
+        self.store_manage_open = false;
+        // Invalidate any in-flight pre-prune fetch and expire any in-memory
+        // snapshot so post-prune store totals are always reloaded.
+        self.profile_request_id = self.profile_request_id.wrapping_add(1);
+        self.profile_was_disk_cached = false;
+        if let Some(profile) = self.profile.as_mut() {
+            profile.observed_at_utc = 0;
+        }
+        let msg = match result {
+            Ok(done) => done.message,
+            Err(error) => lpm_common::sanitize_server_text(&error, 200),
+        };
+        if self.phase == PopoverPhase::Shown {
+            self.notice = Some(msg);
+        } else {
+            self.pending_closed_notice = Some(msg);
+        }
+        self.phase == PopoverPhase::Shown && self.active_tab == ActiveTab::Profile
+    }
+
+    fn apply_logout_finished(&mut self, outcome: LogoutOutcome) -> bool {
+        self.logging_out = false;
+        self.logout_prompt_open = false;
+        let cleared = outcome.ok || outcome.local_cleared;
+        if cleared {
+            self.profile = None;
+            self.profile_was_disk_cached = false;
+            self.profile_error = None;
+            self.profile_loading = false;
+            self.verifying_connections.clear();
+            self.profile_request_id = self.profile_request_id.wrapping_add(1);
+            self.profile_verify_epoch = self.profile_verify_epoch.wrapping_add(1);
+        } else if outcome.should_refresh {
+            self.profile_request_id = self.profile_request_id.wrapping_add(1);
+            self.profile_was_disk_cached = false;
+            if let Some(profile) = self.profile.as_mut() {
+                profile.observed_at_utc = 0;
+            }
+        }
+        let msg = lpm_common::sanitize_server_text(&outcome.message, 200);
+        if self.phase == PopoverPhase::Shown {
+            self.notice = Some(msg);
+        } else {
+            self.pending_closed_notice = Some(msg);
+        }
+        (cleared || outcome.should_refresh)
+            && self.phase == PopoverPhase::Shown
+            && self.active_tab == ActiveTab::Profile
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FreshInMemoryProfile {
+    generation: String,
+    observed_at_utc: i64,
+    had_disk_cache: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileRefreshPlan {
+    Skip,
+    Spawn {
+        request_id: u64,
+        force: bool,
+        fresh_in_memory: Option<FreshInMemoryProfile>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProfileLoadedOutcome {
+    should_render: bool,
+    retry_force: bool,
 }
 
 /// Where the popover is, from its delegate's calls. `isShown` stays true
@@ -245,7 +782,9 @@ fn split_action_tag(tag: isize) -> (u32, usize) {
 }
 
 pub(super) struct Ivars {
+    root: LpmRoot,
     worker: mpsc::Sender<WorkerRequest>,
+    tunnels: RefCell<ManagedTunnelSupervisor>,
     control: RefCell<Option<std::sync::Arc<crate::control::ServedControl>>>,
     ready: RefCell<ReadySignal>,
     ui: RefCell<Option<Ui>>,
@@ -271,6 +810,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn application_will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().tunnels.borrow_mut().stop_all();
             drop(self.ivars().control.borrow_mut().take());
         }
     }
@@ -280,14 +820,25 @@ define_class!(
         fn popover_will_show(&self, _notification: &NSNotification) {
             self.ivars().state.borrow_mut().phase = PopoverPhase::Shown;
             self.keep_reachable();
-            self.request_refresh();
+            self.refresh_active_tab(false);
         }
 
         #[unsafe(method(popoverWillClose:))]
         fn popover_will_close(&self, _notification: &NSNotification) {
-            let mut state = self.ivars().state.borrow_mut();
-            state.phase = PopoverPhase::Closing;
-            state.closed_at = Some(std::time::Instant::now());
+            let had_log = {
+                let mut state = self.ivars().state.borrow_mut();
+                state.phase = PopoverPhase::Closing;
+                state.closed_at = Some(std::time::Instant::now());
+                state.close_phone(false);
+                let had_log = state.close_cron_log(false);
+                state.tunnel_prompt_for = None;
+                state.store_manage_open = false;
+                state.logout_prompt_open = false;
+                had_log
+            };
+            if had_log && let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                *ui.scroll.borrow_mut() = None;
+            }
         }
 
         #[unsafe(method(popoverDidClose:))]
@@ -323,7 +874,7 @@ define_class!(
 
         #[unsafe(method(refreshSessions:))]
         fn refresh_sessions(&self, _sender: Option<&AnyObject>) {
-            self.request_refresh();
+            self.refresh_active_tab(true);
         }
 
         #[unsafe(method(quitMenu:))]
@@ -346,8 +897,18 @@ define_class!(
 
         #[unsafe(method(workspaceDidWake:))]
         fn workspace_did_wake(&self, _notification: &NSNotification) {
+            let had_drilldown = {
+                let mut state = self.ivars().state.borrow_mut();
+                let had_phone = state.close_phone(false);
+                let had_log = state.close_cron_log(false);
+                had_phone || had_log
+            };
+            if had_drilldown && self.popover_shown() {
+                self.render();
+            }
             self.keep_reachable();
             self.records_changed();
+            self.crons_changed();
         }
     }
 );
@@ -472,8 +1033,11 @@ pub(super) fn run(
         return 1;
     }
     let sessions_dir = root.dev_sessions_dir();
+    let cron_dir = root.root().join("cron");
+    let tunnel_root = root.clone();
     let worker = spawn_worker(root);
-    let controller = Controller::new(mtm, worker, ready);
+    let _ = worker.send(WorkerRequest::CheckUpdate);
+    let controller = Controller::new(mtm, worker, tunnel_root, ready);
     CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
 
@@ -510,7 +1074,16 @@ pub(super) fn run(
             return 1;
         }
     }
+    let update_dir = crate::update::default_update_cache_path()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from);
     super::watch::watch(sessions_dir, || post(MainMessage::RecordsChanged));
+    super::watch::watch_cron(
+        cron_dir,
+        update_dir,
+        || post(MainMessage::CronsChanged),
+        || post(MainMessage::HomeChanged),
+    );
     // SAFETY: the controller implements the selector, and the observer is
     // never removed because it lives as long as the process.
     unsafe {
@@ -706,12 +1279,13 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
             // A refresh in progress would otherwise wait for an answer that
             // never comes; later requests then find the worker gone.
             let report = || {
-                post(MainMessage::Snapshot(Err(
-                    "The background scan stopped.".to_string()
-                )));
+                post(MainMessage::WorkerStopped);
             };
             run_guarded(receiver, report, |receiver| {
                 let mut labels = LabelCache::default();
+                let mut cron_labels = LabelCache::default();
+                let mut favicons = FaviconCache::default();
+                let mut cron_favicons = FaviconCache::default();
                 let mut pending = std::collections::VecDeque::new();
                 while let Some(request) = pending.pop_front().or_else(|| receiver.recv().ok()) {
                     match request {
@@ -726,17 +1300,84 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             // pile up toward the scan's limit when only the menu
                             // looks; a replaced record is never removed.
                             let scanned = snapshot_and_prune(&root, &mut labels);
-                            if let Ok(snapshot) = &scanned {
+                            let update_available =
+                                cached_update_for_current_version(super::VERSION);
+                            let loaded = scanned.map(|snapshot| {
                                 let current: HashSet<&std::path::Path> = snapshot
                                     .sessions
                                     .iter()
                                     .map(|session| session.project_dir.as_path())
                                     .collect();
-                                labels.retain(|project| current.contains(project));
-                            }
+                                // Avoid evicting caches on a partial empty scan whose
+                                // previous rows the UI may preserve.
+                                if snapshot.discovery.complete() || !snapshot.sessions.is_empty() {
+                                    labels.retain(|project| current.contains(project));
+                                    favicons.retain(|project| current.contains(project));
+                                }
+                                let mut icon_map = HashMap::new();
+                                for project in &current {
+                                    if let Some(bytes) = favicons.load(project) {
+                                        icon_map.insert(project.to_path_buf(), bytes);
+                                    }
+                                }
+                                SnapshotWithIcons {
+                                    snapshot,
+                                    favicons: icon_map,
+                                    update_available,
+                                }
+                            });
                             post(MainMessage::Snapshot(
-                                scanned.map_err(|error| error.to_string()),
+                                loaded.map_err(|error| error.to_string()),
                             ));
+                        }
+                        WorkerRequest::CheckUpdate => {
+                            let update = cached_update_for_current_version(super::VERSION);
+                            post(MainMessage::UpdateChecked(update));
+                        }
+                        WorkerRequest::RefreshCrons => {
+                            while let Ok(next) = receiver.try_recv() {
+                                if !matches!(next, WorkerRequest::RefreshCrons) {
+                                    pending.push_back(next);
+                                }
+                            }
+                            let loaded = load_crons_with_icons(
+                                &root,
+                                &mut cron_labels,
+                                &mut cron_favicons,
+                            );
+                            post(MainMessage::CronsLoaded(loaded));
+                        }
+                        WorkerRequest::OpenCronLog {
+                            job_id,
+                            name,
+                            log_file,
+                            fallback_message,
+                            request_id,
+                        } => {
+                            let result = match log_file {
+                                Some(file) => {
+                                    read_cron_log_content(&root, &job_id, &file).map(
+                                        |(content, _)| CronLogViewState {
+                                            job_id: job_id.clone(),
+                                            name: name.clone(),
+                                            content,
+                                            log_file: Some(file),
+                                            scroll_to_bottom: true,
+                                        },
+                                    )
+                                }
+                                None => Ok(CronLogViewState {
+                                    job_id: job_id.clone(),
+                                    name: name.clone(),
+                                    content: fallback_message.unwrap_or_else(|| {
+                                        "No log file was saved for the last run (log policy may be metadata_only)."
+                                            .to_string()
+                                    }),
+                                    log_file: None,
+                                    scroll_to_bottom: true,
+                                }),
+                            };
+                            post(MainMessage::CronLogLoaded { request_id, result });
                         }
                         WorkerRequest::Resolve {
                             id,
@@ -755,6 +1396,66 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                 },
                             ));
                         }
+                        WorkerRequest::ResolvePhone {
+                            mut id,
+                            mut generation,
+                            mut title,
+                            mut request_id,
+                            mut is_refresh,
+                        } => {
+                            // Coalesce queued phone-resolve requests across both `pending`
+                            // and `receiver` so only the latest request executes.
+                            let mut kept = std::collections::VecDeque::with_capacity(pending.len());
+                            while let Some(queued) = pending.pop_front() {
+                                match queued {
+                                    WorkerRequest::ResolvePhone {
+                                        id: next_id,
+                                        generation: next_gen,
+                                        title: next_title,
+                                        request_id: next_req,
+                                        is_refresh: next_refresh,
+                                    } => {
+                                        id = next_id;
+                                        generation = next_gen;
+                                        title = next_title;
+                                        request_id = next_req;
+                                        is_refresh = next_refresh;
+                                    }
+                                    other => kept.push_back(other),
+                                }
+                            }
+                            pending = kept;
+                            while let Ok(next) = receiver.try_recv() {
+                                match next {
+                                    WorkerRequest::ResolvePhone {
+                                        id: next_id,
+                                        generation: next_gen,
+                                        title: next_title,
+                                        request_id: next_req,
+                                        is_refresh: next_refresh,
+                                    } => {
+                                        id = next_id;
+                                        generation = next_gen;
+                                        title = next_title;
+                                        request_id = next_req;
+                                        is_refresh = next_refresh;
+                                    }
+                                    other => pending.push_back(other),
+                                }
+                            }
+                            let began = continuous_clock();
+                            let started = std::time::Instant::now();
+                            let resolved = resolve_phone_plan(&root, &id, generation, Some(title));
+                            post(MainMessage::PhoneResolved(
+                                resolved,
+                                CheckedAt {
+                                    began,
+                                    ran: started.elapsed(),
+                                },
+                                request_id,
+                                is_refresh,
+                            ));
+                        }
                         WorkerRequest::KeepReachable(control) => {
                             if let Some(message) = keep_reachable_off_main(&control) {
                                 post(message);
@@ -768,6 +1469,10 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             };
                             post(MainMessage::FolderChecked(checked));
                         }
+                        WorkerRequest::RevealCronLog { job_id, log_file } => {
+                            let checked = verify_cron_log_for_reveal(&root, &job_id, &log_file);
+                            post(MainMessage::FolderChecked(checked));
+                        }
                     }
                 }
             });
@@ -778,14 +1483,44 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
     sender
 }
 
+fn load_crons_with_icons(
+    root: &LpmRoot,
+    labels: &mut LabelCache,
+    favicons: &mut FaviconCache,
+) -> Result<CronsWithIcons, String> {
+    let snapshot = load_crons_snapshot(root, labels, now_utc_secs())?;
+    let current: HashSet<&std::path::Path> = snapshot
+        .jobs
+        .iter()
+        .filter_map(|job| job.project_dir.as_deref())
+        .collect();
+    labels.retain(|project| current.contains(project));
+    favicons.retain(|project| current.contains(project));
+    let mut icon_map = HashMap::new();
+    for project in &current {
+        if let Some(bytes) = favicons.load(project) {
+            icon_map.insert(project.to_path_buf(), bytes);
+        }
+    }
+    let update_available = cached_update_for_current_version(super::VERSION);
+    Ok(CronsWithIcons {
+        snapshot,
+        favicons: icon_map,
+        update_available,
+    })
+}
+
 impl Controller {
     fn new(
         mtm: MainThreadMarker,
         worker: mpsc::Sender<WorkerRequest>,
+        tunnel_root: LpmRoot,
         ready: ReadySignal,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
+            root: tunnel_root.clone(),
             worker,
+            tunnels: RefCell::new(ManagedTunnelSupervisor::new(tunnel_root)),
             control: RefCell::new(None),
             ready: RefCell::new(ready),
             ui: RefCell::new(None),
@@ -807,20 +1542,23 @@ impl Controller {
             NSApplication::sharedApplication(mtm).terminate(None);
             return;
         };
-        match menu_icon().or_else(|| symbol("square.stack.3d.up", "LPM Sessions")) {
+        match menu_icon().or_else(|| icon_image("monitor", 16.0, "LPM Sessions")) {
             Some(image) => {
                 image.setTemplate(true);
                 button.setImage(Some(&image));
             }
             None => button.setTitle(&NSString::from_str("LPM")),
         }
-        button.setToolTip(Some(&NSString::from_str("LPM Sessions")));
-        button.setAccessibilityLabel(Some(&NSString::from_str("LPM Sessions")));
+        button.setToolTip(Some(&NSString::from_str("LPM CLI")));
+        button.setAccessibilityLabel(Some(&NSString::from_str("LPM CLI")));
         // SAFETY: the controller implements the selector and outlives the item.
         unsafe {
             button.setTarget(Some(self));
             button.setAction(Some(sel!(togglePopover:)));
         }
+        let update_dot = status_bar_update_dot(mtm, &button);
+        let has_update = self.ivars().state.borrow().update_available.is_some();
+        update_dot.setHidden(!has_update);
 
         let popover = NSPopover::new(mtm);
         popover.setBehavior(NSPopoverBehavior::Transient);
@@ -834,16 +1572,225 @@ impl Controller {
         popover.setContentViewController(Some(&view_controller));
         *self.ivars().ui.borrow_mut() = Some(Ui {
             status_item,
+            update_dot: RefCell::new(Some(update_dot)),
             popover,
             view_controller,
             container,
             summary: RefCell::new(None),
             refresh_button: RefCell::new(None),
             scroll: RefCell::new(None),
+            live_tunnels: RefCell::new(HashMap::new()),
         });
         self.ivars().ready.borrow_mut().ready();
         if std::mem::take(&mut self.ivars().state.borrow_mut().reveal_pending) {
             self.show_popover();
+        }
+    }
+
+    fn update_status_dot(&self) {
+        let ui = self.ivars().ui.borrow();
+        let Some(ui) = ui.as_ref() else {
+            return;
+        };
+        let has_update = self.ivars().state.borrow().update_available.is_some();
+        if let Some(dot) = ui.update_dot.borrow().as_ref() {
+            dot.setHidden(!has_update);
+        }
+    }
+
+    fn refresh_active_tab(&self, manual: bool) {
+        let tab = self.ivars().state.borrow().active_tab;
+        match tab {
+            ActiveTab::Sessions => self.request_refresh(),
+            ActiveTab::Crons => self.request_refresh_crons(manual),
+            ActiveTab::Profile => {
+                self.request_refresh_profile(manual);
+                let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
+            }
+        }
+    }
+
+    fn request_refresh_profile(&self, force: bool) {
+        let (plan, needs_loading_render, is_loading) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let plan = state.begin_profile_refresh(force, profile_now_utc_secs());
+            let needs_loading_render =
+                state.active_tab == ActiveTab::Profile && state.profile.is_none();
+            let is_loading = state.profile_loading;
+            (plan, needs_loading_render, is_loading)
+        };
+        match plan {
+            ProfileRefreshPlan::Skip => {
+                if self.popover_shown() && (force || (needs_loading_render && is_loading)) {
+                    if needs_loading_render {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+            }
+            ProfileRefreshPlan::Spawn {
+                request_id,
+                force,
+                fresh_in_memory,
+            } => {
+                if self.popover_shown() {
+                    if needs_loading_render && is_loading {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+                self.spawn_profile_fetch(request_id, force, fresh_in_memory);
+            }
+        }
+    }
+
+    fn spawn_profile_fetch(
+        &self,
+        request_id: u64,
+        force: bool,
+        fresh_in_memory: Option<FreshInMemoryProfile>,
+    ) {
+        struct ProfileFetchPanicGuard {
+            request_id: u64,
+            posted: bool,
+        }
+        impl Drop for ProfileFetchPanicGuard {
+            fn drop(&mut self) {
+                if !self.posted {
+                    post(MainMessage::ProfileLoaded {
+                        request_id: self.request_id,
+                        result: Err("Profile refresh stopped unexpectedly.".to_string()),
+                        disk_cached: false,
+                    });
+                }
+            }
+        }
+
+        let root = self.ivars().root.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lpm-sessions-profile-fetch".to_string())
+            .spawn(move || {
+                let mut guard = ProfileFetchPanicGuard {
+                    request_id,
+                    posted: false,
+                };
+                if !force {
+                    let current_gen = crate::cache_check::generation(&root);
+                    if let Some(mem) = fresh_in_memory {
+                        let gen_changed = !mem.generation.is_empty()
+                            && current_gen.as_deref() != Some(mem.generation.as_str());
+                        if gen_changed {
+                            post(MainMessage::ProfileAccountInvalidated { request_id });
+                        } else if let Some(cached) = read_cached_profile(&root) {
+                            if cached.is_fresh_at(profile_now_utc_secs()) {
+                                guard.posted = true;
+                                if cached.observed_at_utc <= mem.observed_at_utc {
+                                    post(MainMessage::ProfileValidationUnchanged { request_id });
+                                } else {
+                                    post(MainMessage::ProfileLoaded {
+                                        request_id,
+                                        result: Ok(cached),
+                                        disk_cached: true,
+                                    });
+                                }
+                                return;
+                            }
+                        } else if !mem.had_disk_cache {
+                            // Uncacheable snapshot (e.g. offline) with unchanged
+                            // generation stays within its 60s TTL without re-spawning.
+                            guard.posted = true;
+                            post(MainMessage::ProfileValidationUnchanged { request_id });
+                            return;
+                        }
+                    } else if let Some(cached) = read_cached_profile(&root) {
+                        if cached.is_fresh_at(profile_now_utc_secs()) {
+                            guard.posted = true;
+                            post(MainMessage::ProfileLoaded {
+                                request_id,
+                                result: Ok(cached),
+                                disk_cached: true,
+                            });
+                            return;
+                        }
+                        post(MainMessage::ProfileCacheHint {
+                            request_id,
+                            snapshot: cached,
+                        });
+                    }
+                    post(MainMessage::ProfileSubprocessStarted { request_id });
+                }
+                let result = fetch_profile_snapshot(&root, false);
+                let disk_cached = result.is_ok() && read_cached_profile(&root).is_some();
+                guard.posted = true;
+                post(MainMessage::ProfileLoaded {
+                    request_id,
+                    result,
+                    disk_cached,
+                });
+            });
+        if spawned.is_err() {
+            let mut state = self.ivars().state.borrow_mut();
+            state.profile_in_flight_request_id = None;
+            state.profile_in_flight_forced = false;
+            state.profile_pending_force = false;
+            if state.profile_request_id == request_id {
+                state.profile_loading = false;
+                state.profile_error =
+                    Some("Could not start background thread to load profile.".to_string());
+            }
+            drop(state);
+            if self.popover_shown() {
+                self.render();
+            }
+        }
+    }
+
+    fn request_refresh_crons(&self, show_loading: bool) {
+        let (should_start, visible_loading) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let visible = show_loading || state.crons.is_none();
+            if visible {
+                state.crons_show_loading = true;
+            }
+            if state.crons_loading {
+                state.crons_stale = true;
+                (false, visible)
+            } else {
+                state.crons_loading = true;
+                state.crons_stale = false;
+                (true, visible)
+            }
+        };
+        if should_start
+            && self
+                .ivars()
+                .worker
+                .send(WorkerRequest::RefreshCrons)
+                .is_err()
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.crons_loading = false;
+            state.crons_show_loading = false;
+            state.crons_error = Some("The background scan stopped.".to_string());
+            drop(state);
+            self.render();
+            return;
+        }
+        if visible_loading {
+            self.update_summary();
+        }
+    }
+
+    fn crons_changed(&self) {
+        let refresh_now = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.crons_stale = true;
+            state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Crons
+        };
+        if refresh_now {
+            self.request_refresh_crons(false);
         }
     }
 
@@ -853,7 +1800,10 @@ impl Controller {
 
     fn show_popover(&self) {
         let mtm = self.mtm();
-        self.ivars().state.borrow_mut().notice = None;
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.notice = state.pending_closed_notice.take();
+        }
         self.rebuild();
         let ui = self.ivars().ui.borrow();
         let Some(ui) = ui.as_ref() else {
@@ -914,9 +1864,14 @@ impl Controller {
 
     fn records_changed(&self) {
         self.keep_reachable();
-        self.ivars().state.borrow_mut().refresh.changed();
-        // A closed popover scans and renders when it next opens.
-        if self.popover_shown() {
+        let has_live_tunnel = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.refresh.changed();
+            state.managed_tunnels.values().any(|(_, m)| m.is_live())
+        };
+        // Keep scanning even while the popover is closed if a managed tunnel is
+        // live, so stopping or restarting `lpm dev` terminates its tunnel promptly.
+        if self.popover_shown() || has_live_tunnel {
             self.request_refresh();
         }
     }
@@ -939,7 +1894,7 @@ impl Controller {
         }
     }
 
-    /// Refreshes the header's count without rebuilding the rows.
+    /// Refreshes the contextual summary and Refresh button title without rebuilding the rows.
     fn update_summary(&self) {
         let ui = self.ivars().ui.borrow();
         let Some(ui) = ui.as_ref() else {
@@ -947,44 +1902,579 @@ impl Controller {
         };
         let state = self.ivars().state.borrow();
         if let Some(summary) = ui.summary.borrow().as_ref() {
-            summary.setStringValue(&NSString::from_str(&summary_text(&state)));
+            summary.setStringValue(&NSString::from_str(&tab_summary_text(&state)));
         }
         if let Some(button) = ui.refresh_button.borrow().as_ref() {
-            button.setTitle(&NSString::from_str(refresh_title(&state)));
+            button.setTitle(&NSString::from_str(tab_refresh_title(&state)));
+        }
+    }
+
+    fn update_live_tunnel_metrics(
+        &self,
+        session_id: &DevSessionId,
+        requests: u64,
+        server_errors: u64,
+        open_websockets: u64,
+    ) {
+        let ui = self.ivars().ui.borrow();
+        let Some(ui) = ui.as_ref() else {
+            return;
+        };
+        let widgets = ui.live_tunnels.borrow();
+        let Some(entry) = widgets.get(session_id) else {
+            return;
+        };
+        let req_text = format_request_count(requests);
+        entry
+            .requests
+            .setStringValue(&NSString::from_str(&req_text));
+        if server_errors > 0 {
+            let err_text = format_error_count(server_errors);
+            if let Some(button) = entry.error_button.as_ref() {
+                button.setTitle(&NSString::from_str(&err_text));
+            } else if let Some(field) = entry.error_label.as_ref() {
+                field.setStringValue(&NSString::from_str(&err_text));
+            }
+        }
+        if open_websockets > 0
+            && let Some(ws_field) = entry.websockets.as_ref()
+        {
+            ws_field.setStringValue(&NSString::from_str(&format_ws_count(open_websockets)));
         }
     }
 
     fn receive(&self, message: MainMessage) {
         match message {
             MainMessage::Snapshot(result) => {
-                let finished = {
+                let (finished, favicons_changed, update_changed, phone_invalidated, phone_refresh) = {
                     let mut state = self.ivars().state.borrow_mut();
-                    let finished = state.refresh.finished(
-                        result.map_err(|error| lpm_common::sanitize_server_text(&error, 200)),
-                    );
-                    let ViewState {
-                        refresh, expanded, ..
-                    } = &mut *state;
-                    if let Some(snapshot) = refresh.snapshot.as_ref()
-                        && !expanded.is_empty()
-                    {
-                        let current: HashSet<String> =
-                            snapshot.sessions.iter().map(session_key).collect();
-                        expanded.retain(|key| current.contains(key));
+                    let (snapshot_result, new_favicons, new_update) = match result {
+                        Ok(loaded) => (
+                            Ok(loaded.snapshot),
+                            Some(loaded.favicons),
+                            Some(loaded.update_available),
+                        ),
+                        Err(error) => (Err(error), None, None),
+                    };
+                    let mut update_changed = false;
+                    if let Some(new_update) = new_update {
+                        update_changed = apply_update_candidate(&mut state, new_update);
                     }
-                    finished
+                    let finished = state.refresh.finished(
+                        snapshot_result
+                            .map_err(|error| lpm_common::sanitize_server_text(&error, 200)),
+                    );
+                    let mut favicons_changed = false;
+                    if finished.accepted_snapshot
+                        && let Some(favicons) = new_favicons
+                        && state.favicons != favicons
+                    {
+                        state.favicons = favicons;
+                        prune_favicon_image_cache(&state.favicons, &state.cron_favicons);
+                        favicons_changed = true;
+                    }
+                    let mut phone_invalidated = false;
+                    let mut tunnels_pruned = false;
+                    let mut phone_refresh = None;
+                    if state.refresh.error.is_some() && state.phone.is_some() {
+                        state.close_phone(false);
+                        state.notice = Some(
+                            "Couldn't refresh sessions, so the phone QR view was closed."
+                                .to_string(),
+                        );
+                        phone_invalidated = true;
+                    } else if state.refresh.snapshot.is_some() {
+                        let popover_shown = state.phase == PopoverPhase::Shown;
+                        let ViewState {
+                            refresh,
+                            expanded,
+                            managed_tunnels,
+                            stopping_tunnels,
+                            expanded_tunnel_cards,
+                            tunnel_prompt_for,
+                            notice,
+                            pending_closed_notice,
+                            ..
+                        } = &mut *state;
+                        if let Some(snapshot) = refresh.snapshot.as_ref() {
+                            if !expanded.is_empty() {
+                                let current: HashSet<String> =
+                                    snapshot.sessions.iter().map(session_key).collect();
+                                expanded.retain(|key| current.contains(key));
+                            }
+                            if finished.accepted_snapshot {
+                                let discovery_complete = snapshot.discovery.complete();
+                                let mut dead_live: Vec<(DevSessionId, u64)> = Vec::new();
+                                let mut stale_failed: Vec<DevSessionId> = Vec::new();
+                                for (sid, (run_id, managed)) in managed_tunnels.iter() {
+                                    let matching = snapshot
+                                        .sessions
+                                        .iter()
+                                        .find(|s| s.id.as_ref() == Some(sid));
+                                    let ended = match matching {
+                                        Some(session) => {
+                                            session.generation != Some(managed.generation)
+                                        }
+                                        None => discovery_complete,
+                                    };
+                                    if ended {
+                                        if managed.is_live() {
+                                            dead_live.push((sid.clone(), *run_id));
+                                        } else {
+                                            stale_failed.push(sid.clone());
+                                        }
+                                    }
+                                }
+                                if !dead_live.is_empty() {
+                                    let mut supervisor = self.ivars().tunnels.borrow_mut();
+                                    for (sid, run_id) in dead_live {
+                                        supervisor.stop(&sid);
+                                        if run_id != 0 {
+                                            stopping_tunnels.insert((sid.clone(), run_id));
+                                        }
+                                        managed_tunnels.remove(&sid);
+                                        expanded_tunnel_cards.remove(&sid);
+                                    }
+                                    let msg = "A dev session ended, so its tunnel was stopped."
+                                        .to_string();
+                                    if popover_shown {
+                                        *notice = Some(msg);
+                                    } else {
+                                        *pending_closed_notice = Some(msg);
+                                    }
+                                    tunnels_pruned = true;
+                                }
+                                if !stale_failed.is_empty() {
+                                    for sid in stale_failed {
+                                        managed_tunnels.remove(&sid);
+                                        expanded_tunnel_cards.remove(&sid);
+                                    }
+                                    tunnels_pruned = true;
+                                }
+                                if let Some((prompt_id, prompt_gen)) = tunnel_prompt_for.as_ref() {
+                                    let still_valid = match snapshot
+                                        .sessions
+                                        .iter()
+                                        .find(|s| s.id.as_ref() == Some(prompt_id))
+                                    {
+                                        Some(session) => session.generation == Some(*prompt_gen),
+                                        None => !discovery_complete,
+                                    };
+                                    if !still_valid {
+                                        *tunnel_prompt_for = None;
+                                        tunnels_pruned = true;
+                                    }
+                                }
+                            }
+                        }
+                        let phone_check =
+                            match (state.phone.as_ref(), state.refresh.snapshot.as_ref()) {
+                                (Some(active), Some(snapshot)) => {
+                                    if active.still_matches(snapshot) {
+                                        Some(Ok((
+                                            active.plan.session_id.clone(),
+                                            active.plan.generation,
+                                            active.plan.title.clone(),
+                                        )))
+                                    } else {
+                                        Some(Err(()))
+                                    }
+                                }
+                                _ => None,
+                            };
+                        match phone_check {
+                            Some(Err(())) => {
+                                state.close_phone(false);
+                                state.notice = Some(
+                                    "The session changed, so the phone QR view was closed."
+                                        .to_string(),
+                                );
+                                phone_invalidated = true;
+                            }
+                            Some(Ok((session_id, generation, title))) => {
+                                state.phone_request_id = state.phone_request_id.wrapping_add(1);
+                                phone_refresh =
+                                    Some((session_id, generation, title, state.phone_request_id));
+                            }
+                            None => {}
+                        }
+                    }
+                    (
+                        finished,
+                        favicons_changed || tunnels_pruned,
+                        update_changed,
+                        phone_invalidated,
+                        phone_refresh,
+                    )
                 };
+                if update_changed {
+                    self.update_status_dot();
+                }
+                if let Some((id, generation, title, request_id)) = phone_refresh
+                    && self.popover_shown()
+                {
+                    let _ = self.ivars().worker.send(WorkerRequest::ResolvePhone {
+                        id,
+                        generation,
+                        title,
+                        request_id,
+                        is_refresh: true,
+                    });
+                }
                 // A closed popover is built when it next opens.
                 if self.popover_shown() {
-                    let expanded = !self.ivars().state.borrow().expanded.is_empty();
-                    if rebuilds_after_scan(finished, expanded) {
+                    let (expanded, showing_phone, is_sessions_tab) = {
+                        let state = self.ivars().state.borrow();
+                        (
+                            !state.expanded.is_empty(),
+                            state.phone.is_some(),
+                            state.active_tab == ActiveTab::Sessions,
+                        )
+                    };
+                    if update_changed
+                        || (is_sessions_tab
+                            && (phone_invalidated
+                                || (!showing_phone
+                                    && (favicons_changed
+                                        || rebuilds_after_scan(finished, expanded)))))
+                    {
                         self.render();
-                    } else {
+                    } else if is_sessions_tab {
                         self.update_summary();
                     }
                 }
                 if finished.rescan {
                     self.start_scan();
+                }
+            }
+            MainMessage::WorkerStopped => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state
+                        .refresh
+                        .finished(Err("The background scan stopped.".to_string()));
+                    state.crons_loading = false;
+                    state.crons_show_loading = false;
+                    state.crons_error = Some("The background scan stopped.".to_string());
+                    state.cron_busy_ids.clear();
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::UpdateChecked(update) => {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    apply_update_candidate(&mut state, update)
+                };
+                if changed {
+                    self.update_status_dot();
+                    if self.popover_shown() {
+                        self.render();
+                    }
+                }
+            }
+            MainMessage::SelfUpdateFinished(outcome, updated_cache) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.updating = false;
+                    let msg = match outcome {
+                        SelfUpdateOutcome::Updated { latest, message } => {
+                            let installed = latest.or_else(|| {
+                                state.update_available.as_ref().map(|u| u.latest.clone())
+                            });
+                            if let Some(ver) = installed {
+                                state.installed_update_version = Some(ver);
+                            }
+                            apply_update_candidate(&mut state, updated_cache);
+                            message
+                        }
+                        SelfUpdateOutcome::UpToDate { current, message } => {
+                            let upgraded_elsewhere = current
+                                .as_deref()
+                                .is_some_and(|ver| is_version_newer(ver, super::VERSION));
+                            if let Some(ver) = current.filter(|_| upgraded_elsewhere) {
+                                state.installed_update_version = Some(ver);
+                            }
+                            apply_update_candidate(&mut state, updated_cache);
+                            if upgraded_elsewhere {
+                                format!("{message} Reopen the menu to use the new version.")
+                            } else {
+                                message
+                            }
+                        }
+                        SelfUpdateOutcome::ManualCommand { command, message } => {
+                            let copied = copy_text(&command);
+                            apply_update_candidate(&mut state, updated_cache);
+                            if copied {
+                                format!("{message} (command copied)")
+                            } else {
+                                message
+                            }
+                        }
+                        SelfUpdateOutcome::Failed(err) => {
+                            apply_update_candidate(&mut state, updated_cache);
+                            err
+                        }
+                    };
+                    if state.phase == PopoverPhase::Shown {
+                        state.notice = Some(msg);
+                    } else {
+                        state.pending_closed_notice = Some(msg);
+                    }
+                }
+                self.update_status_dot();
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::CronsLoaded(result) => {
+                let (update_changed, should_render, rescan) = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.crons_loading = false;
+                    state.crons_show_loading = false;
+                    let mut update_changed = false;
+                    let mut changed = false;
+                    match result {
+                        Ok(loaded) => {
+                            update_changed =
+                                apply_update_candidate(&mut state, loaded.update_available);
+                            if state.crons_error.take().is_some() {
+                                changed = true;
+                            }
+                            let content_changed = state
+                                .crons
+                                .as_ref()
+                                .is_none_or(|prev| !prev.same_visible_content(&loaded.snapshot));
+                            state.crons = Some(loaded.snapshot);
+                            if content_changed {
+                                changed = true;
+                            }
+                            if state.cron_favicons != loaded.favicons {
+                                state.cron_favicons = loaded.favicons;
+                                prune_favicon_image_cache(&state.favicons, &state.cron_favicons);
+                                changed = true;
+                            }
+                        }
+                        Err(error) => {
+                            let clean = lpm_common::sanitize_server_text(&error, 200);
+                            if state.crons_error.as_deref() != Some(clean.as_str()) {
+                                state.crons_error = Some(clean);
+                                changed = true;
+                            }
+                        }
+                    }
+                    // Preserve `crons_stale` when the popover is closed or showing
+                    // another tab so returning to Crons still picks up changes.
+                    let can_rescan_now =
+                        state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Crons;
+                    let rescan = if can_rescan_now {
+                        std::mem::take(&mut state.crons_stale)
+                    } else {
+                        false
+                    };
+                    let should_render = update_changed
+                        || (state.active_tab == ActiveTab::Crons
+                            && state.cron_log.is_none()
+                            && changed);
+                    (update_changed, should_render, rescan)
+                };
+                if update_changed {
+                    self.update_status_dot();
+                }
+                if self.popover_shown() {
+                    if should_render {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+                if rescan {
+                    self.request_refresh_crons(false);
+                }
+            }
+            MainMessage::CronActionFinished { job_id, result } => {
+                let should_refresh = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.cron_busy_ids.remove(&job_id);
+                    if let Err(error) = result {
+                        let msg = lpm_common::sanitize_server_text(&error, 200);
+                        if state.phase == PopoverPhase::Shown {
+                            state.notice = Some(msg);
+                        } else {
+                            state.pending_closed_notice = Some(msg);
+                        }
+                    }
+                    state.crons_stale = true;
+                    state.phase == PopoverPhase::Shown && state.active_tab == ActiveTab::Crons
+                };
+                if self.popover_shown() {
+                    self.render();
+                }
+                if should_refresh {
+                    self.request_refresh_crons(false);
+                }
+            }
+            MainMessage::CronLogLoaded { request_id, result } => {
+                if !self.popover_shown() {
+                    return;
+                }
+                let mut opened_log = false;
+                let mut state = self.ivars().state.borrow_mut();
+                if state.cron_log_request_id != request_id || state.active_tab != ActiveTab::Crons {
+                    return;
+                }
+                match result {
+                    Ok(view) => {
+                        state.notice = None;
+                        state.cron_log = Some(view);
+                        opened_log = true;
+                    }
+                    Err(error) => {
+                        state.saved_scroll_origin = None;
+                        state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
+                    }
+                }
+                drop(state);
+                if opened_log && let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                    *ui.scroll.borrow_mut() = None;
+                }
+                self.render();
+            }
+            MainMessage::ProfileAccountInvalidated { request_id } => {
+                let should_render = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_profile_account_invalidated(request_id);
+                if should_render && self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::ProfileCacheHint {
+                request_id,
+                snapshot,
+            } => {
+                let should_render = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_profile_cache_hint(request_id, snapshot);
+                if should_render && self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::ProfileSubprocessStarted { request_id } => {
+                let became_loading = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.profile_request_id == request_id && !state.profile_loading {
+                        state.profile_loading = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if became_loading && self.popover_shown() {
+                    self.update_summary();
+                }
+            }
+            MainMessage::ProfileValidationUnchanged { request_id } => {
+                let outcome = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_profile_validation_unchanged(request_id);
+                if outcome.retry_force {
+                    self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    self.update_summary();
+                }
+            }
+            MainMessage::ProfileLoaded {
+                request_id,
+                result,
+                disk_cached,
+            } => {
+                let outcome = self.ivars().state.borrow_mut().apply_profile_loaded(
+                    request_id,
+                    result,
+                    disk_cached,
+                );
+                if outcome.retry_force {
+                    self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    if outcome.should_render {
+                        self.render();
+                    } else {
+                        self.update_summary();
+                    }
+                }
+            }
+            MainMessage::ConnectionVerified {
+                connection_id,
+                verify_epoch,
+                result,
+            } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.profile_verify_epoch != verify_epoch {
+                        return;
+                    }
+                    state.verifying_connections.remove(&connection_id);
+                    match result {
+                        Ok(verified) => {
+                            if let Some(profile) = state.profile.as_mut()
+                                && let Some(conn) = profile
+                                    .connections
+                                    .iter_mut()
+                                    .find(|c| c.id.eq_ignore_ascii_case(&connection_id))
+                            {
+                                conn.status = verified.status.clone();
+                                conn.severity = verified.severity;
+                            }
+                            let msg = format!("{}: {}", verified.id, verified.status);
+                            if state.phase == PopoverPhase::Shown {
+                                state.notice = Some(msg);
+                            } else {
+                                state.pending_closed_notice = Some(msg);
+                            }
+                        }
+                        Err(error) => {
+                            let msg = lpm_common::sanitize_server_text(&error, 200);
+                            if state.phase == PopoverPhase::Shown {
+                                state.notice = Some(msg);
+                            } else {
+                                state.pending_closed_notice = Some(msg);
+                            }
+                        }
+                    }
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::StorePruned(result) => {
+                let refresh_now = self.ivars().state.borrow_mut().apply_store_pruned(result);
+                if refresh_now {
+                    self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::LogoutFinished(outcome) => {
+                let refresh_now = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_logout_finished(outcome);
+                if refresh_now {
+                    self.request_refresh_profile(true);
+                }
+                if self.popover_shown() {
+                    self.render();
                 }
             }
             MainMessage::Resolved(result, then, checked) => {
@@ -1006,6 +2496,227 @@ impl Controller {
                 }
                 if notice_changed && self.popover_shown() {
                     self.render();
+                }
+            }
+            MainMessage::PhoneResolved(result, checked, request_id, is_refresh) => {
+                if !self.popover_shown() {
+                    return;
+                }
+                let current_request = self.ivars().state.borrow().phone_request_id;
+                if request_id != current_request {
+                    return;
+                }
+                let elapsed = checked.elapsed_since_start(continuous_clock());
+                let fresh = if elapsed > RESOLUTION_FRESH_FOR && result.is_ok() {
+                    Err(PhoneResolveError::Transient(
+                        "The session was checked too long ago. Try again.".to_string(),
+                    ))
+                } else {
+                    result
+                };
+                match fresh {
+                    Ok(plan) => {
+                        let unchanged = {
+                            let mut state = self.ivars().state.borrow_mut();
+                            if state.phone_request_id != request_id {
+                                return;
+                            }
+                            if is_refresh
+                                && state.phone.as_ref().is_some_and(|prev| prev.plan == plan)
+                            {
+                                true
+                            } else {
+                                let prev_url = state.phone.as_ref().and_then(|prev| {
+                                    prev.selected_url.clone().or_else(|| {
+                                        prev.plan
+                                            .destinations
+                                            .get(prev.selected)
+                                            .map(|d| d.url.clone())
+                                    })
+                                });
+                                let selected = prev_url
+                                    .as_deref()
+                                    .and_then(|url| {
+                                        plan.destinations.iter().position(|dest| dest.url == url)
+                                    })
+                                    .unwrap_or(0);
+                                state.notice = None;
+                                state.phone = Some(PhoneViewState {
+                                    plan,
+                                    selected,
+                                    selected_url: prev_url,
+                                });
+                                false
+                            }
+                        };
+                        if !unchanged {
+                            self.render();
+                        }
+                    }
+                    Err(error) => {
+                        // On a background refresh, keep an active QR view visible only on
+                        // transient errors (stale clock / unreadable listener table);
+                        // definitive session invalidation always closes the view immediately.
+                        if is_refresh && matches!(error, PhoneResolveError::Transient(_)) {
+                            return;
+                        }
+                        let mut state = self.ivars().state.borrow_mut();
+                        if state.phone_request_id != request_id {
+                            return;
+                        }
+                        state.close_phone(false);
+                        state.notice = Some(lpm_common::sanitize_server_text(error.message(), 200));
+                        drop(state);
+                        self.request_refresh();
+                        self.render();
+                    }
+                }
+            }
+            MainMessage::TunnelEvent(session_id, run_id, event) => {
+                enum TunnelUiUpdate {
+                    None,
+                    Rebuild,
+                    InPlaceMetrics {
+                        requests: u64,
+                        server_errors: u64,
+                        open_websockets: u64,
+                    },
+                }
+                let is_stats = matches!(event, SessionTunnelEvent::Stats { .. });
+                let update = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let matches_run = state
+                        .managed_tunnels
+                        .get(&session_id)
+                        .is_some_and(|(active_run, _)| *active_run == run_id);
+                    if !matches_run {
+                        let stop_key = (session_id.clone(), run_id);
+                        if state.stopping_tunnels.contains(&stop_key) {
+                            match event {
+                                SessionTunnelEvent::Error { message, .. } => {
+                                    state.stopping_tunnels.remove(&stop_key);
+                                    let msg = format!(
+                                        "Tunnel stopped with cleanup warning: {}",
+                                        lpm_common::sanitize_server_text(&message, 180)
+                                    );
+                                    if state.phase == PopoverPhase::Shown {
+                                        state.notice = Some(msg);
+                                        TunnelUiUpdate::Rebuild
+                                    } else {
+                                        state.pending_closed_notice = Some(msg);
+                                        TunnelUiUpdate::None
+                                    }
+                                }
+                                SessionTunnelEvent::Stopped => {
+                                    state.stopping_tunnels.remove(&stop_key);
+                                    TunnelUiUpdate::None
+                                }
+                                _ => TunnelUiUpdate::None,
+                            }
+                        } else {
+                            TunnelUiUpdate::None
+                        }
+                    } else {
+                        let outcome = state.managed_tunnels.get_mut(&session_id).map_or(
+                            crate::tunnel::ApplyOutcome {
+                                changed: false,
+                                structural: false,
+                                remove: false,
+                                stop_child: false,
+                            },
+                            |(_, managed)| managed.apply(event),
+                        );
+                        let phone_for_session = state
+                            .phone
+                            .as_ref()
+                            .is_some_and(|p| p.plan.session_id == session_id);
+                        if outcome.remove {
+                            state.managed_tunnels.remove(&session_id);
+                            state.expanded_tunnel_cards.remove(&session_id);
+                            if phone_for_session {
+                                state.phone_reveal_token = false;
+                                QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                            }
+                            self.ivars()
+                                .tunnels
+                                .borrow_mut()
+                                .forget_if_run(&session_id, run_id);
+                        } else if outcome.stop_child {
+                            self.ivars().tunnels.borrow_mut().stop(&session_id);
+                            state.expanded_tunnel_cards.insert(session_id.clone());
+                            if phone_for_session {
+                                state.phone_reveal_token = false;
+                                QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                            }
+                        } else if let Some((_, managed)) = state.managed_tunnels.get(&session_id) {
+                            match &managed.phase {
+                                ManagedTunnelPhase::Failed(_) => {
+                                    self.ivars()
+                                        .tunnels
+                                        .borrow_mut()
+                                        .forget_if_run(&session_id, run_id);
+                                    state.expanded_tunnel_cards.insert(session_id.clone());
+                                    if phone_for_session {
+                                        state.phone_reveal_token = false;
+                                        QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                                    }
+                                }
+                                ManagedTunnelPhase::Reconnecting(_) if phone_for_session => {
+                                    state.phone_reveal_token = false;
+                                    QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        if !outcome.changed {
+                            TunnelUiUpdate::None
+                        } else if state.phone.is_some() {
+                            // Never rebuild or re-encode an open phone QR view for
+                            // stats events or for a different session's tunnel.
+                            if is_stats || !phone_for_session {
+                                TunnelUiUpdate::None
+                            } else {
+                                TunnelUiUpdate::Rebuild
+                            }
+                        } else if is_stats {
+                            if !state.expanded_tunnel_cards.contains(&session_id) {
+                                TunnelUiUpdate::None
+                            } else if outcome.structural {
+                                TunnelUiUpdate::Rebuild
+                            } else if let Some((_, managed)) =
+                                state.managed_tunnels.get(&session_id)
+                            {
+                                TunnelUiUpdate::InPlaceMetrics {
+                                    requests: managed.requests,
+                                    server_errors: managed.server_errors,
+                                    open_websockets: managed.open_websockets,
+                                }
+                            } else {
+                                TunnelUiUpdate::None
+                            }
+                        } else if outcome.structural {
+                            TunnelUiUpdate::Rebuild
+                        } else {
+                            TunnelUiUpdate::None
+                        }
+                    }
+                };
+                if self.popover_shown() {
+                    match update {
+                        TunnelUiUpdate::None => {}
+                        TunnelUiUpdate::Rebuild => self.render(),
+                        TunnelUiUpdate::InPlaceMetrics {
+                            requests,
+                            server_errors,
+                            open_websockets,
+                        } => self.update_live_tunnel_metrics(
+                            &session_id,
+                            requests,
+                            server_errors,
+                            open_websockets,
+                        ),
+                    }
                 }
             }
             MainMessage::FolderChecked(Ok(path)) => reveal_in_finder(&path),
@@ -1033,6 +2744,10 @@ impl Controller {
                 }
             }
             MainMessage::RecordsChanged => self.records_changed(),
+            MainMessage::CronsChanged => self.crons_changed(),
+            MainMessage::HomeChanged => {
+                let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
+            }
             MainMessage::Orphaned => {
                 NSApplication::sharedApplication(self.mtm()).terminate(None);
             }
@@ -1043,6 +2758,36 @@ impl Controller {
         let action = {
             let state = self.ivars().state.borrow();
             match state.actions.get(index) {
+                Some(RowAction::SelectTab(tab)) => RowAction::SelectTab(*tab),
+                Some(RowAction::RunSelfUpdate) => RowAction::RunSelfUpdate,
+                Some(RowAction::ToggleCron { job_id, enable }) => RowAction::ToggleCron {
+                    job_id: job_id.clone(),
+                    enable: *enable,
+                },
+                Some(RowAction::RunCronNow { job_id }) => RowAction::RunCronNow {
+                    job_id: job_id.clone(),
+                },
+                Some(RowAction::OpenCronLog {
+                    job_id,
+                    name,
+                    log_file,
+                    fallback_message,
+                }) => RowAction::OpenCronLog {
+                    job_id: job_id.clone(),
+                    name: name.clone(),
+                    log_file: log_file.clone(),
+                    fallback_message: fallback_message.clone(),
+                },
+                Some(RowAction::CloseCronLog) => RowAction::CloseCronLog,
+                Some(RowAction::RevealCronLog { job_id, log_file }) => RowAction::RevealCronLog {
+                    job_id: job_id.clone(),
+                    log_file: log_file.clone(),
+                },
+                Some(RowAction::ToggleStoreManage) => RowAction::ToggleStoreManage,
+                Some(RowAction::RunStorePrune) => RowAction::RunStorePrune,
+                Some(RowAction::VerifyConnection(id)) => RowAction::VerifyConnection(id.clone()),
+                Some(RowAction::ToggleLogoutPrompt) => RowAction::ToggleLogoutPrompt,
+                Some(RowAction::ConfirmLogout) => RowAction::ConfirmLogout,
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -1052,12 +2797,343 @@ impl Controller {
                     generation: *generation,
                     then: *then,
                 },
+                Some(RowAction::OpenPhone {
+                    id,
+                    generation,
+                    title,
+                }) => RowAction::OpenPhone {
+                    id: id.clone(),
+                    generation: *generation,
+                    title: title.clone(),
+                },
+                Some(RowAction::ClosePhone) => RowAction::ClosePhone,
+                Some(RowAction::SelectPhoneDestination { index, url }) => {
+                    RowAction::SelectPhoneDestination {
+                        index: *index,
+                        url: url.clone(),
+                    }
+                }
+                Some(RowAction::TogglePhoneTokenQr) => RowAction::TogglePhoneTokenQr,
+                Some(RowAction::CopyDirect {
+                    text,
+                    notice,
+                    secret,
+                }) => RowAction::CopyDirect {
+                    text: text.clone(),
+                    notice: notice.clone(),
+                    secret: *secret,
+                },
+                Some(RowAction::OpenExternalUrl(url)) => RowAction::OpenExternalUrl(url),
+                Some(RowAction::OpenInspectorUrl(url)) => RowAction::OpenInspectorUrl(url.clone()),
+                Some(RowAction::OpenLatestTunnelError(id)) => {
+                    RowAction::OpenLatestTunnelError(id.clone())
+                }
+                Some(RowAction::ToggleTunnelPrompt { id, generation }) => {
+                    RowAction::ToggleTunnelPrompt {
+                        id: id.clone(),
+                        generation: *generation,
+                    }
+                }
+                Some(RowAction::StartManagedTunnel {
+                    id,
+                    generation,
+                    public,
+                }) => RowAction::StartManagedTunnel {
+                    id: id.clone(),
+                    generation: *generation,
+                    public: *public,
+                },
+                Some(RowAction::StopManagedTunnel(id)) => RowAction::StopManagedTunnel(id.clone()),
+                Some(RowAction::ToggleTunnelCard(id)) => RowAction::ToggleTunnelCard(id.clone()),
+                Some(RowAction::DismissTunnelFailure(id)) => {
+                    RowAction::DismissTunnelFailure(id.clone())
+                }
                 Some(RowAction::RevealFolder(path)) => RowAction::RevealFolder(path.clone()),
                 Some(RowAction::ToggleDetails(key)) => RowAction::ToggleDetails(key.clone()),
                 None => return,
             }
         };
         match action {
+            RowAction::SelectTab(tab) => {
+                let (changed, had_drilldown) = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let changed = state.active_tab != tab;
+                    state.active_tab = tab;
+                    let had_phone = state.close_phone(false);
+                    let had_log = state.close_cron_log(false);
+                    let had_prompt = state.tunnel_prompt_for.take().is_some();
+                    let had_store = std::mem::take(&mut state.store_manage_open);
+                    let had_logout = std::mem::take(&mut state.logout_prompt_open);
+                    let had_notice = state.notice.take().is_some();
+                    let had_drilldown =
+                        had_phone || had_log || had_prompt || had_store || had_logout || had_notice;
+                    (changed, had_drilldown)
+                };
+                if changed || had_drilldown {
+                    if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                        *ui.scroll.borrow_mut() = None;
+                    }
+                    self.render();
+                }
+                if changed {
+                    self.refresh_active_tab(false);
+                }
+            }
+            RowAction::RunSelfUpdate => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.updating {
+                        return;
+                    }
+                    state.updating = true;
+                    state.notice = Some("Updating LPM…".to_string());
+                }
+                self.render();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-self-update".to_string())
+                    .spawn(|| {
+                        let outcome = run_self_update();
+                        let updated_cache = cached_update_for_current_version(super::VERSION);
+                        post(MainMessage::SelfUpdateFinished(outcome, updated_cache));
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.updating = false;
+                    state.notice = Some(
+                        "Could not start update thread. Run `lpm self-update` in your terminal."
+                            .to_string(),
+                    );
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::ToggleCron { job_id, enable } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.cron_busy_ids.insert(job_id.clone()) {
+                        return;
+                    }
+                    state.notice = None;
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-cron-toggle".to_string())
+                    .spawn({
+                        let job_id = job_id.clone();
+                        move || {
+                            let result = toggle_cron_enabled(&root, &job_id, enable);
+                            post(MainMessage::CronActionFinished { job_id, result });
+                        }
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.cron_busy_ids.remove(&job_id);
+                    state.notice =
+                        Some("Could not start background thread for cron toggle.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::RunCronNow { job_id } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.cron_busy_ids.insert(job_id.clone()) {
+                        return;
+                    }
+                    state.notice = None;
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-cron-run".to_string())
+                    .spawn({
+                        let job_id = job_id.clone();
+                        move || {
+                            let result =
+                                trigger_cron_run_detached(&root, &job_id, now_utc_secs(), || {
+                                    post(MainMessage::CronsChanged)
+                                });
+                            if result.is_ok() {
+                                // Brief settle window so immediate `.pid` creation
+                                // or instant failure is visible on the next refresh
+                                // and double-clicks cannot launch overlapping runs.
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                            post(MainMessage::CronActionFinished { job_id, result });
+                        }
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.cron_busy_ids.remove(&job_id);
+                    state.notice =
+                        Some("Could not start background thread for cron run.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::OpenCronLog {
+                job_id,
+                name,
+                log_file,
+                fallback_message,
+            } => {
+                let request_id = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                        && let Some(scroll) = ui.scroll.borrow().as_ref()
+                    {
+                        state.saved_scroll_origin = Some(scroll.contentView().bounds().origin);
+                    }
+                    state.cron_log_request_id = state.cron_log_request_id.wrapping_add(1);
+                    state.cron_log_request_id
+                };
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::OpenCronLog {
+                        job_id,
+                        name,
+                        log_file,
+                        fallback_message,
+                        request_id,
+                    })
+                    .is_err()
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.saved_scroll_origin = None;
+                    state.notice = Some("The background scan stopped.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::CloseCronLog => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.close_cron_log(true);
+                    state.notice = None;
+                }
+                if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                    *ui.scroll.borrow_mut() = None;
+                }
+                self.render();
+            }
+            RowAction::RevealCronLog { job_id, log_file } => {
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::RevealCronLog { job_id, log_file })
+                    .is_err()
+                {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("The background scan stopped.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::ToggleStoreManage => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.store_manage_open = !state.store_manage_open;
+                    state.logout_prompt_open = false;
+                }
+                self.render();
+            }
+            RowAction::RunStorePrune => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.store_pruning {
+                        return;
+                    }
+                    state.store_pruning = true;
+                    state.notice = Some("Cleaning unused local store files…".to_string());
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-store-prune".to_string())
+                    .spawn(move || {
+                        let result = run_store_prune(&root);
+                        post(MainMessage::StorePruned(result));
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.store_pruning = false;
+                    state.notice =
+                        Some("Could not start background thread for store cleanup.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::VerifyConnection(connection_id) => {
+                let verify_epoch = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.verifying_connections.insert(connection_id.clone()) {
+                        return;
+                    }
+                    state.notice = None;
+                    state.profile_verify_epoch
+                };
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-verify-conn".to_string())
+                    .spawn({
+                        let connection_id = connection_id.clone();
+                        move || {
+                            let result = verify_connection(&root, &connection_id);
+                            post(MainMessage::ConnectionVerified {
+                                connection_id,
+                                verify_epoch,
+                                result,
+                            });
+                        }
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.profile_verify_epoch == verify_epoch {
+                        state.verifying_connections.remove(&connection_id);
+                    }
+                    state.notice =
+                        Some("Could not start background thread to verify connection.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::ToggleLogoutPrompt => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.logout_prompt_open = !state.logout_prompt_open;
+                    state.store_manage_open = false;
+                }
+                self.render();
+            }
+            RowAction::ConfirmLogout => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.logging_out {
+                        return;
+                    }
+                    state.logging_out = true;
+                    state.logout_prompt_open = false;
+                    state.notice = Some("Logging out…".to_string());
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-logout".to_string())
+                    .spawn(move || {
+                        let result = run_logout(&root);
+                        post(MainMessage::LogoutFinished(result));
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.logging_out = false;
+                    state.notice =
+                        Some("Could not start background thread to log out.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
             RowAction::Resolve {
                 id,
                 generation,
@@ -1073,6 +3149,213 @@ impl Controller {
                         Some("The background scan stopped.".to_string());
                     self.render();
                 }
+            }
+            RowAction::OpenPhone {
+                id,
+                generation,
+                title,
+            } => {
+                let request_id = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                        && let Some(scroll) = ui.scroll.borrow().as_ref()
+                    {
+                        state.saved_scroll_origin = Some(scroll.contentView().bounds().origin);
+                    }
+                    state.phone_reveal_token = false;
+                    state.phone_request_id = state.phone_request_id.wrapping_add(1);
+                    state.phone_request_id
+                };
+                let sent = self.ivars().worker.send(WorkerRequest::ResolvePhone {
+                    id,
+                    generation,
+                    title,
+                    request_id,
+                    is_refresh: false,
+                });
+                if sent.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.saved_scroll_origin = None;
+                    state.notice = Some("The background scan stopped.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::ClosePhone => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.close_phone(true);
+                    state.notice = None;
+                }
+                self.render();
+            }
+            RowAction::SelectPhoneDestination { index, url } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if let Some(phone) = state.phone.as_mut() {
+                        phone.selected = index;
+                        phone.selected_url = Some(url);
+                        state.phone_reveal_token = false;
+                        state.notice = None;
+                    }
+                }
+                self.render();
+            }
+            RowAction::TogglePhoneTokenQr => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.phone_reveal_token = !state.phone_reveal_token;
+                    if !state.phone_reveal_token {
+                        QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                    }
+                }
+                self.render();
+            }
+            RowAction::CopyDirect {
+                text,
+                notice: custom_notice,
+                secret,
+            } => {
+                let copied = if secret {
+                    copy_secret_text(&text)
+                } else {
+                    copy_text(&text)
+                };
+                let notice = if copied {
+                    custom_notice.unwrap_or_else(|| {
+                        if secret {
+                            "Copied protected tunnel access link".to_string()
+                        } else {
+                            format!("Copied {text}")
+                        }
+                    })
+                } else {
+                    "macOS could not copy the link.".to_string()
+                };
+                self.ivars().state.borrow_mut().notice = Some(notice);
+                self.render();
+            }
+            RowAction::OpenExternalUrl(url) => {
+                if !open_url(url) {
+                    self.ivars().state.borrow_mut().notice =
+                        Some(format!("macOS could not open {url}."));
+                    self.render();
+                }
+            }
+            RowAction::OpenInspectorUrl(url) => {
+                let valid = url.split_once("&request=").map_or_else(
+                    || validate_loopback_inspector_url(&url).is_some(),
+                    |(base, req)| crate::tunnel::inspector_error_url(base, req).is_some(),
+                );
+                if !valid || !open_url(&url) {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("Could not open the local Inspector.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::OpenLatestTunnelError(id) => {
+                let url = self
+                    .ivars()
+                    .state
+                    .borrow()
+                    .managed_tunnels
+                    .get(&id)
+                    .and_then(|(_, managed)| managed.error_inspector_url());
+                if !url.as_deref().is_some_and(open_url) {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("Could not open the local Inspector.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::ToggleTunnelPrompt { id, generation } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.tunnel_prompt_for.as_ref().map(|(pid, _)| pid) == Some(&id) {
+                        state.tunnel_prompt_for = None;
+                    } else {
+                        state.tunnel_prompt_for = Some((id, generation));
+                    }
+                }
+                self.render();
+            }
+            RowAction::StartManagedTunnel {
+                id,
+                generation,
+                public,
+            } => {
+                let started = self.ivars().tunnels.borrow_mut().start(
+                    id.clone(),
+                    generation,
+                    public,
+                    |sid, run_id, event| post(MainMessage::TunnelEvent(sid, run_id, event)),
+                );
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.tunnel_prompt_for = None;
+                    state.close_phone(true);
+                    state.notice = None;
+                    match started {
+                        Ok(run_id) => {
+                            state.managed_tunnels.insert(
+                                id.clone(),
+                                (
+                                    run_id,
+                                    ManagedTunnel::starting(id.clone(), generation, !public),
+                                ),
+                            );
+                            state.expanded_tunnel_cards.insert(id);
+                        }
+                        Err(error) => {
+                            let mut failed =
+                                ManagedTunnel::starting(id.clone(), generation, !public);
+                            failed.phase = ManagedTunnelPhase::Failed(TunnelFailure::Other {
+                                message: lpm_common::sanitize_server_text(&error, 200),
+                                retryable: true,
+                            });
+                            state.managed_tunnels.insert(id.clone(), (0, failed));
+                            state.expanded_tunnel_cards.insert(id);
+                        }
+                    }
+                }
+                self.render();
+            }
+            RowAction::StopManagedTunnel(id) => {
+                self.ivars().tunnels.borrow_mut().stop(&id);
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if let Some((run_id, _)) = state.managed_tunnels.remove(&id)
+                        && run_id != 0
+                    {
+                        state.stopping_tunnels.insert((id.clone(), run_id));
+                    }
+                    state.expanded_tunnel_cards.remove(&id);
+                    state.phone_reveal_token = false;
+                    QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                }
+                self.render();
+            }
+            RowAction::ToggleTunnelCard(id) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if !state.expanded_tunnel_cards.remove(&id) {
+                        state.expanded_tunnel_cards.insert(id);
+                    }
+                }
+                self.render();
+            }
+            RowAction::DismissTunnelFailure(id) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state
+                        .managed_tunnels
+                        .get(&id)
+                        .is_some_and(|(_, m)| matches!(m.phase, ManagedTunnelPhase::Failed(_)))
+                    {
+                        state.managed_tunnels.remove(&id);
+                    }
+                    state.expanded_tunnel_cards.remove(&id);
+                }
+                self.render();
             }
             RowAction::RevealFolder(path) => {
                 if self
@@ -1120,7 +3403,16 @@ impl Controller {
             .scroll
             .borrow()
             .as_ref()
-            .map(|scroll| scroll.contentView().bounds().origin);
+            .map(|scroll| scroll.contentView().bounds().origin)
+            .or_else(|| {
+                (state.phone.is_none() && state.cron_log.is_none())
+                    .then(|| state.saved_scroll_origin.take())
+                    .flatten()
+            });
+        let scroll_log_to_bottom = state
+            .cron_log
+            .as_mut()
+            .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom));
         let mut builder = ViewBuilder {
             mtm,
             target: self,
@@ -1129,6 +3421,8 @@ impl Controller {
             summary: None,
             refresh_button: None,
             scroll: None,
+            scroll_to_bottom: scroll_log_to_bottom,
+            live_tunnels: HashMap::new(),
             scroller_style: NSScroller::preferredScrollerStyle(mtm),
             row_width: LINE_WIDTH,
         };
@@ -1152,7 +3446,9 @@ impl Controller {
         ui.popover.setAnimates(false);
         ui.popover.setContentSize(size);
         ui.popover.setAnimates(animates);
-        if let (Some(scroll), Some(mut origin)) = (builder.scroll.as_ref(), scrolled_to) {
+        if let Some(scroll) = builder.scroll.as_ref()
+            && (scrolled_to.is_some() || builder.scroll_to_bottom)
+        {
             // The resize can invalidate the layout the clamp reads; a clean
             // layout makes this a no-op.
             content.layoutSubtreeIfNeeded();
@@ -1163,6 +3459,11 @@ impl Controller {
                 .documentView()
                 .map_or(0.0, |document| document.frame().size.height);
             let bottom = (document_height - clip.bounds().size.height).max(0.0);
+            let mut origin = if builder.scroll_to_bottom {
+                NSPoint::new(0.0, bottom)
+            } else {
+                scrolled_to.unwrap_or(NSPoint::new(0.0, 0.0))
+            };
             origin.y = origin.y.clamp(0.0, bottom);
             clip.scrollToPoint(origin);
             scroll.reflectScrolledClipView(&clip);
@@ -1170,6 +3471,7 @@ impl Controller {
         *ui.summary.borrow_mut() = builder.summary;
         *ui.refresh_button.borrow_mut() = builder.refresh_button;
         *ui.scroll.borrow_mut() = builder.scroll;
+        *ui.live_tunnels.borrow_mut() = builder.live_tunnels;
     }
 }
 
@@ -1183,6 +3485,8 @@ struct ViewBuilder<'a> {
     summary: Option<Retained<NSTextField>>,
     refresh_button: Option<Retained<NSButton>>,
     scroll: Option<Retained<NSScrollView>>,
+    scroll_to_bottom: bool,
+    live_tunnels: HashMap<DevSessionId, LiveTunnelWidgets>,
     /// How a scrolling list shows its scroller: an always-shown one takes
     /// its width from the rows.
     scroller_style: NSScrollerStyle,
@@ -1209,55 +3513,80 @@ impl ViewBuilder<'_> {
         if let Some(notice) = state.notice.as_deref() {
             root.addArrangedSubview(&wrapping(self.mtm, notice, Tone::Secondary));
         }
-        if let Some(error) = state.refresh.error.as_deref() {
-            let text = if state.refresh.snapshot.is_some() {
-                format!("Couldn't refresh; showing the last scan. {error}")
-            } else {
-                format!("Couldn't read the sessions. {error}")
-            };
-            root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
-        }
-        match state.refresh.snapshot.as_ref() {
-            None => {
-                root.addArrangedSubview(&label(self.mtm, "Checking sessions…", Tone::Secondary));
-            }
-            Some(snapshot) if snapshot.sessions.is_empty() => {
-                let (headline, hint) = empty_list_text(snapshot.discovery.complete());
-                root.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
-                if let Some(hint) = hint {
-                    root.addArrangedSubview(&wrapping(self.mtm, hint, Tone::Secondary));
+        match state.active_tab {
+            ActiveTab::Sessions => {
+                if let Some(phone) = state.phone.as_ref() {
+                    root.addArrangedSubview(&self.phone_view(phone, state));
+                    root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
+                    root.addArrangedSubview(&self.footer(state));
+                    return root;
                 }
-            }
-            Some(snapshot) => {
-                let actions_before = self.actions.len();
-                let mut rows = self.rows(snapshot, state);
-                // Narrower rows are only ever taller, so this decides for both.
-                let scrolls = taller_than_the_list(&rows);
-                if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
-                    // Built again narrower, so the scroller fits beside them.
-                    self.actions.truncate(actions_before);
-                    self.row_width = LINE_WIDTH
-                        - NSScroller::scrollerWidthForControlSize_scrollerStyle(
-                            NSControlSize::Regular,
-                            NSScrollerStyle::Legacy,
+                if let Some(error) = state.refresh.error.as_deref() {
+                    let text = if state.refresh.snapshot.is_some() {
+                        format!("Couldn't refresh; showing the last scan. {error}")
+                    } else {
+                        format!("Couldn't read the sessions. {error}")
+                    };
+                    root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
+                }
+                match state.refresh.snapshot.as_ref() {
+                    None => {
+                        root.addArrangedSubview(&label(
                             self.mtm,
-                        );
-                    rows = self.rows(snapshot, state);
+                            "Checking sessions…",
+                            Tone::Secondary,
+                        ));
+                    }
+                    Some(snapshot) if snapshot.sessions.is_empty() => {
+                        let (headline, hint) = empty_list_text(snapshot.discovery.complete());
+                        root.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
+                        if let Some(hint) = hint {
+                            root.addArrangedSubview(&wrapping(self.mtm, hint, Tone::Secondary));
+                        }
+                    }
+                    Some(snapshot) => {
+                        let actions_before = self.actions.len();
+                        let mut rows = self.rows(snapshot, state);
+                        // Narrower rows are only ever taller, so this decides for both.
+                        let scrolls = taller_than_the_list(&rows);
+                        if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
+                            // Built again narrower, so the scroller fits beside them.
+                            self.actions.truncate(actions_before);
+                            self.live_tunnels.clear();
+                            self.row_width = LINE_WIDTH
+                                - NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                                    NSControlSize::Regular,
+                                    NSScrollerStyle::Legacy,
+                                    self.mtm,
+                                );
+                            rows = self.rows(snapshot, state);
+                        }
+                        root.addArrangedSubview(&self.scrolling(&rows, scrolls));
+                    }
                 }
-                root.addArrangedSubview(&self.scrolling(&rows, scrolls));
+                if state
+                    .refresh
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| !snapshot.discovery.complete())
+                {
+                    root.addArrangedSubview(&wrapping(
+                        self.mtm,
+                        "Some session records could not be checked, so this list may be incomplete. Run lpm sessions list for details.",
+                        Tone::Warning,
+                    ));
+                }
             }
-        }
-        if state
-            .refresh
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| !snapshot.discovery.complete())
-        {
-            root.addArrangedSubview(&wrapping(
-                self.mtm,
-                "Some session records could not be checked, so this list may be incomplete. Run lpm sessions list for details.",
-                Tone::Warning,
-            ));
+            ActiveTab::Crons => {
+                if let Some(log) = state.cron_log.as_ref() {
+                    root.addArrangedSubview(&self.cron_log_view(log));
+                } else {
+                    self.append_crons_tab(&root, state);
+                }
+            }
+            ActiveTab::Profile => {
+                self.append_profile_tab(&root, state);
+            }
         }
         root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
         root.addArrangedSubview(&self.footer(state));
@@ -1265,15 +3594,1001 @@ impl ViewBuilder<'_> {
     }
 
     fn header(&mut self, state: &ViewState) -> Retained<NSStackView> {
-        let title = label(self.mtm, "LPM Sessions", Tone::Title);
-        let summary_label = label(self.mtm, &summary_text(state), Tone::Secondary);
-        self.summary = Some(summary_label.clone());
-        let version = label(self.mtm, &format!("v{}", super::VERSION), Tone::Secondary);
-        full_width(horizontal(
-            self.mtm,
+        let mtm = self.mtm;
+        let brand = lpm_brand_icon(mtm);
+        let title = label(mtm, "LPM CLI", Tone::Title);
+        holds(&title);
+        let version_short = format_header_version(super::VERSION);
+        let version = label(mtm, &version_short, Tone::Secondary);
+        version.setToolTip(Some(&NSString::from_str(&format!("v{}", super::VERSION))));
+        gives_way(&version, VERSION_GIVES_WAY);
+
+        let mut left_views: Vec<Retained<NSView>> = vec![brand, as_view(&title), as_view(&version)];
+        if let Some(update) = state.update_available.as_ref() {
+            if state.updating {
+                let busy = label(mtm, "Updating…", Tone::Secondary);
+                gives_way(&busy, VERSION_GIVES_WAY);
+                left_views.push(as_view(&busy));
+            } else {
+                let tip = format!(
+                    "Update available: v{} ({}). Click to run lpm self-update.",
+                    update.latest, update.channel
+                );
+                let update_btn =
+                    self.update_arrow_button(&tip, &format!("Update LPM to v{}", update.latest));
+                left_views.push(as_view(&update_btn));
+            }
+        }
+        let left_refs: Vec<&NSView> = left_views.iter().map(|v| &**v).collect();
+        let left = horizontal(mtm, 6.0, &left_refs);
+
+        let tabs = self.segmented_tabs(state.active_tab);
+        full_width(horizontal(mtm, 8.0, &[&left, &spacer(mtm), &tabs]))
+    }
+
+    fn update_arrow_button(&mut self, tooltip: &str, accessibility: &str) -> Retained<NSButton> {
+        let tag = self.register(RowAction::RunSelfUpdate);
+        let button = match icon_image("arrow-up", 11.0, accessibility) {
+            // SAFETY: the target implements rowAction: and outlives the button.
+            Some(image) => unsafe {
+                NSButton::buttonWithImage_target_action(
+                    &image,
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+            // SAFETY: as above.
+            None => unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str("↑"),
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+        };
+        button.setBezelStyle(NSBezelStyle::Circular);
+        button.setControlSize(NSControlSize::Small);
+        button.setBezelColor(Some(&NSColor::systemBlueColor()));
+        button.setContentTintColor(Some(&NSColor::whiteColor()));
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(tooltip)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(accessibility)));
+        holds(&button);
+        button
+    }
+
+    fn segmented_tabs(&mut self, active: ActiveTab) -> Retained<NSView> {
+        let mtm = self.mtm;
+        let entries = [
+            (ActiveTab::Sessions, "Sessions", "monitor"),
+            (ActiveTab::Crons, "Crons", "clock"),
+            (ActiveTab::Profile, "Profile", "user"),
+        ];
+        let mut items: Vec<Retained<NSView>> = Vec::with_capacity(entries.len());
+        for (tab, title, sym) in entries {
+            let selected = tab == active;
+            let tag = self.register(RowAction::SelectTab(tab));
+            // SAFETY: the target implements rowAction: and outlives the button.
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(title),
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    mtm,
+                )
+            };
+            button.setTag(tag);
+            button.setBordered(false);
+            let tab_font = if selected {
+                NSFont::boldSystemFontOfSize(12.0)
+            } else {
+                NSFont::systemFontOfSize(12.0)
+            };
+            button.setFont(Some(&tab_font));
+            if let Some(image) = icon_image(sym, 13.0, title) {
+                button.setImage(Some(&image));
+                button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            if selected {
+                button.setContentTintColor(Some(&NSColor::labelColor()));
+            } else {
+                button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            }
+            button.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title} tab"))));
+            holds(&button);
+            let btn_size = button.fittingSize();
+
+            let tab_box = NSBox::new(mtm);
+            tab_box.setBoxType(NSBoxType::Custom);
+            tab_box.setCornerRadius(6.0);
+            if selected {
+                tab_box.setFillColor(&NSColor::windowBackgroundColor());
+                tab_box.setBorderWidth(0.5);
+                tab_box.setBorderColor(&NSColor::separatorColor());
+            } else {
+                tab_box.setFillColor(&NSColor::clearColor());
+                tab_box.setBorderWidth(0.0);
+            }
+            let border_inset = if selected { 1.0 } else { 0.0 };
+            tab_box.setContentViewMargins(NSSize::new(7.0, 3.0));
+            tab_box.setContentView(Some(&button));
+            tab_box.setTranslatesAutoresizingMaskIntoConstraints(false);
+            tab_box
+                .widthAnchor()
+                .constraintEqualToConstant((btn_size.width + 14.0 + border_inset).ceil())
+                .setActive(true);
+            tab_box
+                .heightAnchor()
+                .constraintEqualToConstant((btn_size.height + 6.0 + border_inset).ceil())
+                .setActive(true);
+            holds(&tab_box);
+            items.push(as_view(&tab_box));
+        }
+        let refs: Vec<&NSView> = items.iter().map(|v| &**v).collect();
+        let row = horizontal(mtm, 2.0, &refs);
+        row.layoutSubtreeIfNeeded();
+        let row_size = row.fittingSize();
+
+        let pill_box = NSBox::new(mtm);
+        pill_box.setBoxType(NSBoxType::Custom);
+        pill_box.setCornerRadius(8.0);
+        pill_box.setBorderWidth(0.0);
+        pill_box.setFillColor(&NSColor::quaternaryLabelColor());
+        pill_box.setContentViewMargins(NSSize::new(3.0, 2.0));
+        pill_box.setContentView(Some(&row));
+        pill_box.setTranslatesAutoresizingMaskIntoConstraints(false);
+        pill_box
+            .widthAnchor()
+            .constraintEqualToConstant((row_size.width + 6.0).ceil())
+            .setActive(true);
+        pill_box
+            .heightAnchor()
+            .constraintEqualToConstant((row_size.height + 4.0).ceil())
+            .setActive(true);
+        holds(&pill_box);
+        as_view(&pill_box)
+    }
+
+    fn append_crons_tab(&mut self, root: &NSStackView, state: &ViewState) {
+        if let Some(error) = state.crons_error.as_deref() {
+            let text = if state.crons.is_some() {
+                format!("Couldn't refresh cron jobs; showing the last scan. {error}")
+            } else {
+                format!("Couldn't read cron jobs. {error}")
+            };
+            root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
+        }
+        let Some(snapshot) = state.crons.as_ref() else {
+            root.addArrangedSubview(&label(self.mtm, "Checking cron jobs…", Tone::Secondary));
+            return;
+        };
+        if snapshot.dispatcher_stalled {
+            root.addArrangedSubview(&wrapping(
+                self.mtm,
+                "The background cron dispatcher hasn't checked in recently. Run lpm cron doctor for details.",
+                Tone::Warning,
+            ));
+        }
+        if snapshot.jobs.is_empty() {
+            root.addArrangedSubview(&label(self.mtm, "No scheduled cron jobs.", Tone::Primary));
+            root.addArrangedSubview(&wrapping(
+                self.mtm,
+                "Run lpm cron add in a project to schedule a job.",
+                Tone::Secondary,
+            ));
+            return;
+        }
+        let actions_before = self.actions.len();
+        let mut rows = self.cron_rows(snapshot, state);
+        let scrolls = taller_than_the_list(&rows);
+        if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
+            self.actions.truncate(actions_before);
+            self.row_width = LINE_WIDTH
+                - NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                    NSControlSize::Regular,
+                    NSScrollerStyle::Legacy,
+                    self.mtm,
+                );
+            rows = self.cron_rows(snapshot, state);
+        }
+        root.addArrangedSubview(&self.scrolling(&rows, scrolls));
+    }
+
+    fn cron_rows(
+        &mut self,
+        snapshot: &CronTabSnapshot,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
+        let rows = vertical(self.mtm, 12.0);
+        for (index, job) in snapshot.jobs.iter().enumerate() {
+            if index > 0 {
+                rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+            }
+            rows.addArrangedSubview(&self.cron_row(job, snapshot.observed_at_utc, state));
+        }
+        rows
+    }
+
+    fn cron_row(
+        &mut self,
+        job: &CronJobItem,
+        observed_at_utc: i64,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let busy = state.cron_busy_ids.contains(&job.id);
+
+        let favicon = job.project_dir.as_ref().and_then(|dir| {
+            state
+                .cron_favicons
+                .get(dir)
+                .or_else(|| state.favicons.get(dir))
+        });
+        let icon = cron_icon_tile(mtm, &job.project_label, job.project_dir.is_none(), favicon);
+
+        let name = label(mtm, &job.name, Tone::Strong);
+        gives_way(&name, NAME_GIVES_WAY);
+        let project = label(mtm, &job.project_label, Tone::Secondary);
+        gives_way(&project, FOLDER_GIVES_WAY);
+        let line1 = horizontal(mtm, 6.0, &[&name, &project]);
+
+        let schedule = label(mtm, &job.schedule_description, Tone::Secondary);
+        gives_way(&schedule, ADDRESS_GIVES_WAY);
+        let status_view = self.cron_status_badge(job, observed_at_utc);
+        let line2 = match status_view {
+            Some(badge) => horizontal(mtm, 6.0, &[&schedule, &badge]),
+            None => horizontal(mtm, 6.0, &[&schedule]),
+        };
+
+        let middle = vertical(mtm, 3.0);
+        middle.addArrangedSubview(&line1);
+        middle.addArrangedSubview(&line2);
+
+        let toggle = self.cron_switch(job, busy);
+        let run_now = self.action_button(
+            "Run now",
+            RowAction::RunCronNow {
+                job_id: job.id.clone(),
+            },
+            None,
+        );
+        if let Some(play) = icon_image("play", 10.0, "Run now") {
+            run_now.setImage(Some(&play));
+            run_now.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        }
+        run_now.setControlSize(NSControlSize::Small);
+        run_now.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        run_now.setEnabled(!busy && !job.is_running);
+        run_now.setToolTip(Some(&NSString::from_str(&if job.is_running {
+            format!("{} is currently running", job.name)
+        } else {
+            format!("Run {} now", job.name)
+        })));
+        run_now.setAccessibilityLabel(Some(&NSString::from_str(&format!("Run {} now", job.name))));
+
+        let controls = horizontal(mtm, 8.0, &[&toggle, &run_now]);
+        holds(&controls);
+
+        fixed_width(
+            horizontal(
+                mtm,
+                PROJECT_TILE_GAP,
+                &[&icon, &middle, &spacer(mtm), &controls],
+            ),
+            self.row_width,
+        )
+    }
+
+    fn cron_switch(&mut self, job: &CronJobItem, busy: bool) -> Retained<NSSwitch> {
+        let tag = self.register(RowAction::ToggleCron {
+            job_id: job.id.clone(),
+            enable: !job.enabled,
+        });
+        let sw = NSSwitch::new(self.mtm);
+        sw.setControlSize(NSControlSize::Mini);
+        sw.setState(if job.enabled { 1 } else { 0 });
+        sw.setEnabled(!busy);
+        sw.setTag(tag);
+        // SAFETY: the target implements rowAction: and outlives the switch.
+        unsafe {
+            sw.setTarget(Some(self.target));
+            sw.setAction(Some(sel!(rowAction:)));
+        }
+        let desc = if job.enabled {
+            format!("Pause {}", job.name)
+        } else {
+            format!("Resume {}", job.name)
+        };
+        sw.setToolTip(Some(&NSString::from_str(&desc)));
+        sw.setAccessibilityLabel(Some(&NSString::from_str(&desc)));
+        holds(&sw);
+        sw
+    }
+
+    fn cron_status_badge(
+        &mut self,
+        job: &CronJobItem,
+        observed_at_utc: i64,
+    ) -> Option<Retained<NSView>> {
+        let mtm = self.mtm;
+        if job.is_running {
+            return Some(static_cron_badge(
+                mtm,
+                "Running…",
+                Some("arrows-clockwise"),
+                NSColor::systemBlueColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+        if !job.enabled || job.state == JobHealthState::Paused {
+            return Some(static_cron_badge(
+                mtm,
+                "Paused",
+                Some("pause"),
+                NSColor::secondaryLabelColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+        if job.state == JobHealthState::ProjectMissing {
+            return Some(static_cron_badge(
+                mtm,
+                "Project missing",
+                Some("warning"),
+                NSColor::systemOrangeColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+        let failed_run = job.last_run.as_ref().filter(|run| {
+            matches!(
+                run.status,
+                RunStatus::Failed
+                    | RunStatus::TimedOut
+                    | RunStatus::SpawnFailed
+                    | RunStatus::SecretsLocked
+                    | RunStatus::EnvUnresolvable
+            )
+        });
+        if job.state == JobHealthState::Failing
+            && let Some(run) = failed_run
+        {
+            let text = format!(
+                "{} ↗",
+                format_failed_relative(run.ended_at_utc, observed_at_utc)
+            );
+            let pill = self.pill(
+                &text,
+                &format!("View last failure log for {}", job.name),
+                RowAction::OpenCronLog {
+                    job_id: job.id.clone(),
+                    name: job.name.clone(),
+                    log_file: run.log_file.clone(),
+                    fallback_message: run.message.clone(),
+                },
+            );
+            pill.setContentTintColor(Some(&NSColor::systemRedColor()));
+            return Some(as_view(&pill));
+        }
+        if job.state == JobHealthState::Stalled {
+            return Some(static_cron_badge(
+                mtm,
+                "Stalled",
+                Some("warning-circle"),
+                NSColor::systemOrangeColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+        job.next_fire_utc.map(|next| {
+            let text = format_future_relative(next, observed_at_utc);
+            static_cron_badge(
+                mtm,
+                &text,
+                Some("clock"),
+                NSColor::secondaryLabelColor(),
+                NSColor::quaternaryLabelColor(),
+            )
+        })
+    }
+
+    fn cron_log_view(&mut self, log: &CronLogViewState) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let container = vertical(mtm, 10.0);
+
+        let back = self.action_button("← Back", RowAction::CloseCronLog, Some("\u{1b}"));
+        back.setAccessibilityLabel(Some(&NSString::from_str("Back to cron jobs")));
+        let heading = label(mtm, &format!("{} · Last run log", log.name), Tone::Strong);
+        gives_way(&heading, NAME_GIVES_WAY);
+        container.addArrangedSubview(&full_width(horizontal(
+            mtm,
             8.0,
-            &[&title, &summary_label, &spacer(self.mtm), &version],
-        ))
+            &[&back, &heading, &spacer(mtm)],
+        )));
+
+        let scroller_w = if self.scroller_style == NSScrollerStyle::Legacy {
+            NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                NSControlSize::Regular,
+                NSScrollerStyle::Legacy,
+                mtm,
+            )
+        } else {
+            0.0
+        };
+        let log_width = (LINE_WIDTH - 28.0 - scroller_w).max(200.0);
+        let text_field =
+            NSTextField::wrappingLabelWithString(&NSString::from_str(&log.content), mtm);
+        let mono_font = NSFont::userFixedPitchFontOfSize(11.0)
+            .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
+        text_field.setFont(Some(&mono_font));
+        text_field.setTextColor(Some(&NSColor::labelColor()));
+        text_field.setSelectable(true);
+        text_field.setPreferredMaxLayoutWidth(log_width);
+
+        let log_stack = vertical(mtm, 0.0);
+        log_stack.addArrangedSubview(&text_field);
+        log_stack.layoutSubtreeIfNeeded();
+        let scroll_height = log_stack.fittingSize().height.clamp(80.0, 260.0);
+
+        let scroll = NSScrollView::new(mtm);
+        scroll.setScrollerStyle(self.scroller_style);
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let document = FlippedView::new(mtm);
+        document.setTranslatesAutoresizingMaskIntoConstraints(false);
+        log_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+        document.addSubview(&log_stack);
+        log_stack
+            .leadingAnchor()
+            .constraintEqualToAnchor(&document.leadingAnchor())
+            .setActive(true);
+        log_stack
+            .trailingAnchor()
+            .constraintEqualToAnchor(&document.trailingAnchor())
+            .setActive(true);
+        log_stack
+            .topAnchor()
+            .constraintEqualToAnchor(&document.topAnchor())
+            .setActive(true);
+        log_stack
+            .bottomAnchor()
+            .constraintEqualToAnchor(&document.bottomAnchor())
+            .setActive(true);
+        scroll.setDocumentView(Some(&document));
+        let clip = scroll.contentView();
+        document
+            .leadingAnchor()
+            .constraintEqualToAnchor(&clip.leadingAnchor())
+            .setActive(true);
+        document
+            .trailingAnchor()
+            .constraintEqualToAnchor(&clip.trailingAnchor())
+            .setActive(true);
+        document
+            .topAnchor()
+            .constraintEqualToAnchor(&clip.topAnchor())
+            .setActive(true);
+        scroll
+            .heightAnchor()
+            .constraintEqualToConstant(scroll_height)
+            .setActive(true);
+        scroll
+            .widthAnchor()
+            .constraintEqualToConstant(LINE_WIDTH - 26.0)
+            .setActive(true);
+        self.scroll = Some(scroll.clone());
+
+        let box_stack = vertical(mtm, 0.0);
+        box_stack.addArrangedSubview(&scroll);
+        container.addArrangedSubview(&card_box(mtm, &box_stack, LINE_WIDTH));
+
+        let copy = self.action_button(
+            "Copy log",
+            RowAction::CopyDirect {
+                text: log.content.clone(),
+                notice: Some("Copied cron log".to_string()),
+                secret: true,
+            },
+            None,
+        );
+        let mut actions_row: Vec<Retained<NSView>> = vec![as_view(&copy)];
+        if let Some(log_file) = log.log_file.clone() {
+            let reveal = self.action_button(
+                "Reveal in Finder",
+                RowAction::RevealCronLog {
+                    job_id: log.job_id.clone(),
+                    log_file,
+                },
+                None,
+            );
+            actions_row.push(as_view(&reveal));
+        }
+        actions_row.push(spacer(mtm));
+        let refs: Vec<&NSView> = actions_row.iter().map(|v| &**v).collect();
+        container.addArrangedSubview(&full_width(horizontal(mtm, 8.0, &refs)));
+        container
+    }
+
+    fn append_profile_tab(&mut self, root: &NSStackView, state: &ViewState) {
+        if let Some(error) = state.profile_error.as_deref() {
+            let text = if state.profile.is_some() {
+                format!("Couldn't refresh profile; showing the last snapshot. {error}")
+            } else {
+                format!("Couldn't load profile. {error}")
+            };
+            root.addArrangedSubview(&wrapping(self.mtm, &text, Tone::Warning));
+        }
+        let Some(snapshot) = state.profile.as_ref() else {
+            if state.profile_loading {
+                root.addArrangedSubview(&label(self.mtm, "Loading profile…", Tone::Secondary));
+            }
+            return;
+        };
+        let actions_before = self.actions.len();
+        let mut body = self.profile_body(snapshot, state);
+        let scrolls = taller_than_the_list(&body);
+        if scrolls && self.scroller_style == NSScrollerStyle::Legacy {
+            self.actions.truncate(actions_before);
+            self.row_width = LINE_WIDTH
+                - NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                    NSControlSize::Regular,
+                    NSScrollerStyle::Legacy,
+                    self.mtm,
+                );
+            body = self.profile_body(snapshot, state);
+        }
+        root.addArrangedSubview(&self.scrolling(&body, scrolls));
+    }
+
+    fn profile_body(
+        &mut self,
+        snapshot: &ProfileSnapshot,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let width = self.row_width;
+        let body = vertical(mtm, 12.0);
+
+        // 1. Account header row
+        if snapshot.logged_in {
+            let handle = snapshot.username.as_deref().unwrap_or("account");
+            let avatar = profile_avatar_circle(mtm, avatar_initial(handle));
+
+            let name = label(mtm, handle, Tone::Title);
+            gives_way(&name, NAME_GIVES_WAY);
+            let mut line1_views: Vec<Retained<NSView>> = vec![as_view(&name)];
+            if let Some(plan) = snapshot.plan.as_deref().filter(|p| !p.is_empty()) {
+                line1_views.push(plan_badge_pill(mtm, plan));
+            }
+            let line1_refs: Vec<&NSView> = line1_views.iter().map(|v| &**v).collect();
+            let line1 = horizontal(mtm, 6.0, &line1_refs);
+
+            let identity_col = vertical(mtm, 2.0);
+            identity_col.addArrangedSubview(&line1);
+            if let Some(email) = snapshot.email_masked.as_deref() {
+                let email_lbl = label(mtm, email, Tone::Secondary);
+                gives_way(&email_lbl, ADDRESS_GIVES_WAY);
+                identity_col.addArrangedSubview(&email_lbl);
+            }
+
+            let dashboard = self.action_button(
+                "Dashboard ↗",
+                RowAction::OpenExternalUrl(PROFILE_DASHBOARD_URL),
+                None,
+            );
+            dashboard.setControlSize(NSControlSize::Small);
+            let docs =
+                self.action_button("Docs ↗", RowAction::OpenExternalUrl(PROFILE_DOCS_URL), None);
+            docs.setControlSize(NSControlSize::Small);
+            let logout = self.action_button(
+                if state.logging_out {
+                    "Logging out…"
+                } else {
+                    "Log out"
+                },
+                RowAction::ToggleLogoutPrompt,
+                None,
+            );
+            logout.setBordered(false);
+            logout.setContentTintColor(Some(&NSColor::systemRedColor()));
+            logout.setEnabled(!state.logging_out);
+            logout.setAccessibilityLabel(Some(&NSString::from_str("Log out of lpm.dev")));
+
+            body.addArrangedSubview(&fixed_width(
+                horizontal(
+                    mtm,
+                    8.0,
+                    &[
+                        &avatar,
+                        &identity_col,
+                        &spacer(mtm),
+                        &dashboard,
+                        &docs,
+                        &logout,
+                    ],
+                ),
+                width,
+            ));
+
+            if state.logout_prompt_open {
+                let prompt = vertical(mtm, 6.0);
+                prompt.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    "Log out of lpm.dev on this Mac? Local dev servers and cron jobs keep running.",
+                    Tone::Secondary,
+                    (width - 26.0).max(200.0),
+                ));
+                let confirm = self.action_button("Confirm log out", RowAction::ConfirmLogout, None);
+                confirm.setHasDestructiveAction(true);
+                confirm.setControlSize(NSControlSize::Small);
+                let cancel = self.action_button("Cancel", RowAction::ToggleLogoutPrompt, None);
+                cancel.setControlSize(NSControlSize::Small);
+                prompt.addArrangedSubview(&horizontal(
+                    mtm,
+                    8.0,
+                    &[&confirm, &cancel, &spacer(mtm)],
+                ));
+                body.addArrangedSubview(&card_box(mtm, &prompt, width));
+            }
+        } else {
+            let signed_out_text = vertical(mtm, 3.0);
+            signed_out_text.addArrangedSubview(&label(
+                mtm,
+                "Not logged in to lpm.dev",
+                Tone::Strong,
+            ));
+            signed_out_text.addArrangedSubview(&wrapping_to(
+                mtm,
+                "Run `lpm login` in your terminal to view plan usage and scopes.",
+                Tone::Secondary,
+                (width - 100.0).max(180.0),
+            ));
+            let docs =
+                self.action_button("Docs ↗", RowAction::OpenExternalUrl(PROFILE_DOCS_URL), None);
+            docs.setControlSize(NSControlSize::Small);
+            body.addArrangedSubview(&fixed_width(
+                horizontal(mtm, 8.0, &[&signed_out_text, &spacer(mtm), &docs]),
+                width,
+            ));
+        }
+
+        if let Some(err) = snapshot.error.as_deref() {
+            body.addArrangedSubview(&wrapping_to(mtm, err, Tone::Warning, width));
+        }
+
+        // 2. Info strip card: Pool access | MFA | Secure storage
+        let pool_val = match snapshot.pool_access {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "—",
+        };
+        let mfa_val = match snapshot.mfa_enabled {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "—",
+        };
+        let info_strip = profile_info_strip(
+            mtm,
+            width,
+            pool_val,
+            mfa_val,
+            &snapshot.secure_storage,
+            snapshot.storage_degraded,
+        );
+        body.addArrangedSubview(&info_strip);
+
+        // 3. Usage 2×2 grid (when logged in)
+        if snapshot.logged_in {
+            let usage_title = label(mtm, "Usage", Tone::Secondary);
+            body.addArrangedSubview(&usage_title);
+
+            let col_w = ((width - 16.0) / 2.0).floor().max(140.0);
+            let storage_val = match (
+                snapshot.usage.storage_used_bytes,
+                snapshot.usage.storage_limit_bytes,
+            ) {
+                (Some(used), Some(limit)) => {
+                    format!(
+                        "{} / {}",
+                        format_binary_bytes(used),
+                        format_binary_bytes(limit)
+                    )
+                }
+                (Some(used), None) => format_binary_bytes(used),
+                _ => "—".to_string(),
+            };
+            let storage_ratio = match (
+                snapshot.usage.storage_used_bytes,
+                snapshot.usage.storage_limit_bytes,
+            ) {
+                (Some(used), Some(limit)) => Some(usage_ratio(used, limit)),
+                _ => None,
+            };
+
+            let cache_val = match (
+                snapshot.usage.remote_cache_used_bytes,
+                snapshot.usage.remote_cache_limit_bytes,
+            ) {
+                (Some(used), Some(limit)) => {
+                    format!(
+                        "{} / {}",
+                        format_binary_bytes(used),
+                        format_binary_bytes(limit)
+                    )
+                }
+                (Some(used), None) => format_binary_bytes(used),
+                (None, _) => snapshot
+                    .usage
+                    .remote_cache_status
+                    .clone()
+                    .unwrap_or_else(|| "—".to_string()),
+            };
+            let cache_ratio = match (
+                snapshot.usage.remote_cache_used_bytes,
+                snapshot.usage.remote_cache_limit_bytes,
+            ) {
+                (Some(used), Some(limit)) => Some(usage_ratio(used, limit)),
+                _ => None,
+            };
+
+            let active_tunnels = active_tunnel_count(state);
+            let tunnels_val = if active_tunnels == 1 {
+                "1 active".to_string()
+            } else {
+                format!("{active_tunnels} active")
+            };
+
+            let pkgs_val = match (
+                snapshot.usage.private_packages,
+                snapshot.usage.private_packages_limit,
+            ) {
+                (Some(used), Some(limit)) => format!("{used} / {limit}"),
+                (Some(used), None) => used.to_string(),
+                _ => "—".to_string(),
+            };
+
+            let row1 = fixed_width(
+                horizontal(
+                    mtm,
+                    16.0,
+                    &[
+                        &usage_metric_block(mtm, "Storage", &storage_val, storage_ratio, col_w),
+                        &usage_metric_block(mtm, "Remote cache", &cache_val, cache_ratio, col_w),
+                    ],
+                ),
+                width,
+            );
+            let row2 = fixed_width(
+                horizontal(
+                    mtm,
+                    16.0,
+                    &[
+                        &usage_metric_block(mtm, "Tunnels", &tunnels_val, None, col_w),
+                        &usage_metric_block(mtm, "Private packages", &pkgs_val, None, col_w),
+                    ],
+                ),
+                width,
+            );
+            body.addArrangedSubview(&row1);
+            body.addArrangedSubview(&row2);
+        }
+
+        // 4. Local store row + optional inline Manage review card
+        body.addArrangedSubview(&separator(mtm, width));
+        let mut store_left: Vec<Retained<NSView>> = Vec::with_capacity(3);
+        if let Some(drive) = icon_image("hard-drives", 14.0, "Local store") {
+            let iv = NSImageView::imageViewWithImage(&drive, mtm);
+            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            holds(&iv);
+            store_left.push(as_view(&iv));
+        }
+        let store_total_text = if snapshot.local_store.truncated {
+            format!(
+                "Local store ≥ {}",
+                format_decimal_bytes(snapshot.local_store.total_bytes)
+            )
+        } else {
+            format!(
+                "Local store {}",
+                format_decimal_bytes(snapshot.local_store.total_bytes)
+            )
+        };
+        let store_total = label(mtm, &store_total_text, Tone::Strong);
+        holds(&store_total);
+        store_left.push(as_view(&store_total));
+        if let Some(unused) = snapshot.local_store.unused_bytes {
+            let unused_text = if unused == 0
+                && let Some(count) = snapshot.local_store.unused_packages.filter(|&c| c > 0)
+            {
+                format!(
+                    "{count} pending cleanup {}",
+                    if count == 1 { "item" } else { "items" }
+                )
+            } else {
+                format!("{} unused", format_decimal_bytes(unused))
+            };
+            let unused_lbl = label(mtm, &unused_text, Tone::Secondary);
+            gives_way(&unused_lbl, ADDRESS_GIVES_WAY);
+            store_left.push(as_view(&unused_lbl));
+        }
+        let manage = self.action_button(
+            if state.store_pruning {
+                "Cleaning…"
+            } else {
+                "Manage…"
+            },
+            RowAction::ToggleStoreManage,
+            None,
+        );
+        manage.setControlSize(NSControlSize::Small);
+        manage.setEnabled(!state.store_pruning);
+        let left_refs: Vec<&NSView> = store_left.iter().map(|v| &**v).collect();
+        let left_stack = horizontal(mtm, 6.0, &left_refs);
+        body.addArrangedSubview(&fixed_width(
+            horizontal(mtm, 8.0, &[&left_stack, &spacer(mtm), &manage]),
+            width,
+        ));
+
+        if state.store_manage_open {
+            let card = vertical(mtm, 6.0);
+            if let Some(warning) = snapshot.local_store.registry_warning.as_deref() {
+                card.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    warning,
+                    Tone::Warning,
+                    (width - 26.0).max(200.0),
+                ));
+            }
+            let detail = match (
+                snapshot.local_store.unused_bytes,
+                snapshot.local_store.unused_packages,
+            ) {
+                (Some(0), Some(count)) if count > 0 => format!(
+                    "{count} pending cleanup {} can be swept safely.",
+                    if count == 1 { "item" } else { "items" }
+                ),
+                (Some(0), _) => "No unused entries are eligible for cleanup right now.".to_string(),
+                (Some(bytes), Some(count)) if count > 0 => format!(
+                    "{} across {} unused store entries can be freed safely.",
+                    format_decimal_bytes(bytes),
+                    count
+                ),
+                (Some(bytes), _) => format!(
+                    "{} of unused store entries can be freed safely.",
+                    format_decimal_bytes(bytes)
+                ),
+                (None, _) => {
+                    "Run `lpm cache prune --apply` to clean unreferenced store entries.".to_string()
+                }
+            };
+            card.addArrangedSubview(&wrapping_to(
+                mtm,
+                &detail,
+                Tone::Secondary,
+                (width - 26.0).max(200.0),
+            ));
+            let clean = self.action_button("Clean unused", RowAction::RunStorePrune, None);
+            clean.setControlSize(NSControlSize::Small);
+            let has_reclaimable = snapshot.local_store.unused_bytes.unwrap_or(0) > 0
+                || snapshot.local_store.unused_packages.unwrap_or(0) > 0;
+            clean.setEnabled(
+                !state.store_pruning
+                    && snapshot.local_store.registry_warning.is_none()
+                    && has_reclaimable,
+            );
+            let reveal = self.action_button(
+                "Reveal store",
+                RowAction::RevealFolder(self.target.ivars().root.store_root()),
+                None,
+            );
+            reveal.setControlSize(NSControlSize::Small);
+            let cancel = self.action_button("Cancel", RowAction::ToggleStoreManage, None);
+            cancel.setControlSize(NSControlSize::Small);
+            card.addArrangedSubview(&horizontal(
+                mtm,
+                8.0,
+                &[&clean, &reveal, &cancel, &spacer(mtm)],
+            ));
+            body.addArrangedSubview(&card_box(mtm, &card, width));
+        }
+
+        // 5. Scopes section (when any scopes exist)
+        if !snapshot.scopes.is_empty() {
+            body.addArrangedSubview(&separator(mtm, width));
+            for (idx, scope) in snapshot.scopes.iter().enumerate() {
+                let left_title = if idx == 0 {
+                    label(mtm, "Scopes", Tone::Secondary)
+                } else {
+                    label(mtm, "", Tone::Secondary)
+                };
+                let kind = label(mtm, &scope.label, Tone::Secondary);
+                gives_way(&kind, FOLDER_GIVES_WAY);
+                let pill = scope_pattern_pill(mtm, &scope.pattern, (width * 0.56).min(240.0));
+                body.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 6.0, &[&left_title, &spacer(mtm), &kind, &pill]),
+                    width,
+                ));
+            }
+        }
+
+        // 6. Connections section
+        if !snapshot.connections.is_empty() {
+            body.addArrangedSubview(&separator(mtm, width));
+            body.addArrangedSubview(&label(mtm, "Connections", Tone::Secondary));
+            for conn in &snapshot.connections {
+                body.addArrangedSubview(&self.profile_connection_row(conn, state, width));
+            }
+        }
+
+        body
+    }
+
+    fn profile_connection_row(
+        &mut self,
+        conn: &ProfileConnection,
+        state: &ViewState,
+        width: CGFloat,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let (sym_name, sym_color, status_tone) = match conn.severity {
+            ConnectionSeverity::Ok => {
+                ("check-circle", NSColor::systemGreenColor(), Tone::Secondary)
+            }
+            ConnectionSeverity::Warning => ("warning", NSColor::systemOrangeColor(), Tone::Warning),
+            ConnectionSeverity::Error => ("x-circle", NSColor::systemRedColor(), Tone::Warning),
+        };
+
+        let mut views: Vec<Retained<NSView>> = Vec::with_capacity(5);
+        if let Some(img) = icon_image(sym_name, 14.0, &conn.name) {
+            let iv = NSImageView::imageViewWithImage(&img, mtm);
+            iv.setContentTintColor(Some(&sym_color));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(14.0)
+                .setActive(true);
+            holds(&iv);
+            views.push(as_view(&iv));
+        }
+        let name_lbl = label(mtm, &conn.name, Tone::Strong);
+        gives_way(&name_lbl, FOLDER_GIVES_WAY);
+        views.push(as_view(&name_lbl));
+
+        let status_lbl = label(mtm, &conn.status, status_tone);
+        if conn.severity == ConnectionSeverity::Error {
+            status_lbl.setTextColor(Some(&NSColor::systemRedColor()));
+        }
+        gives_way(&status_lbl, ADDRESS_GIVES_WAY);
+        views.push(as_view(&status_lbl));
+        views.push(spacer(mtm));
+
+        if conn.verifiable {
+            let busy = state.verifying_connections.contains(&conn.id);
+            let verify = self.action_button(
+                if busy { "Verifying…" } else { "Verify" },
+                RowAction::VerifyConnection(conn.id.clone()),
+                None,
+            );
+            verify.setControlSize(NSControlSize::Small);
+            verify.setEnabled(!busy);
+            verify.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                "Verify {} connection",
+                conn.name
+            ))));
+            views.push(as_view(&verify));
+        }
+
+        let refs: Vec<&NSView> = views.iter().map(|v| &**v).collect();
+        fixed_width(horizontal(mtm, 8.0, &refs), width)
     }
 
     fn rows(&mut self, snapshot: &Snapshot, state: &ViewState) -> Retained<NSStackView> {
@@ -1315,16 +4630,8 @@ impl ViewBuilder<'_> {
         let key = session_key(session);
         let expanded = state.expanded.contains(&key);
         let row = vertical(mtm, 4.0);
+        let text_width = (self.row_width - PROJECT_TILE_BOX - PROJECT_TILE_GAP).max(200.0);
 
-        let state_text = format!("● {}", session.state.label());
-        let state_label = label(
-            mtm,
-            &state_text,
-            match session.state {
-                SessionState::Ready => Tone::Positive,
-                SessionState::NotListening | SessionState::Unverified => Tone::Warning,
-            },
-        );
         let mut heading = session.project.name.clone();
         if let Some(service) = session
             .service
@@ -1345,9 +4652,23 @@ impl ViewBuilder<'_> {
         gives_way(&name, NAME_GIVES_WAY);
         let mut first: Vec<Retained<NSView>> = vec![as_view(&name)];
         if let Some(branch) = &session.project.branch {
-            let branch = label(mtm, &format!("⎇ {}", branch.display()), Tone::Secondary);
-            gives_way(&branch, BRANCH_GIVES_WAY);
-            first.push(as_view(&branch));
+            let branch_text = label(mtm, &branch.display(), Tone::Secondary);
+            gives_way(&branch_text, BRANCH_GIVES_WAY);
+            if let Some(branch_icon) = icon_image("git-branch", 12.0, "Git branch") {
+                let iv = NSImageView::imageViewWithImage(&branch_icon, mtm);
+                iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+                iv.widthAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                iv.heightAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                holds(&iv);
+                first.push(as_view(&horizontal(mtm, 3.0, &[&iv, &branch_text])));
+            } else {
+                first.push(as_view(&branch_text));
+            }
         }
         if let Some(folder) = session.shown_folder() {
             let folder = label(mtm, &format!("({folder})"), Tone::Secondary);
@@ -1356,10 +4677,12 @@ impl ViewBuilder<'_> {
         }
         let disclosure = self.icon_button(
             if expanded {
-                "chevron.down"
+                "caret-down"
             } else {
-                "chevron.right"
+                "caret-right"
             },
+            11.0,
+            16.0,
             &format!(
                 "{} details for {}",
                 if expanded { "Hide" } else { "Show" },
@@ -1369,12 +4692,113 @@ impl ViewBuilder<'_> {
         );
         first.push(as_view(&disclosure));
         first.push(spacer(mtm));
-        if let Some(tunnel) = &session.tunnel {
+        let managed = session
+            .id
+            .as_ref()
+            .and_then(|id| state.managed_tunnels.get(id))
+            .map(|(_, tunnel)| tunnel);
+        let can_manage_tunnel = session.verified_preview().is_some()
+            && session.id.is_some()
+            && session.generation.is_some();
+
+        if session.verified_preview().is_some()
+            && let (Some(id), Some(generation)) = (session.id.clone(), session.generation)
+        {
+            let open = self.icon_button(
+                "arrow-square-out",
+                15.0,
+                22.0,
+                &format!("Open the preview of {title}"),
+                RowAction::Resolve {
+                    id: id.clone(),
+                    generation,
+                    then: UrlUse::Open,
+                },
+            );
+            let qr = self.icon_button(
+                "qr-code",
+                15.0,
+                22.0,
+                &format!("Test {title} on phone"),
+                RowAction::OpenPhone {
+                    id: id.clone(),
+                    generation,
+                    title: title.clone(),
+                },
+            );
+            let copy = self.icon_button(
+                "copy",
+                15.0,
+                22.0,
+                &format!("Copy the preview URL of {title}"),
+                RowAction::Resolve {
+                    id,
+                    generation,
+                    then: UrlUse::Copy,
+                },
+            );
+            first.push(as_view(&open));
+            first.push(as_view(&qr));
+            first.push(as_view(&copy));
+        }
+        let reveal = self.icon_button(
+            "folder-simple",
+            15.0,
+            22.0,
+            &format!("Show the checkout folder of {title}"),
+            RowAction::RevealFolder(session.project_dir.clone()),
+        );
+        first.push(as_view(&reveal));
+
+        if let Some(managed_tunnel) = managed {
+            let sid = managed_tunnel.session_id.clone();
+            let (text, symbol_name, description, accent) = match &managed_tunnel.phase {
+                ManagedTunnelPhase::Starting => (
+                    "Connecting…",
+                    "arrows-clockwise",
+                    "Opening tunnel for this session".to_string(),
+                    false,
+                ),
+                ManagedTunnelPhase::Active | ManagedTunnelPhase::Reconnecting(_) => {
+                    let dom = managed_tunnel.domain.as_deref().unwrap_or("tunnel");
+                    if managed_tunnel.protected {
+                        (
+                            "Protected",
+                            "lock-simple",
+                            format!("Protected tunnel at {dom}. Click to show tunnel controls."),
+                            true,
+                        )
+                    } else {
+                        (
+                            "Public",
+                            "globe",
+                            format!("Public tunnel at {dom}. Click to show tunnel controls."),
+                            true,
+                        )
+                    }
+                }
+                ManagedTunnelPhase::Failed(_) => (
+                    "Tunnel…",
+                    "link-simple",
+                    format!("Tunnel failed for {title}. Click to view details."),
+                    false,
+                ),
+            };
+            let pill = self.pill(text, &description, RowAction::ToggleTunnelCard(sid));
+            if let Some(image) = icon_image(symbol_name, 12.0, text) {
+                pill.setImage(Some(&image));
+                pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            if accent {
+                pill.setBezelColor(Some(&NSColor::controlAccentColor()));
+            }
+            first.push(as_view(&pill));
+        } else if let Some(tunnel) = &session.tunnel {
             let domain = tunnel.domain.as_deref().unwrap_or("an unreadable domain");
             let (text, symbol_name, description) = match tunnel.access {
                 TunnelAccess::Protected => (
                     "Protected",
-                    "lock.fill",
+                    "lock-simple",
                     format!("Tunnel at {domain} that needs its access token"),
                 ),
                 TunnelAccess::Public => (
@@ -1384,59 +4808,41 @@ impl ViewBuilder<'_> {
                 ),
                 TunnelAccess::Unknown => (
                     "Tunnel",
-                    "network",
+                    "globe",
                     format!("Tunnel at {domain}, with access this LPM version can't describe"),
                 ),
             };
             let pill = self.pill(text, &description, RowAction::ToggleDetails(key.clone()));
-            if let Some(image) = symbol(symbol_name, text) {
-                image.setTemplate(true);
+            if let Some(image) = icon_image(symbol_name, 12.0, text) {
+                pill.setImage(Some(&image));
+                pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            first.push(as_view(&pill));
+        } else if can_manage_tunnel
+            && let (Some(id), Some(generation)) = (session.id.clone(), session.generation)
+        {
+            let pill = self.pill(
+                "Tunnel…",
+                &format!("Start an LPM tunnel for {title}"),
+                RowAction::ToggleTunnelPrompt { id, generation },
+            );
+            if let Some(image) = icon_image("link-simple", 12.0, "Tunnel") {
                 pill.setImage(Some(&image));
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
             first.push(as_view(&pill));
         }
-        if session.verified_preview().is_some()
-            && let (Some(id), Some(generation)) = (session.id.clone(), session.generation)
-        {
-            let open = self.icon_button(
-                "arrow.up.forward.square",
-                &format!("Open the preview of {title}"),
-                RowAction::Resolve {
-                    id: id.clone(),
-                    generation,
-                    then: UrlUse::Open,
-                },
-            );
-            let copy = self.icon_button(
-                "doc.on.doc",
-                &format!("Copy the preview URL of {title}"),
-                RowAction::Resolve {
-                    id,
-                    generation,
-                    then: UrlUse::Copy,
-                },
-            );
-            first.push(as_view(&open));
-            first.push(as_view(&copy));
-        }
-        let reveal = self.icon_button(
-            "folder",
-            &format!("Show the checkout folder of {title}"),
-            RowAction::RevealFolder(session.project_dir.clone()),
-        );
-        first.push(as_view(&reveal));
         let first_refs: Vec<&NSView> = first.iter().map(|view| &**view).collect();
-        let summary = RowSummary::new(mtm, self.register(RowAction::ToggleDetails(key.clone())));
-        summary.addArrangedSubview(&fixed_width(
-            horizontal(mtm, 6.0, &first_refs),
-            self.row_width,
-        ));
 
-        let address = label(mtm, &session.address_line(), Tone::Secondary);
+        let address = label(mtm, &session.display_address(), Tone::Secondary);
         gives_way(&address, ADDRESS_GIVES_WAY);
-        holds(&state_label);
-        let mut second: Vec<Retained<NSView>> = vec![as_view(&state_label), as_view(&address)];
+        let mut second: Vec<Retained<NSView>> = Vec::with_capacity(4);
+        if session.state != SessionState::Ready {
+            let state_label = label(mtm, session.state.label(), Tone::Warning);
+            holds(&state_label);
+            second.push(as_view(&state_label));
+        }
+        second.push(as_view(&address));
         for badge in row_badges(session, shows_cache).into_iter().take(2) {
             let pill = self.pill(
                 &badge.text,
@@ -1446,25 +4852,715 @@ impl ViewBuilder<'_> {
             second.push(as_view(&pill));
         }
         let second_refs: Vec<&NSView> = second.iter().map(|view| &**view).collect();
+
+        let text_lines = vertical(mtm, 4.0);
+        text_lines.addArrangedSubview(&fixed_width(horizontal(mtm, 6.0, &first_refs), text_width));
+        text_lines.addArrangedSubview(&fixed_width(horizontal(mtm, 6.0, &second_refs), text_width));
+
+        let icon = project_icon_tile(
+            mtm,
+            &session.project.name,
+            session.state,
+            state.favicons.get(&session.project_dir),
+        );
+        let summary = RowSummary::new(mtm, self.register(RowAction::ToggleDetails(key)));
         summary.addArrangedSubview(&fixed_width(
-            horizontal(mtm, 6.0, &second_refs),
+            horizontal(mtm, PROJECT_TILE_GAP, &[&icon, &text_lines]),
             self.row_width,
         ));
         row.addArrangedSubview(&summary);
 
-        if expanded {
-            let details = vertical(mtm, 3.0);
-            for line in detail_lines(session, observed_at_ms) {
-                details.addArrangedSubview(&wrapping_to(
-                    mtm,
-                    &line,
-                    Tone::Secondary,
-                    self.row_width,
-                ));
+        if let (Some(id), Some(generation)) = (session.id.as_ref(), session.generation) {
+            if state
+                .tunnel_prompt_for
+                .as_ref()
+                .is_some_and(|(pid, pgen)| pid == id && *pgen == generation)
+                && managed.is_none()
+            {
+                row.addArrangedSubview(&self.tunnel_prompt_card(id, generation, &title));
             }
-            row.addArrangedSubview(&details);
+            if let Some(managed_tunnel) = managed
+                && state.expanded_tunnel_cards.contains(id)
+            {
+                row.addArrangedSubview(&self.managed_tunnel_card(managed_tunnel, generation));
+            }
+        }
+
+        if expanded {
+            row.addArrangedSubview(&session_detail_card(
+                mtm,
+                session,
+                observed_at_ms,
+                self.row_width,
+            ));
         }
         row
+    }
+
+    fn tunnel_prompt_card(
+        &mut self,
+        id: &DevSessionId,
+        generation: u64,
+        title: &str,
+    ) -> Retained<NSView> {
+        let mtm = self.mtm;
+        let inner_width = (self.row_width - 26.0).max(200.0);
+        let content = vertical(mtm, 8.0);
+        content.addArrangedSubview(&label(
+            mtm,
+            &format!("Start tunnel for {title}"),
+            Tone::Strong,
+        ));
+        content.addArrangedSubview(&wrapping_to(
+            mtm,
+            "Protected tunnels require a per-session access token. Captured requests (headers and bodies) are saved in this project's .lpm/inspector.db.",
+            Tone::Secondary,
+            inner_width,
+        ));
+
+        let start_protected = self.action_button(
+            "Start Protected",
+            RowAction::StartManagedTunnel {
+                id: id.clone(),
+                generation,
+                public: false,
+            },
+            None,
+        );
+        start_protected.setBezelColor(Some(&NSColor::controlAccentColor()));
+        let start_public = self.action_button(
+            "Start Public",
+            RowAction::StartManagedTunnel {
+                id: id.clone(),
+                generation,
+                public: true,
+            },
+            None,
+        );
+        let cancel = self.action_button(
+            "Cancel",
+            RowAction::ToggleTunnelPrompt {
+                id: id.clone(),
+                generation,
+            },
+            None,
+        );
+        content.addArrangedSubview(&fixed_width(
+            horizontal(
+                mtm,
+                6.0,
+                &[&start_protected, &start_public, &spacer(mtm), &cancel],
+            ),
+            inner_width,
+        ));
+
+        card_box(mtm, &content, self.row_width)
+    }
+
+    fn managed_tunnel_card(
+        &mut self,
+        tunnel: &ManagedTunnel,
+        session_generation: u64,
+    ) -> Retained<NSView> {
+        let mtm = self.mtm;
+        let inner_width = (self.row_width - 26.0).max(200.0);
+        let content = vertical(mtm, 8.0);
+
+        match &tunnel.phase {
+            ManagedTunnelPhase::Starting => {
+                let heading = label(mtm, "Starting tunnel…", Tone::Strong);
+                let cancel = self.action_button(
+                    "Cancel",
+                    RowAction::StopManagedTunnel(tunnel.session_id.clone()),
+                    None,
+                );
+                content.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 8.0, &[&heading, &spacer(mtm), &cancel]),
+                    inner_width,
+                ));
+                content.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    "Connecting to the LPM relay and starting the local Inspector…",
+                    Tone::Secondary,
+                    inner_width,
+                ));
+            }
+            ManagedTunnelPhase::Active | ManagedTunnelPhase::Reconnecting(_) => {
+                let is_reconnecting = matches!(tunnel.phase, ManagedTunnelPhase::Reconnecting(_));
+                let domain_text = tunnel.domain.as_deref().unwrap_or(if is_reconnecting {
+                    "Reconnecting tunnel…"
+                } else {
+                    "Tunnel active"
+                });
+                let domain_label = label(mtm, domain_text, Tone::Strong);
+                gives_way(&domain_label, NAME_GIVES_WAY);
+                let status_label = label(
+                    mtm,
+                    if is_reconnecting {
+                        "Reconnecting…"
+                    } else {
+                        "Live"
+                    },
+                    if is_reconnecting {
+                        Tone::Warning
+                    } else {
+                        Tone::Secondary
+                    },
+                );
+                holds(&status_label);
+                content.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 8.0, &[&domain_label, &spacer(mtm), &status_label]),
+                    inner_width,
+                ));
+
+                let req_field = label(mtm, &format_request_count(tunnel.requests), Tone::Secondary);
+                let mut metrics: Vec<Retained<NSView>> = vec![as_view(&req_field)];
+                let mut error_button: Option<Retained<NSButton>> = None;
+                let mut error_label: Option<Retained<NSTextField>> = None;
+                if tunnel.server_errors > 0 {
+                    let err_text = format_error_count(tunnel.server_errors);
+                    if tunnel.error_inspector_url().is_some() {
+                        let err_btn = self.pill(
+                            &err_text,
+                            "Open the latest 5xx server error in the local Inspector",
+                            RowAction::OpenLatestTunnelError(tunnel.session_id.clone()),
+                        );
+                        err_btn.setBezelColor(Some(&NSColor::systemRedColor()));
+                        metrics.push(as_view(&err_btn));
+                        error_button = Some(err_btn);
+                    } else {
+                        let field = label(mtm, &err_text, Tone::Warning);
+                        metrics.push(as_view(&field));
+                        error_label = Some(field);
+                    }
+                }
+                let mut ws_field: Option<Retained<NSTextField>> = None;
+                if tunnel.open_websockets > 0 {
+                    let field = label(
+                        mtm,
+                        &format_ws_count(tunnel.open_websockets),
+                        Tone::Secondary,
+                    );
+                    metrics.push(as_view(&field));
+                    ws_field = Some(field);
+                }
+                metrics.push(spacer(mtm));
+                let metric_refs: Vec<&NSView> = metrics.iter().map(|v| &**v).collect();
+                content.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 6.0, &metric_refs),
+                    inner_width,
+                ));
+                self.live_tunnels.insert(
+                    tunnel.session_id.clone(),
+                    LiveTunnelWidgets {
+                        requests: req_field,
+                        error_button,
+                        error_label,
+                        websockets: ws_field,
+                    },
+                );
+
+                let stop = self.action_button(
+                    "Stop tunnel",
+                    RowAction::StopManagedTunnel(tunnel.session_id.clone()),
+                    None,
+                );
+                stop.setHasDestructiveAction(true);
+                let mut actions: Vec<Retained<NSView>> = vec![as_view(&stop), spacer(mtm)];
+                if !is_reconnecting && let Some(url) = tunnel.tunnel_url.as_ref() {
+                    let copy = self.action_button(
+                        "Copy URL",
+                        RowAction::CopyDirect {
+                            text: url.clone(),
+                            notice: None,
+                            secret: false,
+                        },
+                        None,
+                    );
+                    actions.push(as_view(&copy));
+                }
+                if let Some(inspector_url) = tunnel.inspector_url.as_ref() {
+                    let open_inspector = self.action_button(
+                        "Open Inspector ↗",
+                        RowAction::OpenInspectorUrl(inspector_url.clone()),
+                        None,
+                    );
+                    open_inspector
+                        .setAccessibilityLabel(Some(&NSString::from_str("Open Inspector")));
+                    open_inspector.setBezelColor(Some(&NSColor::controlAccentColor()));
+                    actions.push(as_view(&open_inspector));
+                }
+                let action_refs: Vec<&NSView> = actions.iter().map(|v| &**v).collect();
+                content.addArrangedSubview(&fixed_width(
+                    horizontal(mtm, 6.0, &action_refs),
+                    inner_width,
+                ));
+
+                if !is_reconnecting
+                    && tunnel.protected
+                    && let Some(access_url) = tunnel.access_url.as_ref()
+                {
+                    let note = label(mtm, "Protected · token required", Tone::Secondary);
+                    gives_way(&note, NAME_GIVES_WAY);
+                    let copy_access = self.action_button(
+                        "Copy access link",
+                        RowAction::CopyDirect {
+                            text: access_url.clone(),
+                            notice: Some("Copied protected tunnel access link".to_string()),
+                            secret: true,
+                        },
+                        None,
+                    );
+                    content.addArrangedSubview(&fixed_width(
+                        horizontal(mtm, 6.0, &[&note, &spacer(mtm), &copy_access]),
+                        inner_width,
+                    ));
+                }
+
+                for warning in &tunnel.capture_warnings {
+                    content.addArrangedSubview(&wrapping_to(
+                        mtm,
+                        warning,
+                        Tone::Warning,
+                        inner_width,
+                    ));
+                }
+            }
+            ManagedTunnelPhase::Failed(failure) => {
+                let heading = match failure {
+                    TunnelFailure::UpgradeToPro { .. } => "Pro plan required for tunnels",
+                    TunnelFailure::BillingInactive { .. } => "Billing subscription inactive",
+                    TunnelFailure::AuthRequired { .. } => "Sign in required",
+                    TunnelFailure::Other { .. } if tunnel.was_active => "Tunnel stopped",
+                    TunnelFailure::Other { .. } => "Could not start tunnel",
+                };
+                content.addArrangedSubview(&label(mtm, heading, Tone::Strong));
+                content.addArrangedSubview(&wrapping_to(
+                    mtm,
+                    failure.message(),
+                    Tone::Secondary,
+                    inner_width,
+                ));
+
+                let mut buttons: Vec<Retained<NSView>> = Vec::with_capacity(3);
+                match failure {
+                    TunnelFailure::UpgradeToPro { pricing_url, .. } => {
+                        let upgrade = self.action_button(
+                            "Upgrade to Pro ↗",
+                            RowAction::OpenExternalUrl(pricing_url),
+                            None,
+                        );
+                        upgrade.setAccessibilityLabel(Some(&NSString::from_str("Upgrade to Pro")));
+                        upgrade.setBezelColor(Some(&NSColor::controlAccentColor()));
+                        buttons.push(as_view(&upgrade));
+                    }
+                    TunnelFailure::BillingInactive { billing_url, .. } => {
+                        let billing = self.action_button(
+                            "Manage billing ↗",
+                            RowAction::OpenExternalUrl(billing_url),
+                            None,
+                        );
+                        billing.setAccessibilityLabel(Some(&NSString::from_str("Manage billing")));
+                        billing.setBezelColor(Some(&NSColor::controlAccentColor()));
+                        buttons.push(as_view(&billing));
+                    }
+                    TunnelFailure::AuthRequired { .. } => {
+                        let copy_login = self.action_button(
+                            "Copy lpm login",
+                            RowAction::CopyDirect {
+                                text: "lpm login".to_string(),
+                                notice: None,
+                                secret: false,
+                            },
+                            None,
+                        );
+                        buttons.push(as_view(&copy_login));
+                    }
+                    TunnelFailure::Other { .. } if failure.is_retryable() => {
+                        let retry = self.action_button(
+                            "Retry",
+                            RowAction::StartManagedTunnel {
+                                id: tunnel.session_id.clone(),
+                                generation: session_generation,
+                                public: !tunnel.protected,
+                            },
+                            None,
+                        );
+                        buttons.push(as_view(&retry));
+                    }
+                    TunnelFailure::Other { .. } => {}
+                }
+                buttons.push(spacer(mtm));
+                let dismiss = self.action_button(
+                    "Dismiss",
+                    RowAction::DismissTunnelFailure(tunnel.session_id.clone()),
+                    None,
+                );
+                buttons.push(as_view(&dismiss));
+                let refs: Vec<&NSView> = buttons.iter().map(|v| &**v).collect();
+                content.addArrangedSubview(&fixed_width(horizontal(mtm, 6.0, &refs), inner_width));
+            }
+        }
+
+        card_box(mtm, &content, self.row_width)
+    }
+
+    fn phone_view(&mut self, phone: &PhoneViewState, state: &ViewState) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let container = vertical(mtm, 10.0);
+
+        let back = self.action_button("← Back", RowAction::ClosePhone, Some("\u{1b}"));
+        back.setAccessibilityLabel(Some(&NSString::from_str("Back")));
+        let heading = label(mtm, "Test on phone", Tone::Strong);
+        container.addArrangedSubview(&full_width(horizontal(
+            mtm,
+            8.0,
+            &[&back, &heading, &spacer(mtm)],
+        )));
+        container.addArrangedSubview(&wrapping(mtm, &phone.plan.title, Tone::Secondary));
+
+        let managed_entry = state
+            .managed_tunnels
+            .get(&phone.plan.session_id)
+            .map(|(_, t)| t);
+        let active_managed_tunnel =
+            managed_entry.filter(|t| matches!(t.phase, ManagedTunnelPhase::Active));
+
+        let mut destinations = phone.plan.destinations.clone();
+        if let Some(managed) = active_managed_tunnel
+            && let (Some(domain), Some(tunnel_url)) =
+                (managed.domain.as_ref(), managed.tunnel_url.as_ref())
+            && !destinations.iter().any(|d| d.url == *tunnel_url)
+        {
+            let (label, access, requires_tunnel_token) = if managed.protected {
+                (
+                    "Protected tunnel".to_string(),
+                    PhoneAccess::ProtectedTunnel {
+                        domain: domain.clone(),
+                    },
+                    true,
+                )
+            } else {
+                (
+                    "Public tunnel".to_string(),
+                    PhoneAccess::PublicTunnel {
+                        domain: domain.clone(),
+                    },
+                    false,
+                )
+            };
+            destinations.push(PhoneDestination {
+                label,
+                url: tunnel_url.clone(),
+                access,
+                https_trust_hint: HttpsTrustHint::None,
+                requires_tunnel_token,
+            });
+        }
+
+        if destinations.is_empty() {
+            let headline = if phone.plan.loopback_only {
+                "This server only listens on this Mac (localhost), so a phone can't reach it directly."
+            } else {
+                "No reachable local network address was found for this server right now."
+            };
+            container.addArrangedSubview(&wrapping(mtm, headline, Tone::Primary));
+
+            match managed_entry.map(|t| (&t.phase, t.protected)) {
+                Some((ManagedTunnelPhase::Starting, protected)) => {
+                    let msg = if protected {
+                        "Starting protected tunnel…"
+                    } else {
+                        "Starting public tunnel…"
+                    };
+                    let status = label(mtm, msg, Tone::Secondary);
+                    let cancel = self.action_button(
+                        "Cancel",
+                        RowAction::StopManagedTunnel(phone.plan.session_id.clone()),
+                        None,
+                    );
+                    container.addArrangedSubview(&full_width(horizontal(
+                        mtm,
+                        8.0,
+                        &[&status, &spacer(mtm), &cancel],
+                    )));
+                }
+                Some((ManagedTunnelPhase::Reconnecting(_), _)) => {
+                    let status = label(mtm, "Tunnel is reconnecting…", Tone::Warning);
+                    let stop = self.action_button(
+                        "Stop tunnel",
+                        RowAction::StopManagedTunnel(phone.plan.session_id.clone()),
+                        None,
+                    );
+                    container.addArrangedSubview(&full_width(horizontal(
+                        mtm,
+                        8.0,
+                        &[&status, &spacer(mtm), &stop],
+                    )));
+                }
+                _ => {
+                    let start_tunnel = self.action_button(
+                        "Start Protected Tunnel",
+                        RowAction::StartManagedTunnel {
+                            id: phone.plan.session_id.clone(),
+                            generation: phone.plan.generation,
+                            public: false,
+                        },
+                        None,
+                    );
+                    start_tunnel.setBezelColor(Some(&NSColor::controlAccentColor()));
+                    container.addArrangedSubview(&start_tunnel);
+                }
+            }
+
+            if let Some(cmd) = phone.plan.network_hint_command.as_deref() {
+                container.addArrangedSubview(&wrapping(
+                    mtm,
+                    "Or restart with local network access for same Wi-Fi:",
+                    Tone::Secondary,
+                ));
+                let cmd_label = label(mtm, cmd, Tone::Strong);
+                let copy = self.action_button(
+                    "Copy command",
+                    RowAction::CopyDirect {
+                        text: cmd.to_string(),
+                        notice: None,
+                        secret: false,
+                    },
+                    None,
+                );
+                container.addArrangedSubview(&full_width(horizontal(
+                    mtm,
+                    8.0,
+                    &[&cmd_label, &spacer(mtm), &copy],
+                )));
+            }
+            return container;
+        }
+
+        let selected = phone
+            .selected_url
+            .as_deref()
+            .and_then(|url| destinations.iter().position(|d| d.url == url))
+            .unwrap_or_else(|| phone.selected.min(destinations.len().saturating_sub(1)));
+
+        if destinations.len() > 1 {
+            // Pack pills by measured intrinsic width against `LINE_WIDTH - PILL_GAP`
+            // (reserving the trailing spacer's gap) and cap any single pill to `row_budget`.
+            const PILL_GAP: CGFloat = 6.0;
+            let row_budget = LINE_WIDTH - PILL_GAP;
+            let mut current_row: Vec<Retained<NSView>> = Vec::new();
+            let mut current_width: CGFloat = 0.0;
+            for (idx, dest) in destinations.iter().enumerate() {
+                let is_selected = idx == selected;
+                let text = if is_selected {
+                    format!("● {}", dest.label)
+                } else {
+                    dest.label.clone()
+                };
+                let description = if is_selected {
+                    format!("Selected: {}, {}", dest.label, dest.url)
+                } else {
+                    format!("{}, {}", dest.label, dest.url)
+                };
+                let pill = self.pill(
+                    &text,
+                    &description,
+                    RowAction::SelectPhoneDestination {
+                        index: idx,
+                        url: dest.url.clone(),
+                    },
+                );
+                let measured_width = pill.intrinsicContentSize().width;
+                let pill_width = measured_width.min(row_budget);
+                if measured_width > row_budget {
+                    pill.widthAnchor()
+                        .constraintLessThanOrEqualToConstant(row_budget)
+                        .setActive(true);
+                }
+                let needed = if current_row.is_empty() {
+                    pill_width
+                } else {
+                    current_width + PILL_GAP + pill_width
+                };
+                if !current_row.is_empty() && needed > row_budget {
+                    current_row.push(spacer(mtm));
+                    let refs: Vec<&NSView> = current_row.iter().map(|v| &**v).collect();
+                    container.addArrangedSubview(&full_width(horizontal(mtm, PILL_GAP, &refs)));
+                    current_row.clear();
+                    current_width = 0.0;
+                }
+                if !current_row.is_empty() {
+                    current_width += PILL_GAP;
+                }
+                current_width += pill_width;
+                current_row.push(as_view(&pill));
+            }
+            if !current_row.is_empty() {
+                current_row.push(spacer(mtm));
+                let refs: Vec<&NSView> = current_row.iter().map(|v| &**v).collect();
+                container.addArrangedSubview(&full_width(horizontal(mtm, PILL_GAP, &refs)));
+            }
+        }
+
+        if let Some(dest) = destinations.get(selected) {
+            let owned_access_url = active_managed_tunnel
+                .filter(|t| t.protected && t.tunnel_url.as_deref() == Some(dest.url.as_str()))
+                .and_then(|t| t.access_url.as_deref());
+            let (qr_target_url, qr_a11y_label, cacheable) = if state.phone_reveal_token
+                && let Some(access_url) = owned_access_url
+            {
+                (
+                    access_url,
+                    "QR code for the protected tunnel access link".to_string(),
+                    false,
+                )
+            } else {
+                (dest.url.as_str(), format!("QR code for {}", dest.url), true)
+            };
+
+            if let Some(qr_view) = qr_image_view(mtm, qr_target_url, &qr_a11y_label, cacheable) {
+                container.addArrangedSubview(&full_width(horizontal(
+                    mtm,
+                    0.0,
+                    &[&spacer(mtm), &qr_view, &spacer(mtm)],
+                )));
+            } else {
+                container.addArrangedSubview(&wrapping(
+                    mtm,
+                    "Could not render the QR code for this URL.",
+                    Tone::Warning,
+                ));
+            }
+
+            let url_label = label(mtm, &dest.url, Tone::Strong);
+            gives_way(&url_label, NAME_GIVES_WAY);
+            let copy = self.action_button(
+                "Copy URL",
+                RowAction::CopyDirect {
+                    text: dest.url.clone(),
+                    notice: None,
+                    secret: false,
+                },
+                None,
+            );
+            container.addArrangedSubview(&full_width(horizontal(
+                mtm,
+                8.0,
+                &[&url_label, &spacer(mtm), &copy],
+            )));
+
+            if owned_access_url.is_some() {
+                let toggle_label = if state.phone_reveal_token {
+                    "Hide access token in QR"
+                } else {
+                    "Include access token in QR"
+                };
+                let toggle = self.action_button(toggle_label, RowAction::TogglePhoneTokenQr, None);
+                container.addArrangedSubview(&toggle);
+                if state.phone_reveal_token {
+                    container.addArrangedSubview(&wrapping(
+                        mtm,
+                        "Caution: anyone who scans this QR code gains access to your local server. It clears when you leave this view.",
+                        Tone::Warning,
+                    ));
+                }
+            }
+
+            let access_summary = match &dest.access {
+                PhoneAccess::PublicTunnel { domain } => {
+                    format!("Public tunnel at {domain} · Works on any network.")
+                }
+                PhoneAccess::ProtectedTunnel { domain } => {
+                    format!("Protected tunnel at {domain} · Requires the tunnel's access token.")
+                }
+                PhoneAccess::UnknownTunnel { domain } => {
+                    format!(
+                        "Tunnel at {domain} · Access mode could not be determined by this LPM version."
+                    )
+                }
+                PhoneAccess::Lan {
+                    interface_name,
+                    interface_type,
+                    ..
+                } => format!(
+                    "Local network via {interface_type} ({interface_name}) · Same Wi-Fi required."
+                ),
+            };
+            container.addArrangedSubview(&wrapping(mtm, &access_summary, Tone::Secondary));
+
+            if matches!(dest.access, PhoneAccess::UnknownTunnel { .. }) {
+                container.addArrangedSubview(&wrapping(
+                    mtm,
+                    "This tunnel may be public or protected; update LPM to inspect its access policy.",
+                    Tone::Warning,
+                ));
+            }
+            if dest.requires_tunnel_token
+                && !(state.phone_reveal_token && owned_access_url.is_some())
+            {
+                container.addArrangedSubview(&wrapping(
+                    mtm,
+                    "This QR opens the tunnel hostname only; visitors still need the tunnel's access token.",
+                    Tone::Warning,
+                ));
+            }
+            match dest.https_trust_hint {
+                HttpsTrustHint::LpmCa => {
+                    container.addArrangedSubview(&wrapping(
+                        mtm,
+                        "Phone trust unverified: your phone must trust LPM's local HTTPS certificate.",
+                        Tone::Warning,
+                    ));
+                    let guide = self.action_button(
+                        "HTTPS setup guide ↗",
+                        RowAction::OpenExternalUrl(HTTPS_TRUST_DOCS_URL),
+                        None,
+                    );
+                    guide.setAccessibilityLabel(Some(&NSString::from_str("HTTPS setup guide")));
+                    container.addArrangedSubview(&guide);
+                }
+                HttpsTrustHint::CustomServer => {
+                    container.addArrangedSubview(&wrapping(
+                        mtm,
+                        "Phone trust unverified: your phone must trust this server's HTTPS certificate.",
+                        Tone::Warning,
+                    ));
+                }
+                HttpsTrustHint::None => {}
+            }
+        }
+
+        for warning in &phone.plan.warnings {
+            container.addArrangedSubview(&wrapping(mtm, warning, Tone::Warning));
+        }
+
+        container
+    }
+
+    fn action_button(
+        &mut self,
+        title: &str,
+        action: RowAction,
+        key_equivalent: Option<&str>,
+    ) -> Retained<NSButton> {
+        let tag = self.register(action);
+        // SAFETY: the target implements rowAction: and outlives the button.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(title),
+                Some(self.target),
+                Some(sel!(rowAction:)),
+                self.mtm,
+            )
+        };
+        button.setTag(tag);
+        if let Some(key) = key_equivalent {
+            button.setKeyEquivalent(&NSString::from_str(key));
+            button.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+        }
+        holds(&button);
+        button
     }
 
     fn scrolling(&mut self, rows: &NSStackView, scrolls: bool) -> Retained<NSView> {
@@ -1522,13 +5618,18 @@ impl ViewBuilder<'_> {
     }
 
     fn footer(&mut self, state: &ViewState) -> Retained<NSStackView> {
-        let refresh = self.text_button(refresh_title(state), sel!(refreshSessions:), "r");
+        let summary_label = label(self.mtm, &tab_summary_text(state), Tone::Secondary);
+        gives_way(&summary_label, ADDRESS_GIVES_WAY);
+        self.summary = Some(summary_label.clone());
+        let refresh = self.text_button(tab_refresh_title(state), sel!(refreshSessions:), "r");
+        holds(&refresh);
         self.refresh_button = Some(refresh.clone());
-        let quit = self.text_button("Quit Sessions", sel!(quitMenu:), "q");
+        let quit = self.text_button("Quit", sel!(quitMenu:), "q");
+        holds(&quit);
         full_width(horizontal(
             self.mtm,
             8.0,
-            &[&refresh, &spacer(self.mtm), &quit],
+            &[&summary_label, &spacer(self.mtm), &refresh, &quit],
         ))
     }
 
@@ -1539,12 +5640,14 @@ impl ViewBuilder<'_> {
 
     fn icon_button(
         &mut self,
-        symbol_name: &str,
+        icon_name: &str,
+        icon_size: CGFloat,
+        button_size: CGFloat,
         description: &str,
         action: RowAction,
     ) -> Retained<NSButton> {
         let tag = self.register(action);
-        let button = match symbol(symbol_name, description) {
+        let button = match icon_image(icon_name, icon_size, description) {
             // SAFETY: the target implements rowAction: and outlives the button.
             Some(image) => unsafe {
                 NSButton::buttonWithImage_target_action(
@@ -1565,6 +5668,17 @@ impl ViewBuilder<'_> {
             },
         };
         button.setBordered(false);
+        button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        button.setTranslatesAutoresizingMaskIntoConstraints(false);
+        button
+            .widthAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
+        button
+            .heightAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
         button.setTag(tag);
         button.setToolTip(Some(&NSString::from_str(description)));
         button.setAccessibilityLabel(Some(&NSString::from_str(description)));
@@ -1650,6 +5764,289 @@ fn row_badges(session: &SessionView, shows_cache: bool) -> Vec<Badge> {
     badges
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailValueStyle {
+    Primary,
+    Secondary,
+    Monospace,
+    Ready,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionDetailRow {
+    label: &'static str,
+    value: String,
+    style: DetailValueStyle,
+    tooltip: Option<String>,
+}
+
+fn session_detail_rows(session: &SessionView, observed_at_ms: u64) -> Vec<SessionDetailRow> {
+    let now = now_ms();
+    let scanned = ago(now, observed_at_ms);
+    let mut rows = Vec::with_capacity(10);
+
+    let (status_text, status_style) = match (session.state, session.readiness, session.ready_at_ms)
+    {
+        (SessionState::Ready, Some(ReadinessEvidence::ReadinessCheck), Some(at)) => (
+            format!("Ready {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, Some(ReadinessEvidence::Listener), Some(at)) => (
+            format!("Listening since {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, _, Some(at)) => (
+            format!("Ready since {} · verified {scanned}", ago(now, at)),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::Ready, _, None) => (
+            format!("Ready · verified {scanned}"),
+            DetailValueStyle::Ready,
+        ),
+        (SessionState::NotListening, _, _) => (
+            format!("Not listening · process running, port closed ({scanned})"),
+            DetailValueStyle::Warning,
+        ),
+        (SessionState::Unverified, _, _) => (
+            format!("Unverified · listener table unreadable ({scanned})"),
+            DetailValueStyle::Warning,
+        ),
+    };
+    rows.push(SessionDetailRow {
+        label: "Status",
+        value: status_text,
+        style: status_style,
+        tooltip: None,
+    });
+
+    let folder = crate::label::sanitize_path_label(&session.project_dir);
+    rows.push(SessionDetailRow {
+        label: "Folder",
+        value: folder.clone(),
+        style: DetailValueStyle::Monospace,
+        tooltip: Some(folder),
+    });
+
+    if session.state == SessionState::Ready
+        && let Some(preview) = session.preview.as_ref()
+        && preview.listening
+        && session.display_address() != preview.url
+    {
+        rows.push(SessionDetailRow {
+            label: "Preview",
+            value: preview.url.clone(),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if !session.proxy_hosts.is_empty() {
+        rows.push(SessionDetailRow {
+            label: "Routes",
+            value: session.proxy_hosts.join(", "),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if let Some(service) = &session.service {
+        rows.push(SessionDetailRow {
+            label: "Service",
+            value: service.clone(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(script) = &session.script {
+        rows.push(SessionDetailRow {
+            label: "Script",
+            value: script.clone(),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    if let Some(environment) = &session.environment {
+        rows.push(SessionDetailRow {
+            label: "Env",
+            value: environment.clone(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(started) = session.started_at_ms {
+        rows.push(SessionDetailRow {
+            label: "Started",
+            value: ago(now, started),
+            style: DetailValueStyle::Secondary,
+            tooltip: None,
+        });
+    }
+    match session.lan {
+        Some(LanAccess::Lpm { scheme, port }) => rows.push(SessionDetailRow {
+            label: "Network",
+            value: format!("LAN via LPM ({scheme} :{port})"),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        }),
+        Some(LanAccess::Server) => rows.push(SessionDetailRow {
+            label: "Network",
+            value: "LAN (server listening on network)".to_string(),
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        }),
+        None => {}
+    }
+    if let Some(tunnel) = &session.tunnel {
+        let address = tunnel.domain.as_ref().map_or_else(
+            || "unreadable domain".to_string(),
+            |domain| format!("https://{domain}"),
+        );
+        let value = match tunnel.access {
+            TunnelAccess::Protected => format!("Protected · {address}"),
+            TunnelAccess::Public => format!("Public · {address}"),
+            TunnelAccess::Unknown => format!("Tunnel · {address}"),
+        };
+        rows.push(SessionDetailRow {
+            label: "Internet",
+            value,
+            style: DetailValueStyle::Primary,
+            tooltip: None,
+        });
+    }
+    if let Some(cache) = &session.cache {
+        let mut text = cache.explanation();
+        if let Some(checked) = cache_checked(cache) {
+            text.push_str(&format!(" ({})", ago(now, checked)));
+        }
+        rows.push(SessionDetailRow {
+            label: "Cache",
+            value: text,
+            style: if cache.needs_attention() {
+                DetailValueStyle::Warning
+            } else {
+                DetailValueStyle::Secondary
+            },
+            tooltip: None,
+        });
+    }
+    if let Some(id) = session.short_id() {
+        rows.push(SessionDetailRow {
+            label: "Session",
+            value: format!("{id} · gen {}", session.generation.unwrap_or_default()),
+            style: DetailValueStyle::Monospace,
+            tooltip: None,
+        });
+    }
+    rows
+}
+
+fn session_detail_card(
+    mtm: MainThreadMarker,
+    session: &SessionView,
+    observed_at_ms: u64,
+    width: CGFloat,
+) -> Retained<NSView> {
+    const KEY_WIDTH: CGFloat = 68.0;
+    const COL_GAP: CGFloat = 10.0;
+    let inner_width = (width - 26.0).max(200.0);
+    let value_width = (inner_width - KEY_WIDTH - COL_GAP).max(120.0);
+
+    let table = vertical(mtm, 5.0);
+    let entries = session_detail_rows(session, observed_at_ms);
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 && entry.label == "Session" {
+            table.addArrangedSubview(&separator(mtm, inner_width));
+        }
+
+        let key = NSTextField::labelWithString(&NSString::from_str(entry.label), mtm);
+        key.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        key.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        key.setTranslatesAutoresizingMaskIntoConstraints(false);
+        key.widthAnchor()
+            .constraintEqualToConstant(KEY_WIDTH)
+            .setActive(true);
+        holds(&key);
+
+        let value_view: Retained<NSView> = match entry.style {
+            DetailValueStyle::Ready | DetailValueStyle::Warning => {
+                let dot = NSBox::new(mtm);
+                dot.setBoxType(NSBoxType::Custom);
+                dot.setCornerRadius(3.0);
+                dot.setBorderWidth(0.0);
+                let dot_color = if entry.style == DetailValueStyle::Ready {
+                    NSColor::systemGreenColor()
+                } else {
+                    NSColor::systemOrangeColor()
+                };
+                dot.setFillColor(&dot_color);
+                dot.setTranslatesAutoresizingMaskIntoConstraints(false);
+                dot.widthAnchor()
+                    .constraintEqualToConstant(6.0)
+                    .setActive(true);
+                dot.heightAnchor()
+                    .constraintEqualToConstant(6.0)
+                    .setActive(true);
+                holds(&dot);
+
+                let text =
+                    NSTextField::wrappingLabelWithString(&NSString::from_str(&entry.value), mtm);
+                text.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                let text_color = if entry.style == DetailValueStyle::Ready {
+                    NSColor::labelColor()
+                } else {
+                    NSColor::systemOrangeColor()
+                };
+                text.setTextColor(Some(&text_color));
+                text.setSelectable(false);
+                text.setPreferredMaxLayoutWidth((value_width - 12.0).max(100.0));
+                as_view(&horizontal(mtm, 6.0, &[&dot, &text]))
+            }
+            DetailValueStyle::Monospace => {
+                let text = NSTextField::labelWithString(&NSString::from_str(&entry.value), mtm);
+                let mono = NSFont::userFixedPitchFontOfSize(11.0)
+                    .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
+                text.setFont(Some(&mono));
+                text.setTextColor(Some(&NSColor::labelColor()));
+                text.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+                if let Some(tip) = entry.tooltip.as_deref() {
+                    text.setToolTip(Some(&NSString::from_str(tip)));
+                }
+                text.setTranslatesAutoresizingMaskIntoConstraints(false);
+                text.widthAnchor()
+                    .constraintLessThanOrEqualToConstant(value_width)
+                    .setActive(true);
+                gives_way(&text, ADDRESS_GIVES_WAY);
+                as_view(&text)
+            }
+            DetailValueStyle::Primary | DetailValueStyle::Secondary => {
+                let text =
+                    NSTextField::wrappingLabelWithString(&NSString::from_str(&entry.value), mtm);
+                text.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                let text_color = if entry.style == DetailValueStyle::Primary {
+                    NSColor::labelColor()
+                } else {
+                    NSColor::secondaryLabelColor()
+                };
+                text.setTextColor(Some(&text_color));
+                text.setSelectable(false);
+                text.setPreferredMaxLayoutWidth(value_width);
+                as_view(&text)
+            }
+        };
+
+        let key_view = as_view(&key);
+        let row =
+            NSStackView::stackViewWithViews(&NSArray::from_slice(&[&*key_view, &*value_view]), mtm);
+        row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        row.setAlignment(NSLayoutAttribute::Top);
+        row.setSpacing(COL_GAP);
+        table.addArrangedSubview(&fixed_width(row, inner_width));
+    }
+
+    card_box(mtm, &table, width)
+}
+
+#[cfg(test)]
 fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
     let now = now_ms();
     let scanned = ago(now, observed_at_ms);
@@ -1717,6 +6114,13 @@ fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
             TunnelAccess::Unknown => format!("Internet: a tunnel forwards {address}"),
         });
     }
+    if session.state == SessionState::Ready
+        && let Some(preview) = session.preview.as_ref()
+        && preview.listening
+        && session.display_address() != preview.url
+    {
+        lines.push(format!("Preview: {}", preview.url));
+    }
     for host in &session.proxy_hosts {
         lines.push(format!("Also routed at {host} by the LPM proxy"));
     }
@@ -1738,6 +6142,95 @@ fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
 
 fn cache_checked(cache: &CacheBadge) -> Option<u64> {
     cache.checked_at_ms()
+}
+
+fn tab_refresh_title(state: &ViewState) -> &'static str {
+    match state.active_tab {
+        ActiveTab::Sessions => refresh_title(state),
+        ActiveTab::Crons => {
+            if state.crons_show_loading {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            }
+        }
+        ActiveTab::Profile => {
+            if state.profile_loading {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            }
+        }
+    }
+}
+
+fn tab_summary_text(state: &ViewState) -> String {
+    match state.active_tab {
+        ActiveTab::Sessions => summary_text(state),
+        ActiveTab::Crons => crons_summary_text(state),
+        ActiveTab::Profile => profile_summary_text(state),
+    }
+}
+
+fn profile_summary_text(state: &ViewState) -> String {
+    let Some(snapshot) = state.profile.as_ref() else {
+        return if state.profile_loading {
+            "Loading…".to_string()
+        } else {
+            String::new()
+        };
+    };
+    let mut text = match (
+        snapshot.logged_in,
+        snapshot.username.as_deref(),
+        snapshot.plan.as_deref(),
+    ) {
+        (true, Some(user), Some(plan)) => format!("{user} · {plan}"),
+        (true, Some(user), None) => user.to_string(),
+        (true, None, _) => "Signed in".to_string(),
+        (false, _, _) => "Not signed in".to_string(),
+    };
+    if state.profile_loading {
+        text.push_str(" · refreshing");
+    }
+    text
+}
+
+fn active_tunnel_count(state: &ViewState) -> usize {
+    let managed = state
+        .managed_tunnels
+        .values()
+        .filter(|(_, t)| t.is_live())
+        .count();
+    let cli_tunnels = state.refresh.snapshot.as_ref().map_or(0, |snap| {
+        snap.sessions
+            .iter()
+            .filter(|s| {
+                s.tunnel.is_some()
+                    && s.id
+                        .as_ref()
+                        .is_none_or(|id| !state.managed_tunnels.contains_key(id))
+            })
+            .count()
+    });
+    managed + cli_tunnels
+}
+
+fn crons_summary_text(state: &ViewState) -> String {
+    let Some(snapshot) = state.crons.as_ref() else {
+        return String::new();
+    };
+    let total = snapshot.jobs.len();
+    let active = snapshot.active_count();
+    let mut text = if total == 1 {
+        format!("1 job · {active} active")
+    } else {
+        format!("{total} jobs · {active} active")
+    };
+    if state.crons_show_loading {
+        text.push_str(" · refreshing");
+    }
+    text
 }
 
 /// The header's count: running sessions, and whether a scan is due.
@@ -1778,7 +6271,6 @@ enum Tone {
     Strong,
     Primary,
     Secondary,
-    Positive,
     Warning,
 }
 
@@ -1791,7 +6283,6 @@ fn styled(field: &NSTextField, tone: Tone) {
             NSFont::systemFontOfSize(12.0),
             NSColor::secondaryLabelColor(),
         ),
-        Tone::Positive => (NSFont::systemFontOfSize(12.0), NSColor::systemGreenColor()),
         Tone::Warning => (NSFont::systemFontOfSize(12.0), NSColor::systemOrangeColor()),
     };
     field.setFont(Some(&font));
@@ -1822,15 +6313,48 @@ fn wrapping_to(
     field
 }
 
+type IconImageCache = HashMap<(String, u16), Option<Retained<NSImage>>>;
+type FaviconImageCache = HashMap<(usize, usize), Option<Retained<NSImage>>>;
+
 thread_local! {
-    static SYMBOLS: RefCell<std::collections::HashMap<String, Option<Retained<NSImage>>>> =
-        RefCell::new(std::collections::HashMap::new());
+    static SYMBOLS: RefCell<IconImageCache> = RefCell::new(HashMap::new());
+    static BRAND_ICON: RefCell<Option<Option<Retained<NSImage>>>> = const { RefCell::new(None) };
+    static FAVICON_IMAGES: RefCell<FaviconImageCache> = RefCell::new(HashMap::new());
+    static QR_IMAGE_CACHE: RefCell<Option<(String, Retained<NSImage>)>> = const { RefCell::new(None) };
 }
 
-/// An SF Symbol, looked up once per name. Buttons carry their own
-/// accessibility labels, so the image's description is only a fallback.
+fn prune_favicon_image_cache(
+    sessions: &HashMap<PathBuf, Arc<[u8]>>,
+    crons: &HashMap<PathBuf, Arc<[u8]>>,
+) {
+    let live: HashSet<(usize, usize)> = sessions
+        .values()
+        .chain(crons.values())
+        .map(|bytes| (Arc::as_ptr(bytes) as *const u8 as usize, bytes.len()))
+        .collect();
+    FAVICON_IMAGES.with(|cache| {
+        cache.borrow_mut().retain(|key, _| live.contains(key));
+    });
+}
+
+fn cached_favicon_image(bytes: &Arc<[u8]>) -> Option<Retained<NSImage>> {
+    let key = (Arc::as_ptr(bytes) as *const u8 as usize, bytes.len());
+    FAVICON_IMAGES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.get(&key) {
+            return entry.clone();
+        }
+        let decoded = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))
+            .filter(|image| image.isValid() && !image.representations().is_empty());
+        cache.insert(key, decoded.clone());
+        decoded
+    })
+}
+
 /// The LPM mark, an 18 pt template image the menu bar tints.
 const MENU_ICON_PDF: &[u8] = include_bytes!("../../assets/lpm-menu-icon.pdf");
+/// The official blue LPM brand icon (`#2376E3`), vector PDF.
+const BRAND_ICON_PDF: &[u8] = include_bytes!("../../assets/lpm-brand-icon.pdf");
 
 fn menu_icon() -> Option<Retained<NSImage>> {
     let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(MENU_ICON_PDF))?;
@@ -1838,19 +6362,715 @@ fn menu_icon() -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
+fn brand_icon_image() -> Option<Retained<NSImage>> {
+    BRAND_ICON.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let decoded = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(BRAND_ICON_PDF))
+            .inspect(|img| {
+                img.setTemplate(false);
+                img.setSize(NSSize::new(22.0, 22.0));
+                img.setAccessibilityDescription(Some(&NSString::from_str("LPM")));
+            });
+        *slot = Some(decoded.clone());
+        decoded
+    })
+}
+
+fn phosphor_pdf_bytes(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "arrow-square-out" => include_bytes!("../../assets/icons/arrow-square-out.pdf"),
+        "arrow-up" => include_bytes!("../../assets/icons/arrow-up.pdf"),
+        "arrows-clockwise" => include_bytes!("../../assets/icons/arrows-clockwise.pdf"),
+        "caret-down" => include_bytes!("../../assets/icons/caret-down.pdf"),
+        "caret-right" => include_bytes!("../../assets/icons/caret-right.pdf"),
+        "check-circle" => include_bytes!("../../assets/icons/check-circle.pdf"),
+        "clock" => include_bytes!("../../assets/icons/clock.pdf"),
+        "copy" => include_bytes!("../../assets/icons/copy.pdf"),
+        "folder-simple" => include_bytes!("../../assets/icons/folder-simple.pdf"),
+        "git-branch" => include_bytes!("../../assets/icons/git-branch.pdf"),
+        "globe" => include_bytes!("../../assets/icons/globe.pdf"),
+        "hard-drives" => include_bytes!("../../assets/icons/hard-drives.pdf"),
+        "link-simple" => include_bytes!("../../assets/icons/link-simple.pdf"),
+        "lock-simple" => include_bytes!("../../assets/icons/lock-simple.pdf"),
+        "monitor" => include_bytes!("../../assets/icons/monitor.pdf"),
+        "pause" => include_bytes!("../../assets/icons/pause.pdf"),
+        "play" => include_bytes!("../../assets/icons/play.pdf"),
+        "qr-code" => include_bytes!("../../assets/icons/qr-code.pdf"),
+        "user" => include_bytes!("../../assets/icons/user.pdf"),
+        "warning" => include_bytes!("../../assets/icons/warning.pdf"),
+        "warning-circle" => include_bytes!("../../assets/icons/warning-circle.pdf"),
+        "x-circle" => include_bytes!("../../assets/icons/x-circle.pdf"),
+        _ => return None,
+    })
+}
+
+/// Loads a uniform-size Phosphor vector template icon from embedded PDF assets,
+/// cached by `(name, size_half_pt)`.
+fn icon_image(name: &str, size_pt: CGFloat, description: &str) -> Option<Retained<NSImage>> {
+    let key = (name.to_owned(), (size_pt * 2.0).round() as u16);
     SYMBOLS.with(|symbols| {
         symbols
             .borrow_mut()
-            .entry(name.to_owned())
+            .entry(key)
             .or_insert_with(|| {
-                NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    &NSString::from_str(name),
-                    Some(&NSString::from_str(description)),
-                )
+                let bytes = phosphor_pdf_bytes(name)?;
+                let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))?;
+                image.setTemplate(true);
+                image.setSize(NSSize::new(size_pt, size_pt));
+                image.setAccessibilityDescription(Some(&NSString::from_str(description)));
+                Some(image)
             })
             .clone()
     })
+}
+
+fn status_bar_update_dot(mtm: MainThreadMarker, button: &NSView) -> Retained<NSView> {
+    let dot = NSBox::new(mtm);
+    dot.setBoxType(NSBoxType::Custom);
+    dot.setCornerRadius(3.0);
+    dot.setBorderWidth(1.0);
+    dot.setBorderColor(&NSColor::windowBackgroundColor());
+    dot.setFillColor(&NSColor::systemBlueColor());
+    dot.setTranslatesAutoresizingMaskIntoConstraints(false);
+    button.addSubview(&dot);
+    dot.trailingAnchor()
+        .constraintEqualToAnchor_constant(&button.trailingAnchor(), -2.0)
+        .setActive(true);
+    dot.topAnchor()
+        .constraintEqualToAnchor_constant(&button.topAnchor(), 2.0)
+        .setActive(true);
+    dot.widthAnchor()
+        .constraintEqualToConstant(6.0)
+        .setActive(true);
+    dot.heightAnchor()
+        .constraintEqualToConstant(6.0)
+        .setActive(true);
+    as_view(&dot)
+}
+
+fn lpm_brand_icon(mtm: MainThreadMarker) -> Retained<NSView> {
+    if let Some(image) = brand_icon_image() {
+        let iv = NSImageView::imageViewWithImage(&image, mtm);
+        iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+        iv.widthAnchor()
+            .constraintEqualToConstant(22.0)
+            .setActive(true);
+        iv.heightAnchor()
+            .constraintEqualToConstant(22.0)
+            .setActive(true);
+        holds(&iv);
+        return as_view(&iv);
+    }
+    let fallback = NSBox::new(mtm);
+    fallback.setBoxType(NSBoxType::Custom);
+    fallback.setCornerRadius(5.5);
+    fallback.setBorderWidth(0.0);
+    fallback.setFillColor(&NSColor::systemBlueColor());
+    fallback.setTranslatesAutoresizingMaskIntoConstraints(false);
+    fallback
+        .widthAnchor()
+        .constraintEqualToConstant(22.0)
+        .setActive(true);
+    fallback
+        .heightAnchor()
+        .constraintEqualToConstant(22.0)
+        .setActive(true);
+    holds(&fallback);
+    as_view(&fallback)
+}
+
+fn cron_icon_tile(
+    mtm: MainThreadMarker,
+    project_name: &str,
+    is_global: bool,
+    favicon_bytes: Option<&Arc<[u8]>>,
+) -> Retained<NSView> {
+    let tile = NSBox::new(mtm);
+    tile.setBoxType(NSBoxType::Custom);
+    tile.setBorderWidth(0.0);
+    tile.setCornerRadius(7.0);
+    tile.setContentViewMargins(NSSize::new(0.0, 0.0));
+    tile.setTranslatesAutoresizingMaskIntoConstraints(false);
+    tile.setWantsLayer(true);
+    // SAFETY: `layer` is an optional CALayer on an NSView with `wantsLayer = true`.
+    unsafe {
+        let layer: Option<Retained<AnyObject>> = msg_send![&*tile, layer];
+        if let Some(layer) = layer {
+            let _: () = msg_send![&*layer, setCornerRadius: 7.0 as CGFloat];
+            let _: () = msg_send![&*layer, setMasksToBounds: true];
+        }
+    }
+    tile.widthAnchor()
+        .constraintEqualToConstant(PROJECT_ICON_SIZE)
+        .setActive(true);
+    tile.heightAnchor()
+        .constraintEqualToConstant(PROJECT_ICON_SIZE)
+        .setActive(true);
+    holds(&tile);
+
+    if let Some(image) = favicon_bytes.and_then(cached_favicon_image) {
+        tile.setFillColor(&NSColor::controlBackgroundColor());
+        let image_view = NSImageView::imageViewWithImage(&image, mtm);
+        image_view.setAccessibilityElement(false);
+        image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        image_view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let tile_content = NSView::new(mtm);
+        tile_content.addSubview(&image_view);
+        image_view
+            .leadingAnchor()
+            .constraintEqualToAnchor(&tile_content.leadingAnchor())
+            .setActive(true);
+        image_view
+            .trailingAnchor()
+            .constraintEqualToAnchor(&tile_content.trailingAnchor())
+            .setActive(true);
+        image_view
+            .topAnchor()
+            .constraintEqualToAnchor(&tile_content.topAnchor())
+            .setActive(true);
+        image_view
+            .bottomAnchor()
+            .constraintEqualToAnchor(&tile_content.bottomAnchor())
+            .setActive(true);
+        tile.setContentView(Some(&tile_content));
+    } else if is_global {
+        tile.setFillColor(&NSColor::quaternaryLabelColor());
+        let tile_content = NSView::new(mtm);
+        if let Some(sym) = icon_image("clock", 15.0, "Global cron") {
+            let iv = NSImageView::imageViewWithImage(&sym, mtm);
+            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
+            tile_content.addSubview(&iv);
+            iv.centerXAnchor()
+                .constraintEqualToAnchor(&tile_content.centerXAnchor())
+                .setActive(true);
+            iv.centerYAnchor()
+                .constraintEqualToAnchor(&tile_content.centerYAnchor())
+                .setActive(true);
+        }
+        tile.setContentView(Some(&tile_content));
+    } else {
+        let (initial, (r, g, b)) = project_monogram(project_name);
+        tile.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
+        let letter = NSTextField::labelWithString(&NSString::from_str(&initial.to_string()), mtm);
+        letter.setAccessibilityElement(false);
+        letter.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
+        letter.setTextColor(Some(&NSColor::whiteColor()));
+        letter.setAlignment(NSTextAlignment::Center);
+        letter.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let tile_content = NSView::new(mtm);
+        tile_content.addSubview(&letter);
+        letter
+            .centerXAnchor()
+            .constraintEqualToAnchor(&tile_content.centerXAnchor())
+            .setActive(true);
+        letter
+            .centerYAnchor()
+            .constraintEqualToAnchor(&tile_content.centerYAnchor())
+            .setActive(true);
+        tile.setContentView(Some(&tile_content));
+    }
+    as_view(&tile)
+}
+
+fn static_cron_badge(
+    mtm: MainThreadMarker,
+    text: &str,
+    symbol_name: Option<&str>,
+    fg: Retained<NSColor>,
+    bg: Retained<NSColor>,
+) -> Retained<NSView> {
+    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    field.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    field.setTextColor(Some(&fg));
+    holds(&field);
+
+    let inner = if let Some(sym_name) = symbol_name
+        && let Some(sym) = icon_image(sym_name, 11.0, text)
+    {
+        let iv = NSImageView::imageViewWithImage(&sym, mtm);
+        iv.setContentTintColor(Some(&fg));
+        iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+        iv.widthAnchor()
+            .constraintEqualToConstant(11.0)
+            .setActive(true);
+        iv.heightAnchor()
+            .constraintEqualToConstant(11.0)
+            .setActive(true);
+        horizontal(mtm, 3.0, &[&iv, &field])
+    } else {
+        horizontal(mtm, 0.0, &[&field])
+    };
+
+    inner.layoutSubtreeIfNeeded();
+    let inner_size = inner.fittingSize();
+
+    let pill = NSBox::new(mtm);
+    pill.setBoxType(NSBoxType::Custom);
+    pill.setCornerRadius(5.0);
+    pill.setBorderWidth(0.0);
+    pill.setFillColor(&bg);
+    pill.setContentViewMargins(NSSize::new(5.0, 2.0));
+    pill.setContentView(Some(&inner));
+    pill.setTranslatesAutoresizingMaskIntoConstraints(false);
+    pill.widthAnchor()
+        .constraintEqualToConstant((inner_size.width + 10.0).ceil())
+        .setActive(true);
+    pill.heightAnchor()
+        .constraintEqualToConstant((inner_size.height + 4.0).ceil())
+        .setActive(true);
+    holds(&pill);
+    as_view(&pill)
+}
+
+fn profile_avatar_circle(mtm: MainThreadMarker, initial: char) -> Retained<NSView> {
+    let circle = NSBox::new(mtm);
+    circle.setBoxType(NSBoxType::Custom);
+    circle.setCornerRadius(18.0);
+    circle.setBorderWidth(0.0);
+    circle.setFillColor(&NSColor::systemBlueColor().colorWithAlphaComponent(0.14));
+    circle.setContentViewMargins(NSSize::new(0.0, 0.0));
+    circle.setTranslatesAutoresizingMaskIntoConstraints(false);
+    circle
+        .widthAnchor()
+        .constraintEqualToConstant(36.0)
+        .setActive(true);
+    circle
+        .heightAnchor()
+        .constraintEqualToConstant(36.0)
+        .setActive(true);
+
+    let letter = NSTextField::labelWithString(&NSString::from_str(&initial.to_string()), mtm);
+    letter.setFont(Some(&NSFont::boldSystemFontOfSize(15.0)));
+    letter.setTextColor(Some(&NSColor::systemBlueColor()));
+    letter.setAlignment(NSTextAlignment::Center);
+    letter.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let content = NSView::new(mtm);
+    content.addSubview(&letter);
+    letter
+        .centerXAnchor()
+        .constraintEqualToAnchor(&content.centerXAnchor())
+        .setActive(true);
+    letter
+        .centerYAnchor()
+        .constraintEqualToAnchor(&content.centerYAnchor())
+        .setActive(true);
+    circle.setContentView(Some(&content));
+    holds(&circle);
+    as_view(&circle)
+}
+
+fn plan_badge_pill(mtm: MainThreadMarker, plan: &str) -> Retained<NSView> {
+    let field = NSTextField::labelWithString(&NSString::from_str(plan), mtm);
+    field.setFont(Some(&NSFont::boldSystemFontOfSize(11.0)));
+    field.setTextColor(Some(&NSColor::windowBackgroundColor()));
+    holds(&field);
+    let size = field.fittingSize();
+
+    let pill = NSBox::new(mtm);
+    pill.setBoxType(NSBoxType::Custom);
+    pill.setCornerRadius(4.0);
+    pill.setBorderWidth(0.0);
+    pill.setFillColor(&NSColor::labelColor());
+    pill.setContentViewMargins(NSSize::new(6.0, 1.5));
+    pill.setContentView(Some(&field));
+    pill.setTranslatesAutoresizingMaskIntoConstraints(false);
+    pill.widthAnchor()
+        .constraintEqualToConstant((size.width + 12.0).ceil())
+        .setActive(true);
+    pill.heightAnchor()
+        .constraintEqualToConstant((size.height + 3.0).ceil())
+        .setActive(true);
+    holds(&pill);
+    as_view(&pill)
+}
+
+fn profile_info_strip(
+    mtm: MainThreadMarker,
+    width: CGFloat,
+    pool: &str,
+    mfa: &str,
+    storage: &str,
+    storage_degraded: bool,
+) -> Retained<NSView> {
+    let inner_w = (width - 24.0).max(200.0);
+    let col_w = (inner_w / 3.0).floor();
+    let make_col = |caption: &str, value: &str, warning: bool| -> Retained<NSStackView> {
+        let col = vertical(mtm, 2.0);
+        let cap = NSTextField::labelWithString(&NSString::from_str(caption), mtm);
+        cap.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        cap.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let val = NSTextField::labelWithString(&NSString::from_str(value), mtm);
+        val.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
+        let val_color = if warning {
+            NSColor::systemOrangeColor()
+        } else {
+            NSColor::labelColor()
+        };
+        val.setTextColor(Some(&val_color));
+        val.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        col.addArrangedSubview(&cap);
+        col.addArrangedSubview(&val);
+        col.setTranslatesAutoresizingMaskIntoConstraints(false);
+        col.widthAnchor()
+            .constraintEqualToConstant(col_w)
+            .setActive(true);
+        col
+    };
+    let c1 = make_col("Pool access", pool, false);
+    let c2 = make_col("MFA", mfa, false);
+    let c3 = make_col("Secure storage", storage, storage_degraded);
+    let row = horizontal(mtm, 0.0, &[&c1, &c2, &c3]);
+    row.layoutSubtreeIfNeeded();
+    let row_h = row.fittingSize().height;
+
+    let strip = NSBox::new(mtm);
+    strip.setBoxType(NSBoxType::Custom);
+    strip.setCornerRadius(8.0);
+    strip.setBorderWidth(0.0);
+    strip.setFillColor(&NSColor::quaternaryLabelColor());
+    strip.setContentViewMargins(NSSize::new(12.0, 8.0));
+    strip.setContentView(Some(&row));
+    strip.setTranslatesAutoresizingMaskIntoConstraints(false);
+    strip
+        .widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    strip
+        .heightAnchor()
+        .constraintEqualToConstant((row_h + 16.0).ceil())
+        .setActive(true);
+    as_view(&strip)
+}
+
+fn usage_metric_block(
+    mtm: MainThreadMarker,
+    title: &str,
+    value: &str,
+    ratio: Option<f64>,
+    width: CGFloat,
+) -> Retained<NSStackView> {
+    let stack = vertical(mtm, 4.0);
+    let name = NSTextField::labelWithString(&NSString::from_str(title), mtm);
+    name.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
+    name.setTextColor(Some(&NSColor::labelColor()));
+    holds(&name);
+    let val = NSTextField::labelWithString(&NSString::from_str(value), mtm);
+    val.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    val.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    val.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    gives_way(&val, VERSION_GIVES_WAY);
+
+    stack.addArrangedSubview(&fixed_width(
+        horizontal(mtm, 4.0, &[&name, &spacer(mtm), &val]),
+        width,
+    ));
+
+    if let Some(ratio) = ratio {
+        let track = NSBox::new(mtm);
+        track.setBoxType(NSBoxType::Custom);
+        track.setCornerRadius(2.5);
+        track.setBorderWidth(0.0);
+        track.setFillColor(&NSColor::quaternaryLabelColor());
+        track.setContentViewMargins(NSSize::new(0.0, 0.0));
+        track.setTranslatesAutoresizingMaskIntoConstraints(false);
+        track
+            .widthAnchor()
+            .constraintEqualToConstant(width)
+            .setActive(true);
+        track
+            .heightAnchor()
+            .constraintEqualToConstant(5.0)
+            .setActive(true);
+
+        let fill_w = if ratio > 0.0 {
+            (width * ratio).clamp(6.0, width)
+        } else {
+            0.0
+        };
+        if fill_w > 0.0 {
+            let fill = NSBox::new(mtm);
+            fill.setBoxType(NSBoxType::Custom);
+            fill.setCornerRadius(2.5);
+            fill.setBorderWidth(0.0);
+            let fill_color = if ratio >= 0.95 {
+                NSColor::systemRedColor()
+            } else if ratio >= 0.8 {
+                NSColor::systemOrangeColor()
+            } else {
+                NSColor::systemBlueColor()
+            };
+            fill.setFillColor(&fill_color);
+            fill.setTranslatesAutoresizingMaskIntoConstraints(false);
+            let host = NSView::new(mtm);
+            host.addSubview(&fill);
+            fill.leadingAnchor()
+                .constraintEqualToAnchor(&host.leadingAnchor())
+                .setActive(true);
+            fill.topAnchor()
+                .constraintEqualToAnchor(&host.topAnchor())
+                .setActive(true);
+            fill.bottomAnchor()
+                .constraintEqualToAnchor(&host.bottomAnchor())
+                .setActive(true);
+            fill.widthAnchor()
+                .constraintEqualToConstant(fill_w)
+                .setActive(true);
+            track.setContentView(Some(&host));
+        }
+        stack.addArrangedSubview(&track);
+    }
+
+    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    stack
+        .widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    stack
+}
+
+fn scope_pattern_pill(
+    mtm: MainThreadMarker,
+    pattern: &str,
+    max_width: CGFloat,
+) -> Retained<NSView> {
+    let field = NSTextField::labelWithString(&NSString::from_str(pattern), mtm);
+    let mono =
+        NSFont::userFixedPitchFontOfSize(11.0).unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
+    field.setFont(Some(&mono));
+    field.setTextColor(Some(&NSColor::labelColor()));
+    field.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+    field.setToolTip(Some(&NSString::from_str(pattern)));
+    let size = field.fittingSize();
+    let pill_w = (size.width + 14.0).ceil().min(max_width.max(60.0));
+
+    let pill = NSBox::new(mtm);
+    pill.setBoxType(NSBoxType::Custom);
+    pill.setCornerRadius(5.0);
+    pill.setBorderWidth(0.0);
+    pill.setFillColor(&NSColor::quaternaryLabelColor());
+    pill.setContentViewMargins(NSSize::new(7.0, 2.0));
+    pill.setContentView(Some(&field));
+    pill.setTranslatesAutoresizingMaskIntoConstraints(false);
+    pill.widthAnchor()
+        .constraintEqualToConstant(pill_w)
+        .setActive(true);
+    pill.heightAnchor()
+        .constraintEqualToConstant((size.height + 4.0).ceil())
+        .setActive(true);
+    holds(&pill);
+    as_view(&pill)
+}
+
+fn project_icon_tile(
+    mtm: MainThreadMarker,
+    project_name: &str,
+    state: SessionState,
+    favicon_bytes: Option<&Arc<[u8]>>,
+) -> Retained<NSView> {
+    let container = NSView::new(mtm);
+    container.setTranslatesAutoresizingMaskIntoConstraints(false);
+    container
+        .widthAnchor()
+        .constraintEqualToConstant(PROJECT_TILE_BOX)
+        .setActive(true);
+    container
+        .heightAnchor()
+        .constraintEqualToConstant(PROJECT_TILE_BOX)
+        .setActive(true);
+    holds(&container);
+    container.setAccessibilityElement(true);
+    // SAFETY: `setAccessibilityRole:` is part of `NSAccessibilityElement` on `NSView`
+    // and accepts an `NSAccessibilityRole` string such as `"AXImage"`.
+    unsafe {
+        let _: () = msg_send![&*container, setAccessibilityRole: &*NSString::from_str("AXImage")];
+    }
+    container.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+        "{project_name}, {}",
+        state.label()
+    ))));
+
+    let tile = NSBox::new(mtm);
+    tile.setBoxType(NSBoxType::Custom);
+    tile.setBorderWidth(0.0);
+    tile.setCornerRadius(7.0);
+    tile.setContentViewMargins(NSSize::new(0.0, 0.0));
+    tile.setTranslatesAutoresizingMaskIntoConstraints(false);
+    tile.setWantsLayer(true);
+    // SAFETY: `layer` is an optional CALayer on an NSView with `wantsLayer = true`;
+    // setting `cornerRadius` and `masksToBounds` clips opaque favicons cleanly.
+    unsafe {
+        let layer: Option<Retained<AnyObject>> = msg_send![&*tile, layer];
+        if let Some(layer) = layer {
+            let _: () = msg_send![&*layer, setCornerRadius: 7.0 as CGFloat];
+            let _: () = msg_send![&*layer, setMasksToBounds: true];
+        }
+    }
+
+    let favicon_image = favicon_bytes.and_then(cached_favicon_image);
+    if let Some(image) = favicon_image {
+        tile.setFillColor(&NSColor::controlBackgroundColor());
+        let image_view = NSImageView::imageViewWithImage(&image, mtm);
+        image_view.setAccessibilityElement(false);
+        image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        image_view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let tile_content = NSView::new(mtm);
+        tile_content.addSubview(&image_view);
+        image_view
+            .leadingAnchor()
+            .constraintEqualToAnchor(&tile_content.leadingAnchor())
+            .setActive(true);
+        image_view
+            .trailingAnchor()
+            .constraintEqualToAnchor(&tile_content.trailingAnchor())
+            .setActive(true);
+        image_view
+            .topAnchor()
+            .constraintEqualToAnchor(&tile_content.topAnchor())
+            .setActive(true);
+        image_view
+            .bottomAnchor()
+            .constraintEqualToAnchor(&tile_content.bottomAnchor())
+            .setActive(true);
+        tile.setContentView(Some(&tile_content));
+    } else {
+        let (initial, (r, g, b)) = project_monogram(project_name);
+        tile.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
+        let letter = NSTextField::labelWithString(&NSString::from_str(&initial.to_string()), mtm);
+        letter.setAccessibilityElement(false);
+        letter.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
+        letter.setTextColor(Some(&NSColor::whiteColor()));
+        letter.setAlignment(NSTextAlignment::Center);
+        letter.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let tile_content = NSView::new(mtm);
+        tile_content.addSubview(&letter);
+        letter
+            .centerXAnchor()
+            .constraintEqualToAnchor(&tile_content.centerXAnchor())
+            .setActive(true);
+        letter
+            .centerYAnchor()
+            .constraintEqualToAnchor(&tile_content.centerYAnchor())
+            .setActive(true);
+        tile.setContentView(Some(&tile_content));
+    }
+
+    container.addSubview(&tile);
+    tile.leadingAnchor()
+        .constraintEqualToAnchor(&container.leadingAnchor())
+        .setActive(true);
+    tile.topAnchor()
+        .constraintEqualToAnchor(&container.topAnchor())
+        .setActive(true);
+    tile.widthAnchor()
+        .constraintEqualToConstant(PROJECT_ICON_SIZE)
+        .setActive(true);
+    tile.heightAnchor()
+        .constraintEqualToConstant(PROJECT_ICON_SIZE)
+        .setActive(true);
+
+    let dot = NSBox::new(mtm);
+    dot.setBoxType(NSBoxType::Custom);
+    dot.setCornerRadius(4.5);
+    dot.setBorderWidth(1.5);
+    dot.setBorderColor(&NSColor::windowBackgroundColor());
+    let dot_color = match state {
+        SessionState::Ready => NSColor::systemGreenColor(),
+        SessionState::NotListening | SessionState::Unverified => NSColor::systemOrangeColor(),
+    };
+    dot.setFillColor(&dot_color);
+    dot.setTranslatesAutoresizingMaskIntoConstraints(false);
+    container.addSubview(&dot);
+    dot.trailingAnchor()
+        .constraintEqualToAnchor(&container.trailingAnchor())
+        .setActive(true);
+    dot.bottomAnchor()
+        .constraintEqualToAnchor(&container.bottomAnchor())
+        .setActive(true);
+    dot.widthAnchor()
+        .constraintEqualToConstant(9.0)
+        .setActive(true);
+    dot.heightAnchor()
+        .constraintEqualToConstant(9.0)
+        .setActive(true);
+
+    container
+}
+
+fn format_request_count(requests: u64) -> String {
+    if requests == 1 {
+        "1 request".to_string()
+    } else {
+        format!("{requests} requests")
+    }
+}
+
+fn format_error_count(server_errors: u64) -> String {
+    if server_errors == 1 {
+        "1 server error ↗".to_string()
+    } else {
+        format!("{server_errors} server errors ↗")
+    }
+}
+
+fn format_ws_count(open_websockets: u64) -> String {
+    if open_websockets == 1 {
+        "· 1 WebSocket".to_string()
+    } else {
+        format!("· {open_websockets} WebSockets")
+    }
+}
+
+fn qr_image_view(
+    mtm: MainThreadMarker,
+    url: &str,
+    accessibility_label: &str,
+    cacheable: bool,
+) -> Option<Retained<NSView>> {
+    let build = || -> Option<Retained<NSImage>> {
+        let matrix = lpm_network::qr::encode_qr_matrix(url).ok()?;
+        let module_px = recommended_qr_module_px(matrix.width, 4, (QR_IMAGE_SIZE as u32) * 2);
+        let bmp = encode_qr_bmp(&matrix, module_px, 4)?;
+        let decoded = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bmp))
+            .filter(|img| img.isValid() && !img.representations().is_empty())?;
+        decoded.setSize(NSSize::new(QR_IMAGE_SIZE, QR_IMAGE_SIZE));
+        decoded.setAccessibilityDescription(Some(&NSString::from_str(accessibility_label)));
+        Some(decoded)
+    };
+    let image = if cacheable {
+        QR_IMAGE_CACHE.with(|cache| {
+            if let Some((cached_url, cached_image)) = cache.borrow().as_ref()
+                && cached_url == url
+            {
+                return Some(cached_image.clone());
+            }
+            let decoded = build()?;
+            *cache.borrow_mut() = Some((url.to_owned(), decoded.clone()));
+            Some(decoded)
+        })?
+    } else {
+        build()?
+    };
+    let view = NSImageView::imageViewWithImage(&image, mtm);
+    view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view.widthAnchor()
+        .constraintEqualToConstant(QR_IMAGE_SIZE)
+        .setActive(true);
+    view.heightAnchor()
+        .constraintEqualToConstant(QR_IMAGE_SIZE)
+        .setActive(true);
+    Some(as_view(&view))
 }
 
 fn vertical(mtm: MainThreadMarker, spacing: CGFloat) -> Retained<NSStackView> {
@@ -1923,6 +7143,28 @@ const ADDRESS_GIVES_WAY: GivesWay = GivesWay {
     min_width: 96.0,
     min_priority: 998.0,
 };
+const VERSION_GIVES_WAY: GivesWay = GivesWay {
+    resistance: 200.0,
+    min_width: 36.0,
+    min_priority: 995.0,
+};
+
+/// Updates `state.update_available` from a freshly checked cache entry while
+/// suppressing versions already installed in this process lifetime.
+fn apply_update_candidate(state: &mut ViewState, candidate: Option<UpdateAvailable>) -> bool {
+    let effective = candidate.filter(|update| {
+        state
+            .installed_update_version
+            .as_deref()
+            .is_none_or(|installed| is_version_newer(&update.latest, installed))
+    });
+    if state.update_available != effective {
+        state.update_available = effective;
+        true
+    } else {
+        false
+    }
+}
 
 /// What keeps a badge, button or state from being squeezed: above every
 /// text's minimum, so a crowded row truncates texts instead.
@@ -1960,6 +7202,23 @@ fn spacer(mtm: MainThreadMarker) -> Retained<NSView> {
     view
 }
 
+fn card_box(mtm: MainThreadMarker, content: &NSStackView, width: CGFloat) -> Retained<NSView> {
+    let box_view = NSBox::new(mtm);
+    box_view.setBoxType(NSBoxType::Custom);
+    box_view.setCornerRadius(8.0);
+    box_view.setBorderWidth(1.0);
+    box_view.setBorderColor(&NSColor::separatorColor());
+    box_view.setFillColor(&NSColor::controlBackgroundColor());
+    box_view.setContentViewMargins(NSSize::new(12.0, 10.0));
+    box_view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    box_view
+        .widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    box_view.setContentView(Some(content));
+    as_view(&box_view)
+}
+
 fn separator(mtm: MainThreadMarker, width: CGFloat) -> Retained<NSView> {
     let line = NSBox::new(mtm);
     line.setBoxType(NSBoxType::Separator);
@@ -1990,6 +7249,38 @@ fn copy_text(text: &str) -> bool {
     )
 }
 
+/// Copies a secret link restricted to this Mac (`CurrentHostOnly` prevents
+/// Universal Clipboard sync) and publishes `org.nspasteboard.ConcealedType`
+/// and `org.nspasteboard.TransientType` atomically on one `NSPasteboardItem`
+/// so clipboard managers avoid persisting it.
+fn copy_secret_text(text: &str) -> bool {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    let item = NSPasteboardItem::new();
+    let ok = item.setString_forType(
+        &NSString::from_str(text),
+        &NSString::from_str(PASTEBOARD_STRING_TYPE),
+    );
+    if !ok {
+        return false;
+    }
+    let empty = NSData::new();
+    let concealed_ok = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.ConcealedType"),
+    );
+    let transient_ok = item.setData_forType(
+        &empty,
+        &NSString::from_str("org.nspasteboard.TransientType"),
+    );
+    if !concealed_ok || !transient_ok {
+        return false;
+    }
+    let objects: Retained<NSArray<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
+        NSArray::from_slice(&[ProtocolObject::from_ref(&*item)]);
+    pasteboard.writeObjects(&objects)
+}
+
 fn reveal_in_finder(path: &std::path::Path) {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     NSWorkspace::sharedWorkspace()
@@ -2012,7 +7303,7 @@ pub(super) fn render_png(
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let (worker, _requests) = mpsc::channel();
-    let controller = Controller::new(mtm, worker, ReadySignal::none());
+    let controller = Controller::new(mtm, worker, LpmRoot::from_dir("/tmp"), ReadySignal::none());
     let expanded = expanded
         .iter()
         .filter_map(|index| snapshot.sessions.get(*index))
@@ -2031,6 +7322,8 @@ pub(super) fn render_png(
         summary: None,
         refresh_button: None,
         scroll: None,
+        scroll_to_bottom: false,
+        live_tunnels: HashMap::new(),
         scroller_style: if legacy_scrollers {
             NSScrollerStyle::Legacy
         } else {
@@ -2082,6 +7375,7 @@ mod tests {
         let unchanged = super::super::refresh::Finished {
             rescan: false,
             changed: false,
+            accepted_snapshot: true,
         };
         let changed = super::super::refresh::Finished {
             changed: true,
@@ -2588,5 +7882,508 @@ mod tests {
             "missing script detail line: {lines:?}"
         );
         assert_ne!(session_key(&start), session_key(&preview));
+    }
+
+    #[test]
+    fn phone_view_invalidates_when_session_changes_generation_or_stops_listening() {
+        let id = DevSessionId::try_from("b".repeat(32)).unwrap();
+        let mut session = plain_row(SessionState::Ready);
+        session.id = Some(id.clone());
+        session.generation = Some(2);
+        session.preview = Some(crate::model::Preview {
+            url: "http://localhost:3000/".to_string(),
+            host: "localhost".to_string(),
+            scheme: lpm_common::LocalScheme::Http,
+            port: 3000,
+            base_path: "/".to_string(),
+            listening: true,
+            listeners: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)],
+            owners: vec![42],
+        });
+        session.lan = Some(LanAccess::Server);
+
+        let phone = PhoneViewState {
+            plan: PhonePlan {
+                session_id: id,
+                generation: 2,
+                title: "shop".to_string(),
+                destinations: vec![crate::qr::PhoneDestination {
+                    label: "Wi-Fi (en0)".to_string(),
+                    url: "http://192.168.1.42:3000/".to_string(),
+                    access: PhoneAccess::Lan {
+                        interface_name: "en0".to_string(),
+                        interface_type: "Wi-Fi".to_string(),
+                        ip: "192.168.1.42".to_string(),
+                        scheme: lpm_common::LocalScheme::Http,
+                        port: 3000,
+                    },
+                    https_trust_hint: HttpsTrustHint::None,
+                    requires_tunnel_token: false,
+                }],
+                warnings: Vec::new(),
+                loopback_only: false,
+                network_hint_command: None,
+            },
+            selected: 0,
+            selected_url: None,
+        };
+
+        let make_snapshot = |s: SessionView| Snapshot {
+            sessions: vec![s],
+            discovery: crate::model::Discovery::default(),
+            observed_at_ms: 0,
+        };
+
+        assert!(phone.still_matches(&make_snapshot(session.clone())));
+
+        // A LAN session whose plan currently has zero reachable destinations must NOT
+        // falsely invalidate on refresh.
+        let empty_lan_phone = PhoneViewState {
+            plan: PhonePlan {
+                destinations: Vec::new(),
+                ..phone.plan.clone()
+            },
+            selected: 0,
+            selected_url: None,
+        };
+        assert!(empty_lan_phone.still_matches(&make_snapshot(session.clone())));
+
+        let mut next_gen = session.clone();
+        next_gen.generation = Some(3);
+        assert!(!phone.still_matches(&make_snapshot(next_gen)));
+
+        let mut stopped = session.clone();
+        stopped.preview.as_mut().unwrap().listening = false;
+        assert!(!phone.still_matches(&make_snapshot(stopped)));
+
+        let mut lan_removed = session.clone();
+        lan_removed.lan = None;
+        assert!(!phone.still_matches(&make_snapshot(lan_removed)));
+
+        let duplicated = Snapshot {
+            sessions: vec![session.clone(), session],
+            discovery: crate::model::Discovery::default(),
+            observed_at_ms: 0,
+        };
+        assert!(!phone.still_matches(&duplicated));
+    }
+
+    #[test]
+    fn detail_lines_keep_preview_url_visible_when_row_displays_proxy_host() {
+        let mut session = plain_row(SessionState::Ready);
+        session.preview = Some(crate::model::Preview {
+            url: "http://localhost:4321/docs".to_string(),
+            host: "localhost".to_string(),
+            scheme: lpm_common::LocalScheme::Http,
+            port: 4321,
+            base_path: "/docs".to_string(),
+            listening: true,
+            listeners: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            owners: vec![1],
+        });
+        session.proxy_hosts = vec!["docs.localhost".to_string()];
+        let lines = detail_lines(&session, 0);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Preview: http://localhost:4321/docs"),
+            "missing preview URL in detail lines: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn apply_update_candidate_suppresses_already_installed_version_and_accepts_newer() {
+        let mut state = ViewState::default();
+        let v91 = UpdateAvailable {
+            latest: "0.91.0".to_string(),
+            channel: "stable",
+        };
+        assert!(apply_update_candidate(&mut state, Some(v91.clone())));
+        assert_eq!(state.update_available, Some(v91.clone()));
+
+        state.installed_update_version = Some("0.91.0".to_string());
+        assert!(apply_update_candidate(&mut state, Some(v91)));
+        assert_eq!(state.update_available, None);
+
+        let v92 = UpdateAvailable {
+            latest: "0.92.0".to_string(),
+            channel: "stable",
+        };
+        assert!(apply_update_candidate(&mut state, Some(v92.clone())));
+        assert_eq!(state.update_available, Some(v92));
+    }
+
+    #[test]
+    fn crons_tab_summary_counts_total_and_active_jobs() {
+        let state = ViewState {
+            active_tab: ActiveTab::Crons,
+            crons: Some(CronTabSnapshot {
+                jobs: vec![
+                    CronJobItem {
+                        id: "j1".to_string(),
+                        name: "sync".to_string(),
+                        project_label: "Storefront".to_string(),
+                        project_dir: None,
+                        schedule_description: "Every 15 minutes".to_string(),
+                        enabled: true,
+                        state: JobHealthState::Active,
+                        is_running: false,
+                        next_fire_utc: Some(2000),
+                        last_run: None,
+                    },
+                    CronJobItem {
+                        id: "j2".to_string(),
+                        name: "rebuild".to_string(),
+                        project_label: "Docs".to_string(),
+                        project_dir: None,
+                        schedule_description: "Daily at 03:00".to_string(),
+                        enabled: false,
+                        state: JobHealthState::Paused,
+                        is_running: false,
+                        next_fire_utc: None,
+                        last_run: None,
+                    },
+                ],
+                dispatcher_stalled: false,
+                observed_at_utc: 1000,
+            }),
+            ..ViewState::default()
+        };
+        assert_eq!(tab_summary_text(&state), "2 jobs · 1 active");
+    }
+
+    fn sample_profile_snapshot(
+        logged_in: bool,
+        username: Option<&str>,
+        generation: &str,
+        observed_at_utc: i64,
+    ) -> ProfileSnapshot {
+        ProfileSnapshot {
+            schema_version: crate::profile::PROFILE_SCHEMA_VERSION,
+            logged_in,
+            username: username.map(str::to_string),
+            email_masked: username.map(|u| format!("{u}@lpm.dev")),
+            plan: logged_in.then(|| "Pro".to_string()),
+            pool_access: Some(false),
+            mfa_enabled: Some(false),
+            secure_storage: "Keychain".to_string(),
+            storage_degraded: false,
+            account_generation: generation.to_string(),
+            usage: Default::default(),
+            local_store: Default::default(),
+            scopes: Vec::new(),
+            connections: Vec::new(),
+            observed_at_utc,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn logout_during_inflight_profile_fetch_coalesces_followup_and_bumps_epochs() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            ..ViewState::default()
+        };
+        state.verifying_connections.insert("lpm.dev".to_string());
+
+        let initial = state.begin_profile_refresh(false, 1000);
+        assert_eq!(
+            initial,
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: false,
+                fresh_in_memory: None,
+            }
+        );
+        assert_eq!(state.profile_in_flight_request_id, Some(1));
+        assert!(state.profile_loading);
+
+        let verify_epoch_before = state.profile_verify_epoch;
+        let refresh_now = state.apply_logout_finished(LogoutOutcome {
+            ok: true,
+            local_cleared: true,
+            should_refresh: true,
+            message: "Logged out of lpm.dev.".to_string(),
+        });
+        assert!(refresh_now);
+        assert!(state.verifying_connections.is_empty());
+        assert_ne!(state.profile_verify_epoch, verify_epoch_before);
+        assert_eq!(state.profile_request_id, 2);
+
+        // Starting forced refresh while superseded request 1 is still in flight
+        // coalesces into a single queued retry instead of spawning concurrently.
+        assert_eq!(
+            state.begin_profile_refresh(true, 1005),
+            ProfileRefreshPlan::Skip
+        );
+        assert!(state.profile_loading);
+        assert!(state.profile_pending_force);
+
+        // Stale reply from request 1 is discarded and triggers the queued retry.
+        let stale_outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1001)),
+            true,
+        );
+        assert!(!stale_outcome.should_render);
+        assert!(stale_outcome.retry_force);
+        assert_eq!(state.profile_in_flight_request_id, None);
+        assert!(state.profile.is_none());
+
+        // Follow-up forced refresh now spawns cleanly.
+        assert_eq!(
+            state.begin_profile_refresh(true, 1006),
+            ProfileRefreshPlan::Spawn {
+                request_id: 3,
+                force: true,
+                fresh_in_memory: None,
+            }
+        );
+    }
+
+    #[test]
+    fn repeated_forced_profile_refreshes_do_not_discard_inflight_forced_fetch() {
+        let mut state = ViewState::default();
+        assert_eq!(
+            state.begin_profile_refresh(true, 1000),
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: true,
+                fresh_in_memory: None,
+            }
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                state.begin_profile_refresh(true, 1001),
+                ProfileRefreshPlan::Skip
+            );
+        }
+        assert_eq!(state.profile_in_flight_request_id, Some(1));
+        assert!(!state.profile_pending_force);
+
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1001)),
+            true,
+        );
+        assert!(!outcome.retry_force);
+        assert!(state.profile.is_some());
+    }
+
+    #[test]
+    fn reopening_profile_while_superseded_fetch_is_in_flight_queues_followup() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Sessions,
+            phase: PopoverPhase::Closed,
+            profile: Some(sample_profile_snapshot(true, Some("neo"), "gen-1", 1000)),
+            profile_was_disk_cached: true,
+            ..ViewState::default()
+        };
+        assert!(matches!(
+            state.begin_profile_refresh(false, 1010),
+            ProfileRefreshPlan::Spawn { request_id: 1, .. }
+        ));
+
+        // Prune finishes while closed -> invalidates request 1 without queuing yet.
+        assert!(!state.apply_store_pruned(Ok(StorePruneResult {
+            bytes_freed: 1024,
+            message: "Cleaned local store (1 KB freed).".to_string(),
+        })));
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+
+        // User reopens Profile before request 1 finishes (non-forced refresh).
+        state.active_tab = ActiveTab::Profile;
+        state.phase = PopoverPhase::Shown;
+        assert_eq!(
+            state.begin_profile_refresh(false, 1011),
+            ProfileRefreshPlan::Skip
+        );
+        assert!(state.profile_pending_force);
+        assert!(state.profile_loading);
+
+        // When stale request 1 finishes, it is discarded AND triggers the queued refresh.
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("neo"), "gen-1", 1011)),
+            true,
+        );
+        assert!(!outcome.should_render);
+        assert!(outcome.retry_force);
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+    }
+
+    #[test]
+    fn account_switch_and_external_invalidation_bump_verify_epoch_and_clear_stale_identity() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            profile: Some(sample_profile_snapshot(true, Some("alice"), "gen-a", 1000)),
+            profile_was_disk_cached: true,
+            profile_error: Some("transient error".to_string()),
+            ..ViewState::default()
+        };
+        state.verifying_connections.insert("lpm.dev".to_string());
+        let epoch_before = state.profile_verify_epoch;
+
+        assert_eq!(
+            state.begin_profile_refresh(false, 1010),
+            ProfileRefreshPlan::Spawn {
+                request_id: 1,
+                force: false,
+                fresh_in_memory: Some(FreshInMemoryProfile {
+                    generation: "gen-a".to_string(),
+                    observed_at_utc: 1000,
+                    had_disk_cache: true,
+                }),
+            }
+        );
+        // Non-forced refresh on fresh in-memory profile does not flash loading state.
+        assert!(!state.profile_loading);
+
+        // External generation change clears Alice immediately before subprocess finishes.
+        assert!(state.apply_profile_account_invalidated(1));
+        assert!(state.profile.is_none());
+        assert!(state.profile_loading);
+        assert!(state.verifying_connections.is_empty());
+        assert_ne!(state.profile_verify_epoch, epoch_before);
+
+        let outcome = state.apply_profile_loaded(
+            1,
+            Ok(sample_profile_snapshot(true, Some("bob"), "gen-b", 1010)),
+            true,
+        );
+        assert!(outcome.should_render);
+        assert!(state.profile_error.is_none());
+        assert_eq!(
+            state.profile.as_ref().and_then(|p| p.username.as_deref()),
+            Some("bob")
+        );
+    }
+
+    #[test]
+    fn cache_hint_does_not_overwrite_existing_in_memory_snapshot() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            profile: Some(sample_profile_snapshot(true, Some("neo"), "gen-1", 1050)),
+            ..ViewState::default()
+        };
+        assert!(matches!(
+            state.begin_profile_refresh(false, 1200),
+            ProfileRefreshPlan::Spawn { request_id: 1, .. }
+        ));
+        assert!(
+            !state.apply_profile_cache_hint(
+                1,
+                sample_profile_snapshot(true, Some("neo"), "gen-1", 900),
+            )
+        );
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 1050);
+    }
+
+    #[test]
+    fn logout_timeout_expires_cached_profile_and_requests_refresh() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Profile,
+            phase: PopoverPhase::Shown,
+            profile: Some(sample_profile_snapshot(true, Some("neo"), "gen-1", 1000)),
+            ..ViewState::default()
+        };
+        let refresh_now = state.apply_logout_finished(LogoutOutcome {
+            ok: false,
+            local_cleared: false,
+            should_refresh: true,
+            message: "Timed out logging out.".to_string(),
+        });
+        assert!(refresh_now);
+        assert_eq!(state.profile.as_ref().unwrap().observed_at_utc, 0);
+    }
+
+    #[test]
+    fn silent_cron_refresh_does_not_flash_refreshing_footer_copy() {
+        let mut state = ViewState {
+            active_tab: ActiveTab::Crons,
+            crons_loading: true,
+            crons_show_loading: false,
+            crons_stale: true,
+            crons: Some(CronTabSnapshot {
+                jobs: vec![CronJobItem {
+                    id: "j1".to_string(),
+                    name: "sync".to_string(),
+                    project_label: "Storefront".to_string(),
+                    project_dir: None,
+                    schedule_description: "Every 15 minutes".to_string(),
+                    enabled: true,
+                    state: JobHealthState::Active,
+                    is_running: false,
+                    next_fire_utc: Some(2000),
+                    last_run: None,
+                }],
+                dispatcher_stalled: false,
+                observed_at_utc: 1000,
+            }),
+            ..ViewState::default()
+        };
+        assert_eq!(tab_refresh_title(&state), "Refresh");
+        assert_eq!(tab_summary_text(&state), "1 job · 1 active");
+
+        state.crons_show_loading = true;
+        assert_eq!(tab_refresh_title(&state), "Refreshing…");
+        assert_eq!(tab_summary_text(&state), "1 job · 1 active · refreshing");
+    }
+
+    #[test]
+    fn session_detail_rows_and_embedded_vector_icons_are_well_formed() {
+        let mut session = plain_row(SessionState::Ready);
+        session.script = Some("dev".to_string());
+        session.lan = Some(LanAccess::Lpm {
+            scheme: lpm_common::LocalScheme::Http,
+            port: 4103,
+        });
+        let rows = session_detail_rows(&session, 0);
+        assert_eq!(rows[0].label, "Status");
+        assert_eq!(rows[0].style, DetailValueStyle::Ready);
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Folder" && r.style == DetailValueStyle::Monospace)
+        );
+        assert!(rows.iter().any(|r| r.label == "Script" && r.value == "dev"));
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Network" && r.value.contains("4103"))
+        );
+
+        assert!(BRAND_ICON_PDF.starts_with(b"%PDF-1.4"));
+        for name in [
+            "arrow-square-out",
+            "arrow-up",
+            "arrows-clockwise",
+            "caret-down",
+            "caret-right",
+            "check-circle",
+            "clock",
+            "copy",
+            "folder-simple",
+            "git-branch",
+            "globe",
+            "hard-drives",
+            "link-simple",
+            "lock-simple",
+            "monitor",
+            "pause",
+            "play",
+            "qr-code",
+            "user",
+            "warning",
+            "warning-circle",
+            "x-circle",
+        ] {
+            let pdf = phosphor_pdf_bytes(name).unwrap_or_else(|| panic!("missing icon {name}"));
+            assert!(
+                pdf.starts_with(b"%PDF-1.4"),
+                "invalid PDF header for {name}"
+            );
+        }
     }
 }

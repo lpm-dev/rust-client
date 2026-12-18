@@ -303,10 +303,18 @@ let allTags = new Set()
 
 // ── SSE ────────────────────────────────────────────────
 let es = null
+let inFlightLoadAll = null
+let loadAllSeq = 0
+let sseConnectedOnce = false
+let initialRequestConsumed = false
 function connectSSE() {
 	es = new EventSource("/api/stream")
 	es.addEventListener("request", e => {
 		const req = JSON.parse(e.data)
+		if (inFlightLoadAll) {
+			inFlightLoadAll.unshift(req)
+			if (inFlightLoadAll.length > 1000) inFlightLoadAll.length = 1000
+		}
 		requests.unshift(req)
 		if (requests.length > 1000) requests.length = 1000
 		countSessionRequest(req.session_id)
@@ -314,22 +322,49 @@ function connectSSE() {
 	})
 	es.addEventListener("lagged", e => {
 		const { missed } = JSON.parse(e.data)
-		toast(`Missed ${missed} events`); loadAll()
+		toast(`Missed ${missed} events`); applyFilters()
 	})
-	es.addEventListener("refresh", () => { loadAll(); loadSessions() })
+	es.addEventListener("refresh", () => { applyFilters(); loadSessions() })
 	es.addEventListener("storage_error", () => {
 		toast("Inspector database could not be read. Check .lpm/inspector.db.")
 	})
-	es.onopen = () => { $("#sse-dot").classList.remove("off"); $("#sb-sse").textContent = "SSE: connected"; $("#reconnect-banner").classList.remove("show") }
+	es.onopen = () => {
+		$("#sse-dot").classList.remove("off")
+		$("#sb-sse").textContent = "SSE: connected"
+		$("#reconnect-banner").classList.remove("show")
+		if (sseConnectedOnce) { applyFilters(); loadSessions() }
+		sseConnectedOnce = true
+	}
 	es.onerror = () => { $("#sse-dot").classList.add("off"); $("#sb-sse").textContent = "SSE: reconnecting..."; $("#reconnect-banner").classList.add("show") }
 }
 
 // ── API ────────────────────────────────────────────────
 async function loadAll() {
-	const resp = await fetch("/api/requests")
-	if (!resp.ok) { toast("Inspector database could not be read. Check .lpm/inspector.db."); return }
-	const data = await resp.json()
-	requests = data.items || []; renderList(); updateCount()
+	const seq = ++loadAllSeq
+	const arrivedDuringFetch = []
+	inFlightLoadAll = arrivedDuringFetch
+	try {
+		const resp = await fetch("/api/requests")
+		if (seq !== loadAllSeq) return
+		if (!resp.ok) { toast("Inspector database could not be read. Check .lpm/inspector.db."); return }
+		const data = await resp.json()
+		if (seq !== loadAllSeq) return
+		const fetched = data.items || []
+		const seen = new Set(fetched.map(r => r.id))
+		const merged = []
+		for (const req of arrivedDuringFetch) {
+			if (req && !seen.has(req.id)) {
+				seen.add(req.id)
+				merged.push(req)
+			}
+		}
+		requests = [...merged, ...fetched].slice(0, 1000)
+		renderList(); updateCount()
+	} catch {
+		if (seq === loadAllSeq) toast("Inspector database could not be read. Check .lpm/inspector.db.")
+	} finally {
+		if (inFlightLoadAll === arrivedDuringFetch) inFlightLoadAll = null
+	}
 }
 // False only when the server refused the key; the bootstrap has then shown
 // how to open the inspector. Any other failure leaves the rest to retry.
@@ -349,7 +384,13 @@ async function loadSessions() {
 	try { const resp = await fetch("/api/sessions"); if (resp.ok) { sessions = await resp.json(); renderSessions() } } catch {}
 }
 async function loadWsConnections() {
-	try { const resp = await fetch("/api/ws/connections"); if (resp.ok) { wsConns = await resp.json(); renderWsList() } } catch {}
+	try {
+		const resp = await fetch("/api/ws/connections")
+		if (resp.ok) {
+			wsConns = await resp.json()
+			if (currentView === "ws") renderWsList()
+		}
+	} catch {}
 }
 async function searchRequests(q, provider, status, method) {
 	const params = new URLSearchParams()
@@ -362,14 +403,26 @@ async function searchRequests(q, provider, status, method) {
 	const data = await resp.json(); requests = data.items || []; renderList(); updateCount()
 }
 async function loadDetail(id) {
-	const resp = await fetch(`/api/requests/${enc(id)}`); if (!resp.ok) return
-	const data = await resp.json(); currentDetailTags = data.tags || []; renderDetail(data)
+	const resp = await fetch(`/api/requests/${enc(id)}`)
+	if (currentView !== "http" || selectedId !== id) return
+	if (resp.status === 404) { toast("That capture is no longer in the inspector history."); return }
+	if (!resp.ok) return
+	const data = await resp.json()
+	if (currentView !== "http" || selectedId !== id) return
+	currentDetailTags = data.tags || []; renderDetail(data)
 	const dResp = await fetch(`/api/requests/${enc(id)}/diagnose`)
-	if (dResp.status === 200) renderDiagnosis(await dResp.json())
+	if (currentView !== "http" || selectedId !== id) return
+	if (dResp.status === 200) {
+		const diag = await dResp.json()
+		if (currentView !== "http" || selectedId !== id) return
+		renderDiagnosis(diag)
+	}
 }
 async function loadWsDetail(connId) {
 	const resp = await fetch(`/api/ws/connections/${enc(connId)}`); if (!resp.ok) return
-	renderWsDetail(connId, await resp.json())
+	const data = await resp.json()
+	if (currentView !== "ws" || selectedWsId !== connId) return
+	renderWsDetail(connId, data)
 }
 async function copyCurl(id) { const r = await fetch(`/api/requests/${enc(id)}/curl`); if (r.ok) { await navigator.clipboard.writeText(await r.text()); toast("cURL copied") } }
 async function copyFixture(id) { const r = await fetch(`/api/requests/${enc(id)}/fixture`); if (r.ok) { await navigator.clipboard.writeText(await r.text()); toast("Test fixture copied") } }
@@ -800,9 +853,28 @@ window.addEventListener("lpm-inspector-unauthorized", () => {
 	showAccessNotice()
 })
 
+function selectDeepLinkedRequest(id) {
+	if (!window.lpmInspectorHasToken || typeof id !== "string" || !id) return
+	diffSelectMode = false; diffFirstId = null
+	if (currentView !== "http") {
+		currentView = "http"
+		$$(".sidebar-nav-item").forEach(el => el.classList.toggle("active", el.dataset.view === "http"))
+	}
+	selectRequest(id)
+}
+
+window.addEventListener("lpm-inspector-select-request", e => {
+	if (e && typeof e.detail === "string" && e.detail) selectDeepLinkedRequest(e.detail)
+})
+
 async function startInspector() {
 	if (!(await loadStatus())) return
-	loadAll(); loadSessions(); connectSSE()
+	const listed = loadAll(); loadSessions(); connectSSE()
+	await listed
+	if (!initialRequestConsumed && window.lpmInspectorInitialRequest) {
+		initialRequestConsumed = true
+		selectDeepLinkedRequest(window.lpmInspectorInitialRequest)
+	}
 }
 
 // ── Init ───────────────────────────────────────────────
