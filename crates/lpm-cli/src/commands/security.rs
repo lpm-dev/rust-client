@@ -28,6 +28,7 @@ pub(crate) enum SecurityScopeSelector {
     TrustPolicyDisable,
     ExoticSubdepsDisable,
     FloorEdit,
+    PackageManagerDowngrade,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -61,6 +62,7 @@ impl SecurityScopeSelector {
             Self::TrustPolicyDisable => ApprovalScope::TrustPolicyDisable.as_str(),
             Self::ExoticSubdepsDisable => ApprovalScope::ExoticSubdepsDisable.as_str(),
             Self::FloorEdit => ApprovalScope::FloorEdit.as_str(),
+            Self::PackageManagerDowngrade => ApprovalScope::PackageManagerDowngrade.as_str(),
         }
     }
 
@@ -91,6 +93,7 @@ impl SecurityScopeSelector {
             Self::TrustPolicyDisable => vec![ApprovalScope::TrustPolicyDisable],
             Self::ExoticSubdepsDisable => vec![ApprovalScope::ExoticSubdepsDisable],
             Self::FloorEdit => vec![ApprovalScope::FloorEdit],
+            Self::PackageManagerDowngrade => vec![ApprovalScope::PackageManagerDowngrade],
         }
     }
 }

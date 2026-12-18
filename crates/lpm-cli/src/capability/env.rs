@@ -30,6 +30,8 @@ const RUNTIME_ENV: &[&str] = &[
     "XCRUN_DB",
     "LPM_PERSONAL_OVERRIDES_MARKER",
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
+    "LPM_PM_SWITCHED",
+    "LPM_PM_ON_FAIL",
 ];
 
 pub(crate) fn reserved_env_name(name: &str) -> bool {
@@ -38,4 +40,18 @@ pub(crate) fn reserved_env_name(name: &str) -> bool {
         || upper.starts_with("DYLD_")
         || upper.starts_with("GIT_CONFIG_")
         || RUNTIME_ENV.contains(&upper.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_manager_switch_and_policy_vars_are_reserved_from_sandbox_pass_env() {
+        assert!(reserved_env_name("LPM_PM_ON_FAIL"));
+        assert!(reserved_env_name("lpm_pm_on_fail"));
+        assert!(reserved_env_name("LPM_PM_SWITCHED"));
+        assert!(reserved_env_name("lpm_pm_switched"));
+        assert!(reserved_env_name("LPM_INTERNAL_NESTED_PM_TRANSLATED"));
+    }
 }

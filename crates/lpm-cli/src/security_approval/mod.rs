@@ -38,8 +38,11 @@ mod windows_hello_bindings;
 pub(crate) use approval::ensure_runtime_npm_firewall_config_authorized;
 pub(crate) use approval::ensure_runtime_npm_firewall_config_authorized_with_effective;
 pub(crate) use approval::record_project_trust_candidate_authorized_from_managed_flow;
+#[cfg(test)]
+pub(crate) use approval::{MIN_AUTO_SWITCH_LPM_VERSION, authorize_package_manager_auto_switch};
 pub use approval::{
-    PersistentSecuritySetting, approval_required_error, authorize_persistent_block_exotic_subdeps,
+    PersistentSecuritySetting, approval_required_error,
+    authorize_package_manager_auto_switch_with_audit, authorize_persistent_block_exotic_subdeps,
     authorize_persistent_install_time_source_analysis, authorize_persistent_npm_firewall_mode,
     authorize_persistent_npm_firewall_policies, authorize_persistent_release_age,
     authorize_persistent_release_age_exclusion, authorize_persistent_release_age_policy,

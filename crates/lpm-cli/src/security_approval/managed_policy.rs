@@ -1,6 +1,8 @@
 use super::prelude::*;
 use super::types::ManagedProtectionAction;
 
+pub(super) const MIN_LPM_VERSION_POLICY_KEY: &str = "min-lpm-version";
+
 #[cfg(any(debug_assertions, test))]
 fn managed_policy_path_override() -> Option<PathBuf> {
     std::env::var(SECURITY_POLICY_PATH_ENV)
@@ -531,6 +533,7 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
         || table.contains_key(crate::trust_policy_config::TRUST_POLICY_KEY)
         || table.contains_key(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
         || table.contains_key(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+        || table.contains_key(MIN_LPM_VERSION_POLICY_KEY)
         || table.contains_key("script-policy")
         || table.contains_key("minimum-release-age-secs")
         || table.contains_key(crate::release_age_config::GLOBAL_POLICY_KEY)
@@ -1604,6 +1607,34 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             })
         })
         .transpose()?;
+    let min_lpm_version = table
+        .get(MIN_LPM_VERSION_POLICY_KEY)
+        .map(|value| {
+            let raw = value.as_str().ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!("must set `{MIN_LPM_VERSION_POLICY_KEY}` to a stable semver string"),
+                )
+            })?;
+            let parsed = lpm_semver::Version::parse(raw.trim()).map_err(|_| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "has invalid `{MIN_LPM_VERSION_POLICY_KEY}` value `{raw}`: expected exact stable semver (e.g. `0.90.0`)"
+                    ),
+                )
+            })?;
+            if !parsed.pre_str().is_empty() || !parsed.build_str().is_empty() {
+                return Err(managed_policy_error(
+                    &path,
+                    format!(
+                        "has invalid `{MIN_LPM_VERSION_POLICY_KEY}` value `{raw}`: prerelease or build metadata is not allowed"
+                    ),
+                ));
+            }
+            Ok(parsed)
+        })
+        .transpose()?;
 
     let mut enforced_controls = Vec::new();
     if script_policy.is_some() {
@@ -1653,6 +1684,9 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
     if block_exotic_subdeps.is_some() {
         enforced_controls.push(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string());
     }
+    if min_lpm_version.is_some() {
+        enforced_controls.push(MIN_LPM_VERSION_POLICY_KEY.to_string());
+    }
 
     Ok(Some(ManagedPolicy {
         status: ManagedPolicyStatus {
@@ -1676,6 +1710,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         trust_policy,
         trust_policy_ignore_after_secs,
         block_exotic_subdeps,
+        min_lpm_version,
     }))
 }
 

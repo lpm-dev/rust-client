@@ -51,6 +51,7 @@ mod outbound_http;
 mod output;
 pub mod overrides_state;
 mod package_manager_policy;
+mod package_manager_switch;
 pub mod patch_engine;
 mod patch_fs;
 pub mod patch_state;

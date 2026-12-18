@@ -44,7 +44,9 @@ use self::sandbox_helper::{
     refresh_stale_sandbox_helper, sandbox_helper_named_elsewhere, stage_sandbox_helper,
 };
 #[cfg(windows)]
-pub(crate) use self::windows_trust::administrators_only_path;
+pub(crate) use self::windows_trust::{
+    administrators_only_path, path_entry_is_private_to_current_user,
+};
 
 /// User-facing self-update reuses the banner cache file but with a much
 /// shorter success TTL: a second `lpm self-update` within 10 minutes
@@ -3581,7 +3583,6 @@ impl StagingFailure {
         }
     }
 
-    #[cfg(test)]
     fn into_error(self) -> LpmError {
         match self {
             Self::ReleaseVerification(error) | Self::Local(error) => error,
@@ -3594,6 +3595,15 @@ async fn verify_and_stage_for_standalone(
     staging_anchor: &std::path::Path,
     human_output: bool,
 ) -> Result<StandaloneAssets, StagingFailure> {
+    verify_and_stage_for_standalone_inner(version, staging_anchor, None, human_output).await
+}
+
+async fn verify_and_stage_for_standalone_inner(
+    version: &str,
+    staging_anchor: &std::path::Path,
+    expected_manifest_sha256: Option<&str>,
+    human_output: bool,
+) -> Result<StandaloneAssets, StagingFailure> {
     let (platform, ext) = detect_platform()?;
     let binary_name = standalone_asset_name_for(std::env::consts::OS, platform, ext);
     let asset_url = github_release_download_url(version, &binary_name);
@@ -3602,6 +3612,16 @@ async fn verify_and_stage_for_standalone(
     let release = fetch_verified_release_manifest(&client, version, human_output)
         .await
         .map_err(StagingFailure::ReleaseVerification)?;
+    if let Some(expected) = expected_manifest_sha256
+        && !release.manifest_sha256.eq_ignore_ascii_case(expected)
+    {
+        return Err(StagingFailure::ReleaseVerification(LpmError::SelfUpdate(
+            format!(
+                "SHA256SUMS.txt digest for lpm@{version} ({}) does not match declared +sha256.{expected}",
+                release.manifest_sha256
+            ),
+        )));
+    }
     if !release.entries.contains_key(&binary_name) {
         return Err(StagingFailure::ReleaseVerification(LpmError::SelfUpdate(
             format!(
@@ -3651,6 +3671,148 @@ async fn verify_and_stage_for_standalone(
         staged_helper,
         audit,
     })
+}
+
+/// Verified release binary (and platform sidecars) staged inside a private
+/// version directory before atomic publication into `~/.lpm/versions/<ver>/`.
+#[derive(Debug)]
+pub(crate) struct StagedVersionInstall {
+    pub(crate) executable_path: PathBuf,
+    pub(crate) manifest_sha256: String,
+    pub(crate) asset_sha256: String,
+    pub(crate) signed_at: String,
+    #[cfg(target_os = "macos")]
+    pub(crate) cdhash: String,
+    #[cfg(windows)]
+    pub(crate) helper_path: Option<PathBuf>,
+    #[cfg(windows)]
+    pub(crate) helper_sha256: Option<String>,
+}
+
+/// Downloads and cryptographically verifies `version` into a freshly created
+/// private `staging_dir` using the exact same Sigstore, `SHA256SUMS.txt`,
+/// macOS `.app` bundle/codesign/notarization, Windows sandbox-helper, and
+/// `VersionProbe` chain as `lpm self-update`.
+///
+/// If `expected_manifest_sha256` is provided (from a `+sha256.<hex>` suffix in
+/// `packageManager`), verifies that `SHA256SUMS.txt` matches it in addition to
+/// Sigstore verification.
+pub(crate) async fn stage_verified_version_into(
+    version: &str,
+    staging_dir: &Path,
+    expected_manifest_sha256: Option<&str>,
+    human_output: bool,
+) -> Result<StagedVersionInstall, LpmError> {
+    #[cfg(target_os = "macos")]
+    let staging_anchor = staging_dir.join(".lpm-release-asset.zip");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let staging_anchor = staging_dir.join("lpm");
+    #[cfg(windows)]
+    let staging_anchor = staging_dir.join("lpm.exe");
+
+    let assets = verify_and_stage_for_standalone_inner(
+        version,
+        &staging_anchor,
+        expected_manifest_sha256,
+        human_output,
+    )
+    .await
+    .map_err(StagingFailure::into_error)?;
+
+    let manifest_sha256 = assets.audit.manifest_sha256.clone();
+    let asset_sha256 = assets.audit.asset_sha256.clone();
+    let signed_at = assets.audit.signed_at.to_rfc3339();
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let staged_bundle =
+            check_staged_asset(&assets.staged_binary, ReleaseChannel::Stable, || {
+                stage_macos_bundle(assets.staged_binary.temporary.path(), staging_dir)
+            })?;
+        probe_staged_macos_bundle(&staged_bundle, version, ReleaseChannel::Stable)?;
+        let final_app = staging_dir.join(MACOS_APP_NAME);
+        std::fs::rename(&staged_bundle.app_bundle, &final_app)?;
+        let executable_path = final_app.join(MACOS_INTERNAL_EXECUTABLE);
+        std::fs::set_permissions(&executable_path, std::fs::Permissions::from_mode(0o555))?;
+        let installed_fingerprint = validate_macos_app_bundle(&final_app)?;
+        staged_bundle
+            .fingerprint
+            .confirm_same_bundle(&installed_fingerprint)?;
+        Ok(StagedVersionInstall {
+            executable_path,
+            manifest_sha256,
+            asset_sha256,
+            signed_at,
+            cdhash: installed_fingerprint.cdhash,
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        check_staged_asset(&assets.staged_binary, ReleaseChannel::Stable, || {
+            VersionProbe::verify_staged_version(&assets.staged_binary.temporary, version)
+        })?;
+        ensure_staged_file_unchanged(
+            &assets.staged_binary.temporary,
+            &assets.staged_binary.sha256,
+        )?;
+        std::fs::set_permissions(
+            assets.staged_binary.temporary.path(),
+            std::fs::Permissions::from_mode(0o555),
+        )?;
+        let executable_path = staging_dir.join("lpm");
+        assets
+            .staged_binary
+            .temporary
+            .persist(&executable_path)
+            .map_err(|error| LpmError::Io(error.error))?;
+        Ok(StagedVersionInstall {
+            executable_path,
+            manifest_sha256,
+            asset_sha256,
+            signed_at,
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        check_staged_asset(&assets.staged_binary, ReleaseChannel::Stable, || {
+            VersionProbe::verify_staged_version(&assets.staged_binary.temporary, version)
+        })?;
+        ensure_staged_file_unchanged(
+            &assets.staged_binary.temporary,
+            &assets.staged_binary.sha256,
+        )?;
+        let executable_path = staging_dir.join("lpm.exe");
+        assets
+            .staged_binary
+            .temporary
+            .persist(&executable_path)
+            .map_err(|error| LpmError::Io(error.error))?;
+
+        let (helper_path, helper_sha256) = match assets.staged_helper {
+            Some(staged_helper) => {
+                let (path, sha) = staged_helper.persist_into_staged_dir()?;
+                (Some(path), Some(sha))
+            }
+            None => (None, None),
+        };
+        let mut perms = std::fs::metadata(&executable_path)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&executable_path, perms)?;
+        Ok(StagedVersionInstall {
+            executable_path,
+            manifest_sha256,
+            asset_sha256,
+            signed_at,
+            helper_path,
+            helper_sha256,
+        })
+    }
 }
 
 #[cfg(test)]

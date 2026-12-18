@@ -5,6 +5,7 @@ use lpm_common::{LpmError, LpmRoot};
 use lpm_workspace::{DevEngineEntry, DevEngineOnFail, parse_dev_engines_package_manager};
 
 use crate::commands::config::GlobalConfig;
+use crate::package_manager_switch::{PackageManagerSwitchRequest, parse_expected_manifest_sha256};
 
 pub const PM_ON_FAIL_KEY: &str = "pm-on-fail";
 pub const PM_ON_FAIL_ENV: &str = "LPM_PM_ON_FAIL";
@@ -18,6 +19,7 @@ pub enum PmOnFailMode {
     Ignore,
     Warn,
     Error,
+    Download,
 }
 
 impl PmOnFailMode {
@@ -26,6 +28,7 @@ impl PmOnFailMode {
             Self::Ignore => "ignore",
             Self::Warn => "warn",
             Self::Error => "error",
+            Self::Download => "download",
         }
     }
 
@@ -34,6 +37,7 @@ impl PmOnFailMode {
             "ignore" => Some(Self::Ignore),
             "warn" => Some(Self::Warn),
             "error" => Some(Self::Error),
+            "download" => Some(Self::Download),
             _ => None,
         }
     }
@@ -65,6 +69,7 @@ pub enum PackageManagerCheckOutcome {
     Ok,
     Warn(String),
     Error(LpmError),
+    Switch(PackageManagerSwitchRequest),
 }
 
 /// Fast-lane pre-screen avoiding JSON parsing and config I/O when `package.json`
@@ -97,7 +102,7 @@ pub fn read_pm_on_fail_env() -> Result<Option<PmOnFailMode>, LpmError> {
         Err(std::env::VarError::NotPresent) => return Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err(LpmError::Config(format!(
-                "invalid `{PM_ON_FAIL_ENV}`: must be valid UTF-8 (`ignore`, `warn`, or `error`)"
+                "invalid `{PM_ON_FAIL_ENV}`: must be valid UTF-8 (`ignore`, `warn`, `error`, or `download`)"
             )));
         }
     };
@@ -107,33 +112,56 @@ pub fn read_pm_on_fail_env() -> Result<Option<PmOnFailMode>, LpmError> {
     }
     PmOnFailMode::parse_str(trimmed).map(Some).ok_or_else(|| {
         LpmError::Config(format!(
-            "invalid `{PM_ON_FAIL_ENV}` value `{trimmed}`: expected `ignore`, `warn`, or `error`"
+            "invalid `{PM_ON_FAIL_ENV}` value `{trimmed}`: expected `ignore`, `warn`, `error`, or `download`"
         ))
     })
 }
 
-pub fn read_pm_on_fail_from_table(
+pub fn read_pm_on_fail_from_table_scoped(
     table: &toml::map::Map<String, toml::Value>,
     path: &Path,
+    allow_download: bool,
 ) -> Result<Option<PmOnFailMode>, LpmError> {
     let Some(value) = table.get(PM_ON_FAIL_KEY) else {
         return Ok(None);
     };
-    match value {
-        toml::Value::String(s) => PmOnFailMode::parse_str(s).map(Some).ok_or_else(|| {
+    let parsed = match value {
+        toml::Value::String(s) => PmOnFailMode::parse_str(s).ok_or_else(|| {
+            let allowed = if allow_download {
+                "`ignore`, `warn`, `error`, or `download`"
+            } else {
+                "`ignore`, `warn`, or `error`"
+            };
             LpmError::Config(format!(
-                "{}: `{PM_ON_FAIL_KEY}` must be `ignore`, `warn`, or `error`, got `{s}`",
+                "{}: `{PM_ON_FAIL_KEY}` must be {allowed}, got `{s}`",
                 path.display()
             ))
-        }),
-        other => Err(LpmError::Config(format!(
-            "{}: `{PM_ON_FAIL_KEY}` must be a string (`ignore`, `warn`, or `error`), got {other}",
+        })?,
+        other => {
+            let allowed = if allow_download {
+                "`ignore`, `warn`, `error`, or `download`"
+            } else {
+                "`ignore`, `warn`, or `error`"
+            };
+            return Err(LpmError::Config(format!(
+                "{}: `{PM_ON_FAIL_KEY}` must be a string ({allowed}), got {other}",
+                path.display()
+            )));
+        }
+    };
+    if parsed == PmOnFailMode::Download && !allow_download {
+        return Err(LpmError::Config(format!(
+            "{}: `{PM_ON_FAIL_KEY} = \"download\"` is a machine-global opt-in and cannot be enabled from a repository lpm.toml; set it in ~/.lpm/config.toml (`lpm config set pm-on-fail download`) or `{PM_ON_FAIL_ENV}=download`",
             path.display()
-        ))),
+        )));
     }
+    Ok(Some(parsed))
 }
 
-fn read_pm_on_fail_from_toml(path: &Path) -> Result<Option<PmOnFailMode>, LpmError> {
+fn read_pm_on_fail_from_toml(
+    path: &Path,
+    allow_download: bool,
+) -> Result<Option<PmOnFailMode>, LpmError> {
     let Some(raw) = read_regular_text_optional(path)? else {
         return Ok(None);
     };
@@ -145,7 +173,7 @@ fn read_pm_on_fail_from_toml(path: &Path) -> Result<Option<PmOnFailMode>, LpmErr
             path.display()
         )));
     };
-    read_pm_on_fail_from_table(&table, path)
+    read_pm_on_fail_from_table_scoped(&table, path, allow_download)
 }
 
 fn read_pm_on_fail_from_global(
@@ -153,10 +181,10 @@ fn read_pm_on_fail_from_global(
 ) -> Result<Option<PmOnFailMode>, LpmError> {
     let global_path = LpmRoot::from_env()?.root().join("config.toml");
     if let Some(cfg) = global {
-        return read_pm_on_fail_from_table(cfg.table(), &global_path);
+        return read_pm_on_fail_from_table_scoped(cfg.table(), &global_path, true);
     }
     let cfg = GlobalConfig::load_checked()?;
-    read_pm_on_fail_from_table(cfg.table(), &global_path)
+    read_pm_on_fail_from_table_scoped(cfg.table(), &global_path, true)
 }
 
 /// Resolve the effective `pm-on-fail` policy using precedence:
@@ -177,7 +205,7 @@ pub fn resolve_configured_pm_on_fail(
             explicit: true,
         });
     }
-    if let Some(project_val) = read_pm_on_fail_from_toml(&project_dir.join("lpm.toml"))? {
+    if let Some(project_val) = read_pm_on_fail_from_toml(&project_dir.join("lpm.toml"), false)? {
         return Ok(ConfiguredPmOnFail {
             mode: project_val,
             explicit: true,
@@ -185,7 +213,7 @@ pub fn resolve_configured_pm_on_fail(
     }
     if let Some(ws_root) = workspace_root
         && !lpm_workspace::is_same_directory(ws_root, project_dir)
-        && let Some(ws_val) = read_pm_on_fail_from_toml(&ws_root.join("lpm.toml"))?
+        && let Some(ws_val) = read_pm_on_fail_from_toml(&ws_root.join("lpm.toml"), false)?
     {
         return Ok(ConfiguredPmOnFail {
             mode: ws_val,
@@ -341,6 +369,12 @@ fn effective_dev_engines_mode(
                     PmOnFailMode::Error
                 }
             },
+            PmOnFailMode::Download => match manifest_on_fail {
+                DevEngineOnFail::Ignore => PmOnFailMode::Ignore,
+                DevEngineOnFail::Warn | DevEngineOnFail::Error | DevEngineOnFail::Download => {
+                    PmOnFailMode::Download
+                }
+            },
         }
     } else {
         match manifest_on_fail {
@@ -359,7 +393,7 @@ fn apply_pm_on_fail(
     match mode {
         PmOnFailMode::Ignore => PackageManagerCheckOutcome::Ok,
         PmOnFailMode::Warn => PackageManagerCheckOutcome::Warn(message),
-        PmOnFailMode::Error => {
+        PmOnFailMode::Error | PmOnFailMode::Download => {
             let err = if is_config_error {
                 LpmError::Config(message)
             } else {
@@ -375,6 +409,7 @@ enum ManifestPmDeclaration {
     DevEngines {
         entries: Vec<DevEngineEntry>,
         invalid_fields: Vec<String>,
+        companion_package_manager: Option<String>,
     },
     PackageManager(Result<String, String>),
 }
@@ -412,10 +447,15 @@ fn extract_manifest_header(raw: &str) -> ParsedManifestHeader {
 
     let (dev_entries, dev_invalid) = parse_dev_engines_package_manager(map.get("devEngines"));
     if !dev_invalid.is_empty() || !dev_entries.is_empty() {
+        let companion_package_manager = map
+            .get("packageManager")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         return ParsedManifestHeader {
             declaration: ManifestPmDeclaration::DevEngines {
                 entries: dev_entries,
                 invalid_fields: dev_invalid,
+                companion_package_manager,
             },
             has_local_workspaces,
         };
@@ -442,11 +482,13 @@ enum DeclarationResolution {
     DevEnginesMismatch {
         entries: Vec<DevEngineEntry>,
         manifest_on_fail: DevEngineOnFail,
+        companion_package_manager: Option<String>,
     },
     PackageManagerInvalid(String),
     PackageManagerLpmMismatch {
         raw: String,
         expected: lpm_semver::Version,
+        integrity_suffix: Option<String>,
     },
     PackageManagerForeign {
         raw: String,
@@ -466,6 +508,7 @@ fn classify_declaration(
         ManifestPmDeclaration::DevEngines {
             entries,
             invalid_fields,
+            companion_package_manager,
         } => {
             let manifest_on_fail = entries
                 .last()
@@ -508,6 +551,7 @@ fn classify_declaration(
             DeclarationResolution::DevEnginesMismatch {
                 entries,
                 manifest_on_fail,
+                companion_package_manager,
             }
         }
         ManifestPmDeclaration::PackageManager(Err(reason)) => {
@@ -518,7 +562,10 @@ fn classify_declaration(
             Ok(parsed) => {
                 if parsed.name.eq_ignore_ascii_case("lpm") {
                     match parsed.target {
-                        ParsedPackageManagerTarget::Version { version, .. } => {
+                        ParsedPackageManagerTarget::Version {
+                            version,
+                            integrity_suffix,
+                        } => {
                             if exact_lpm_version_matches(&version, current_version, compat_version)
                             {
                                 DeclarationResolution::Satisfied
@@ -526,6 +573,7 @@ fn classify_declaration(
                                 DeclarationResolution::PackageManagerLpmMismatch {
                                     raw,
                                     expected: version,
+                                    integrity_suffix,
                                 }
                             }
                         }
@@ -546,13 +594,88 @@ fn classify_declaration(
     }
 }
 
+fn is_exact_stable_semver(version: &lpm_semver::Version) -> bool {
+    version.pre_str().is_empty() && version.build_str().is_empty()
+}
+
+/// Extracts an unambiguous exact stable `lpm@x.y.z` target from a
+/// `devEngines.packageManager` entry list, if present.
+fn exact_stable_lpm_pin_from_dev_engines(
+    entries: &[DevEngineEntry],
+) -> Option<lpm_semver::Version> {
+    let mut exact_pins = Vec::new();
+    for entry in entries {
+        if !entry.name.eq_ignore_ascii_case("lpm") {
+            continue;
+        }
+        let raw = entry.version.as_deref()?;
+        let trimmed = raw.trim();
+        let Ok(ver) = lpm_semver::Version::parse(trimmed) else {
+            return None;
+        };
+        if !is_exact_stable_semver(&ver) {
+            return None;
+        }
+        exact_pins.push(ver);
+    }
+    if exact_pins.len() == 1 {
+        exact_pins.into_iter().next()
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EvalContext<'a> {
+    manifest_path: &'a Path,
+    configured: ConfiguredPmOnFail,
+    current_version: &'a str,
+    compat_version: &'a str,
+    offline: bool,
+    json_output: bool,
+    already_switched: Option<&'a str>,
+}
+
+fn build_switch_outcome(
+    target_version: lpm_semver::Version,
+    integrity_suffix: Option<&str>,
+    ctx: EvalContext<'_>,
+) -> PackageManagerCheckOutcome {
+    if let Some(switched) = ctx.already_switched {
+        return PackageManagerCheckOutcome::Error(LpmError::PackageJson(format!(
+            "refusing recursive packageManager auto-switch for {}: already switched via {}={switched}, currently running lpm {}, but manifest requires lpm@{target_version}",
+            ctx.manifest_path.display(),
+            lpm_common::child_env::LPM_PM_SWITCHED_ENV,
+            ctx.current_version
+        )));
+    }
+    if !is_exact_stable_semver(&target_version) {
+        return PackageManagerCheckOutcome::Error(LpmError::PackageJson(format!(
+            "cannot auto-switch to lpm@{target_version} declared in {}: auto-switching only supports exact stable releases (MAJOR.MINOR.PATCH)",
+            ctx.manifest_path.display()
+        )));
+    }
+    let expected_manifest_sha256 = match parse_expected_manifest_sha256(integrity_suffix) {
+        Ok(value) => value,
+        Err(error) => return PackageManagerCheckOutcome::Error(error),
+    };
+    PackageManagerCheckOutcome::Switch(PackageManagerSwitchRequest {
+        target_version,
+        expected_manifest_sha256,
+        manifest_path: ctx.manifest_path.to_path_buf(),
+        offline: ctx.offline,
+        json_output: ctx.json_output,
+    })
+}
+
 fn evaluate_classification(
     classification: DeclarationResolution,
-    manifest_path: &Path,
-    configured: ConfiguredPmOnFail,
-    current_version: &str,
-    compat_version: &str,
+    ctx: EvalContext<'_>,
 ) -> PackageManagerCheckOutcome {
+    let manifest_path = ctx.manifest_path;
+    let configured = ctx.configured;
+    let current_version = ctx.current_version;
+    let compat_version = ctx.compat_version;
     if configured.mode == PmOnFailMode::Ignore {
         return PackageManagerCheckOutcome::Ok;
     }
@@ -578,11 +701,78 @@ fn evaluate_classification(
         DeclarationResolution::DevEnginesMismatch {
             entries,
             manifest_on_fail,
+            companion_package_manager,
         } => {
             let mode = effective_dev_engines_mode(manifest_on_fail, configured);
             if mode == PmOnFailMode::Ignore {
                 return PackageManagerCheckOutcome::Ok;
             }
+            if mode == PmOnFailMode::Download
+                && let Some(target_version) = exact_stable_lpm_pin_from_dev_engines(&entries)
+            {
+                // Preserve any top-level `packageManager` integrity suffix when it
+                // pins the same exact `lpm@x.y.z` release, and fail closed if a
+                // companion `lpm@...` entry is malformed or pins a conflicting
+                // integrity hash so declared SHA-256 constraints are never dropped.
+                let companion_suffix = if let Some(raw_companion) =
+                    companion_package_manager.as_deref()
+                {
+                    match parse_package_manager_spec(raw_companion) {
+                        Ok(parsed) if parsed.name.eq_ignore_ascii_case("lpm") => {
+                            match parsed.target {
+                                ParsedPackageManagerTarget::Version {
+                                    version,
+                                    integrity_suffix,
+                                } if version == target_version => integrity_suffix,
+                                ParsedPackageManagerTarget::Version {
+                                    version,
+                                    integrity_suffix: Some(_),
+                                } => {
+                                    return PackageManagerCheckOutcome::Error(
+                                        LpmError::PackageJson(format!(
+                                            "conflicting integrity pin in {}: devEngines.packageManager targets lpm@{target_version}, while packageManager declares \"{raw_companion}\" (lpm@{version}) with an integrity hash",
+                                            manifest_path.display()
+                                        )),
+                                    );
+                                }
+                                _ => None,
+                            }
+                        }
+                        Ok(_) => None,
+                        Err(reason) => {
+                            let trimmed = raw_companion.trim();
+                            let names_lpm = trimmed
+                                .split_once('@')
+                                .map_or(trimmed, |(name, _)| name.trim())
+                                .eq_ignore_ascii_case("lpm")
+                                || trimmed.split_once('+').is_some_and(|(name, _)| {
+                                    name.trim().eq_ignore_ascii_case("lpm")
+                                });
+                            if names_lpm {
+                                return PackageManagerCheckOutcome::Error(LpmError::PackageJson(
+                                    format!(
+                                        "invalid companion packageManager in {}: {reason}",
+                                        manifest_path.display()
+                                    ),
+                                ));
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                return build_switch_outcome(target_version, companion_suffix.as_deref(), ctx);
+            }
+            let effective_fallback_mode = if mode == PmOnFailMode::Download {
+                if manifest_on_fail == DevEngineOnFail::Error {
+                    PmOnFailMode::Error
+                } else {
+                    PmOnFailMode::Warn
+                }
+            } else {
+                mode
+            };
             let expected = format_dev_engine_entries(&entries);
             let hint = if has_only_known_foreign_pms(&entries) {
                 format!("Run `lpm migrate` to migrate this project to LPM, or {SILENCE_HINT}.")
@@ -616,8 +806,10 @@ fn evaluate_classification(
             } else {
                 format!("You can {SILENCE_HINT}.")
             };
-            let download_note = if manifest_on_fail == DevEngineOnFail::Download
-                && mode == PmOnFailMode::Warn
+            let download_note = if mode == PmOnFailMode::Download {
+                " (auto-switching requires an exact stable `lpm@x.y.z` pin)"
+            } else if manifest_on_fail == DevEngineOnFail::Download
+                && effective_fallback_mode == PmOnFailMode::Warn
             {
                 " (devEngines.packageManager onFail=\"download\" is not enabled automatically; treating as warning)"
             } else {
@@ -627,7 +819,7 @@ fn evaluate_classification(
                 "{} requires devEngines.packageManager {expected}, but you are running lpm {current_version}{download_note}. {hint}",
                 manifest_path.display()
             );
-            apply_pm_on_fail(mode, message, false)
+            apply_pm_on_fail(effective_fallback_mode, message, false)
         }
         DeclarationResolution::PackageManagerInvalid(reason) => apply_pm_on_fail(
             configured.mode,
@@ -637,7 +829,14 @@ fn evaluate_classification(
             ),
             true,
         ),
-        DeclarationResolution::PackageManagerLpmMismatch { raw, expected } => {
+        DeclarationResolution::PackageManagerLpmMismatch {
+            raw,
+            expected,
+            integrity_suffix,
+        } => {
+            if configured.mode == PmOnFailMode::Download {
+                return build_switch_outcome(expected, integrity_suffix.as_deref(), ctx);
+            }
             let running_newer =
                 lpm_semver::Version::parse(current_version).is_ok_and(|current| current > expected);
             let hint = if running_newer {
@@ -668,7 +867,12 @@ fn evaluate_classification(
                 "{} declares packageManager \"{raw}\", but you are running lpm {current_version}. {hint}",
                 manifest_path.display()
             );
-            apply_pm_on_fail(configured.mode, message, false)
+            let effective_mode = if configured.mode == PmOnFailMode::Download {
+                PmOnFailMode::Warn
+            } else {
+                configured.mode
+            };
+            apply_pm_on_fail(effective_mode, message, false)
         }
     }
 }
@@ -680,9 +884,12 @@ fn canonical_manifest_marker(manifest_path: &Path) -> String {
         .into_owned()
 }
 
-fn emit_outcome(outcome: PackageManagerCheckOutcome, manifest_path: &Path) -> Result<(), LpmError> {
+fn emit_outcome(
+    outcome: PackageManagerCheckOutcome,
+    manifest_path: &Path,
+) -> Result<Option<PackageManagerSwitchRequest>, LpmError> {
     match outcome {
-        PackageManagerCheckOutcome::Ok => Ok(()),
+        PackageManagerCheckOutcome::Ok => Ok(None),
         PackageManagerCheckOutcome::Warn(message) => {
             let marker = canonical_manifest_marker(manifest_path);
             let already_warned = std::env::var(lpm_runner::script::LPM_PM_POLICY_WARNED_ENV)
@@ -692,9 +899,10 @@ fn emit_outcome(outcome: PackageManagerCheckOutcome, manifest_path: &Path) -> Re
             if !already_warned {
                 crate::output::warn(&message);
             }
-            Ok(())
+            Ok(None)
         }
         PackageManagerCheckOutcome::Error(error) => Err(error),
+        PackageManagerCheckOutcome::Switch(request) => Ok(Some(request)),
     }
 }
 
@@ -743,19 +951,24 @@ fn dir_is_local_workspace_root(dir: &Path, has_local_workspaces: bool) -> bool {
 ///
 /// Zero extra disk reads and zero config I/O when `package.json` declares neither
 /// `packageManager` nor `devEngines`, or when its declaration is already satisfied.
-pub fn enforce_on_install_fast_lane(cwd: &Path, pkg_content: Option<&str>) -> Result<(), LpmError> {
+pub fn enforce_on_install_fast_lane(
+    cwd: &Path,
+    pkg_content: Option<&str>,
+    offline: bool,
+    json_output: bool,
+) -> Result<Option<PackageManagerSwitchRequest>, LpmError> {
     if nested_pm_translation_active() {
         PM_POLICY_CHECKED_IN_PROCESS.store(true, Ordering::Relaxed);
-        return Ok(());
+        return Ok(None);
     }
     if let Some(env_mode) = read_pm_on_fail_env()?
         && env_mode == PmOnFailMode::Ignore
     {
         PM_POLICY_CHECKED_IN_PROCESS.store(true, Ordering::Relaxed);
-        return Ok(());
+        return Ok(None);
     }
     let Some(raw) = pkg_content else {
-        return Ok(());
+        return Ok(None);
     };
     let header = extract_manifest_header(raw);
     let cwd_is_local_ws_root = dir_is_local_workspace_root(cwd, header.has_local_workspaces);
@@ -764,14 +977,14 @@ pub fn enforce_on_install_fast_lane(cwd: &Path, pkg_content: Option<&str>) -> Re
         if cwd_is_local_ws_root {
             PM_POLICY_CHECKED_IN_PROCESS.store(true, Ordering::Relaxed);
         }
-        return Ok(());
+        return Ok(None);
     }
     PM_POLICY_CHECKED_IN_PROCESS.store(true, Ordering::Relaxed);
     let current_version = crate::build_version::version();
     let compat_version = crate::build_version::engine_compatibility_version();
     let classification = classify_declaration(header.declaration, current_version, compat_version);
     if matches!(classification, DeclarationResolution::Satisfied) {
-        return Ok(());
+        return Ok(None);
     }
     let workspace_root = if cwd_is_local_ws_root {
         Some(cwd.to_path_buf())
@@ -785,12 +998,19 @@ pub fn enforce_on_install_fast_lane(cwd: &Path, pkg_content: Option<&str>) -> Re
     };
     let configured = resolve_configured_pm_on_fail(cwd, workspace_root.as_deref(), None)?;
     let manifest_path = cwd.join("package.json");
+    let already_switched = std::env::var_os(lpm_common::child_env::LPM_PM_SWITCHED_ENV)
+        .map(|v| v.to_string_lossy().into_owned());
     let outcome = evaluate_classification(
         classification,
-        &manifest_path,
-        configured,
-        current_version,
-        compat_version,
+        EvalContext {
+            manifest_path: &manifest_path,
+            configured,
+            current_version,
+            compat_version,
+            offline,
+            json_output,
+            already_switched: already_switched.as_deref(),
+        },
     );
     emit_outcome(outcome, &manifest_path)
 }
@@ -799,17 +1019,21 @@ pub fn enforce_on_install_fast_lane(cwd: &Path, pkg_content: Option<&str>) -> Re
 /// for project-scoped commands. Checks the nearest project `package.json` first,
 /// then falls back to the owning workspace root manifest when the project
 /// manifest declares neither field.
-pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError> {
+pub fn enforce_for_invocation_dir(
+    invocation_dir: &Path,
+    offline: bool,
+    json_output: bool,
+) -> Result<Option<PackageManagerSwitchRequest>, LpmError> {
     if PM_POLICY_CHECKED_IN_PROCESS.swap(true, Ordering::Relaxed) {
-        return Ok(());
+        return Ok(None);
     }
     if nested_pm_translation_active() {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(env_mode) = read_pm_on_fail_env()?
         && env_mode == PmOnFailMode::Ignore
     {
-        return Ok(());
+        return Ok(None);
     }
     let home = dirs::home_dir();
     let config_root = lpm_workspace::find_project_config_root(invocation_dir, home.as_deref());
@@ -822,7 +1046,7 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
         }
         None => match lpm_workspace::find_package_root(invocation_dir, home.as_deref()) {
             Some(dir) => dir,
-            None => return Ok(()),
+            None => return Ok(None),
         },
     };
 
@@ -849,7 +1073,7 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
         let classification =
             classify_declaration(header.declaration, current_version, compat_version);
         if matches!(classification, DeclarationResolution::Satisfied) {
-            return Ok(());
+            return Ok(None);
         }
         let ws_root = if project_is_local_ws_root {
             Some(project_dir.clone())
@@ -861,41 +1085,48 @@ pub fn enforce_for_invocation_dir(invocation_dir: &Path) -> Result<(), LpmError>
         (classification, project_manifest, ws_root)
     } else {
         if project_is_local_ws_root {
-            return Ok(());
+            return Ok(None);
         }
         if !ancestor_may_be_workspace_root(&project_dir, home.as_deref()) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(ws_root) = crate::verify_deps::resolve_workspace_ownership(&project_dir, false).0
         else {
-            return Ok(());
+            return Ok(None);
         };
         if lpm_workspace::is_same_directory(&ws_root, &project_dir) {
-            return Ok(());
+            return Ok(None);
         }
         let ws_manifest = ws_root.join("package.json");
         let Some(ws_raw) = read_regular_text_optional(&ws_manifest)? else {
-            return Ok(());
+            return Ok(None);
         };
         let ws_header = extract_manifest_header(&ws_raw);
         if matches!(ws_header.declaration, ManifestPmDeclaration::None) {
-            return Ok(());
+            return Ok(None);
         }
         let classification =
             classify_declaration(ws_header.declaration, current_version, compat_version);
         if matches!(classification, DeclarationResolution::Satisfied) {
-            return Ok(());
+            return Ok(None);
         }
         (classification, ws_manifest, Some(ws_root))
     };
 
     let configured = resolve_configured_pm_on_fail(&project_dir, workspace_root.as_deref(), None)?;
+    let already_switched = std::env::var_os(lpm_common::child_env::LPM_PM_SWITCHED_ENV)
+        .map(|v| v.to_string_lossy().into_owned());
     let outcome = evaluate_classification(
         classification,
-        &active_manifest,
-        configured,
-        current_version,
-        compat_version,
+        EvalContext {
+            manifest_path: &active_manifest,
+            configured,
+            current_version,
+            compat_version,
+            offline,
+            json_output,
+            already_switched: already_switched.as_deref(),
+        },
     );
     emit_outcome(outcome, &active_manifest)
 }
@@ -914,10 +1145,15 @@ mod tests {
         let class = classify_declaration(header.declaration, current, compat);
         evaluate_classification(
             class,
-            Path::new("package.json"),
-            configured,
-            current,
-            compat,
+            EvalContext {
+                manifest_path: Path::new("package.json"),
+                configured,
+                current_version: current,
+                compat_version: compat,
+                offline: false,
+                json_output: false,
+                already_switched: None,
+            },
         )
     }
 
@@ -1249,5 +1485,170 @@ mod tests {
             }
             other => panic!("expected config error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pm_on_fail_download_is_rejected_in_repo_lpm_toml_and_allowed_in_global_config() {
+        let mut table = toml::map::Map::new();
+        table.insert(
+            PM_ON_FAIL_KEY.to_string(),
+            toml::Value::String("download".to_string()),
+        );
+        let repo_err =
+            read_pm_on_fail_from_table_scoped(&table, Path::new("lpm.toml"), false).unwrap_err();
+        assert!(
+            repo_err.to_string().contains("machine-global opt-in"),
+            "err={repo_err}"
+        );
+        assert_eq!(
+            read_pm_on_fail_from_table_scoped(&table, Path::new("config.toml"), true).unwrap(),
+            Some(PmOnFailMode::Download)
+        );
+    }
+
+    #[test]
+    fn pm_on_fail_download_switches_only_exact_stable_lpm_and_guards_recursion() {
+        let download_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Download,
+            explicit: true,
+        };
+        let eval_with = |raw: &str, switched: Option<&str>| {
+            let header = extract_manifest_header(raw);
+            let class = classify_declaration(header.declaration, "0.90.0", "0.90.0");
+            evaluate_classification(
+                class,
+                EvalContext {
+                    manifest_path: Path::new("package.json"),
+                    configured: download_cfg,
+                    current_version: "0.90.0",
+                    compat_version: "0.90.0",
+                    offline: false,
+                    json_output: false,
+                    already_switched: switched,
+                },
+            )
+        };
+
+        // Exact stable packageManager triggers Switch.
+        let sha256_hex = "a".repeat(64);
+        match eval_with(
+            &format!(r#"{{"packageManager":"lpm@0.91.0+sha256.{sha256_hex}"}}"#),
+            None,
+        ) {
+            PackageManagerCheckOutcome::Switch(req) => {
+                assert_eq!(req.target_version.to_string(), "0.91.0");
+                assert_eq!(
+                    req.expected_manifest_sha256.as_deref(),
+                    Some(sha256_hex.as_str())
+                );
+            }
+            other => panic!("expected Switch, got {other:?}"),
+        }
+
+        // Corepack +sha512 suffix is ignored while still triggering Switch.
+        match eval_with(
+            &format!(
+                r#"{{"packageManager":"lpm@0.91.0+sha512.{}"}}"#,
+                "b".repeat(128)
+            ),
+            None,
+        ) {
+            PackageManagerCheckOutcome::Switch(req) => {
+                assert_eq!(req.target_version.to_string(), "0.91.0");
+                assert_eq!(req.expected_manifest_sha256, None);
+            }
+            other => panic!("expected Switch, got {other:?}"),
+        }
+
+        // Prerelease packageManager fails closed instead of switching.
+        assert!(matches!(
+            eval_with(r#"{"packageManager":"lpm@0.91.0-nightly.1"}"#, None),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+
+        // Recursion guard refuses switching when LPM_PM_SWITCHED is already set.
+        assert!(matches!(
+            eval_with(r#"{"packageManager":"lpm@0.91.0"}"#, Some("0.91.0")),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+
+        // devEngines.packageManager with exact stable lpm triggers Switch and
+        // preserves any companion top-level packageManager `+sha256` constraint.
+        match eval_with(
+            &format!(
+                r#"{{"packageManager":"lpm@0.92.0+sha256.{sha256_hex}","devEngines":{{"packageManager":{{"name":"lpm","version":"0.92.0","onFail":"download"}}}}}}"#
+            ),
+            None,
+        ) {
+            PackageManagerCheckOutcome::Switch(req) => {
+                assert_eq!(req.target_version.to_string(), "0.92.0");
+                assert_eq!(
+                    req.expected_manifest_sha256.as_deref(),
+                    Some(sha256_hex.as_str())
+                );
+            }
+            other => panic!("expected Switch with companion sha256, got {other:?}"),
+        }
+
+        // Unsupported integrity suffix fails closed instead of silently dropping the pin.
+        assert!(matches!(
+            eval_with(r#"{"packageManager":"lpm@0.92.0+sha384.deadbeef"}"#, None),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+
+        // Malformed companion packageManager (`lpm@0.92.0+`, `lpm @0.92.0+sha256...`) or
+        // conflicting-version integrity hash fails closed alongside an exact devEngines pin;
+        // non-ASCII malformed foreign companions (`lpé`, `🔥`) never panic on UTF-8 boundaries.
+        assert!(matches!(
+            eval_with(
+                r#"{"packageManager":"lpm@0.92.0+","devEngines":{"packageManager":{"name":"lpm","version":"0.92.0","onFail":"download"}}}"#,
+                None
+            ),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+        assert!(matches!(
+            eval_with(
+                &format!(
+                    r#"{{"packageManager":"lpm @0.92.0+sha256.{sha256_hex}","devEngines":{{"packageManager":{{"name":"lpm","version":"0.92.0","onFail":"download"}}}}}}"#
+                ),
+                None
+            ),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+        for non_ascii_foreign in ["lpé", "🔥", "abé@1.0.0"] {
+            assert!(matches!(
+                eval_with(
+                    &format!(
+                        r#"{{"packageManager":"{non_ascii_foreign}","devEngines":{{"packageManager":{{"name":"lpm","version":"0.92.0","onFail":"download"}}}}}}"#
+                    ),
+                    None
+                ),
+                PackageManagerCheckOutcome::Switch(_)
+            ));
+        }
+        assert!(matches!(
+            eval_with(
+                &format!(
+                    r#"{{"packageManager":"lpm@0.92.1+sha256.{sha256_hex}","devEngines":{{"packageManager":{{"name":"lpm","version":"0.92.0","onFail":"download"}}}}}}"#
+                ),
+                None
+            ),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+
+        // devEngines.packageManager with a range never auto-switches.
+        assert!(matches!(
+            eval_with(
+                r#"{"devEngines":{"packageManager":{"name":"lpm","version":">=0.92.0","onFail":"download"}}}"#,
+                None
+            ),
+            PackageManagerCheckOutcome::Warn(_)
+        ));
+
+        // Foreign PM never auto-switches (warns instead).
+        assert!(matches!(
+            eval_with(r#"{"packageManager":"pnpm@9.15.0"}"#, None),
+            PackageManagerCheckOutcome::Warn(_)
+        ));
     }
 }

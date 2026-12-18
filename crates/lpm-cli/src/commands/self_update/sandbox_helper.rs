@@ -34,6 +34,23 @@ pub(super) struct StagedHelper {
     path: PathBuf,
 }
 
+#[cfg(windows)]
+impl StagedHelper {
+    /// Verifies the staged helper digest is unchanged and moves it into a
+    /// private version staging directory before directory publication.
+    pub(super) fn persist_into_staged_dir(self) -> Result<(PathBuf, String), LpmError> {
+        ensure_staged_file_unchanged(&self.asset.temporary, &self.asset.sha256)?;
+        self.asset
+            .temporary
+            .persist(&self.path)
+            .map_err(|error| LpmError::Io(error.error))?;
+        let mut perms = std::fs::metadata(&self.path)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&self.path, perms)?;
+        Ok((self.path, self.asset.sha256))
+    }
+}
+
 /// Fetches the sandbox helper `asset_name` of release `version`, checks it
 /// against the release's verified manifest, and stages it beside
 /// `helper_path`, the helper it is to replace, which needn't exist yet.

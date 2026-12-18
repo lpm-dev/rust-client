@@ -1131,6 +1131,7 @@ fn default_unlock_bundle_excludes_trust_capability_and_floor_scopes() {
     assert!(!scopes.contains(&ApprovalScope::TrustScopeWiden));
     assert!(!scopes.contains(&ApprovalScope::CapabilityWiden));
     assert!(!scopes.contains(&ApprovalScope::FloorEdit));
+    assert!(!scopes.contains(&ApprovalScope::PackageManagerDowngrade));
 }
 
 #[test]
@@ -4462,5 +4463,152 @@ fn a_project_unlock_granted_under_the_verbatim_root_still_applies_lists_and_revo
             assert_eq!(kept[0].project_root.as_deref(), Some(r"C:\work\app"));
             assert_eq!(kept[0].scopes, [ApprovalScope::ProvenanceUnverified]);
         });
+    });
+}
+
+#[test]
+fn authorized_posture_preserves_unknown_future_fields_across_round_trip() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let mut posture = AuthorizedPosture::default();
+        posture.extra_fields.insert(
+            "future_supply_chain_guard".to_string(),
+            serde_json::json!({ "mode": "strict", "version": 2 }),
+        );
+        persist_authorized_posture(&posture).unwrap();
+
+        let reloaded = load_authorized_posture().unwrap();
+        assert_eq!(
+            reloaded.extra_fields.get("future_supply_chain_guard"),
+            Some(&serde_json::json!({ "mode": "strict", "version": 2 }))
+        );
+    });
+}
+
+#[test]
+fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_unlock() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let empty_global = crate::commands::config::GlobalConfig::from_table(toml::Table::new());
+        let current = lpm_semver::Version::parse("0.92.0").unwrap();
+        let compiled_floor = lpm_semver::Version::parse(MIN_AUTO_SWITCH_LPM_VERSION).unwrap();
+        assert_eq!(compiled_floor.to_string(), "0.91.0");
+        let below_floor = lpm_semver::Version::parse("0.90.0").unwrap();
+        let downgrade_above_floor = lpm_semver::Version::parse("0.91.0").unwrap();
+        let upgrade = lpm_semver::Version::parse("0.93.0").unwrap();
+        assert!(downgrade_above_floor >= compiled_floor);
+
+        // Upgrades above floor succeed without any unlock.
+        authorize_package_manager_auto_switch(&upgrade, &current, &empty_global).unwrap();
+
+        // v0.90.0 (below 0.91.0 compiled minimum security floor) is unconditionally refused.
+        let floor_err =
+            authorize_package_manager_auto_switch(&below_floor, &current, &empty_global)
+                .unwrap_err();
+        assert!(
+            floor_err.to_string().contains("minimum security floor"),
+            "err={floor_err}"
+        );
+
+        // Downgrade above floor fails without explicit PackageManagerDowngrade unlock.
+        let downgrade_err =
+            authorize_package_manager_auto_switch(&downgrade_above_floor, &current, &empty_global)
+                .unwrap_err();
+        match &downgrade_err {
+            LpmError::SecurityApprovalRequired(ctx) => {
+                assert!(
+                    ctx.requested_scopes
+                        .contains(&"package-manager-downgrade".to_string()),
+                    "requested_scopes={:?}",
+                    ctx.requested_scopes
+                );
+                assert_eq!(
+                    ctx.suggested_command.as_deref(),
+                    Some("lpm security unlock package-manager-downgrade --global --ttl 10m")
+                );
+            }
+            other => panic!("expected SecurityApprovalRequired, got {other:?}"),
+        }
+
+        // DEFAULT_UNLOCK_SCOPES global unlock does NOT authorize downgrades.
+        unlock_global_scopes_command(
+            "default",
+            ApprovalScope::default_unlock_scopes(),
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            authorize_package_manager_auto_switch(&downgrade_above_floor, &current, &empty_global)
+                .is_err()
+        );
+
+        // Explicit PackageManagerDowngrade global unlock authorizes downgrade above floor...
+        unlock_global_scopes_command(
+            "package-manager-downgrade",
+            &[ApprovalScope::PackageManagerDowngrade],
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            &[],
+        )
+        .unwrap();
+        authorize_package_manager_auto_switch(&downgrade_above_floor, &current, &empty_global)
+            .unwrap();
+
+        // ...but NEVER overrides the compiled minimum security floor!
+        assert!(
+            authorize_package_manager_auto_switch(&below_floor, &current, &empty_global).is_err()
+        );
+
+        // force-security-floor = true refuses downgrades even with an active unlock.
+        let floor_table: toml::Table = toml::from_str("force-security-floor = true\n").unwrap();
+        let force_floor_global = crate::commands::config::GlobalConfig::from_table(floor_table);
+        let force_err = authorize_package_manager_auto_switch(
+            &downgrade_above_floor,
+            &current,
+            &force_floor_global,
+        )
+        .unwrap_err();
+        assert!(
+            force_err.to_string().contains("force-security-floor"),
+            "err={force_err}"
+        );
+
+        // Unknown future posture fields refuse downgrades even with an active unlock.
+        let mut future_posture = AuthorizedPosture::default();
+        future_posture
+            .extra_fields
+            .insert("future_control".to_string(), serde_json::json!(true));
+        persist_authorized_posture(&future_posture).unwrap();
+        let future_err =
+            authorize_package_manager_auto_switch(&downgrade_above_floor, &current, &empty_global)
+                .unwrap_err();
+        assert!(
+            future_err.to_string().contains("newer LPM release"),
+            "err={future_err}"
+        );
+        persist_authorized_posture(&AuthorizedPosture::default()).unwrap();
+
+        // Managed policy `min-lpm-version` refuses upgrades below it AND blocks issuing a downgrade unlock.
+        write_managed_policy(temp.path(), "min-lpm-version = \"0.95.0\"\n");
+        let managed_err =
+            authorize_package_manager_auto_switch(&upgrade, &current, &empty_global).unwrap_err();
+        assert!(
+            managed_err.to_string().contains("min-lpm-version"),
+            "err={managed_err}"
+        );
+        let unlock_blocked = unlock_global_scopes_command(
+            "package-manager-downgrade",
+            &[ApprovalScope::PackageManagerDowngrade],
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            unlock_blocked.to_string().contains("min-lpm-version"),
+            "err={unlock_blocked}"
+        );
     });
 }
