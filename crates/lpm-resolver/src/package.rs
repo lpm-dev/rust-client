@@ -172,6 +172,31 @@ impl ResolverPackage {
         }
     }
 
+    /// Whether `name`, a dependency name, names this package: equivalent to
+    /// `CanonicalKey::from(self).is_named(name)` without allocating.
+    #[inline]
+    pub(crate) fn is_named(&self, name: &str) -> bool {
+        match self {
+            ResolverPackage::Root => false,
+            ResolverPackage::Lpm {
+                owner,
+                name: package,
+                ..
+            } => name
+                .strip_prefix("@lpm.dev/")
+                .and_then(|rest| rest.split_once('.'))
+                .is_some_and(|(declared_owner, declared_name)| {
+                    declared_owner == owner && declared_name == package
+                }),
+            ResolverPackage::Npm { name: package, .. } => {
+                package == name
+                    && !name
+                        .strip_prefix("@lpm.dev/")
+                        .is_some_and(|rest| rest.contains('.'))
+            }
+        }
+    }
+
     /// Compare two packages by their `Display` representation without allocating.
     #[inline]
     pub(crate) fn cmp_display(&self, other: &Self) -> std::cmp::Ordering {

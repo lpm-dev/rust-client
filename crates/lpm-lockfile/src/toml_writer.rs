@@ -659,30 +659,46 @@ fn write_locked_package(
     }
 }
 
-fn estimate_lockfile_capacity(
-    package_count: usize,
-    importer_count: usize,
-    root_resolution_count: usize,
-    runtimes: &LockfileRuntimes,
+fn estimate_importer_snapshot_capacity(
+    snapshot: &ImporterSnapshot,
+    include_projection: bool,
 ) -> usize {
-    let runtime_bytes: usize = runtimes
+    let dep_entries = snapshot
+        .dependencies
+        .len()
+        .saturating_add(snapshot.dev_dependencies.len())
+        .saturating_add(snapshot.optional_dependencies.len())
+        .saturating_add(snapshot.peer_dependencies.len());
+    let mut cap = 512usize.saturating_add(dep_entries.saturating_mul(32));
+    if include_projection {
+        cap = cap
+            .saturating_add(snapshot.locked_packages.len().saturating_mul(80))
+            .saturating_add(snapshot.root_resolutions.len().saturating_mul(224));
+    }
+    cap
+}
+
+fn estimate_runtimes_capacity(runtimes: &LockfileRuntimes) -> usize {
+    runtimes
         .values()
         .map(|rt| 64 + rt.checksums.len().saturating_mul(128))
-        .sum();
-    512 + package_count
-        .saturating_mul(1152)
-        .saturating_add(importer_count.saturating_mul(512))
-        .saturating_add(root_resolution_count.saturating_mul(160))
-        .saturating_add(runtime_bytes)
+        .sum()
+}
+
+fn estimate_lockfile_capacity(lockfile: &Lockfile) -> usize {
+    let package_count = lockfile.packages.len() + lockfile.workspace_packages.len();
+    let mut cap = 512usize
+        .saturating_add(package_count.saturating_mul(1152))
+        .saturating_add(lockfile.root_resolutions.len().saturating_mul(160))
+        .saturating_add(estimate_runtimes_capacity(&lockfile.runtimes));
+    for snapshot in lockfile.importers.values() {
+        cap = cap.saturating_add(estimate_importer_snapshot_capacity(snapshot, true));
+    }
+    cap
 }
 
 pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
-    let cap = estimate_lockfile_capacity(
-        lockfile.packages.len() + lockfile.workspace_packages.len(),
-        lockfile.importers.len(),
-        lockfile.root_resolutions.len(),
-        &lockfile.runtimes,
-    );
+    let cap = estimate_lockfile_capacity(lockfile);
     let mut out = String::with_capacity(cap);
     let mut path = String::with_capacity(128);
 
@@ -775,8 +791,11 @@ pub(crate) fn serialize_projected_importer_to_toml(
     packages: &[&LockedPackage],
     runtimes: &LockfileRuntimes,
 ) -> String {
-    let cap =
-        estimate_lockfile_capacity(packages.len(), 1, snapshot.root_resolutions.len(), runtimes);
+    let cap = 512usize
+        .saturating_add(packages.len().saturating_mul(1152))
+        .saturating_add(estimate_importer_snapshot_capacity(snapshot, false))
+        .saturating_add(snapshot.root_resolutions.len().saturating_mul(160))
+        .saturating_add(estimate_runtimes_capacity(runtimes));
     let mut out = String::with_capacity(cap);
     let mut path = String::with_capacity(128);
 

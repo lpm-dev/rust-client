@@ -199,6 +199,40 @@ impl NpmRange {
     pub fn exact_version_ref(&self) -> Option<&NpmVersion> {
         self.parsed.exact_version().map(NpmVersion::from_semver_ref)
     }
+
+    /// Narrow a descending-sorted version slice to a sound subslice containing
+    /// every version that can satisfy this range.
+    #[inline]
+    pub fn narrow_descending<'a>(&self, descending: &'a [NpmVersion]) -> &'a [NpmVersion] {
+        match self.dist_tag.as_deref() {
+            None | Some("latest") => self
+                .parsed
+                .narrow_descending_by(descending, NpmVersion::as_semver),
+            Some(_) => descending,
+        }
+    }
+
+    /// Narrow a descending-sorted version slice using the resolved dist-tag
+    /// target (when this range names a dist-tag).
+    #[inline]
+    pub fn narrow_descending_with_dist_tag<'a>(
+        &self,
+        descending: &'a [NpmVersion],
+        tagged_version: Option<&NpmVersion>,
+    ) -> &'a [NpmVersion] {
+        match self.dist_tag.as_deref() {
+            None | Some("latest") => self
+                .parsed
+                .narrow_descending_by(descending, NpmVersion::as_semver),
+            Some(_) => match tagged_version {
+                Some(target) => match descending.binary_search_by(|v| target.cmp(v)) {
+                    Ok(idx) => &descending[idx..=idx],
+                    Err(_) => &[],
+                },
+                None => &[],
+            },
+        }
+    }
 }
 
 fn is_valid_dist_tag(value: &str) -> bool {
@@ -259,6 +293,16 @@ pub fn is_workspace_specifier(range_str: &str) -> bool {
 /// `is_valid_dep_name`. This keeps the alias detection a single, cheap
 /// prefix-and-split with no dependency on the regex/semver machinery.
 pub fn parse_npm_alias(raw: &str) -> Option<NpmAlias> {
+    let (target, range) = parse_npm_alias_ref(raw)?;
+    Some(NpmAlias {
+        target: target.to_string(),
+        range: range.to_string(),
+    })
+}
+
+/// Zero-allocation version of [`parse_npm_alias`], returning `(target, range)`.
+#[inline]
+pub(crate) fn parse_npm_alias_ref(raw: &str) -> Option<(&str, &str)> {
     let trimmed = raw.trim();
     let body = trimmed.strip_prefix("npm:")?;
 
@@ -266,42 +310,15 @@ pub fn parse_npm_alias(raw: &str) -> Option<NpmAlias> {
         return None;
     }
 
-    // A scoped target starts with `@`; the split `@` for name/range is
-    // therefore the LAST `@`, not the first. `npm:@types/node@^20.0.0`
-    // must split at the second `@`, yielding target `@types/node` and
-    // range `^20.0.0`.
-    //
-    // `npm:foo@latest`, `npm:foo@*`, `npm:foo@1.x` all parse the same
-    // way — we hand the range off to `NpmRange::parse` downstream.
-    //
-    // Edge cases, all preserved by tests in this module:
-    //   - bare target (`npm:foo`)                   → range = "*"
-    //   - bare scoped (`npm:@scope/foo`)            → range = "*"
-    //   - trailing `@` (`npm:foo@`)                 → range = "*"
     match body.rfind('@') {
-        Some(0) | None => {
-            // `npm:@scope/foo` (last `@` is the scope sigil) or
-            // `npm:foo` (no `@` at all). Either way, no inline range —
-            // default to wildcard.
-            Some(NpmAlias {
-                target: body.to_string(),
-                range: "*".to_string(),
-            })
-        }
+        Some(0) | None => Some((body, "*")),
         Some(at_pos) => {
             let target = &body[..at_pos];
             let range = &body[at_pos + 1..];
             if target.is_empty() {
                 return None;
             }
-            Some(NpmAlias {
-                target: target.to_string(),
-                range: if range.is_empty() {
-                    "*".to_string()
-                } else {
-                    range.to_string()
-                },
-            })
+            Some((target, if range.is_empty() { "*" } else { range }))
         }
     }
 }
@@ -556,5 +573,32 @@ mod tests {
         }
         let multi = NpmRange::parse("= 1.2.3 || 2.0.0").expect("valid OR range");
         assert_eq!(multi.exact_version(), None);
+    }
+
+    #[test]
+    fn narrow_descending_retains_non_latest_dist_tag_target() {
+        let versions = vec![
+            NpmVersion::parse("2.0.0-beta.1").unwrap(),
+            NpmVersion::parse("1.5.0").unwrap(),
+            NpmVersion::parse("1.0.0").unwrap(),
+        ];
+        let beta_range = NpmRange::parse_registry_spec("beta").expect("valid dist-tag range");
+        let beta_target = &versions[0];
+
+        assert_eq!(
+            beta_range.narrow_descending(&versions).len(),
+            versions.len(),
+            "narrow_descending without dist-tag target must remain sound"
+        );
+        assert_eq!(
+            beta_range.narrow_descending_with_dist_tag(&versions, Some(beta_target)),
+            std::slice::from_ref(beta_target),
+            "narrow_descending_with_dist_tag must locate the covered non-latest dist-tag version"
+        );
+        assert!(
+            beta_range
+                .narrow_descending_with_dist_tag(&versions, None)
+                .is_empty()
+        );
     }
 }

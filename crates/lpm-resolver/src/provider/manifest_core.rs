@@ -196,9 +196,10 @@ struct StringPoolBuilder {
     data: String,
     spans: Vec<TextSpan>,
     /// Open-addressing index table storing `StringId.0.get()` (`0` = empty).
-    /// Power-of-two length whenever non-empty; avoids per-string heap
-    /// allocations and produces a deterministic ID-ordered arena directly.
+    /// Only tracks interned strings (listed in `interned_ids`); unique
+    /// per-version strings appended via `push_unique` skip hashing entirely.
     table: Vec<u32>,
+    interned_ids: Vec<u32>,
     hasher: ahash::RandomState,
 }
 
@@ -208,6 +209,7 @@ impl Default for StringPoolBuilder {
             data: String::new(),
             spans: Vec::new(),
             table: Vec::new(),
+            interned_ids: Vec::new(),
             hasher: ahash::RandomState::new(),
         }
     }
@@ -288,6 +290,16 @@ pub struct ManifestPeerDependencyIter<'a> {
 }
 
 impl StringPoolBuilder {
+    fn with_capacity(span_cap: usize, byte_cap: usize) -> Self {
+        Self {
+            data: String::with_capacity(byte_cap),
+            spans: Vec::with_capacity(span_cap),
+            table: Vec::new(),
+            interned_ids: Vec::new(),
+            hasher: ahash::RandomState::new(),
+        }
+    }
+
     #[inline]
     fn span_str(&self, id_raw: u32) -> &str {
         let span = self.spans[(id_raw - 1) as usize];
@@ -298,19 +310,33 @@ impl StringPoolBuilder {
         let new_cap = (self.table.len() * 2).max(16);
         let mask = new_cap - 1;
         let mut next = vec![0u32; new_cap];
-        for (idx, span) in self.spans.iter().enumerate() {
-            let s = &self.data[span.start as usize..(span.start + span.len) as usize];
+        for &id_raw in &self.interned_ids {
+            let s = self.span_str(id_raw);
             let mut slot = (self.hasher.hash_one(s) as usize) & mask;
             while next[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            next[slot] = (idx as u32) + 1;
+            next[slot] = id_raw;
         }
         self.table = next;
     }
 
+    #[inline]
+    fn push_unique(&mut self, value: &str) -> StringId {
+        let index = u32::try_from(self.spans.len())
+            .expect("metadata string count is bounded by the response size cap");
+        let id = StringId::from_index(index);
+        let start = u32::try_from(self.data.len())
+            .expect("metadata string bytes are bounded by the response size cap");
+        let len = u32::try_from(value.len())
+            .expect("one metadata string is bounded by the response size cap");
+        self.data.push_str(value);
+        self.spans.push(TextSpan { start, len });
+        id
+    }
+
     fn intern(&mut self, value: &str) -> StringId {
-        if self.table.is_empty() || (self.spans.len() + 1) * 10 > self.table.len() * 7 {
+        if self.table.is_empty() || (self.interned_ids.len() + 1) * 10 > self.table.len() * 7 {
             self.grow_table();
         }
         let mask = self.table.len() - 1;
@@ -318,15 +344,8 @@ impl StringPoolBuilder {
         loop {
             let existing = self.table[slot];
             if existing == 0 {
-                let index = u32::try_from(self.spans.len())
-                    .expect("metadata string count is bounded by the response size cap");
-                let id = StringId::from_index(index);
-                let start = u32::try_from(self.data.len())
-                    .expect("metadata string bytes are bounded by the response size cap");
-                let len = u32::try_from(value.len())
-                    .expect("one metadata string is bounded by the response size cap");
-                self.data.push_str(value);
-                self.spans.push(TextSpan { start, len });
+                let id = self.push_unique(value);
+                self.interned_ids.push(id.0.get());
                 self.table[slot] = id.0.get();
                 return id;
             }
@@ -1156,8 +1175,11 @@ impl CachedPackageInfo {
             return !self.contains_version(exact);
         }
         !self.covered_ranges.contains(range.raw())
-            || !self
-                .versions
+            || !range
+                .narrow_descending_with_dist_tag(
+                    &self.versions,
+                    self.tagged_version_for_range(range),
+                )
                 .iter()
                 .any(|version| self.range_satisfies(range, version))
     }
@@ -1843,6 +1865,7 @@ impl ManifestCacheBuilder {
         if let Some(latest) = latest_version.as_ref() {
             dist_tags.insert("latest".to_string(), latest.clone());
         }
+        let capped_versions = version_capacity.min(4096);
         Self {
             modified,
             trust_metadata_complete,
@@ -1852,9 +1875,12 @@ impl ManifestCacheBuilder {
             platform_metadata_complete,
             latest_version,
             dist_tags,
-            strings: StringPoolBuilder::default(),
+            strings: StringPoolBuilder::with_capacity(
+                capped_versions.saturating_mul(4),
+                capped_versions.saturating_mul(160),
+            ),
             versions: Vec::with_capacity(version_capacity),
-            dependencies: Vec::new(),
+            dependencies: Vec::with_capacity(capped_versions.saturating_mul(2)),
             peers: Vec::new(),
             signatures: Vec::new(),
         }
@@ -1884,7 +1910,18 @@ impl ManifestCacheBuilder {
             .peer_dependencies
             .dedup_by(|left, right| left.name == right.name);
 
-        let text = self.strings.intern(&manifest.version.to_string());
+        let text = {
+            use std::io::Write as _;
+            let mut stack = [0u8; 64];
+            let mut cursor = std::io::Cursor::new(&mut stack[..]);
+            if write!(cursor, "{}", manifest.version).is_ok() {
+                let len = cursor.position() as usize;
+                let s = std::str::from_utf8(&stack[..len]).expect("version formatting is ASCII");
+                self.strings.push_unique(s)
+            } else {
+                self.strings.push_unique(&manifest.version.to_string())
+            }
+        };
         let dependency_start = self.dependencies.len();
         for dependency in manifest.dependencies {
             self.dependencies.push(DependencyRecord {
@@ -1925,7 +1962,7 @@ impl ManifestCacheBuilder {
                 sig: signature
                     .sig
                     .as_deref()
-                    .map(|value| self.strings.intern(value)),
+                    .map(|value| self.strings.push_unique(value)),
             });
         }
         let signatures = RecordSpan::from_start_and_end(signature_start, self.signatures.len());
@@ -1944,12 +1981,12 @@ impl ManifestCacheBuilder {
                     .dist
                     .tarball_url
                     .as_deref()
-                    .map(|value| self.strings.intern(value)),
+                    .map(|value| self.strings.push_unique(value)),
                 integrity: manifest
                     .dist
                     .integrity
                     .as_deref()
-                    .map(|value| self.strings.intern(value)),
+                    .map(|value| self.strings.push_unique(value)),
                 unpacked_size: manifest.dist.unpacked_size,
                 signatures,
             },
@@ -1962,59 +1999,171 @@ impl ManifestCacheBuilder {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "borrows every manifest field directly into the compact arena without an intermediate owned struct"
+        reason = "streams version metadata directly into the compact arena without intermediate per-version collections"
     )]
-    pub(super) fn push_borrowed_version(
+    pub(super) fn push_version_metadata(
         &mut self,
         version: NpmVersion,
         version_text: &str,
-        mut dependencies: Vec<ManifestDependencyRef<'_>>,
-        mut peers: Vec<ManifestPeerDependencyRef<'_>>,
-        node_engine: Option<&str>,
-        tarball_url: Option<&str>,
+        ver_meta: &lpm_registry::VersionMetadata,
         integrity: Option<&str>,
-        unpacked_size: Option<NonZeroU64>,
-        signatures: &[lpm_registry::RegistrySignature],
         published_at: Option<String>,
         published_at_unix: Option<i64>,
         platform: Option<PlatformMeta>,
         trust_evidence: Option<TrustEvidence>,
     ) {
-        dependencies.sort_unstable_by(|left, right| left.name.cmp(right.name));
-        dependencies.dedup_by(|left, right| left.name == right.name);
-        peers.retain(|peer| {
-            dependencies
-                .binary_search_by(|dependency| dependency.name.cmp(peer.name))
-                .is_err()
-        });
-        peers.sort_unstable_by(|left, right| left.name.cmp(right.name));
-        peers.dedup_by(|left, right| left.name == right.name);
-
-        let text = self.strings.intern(version_text);
-        let dependency_start = self.dependencies.len();
-        for dependency in dependencies {
+        let dep_start = self.dependencies.len();
+        let bundled_set: Option<HashSet<&str>> =
+            (ver_meta.bundle_dependencies.len() > 8).then(|| {
+                ver_meta
+                    .bundle_dependencies
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            });
+        let is_bundled = |name: &str| {
+            if let Some(set) = bundled_set.as_ref() {
+                set.contains(name)
+            } else {
+                ver_meta
+                    .bundle_dependencies
+                    .iter()
+                    .any(|bundled| bundled == name)
+            }
+        };
+        if !ver_meta.optional_dependencies.is_empty() {
+            for (name, raw_range) in &ver_meta.optional_dependencies {
+                if !super::parse::is_valid_dep_name(name) {
+                    tracing::debug!("skipping invalid dep name: {name:?}");
+                    continue;
+                }
+                let (range_id, alias_id) = if let Some((target, range)) =
+                    crate::ranges::parse_npm_alias_ref(raw_range)
+                {
+                    if !super::parse::is_valid_dep_name(target) {
+                        tracing::debug!("skipping alias dep {name:?}: invalid target {target:?}");
+                        continue;
+                    }
+                    (
+                        self.strings.intern(range),
+                        Some(self.strings.intern(target)),
+                    )
+                } else {
+                    (self.strings.intern(raw_range), None)
+                };
+                let name_id = self.strings.intern(name);
+                self.dependencies.push(DependencyRecord {
+                    name: name_id,
+                    range: range_id,
+                    alias: alias_id,
+                    optional: true,
+                    bundled: is_bundled(name),
+                });
+            }
+        }
+        let optional_end = self.dependencies.len();
+        for (name, raw_range) in &ver_meta.dependencies {
+            if !super::parse::is_valid_dep_name(name) {
+                tracing::debug!("skipping invalid dep name: {name:?}");
+                continue;
+            }
+            if optional_end > dep_start
+                && let Some(opt_range) = ver_meta.optional_dependencies.get(name)
+                && crate::ranges::parse_npm_alias_ref(opt_range)
+                    .is_none_or(|(target, _)| super::parse::is_valid_dep_name(target))
+            {
+                continue;
+            }
+            let (range_id, alias_id) =
+                if let Some((target, range)) = crate::ranges::parse_npm_alias_ref(raw_range) {
+                    if !super::parse::is_valid_dep_name(target) {
+                        tracing::debug!("skipping alias dep {name:?}: invalid target {target:?}");
+                        continue;
+                    }
+                    (
+                        self.strings.intern(range),
+                        Some(self.strings.intern(target)),
+                    )
+                } else {
+                    (self.strings.intern(raw_range), None)
+                };
+            let name_id = self.strings.intern(name);
             self.dependencies.push(DependencyRecord {
-                name: self.strings.intern(dependency.name),
-                range: self.strings.intern(dependency.range),
-                alias: dependency.alias.map(|alias| self.strings.intern(alias)),
-                optional: dependency.optional,
-                bundled: dependency.bundled,
+                name: name_id,
+                range: range_id,
+                alias: alias_id,
+                optional: false,
+                bundled: is_bundled(name),
             });
         }
-        let dependencies =
-            RecordSpan::from_start_and_end(dependency_start, self.dependencies.len());
+        if self.dependencies.len() - dep_start > 1 {
+            let strings = &self.strings;
+            self.dependencies[dep_start..].sort_unstable_by(|left, right| {
+                strings
+                    .span_str(left.name.0.get())
+                    .cmp(strings.span_str(right.name.0.get()))
+            });
+        }
+        let dependencies = RecordSpan::from_start_and_end(dep_start, self.dependencies.len());
 
         let peer_start = self.peers.len();
-        for peer in peers {
+        for (peer_name, peer_range) in &ver_meta.peer_dependencies {
+            if !super::parse::is_valid_dep_name(peer_name) {
+                tracing::debug!("skipping invalid peer dep name: {peer_name:?}");
+                continue;
+            }
+            if dependencies.len > 0
+                && self.dependencies[dependencies.range()]
+                    .binary_search_by(|dep| {
+                        self.strings
+                            .span_str(dep.name.0.get())
+                            .cmp(peer_name.as_str())
+                    })
+                    .is_ok()
+            {
+                continue;
+            }
+            let (range_id, alias_id) =
+                if let Some((target, range)) = crate::ranges::parse_npm_alias_ref(peer_range) {
+                    if !super::parse::is_valid_dep_name(target) {
+                        tracing::debug!(
+                            "skipping peer alias {peer_name:?}: invalid target name {target:?}"
+                        );
+                        continue;
+                    }
+                    (
+                        self.strings.intern(range),
+                        Some(self.strings.intern(target)),
+                    )
+                } else {
+                    (self.strings.intern(peer_range), None)
+                };
+            let name_id = self.strings.intern(peer_name);
             self.peers.push(PeerRecord {
-                name: self.strings.intern(peer.name),
-                range: self.strings.intern(peer.range),
-                alias: peer.alias.map(|alias| self.strings.intern(alias)),
-                optional: peer.optional,
+                name: name_id,
+                range: range_id,
+                alias: alias_id,
+                optional: ver_meta
+                    .peer_dependencies_meta
+                    .get(peer_name)
+                    .is_some_and(|meta| meta.optional),
+            });
+        }
+        if self.peers.len() - peer_start > 1 {
+            let strings = &self.strings;
+            self.peers[peer_start..].sort_unstable_by(|left, right| {
+                strings
+                    .span_str(left.name.0.get())
+                    .cmp(strings.span_str(right.name.0.get()))
             });
         }
         let peers = RecordSpan::from_start_and_end(peer_start, self.peers.len());
 
+        let signatures = ver_meta
+            .dist
+            .as_ref()
+            .and_then(|dist| dist.signatures.as_deref())
+            .unwrap_or(&[]);
         let signature_start = self.signatures.len();
         for signature in signatures {
             self.signatures.push(SignatureRecord {
@@ -2025,10 +2174,21 @@ impl ManifestCacheBuilder {
                 sig: signature
                     .sig
                     .as_deref()
-                    .map(|value| self.strings.intern(value)),
+                    .map(|value| self.strings.push_unique(value)),
             });
         }
         let signatures = RecordSpan::from_start_and_end(signature_start, self.signatures.len());
+
+        let text = self.strings.push_unique(version_text);
+        let node_engine = ver_meta
+            .engines
+            .get("node")
+            .map(|value| self.strings.intern(value));
+        let tarball_url = ver_meta
+            .tarball_url()
+            .map(|value| self.strings.push_unique(value));
+        let integrity_id = integrity.map(|value| self.strings.push_unique(value));
+        let unpacked_size = ver_meta.dist.as_ref().and_then(|dist| dist.unpacked_size);
 
         self.versions.push(StagedVersion {
             version,
@@ -2036,9 +2196,9 @@ impl ManifestCacheBuilder {
                 text,
                 dependencies,
                 peers,
-                node_engine: node_engine.map(|value| self.strings.intern(value)),
-                tarball_url: tarball_url.map(|value| self.strings.intern(value)),
-                integrity: integrity.map(|value| self.strings.intern(value)),
+                node_engine,
+                tarball_url,
+                integrity: integrity_id,
                 unpacked_size,
                 signatures,
             },
@@ -2168,7 +2328,7 @@ impl ManifestCacheBuilder {
             (None, None, _) => return,
         };
 
-        let text = self.strings.intern(version_text);
+        let text = self.strings.push_unique(version_text);
         let dep_start = self.dependencies.len();
         for rec in dep_source.0.core.dependency_records(dep_source.1) {
             self.dependencies.push(DependencyRecord {
@@ -2216,7 +2376,7 @@ impl ManifestCacheBuilder {
                     .map(|id| self.strings.intern(sig_source.0.core.strings.get(id))),
                 sig: rec
                     .sig
-                    .map(|id| self.strings.intern(sig_source.0.core.strings.get(id))),
+                    .map(|id| self.strings.push_unique(sig_source.0.core.strings.get(id))),
             });
         }
         let signatures = RecordSpan::from_start_and_end(sig_start, self.signatures.len());
@@ -2228,8 +2388,8 @@ impl ManifestCacheBuilder {
                 dependencies,
                 peers,
                 node_engine: node_engine.map(|v| self.strings.intern(v)),
-                tarball_url: tarball_url.map(|v| self.strings.intern(v)),
-                integrity: integrity.map(|v| self.strings.intern(v)),
+                tarball_url: tarball_url.map(|v| self.strings.push_unique(v)),
+                integrity: integrity.map(|v| self.strings.push_unique(v)),
                 unpacked_size,
                 signatures,
             },
@@ -2728,12 +2888,13 @@ fn build_trust_timeline(
 
 fn build_release_overlay(mut inputs: Vec<(usize, String, Option<i64>)>) -> ReleaseOverlay {
     inputs.sort_unstable_by_key(|(version, _, _)| *version);
-    let mut strings = StringPoolBuilder::default();
+    let mut strings =
+        StringPoolBuilder::with_capacity(inputs.len(), inputs.len().saturating_mul(24));
     let records = inputs
         .into_iter()
         .map(|(version, published_at, published_at_unix)| ReleaseRecord {
             version: version as u32,
-            published_at: strings.intern(&published_at),
+            published_at: strings.push_unique(&published_at),
             published_at_unix,
         })
         .collect::<Vec<_>>();

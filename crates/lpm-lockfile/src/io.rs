@@ -68,7 +68,7 @@ impl Lockfile {
             .then(|| {
                 Ok(WorkspaceRootLockfile {
                     root: selected.path.parent().unwrap_or(project_root).to_path_buf(),
-                    lockfile: selected.lockfile.as_lockfile().project_root_importer()?,
+                    lockfile: selected.lockfile.project_root_importer()?,
                 })
             })
             .transpose()?;
@@ -379,6 +379,7 @@ impl Lockfile {
     fn serialize_checked(&self) -> Result<String, LockfileError> {
         let lockfile_version = self.metadata.lockfile_version;
         let mut first_git_package: Option<&str> = None;
+        let mut schema_scratch = crate::model::SchemaValidationScratch::default();
         for package in self.packages.iter().chain(self.workspace_packages.values()) {
             let parsed_source = package.source_ref();
             if !package.tarball_field_hint_is_consistent_with(&parsed_source) {
@@ -387,8 +388,13 @@ impl Lockfile {
                 });
             }
             Self::validate_loaded_package_with_source(package, &parsed_source)?;
-            Self::validate_package_schema_with_source(package, lockfile_version, &parsed_source)
-                .map_err(|error| LockfileError::Serialize(error.to_string()))?;
+            Self::validate_package_schema_with_source_scratch(
+                package,
+                lockfile_version,
+                &parsed_source,
+                &mut schema_scratch,
+            )
+            .map_err(|error| LockfileError::Serialize(error.to_string()))?;
             if let Some(reason) = package.git_metadata_error_with_source(&parsed_source) {
                 return Err(LockfileError::Serialize(format!(
                     "package {:?} has invalid git metadata: {reason}",
@@ -490,6 +496,7 @@ impl Lockfile {
         }
         let mut first_git_package: Option<&str> = None;
         let mut first_empty_tarball_package: Option<&str> = None;
+        let mut schema_scratch = crate::model::SchemaValidationScratch::default();
         for package in lockfile
             .packages
             .iter()
@@ -502,7 +509,12 @@ impl Lockfile {
                 });
             }
             Self::validate_loaded_package_with_source(package, &parsed_source)?;
-            Self::validate_package_schema_with_source(package, lockfile_version, &parsed_source)?;
+            Self::validate_package_schema_with_source_scratch(
+                package,
+                lockfile_version,
+                &parsed_source,
+                &mut schema_scratch,
+            )?;
             if first_git_package.is_none()
                 && lockfile_version < crate::LOCKFILE_VERSION_WITH_GIT_RESOLUTIONS
                 && matches!(parsed_source, Some(Ok(crate::source::SourceRef::Git(_))))
@@ -561,8 +573,7 @@ impl Lockfile {
 
     /// Read lockfile from disk.
     pub fn read_from_file(path: &Path) -> Result<Self, LockfileError> {
-        let content = read_authoritative_toml(path)?;
-        Self::from_toml(&content)
+        Self::read_shared(path).map(Arc::unwrap_or_clone)
     }
 
     /// Write the lockfile and remove an obsolete `lpm.lockb` beside it.

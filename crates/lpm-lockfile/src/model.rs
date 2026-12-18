@@ -379,17 +379,59 @@ pub struct ImporterSnapshot {
 
 impl ImporterSnapshot {
     fn without_projection(&self) -> Self {
-        let mut snapshot = self.clone();
-        snapshot.locked_packages.clear();
-        snapshot.root_aliases.clear();
-        snapshot.root_resolutions.clear();
-        snapshot.ambient_peer_installs.clear();
-        snapshot.patches.clear();
-        snapshot.catalog_resolutions.clear();
-        snapshot.provenance.clear();
-        snapshot.removed_peers.clear();
-        snapshot.auto_isolated_peer_conflicts = false;
-        snapshot
+        let Self {
+            dependencies,
+            dev_dependencies,
+            optional_dependencies,
+            peer_dependencies,
+            lpm_overrides,
+            overrides,
+            resolutions,
+            catalogs,
+            patches_fingerprint,
+            allow_unused_patches,
+            peer_dependency_rules_fingerprint,
+            package_extensions_fingerprint,
+            resolution_mode,
+            auto_install_peers,
+            workspace_root_peer_providers_fingerprint,
+            locked_packages: _,
+            root_aliases: _,
+            root_resolutions: _,
+            ambient_peer_installs: _,
+            patches: _,
+            catalog_resolutions: _,
+            provenance: _,
+            removed_peers: _,
+            auto_isolated_peer_conflicts: _,
+        } = self;
+        Self {
+            dependencies: dependencies.clone(),
+            dev_dependencies: dev_dependencies.clone(),
+            optional_dependencies: optional_dependencies.clone(),
+            peer_dependencies: peer_dependencies.clone(),
+            lpm_overrides: lpm_overrides.clone(),
+            overrides: overrides.clone(),
+            resolutions: resolutions.clone(),
+            catalogs: catalogs.clone(),
+            patches_fingerprint: patches_fingerprint.clone(),
+            allow_unused_patches: *allow_unused_patches,
+            peer_dependency_rules_fingerprint: peer_dependency_rules_fingerprint.clone(),
+            package_extensions_fingerprint: package_extensions_fingerprint.clone(),
+            resolution_mode: resolution_mode.clone(),
+            auto_install_peers: *auto_install_peers,
+            workspace_root_peer_providers_fingerprint: workspace_root_peer_providers_fingerprint
+                .clone(),
+            locked_packages: Vec::new(),
+            root_aliases: BTreeMap::new(),
+            root_resolutions: RootResolutions::new(),
+            ambient_peer_installs: Vec::new(),
+            patches: LockfilePatches::new(),
+            catalog_resolutions: CatalogSnapshots::new(),
+            provenance: BTreeMap::new(),
+            removed_peers: BTreeMap::new(),
+            auto_isolated_peer_conflicts: false,
+        }
     }
 }
 
@@ -443,10 +485,10 @@ fn valid_sha256_prefixed_hex(value: &str) -> bool {
     })
 }
 
-pub(crate) fn workspace_package_id_for_version(
+fn workspace_package_digest_for_version(
     package: &LockedPackage,
     lockfile_version: u32,
-) -> String {
+) -> [u8; 32] {
     #[cfg(test)]
     WORKSPACE_PACKAGE_ID_CALLS.with(|calls| calls.set(calls.get() + 1));
     let LockedPackage {
@@ -560,11 +602,37 @@ pub(crate) fn workspace_package_id_for_version(
         }
     }
     hash_optional_string(&mut hasher, tarball.as_deref());
-    let digest = hasher.finalize();
-    let mut id = String::with_capacity(7 + digest.len() * 2);
+    hasher.finalize().into()
+}
+
+pub(crate) fn workspace_package_id_for_version(
+    package: &LockedPackage,
+    lockfile_version: u32,
+) -> String {
+    let digest = workspace_package_digest_for_version(package, lockfile_version);
+    let mut hex_buf = [0u8; 64];
+    hex::encode_to_slice(digest, &mut hex_buf).expect("32-byte digest encodes into 64 hex bytes");
+    let mut id = String::with_capacity(7 + hex_buf.len());
     id.push_str("sha256:");
-    id.push_str(&hex::encode(digest));
+    id.push_str(std::str::from_utf8(&hex_buf).expect("hex output is ASCII"));
     id
+}
+
+fn workspace_package_id_matches_for_version(
+    package: &LockedPackage,
+    lockfile_version: u32,
+    expected: &str,
+) -> bool {
+    let Some(expected_hex) = expected.strip_prefix("sha256:") else {
+        return false;
+    };
+    if expected_hex.len() != 64 {
+        return false;
+    }
+    let digest = workspace_package_digest_for_version(package, lockfile_version);
+    let mut hex_buf = [0u8; 64];
+    hex::encode_to_slice(digest, &mut hex_buf).expect("32-byte digest encodes into 64 hex bytes");
+    expected_hex.as_bytes() == hex_buf
 }
 
 #[cfg(test)]
@@ -1671,21 +1739,11 @@ impl Lockfile {
         }
     }
 
-    /// [`Self::project_root_importer`] for a lockfile already validated on
-    /// load, without checking its rows again.
+    /// Project the root importer of a lockfile already validated on load,
+    /// without checking its rows again.
     fn project_validated_root_importer(&self) -> Result<Self, LockfileError> {
         if self.importers.contains_key(".") {
             return self.project_validated_importer(".");
-        }
-        Ok(self.project_importer_metadata_from_snapshot(&ImporterSnapshot::default()))
-    }
-
-    pub(crate) fn project_root_importer(&self) -> Result<Self, LockfileError> {
-        if self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
-            || self.workspace_packages.is_empty() && self.importers.keys().all(|key| key == ".")
-            || self.importers.contains_key(".")
-        {
-            return self.project_importer(".");
         }
         Ok(self.project_importer_metadata_from_snapshot(&ImporterSnapshot::default()))
     }
@@ -1737,7 +1795,11 @@ impl Lockfile {
                     "workspace importer {importer:?} references missing package id {id:?}"
                 ))
             })?;
-            if workspace_package_id_for_version(package, self.metadata.lockfile_version) != *id {
+            if !workspace_package_id_matches_for_version(
+                package,
+                self.metadata.lockfile_version,
+                id,
+            ) {
                 return Err(LockfileError::Deserialize(format!(
                     "workspace package {id:?} does not match its content address"
                 )));
@@ -1764,7 +1826,7 @@ impl Lockfile {
         if projected.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
             Self::validate_instance_graph_in_packages(
                 None,
-                projected.packages.iter(),
+                &projected.packages,
                 &projected.root_resolutions,
                 &projected.ambient_peer_installs,
                 &projected.removed_peers,
@@ -1890,44 +1952,71 @@ impl Lockfile {
             return Ok(());
         }
 
-        let mut validated_packages = HashMap::with_capacity(self.workspace_packages.len());
-        for (id, package) in &self.workspace_packages {
-            if workspace_package_id_for_version(package, self.metadata.lockfile_version) != *id {
+        let mut source_id_index: HashMap<&str, usize> = HashMap::new();
+        let mut source_ids: Vec<Cow<'static, str>> =
+            vec![Cow::Borrowed(PackageKey::UNKNOWN_SOURCE_ID)];
+        let mut validated_packages: HashMap<&str, (usize, &LockedPackage, usize)> =
+            HashMap::with_capacity(self.workspace_packages.len());
+        let mut ordered_ids: Vec<&str> = Vec::with_capacity(self.workspace_packages.len());
+        for (idx, (id, package)) in self.workspace_packages.iter().enumerate() {
+            if !workspace_package_id_matches_for_version(
+                package,
+                self.metadata.lockfile_version,
+                id,
+            ) {
                 return Err(LockfileError::Deserialize(format!(
                     "workspace package {id:?} does not match its content address"
                 )));
             }
-            validated_packages.insert(id.as_str(), (package.package_key(), package.instance_id));
+            let src_idx = match package.source.as_deref() {
+                Some(raw_source) => {
+                    if let Some(&existing) = source_id_index.get(raw_source) {
+                        existing
+                    } else {
+                        let new_idx = source_ids.len();
+                        source_ids.push(package.source_id_cow());
+                        source_id_index.insert(raw_source, new_idx);
+                        new_idx
+                    }
+                }
+                None => 0,
+            };
+            ordered_ids.push(id.as_str());
+            validated_packages.insert(id.as_str(), (idx, package, src_idx));
         }
 
-        let mut referenced = HashSet::with_capacity(self.workspace_packages.len());
+        let mut referenced = vec![false; self.workspace_packages.len()];
+        let mut importer_packages: Vec<&LockedPackage> = Vec::new();
         for (importer, snapshot) in &self.importers {
             validate_importer_path(importer)?;
-            let mut previous: Option<(&str, &(PackageKey, Option<lpm_common::PackageInstanceId>))> =
-                None;
-            let mut importer_packages = Vec::with_capacity(snapshot.locked_packages.len());
+            let mut previous: Option<(&str, &LockedPackage, &str)> = None;
+            importer_packages.clear();
+            importer_packages.reserve(snapshot.locked_packages.len());
             for id in &snapshot.locked_packages {
-                let package_identity = validated_packages.get(id.as_str()).ok_or_else(|| {
-                    LockfileError::Deserialize(format!(
-                        "workspace importer {importer:?} references missing package id {id:?}"
-                    ))
-                })?;
-                if let Some((previous_id, previous_key)) = previous {
+                let &(idx, package, src_idx) =
+                    validated_packages.get(id.as_str()).ok_or_else(|| {
+                        LockfileError::Deserialize(format!(
+                            "workspace importer {importer:?} references missing package id {id:?}"
+                        ))
+                    })?;
+                let source_id = source_ids[src_idx].as_ref();
+                if let Some((previous_id, previous_pkg, previous_source_id)) = previous {
                     if previous_id == id {
                         return Err(LockfileError::Deserialize(format!(
                             "workspace importer {importer:?} contains duplicate package id {id:?}"
                         )));
                     }
-                    let ordering = previous_key
-                        .0
+                    let ordering = previous_pkg
                         .name
-                        .cmp(&package_identity.0.name)
-                        .then_with(|| previous_key.0.version.cmp(&package_identity.0.version))
-                        .then_with(|| previous_key.0.source_id.cmp(&package_identity.0.source_id))
-                        .then_with(|| previous_key.1.cmp(&package_identity.1));
+                        .cmp(&package.name)
+                        .then_with(|| previous_pkg.version.cmp(&package.version))
+                        .then_with(|| previous_source_id.cmp(source_id))
+                        .then_with(|| previous_pkg.instance_id.cmp(&package.instance_id));
                     if ordering.is_eq()
                         || self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-                            && previous_key.0 == package_identity.0
+                            && previous_pkg.name == package.name
+                            && previous_pkg.version == package.version
+                            && previous_source_id == source_id
                     {
                         return Err(LockfileError::Deserialize(format!(
                             "workspace importer {importer:?} contains an ambiguous package identity"
@@ -1939,9 +2028,9 @@ impl Lockfile {
                         )));
                     }
                 }
-                previous = Some((id, package_identity));
-                referenced.insert(id.as_str());
-                importer_packages.push(&self.workspace_packages[id]);
+                previous = Some((id.as_str(), package, source_id));
+                referenced[idx] = true;
+                importer_packages.push(package);
             }
             Self::validate_peer_edge_targets_in_packages(
                 Some(importer),
@@ -1950,7 +2039,7 @@ impl Lockfile {
             if self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
                 Self::validate_instance_graph_in_packages(
                     Some(importer),
-                    importer_packages.iter().copied(),
+                    &importer_packages,
                     &snapshot.root_resolutions,
                     &snapshot.ambient_peer_installs,
                     &snapshot.removed_peers,
@@ -1966,11 +2055,12 @@ impl Lockfile {
                 .map_err(LockfileError::Deserialize)?;
             }
         }
-        if let Some(id) = self
-            .workspace_packages
-            .keys()
-            .find(|id| !referenced.contains(id.as_str()))
+        if let Some((idx, _)) = referenced
+            .iter()
+            .enumerate()
+            .find(|(_, is_referenced)| !**is_referenced)
         {
+            let id = ordered_ids[idx];
             return Err(LockfileError::Deserialize(format!(
                 "workspace package {id:?} is unreachable from every importer"
             )));
@@ -2054,10 +2144,11 @@ impl Lockfile {
         Ok(())
     }
 
-    pub(crate) fn validate_package_schema_with_source(
-        pkg: &LockedPackage,
+    pub(crate) fn validate_package_schema_with_source_scratch<'a>(
+        pkg: &'a LockedPackage,
         lockfile_version: u32,
         parsed_source: &Option<Result<SourceRef<'_>, SourceParseError>>,
+        scratch: &mut SchemaValidationScratch<'a>,
     ) -> Result<(), LockfileError> {
         let local_source = matches!(
             parsed_source,
@@ -2125,47 +2216,51 @@ impl Lockfile {
                 pkg.name, LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
             )));
         }
-        let mut dependency_slots = HashSet::with_capacity(pkg.dependencies.len());
-        for dependency in &pkg.dependencies {
-            let Some(at) = dependency.rfind('@') else {
-                return Err(LockfileError::Deserialize(format!(
-                    "package {:?} has malformed dependency edge {:?}: missing exact version separator",
-                    pkg.name, dependency
-                )));
-            };
-            let (local_name, version_with_separator) = dependency.split_at(at);
-            let version = &version_with_separator[1..];
-            if local_name.is_empty() || version.is_empty() {
-                return Err(LockfileError::Deserialize(format!(
-                    "package {:?} has malformed dependency edge {:?}: local name and exact version are required",
-                    pkg.name, dependency
-                )));
-            }
-            validate_package_name(local_name).map_err(|reason| {
-                LockfileError::Deserialize(format!(
-                    "package {:?} has invalid dependency local name {:?}: {reason}",
-                    pkg.name, local_name
-                ))
-            })?;
-            if let Err(error) = node_semver::Version::parse(version)
-                && !(exact_instance_schema && is_source_dependency_id(version))
-            {
-                return Err(LockfileError::Deserialize(format!(
-                    "package {:?} has invalid dependency exact version or source identity {:?}: {error}",
-                    pkg.name, version
-                )));
-            }
-            if !dependency_slots.insert(local_name) {
-                return Err(LockfileError::Deserialize(format!(
-                    "package {:?} contains duplicate dependency slot {:?}",
-                    pkg.name, local_name
-                )));
+        scratch.dependency_slots.clear();
+        if !pkg.dependencies.is_empty() {
+            scratch.dependency_slots.reserve(pkg.dependencies.len());
+            for dependency in &pkg.dependencies {
+                let Some(at) = dependency.rfind('@') else {
+                    return Err(LockfileError::Deserialize(format!(
+                        "package {:?} has malformed dependency edge {:?}: missing exact version separator",
+                        pkg.name, dependency
+                    )));
+                };
+                let (local_name, version_with_separator) = dependency.split_at(at);
+                let version = &version_with_separator[1..];
+                if local_name.is_empty() || version.is_empty() {
+                    return Err(LockfileError::Deserialize(format!(
+                        "package {:?} has malformed dependency edge {:?}: local name and exact version are required",
+                        pkg.name, dependency
+                    )));
+                }
+                validate_package_name(local_name).map_err(|reason| {
+                    LockfileError::Deserialize(format!(
+                        "package {:?} has invalid dependency local name {:?}: {reason}",
+                        pkg.name, local_name
+                    ))
+                })?;
+                if !is_simple_semver_triple(version)
+                    && let Err(error) = node_semver::Version::parse(version)
+                    && !(exact_instance_schema && is_source_dependency_id(version))
+                {
+                    return Err(LockfileError::Deserialize(format!(
+                        "package {:?} has invalid dependency exact version or source identity {:?}: {error}",
+                        pkg.name, version
+                    )));
+                }
+                if !scratch.dependency_slots.insert(local_name) {
+                    return Err(LockfileError::Deserialize(format!(
+                        "package {:?} contains duplicate dependency slot {:?}",
+                        pkg.name, local_name
+                    )));
+                }
             }
         }
         if let Some(name) = pkg
             .optional_dependencies
             .iter()
-            .find(|name| !dependency_slots.contains(name.as_str()))
+            .find(|name| !scratch.dependency_slots.contains(name.as_str()))
         {
             return Err(LockfileError::Deserialize(format!(
                 "package {:?} marks optional dependency {name:?}, which isn't one of its dependency slots",
@@ -2182,11 +2277,11 @@ impl Lockfile {
             )));
         }
         if exact_instance_schema
-            && (pkg.dependency_targets.len() != dependency_slots.len()
+            && (pkg.dependency_targets.len() != scratch.dependency_slots.len()
                 || !pkg
                     .dependency_targets
                     .keys()
-                    .all(|slot| dependency_slots.contains(slot.as_str())))
+                    .all(|slot| scratch.dependency_slots.contains(slot.as_str())))
         {
             return Err(LockfileError::Deserialize(format!(
                 "package {:?} dependency-target slots do not match dependency slots",
@@ -2194,7 +2289,8 @@ impl Lockfile {
             )));
         }
         if !pkg.alias_dependencies.is_empty() {
-            let mut alias_slots = HashSet::with_capacity(pkg.alias_dependencies.len());
+            scratch.alias_slots.clear();
+            scratch.alias_slots.reserve(pkg.alias_dependencies.len());
             for [local_name, target_name] in &pkg.alias_dependencies {
                 validate_package_name(local_name).map_err(|reason| {
                     LockfileError::Deserialize(format!(
@@ -2208,13 +2304,13 @@ impl Lockfile {
                         pkg.name, target_name
                     ))
                 })?;
-                if !alias_slots.insert(local_name.as_str()) {
+                if !scratch.alias_slots.insert(local_name.as_str()) {
                     return Err(LockfileError::Deserialize(format!(
                         "package {:?} contains duplicate alias slot {:?}",
                         pkg.name, local_name
                     )));
                 }
-                if !dependency_slots.contains(local_name.as_str()) {
+                if !scratch.dependency_slots.contains(local_name.as_str()) {
                     return Err(LockfileError::Deserialize(format!(
                         "package {:?} alias slot {:?} has no matching dependency edge",
                         pkg.name, local_name
@@ -2230,7 +2326,8 @@ impl Lockfile {
                 )));
             }
         } else {
-            let mut peer_slots = HashSet::with_capacity(pkg.peer_edges.len());
+            scratch.peer_slots.clear();
+            scratch.peer_slots.reserve(pkg.peer_edges.len());
             for peer in &pkg.peer_edges {
                 if peer.local_name.is_empty()
                     || peer.target_name.is_empty()
@@ -2248,13 +2345,13 @@ impl Lockfile {
                     ))
                 })?;
                 Self::validate_package_name_and_version(&peer.target_name, &peer.target_version)?;
-                if !peer_slots.insert(peer.local_name.as_str()) {
+                if !scratch.peer_slots.insert(peer.local_name.as_str()) {
                     return Err(LockfileError::Deserialize(format!(
                         "package {:?} contains duplicate peer slot {:?}",
                         pkg.name, peer.local_name
                     )));
                 }
-                if dependency_slots.contains(peer.local_name.as_str()) {
+                if scratch.dependency_slots.contains(peer.local_name.as_str()) {
                     return Err(LockfileError::Deserialize(format!(
                         "package {:?} uses local slot {:?} as both dependency and peer",
                         pkg.name, peer.local_name
@@ -2262,11 +2359,11 @@ impl Lockfile {
                 }
             }
             if exact_instance_schema
-                && (pkg.peer_targets.len() != peer_slots.len()
+                && (pkg.peer_targets.len() != scratch.peer_slots.len()
                     || !pkg
                         .peer_targets
                         .keys()
-                        .all(|slot| peer_slots.contains(slot.as_str())))
+                        .all(|slot| scratch.peer_slots.contains(slot.as_str())))
             {
                 return Err(LockfileError::Deserialize(format!(
                     "package {:?} peer-target slots do not match peer slots",
@@ -2373,13 +2470,15 @@ impl Lockfile {
             field: "name",
             reason,
         })?;
-        node_semver::Version::parse(version).map_err(|error| {
-            LockfileError::InvalidPackageField {
-                package: name.to_string(),
-                field: "version",
-                reason: error.to_string(),
-            }
-        })?;
+        if !is_simple_semver_triple(version) {
+            node_semver::Version::parse(version).map_err(|error| {
+                LockfileError::InvalidPackageField {
+                    package: name.to_string(),
+                    field: "version",
+                    reason: error.to_string(),
+                }
+            })?;
+        }
         Ok(())
     }
 
@@ -2393,13 +2492,16 @@ impl Lockfile {
                     reason: "empty 'integrity' is invalid".to_string(),
                 });
             }
-            lpm_common::Integrity::parse(integrity).map_err(|error| {
-                LockfileError::InvalidPackageField {
-                    package: pkg.name.clone(),
-                    field: "integrity",
-                    reason: error.to_string(),
-                }
-            })?;
+            let mut digest_buf = [0u8; 64];
+            if lpm_common::Integrity::decode_into(integrity, &mut digest_buf).is_none() {
+                lpm_common::Integrity::parse(integrity).map_err(|error| {
+                    LockfileError::InvalidPackageField {
+                        package: pkg.name.clone(),
+                        field: "integrity",
+                        reason: error.to_string(),
+                    }
+                })?;
+            }
         }
         Ok(())
     }
@@ -2407,21 +2509,25 @@ impl Lockfile {
     pub(crate) fn validate_standalone_package_order(
         packages: &[LockedPackage],
     ) -> Result<(), LockfileError> {
-        let mut previous: Option<(PackageKey, Option<lpm_common::PackageInstanceId>)> = None;
+        let mut previous: Option<&LockedPackage> = None;
         for package in packages {
-            let key = package.package_key();
-            let identity = (key, package.instance_id);
-            if let Some((previous_key, previous_instance_id)) = previous.as_ref() {
-                let ordering = previous_key
+            if let Some(prev) = previous {
+                let ordering = prev
                     .name
-                    .cmp(&identity.0.name)
-                    .then_with(|| previous_key.version.cmp(&identity.0.version))
-                    .then_with(|| previous_key.source_id.cmp(&identity.0.source_id))
-                    .then_with(|| previous_instance_id.cmp(&identity.1));
+                    .cmp(&package.name)
+                    .then_with(|| prev.version.cmp(&package.version))
+                    .then_with(|| {
+                        if prev.source == package.source {
+                            std::cmp::Ordering::Equal
+                        } else {
+                            prev.source_id_cow().cmp(&package.source_id_cow())
+                        }
+                    })
+                    .then_with(|| prev.instance_id.cmp(&package.instance_id));
                 if ordering.is_eq() {
                     return Err(LockfileError::Deserialize(format!(
                         "duplicate package identity {:?}",
-                        identity.0.lockfile_id()
+                        package.package_key().lockfile_id()
                     )));
                 }
                 if ordering.is_gt() {
@@ -2430,7 +2536,7 @@ impl Lockfile {
                     ));
                 }
             }
-            previous = Some(identity);
+            previous = Some(package);
         }
         Ok(())
     }
@@ -2441,7 +2547,7 @@ impl Lockfile {
         }
         Self::validate_instance_graph_in_packages(
             None,
-            self.packages.iter(),
+            &self.packages,
             &self.root_resolutions,
             &self.ambient_peer_installs,
             &self.removed_peers,
@@ -2450,40 +2556,52 @@ impl Lockfile {
         )
     }
 
-    fn validate_instance_graph_in_packages<'a>(
+    fn validate_instance_graph_in_packages<P: std::borrow::Borrow<LockedPackage>>(
         importer: Option<&str>,
-        mut packages: impl Iterator<Item = &'a LockedPackage> + Clone,
+        packages: &[P],
         root_resolutions: &RootResolutions,
         ambient_peer_installs: &[String],
         removed_peers: &BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
         importer_snapshot: Option<&ImporterSnapshot>,
         unvalidated_schema_version: Option<u32>,
     ) -> Result<(), LockfileError> {
-        let importer_context = importer
-            .map(|importer| format!(" in workspace importer {importer:?}"))
-            .unwrap_or_default();
-        let mut by_instance = HashMap::with_capacity(packages.size_hint().0);
-        for package in packages.clone() {
+        let importer_context = || {
+            importer
+                .map(|importer| format!(" in workspace importer {importer:?}"))
+                .unwrap_or_default()
+        };
+        let mut by_instance: HashMap<lpm_common::PackageInstanceId, usize> =
+            HashMap::with_capacity(packages.len());
+        let mut schema_scratch =
+            unvalidated_schema_version.map(|_| SchemaValidationScratch::default());
+        for (idx, item) in packages.iter().enumerate() {
+            let package = item.borrow();
             if let Some(lockfile_version) = unvalidated_schema_version {
-                Self::validate_package_schema_with_source(
+                Self::validate_package_schema_with_source_scratch(
                     package,
                     lockfile_version,
                     &package.source_ref(),
+                    schema_scratch
+                        .as_mut()
+                        .expect("scratch initialized when version is set"),
                 )?;
             }
             let instance_id = package.instance_id.ok_or_else(|| {
                 LockfileError::Deserialize(format!(
-                    "package {:?}{importer_context} is missing instance-id",
-                    package.name
+                    "package {:?}{} is missing instance-id",
+                    package.name,
+                    importer_context()
                 ))
             })?;
-            if by_instance.insert(instance_id, package).is_some() {
+            if by_instance.insert(instance_id, idx).is_some() {
                 return Err(LockfileError::Deserialize(format!(
-                    "duplicate package instance-id {instance_id}{importer_context}"
+                    "duplicate package instance-id {instance_id}{}",
+                    importer_context()
                 )));
             }
         }
-        for package in packages.clone() {
+        for item in packages {
+            let package = item.borrow();
             if !package.dependency_targets.is_empty() {
                 let alias_map: Option<HashMap<&str, &str>> =
                     (!package.alias_dependencies.is_empty()).then(|| {
@@ -2504,12 +2622,15 @@ impl Lockfile {
                         continue;
                     };
                     matched_targets += 1;
-                    let target = by_instance.get(target_id).ok_or_else(|| {
+                    let &target_idx = by_instance.get(target_id).ok_or_else(|| {
                         LockfileError::Deserialize(format!(
-                            "package {:?}{importer_context} dependency slot {:?} references missing instance {target_id}",
-                            package.name, local_name
+                            "package {:?}{} dependency slot {:?} references missing instance {target_id}",
+                            package.name,
+                            importer_context(),
+                            local_name
                         ))
                     })?;
+                    let target = packages[target_idx].borrow();
                     let expected_name = alias_map
                         .as_ref()
                         .and_then(|map| map.get(local_name).copied())
@@ -2525,8 +2646,10 @@ impl Lockfile {
                         || expected_target_value.as_ref() != expected_version
                     {
                         return Err(LockfileError::Deserialize(format!(
-                            "package {:?}{importer_context} dependency slot {:?} metadata disagrees with target instance {target_id}",
-                            package.name, local_name
+                            "package {:?}{} dependency slot {:?} metadata disagrees with target instance {target_id}",
+                            package.name,
+                            importer_context(),
+                            local_name
                         )));
                     }
                 }
@@ -2539,8 +2662,10 @@ impl Lockfile {
                         });
                         if !has_edge {
                             return Err(LockfileError::Deserialize(format!(
-                                "package {:?}{importer_context} dependency target {:?} has no matching dependency edge",
-                                package.name, local_name
+                                "package {:?}{} dependency target {:?} has no matching dependency edge",
+                                package.name,
+                                importer_context(),
+                                local_name
                             )));
                         }
                     }
@@ -2549,16 +2674,21 @@ impl Lockfile {
             for peer in &package.peer_edges {
                 let target_id = package.peer_targets.get(&peer.local_name).ok_or_else(|| {
                     LockfileError::Deserialize(format!(
-                        "package {:?}{importer_context} peer slot {:?} has no exact target",
-                        package.name, peer.local_name
+                        "package {:?}{} peer slot {:?} has no exact target",
+                        package.name,
+                        importer_context(),
+                        peer.local_name
                     ))
                 })?;
-                let target = by_instance.get(target_id).ok_or_else(|| {
+                let &target_idx = by_instance.get(target_id).ok_or_else(|| {
                     LockfileError::Deserialize(format!(
-                        "package {:?}{importer_context} peer slot {:?} references missing instance {target_id}",
-                        package.name, peer.local_name
+                        "package {:?}{} peer slot {:?} references missing instance {target_id}",
+                        package.name,
+                        importer_context(),
+                        peer.local_name
                     ))
                 })?;
+                let target = packages[target_idx].borrow();
                 let wrapper_id = match target.source_ref() {
                     Some(Ok(SourceRef::Registry(_))) | None => None,
                     Some(Ok(source)) => Some(source.source_id()),
@@ -2569,21 +2699,22 @@ impl Lockfile {
                     || wrapper_id != peer.target_wrapper_id
                 {
                     return Err(LockfileError::Deserialize(format!(
-                        "package {:?}{importer_context} peer slot {:?} metadata disagrees with target instance {target_id}",
-                        package.name, peer.local_name
+                        "package {:?}{} peer slot {:?} metadata disagrees with target instance {target_id}",
+                        package.name,
+                        importer_context(),
+                        peer.local_name
                     )));
                 }
             }
         }
-        let declared_roots = importer_snapshot.map(|snapshot| {
-            snapshot
-                .dependencies
-                .keys()
-                .chain(snapshot.dev_dependencies.keys())
-                .chain(snapshot.optional_dependencies.keys())
-                .map(String::as_str)
-                .collect::<HashSet<_>>()
-        });
+        let has_declared_roots = importer_snapshot.is_some();
+        let is_declared_root = |local_name: &str| {
+            importer_snapshot.is_none_or(|snapshot| {
+                snapshot.dependencies.contains_key(local_name)
+                    || snapshot.dev_dependencies.contains_key(local_name)
+                    || snapshot.optional_dependencies.contains_key(local_name)
+            })
+        };
         // An importer's own workspace peer installed from the store is a root
         // too, though no dependency declares it: only the member's own
         // directory under the member's name, so a peer name can't make any
@@ -2594,114 +2725,147 @@ impl Lockfile {
                 && peer_roots.is_some_and(|peers| peers.contains_key(local_name))
                 && matches!(target.source_ref(), Some(Ok(SourceRef::Directory(_))))
         };
-        if !ambient_peer_installs.is_empty() && declared_roots.is_none() {
+        if !ambient_peer_installs.is_empty() && !has_declared_roots {
             return Err(LockfileError::Deserialize(format!(
-                "ambient peer roots{importer_context} require an importer snapshot"
+                "ambient peer roots{} require an importer snapshot",
+                importer_context()
             )));
         }
 
-        let ambient_roots = ambient_peer_installs
-            .iter()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
-        let mut pending = Vec::with_capacity(root_resolutions.len());
+        let ambient_roots: Option<HashSet<&str>> = (!ambient_peer_installs.is_empty())
+            .then(|| ambient_peer_installs.iter().map(String::as_str).collect());
+        let mut pending: Vec<usize> = Vec::with_capacity(root_resolutions.len());
         for (local_name, root) in root_resolutions {
             let target_id = root.instance_id.ok_or_else(|| {
                 LockfileError::Deserialize(format!(
-                    "root resolution {local_name:?}{importer_context} is missing instance-id"
+                    "root resolution {local_name:?}{} is missing instance-id",
+                    importer_context()
                 ))
             })?;
-            let target = by_instance.get(&target_id).ok_or_else(|| {
+            let &target_idx = by_instance.get(&target_id).ok_or_else(|| {
                 LockfileError::Deserialize(format!(
-                    "root resolution {local_name:?}{importer_context} references missing instance {target_id}"
+                    "root resolution {local_name:?}{} references missing instance {target_id}",
+                    importer_context()
                 ))
             })?;
+            let target = packages[target_idx].borrow();
             if target.name != root.package
                 || target.version != root.version
                 || target.source != root.source
             {
                 return Err(LockfileError::Deserialize(format!(
-                    "root resolution {local_name:?}{importer_context} metadata disagrees with target instance {target_id}"
+                    "root resolution {local_name:?}{} metadata disagrees with target instance {target_id}",
+                    importer_context()
                 )));
             }
-            if (declared_roots
-                .as_ref()
-                .is_none_or(|declared| declared.contains(local_name.as_str()))
-                || is_own_workspace_peer(local_name, target))
-                && !ambient_roots.contains(local_name.as_str())
+            if (is_declared_root(local_name) || is_own_workspace_peer(local_name, target))
+                && ambient_roots
+                    .as_ref()
+                    .is_none_or(|roots| !roots.contains(local_name.as_str()))
             {
-                pending.push(target_id);
+                pending.push(target_idx);
             }
         }
-        let mut reachable = HashSet::with_capacity(by_instance.len());
-        let mut peer_targeted = HashSet::new();
-        while let Some(instance_id) = pending.pop() {
-            if !reachable.insert(instance_id) {
+        let mut reachable = vec![false; packages.len()];
+        let track_peer_targets = !ambient_peer_installs.is_empty();
+        let mut peer_targeted = if track_peer_targets {
+            vec![false; packages.len()]
+        } else {
+            Vec::new()
+        };
+        while let Some(idx) = pending.pop() {
+            if reachable[idx] {
                 continue;
             }
-            let package = by_instance[&instance_id];
-            pending.extend(package.dependency_targets.values().copied());
-            pending.extend(package.peer_targets.values().copied());
-            peer_targeted.extend(package.peer_targets.values().copied());
+            reachable[idx] = true;
+            let package = packages[idx].borrow();
+            for target_id in package.dependency_targets.values() {
+                if let Some(&target_idx) = by_instance.get(target_id)
+                    && !reachable[target_idx]
+                {
+                    pending.push(target_idx);
+                }
+            }
+            for target_id in package.peer_targets.values() {
+                if let Some(&target_idx) = by_instance.get(target_id) {
+                    if !reachable[target_idx] {
+                        pending.push(target_idx);
+                    }
+                    if track_peer_targets {
+                        peer_targeted[target_idx] = true;
+                    }
+                }
+            }
         }
-        let mut ambient_names = HashSet::with_capacity(ambient_peer_installs.len());
-        for local_name in ambient_peer_installs {
-            if !ambient_names.insert(local_name.as_str()) {
-                return Err(LockfileError::Deserialize(format!(
-                    "duplicate ambient peer root {local_name:?}{importer_context}"
-                )));
-            }
-            if declared_roots
-                .as_ref()
-                .is_some_and(|declared| declared.contains(local_name.as_str()))
-                && !importer_snapshot
+        if !ambient_peer_installs.is_empty() {
+            let mut ambient_names = HashSet::with_capacity(ambient_peer_installs.len());
+            for local_name in ambient_peer_installs {
+                if !ambient_names.insert(local_name.as_str()) {
+                    return Err(LockfileError::Deserialize(format!(
+                        "duplicate ambient peer root {local_name:?}{}",
+                        importer_context()
+                    )));
+                }
+                if importer_snapshot.is_some_and(|snapshot| {
+                    snapshot.dependencies.contains_key(local_name)
+                        || snapshot.dev_dependencies.contains_key(local_name)
+                }) && !importer_snapshot
                     .is_some_and(|snapshot| snapshot.optional_dependencies.contains_key(local_name))
-            {
-                return Err(LockfileError::Deserialize(format!(
-                    "ambient peer root {local_name:?}{importer_context} is already manifest-declared"
-                )));
-            }
-            let target_id = root_resolutions
-                .get(local_name)
-                .and_then(|root| root.instance_id)
-                .ok_or_else(|| {
-                    LockfileError::Deserialize(format!(
-                        "ambient peer root {local_name:?}{importer_context} has no exact root resolution"
-                    ))
-                })?;
-            if !reachable.contains(&target_id) {
-                return Err(LockfileError::Deserialize(format!(
-                    "ambient peer root {local_name:?}{importer_context} is unreachable from manifest-declared dependencies"
-                )));
-            }
-            if !peer_targeted.contains(&target_id) {
-                return Err(LockfileError::Deserialize(format!(
-                    "ambient peer root {local_name:?}{importer_context} is no peer of a package manifest-declared dependencies reach"
-                )));
+                {
+                    return Err(LockfileError::Deserialize(format!(
+                        "ambient peer root {local_name:?}{} is already manifest-declared",
+                        importer_context()
+                    )));
+                }
+                let target_id = root_resolutions
+                    .get(local_name)
+                    .and_then(|root| root.instance_id)
+                    .ok_or_else(|| {
+                        LockfileError::Deserialize(format!(
+                            "ambient peer root {local_name:?}{} has no exact root resolution",
+                            importer_context()
+                        ))
+                    })?;
+                let target_idx = by_instance.get(&target_id).copied();
+                if !target_idx.is_some_and(|idx| reachable[idx]) {
+                    return Err(LockfileError::Deserialize(format!(
+                        "ambient peer root {local_name:?}{} is unreachable from manifest-declared dependencies",
+                        importer_context()
+                    )));
+                }
+                if !target_idx.is_some_and(|idx| peer_targeted[idx]) {
+                    return Err(LockfileError::Deserialize(format!(
+                        "ambient peer root {local_name:?}{} is no peer of a package manifest-declared dependencies reach",
+                        importer_context()
+                    )));
+                }
             }
         }
         for (consumer_id, peer_names) in removed_peers {
             if !by_instance.contains_key(consumer_id) {
                 return Err(LockfileError::Deserialize(format!(
-                    "removed-peers entry for {consumer_id}{importer_context} references unknown package instance"
+                    "removed-peers entry for {consumer_id}{} references unknown package instance",
+                    importer_context()
                 )));
             }
             for peer_name in peer_names {
                 if peer_name.is_empty() {
                     return Err(LockfileError::Deserialize(format!(
-                        "removed-peers entry for {consumer_id}{importer_context} contains an empty peer name"
+                        "removed-peers entry for {consumer_id}{} contains an empty peer name",
+                        importer_context()
                     )));
                 }
             }
         }
-        if let Some(package) = packages.find(|package| {
-            package
-                .instance_id
-                .is_some_and(|instance_id| !reachable.contains(&instance_id))
-        }) {
+        if let Some((idx, _)) = reachable
+            .iter()
+            .enumerate()
+            .find(|(_, is_reachable)| !**is_reachable)
+        {
             return Err(LockfileError::Deserialize(format!(
-                "package {:?}{importer_context} is unreachable from every exact root",
-                package.name
+                "package {:?}{} is unreachable from every exact root",
+                packages[idx].borrow().name,
+                importer_context()
             )));
         }
         Ok(())
@@ -2961,6 +3125,15 @@ impl ValidatedLockfile {
         self.0.project_validated_importer(importer)
     }
 
+    /// Materialize the root importer view after reusing validation performed at load time.
+    pub fn project_root_importer(&self) -> Result<Lockfile, LockfileError> {
+        if self.0.has_workspace_projections() {
+            self.0.project_validated_root_importer()
+        } else {
+            Ok(Lockfile::clone(&self.0))
+        }
+    }
+
     /// Materialize importer metadata without cloning its package rows.
     pub fn project_importer_metadata(&self, importer: &str) -> Result<Lockfile, LockfileError> {
         self.0.project_validated_importer_metadata(importer)
@@ -3216,6 +3389,39 @@ impl Default for Lockfile {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Default)]
+pub(crate) struct SchemaValidationScratch<'a> {
+    dependency_slots: HashSet<&'a str>,
+    alias_slots: HashSet<&'a str>,
+    peer_slots: HashSet<&'a str>,
+}
+
+fn is_simple_semver_segment(bytes: &[u8]) -> bool {
+    // Cap fast-path segments at 14 digits (< 10^14 < node_semver::MAX_SAFE_INTEGER)
+    // so 15+-digit components defer to `node_semver::Version::parse`.
+    match bytes {
+        [] => false,
+        [b'0'] => true,
+        [first, rest @ ..] => {
+            (b'1'..=b'9').contains(first) && rest.len() < 14 && rest.iter().all(u8::is_ascii_digit)
+        }
+    }
+}
+
+fn is_simple_semver_triple(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some(first_dot) = bytes.iter().position(|&b| b == b'.') else {
+        return false;
+    };
+    let rest = &bytes[first_dot + 1..];
+    let Some(second_dot) = rest.iter().position(|&b| b == b'.') else {
+        return false;
+    };
+    is_simple_semver_segment(&bytes[..first_dot])
+        && is_simple_semver_segment(&rest[..second_dot])
+        && is_simple_semver_segment(&rest[second_dot + 1..])
 }
 
 fn is_source_dependency_id(value: &str) -> bool {

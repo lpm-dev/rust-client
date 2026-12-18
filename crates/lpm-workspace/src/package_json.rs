@@ -1241,20 +1241,17 @@ fn map_manifest_read_error(error: BoundedReadError) -> WorkspaceError {
 
 /// Parse peer-dependency info from already-read JSON bytes.
 ///
-/// Callers that first byte-scan for `b"peerDependencies"` before calling
-/// this can skip the full `serde_json` parse for packages with no peer
-/// deps — the common case for the majority of packages in any install set.
-/// See `ensure_peer_context` in `lpm-linker` for the canonical call site.
+/// Streams directly over the JSON tokens without allocating a `serde_json::Value`
+/// DOM for unrelated fields, while preserving last-wins duplicate-key semantics
+/// and skipping non-string entries in third-party manifests. Callers that first
+/// byte-scan for `b"peerDependencies"` before calling this can skip the parse
+/// entirely for packages with no peer deps.
 pub fn parse_peer_dependencies(content: &[u8]) -> Result<PeerDepsResult, WorkspaceError> {
-    let parsed: serde_json::Value = serde_json::from_slice(strip_utf8_bom_bytes(content))
+    let text = std::str::from_utf8(strip_utf8_bom_bytes(content))
         .map_err(|e| WorkspaceError::Parse(format!("parse error: {e}")))?;
-    let Some(obj) = parsed.as_object() else {
-        return Ok((HashMap::new(), HashMap::new()));
-    };
-    Ok((
-        lossy_string_map_from_value(obj.get("peerDependencies")),
-        peer_meta_map_from_value(obj.get("peerDependenciesMeta")),
-    ))
+    let parsed: StreamedPeerDeps = serde_json::from_str(text)
+        .map_err(|e| WorkspaceError::Parse(format!("parse error: {e}")))?;
+    Ok((parsed.peers, parsed.meta))
 }
 
 /// Parse the `peerDependencies` that a package's own dependencies don't shadow.
@@ -1265,25 +1262,631 @@ pub fn parse_peer_dependencies(content: &[u8]) -> Result<PeerDepsResult, Workspa
 pub fn parse_unshadowed_peer_dependencies(
     content: &[u8],
 ) -> Result<PeerDepsResult, WorkspaceError> {
-    let parsed: serde_json::Value = serde_json::from_slice(strip_utf8_bom_bytes(content))
+    let text = std::str::from_utf8(strip_utf8_bom_bytes(content))
         .map_err(|e| WorkspaceError::Parse(format!("parse error: {e}")))?;
-    let Some(obj) = parsed.as_object() else {
-        return Ok((HashMap::new(), HashMap::new()));
-    };
-    let mut peers = lossy_string_map_from_value(obj.get("peerDependencies"));
-    let mut meta = peer_meta_map_from_value(obj.get("peerDependenciesMeta"));
-    for field in ["dependencies", "optionalDependencies"] {
-        let Some(own) = obj.get(field).and_then(serde_json::Value::as_object) else {
-            continue;
-        };
-        for (name, range) in own {
-            if range.is_string() {
-                peers.remove(name);
-                meta.remove(name);
+    let mut parsed: StreamedUnshadowedPeerDeps = serde_json::from_str(text)
+        .map_err(|e| WorkspaceError::Parse(format!("parse error: {e}")))?;
+    for name in parsed.deps.iter().chain(&parsed.optional_deps) {
+        parsed.peers.remove(name.as_ref());
+        parsed.meta.remove(name.as_ref());
+    }
+    Ok((parsed.peers, parsed.meta))
+}
+
+struct LossyStringMap(HashMap<String, String>);
+
+impl<'de> Deserialize<'de> for LossyStringMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LossyStringMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object or ignored value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = HashMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if let Some(value) = map.next_value::<LossyOptionalString>()?.0 {
+                        entries.insert(key, value);
+                    } else {
+                        entries.remove(&key);
+                    }
+                }
+                Ok(LossyStringMap(entries))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LossyStringMap(HashMap::new()))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LossyStringMap(HashMap::new()))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LossyStringMap(HashMap::new()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LossyStringMap(HashMap::new()))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LossyStringMap(HashMap::new()))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyStringMap(HashMap::new()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyStringMap(HashMap::new()))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LossyStringMap(HashMap::new()))
             }
         }
+
+        deserializer.deserialize_any(Visitor)
     }
-    Ok((peers, meta))
+}
+
+struct LossyStringKeySet<'de>(std::collections::HashSet<std::borrow::Cow<'de, str>>);
+
+impl<'de> Deserialize<'de> for LossyStringKeySet<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LossyStringKeySet<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object or ignored value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut keys = std::collections::HashSet::new();
+                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                    if map.next_value::<IsJsonString>()?.0 {
+                        keys.insert(key.0);
+                    } else {
+                        keys.remove(&key.0);
+                    }
+                }
+                Ok(LossyStringKeySet(keys))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LossyStringKeySet(std::collections::HashSet::new()))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LossyStringKeySet(std::collections::HashSet::new()))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LossyStringKeySet(std::collections::HashSet::new()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LossyStringKeySet(std::collections::HashSet::new()))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LossyStringKeySet(std::collections::HashSet::new()))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyStringKeySet(std::collections::HashSet::new()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyStringKeySet(std::collections::HashSet::new()))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LossyStringKeySet(std::collections::HashSet::new()))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct IsJsonString(bool);
+
+impl<'de> Deserialize<'de> for IsJsonString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IsJsonString;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsJsonString(true))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsJsonString(false))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(IsJsonString(false))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct LossyOptionalBool(Option<bool>);
+
+impl<'de> Deserialize<'de> for LossyOptionalBool {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LossyOptionalBool;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(LossyOptionalBool(Some(value)))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LossyOptionalBool(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LossyOptionalBool(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LossyOptionalBool(None))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LossyOptionalBool(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyOptionalBool(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyOptionalBool(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LossyOptionalBool(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LossyOptionalBool(None))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct LossyPeerMetaEntry(Option<PeerDependencyMeta>);
+
+impl<'de> Deserialize<'de> for LossyPeerMetaEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LossyPeerMetaEntry;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a peerDependenciesMeta entry")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut optional = false;
+                let mut invalid_optional = false;
+                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                    if key.0.as_ref() == "optional" {
+                        match map.next_value::<LossyOptionalBool>()?.0 {
+                            Some(flag) => {
+                                optional = flag;
+                                invalid_optional = false;
+                            }
+                            None => invalid_optional = true,
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                if invalid_optional {
+                    Ok(LossyPeerMetaEntry(None))
+                } else {
+                    Ok(LossyPeerMetaEntry(Some(PeerDependencyMeta { optional })))
+                }
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaEntry(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaEntry(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaEntry(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaEntry(None))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaEntry(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaEntry(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaEntry(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                // Match serde's derived struct seq deserializer: `[]` -> `optional: false`,
+                // `[bool]` -> `optional: bool`, anything else -> ignored (`None`).
+                let first = seq.next_element::<LossyOptionalBool>()?;
+                let has_second = seq.next_element::<serde::de::IgnoredAny>()?.is_some();
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                if has_second {
+                    return Ok(LossyPeerMetaEntry(None));
+                }
+                match first {
+                    None => Ok(LossyPeerMetaEntry(Some(PeerDependencyMeta {
+                        optional: false,
+                    }))),
+                    Some(LossyOptionalBool(Some(optional))) => {
+                        Ok(LossyPeerMetaEntry(Some(PeerDependencyMeta { optional })))
+                    }
+                    Some(LossyOptionalBool(None)) => Ok(LossyPeerMetaEntry(None)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct LossyPeerMetaMap(HashMap<String, PeerDependencyMeta>);
+
+impl<'de> Deserialize<'de> for LossyPeerMetaMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LossyPeerMetaMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a peerDependenciesMeta map or ignored value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = HashMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if let Some(meta) = map.next_value::<LossyPeerMetaEntry>()?.0 {
+                        entries.insert(key, meta);
+                    } else {
+                        entries.remove(&key);
+                    }
+                }
+                Ok(LossyPeerMetaMap(entries))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaMap(HashMap::new()))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaMap(HashMap::new()))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaMap(HashMap::new()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaMap(HashMap::new()))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaMap(HashMap::new()))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaMap(HashMap::new()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyPeerMetaMap(HashMap::new()))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LossyPeerMetaMap(HashMap::new()))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct StreamedPeerDeps {
+    peers: HashMap<String, String>,
+    meta: HashMap<String, PeerDependencyMeta>,
+}
+
+impl<'de> Deserialize<'de> for StreamedPeerDeps {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StreamedPeerDeps;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a package.json value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = StreamedPeerDeps::default();
+                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "peerDependencies" => out.peers = map.next_value::<LossyStringMap>()?.0,
+                        "peerDependenciesMeta" => {
+                            out.meta = map.next_value::<LossyPeerMetaMap>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StreamedPeerDeps::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StreamedPeerDeps::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StreamedPeerDeps::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StreamedPeerDeps::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StreamedPeerDeps::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StreamedPeerDeps::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StreamedPeerDeps::default())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(StreamedPeerDeps::default())
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct StreamedUnshadowedPeerDeps<'de> {
+    peers: HashMap<String, String>,
+    meta: HashMap<String, PeerDependencyMeta>,
+    deps: std::collections::HashSet<std::borrow::Cow<'de, str>>,
+    optional_deps: std::collections::HashSet<std::borrow::Cow<'de, str>>,
+}
+
+impl<'de> Deserialize<'de> for StreamedUnshadowedPeerDeps<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StreamedUnshadowedPeerDeps<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a package.json value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = StreamedUnshadowedPeerDeps::default();
+                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "peerDependencies" => out.peers = map.next_value::<LossyStringMap>()?.0,
+                        "peerDependenciesMeta" => {
+                            out.meta = map.next_value::<LossyPeerMetaMap>()?.0;
+                        }
+                        "dependencies" => out.deps = map.next_value::<LossyStringKeySet<'de>>()?.0,
+                        "optionalDependencies" => {
+                            out.optional_deps = map.next_value::<LossyStringKeySet<'de>>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StreamedUnshadowedPeerDeps::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StreamedUnshadowedPeerDeps::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StreamedUnshadowedPeerDeps::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StreamedUnshadowedPeerDeps::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StreamedUnshadowedPeerDeps::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StreamedUnshadowedPeerDeps::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StreamedUnshadowedPeerDeps::default())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(StreamedUnshadowedPeerDeps::default())
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// Fast byte pre-scan before [`parse_name_and_bin_field`] or [`parse_bin_field`].
@@ -2745,5 +3348,75 @@ mod tests {
             err.to_string().contains("regular file"),
             "expected non-regular-file error, got: {err}"
         );
+    }
+
+    #[test]
+    fn streamed_peer_dependency_parsers_match_value_dom_on_duplicate_keys_and_shadowing() {
+        let raw = br#"{
+            "name": "consumer",
+            "peerDependencies": {
+                "react": "^17.0.0",
+                "react": "^18.0.0",
+                "dropped": "^1.0.0",
+                "dropped": 42,
+                "shadowed": "^1.0.0",
+                "opt-shadowed": "^2.0.0",
+                "not-shadowed": "^3.0.0"
+            },
+            "peerDependenciesMeta": {
+                "react": { "optional": "bad", "optional": true },
+                "dropped": { "optional": true, "optional": "bad" },
+                "shadowed": { "optional": true },
+                "not-shadowed": { "extra": [1, 2, 3] }
+            },
+            "dependencies": {
+                "shadowed": "^1.2.3",
+                "not-shadowed": "^3.0.0",
+                "not-shadowed": false
+            },
+            "optionalDependencies": {
+                "opt-shadowed": "^2.1.0"
+            }
+        }"#;
+
+        let (peers, meta) = parse_peer_dependencies(raw).unwrap();
+        assert_eq!(peers.get("react").map(String::as_str), Some("^18.0.0"));
+        assert!(!peers.contains_key("dropped"));
+        assert_eq!(meta.get("react").map(|m| m.optional), Some(true));
+        assert!(!meta.contains_key("dropped"));
+        assert_eq!(meta.get("not-shadowed").map(|m| m.optional), Some(false));
+
+        let (unshadowed_peers, unshadowed_meta) = parse_unshadowed_peer_dependencies(raw).unwrap();
+        assert!(!unshadowed_peers.contains_key("shadowed"));
+        assert!(!unshadowed_meta.contains_key("shadowed"));
+        assert!(!unshadowed_peers.contains_key("opt-shadowed"));
+        assert_eq!(
+            unshadowed_peers.get("not-shadowed").map(String::as_str),
+            Some("^3.0.0")
+        );
+        assert!(unshadowed_meta.contains_key("not-shadowed"));
+
+        for non_object in [b"null".as_slice(), b"[]", b"123", b"\"str\""] {
+            let (p, m) = parse_peer_dependencies(non_object).unwrap();
+            assert!(p.is_empty() && m.is_empty());
+            let (up, um) = parse_unshadowed_peer_dependencies(non_object).unwrap();
+            assert!(up.is_empty() && um.is_empty());
+        }
+    }
+
+    #[test]
+    fn streamed_peer_meta_preserves_array_form_optional_entries() {
+        let raw = br#"{
+            "peerDependencies": { "react": "^18.0.0", "vue": "^3.0.0", "bad": "^1.0.0" },
+            "peerDependenciesMeta": {
+                "react": [true],
+                "vue": [],
+                "bad": [true, false]
+            }
+        }"#;
+        let (_peers, meta) = parse_peer_dependencies(raw).unwrap();
+        assert_eq!(meta.get("react").map(|m| m.optional), Some(true));
+        assert_eq!(meta.get("vue").map(|m| m.optional), Some(false));
+        assert!(!meta.contains_key("bad"));
     }
 }

@@ -1233,9 +1233,6 @@ impl ParserState {
             }
             "root-resolutions" if !is_array && segments.len() == 2 => {
                 let key = segments[1].as_ref();
-                if self.lockfile.root_resolutions.contains_key(key) {
-                    return None;
-                }
                 self.section = Section::RootResolution(ActiveRootResolution::new(
                     CollectionOwner::Root,
                     key.to_owned(),
@@ -1328,9 +1325,6 @@ impl ParserState {
             ),
             "workspace-packages" if !is_array && segments.len() == 2 => {
                 let pkg_id = segments[1].as_ref();
-                if self.lockfile.workspace_packages.contains_key(pkg_id) {
-                    return None;
-                }
                 self.active_pkg = Some(ActivePackage::new(Some(pkg_id.to_owned())));
                 self.section = Section::Package(PackageOwner::Workspace);
                 Some(())
@@ -1480,11 +1474,8 @@ impl ParserState {
                 Some(())
             }
             (4, "root-resolutions") => {
-                let imp = self.ensure_active_importer(imp_key)?;
+                let _imp = self.ensure_active_importer(imp_key)?;
                 let key = segments[3].as_ref();
-                if imp.snapshot.root_resolutions.contains_key(key) {
-                    return None;
-                }
                 self.section = Section::RootResolution(ActiveRootResolution::new(
                     CollectionOwner::Importer,
                     key.to_owned(),

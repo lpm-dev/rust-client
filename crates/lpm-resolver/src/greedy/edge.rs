@@ -105,12 +105,6 @@ pub(super) fn process_edge_with_preferred(
         );
     }
 
-    let parent = (edge.parent != 0).then(|| {
-        state.nodes[edge.parent as usize]
-            .canonical
-            .as_canonical_cow()
-    });
-    let parent_version = (edge.parent != 0).then(|| &state.nodes[edge.parent as usize].version);
     let canonical = edge.canonical.as_canonical_cow();
     let rescued_entry = if !state.rescued_exotic_overrides.is_empty() {
         let mut found = None;
@@ -134,6 +128,12 @@ pub(super) fn process_edge_with_preferred(
         None
     };
     if let Some(entry) = rescued_entry {
+        let parent = (edge.parent != 0).then(|| {
+            state.nodes[edge.parent as usize]
+                .canonical
+                .as_canonical_cow()
+        });
+        let parent_version = (edge.parent != 0).then(|| &state.nodes[edge.parent as usize].version);
         let prefer_lowest = edge_prefers_lowest(edge, state);
         match select_override_target_for_edge(
             &edge.canonical,
@@ -233,6 +233,21 @@ pub(super) fn process_edge_with_preferred(
             }
         }
     }
+    if !state.overrides.may_match_package(canonical.as_ref()) {
+        return process_edge_inner(
+            edge,
+            info,
+            preferred.map(|version| (version, false, None)),
+            state,
+        );
+    }
+
+    let parent = (edge.parent != 0).then(|| {
+        state.nodes[edge.parent as usize]
+            .canonical
+            .as_canonical_cow()
+    });
+    let parent_version = (edge.parent != 0).then(|| &state.nodes[edge.parent as usize].version);
     let natural_pick = preferred.map_or_else(
         || {
             let prefer_lowest = edge_prefers_lowest(edge, state);
@@ -638,7 +653,7 @@ fn process_edge_inner(
         && state
             .overrides
             .split_targets()
-            .contains(&edge.canonical.to_string());
+            .contains(edge.canonical.as_canonical_cow().as_ref());
     let must_exact_match = is_root_edge || override_selected || split_gate;
     let root_id = if must_exact_match {
         None
@@ -681,7 +696,7 @@ fn process_edge_inner(
             let new_id = state.nodes.len() as NodeId;
             let incoming_optional = edge_is_optional_in_context(edge, state);
             let self_platform_compatible = !info.has_platform_metadata()
-                || info.platform_is_compatible(&target_version.to_string()) != Some(false);
+                || info.platform_is_compatible_for(&target_version) != Some(false);
             let host_materializable = parent_materializable && self_platform_compatible;
             let deferred_selected_event = (!host_materializable
                 && self_platform_compatible
@@ -738,27 +753,36 @@ fn process_edge_inner(
         state.overrides.record_hit(hit);
     }
 
-    let had_existing_edge = state.nodes[edge.parent as usize]
-        .children
-        .iter()
-        .any(|(_, existing)| *existing == child_id);
     // Only an edge its manifest marks optional stops required promotion; one
     // optional through its parent becomes required with that parent.
     if !edge.behavior.optional {
         state.optional_edges.remove(&(edge.parent, child_id));
-    } else if !had_existing_edge {
-        state.optional_edges.insert((edge.parent, child_id));
+    } else {
+        let had_existing_edge = if is_root_edge {
+            state.root_children_set.contains(&child_id)
+        } else {
+            state.nodes[edge.parent as usize]
+                .children
+                .iter()
+                .any(|(_, existing)| *existing == child_id)
+        };
+        if !had_existing_edge {
+            state.optional_edges.insert((edge.parent, child_id));
+        }
     }
     state.nodes[edge.parent as usize]
         .children
         .push((edge.local_name.clone(), child_id));
     if is_root_edge {
+        state.root_children_set.insert(child_id);
         if state.root_deps.contains_key(&edge.local_name) {
-            state
+            let ids = state
                 .declared_root_nodes
                 .entry(edge.canonical.clone())
-                .or_default()
-                .push(child_id);
+                .or_default();
+            if !ids.contains(&child_id) {
+                ids.push(child_id);
+            }
         }
         state.resolve_pending_peer_bindings(&edge.canonical, &target_version, child_id);
     }
