@@ -152,12 +152,12 @@ fn walk_cache_glob(
             )?;
             for entry in read_cache_glob_directory(directory, pattern)? {
                 let entry = entry.map_err(|error| cache_glob_io_error(pattern, error))?;
-                let Some(metadata) = followed_directory_metadata(&entry.path()) else {
+                let Some((path, metadata)) = followed_directory_metadata_for_entry(&entry) else {
                     continue;
                 };
                 relative.push(entry.file_name());
                 let result = descend_cache_glob(
-                    &entry.path(),
+                    &path,
                     relative,
                     &metadata,
                     components,
@@ -211,15 +211,15 @@ fn walk_cache_glob(
                 if !component.matches_name(&name)? {
                     continue;
                 }
-                let path = entry.path();
                 relative.push(&name);
                 let result = if last {
-                    if !require_directory || followed_directory_metadata(&path).is_some() {
+                    if !require_directory || is_followed_directory_entry(&entry) {
                         visit(relative.clone())
                     } else {
                         Ok(())
                     }
-                } else if let Some(metadata) = followed_directory_metadata(&path) {
+                } else if let Some((path, metadata)) = followed_directory_metadata_for_entry(&entry)
+                {
                     descend_cache_glob(
                         &path,
                         relative,
@@ -252,13 +252,12 @@ fn walk_cache_glob_descendants(
 ) -> Result<(), LpmError> {
     for entry in read_cache_glob_directory(directory, pattern)? {
         let entry = entry.map_err(|error| cache_glob_io_error(pattern, error))?;
-        let path = entry.path();
-        let directory_metadata = followed_directory_metadata(&path);
+        let directory_entry = followed_directory_metadata_for_entry(&entry);
         relative.push(entry.file_name());
-        if !require_directory || directory_metadata.is_some() {
+        if !require_directory || directory_entry.is_some() {
             visit(relative.clone())?;
         }
-        if let Some(metadata) = directory_metadata {
+        if let Some((path, metadata)) = directory_entry {
             let identity = directory_identity(&metadata);
             if !ancestor_directories.insert(identity) {
                 relative.pop();
@@ -320,6 +319,32 @@ fn descend_cache_glob(
     );
     ancestor_directories.remove(&identity);
     result
+}
+
+fn is_followed_directory_entry(entry: &std::fs::DirEntry) -> bool {
+    if let Ok(file_type) = entry.file_type() {
+        if file_type.is_dir() {
+            return true;
+        }
+        if !file_type.is_symlink() {
+            return false;
+        }
+    }
+    followed_directory_metadata(&entry.path()).is_some()
+}
+
+fn followed_directory_metadata_for_entry(
+    entry: &std::fs::DirEntry,
+) -> Option<(PathBuf, std::fs::Metadata)> {
+    if let Ok(file_type) = entry.file_type()
+        && !file_type.is_dir()
+        && !file_type.is_symlink()
+    {
+        return None;
+    }
+    let path = entry.path();
+    let metadata = followed_directory_metadata(&path)?;
+    Some((path, metadata))
 }
 
 fn followed_directory_metadata(path: &Path) -> Option<std::fs::Metadata> {

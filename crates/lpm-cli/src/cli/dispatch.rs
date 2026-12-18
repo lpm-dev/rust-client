@@ -524,6 +524,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         | Commands::Sessions(_)
         | Commands::Cron(_) => true,
         Commands::Env(args) => !commands::env::is_account_action(&args.extra),
+        Commands::RunFile(args) => !args.watch,
         Commands::Run(args) => {
             !args.watch
                 && !args.all
@@ -621,6 +622,28 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 args.env.as_deref(),
                 args.no_env_check,
                 args.no_verify_deps,
+                cli.json,
+            ) {
+                Ok(Some(())) => Some(Ok(())),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+        Commands::RunFile(args) if !args.watch => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            match commands::run::try_run_file_sync(
+                &cwd,
+                &args.file,
+                &args.args,
+                args.env.as_deref(),
+                args.no_env_check,
+                args.no_verify_deps,
+                args.plain_node,
                 cli.json,
             ) {
                 Ok(Some(())) => Some(Ok(())),

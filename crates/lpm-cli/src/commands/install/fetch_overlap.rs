@@ -131,11 +131,43 @@ impl WorkspaceFetchOverlapHub {
     }
 }
 
-struct PendingWorkspaceFetch {
+struct PendingWorkspaceFetchPayload {
     identity: String,
     package: InstallPackage,
     context: Arc<WorkspaceFetchRequestContext>,
     timeline: tracing::Span,
+}
+
+struct PendingWorkspaceFetch {
+    seq: u64,
+    unpacked_size: u64,
+    payload: Box<PendingWorkspaceFetchPayload>,
+}
+
+impl PendingWorkspaceFetch {
+    fn priority_key(&self) -> (u64, std::cmp::Reverse<u64>) {
+        (self.unpacked_size, std::cmp::Reverse(self.seq))
+    }
+}
+
+impl PartialEq for PendingWorkspaceFetch {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority_key() == other.priority_key()
+    }
+}
+
+impl Eq for PendingWorkspaceFetch {}
+
+impl PartialOrd for PendingWorkspaceFetch {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingWorkspaceFetch {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority_key().cmp(&other.priority_key())
+    }
 }
 
 async fn run_workspace_fetch_overlap_hub(
@@ -144,7 +176,9 @@ async fn run_workspace_fetch_overlap_hub(
 ) {
     let mut pool = None;
     let mut states: HashMap<String, WorkspaceFetchState> = HashMap::new();
-    let mut pending: VecDeque<PendingWorkspaceFetch> = VecDeque::new();
+    let mut pending: std::collections::BinaryHeap<PendingWorkspaceFetch> =
+        std::collections::BinaryHeap::new();
+    let mut next_seq: u64 = 0;
     let mut tasks = tokio::task::JoinSet::new();
     let mut identities_by_task = HashMap::new();
     let streaming_lane = Arc::new(super::fetch::V2StreamingLane::default());
@@ -154,19 +188,23 @@ async fn run_workspace_fetch_overlap_hub(
          pool: &mut Option<WorkspaceFetchPool>,
          tasks: &mut tokio::task::JoinSet<FetchOverlapTaskStatus>,
          identities_by_task: &mut HashMap<tokio::task::Id, String>| {
+            let PendingWorkspaceFetchPayload {
+                identity,
+                package,
+                context,
+                timeline,
+            } = *item.payload;
             let shared_pool =
-                pool.get_or_insert_with(|| WorkspaceFetchPool::from_context(&item.context));
-            let context = item.context;
-            let qualifies_for_streaming = super::resolve::is_streaming_candidate(&item.package)
-                && item
-                    .package
+                pool.get_or_insert_with(|| WorkspaceFetchPool::from_context(&context));
+            let qualifies_for_streaming = super::resolve::is_streaming_candidate(&package)
+                && package
                     .unpacked_size
                     .is_some_and(|size| size.get() >= super::fetch::STREAMING_V2_ROLLING_MIN_BYTES);
             let package_streaming_lane =
                 qualifies_for_streaming.then(|| Arc::clone(&streaming_lane));
             let abort_handle = tasks.spawn(
                 fetch_selected_package(
-                    item.package,
+                    package,
                     package_streaming_lane,
                     context.client.clone(),
                     context.route_table.clone(),
@@ -181,21 +219,15 @@ async fn run_workspace_fetch_overlap_hub(
                     context.streaming_fetch,
                     ArtifactSelection::FreshResolution,
                 )
-                .instrument(item.timeline),
+                .instrument(timeline),
             );
-            identities_by_task.insert(abort_handle.id(), item.identity);
+            identities_by_task.insert(abort_handle.id(), identity);
         };
 
     loop {
-        while tasks.len() < task_limit && !pending.is_empty() {
-            let best_idx = pending
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, entry)| entry.package.unpacked_size.map_or(0, |s| s.get()))
-                .map_or(0, |(idx, _)| idx);
-            let Some(item) = pending.remove(best_idx) else {
-                break;
-            };
+        while tasks.len() < task_limit
+            && let Some(item) = pending.pop()
+        {
             spawn_one(item, &mut pool, &mut tasks, &mut identities_by_task);
         }
         tokio::select! {
@@ -225,16 +257,23 @@ async fn run_workspace_fetch_overlap_hub(
                                 dispatched: true,
                             }]),
                         );
+                        let unpacked_size = request.package.unpacked_size.map_or(0, |s| s.get());
+                        let seq = next_seq;
+                        next_seq = next_seq.wrapping_add(1);
                         let item = PendingWorkspaceFetch {
-                            identity,
-                            package: request.package,
-                            context: request.context,
-                            timeline: request.timeline,
+                            seq,
+                            unpacked_size,
+                            payload: Box::new(PendingWorkspaceFetchPayload {
+                                identity,
+                                package: request.package,
+                                context: request.context,
+                                timeline: request.timeline,
+                            }),
                         };
                         if tasks.len() < task_limit {
                             spawn_one(item, &mut pool, &mut tasks, &mut identities_by_task);
                         } else {
-                            pending.push_back(item);
+                            pending.push(item);
                         }
                     }
                 }
@@ -1974,5 +2013,62 @@ mod tests {
         let strict_result = strict_join.drain().await.unwrap();
         assert_eq!(strict_result.stats.dispatched_count, 0);
         assert_eq!(strict_result.stats.skipped_optional_count, 1);
+    }
+
+    #[test]
+    fn pending_workspace_fetch_heap_drains_largest_first_then_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(WorkspaceFetchRequestContext {
+            client: Arc::new(RegistryClient::new().with_cache_dir(None)),
+            route_table: RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+            store: PackageStore::at(dir.path().join("store")),
+            store_v2_handle: None,
+            fetch_semaphore: Arc::new(Semaphore::new(2)),
+            fetch_coord: Arc::new(FetchCoordinator::default()),
+            project_dir: dir.path().to_path_buf(),
+            gate_stats: Arc::new(GateStats::default()),
+            fetch_extract_limiter: None,
+            install_accounting: ManagedInstallAccounting,
+            streaming_fetch: false,
+        });
+        let make = |seq: u64, size: u64, name: &str| {
+            let mut package = workspace_fetch_package(
+                "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                &format!("https://example.invalid/{name}.tgz"),
+            );
+            package.name = name.to_string();
+            package.unpacked_size = std::num::NonZeroU64::new(size);
+            PendingWorkspaceFetch {
+                seq,
+                unpacked_size: size,
+                payload: Box::new(PendingWorkspaceFetchPayload {
+                    identity: name.to_string(),
+                    package,
+                    context: Arc::clone(&context),
+                    timeline: tracing::Span::none(),
+                }),
+            }
+        };
+
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.push(make(0, 100, "small-first"));
+        heap.push(make(1, 500, "large-first"));
+        heap.push(make(2, 100, "small-second"));
+        heap.push(make(3, 500, "large-second"));
+        heap.push(make(4, 0, "unknown-size"));
+
+        let order: Vec<String> = std::iter::from_fn(|| heap.pop())
+            .map(|item| item.payload.identity)
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "large-first",
+                "large-second",
+                "small-first",
+                "small-second",
+                "unknown-size",
+            ]
+        );
     }
 }

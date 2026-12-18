@@ -29,7 +29,7 @@ pub(crate) use runtime::{
     validate_runtime_with_cache_and_bun, verify_runtime_hint_against_locked,
 };
 pub use runtime::{ensure_runtime, prepare_runtime, try_prepare_runtime_sync};
-pub use single::{exec, run_file, run_file_watch, run_watch, try_exec_sync};
+pub use single::{exec, run_file, run_file_watch, run_watch, try_exec_sync, try_run_file_sync};
 pub use workspace::run_workspace;
 
 use parallel::run_tasks_parallel;
