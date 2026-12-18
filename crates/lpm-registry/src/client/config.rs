@@ -17,16 +17,39 @@ enum HttpRedirectMode {
 #[derive(Debug)]
 pub(super) enum TrustedRoots {
     Bundled,
-    Configured(Vec<reqwest::Certificate>),
+    Configured {
+        certificates: Vec<reqwest::Certificate>,
+        der_roots: Vec<Vec<u8>>,
+        preconfigured: std::sync::OnceLock<lpm_http::PreconfiguredTlsConfig>,
+    },
 }
 
 impl TrustedRoots {
     fn client_builder(&self) -> reqwest::ClientBuilder {
         match self {
             Self::Bundled => lpm_http::client_builder(),
-            Self::Configured(certificates) => {
+            Self::Configured { certificates, .. } => {
                 lpm_http::client_builder_trusting_only(certificates.iter().cloned())
             }
+        }
+    }
+
+    fn preconfigured_client_builder(&self, http1_only: bool) -> reqwest::ClientBuilder {
+        match self {
+            Self::Bundled => lpm_http::PreconfiguredTlsConfig::bundled()
+                .client_builder(lpm_http::DEFAULT_REDIRECT_LIMIT, http1_only),
+            Self::Configured {
+                der_roots,
+                preconfigured,
+                ..
+            } => preconfigured
+                .get_or_init(|| {
+                    lpm_http::PreconfiguredTlsConfig::trusting_only(
+                        der_roots.iter().map(Vec::as_slice),
+                    )
+                    .expect("DER roots were already validated by rustls in prepare_tls_roots")
+                })
+                .client_builder(lpm_http::DEFAULT_REDIRECT_LIMIT, http1_only),
         }
     }
 }
@@ -279,6 +302,7 @@ impl RegistryClient {
 
     fn prepare_tls_roots(tls: &TlsOverrides) -> Result<TrustedRoots, LpmError> {
         let mut certificates = Vec::with_capacity(tls.extra_roots.len());
+        let mut all_ders = Vec::with_capacity(tls.extra_roots.len());
         for root in &tls.extra_roots {
             let ders = validate_pem_root(root.pem_bytes.as_ref(), &root.source, root.line)?;
             lpm_http::validate_der_root_certificates(ders.iter().map(Vec::as_slice)).map_err(
@@ -297,13 +321,18 @@ impl RegistryClient {
                     ))
                 })?;
                 certificates.push(certificate);
+                all_ders.push(der);
             }
         }
-        Ok(if certificates.is_empty() {
-            TrustedRoots::Bundled
+        if certificates.is_empty() {
+            Ok(TrustedRoots::Bundled)
         } else {
-            TrustedRoots::Configured(certificates)
-        })
+            Ok(TrustedRoots::Configured {
+                certificates,
+                der_roots: all_ders,
+                preconfigured: std::sync::OnceLock::new(),
+            })
+        }
     }
 
     #[cfg(any(test, feature = "experimental-http3"))]
@@ -341,10 +370,18 @@ impl RegistryClient {
         redirect: HttpRedirectMode,
         large_h2_window: bool,
     ) -> Result<reqwest::Client, LpmError> {
-        let mut b = roots
-            .client_builder()
-            .connect_timeout(connect_timeout)
-            .user_agent(format!("lpm-rs/{}", env!("CARGO_PKG_VERSION")));
+        let is_h1_pool = transport == HttpTransportMode::Default
+            && std::env::var("LPM_HTTP").as_deref() == Ok("h1-pool");
+        let use_preconfigured_tls = !strict_ssl_false
+            && identity.is_none()
+            && transport != HttpTransportMode::WorkerMetadataHttp3;
+        let mut b = if use_preconfigured_tls {
+            roots.preconfigured_client_builder(is_h1_pool)
+        } else {
+            roots.client_builder()
+        }
+        .connect_timeout(connect_timeout)
+        .user_agent(format!("lpm-rs/{}", env!("CARGO_PKG_VERSION")));
         if let Some(read_timeout) = read_timeout {
             b = b.read_timeout(read_timeout);
         }
@@ -357,7 +394,7 @@ impl RegistryClient {
         }
         if transport == HttpTransportMode::WorkerMetadataHttp3 {
             b = Self::apply_http3_prior_knowledge(b);
-        } else if std::env::var("LPM_HTTP").as_deref() == Ok("h1-pool") {
+        } else if is_h1_pool {
             // Opt-in for network-regime debugging; cold installs measured
             // slower than HTTP/2 on low-latency links.
             b = b
@@ -374,7 +411,9 @@ impl RegistryClient {
                 .http2_initial_stream_window_size(2 * 1024 * 1024)
                 .http2_initial_connection_window_size(8 * 1024 * 1024);
         }
-        b = Self::apply_tls_settings_parts(b, strict_ssl_false, identity);
+        if !use_preconfigured_tls {
+            b = Self::apply_tls_settings_parts(b, strict_ssl_false, identity);
+        }
         b.build().map_err(|e| {
             let chain: Vec<String> =
                 std::iter::successors(Some(&e as &dyn std::error::Error), |err| err.source())
@@ -1456,7 +1495,7 @@ mod config_tests {
         let roots = RegistryClient::prepare_tls_roots(&tls).expect("prepare TLS roots");
 
         assert!(
-            matches!(&roots, TrustedRoots::Configured(certificates) if certificates.len() == 1),
+            matches!(&roots, TrustedRoots::Configured { certificates, .. } if certificates.len() == 1),
             "{roots:?}"
         );
     }

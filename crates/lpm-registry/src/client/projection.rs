@@ -271,15 +271,26 @@ pub(super) fn write_projection_file(
     let parent = entry.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path has no parent")
     })?;
-    cache::ensure_private_metadata_cache_dir(parent)?;
-    lpm_common::write_file_atomic_with(
-        &projection_path(entry),
-        lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
-        |file| {
-            file.write_all(header)?;
-            file.write_all(body)
-        },
-    )
+    cache::ensure_private_metadata_cache_dir_cached(parent)?;
+    let target = projection_path(entry);
+    let write = || {
+        lpm_common::write_file_atomic_with(
+            &target,
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+            |file| {
+                file.write_all(header)?;
+                file.write_all(body)
+            },
+        )
+    };
+    match write() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            cache::forget_private_metadata_cache_dir(parent);
+            cache::ensure_private_metadata_cache_dir_cached(parent)?;
+            write()
+        }
+        result => result,
+    }
 }
 
 impl RegistryClient {

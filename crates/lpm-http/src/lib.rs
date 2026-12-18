@@ -756,6 +756,157 @@ pub fn bundled_root_certificates() -> impl Iterator<Item = reqwest::Certificate>
         })
 }
 
+fn bundled_root_cert_store() -> std::sync::Arc<rustls::RootCertStore> {
+    static STORE: std::sync::OnceLock<std::sync::Arc<rustls::RootCertStore>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(STORE.get_or_init(|| {
+        let mut store = rustls::RootCertStore::empty();
+        for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            store
+                .add(certificate.clone())
+                .expect("bundled root certificates are valid DER");
+        }
+        std::sync::Arc::new(store)
+    }))
+}
+
+fn build_rustls_client_config_from_store(
+    store: std::sync::Arc<rustls::RootCertStore>,
+    http1_only: bool,
+) -> rustls::ClientConfig {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("configured TLS crypto provider supports default TLS protocol versions")
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    config.alpn_protocols = if http1_only {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    config
+}
+
+/// Return a cached `rustls::ClientConfig` trusting only the bundled Mozilla roots.
+///
+/// Cloning the returned config shares the parsed root verifier and TLS session
+/// resumption cache across lanes without re-parsing the 147 root certificates.
+pub fn bundled_tls_client_config(http1_only: bool) -> rustls::ClientConfig {
+    static H2_CONFIG: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+    static H1_CONFIG: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+    let slot = if http1_only { &H1_CONFIG } else { &H2_CONFIG };
+    slot.get_or_init(|| {
+        build_rustls_client_config_from_store(bundled_root_cert_store(), http1_only)
+    })
+    .clone()
+}
+
+struct PreconfiguredTlsConfigInner {
+    store: std::sync::Arc<rustls::RootCertStore>,
+    h2: std::sync::OnceLock<rustls::ClientConfig>,
+    h1: std::sync::OnceLock<rustls::ClientConfig>,
+}
+
+/// A pre-parsed TLS client configuration shared across HTTP client pools and
+/// connection lanes so root certificates are parsed once and TLS session
+/// tickets can be resumed across lanes.
+#[derive(Clone)]
+pub struct PreconfiguredTlsConfig {
+    inner: std::sync::Arc<PreconfiguredTlsConfigInner>,
+}
+
+impl std::fmt::Debug for PreconfiguredTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreconfiguredTlsConfig")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreconfiguredTlsConfig {
+    /// Return the process-cached TLS configuration trusting only the bundled
+    /// Mozilla root certificates.
+    pub fn bundled() -> Self {
+        static BUNDLED: std::sync::OnceLock<PreconfiguredTlsConfig> = std::sync::OnceLock::new();
+        BUNDLED
+            .get_or_init(|| Self {
+                inner: std::sync::Arc::new(PreconfiguredTlsConfigInner {
+                    store: bundled_root_cert_store(),
+                    h2: std::sync::OnceLock::new(),
+                    h1: std::sync::OnceLock::new(),
+                }),
+            })
+            .clone()
+    }
+
+    /// Build a reusable TLS configuration trusting only the supplied DER roots.
+    pub fn trusting_only<'a>(roots: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, String> {
+        let mut store = rustls::RootCertStore::empty();
+        for (index, der) in roots.into_iter().enumerate() {
+            store
+                .add(rustls::pki_types::CertificateDer::from(der))
+                .map_err(|error| {
+                    format!("certificate #{} rejected by rustls: {error}", index + 1)
+                })?;
+        }
+        Ok(Self {
+            inner: std::sync::Arc::new(PreconfiguredTlsConfigInner {
+                store: std::sync::Arc::new(store),
+                h2: std::sync::OnceLock::new(),
+                h1: std::sync::OnceLock::new(),
+            }),
+        })
+    }
+
+    /// Build a reqwest client using this preconfigured TLS backend.
+    ///
+    /// Callers must not layer builder-level TLS overrides (`identity`,
+    /// `tls_danger_accept_invalid_certs`, or custom roots) onto this builder,
+    /// as `reqwest` ignores them when a preconfigured TLS backend is attached.
+    pub fn client_builder(&self, limit: usize, http1_only: bool) -> reqwest::ClientBuilder {
+        let config = if http1_only {
+            self.inner
+                .h1
+                .get_or_init(|| {
+                    build_rustls_client_config_from_store(
+                        std::sync::Arc::clone(&self.inner.store),
+                        true,
+                    )
+                })
+                .clone()
+        } else {
+            self.inner
+                .h2
+                .get_or_init(|| {
+                    build_rustls_client_config_from_store(
+                        std::sync::Arc::clone(&self.inner.store),
+                        false,
+                    )
+                })
+                .clone()
+        };
+        client_builder_with_preconfigured_tls(limit, config)
+    }
+}
+
+/// Build an asynchronous reqwest client backed by a preconfigured `rustls::ClientConfig`.
+///
+/// Callers must not layer builder-level TLS overrides (`identity`,
+/// `tls_danger_accept_invalid_certs`, or custom roots) onto this builder, as
+/// `reqwest` ignores them when a preconfigured TLS backend is attached.
+pub fn client_builder_with_preconfigured_tls(
+    limit: usize,
+    tls_config: rustls::ClientConfig,
+) -> reqwest::ClientBuilder {
+    apply_nested_session_proxy(
+        reqwest::Client::builder()
+            .redirect(redirect_policy(limit))
+            .tls_backend_preconfigured(tls_config),
+    )
+}
+
 /// How LPM names itself to servers that ask clients to identify themselves.
 pub const USER_AGENT: &str = concat!("lpm-rs/", env!("CARGO_PKG_VERSION"));
 
@@ -4397,5 +4548,32 @@ mod permanent_tls_failure_tests {
         let err: Box<dyn std::error::Error + Send + Sync> = Box::new(HttpsDowngrade);
         assert!(err.downcast_ref::<HttpsDowngrade>().is_some());
         assert_eq!(err.to_string(), HTTPS_DOWNGRADE_REFUSAL);
+    }
+
+    #[test]
+    fn preconfigured_bundled_tls_config_sets_expected_alpn_and_builds_clients() {
+        let h2 = bundled_tls_client_config(false);
+        assert_eq!(
+            h2.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        let h1 = bundled_tls_client_config(true);
+        assert_eq!(h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        let preconfigured = PreconfiguredTlsConfig::bundled();
+        preconfigured
+            .client_builder(DEFAULT_REDIRECT_LIMIT, false)
+            .build()
+            .expect("h2 preconfigured client builds");
+        preconfigured
+            .client_builder(DEFAULT_REDIRECT_LIMIT, true)
+            .build()
+            .expect("h1 preconfigured client builds");
+    }
+
+    #[test]
+    fn preconfigured_trusting_only_rejects_malformed_der() {
+        let result = PreconfiguredTlsConfig::trusting_only([b"not-valid-der".as_slice()]);
+        assert!(result.is_err());
     }
 }
