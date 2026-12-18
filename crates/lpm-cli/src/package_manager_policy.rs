@@ -741,12 +741,14 @@ fn evaluate_classification(
                         Ok(_) => None,
                         Err(reason) => {
                             let trimmed = raw_companion.trim();
-                            if trimmed.len() >= 3
-                                && trimmed[..3].eq_ignore_ascii_case("lpm")
-                                && (trimmed.len() == 3
-                                    || trimmed.as_bytes()[3] == b'@'
-                                    || trimmed.as_bytes()[3] == b'+')
-                            {
+                            let names_lpm = trimmed
+                                .split_once('@')
+                                .map_or(trimmed, |(name, _)| name.trim())
+                                .eq_ignore_ascii_case("lpm")
+                                || trimmed.split_once('+').is_some_and(|(name, _)| {
+                                    name.trim().eq_ignore_ascii_case("lpm")
+                                });
+                            if names_lpm {
                                 return PackageManagerCheckOutcome::Error(LpmError::PackageJson(
                                     format!(
                                         "invalid companion packageManager in {}: {reason}",
@@ -1594,8 +1596,9 @@ mod tests {
             PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
         ));
 
-        // Malformed companion packageManager (`lpm@0.92.0+`) or conflicting-version
-        // integrity hash fails closed alongside an exact devEngines pin.
+        // Malformed companion packageManager (`lpm@0.92.0+`, `lpm @0.92.0+sha256...`) or
+        // conflicting-version integrity hash fails closed alongside an exact devEngines pin;
+        // non-ASCII malformed foreign companions (`lpé`, `🔥`) never panic on UTF-8 boundaries.
         assert!(matches!(
             eval_with(
                 r#"{"packageManager":"lpm@0.92.0+","devEngines":{"packageManager":{"name":"lpm","version":"0.92.0","onFail":"download"}}}"#,
@@ -1603,6 +1606,26 @@ mod tests {
             ),
             PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
         ));
+        assert!(matches!(
+            eval_with(
+                &format!(
+                    r#"{{"packageManager":"lpm @0.92.0+sha256.{sha256_hex}","devEngines":{{"packageManager":{{"name":"lpm","version":"0.92.0","onFail":"download"}}}}}}"#
+                ),
+                None
+            ),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
+        for non_ascii_foreign in ["lpé", "🔥", "abé@1.0.0"] {
+            assert!(matches!(
+                eval_with(
+                    &format!(
+                        r#"{{"packageManager":"{non_ascii_foreign}","devEngines":{{"packageManager":{{"name":"lpm","version":"0.92.0","onFail":"download"}}}}}}"#
+                    ),
+                    None
+                ),
+                PackageManagerCheckOutcome::Switch(_)
+            ));
+        }
         assert!(matches!(
             eval_with(
                 &format!(

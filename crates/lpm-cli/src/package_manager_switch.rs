@@ -381,8 +381,9 @@ fn tighten_fresh_umask_group_writable_lpm_root(lpm_root: &Path) -> Result<(), Lp
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let v_root = versions_root(lpm_root);
-    if std::fs::symlink_metadata(&v_root).is_ok() {
-        return Ok(());
+    match std::fs::symlink_metadata(&v_root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Ok(()),
     }
     let Ok(meta) = std::fs::symlink_metadata(lpm_root) else {
         return Ok(());
@@ -390,9 +391,9 @@ fn tighten_fresh_umask_group_writable_lpm_root(lpm_root: &Path) -> Result<(), Lp
     if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_euid() {
         return Ok(());
     }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o002 == 0 && mode & 0o020 != 0 {
-        std::fs::set_permissions(lpm_root, std::fs::Permissions::from_mode(mode & !0o022))?;
+    let raw_mode = meta.permissions().mode();
+    if raw_mode & 0o002 == 0 && raw_mode & 0o020 != 0 {
+        std::fs::set_permissions(lpm_root, std::fs::Permissions::from_mode(raw_mode & !0o022))?;
     }
     Ok(())
 }
