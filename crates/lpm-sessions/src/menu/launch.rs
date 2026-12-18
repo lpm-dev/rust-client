@@ -257,6 +257,7 @@ fn start(root: &LpmRoot) -> Result<Shown, LpmError> {
         "LC_CTYPE",
         "LC_MESSAGES",
         "__CF_USER_TEXT_ENCODING",
+        "LPM_NO_UPDATE_CHECK",
     ] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
