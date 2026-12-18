@@ -35,24 +35,24 @@ mod unlocks;
 mod windows_hello_bindings;
 
 #[cfg(test)]
-pub(crate) use approval::MIN_AUTO_SWITCH_LPM_VERSION;
-#[cfg(test)]
 pub(crate) use approval::ensure_runtime_npm_firewall_config_authorized;
 pub(crate) use approval::ensure_runtime_npm_firewall_config_authorized_with_effective;
 pub(crate) use approval::record_project_trust_candidate_authorized_from_managed_flow;
+#[cfg(test)]
+pub(crate) use approval::{MIN_AUTO_SWITCH_LPM_VERSION, authorize_package_manager_auto_switch};
 pub use approval::{
-    PersistentSecuritySetting, approval_required_error, authorize_package_manager_auto_switch,
-    authorize_persistent_block_exotic_subdeps, authorize_persistent_install_time_source_analysis,
-    authorize_persistent_npm_firewall_mode, authorize_persistent_npm_firewall_policies,
-    authorize_persistent_release_age, authorize_persistent_release_age_exclusion,
-    authorize_persistent_release_age_policy, authorize_persistent_sandbox_mode,
-    authorize_persistent_script_policy, authorize_persistent_sigstore,
-    authorize_persistent_socket_firewall, authorize_persistent_trust_policy,
-    authorize_persistent_trust_policy_exclude_clear, authorize_persistent_trust_policy_exclusion,
-    authorize_persistent_trust_policy_ignore_after, authorize_persistent_typosquat_guard,
-    ensure_global_trust_authorized, ensure_global_trust_candidate_authorized_from_trust,
-    ensure_project_policy_authorized, ensure_project_scope_candidate_authorized,
-    ensure_project_trust_candidate_authorized,
+    PersistentSecuritySetting, approval_required_error,
+    authorize_package_manager_auto_switch_with_audit, authorize_persistent_block_exotic_subdeps,
+    authorize_persistent_install_time_source_analysis, authorize_persistent_npm_firewall_mode,
+    authorize_persistent_npm_firewall_policies, authorize_persistent_release_age,
+    authorize_persistent_release_age_exclusion, authorize_persistent_release_age_policy,
+    authorize_persistent_sandbox_mode, authorize_persistent_script_policy,
+    authorize_persistent_sigstore, authorize_persistent_socket_firewall,
+    authorize_persistent_trust_policy, authorize_persistent_trust_policy_exclude_clear,
+    authorize_persistent_trust_policy_exclusion, authorize_persistent_trust_policy_ignore_after,
+    authorize_persistent_typosquat_guard, ensure_global_trust_authorized,
+    ensure_global_trust_candidate_authorized_from_trust, ensure_project_policy_authorized,
+    ensure_project_scope_candidate_authorized, ensure_project_trust_candidate_authorized,
     ensure_runtime_install_time_source_analysis_authorized,
     ensure_runtime_install_time_source_analysis_authorized_with_effective,
     ensure_runtime_sigstore_posture, ensure_runtime_sigstore_posture_for_global,

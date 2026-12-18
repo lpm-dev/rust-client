@@ -31,6 +31,7 @@ const RUNTIME_ENV: &[&str] = &[
     "LPM_PERSONAL_OVERRIDES_MARKER",
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
     "LPM_PM_SWITCHED",
+    "LPM_PM_ON_FAIL",
 ];
 
 pub(crate) fn reserved_env_name(name: &str) -> bool {

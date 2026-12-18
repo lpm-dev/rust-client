@@ -51,6 +51,12 @@ pub struct VerifiedCachedVersionManifest {
 pub enum CacheLookup {
     Hit(PathBuf),
     Miss,
+    /// The cached binary and manifest are structurally valid, but the signed
+    /// `SHA256SUMS.txt` digest disagrees with the manifest's `+sha256.<hex>`.
+    ManifestDigestMismatch {
+        cached: String,
+        expected: String,
+    },
     Invalid(String),
 }
 
@@ -72,8 +78,10 @@ pub fn expected_executable_relpath() -> &'static str {
 /// Validates and extracts an optional `+sha256.<64-hex>` manifest digest from a
 /// `packageManager` integrity suffix.
 ///
-/// Corepack `+sha512.<hex>` suffixes refer to npm tarballs rather than native
-/// LPM release binaries and are ignored (full Sigstore verification still runs).
+/// Corepack `+sha512.<128-hex>` suffixes refer to npm tarballs rather than
+/// native LPM release binaries and are ignored (full Sigstore verification still
+/// runs). Unknown or malformed suffixes are rejected so an intended integrity
+/// pin is never silently ignored.
 pub fn parse_expected_manifest_sha256(
     integrity_suffix: Option<&str>,
 ) -> Result<Option<String>, LpmError> {
@@ -81,18 +89,26 @@ pub fn parse_expected_manifest_sha256(
         return Ok(None);
     };
     let trimmed = suffix.trim();
-    if let Some(hex) = trimmed.strip_prefix("sha256.") {
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix("sha256.") {
         if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(Some(hex.to_ascii_lowercase()));
+            return Ok(Some(hex.to_string()));
         }
         return Err(LpmError::PackageJson(format!(
             "invalid packageManager `+sha256` suffix `{trimmed}`: expected 64 hexadecimal characters"
         )));
     }
-    if trimmed.starts_with("sha512.") {
-        return Ok(None);
+    if let Some(hex) = lower.strip_prefix("sha512.") {
+        if hex.len() == 128 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        return Err(LpmError::PackageJson(format!(
+            "invalid packageManager `+sha512` suffix `{trimmed}`: expected 128 hexadecimal characters"
+        )));
     }
-    Ok(None)
+    Err(LpmError::PackageJson(format!(
+        "unsupported packageManager integrity suffix `{trimmed}`: expected `+sha256.<64-hex>` (or Corepack `+sha512.<128-hex>`)"
+    )))
 }
 
 pub fn versions_root(lpm_root: &Path) -> PathBuf {
@@ -103,6 +119,50 @@ pub fn version_dir(lpm_root: &Path, version: &lpm_semver::Version) -> PathBuf {
     versions_root(lpm_root).join(version.to_string())
 }
 
+/// Resolves the running LPM version for downgrade comparisons, using the higher
+/// of the build version and compatibility base version so nightly builds (e.g.
+/// `0.91.0-nightly.*` with compat `0.90.0`) still classify earlier patch
+/// releases like `0.90.1` as downgrades.
+fn effective_current_version_for_downgrade_check() -> Result<lpm_semver::Version, LpmError> {
+    let raw_build = crate::build_version::version();
+    let raw_compat = crate::build_version::engine_compatibility_version();
+    let parsed_build = lpm_semver::Version::parse(raw_build).ok();
+    let parsed_compat = lpm_semver::Version::parse(raw_compat).ok();
+    match (parsed_build, parsed_compat) {
+        (Some(b), Some(c)) => Ok(if b >= c { b } else { c }),
+        (Some(v), None) | (None, Some(v)) => Ok(v),
+        (None, None) => Err(LpmError::Config(format!(
+            "invalid running LPM version `{raw_build}`"
+        ))),
+    }
+}
+
+/// Resolves `lpm_root` to its canonical directory path when it already exists,
+/// or canonicalizes the deepest existing ancestor when it does not yet exist,
+/// so symlinked `$HOME` or `$LPM_HOME` mounts work cleanly.
+fn canonicalize_lpm_root(raw_root: &Path) -> Result<PathBuf, LpmError> {
+    if raw_root.exists() {
+        return std::fs::canonicalize(raw_root).map_err(LpmError::Io);
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = raw_root;
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return Ok(raw_root.to_path_buf());
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Ok(raw_root.to_path_buf());
+        };
+        cursor = parent;
+    }
+    let mut resolved = std::fs::canonicalize(cursor).map_err(LpmError::Io)?;
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 #[cfg(unix)]
 fn current_euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -110,11 +170,25 @@ fn current_euid() -> u32 {
 }
 
 #[cfg(unix)]
-fn validate_unix_directory(path: &Path, require_owner_only: bool) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum UnixDirModePolicy {
+    /// Rejects world-writable (`0002`); allows standard UPG `umask 0002` `0775`
+    /// on `~/.lpm` itself while requiring owner UID match.
+    NotWorldWritable,
+    /// Rejects group- and world-writable (`0022`).
+    NotGroupOrWorldWritable,
+    /// Strictly owner-only (`0700` or tighter, `mode & 0077 == 0`).
+    OwnerOnly,
+}
+
+#[cfg(unix)]
+fn validate_unix_directory_meta(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    policy: UnixDirModePolicy,
+) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!("{} must not be a symbolic link", path.display()));
     }
@@ -130,20 +204,40 @@ fn validate_unix_directory(path: &Path, require_owner_only: bool) -> Result<(), 
         ));
     }
     let mode = meta.permissions().mode() & 0o777;
-    if require_owner_only {
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "{} must be owner-only (0700), found mode {mode:04o}",
-                path.display()
-            ));
+    match policy {
+        UnixDirModePolicy::NotWorldWritable => {
+            if mode & 0o002 != 0 {
+                return Err(format!(
+                    "{} must not be world-writable, found mode {mode:04o}",
+                    path.display()
+                ));
+            }
         }
-    } else if mode & 0o022 != 0 {
-        return Err(format!(
-            "{} must not be group- or world-writable, found mode {mode:04o}",
-            path.display()
-        ));
+        UnixDirModePolicy::NotGroupOrWorldWritable => {
+            if mode & 0o022 != 0 {
+                return Err(format!(
+                    "{} must not be group- or world-writable, found mode {mode:04o}",
+                    path.display()
+                ));
+            }
+        }
+        UnixDirModePolicy::OwnerOnly => {
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "{} must be owner-only (0700), found mode {mode:04o}",
+                    path.display()
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn validate_unix_directory(path: &Path, policy: UnixDirModePolicy) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+    validate_unix_directory_meta(path, &meta, policy)
 }
 
 #[cfg(unix)]
@@ -186,6 +280,87 @@ fn validate_unix_regular_file(
     Ok(meta)
 }
 
+#[cfg(windows)]
+fn validate_windows_directory(path: &Path, require_owner_only: bool) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+    if lpm_common::is_symlink_or_junction(&meta) {
+        return Err(format!(
+            "{} must not be a symbolic link or junction",
+            path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", path.display()));
+    }
+    if require_owner_only {
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| format!("could not open {} for ACL inspection: {e}", path.display()))?;
+        let private = lpm_common::owner_only::keeps_others_out(&handle)
+            .map_err(|e| format!("could not verify ACL on {}: {e}", path.display()))?;
+        if !private {
+            return Err(format!(
+                "{} does not have an owner-only ACL",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_windows_regular_file(
+    path: &Path,
+    require_readonly: bool,
+) -> Result<std::fs::Metadata, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+    if lpm_common::is_symlink_or_junction(&meta) {
+        return Err(format!(
+            "{} must not be a symbolic link or reparse point",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if require_readonly && !meta.permissions().readonly() {
+        return Err(format!("{} must be read-only", path.display()));
+    }
+    Ok(meta)
+}
+
+/// Validates existing `lpm_root` (and `versions_root` if present) BEFORE any
+/// network download or staging begins so invalid roots fail fast without
+/// transferring release binaries.
+fn validate_cache_roots_before_stage(lpm_root: &Path) -> Result<(), LpmError> {
+    if lpm_root.exists() {
+        #[cfg(unix)]
+        validate_unix_directory(lpm_root, UnixDirModePolicy::NotWorldWritable)
+            .map_err(LpmError::SelfUpdate)?;
+        #[cfg(windows)]
+        validate_windows_directory(lpm_root, false).map_err(LpmError::SelfUpdate)?;
+    }
+    let v_root = versions_root(lpm_root);
+    if std::fs::symlink_metadata(&v_root).is_ok() {
+        #[cfg(unix)]
+        validate_unix_directory(&v_root, UnixDirModePolicy::OwnerOnly)
+            .map_err(LpmError::SelfUpdate)?;
+        #[cfg(windows)]
+        validate_windows_directory(&v_root, true).map_err(LpmError::SelfUpdate)?;
+    }
+    Ok(())
+}
+
 fn file_mtime(meta: &std::fs::Metadata) -> Result<(i64, u32), String> {
     let modified = meta
         .modified()
@@ -216,8 +391,8 @@ pub fn lookup_verified_cached_version(
     let v_root = versions_root(lpm_root);
     let v_dir = version_dir(lpm_root, version);
 
-    match std::fs::symlink_metadata(&v_dir) {
-        Ok(_) => {}
+    let v_dir_meta = match std::fs::symlink_metadata(&v_dir) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CacheLookup::Miss,
         Err(err) => {
             return CacheLookup::Invalid(format!(
@@ -225,37 +400,51 @@ pub fn lookup_verified_cached_version(
                 v_dir.display()
             ));
         }
-    }
+    };
 
     #[cfg(unix)]
     {
-        if let Err(reason) = validate_unix_directory(lpm_root, false) {
+        if let Err(reason) = validate_unix_directory(lpm_root, UnixDirModePolicy::NotWorldWritable)
+        {
             return CacheLookup::Invalid(reason);
         }
-        if let Err(reason) = validate_unix_directory(&v_root, true) {
+        if let Err(reason) = validate_unix_directory(&v_root, UnixDirModePolicy::OwnerOnly) {
             return CacheLookup::Invalid(reason);
         }
-        if let Err(reason) = validate_unix_directory(&v_dir, true) {
+        if let Err(reason) =
+            validate_unix_directory_meta(&v_dir, &v_dir_meta, UnixDirModePolicy::OwnerOnly)
+        {
             return CacheLookup::Invalid(reason);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = &v_dir_meta;
+        if let Err(reason) = validate_windows_directory(lpm_root, false) {
+            return CacheLookup::Invalid(reason);
+        }
+        if let Err(reason) = validate_windows_directory(&v_root, true) {
+            return CacheLookup::Invalid(reason);
+        }
+        if let Err(reason) = validate_windows_directory(&v_dir, true) {
+            return CacheLookup::Invalid(reason);
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = &v_root;
-        match std::fs::symlink_metadata(&v_dir) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-            _ => {
-                return CacheLookup::Invalid(format!(
-                    "{} must be a real directory",
-                    v_dir.display()
-                ));
-            }
+        if v_dir_meta.file_type().is_symlink() || !v_dir_meta.is_dir() {
+            return CacheLookup::Invalid(format!("{} must be a real directory", v_dir.display()));
         }
     }
 
     let manifest_path = v_dir.join(VERIFIED_MANIFEST_FILE_NAME);
     #[cfg(unix)]
     if let Err(reason) = validate_unix_regular_file(&manifest_path, false) {
+        return CacheLookup::Invalid(reason);
+    }
+    #[cfg(windows)]
+    if let Err(reason) = validate_windows_regular_file(&manifest_path, false) {
         return CacheLookup::Invalid(reason);
     }
 
@@ -297,26 +486,24 @@ pub fn lookup_verified_cached_version(
             manifest.executable_relpath
         ));
     }
-    if let Some(expected) = expected_manifest_sha256
-        && !manifest.manifest_sha256.eq_ignore_ascii_case(expected)
-    {
-        return CacheLookup::Invalid(format!(
-            "cached manifest SHA-256 ({}) does not match declared +sha256.{expected}",
-            manifest.manifest_sha256
-        ));
-    }
 
-    // Walk intermediate path components to ensure no symlink was inserted.
+    // Walk intermediate path components to ensure no symlink or junction was inserted.
     let rel = Path::new(&manifest.executable_relpath);
     let mut cursor = v_dir.clone();
     let components: Vec<_> = rel.components().collect();
     for comp in components.iter().take(components.len().saturating_sub(1)) {
         cursor.push(comp);
         #[cfg(unix)]
-        if let Err(reason) = validate_unix_directory(&cursor, false) {
+        if let Err(reason) =
+            validate_unix_directory(&cursor, UnixDirModePolicy::NotGroupOrWorldWritable)
+        {
             return CacheLookup::Invalid(reason);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        if let Err(reason) = validate_windows_directory(&cursor, false) {
+            return CacheLookup::Invalid(reason);
+        }
+        #[cfg(all(not(unix), not(windows)))]
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
             _ => {
@@ -334,24 +521,17 @@ pub fn lookup_verified_cached_version(
         Ok(meta) => meta,
         Err(reason) => return CacheLookup::Invalid(reason),
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let exe_meta = match validate_windows_regular_file(&executable_path, true) {
+        Ok(meta) => meta,
+        Err(reason) => return CacheLookup::Invalid(reason),
+    };
+    #[cfg(all(not(unix), not(windows)))]
     let exe_meta = match std::fs::symlink_metadata(&executable_path) {
-        Ok(meta)
-            if !meta.file_type().is_symlink()
-                && meta.is_file()
-                && meta.permissions().readonly() =>
-        {
-            meta
-        }
-        Ok(_) => {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => meta,
+        _ => {
             return CacheLookup::Invalid(format!(
-                "{} must be a read-only regular file",
-                executable_path.display()
-            ));
-        }
-        Err(err) => {
-            return CacheLookup::Invalid(format!(
-                "could not inspect {}: {err}",
+                "{} must be a regular file",
                 executable_path.display()
             ));
         }
@@ -382,103 +562,173 @@ pub fn lookup_verified_cached_version(
     }
 
     #[cfg(windows)]
-    if let Some(helper_rel) = manifest.helper_relpath.as_deref() {
-        if helper_rel != "lpm-sandbox-helper.exe" {
-            return CacheLookup::Invalid(format!(
-                "unexpected cached sandbox helper path `{helper_rel}`"
-            ));
-        }
-        let helper_path = v_dir.join(helper_rel);
-        let helper_meta = match std::fs::symlink_metadata(&helper_path) {
-            Ok(meta)
-                if !meta.file_type().is_symlink()
-                    && meta.is_file()
-                    && meta.permissions().readonly() =>
-            {
-                meta
+    {
+        let helper_path = v_dir.join("lpm-sandbox-helper.exe");
+        match manifest.helper_relpath.as_deref() {
+            Some("lpm-sandbox-helper.exe") => {
+                let helper_meta = match validate_windows_regular_file(&helper_path, true) {
+                    Ok(meta) => meta,
+                    Err(reason) => return CacheLookup::Invalid(reason),
+                };
+                if Some(helper_meta.len()) != manifest.helper_size {
+                    return CacheLookup::Invalid(
+                        "cached sandbox helper size does not match verified manifest".into(),
+                    );
+                }
+                let (h_secs, h_nanos) = match file_mtime(&helper_meta) {
+                    Ok(ts) => ts,
+                    Err(reason) => return CacheLookup::Invalid(reason),
+                };
+                if Some(h_secs) != manifest.helper_mtime_secs
+                    || Some(h_nanos) != manifest.helper_mtime_nanos
+                {
+                    return CacheLookup::Invalid(
+                        "cached sandbox helper mtime does not match verified manifest".into(),
+                    );
+                }
             }
-            Ok(_) => {
+            Some(other) => {
                 return CacheLookup::Invalid(format!(
-                    "{} must be a read-only regular file",
-                    helper_path.display()
+                    "unexpected cached sandbox helper path `{other}`"
                 ));
             }
-            Err(err) => {
-                return CacheLookup::Invalid(format!(
-                    "could not inspect {}: {err}",
-                    helper_path.display()
-                ));
-            }
-        };
-        if Some(helper_meta.len()) != manifest.helper_size {
-            return CacheLookup::Invalid(
-                "cached sandbox helper size does not match verified manifest".into(),
-            );
+            None => match std::fs::symlink_metadata(&helper_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return CacheLookup::Invalid(
+                        "unexpected unverified lpm-sandbox-helper.exe present in cached version directory"
+                            .into(),
+                    );
+                }
+                Err(err) => {
+                    return CacheLookup::Invalid(format!(
+                        "could not inspect {}: {err}",
+                        helper_path.display()
+                    ));
+                }
+            },
         }
-        let (h_secs, h_nanos) = match file_mtime(&helper_meta) {
-            Ok(ts) => ts,
-            Err(reason) => return CacheLookup::Invalid(reason),
+    }
+
+    // Check declared `+sha256` LAST, after structural integrity passes, so a
+    // mismatch against a valid cached entry fails closed immediately without
+    // triggering a redundant 30 MB re-download.
+    if let Some(expected) = expected_manifest_sha256
+        && !manifest.manifest_sha256.eq_ignore_ascii_case(expected)
+    {
+        return CacheLookup::ManifestDigestMismatch {
+            cached: manifest.manifest_sha256,
+            expected: expected.to_string(),
         };
-        if Some(h_secs) != manifest.helper_mtime_secs
-            || Some(h_nanos) != manifest.helper_mtime_nanos
-        {
-            return CacheLookup::Invalid(
-                "cached sandbox helper mtime does not match verified manifest".into(),
-            );
-        }
     }
 
     CacheLookup::Hit(executable_path)
 }
 
 fn ensure_owner_only_dir(path: &Path) -> Result<(), LpmError> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(LpmError::SelfUpdate(format!(
-                "{} must be a real directory",
-                path.display()
-            )));
-        }
-    } else {
-        std::fs::create_dir_all(path)?;
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(LpmError::SelfUpdate(format!(
+                    "{} must be a real directory",
+                    path.display()
+                )));
+            }
+        } else {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(path)?;
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-        validate_unix_directory(path, true).map_err(LpmError::SelfUpdate)?;
+        validate_unix_directory(path, UnixDirModePolicy::OwnerOnly)
+            .map_err(LpmError::SelfUpdate)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        if std::fs::symlink_metadata(path).is_err() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let sddl = lpm_common::owner_only::owner_only_directory_dacl()?;
+            match lpm_common::owner_only::create_directory_in_place(path, &sddl) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(LpmError::Io(error)),
+            }
+        }
+        validate_windows_directory(path, true).map_err(LpmError::SelfUpdate)?;
+        Ok(())
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        std::fs::create_dir_all(path)?;
+        Ok(())
+    }
+}
+
+fn enforce_lpm_home_git_guard(raw_lpm_root: &Path) -> Result<(), LpmError> {
+    if let Err(exposed) = lpm_common::project_state::guard_lpm_home(raw_lpm_root) {
+        return Err(LpmError::LpmHome(format!(
+            "{exposed}, so git could commit the login state, env secrets and packages saved there; {}",
+            exposed.remedy()
+        )));
     }
     Ok(())
 }
 
-/// Authorizes the switch (minimum security floor + anti-downgrade check) and
-/// attempts to resolve an already-verified cached binary synchronously without
-/// starting a Tokio runtime.
+/// Authorizes the switch (minimum security floor + anti-downgrade check),
+/// validates cache roots, and attempts to resolve an already-verified cached
+/// binary synchronously without starting a Tokio runtime.
 ///
 /// Returns `Ok(Some(exe_path))` on a verified cache hit ready to exec, or
 /// `Ok(None)` when async download and Sigstore verification is required.
 pub fn authorize_and_try_sync_cache_hit(
     request: &PackageManagerSwitchRequest,
 ) -> Result<Option<PathBuf>, LpmError> {
-    let current_str = crate::build_version::engine_compatibility_version();
-    let current = lpm_semver::Version::parse(current_str)
-        .or_else(|_| lpm_semver::Version::parse(crate::build_version::version()))
-        .map_err(|e| LpmError::Config(format!("invalid running LPM version: {e}")))?;
+    let raw_lpm_root = LpmRoot::from_env()?.root().to_path_buf();
+    enforce_lpm_home_git_guard(&raw_lpm_root)?;
+    let lpm_root = canonicalize_lpm_root(&raw_lpm_root)?;
+
+    let current = effective_current_version_for_downgrade_check()?;
     let global = GlobalConfig::load_checked()?;
 
-    crate::security_approval::authorize_package_manager_auto_switch(
+    // Pre-check authorization without emitting an allow audit record yet; on an
+    // immediate cache hit we record the single allow audit below, and on a
+    // download path `download_and_stage` re-authorizes under the lock and
+    // records the single authoritative audit event right before returning.
+    crate::security_approval::authorize_package_manager_auto_switch_with_audit(
         &request.target_version,
         &current,
         &global,
+        false,
     )?;
 
-    let lpm_root = LpmRoot::from_env()?.root().to_path_buf();
     match lookup_verified_cached_version(
         &lpm_root,
         &request.target_version,
         request.expected_manifest_sha256.as_deref(),
     ) {
-        CacheLookup::Hit(exe_path) => Ok(Some(exe_path)),
+        CacheLookup::Hit(exe_path) => {
+            crate::security_approval::authorize_package_manager_auto_switch_with_audit(
+                &request.target_version,
+                &current,
+                &global,
+                true,
+            )?;
+            Ok(Some(exe_path))
+        }
+        CacheLookup::ManifestDigestMismatch { cached, expected } => {
+            Err(LpmError::SelfUpdate(format!(
+                "SHA256SUMS.txt digest for cached lpm@{} ({cached}) does not match declared +sha256.{expected}",
+                request.target_version
+            )))
+        }
         CacheLookup::Miss => {
             if request.offline {
                 return Err(LpmError::Network(format!(
@@ -487,6 +737,7 @@ pub fn authorize_and_try_sync_cache_hit(
                     version_dir(&lpm_root, &request.target_version).display()
                 )));
             }
+            validate_cache_roots_before_stage(&lpm_root)?;
             Ok(None)
         }
         CacheLookup::Invalid(reason) => {
@@ -496,6 +747,7 @@ pub fn authorize_and_try_sync_cache_hit(
                     request.target_version
                 )));
             }
+            validate_cache_roots_before_stage(&lpm_root)?;
             if !request.json_output {
                 crate::output::warn(&format!(
                     "cached lpm@{} failed metadata verification ({reason}); re-downloading verified release",
@@ -507,15 +759,27 @@ pub fn authorize_and_try_sync_cache_hit(
     }
 }
 
-/// Downloads, cryptographically verifies, caches into `~/.lpm/versions/<ver>/`,
-/// and executes the requested LPM release binary.
-pub async fn download_and_exec(request: &PackageManagerSwitchRequest) -> Result<(), LpmError> {
-    if let Some(exe_path) = authorize_and_try_sync_cache_hit(request)? {
-        return exec_switched_binary(&exe_path, &request.target_version);
-    }
+/// Downloads, cryptographically verifies, and publishes the requested LPM
+/// release binary into `~/.lpm/versions/<ver>/`, re-verifies authorization
+/// under the per-version lock, and releases the lock before returning the
+/// verified executable path to the caller.
+pub async fn download_and_stage(
+    request: &PackageManagerSwitchRequest,
+) -> Result<PathBuf, LpmError> {
+    let raw_lpm_root = LpmRoot::from_env()?.root().to_path_buf();
+    enforce_lpm_home_git_guard(&raw_lpm_root)?;
+    let lpm_root = canonicalize_lpm_root(&raw_lpm_root)?;
+    validate_cache_roots_before_stage(&lpm_root)?;
 
-    let lpm_root = LpmRoot::from_env()?.root().to_path_buf();
     if !lpm_root.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&lpm_root)?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&lpm_root)?;
     }
     let v_root = versions_root(&lpm_root);
@@ -530,14 +794,35 @@ pub async fn download_and_exec(request: &PackageManagerSwitchRequest) -> Result<
         .open(&lock_path)?;
     let _lock = lpm_common::acquire_single_file_exclusive_lock_from_file(lock_file)?;
 
+    let current = effective_current_version_for_downgrade_check()?;
+    let reauthorize = || -> Result<(), LpmError> {
+        let global = GlobalConfig::load_checked()?;
+        crate::security_approval::authorize_package_manager_auto_switch_with_audit(
+            &request.target_version,
+            &current,
+            &global,
+            true,
+        )
+    };
+
     // Re-check under the exclusive per-version lock in case another process
     // finished staging the exact same version while we waited.
-    if let CacheLookup::Hit(exe_path) = lookup_verified_cached_version(
+    match lookup_verified_cached_version(
         &lpm_root,
         &request.target_version,
         request.expected_manifest_sha256.as_deref(),
     ) {
-        return exec_switched_binary(&exe_path, &request.target_version);
+        CacheLookup::Hit(exe_path) => {
+            reauthorize()?;
+            return Ok(exe_path);
+        }
+        CacheLookup::ManifestDigestMismatch { cached, expected } => {
+            return Err(LpmError::SelfUpdate(format!(
+                "SHA256SUMS.txt digest for cached lpm@{} ({cached}) does not match declared +sha256.{expected}",
+                request.target_version
+            )));
+        }
+        CacheLookup::Miss | CacheLookup::Invalid(_) => {}
     }
 
     let staging_temp = tempfile::Builder::new()
@@ -548,37 +833,85 @@ pub async fn download_and_exec(request: &PackageManagerSwitchRequest) -> Result<
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(staging_temp.path(), std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    {
+        // Re-create the unique staging path with an explicit owner-only DACL so
+        // its ACL stays owner-only after rename to `versions/<ver>`.
+        let staged_path = staging_temp.path().to_path_buf();
+        std::fs::remove_dir(&staged_path)?;
+        let sddl = lpm_common::owner_only::owner_only_directory_dacl()?;
+        lpm_common::owner_only::create_directory_in_place(&staged_path, &sddl)?;
+    }
 
     let version_str = request.target_version.to_string();
-    let staged = self_update::stage_verified_version_into(
+    let staged_result = self_update::stage_verified_version_into(
         &version_str,
         staging_temp.path(),
         request.expected_manifest_sha256.as_deref(),
         !request.json_output,
     )
-    .await?;
+    .await;
+    let staged = match staged_result {
+        Ok(staged) => staged,
+        Err(err) => {
+            let path = staging_temp.keep();
+            let _ = remove_readonly_tree(&path);
+            return Err(err);
+        }
+    };
 
-    let manifest = build_verified_manifest(&version_str, &staged)?;
+    let manifest = match build_verified_manifest(&version_str, &staged) {
+        Ok(m) => m,
+        Err(err) => {
+            let path = staging_temp.keep();
+            let _ = remove_readonly_tree(&path);
+            return Err(err);
+        }
+    };
     let manifest_json = serde_json::to_vec_pretty(&manifest)?;
-    lpm_common::atomic_write::write_file_atomic(
+    if let Err(err) = lpm_common::atomic_write::write_file_atomic_with_options(
         &staging_temp.path().join(VERIFIED_MANIFEST_FILE_NAME),
         &manifest_json,
-    )?;
+        lpm_common::atomic_write::AtomicWriteOptions::new().owner_only(),
+    ) {
+        let path = staging_temp.keep();
+        let _ = remove_readonly_tree(&path);
+        return Err(LpmError::Io(err));
+    }
 
     let final_dir = version_dir(&lpm_root, &request.target_version);
     publish_staged_version_dir(staging_temp, &final_dir, &v_root)?;
 
-    match lookup_verified_cached_version(
+    let exe_path = match lookup_verified_cached_version(
         &lpm_root,
         &request.target_version,
         request.expected_manifest_sha256.as_deref(),
     ) {
-        CacheLookup::Hit(exe_path) => exec_switched_binary(&exe_path, &request.target_version),
-        CacheLookup::Miss | CacheLookup::Invalid(_) => Err(LpmError::SelfUpdate(format!(
-            "newly staged lpm@{version_str} failed post-publish verification in {}",
-            final_dir.display()
-        ))),
-    }
+        CacheLookup::Hit(exe_path) => exe_path,
+        CacheLookup::ManifestDigestMismatch { cached, expected } => {
+            return Err(LpmError::SelfUpdate(format!(
+                "newly staged lpm@{version_str} manifest digest ({cached}) does not match declared +sha256.{expected}"
+            )));
+        }
+        CacheLookup::Miss => {
+            return Err(LpmError::SelfUpdate(format!(
+                "newly staged lpm@{version_str} missing after publish in {}",
+                final_dir.display()
+            )));
+        }
+        CacheLookup::Invalid(reason) => {
+            return Err(LpmError::SelfUpdate(format!(
+                "newly staged lpm@{version_str} failed post-publish verification in {}: {reason}",
+                final_dir.display()
+            )));
+        }
+    };
+
+    // Re-authorize immediately before releasing the lock and handing off to
+    // exec so a grant that expired/was revoked or a managed policy installed
+    // during download cannot slip past.
+    reauthorize()?;
+    Ok(exe_path)
 }
 
 fn build_verified_manifest(
@@ -674,7 +1007,7 @@ fn publish_staged_version_dir(
 
 fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -739,10 +1072,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_expected_manifest_sha256_accepts_sha256_and_ignores_corepack_sha512() {
+    fn parse_expected_manifest_sha256_accepts_sha256_ignores_sha512_and_rejects_unknown_suffixes() {
         let valid_hex = "a".repeat(64);
         assert_eq!(
             parse_expected_manifest_sha256(Some(&format!("sha256.{valid_hex}"))).unwrap(),
+            Some(valid_hex.clone())
+        );
+        assert_eq!(
+            parse_expected_manifest_sha256(Some(&format!("SHA256.{}", "A".repeat(64)))).unwrap(),
             Some(valid_hex)
         );
         assert_eq!(
@@ -751,18 +1088,22 @@ mod tests {
         );
         assert!(parse_expected_manifest_sha256(Some("sha256.not-hex")).is_err());
         assert!(parse_expected_manifest_sha256(Some("sha256.deadbeef")).is_err());
+        assert!(parse_expected_manifest_sha256(Some("sha512.short")).is_err());
+        assert!(parse_expected_manifest_sha256(Some("sha384.deadbeef")).is_err());
+        assert!(parse_expected_manifest_sha256(Some("build.meta")).is_err());
     }
 
     #[cfg(unix)]
     #[test]
-    fn cached_version_lookup_accepts_valid_entry_and_rejects_mode_mtime_size_and_symlink_tampering()
-    {
+    fn cached_version_lookup_accepts_valid_and_umask0002_root_and_rejects_tampering_and_digest_mismatch()
+     {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let tmp = tempfile::tempdir().unwrap();
         let lpm_root = tmp.path().join(".lpm");
         std::fs::create_dir_all(&lpm_root).unwrap();
-        std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Simulate Linux UPG `umask 0002` creating ~/.lpm as 0775.
+        std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o775)).unwrap();
 
         let ver = lpm_semver::Version::parse("0.91.0").unwrap();
         let v_root = versions_root(&lpm_root);
@@ -796,23 +1137,36 @@ mod tests {
             helper_mtime_nanos: None,
         };
         let manifest_path = v_dir.join(VERIFIED_MANIFEST_FILE_NAME);
-        std::fs::write(
+        lpm_common::atomic_write::write_file_atomic_with_options(
             &manifest_path,
             serde_json::to_vec_pretty(&manifest).unwrap(),
+            lpm_common::atomic_write::AtomicWriteOptions::new().owner_only(),
         )
         .unwrap();
 
-        // Valid entry hits.
+        // Valid entry hits even when ~/.lpm has mode 0775 (umask 0002).
         assert_eq!(
             lookup_verified_cached_version(&lpm_root, &ver, Some(&"a".repeat(64))),
             CacheLookup::Hit(exe_path.clone())
         );
 
-        // Wrong declared +sha256 rejects.
-        assert!(matches!(
+        // Wrong declared +sha256 returns ManifestDigestMismatch (no re-download loop).
+        assert_eq!(
             lookup_verified_cached_version(&lpm_root, &ver, Some(&"c".repeat(64))),
+            CacheLookup::ManifestDigestMismatch {
+                cached: "a".repeat(64),
+                expected: "c".repeat(64),
+            }
+        );
+
+        // World-writable ~/.lpm (0777) rejects both pre-stage and lookup.
+        std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_cache_roots_before_stage(&lpm_root).is_err());
+        assert!(matches!(
+            lookup_verified_cached_version(&lpm_root, &ver, None),
             CacheLookup::Invalid(_)
         ));
+        std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         // Writable mode (0755 instead of 0555) rejects.
         std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755)).unwrap();

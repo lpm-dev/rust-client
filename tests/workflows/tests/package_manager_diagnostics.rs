@@ -1010,7 +1010,7 @@ fn pm_on_fail_download_executes_verified_cached_version_and_blocks_repo_opt_in_a
         String::from_utf8_lossy(&tampered_err.stderr)
     );
 
-    // 7. Downgrade below minimum security floor (0.89.0) fails closed even if cached!
+    // 7. Downgrade below 0.91.0 minimum security floor fails closed!
     project.write_file(
         "package.json",
         r#"{
@@ -1026,11 +1026,11 @@ fn pm_on_fail_download_executes_verified_cached_version_and_blocks_repo_opt_in_a
         .expect("spawn below-floor auto-switch check");
     assert!(
         !floor_err.status.success(),
-        "auto-switch below compiled minimum security floor must fail closed"
+        "auto-switch below 0.91.0 minimum security floor must fail closed"
     );
+    let floor_stderr = String::from_utf8_lossy(&floor_err.stderr);
     assert!(
-        String::from_utf8_lossy(&floor_err.stderr).contains("minimum security floor"),
-        "stderr={}",
-        String::from_utf8_lossy(&floor_err.stderr)
+        floor_stderr.contains("minimum security floor (0.91.0)"),
+        "stderr={floor_stderr}"
     );
 }

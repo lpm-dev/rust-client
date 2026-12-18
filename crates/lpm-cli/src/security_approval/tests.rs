@@ -4492,7 +4492,8 @@ fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_u
         let empty_global = crate::commands::config::GlobalConfig::from_table(toml::Table::new());
         let current = lpm_semver::Version::parse("0.92.0").unwrap();
         let compiled_floor = lpm_semver::Version::parse(MIN_AUTO_SWITCH_LPM_VERSION).unwrap();
-        let below_floor = lpm_semver::Version::parse("0.89.0").unwrap();
+        assert_eq!(compiled_floor.to_string(), "0.91.0");
+        let below_floor = lpm_semver::Version::parse("0.90.0").unwrap();
         let downgrade_above_floor = lpm_semver::Version::parse("0.91.0").unwrap();
         let upgrade = lpm_semver::Version::parse("0.93.0").unwrap();
         assert!(downgrade_above_floor >= compiled_floor);
@@ -4500,7 +4501,7 @@ fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_u
         // Upgrades above floor succeed without any unlock.
         authorize_package_manager_auto_switch(&upgrade, &current, &empty_global).unwrap();
 
-        // Below compiled minimum security floor is unconditionally refused.
+        // v0.90.0 (below 0.91.0 compiled minimum security floor) is unconditionally refused.
         let floor_err =
             authorize_package_manager_auto_switch(&below_floor, &current, &empty_global)
                 .unwrap_err();
@@ -4521,12 +4522,9 @@ fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_u
                     "requested_scopes={:?}",
                     ctx.requested_scopes
                 );
-                assert!(
-                    ctx.suggested_command
-                        .as_deref()
-                        .is_some_and(|cmd| cmd.contains("package-manager-downgrade")),
-                    "suggested_command={:?}",
-                    ctx.suggested_command
+                assert_eq!(
+                    ctx.suggested_command.as_deref(),
+                    Some("lpm security unlock package-manager-downgrade --global --ttl 10m")
                 );
             }
             other => panic!("expected SecurityApprovalRequired, got {other:?}"),
@@ -4592,13 +4590,25 @@ fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_u
         );
         persist_authorized_posture(&AuthorizedPosture::default()).unwrap();
 
-        // Managed policy `min-lpm-version` refuses even upgrades below it AND blocks downgrades.
+        // Managed policy `min-lpm-version` refuses upgrades below it AND blocks issuing a downgrade unlock.
         write_managed_policy(temp.path(), "min-lpm-version = \"0.95.0\"\n");
         let managed_err =
             authorize_package_manager_auto_switch(&upgrade, &current, &empty_global).unwrap_err();
         assert!(
             managed_err.to_string().contains("min-lpm-version"),
             "err={managed_err}"
+        );
+        let unlock_blocked = unlock_global_scopes_command(
+            "package-manager-downgrade",
+            &[ApprovalScope::PackageManagerDowngrade],
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            unlock_blocked.to_string().contains("min-lpm-version"),
+            "err={unlock_blocked}"
         );
     });
 }

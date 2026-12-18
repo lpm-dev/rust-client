@@ -3593,6 +3593,15 @@ async fn verify_and_stage_for_standalone(
     staging_anchor: &std::path::Path,
     human_output: bool,
 ) -> Result<StandaloneAssets, StagingFailure> {
+    verify_and_stage_for_standalone_inner(version, staging_anchor, None, human_output).await
+}
+
+async fn verify_and_stage_for_standalone_inner(
+    version: &str,
+    staging_anchor: &std::path::Path,
+    expected_manifest_sha256: Option<&str>,
+    human_output: bool,
+) -> Result<StandaloneAssets, StagingFailure> {
     let (platform, ext) = detect_platform()?;
     let binary_name = standalone_asset_name_for(std::env::consts::OS, platform, ext);
     let asset_url = github_release_download_url(version, &binary_name);
@@ -3601,6 +3610,16 @@ async fn verify_and_stage_for_standalone(
     let release = fetch_verified_release_manifest(&client, version, human_output)
         .await
         .map_err(StagingFailure::ReleaseVerification)?;
+    if let Some(expected) = expected_manifest_sha256
+        && !release.manifest_sha256.eq_ignore_ascii_case(expected)
+    {
+        return Err(StagingFailure::ReleaseVerification(LpmError::SelfUpdate(
+            format!(
+                "SHA256SUMS.txt digest for lpm@{version} ({}) does not match declared +sha256.{expected}",
+                release.manifest_sha256
+            ),
+        )));
+    }
     if !release.entries.contains_key(&binary_name) {
         return Err(StagingFailure::ReleaseVerification(LpmError::SelfUpdate(
             format!(
@@ -3689,18 +3708,14 @@ pub(crate) async fn stage_verified_version_into(
     #[cfg(windows)]
     let staging_anchor = staging_dir.join("lpm.exe");
 
-    let assets = verify_and_stage_for_standalone(version, &staging_anchor, human_output)
-        .await
-        .map_err(StagingFailure::into_error)?;
-
-    if let Some(expected) = expected_manifest_sha256
-        && !assets.audit.manifest_sha256.eq_ignore_ascii_case(expected)
-    {
-        return Err(LpmError::SelfUpdate(format!(
-            "SHA256SUMS.txt digest for lpm@{version} ({}) does not match declared +sha256.{expected}",
-            assets.audit.manifest_sha256
-        )));
-    }
+    let assets = verify_and_stage_for_standalone_inner(
+        version,
+        &staging_anchor,
+        expected_manifest_sha256,
+        human_output,
+    )
+    .await
+    .map_err(StagingFailure::into_error)?;
 
     let manifest_sha256 = assets.audit.manifest_sha256.clone();
     let asset_sha256 = assets.audit.asset_sha256.clone();
@@ -3776,9 +3791,6 @@ pub(crate) async fn stage_verified_version_into(
             .temporary
             .persist(&executable_path)
             .map_err(|error| LpmError::Io(error.error))?;
-        let mut perms = std::fs::metadata(&executable_path)?.permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&executable_path, perms)?;
 
         let (helper_path, helper_sha256) = match assets.staged_helper {
             Some(staged_helper) => {
@@ -3787,6 +3799,9 @@ pub(crate) async fn stage_verified_version_into(
             }
             None => (None, None),
         };
+        let mut perms = std::fs::metadata(&executable_path)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&executable_path, perms)?;
         Ok(StagedVersionInstall {
             executable_path,
             manifest_sha256,

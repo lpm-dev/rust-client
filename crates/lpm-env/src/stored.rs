@@ -145,6 +145,7 @@ const PROCESS_ENV_VARS: &[&str] = &[
     "LPM_SESSION_PROXY",
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
     "LPM_PM_SWITCHED",
+    "LPM_PM_ON_FAIL",
 ];
 
 /// Runtime hooks LPM also removes from the environment a process inherits,

@@ -331,6 +331,13 @@ pub(super) fn managed_policy_blocks_scope(
         {
             Some(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
         }
+        ApprovalScope::PackageManagerDowngrade => {
+            Some(if effective.managed_min_lpm_version.is_some() {
+                super::managed_policy::MIN_LPM_VERSION_POLICY_KEY
+            } else {
+                "managed-policy"
+            })
+        }
         _ => None,
     }?;
     Some(managed_policy_scope_error(
@@ -2111,19 +2118,44 @@ pub fn ensure_runtime_sigstore_posture_for_global(
 }
 
 /// Minimum LPM release version allowed as an auto-switch target. Earlier
-/// releases predate `AuthorizedPosture` unknown-field preservation and newer
-/// supply-chain controls.
-pub const MIN_AUTO_SWITCH_LPM_VERSION: &str = "0.90.0";
+/// releases (including `0.90.0`) predate `AuthorizedPosture` unknown-field
+/// preservation, `block-exotic-subdeps`, `trust-policy`, `min-lpm-version`,
+/// and `LPM_PM_SWITCHED`.
+pub const MIN_AUTO_SWITCH_LPM_VERSION: &str = "0.91.0";
 
 /// Computes the minimum LPM version required to enforce every active control in
 /// `posture`.
 pub fn minimum_lpm_version_for_posture(posture: &AuthorizedPosture) -> lpm_semver::Version {
+    // Exhaustive destructure ensures every new field added to `AuthorizedPosture`
+    // must be classified with its introducing release floor before compiling.
+    let AuthorizedPosture {
+        schema_version: _,
+        updated_at: _,
+        script_policy: _,
+        minimum_release_age_secs: _,
+        minimum_release_age_exclude: _,
+        release_age_policy: _,
+        sandbox_mode: _,
+        sandbox_allow_degraded: _,
+        sigstore_verify: _,
+        typosquat_guard: _,
+        firewall_mode: _,
+        firewall_policies: _,
+        install_time_source_analysis: _,
+        socket_firewall: _,
+        trust_policy: _,
+        trust_policy_exclude: _,
+        trust_policy_ignore_after_secs: _,
+        block_exotic_subdeps: _,
+        extra_fields: _,
+    } = posture;
+
     let mut floor = lpm_semver::Version::parse(MIN_AUTO_SWITCH_LPM_VERSION)
         .expect("MIN_AUTO_SWITCH_LPM_VERSION must be valid semver");
     let control_floors: &[(bool, &str)] = &[
-        (posture.block_exotic_subdeps(), "0.90.0"),
-        (posture.trust_policy().is_no_downgrade(), "0.90.0"),
-        (posture.socket_firewall(), "0.89.0"),
+        (posture.block_exotic_subdeps(), "0.91.0"),
+        (posture.trust_policy().is_no_downgrade(), "0.91.0"),
+        (posture.socket_firewall(), "0.90.0"),
         (
             !matches!(
                 posture.firewall_mode(),
@@ -2156,10 +2188,20 @@ pub fn minimum_lpm_version_for_posture(posture: &AuthorizedPosture) -> lpm_semve
 ///    `force-security-floor = true`, or unknown future posture fields, and
 ///    otherwise requires an active explicit `PackageManagerDowngrade` global
 ///    unlock grant (which is excluded from `DEFAULT_UNLOCK_SCOPES`).
+#[cfg(test)]
 pub fn authorize_package_manager_auto_switch(
     target: &lpm_semver::Version,
     current: &lpm_semver::Version,
     global: &crate::commands::config::GlobalConfig,
+) -> Result<(), LpmError> {
+    authorize_package_manager_auto_switch_with_audit(target, current, global, true)
+}
+
+pub fn authorize_package_manager_auto_switch_with_audit(
+    target: &lpm_semver::Version,
+    current: &lpm_semver::Version,
+    global: &crate::commands::config::GlobalConfig,
+    record_allow_audit: bool,
 ) -> Result<(), LpmError> {
     let effective = super::posture::load_effective_authorized_posture()?;
     let compiled_floor = lpm_semver::Version::parse(MIN_AUTO_SWITCH_LPM_VERSION)
@@ -2263,18 +2305,20 @@ pub fn authorize_package_manager_auto_switch(
         if let Some(grant) =
             super::unlocks::find_active_global_unlock(ApprovalScope::PackageManagerDowngrade, &[])?
         {
-            record_audit_event(
-                AuditRecord::new(
-                    "package-manager-downgrade",
-                    true,
-                    vec![ApprovalScope::PackageManagerDowngrade.as_str().to_string()],
-                )
-                .source(ApprovalSource::GlobalConfig)
-                .unlock_id(grant.id)
-                .detail(format!(
-                    "authorized downgrade from lpm@{current} to lpm@{target}"
-                )),
-            );
+            if record_allow_audit {
+                record_audit_event(
+                    AuditRecord::new(
+                        "package-manager-downgrade",
+                        true,
+                        vec![ApprovalScope::PackageManagerDowngrade.as_str().to_string()],
+                    )
+                    .source(ApprovalSource::GlobalConfig)
+                    .unlock_id(grant.id)
+                    .detail(format!(
+                        "authorized downgrade from lpm@{current} to lpm@{target}"
+                    )),
+                );
+            }
             return Ok(());
         }
 
@@ -2294,10 +2338,11 @@ pub fn authorize_package_manager_auto_switch(
             message,
             vec![ApprovalScope::PackageManagerDowngrade.as_str().to_string()],
             None,
-            Some(
-                "lpm security unlock --global --scope package-manager-downgrade --reason \"allow LPM downgrade\""
-                    .to_string(),
-            ),
+            Some(super::helpers::suggested_unlock_command(
+                ApprovalScope::PackageManagerDowngrade.as_str(),
+                UnlockTargetKind::Global,
+                &[],
+            )),
         ));
     }
 

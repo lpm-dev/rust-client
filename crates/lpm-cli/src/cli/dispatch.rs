@@ -268,17 +268,12 @@ fn command_requests_offline(command: &Commands) -> bool {
 fn handle_package_manager_switch(
     request: &crate::package_manager_switch::PackageManagerSwitchRequest,
 ) -> ! {
-    match crate::package_manager_switch::authorize_and_try_sync_cache_hit(request) {
-        Ok(Some(exe_path)) => {
-            if let Err(error) = crate::package_manager_switch::exec_switched_binary(
-                &exe_path,
-                &request.target_version,
-            ) {
-                exit_with_lpm_error(&error, request.json_output);
-            }
-            std::process::exit(0);
-        }
+    let exe_path = match crate::package_manager_switch::authorize_and_try_sync_cache_hit(request) {
+        Ok(Some(exe_path)) => exe_path,
         Ok(None) => {
+            // Build and drop the temporary Tokio runtime BEFORE spawning/exec'ing
+            // the switched binary so neither the runtime nor the version lock is
+            // ever held across the child process lifetime.
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -288,15 +283,23 @@ fn handle_package_manager_switch(
                     exit_with_lpm_error(&lpm_common::LpmError::Io(err), request.json_output);
                 }
             };
-            let result =
-                runtime.block_on(crate::package_manager_switch::download_and_exec(request));
-            if let Err(error) = result {
-                exit_with_lpm_error(&error, request.json_output);
+            let staged =
+                runtime.block_on(crate::package_manager_switch::download_and_stage(request));
+            drop(runtime);
+            match staged {
+                Ok(exe_path) => exe_path,
+                Err(error) => exit_with_lpm_error(&error, request.json_output),
             }
-            std::process::exit(0);
         }
         Err(error) => exit_with_lpm_error(&error, request.json_output),
+    };
+
+    if let Err(error) =
+        crate::package_manager_switch::exec_switched_binary(&exe_path, &request.target_version)
+    {
+        exit_with_lpm_error(&error, request.json_output);
     }
+    std::process::exit(0);
 }
 
 fn init_tracing_once(command: &Commands, verbose: bool) {

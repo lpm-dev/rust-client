@@ -409,6 +409,7 @@ enum ManifestPmDeclaration {
     DevEngines {
         entries: Vec<DevEngineEntry>,
         invalid_fields: Vec<String>,
+        companion_package_manager: Option<String>,
     },
     PackageManager(Result<String, String>),
 }
@@ -446,10 +447,15 @@ fn extract_manifest_header(raw: &str) -> ParsedManifestHeader {
 
     let (dev_entries, dev_invalid) = parse_dev_engines_package_manager(map.get("devEngines"));
     if !dev_invalid.is_empty() || !dev_entries.is_empty() {
+        let companion_package_manager = map
+            .get("packageManager")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         return ParsedManifestHeader {
             declaration: ManifestPmDeclaration::DevEngines {
                 entries: dev_entries,
                 invalid_fields: dev_invalid,
+                companion_package_manager,
             },
             has_local_workspaces,
         };
@@ -476,6 +482,7 @@ enum DeclarationResolution {
     DevEnginesMismatch {
         entries: Vec<DevEngineEntry>,
         manifest_on_fail: DevEngineOnFail,
+        companion_package_manager: Option<String>,
     },
     PackageManagerInvalid(String),
     PackageManagerLpmMismatch {
@@ -501,6 +508,7 @@ fn classify_declaration(
         ManifestPmDeclaration::DevEngines {
             entries,
             invalid_fields,
+            companion_package_manager,
         } => {
             let manifest_on_fail = entries
                 .last()
@@ -543,6 +551,7 @@ fn classify_declaration(
             DeclarationResolution::DevEnginesMismatch {
                 entries,
                 manifest_on_fail,
+                companion_package_manager,
             }
         }
         ManifestPmDeclaration::PackageManager(Err(reason)) => {
@@ -692,6 +701,7 @@ fn evaluate_classification(
         DeclarationResolution::DevEnginesMismatch {
             entries,
             manifest_on_fail,
+            companion_package_manager,
         } => {
             let mode = effective_dev_engines_mode(manifest_on_fail, configured);
             if mode == PmOnFailMode::Ignore {
@@ -700,7 +710,25 @@ fn evaluate_classification(
             if mode == PmOnFailMode::Download
                 && let Some(target_version) = exact_stable_lpm_pin_from_dev_engines(&entries)
             {
-                return build_switch_outcome(target_version, None, ctx);
+                // Preserve any top-level `packageManager` integrity suffix when it
+                // pins the same exact `lpm@x.y.z` release so SHA-256 constraints
+                // are never silently dropped.
+                let companion_suffix = companion_package_manager
+                    .as_deref()
+                    .and_then(|raw| parse_package_manager_spec(raw).ok())
+                    .and_then(|parsed| {
+                        if !parsed.name.eq_ignore_ascii_case("lpm") {
+                            return None;
+                        }
+                        match parsed.target {
+                            ParsedPackageManagerTarget::Version {
+                                version,
+                                integrity_suffix,
+                            } if version == target_version => integrity_suffix,
+                            _ => None,
+                        }
+                    });
+                return build_switch_outcome(target_version, companion_suffix.as_deref(), ctx);
             }
             let effective_fallback_mode = if mode == PmOnFailMode::Download {
                 if manifest_on_fail == DevEngineOnFail::Error {
@@ -936,7 +964,8 @@ pub fn enforce_on_install_fast_lane(
     };
     let configured = resolve_configured_pm_on_fail(cwd, workspace_root.as_deref(), None)?;
     let manifest_path = cwd.join("package.json");
-    let already_switched = std::env::var(lpm_common::child_env::LPM_PM_SWITCHED_ENV).ok();
+    let already_switched = std::env::var_os(lpm_common::child_env::LPM_PM_SWITCHED_ENV)
+        .map(|v| v.to_string_lossy().into_owned());
     let outcome = evaluate_classification(
         classification,
         EvalContext {
@@ -1051,7 +1080,8 @@ pub fn enforce_for_invocation_dir(
     };
 
     let configured = resolve_configured_pm_on_fail(&project_dir, workspace_root.as_deref(), None)?;
-    let already_switched = std::env::var(lpm_common::child_env::LPM_PM_SWITCHED_ENV).ok();
+    let already_switched = std::env::var_os(lpm_common::child_env::LPM_PM_SWITCHED_ENV)
+        .map(|v| v.to_string_lossy().into_owned());
     let outcome = evaluate_classification(
         classification,
         EvalContext {
@@ -1508,16 +1538,29 @@ mod tests {
             PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
         ));
 
-        // devEngines.packageManager with exact stable lpm triggers Switch.
+        // devEngines.packageManager with exact stable lpm triggers Switch and
+        // preserves any companion top-level packageManager `+sha256` constraint.
         match eval_with(
-            r#"{"devEngines":{"packageManager":{"name":"lpm","version":"0.92.0","onFail":"download"}}}"#,
+            &format!(
+                r#"{{"packageManager":"lpm@0.92.0+sha256.{sha256_hex}","devEngines":{{"packageManager":{{"name":"lpm","version":"0.92.0","onFail":"download"}}}}}}"#
+            ),
             None,
         ) {
             PackageManagerCheckOutcome::Switch(req) => {
                 assert_eq!(req.target_version.to_string(), "0.92.0");
+                assert_eq!(
+                    req.expected_manifest_sha256.as_deref(),
+                    Some(sha256_hex.as_str())
+                );
             }
-            other => panic!("expected Switch, got {other:?}"),
+            other => panic!("expected Switch with companion sha256, got {other:?}"),
         }
+
+        // Unsupported integrity suffix fails closed instead of silently dropping the pin.
+        assert!(matches!(
+            eval_with(r#"{"packageManager":"lpm@0.92.0+sha384.deadbeef"}"#, None),
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(_))
+        ));
 
         // devEngines.packageManager with a range never auto-switches.
         assert!(matches!(
