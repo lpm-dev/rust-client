@@ -60,9 +60,16 @@ pub(super) fn reconcile_project_node_modules(
     preserve_internal_lpm_dir: bool,
 ) -> Result<(), LpmError> {
     let nm = project_dir.join("node_modules");
-    if !nm.exists() {
-        return Ok(());
-    }
+    let entries = match std::fs::read_dir(&nm) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(LpmError::Store(format!(
+                "virtual-store linker: failed to read project node_modules at {}: {e}",
+                nm.display()
+            )));
+        }
+    };
 
     let mut desired = HashSet::new();
     for v2t in targets {
@@ -73,13 +80,6 @@ pub(super) fn reconcile_project_node_modules(
     {
         desired.insert(self_name.to_string());
     }
-
-    let entries = std::fs::read_dir(&nm).map_err(|e| {
-        LpmError::Store(format!(
-            "virtual-store linker: failed to read project node_modules at {}: {e}",
-            nm.display()
-        ))
-    })?;
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -92,18 +92,19 @@ pub(super) fn reconcile_project_node_modules(
             remove_abandoned_temporary(&path)?;
             continue;
         }
-        let is_real_dir = path
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_dir() && !is_symlink_or_junction(&metadata));
-        if preserve_internal_lpm_dir && name == ".lpm" && is_real_dir {
-            continue;
-        }
-        if name.starts_with('@') && is_real_dir {
-            reconcile_scoped_root_dir(&path, &name, &desired)?;
-            if std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none()) {
-                let _ = std::fs::remove_dir(&path);
+        if (preserve_internal_lpm_dir && name == ".lpm") || name.starts_with('@') {
+            let is_real_dir = path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir() && !is_symlink_or_junction(&metadata));
+            if preserve_internal_lpm_dir && name == ".lpm" && is_real_dir {
+                continue;
             }
-            continue;
+            if name.starts_with('@') && is_real_dir {
+                if reconcile_scoped_root_dir(&path, &name, &desired)? == 0 {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                continue;
+            }
         }
         if !desired.contains(name.as_ref()) {
             remove_node_modules_entry(&path, "stale root entry")?;
@@ -117,27 +118,32 @@ pub(super) fn reconcile_scoped_root_dir(
     scope_dir: &Path,
     scope_name: &str,
     desired: &HashSet<String>,
-) -> Result<(), LpmError> {
+) -> Result<usize, LpmError> {
     let entries = std::fs::read_dir(scope_dir).map_err(|e| {
         LpmError::Store(format!(
             "virtual-store linker: failed to read scoped node_modules dir at {}: {e}",
             scope_dir.display()
         ))
     })?;
+    let mut remaining = 0usize;
     for entry in entries.flatten() {
         let child_path = entry.path();
         let child_name = entry.file_name();
         let child_name = child_name.to_string_lossy();
         if lpm_common::atomic_write::is_atomic_temp_name(&child_name) {
-            remove_abandoned_temporary(&child_path)?;
+            if !remove_abandoned_temporary(&child_path)? {
+                remaining += 1;
+            }
             continue;
         }
         let full_name = format!("{scope_name}/{child_name}");
         if !desired.contains(&full_name) {
             remove_node_modules_entry(&child_path, "stale scoped root entry")?;
+        } else {
+            remaining += 1;
         }
     }
-    Ok(())
+    Ok(remaining)
 }
 
 /// How old an atomic-write temporary in `node_modules` must be before the
@@ -146,7 +152,7 @@ pub(super) fn reconcile_scoped_root_dir(
 /// each into place within milliseconds.
 const ABANDONED_TEMPORARY_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-fn remove_abandoned_temporary(path: &Path) -> Result<(), LpmError> {
+fn remove_abandoned_temporary(path: &Path) -> Result<bool, LpmError> {
     let abandoned = path
         .symlink_metadata()
         .and_then(|metadata| metadata.modified())
@@ -157,8 +163,9 @@ fn remove_abandoned_temporary(path: &Path) -> Result<(), LpmError> {
         });
     if abandoned {
         remove_node_modules_entry(path, "abandoned temporary")?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) fn remove_node_modules_entry(path: &Path, label: &str) -> Result<(), LpmError> {
@@ -224,28 +231,26 @@ pub(super) fn create_root_symlinks(
             link_path.push(&nm);
             link_path.push(&root_name);
             ensure_link_parent_dir(&nm, &link_path, "root symlink")?;
-            if symlink_points_to(&link_path, target_path) {
-                count += 1;
-                continue;
+            let mut exists_on_disk = true;
+            match std::fs::read_link(&link_path) {
+                Ok(existing)
+                    if lpm_common::link_targets_equivalent(&existing, &link_path, target_path) =>
+                {
+                    count += 1;
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    exists_on_disk = false;
+                }
+                _ => {}
             }
-            // Best-effort cleanup: if a stale symlink/file is at the
-            // slot, remove before re-creating. Should be a no-op after
-            // `cleanup_v1_state` already wiped node_modules — defensive
-            // guard for direct callers.
-            //
-            // A concurrent install racing on the same project can
-            // re-populate the slot between cleanup and create, causing
-            // `AlreadyExists`. Tolerate one retry after a second cleanup
-            // pass; if it still fails, escalate.
             for attempt in 0..2u8 {
-                if link_path.symlink_metadata().is_ok() {
+                if (exists_on_disk || attempt > 0) && link_path.symlink_metadata().is_ok() {
                     let _ = remove_path_entry(&link_path);
                 }
                 match create_dir_symlink_or_junction(target_path, &link_path) {
                     Ok(()) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                        // A racing installer re-populated the slot
-                        // between our remove and create. Loop once.
                         continue;
                     }
                     Err(e) => {
@@ -368,7 +373,12 @@ pub(super) fn ensure_link_parent_dir(
         return Ok(());
     }
     match parent.symlink_metadata() {
-        Ok(_) => ensure_real_dir(parent, label),
+        Ok(metadata) => crate::validation::validate_real_dir_metadata(
+            parent,
+            &metadata,
+            label,
+            "virtual-store linker: ",
+        ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(parent).map_err(|e| {
                 LpmError::Store(format!(

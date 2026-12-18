@@ -131,18 +131,13 @@ fn validate_project_node_modules_metadata(
     Ok(())
 }
 
-pub(crate) fn ensure_real_dir_with_prefix(
+pub(crate) fn validate_real_dir_metadata(
     path: &Path,
+    metadata: &std::fs::Metadata,
     label: &str,
     prefix: &str,
 ) -> Result<(), LpmError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| {
-        LpmError::Store(format!(
-            "{prefix}failed to inspect {label} directory at {}: {e}",
-            path.display()
-        ))
-    })?;
-    if is_symlink_or_junction(&metadata) {
+    if is_symlink_or_junction(metadata) {
         return Err(LpmError::Store(format!(
             "{prefix}refusing to write {label} through symlinked directory {}",
             path.display()
@@ -157,9 +152,23 @@ pub(crate) fn ensure_real_dir_with_prefix(
     Ok(())
 }
 
+pub(crate) fn ensure_real_dir_with_prefix(
+    path: &Path,
+    label: &str,
+    prefix: &str,
+) -> Result<(), LpmError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| {
+        LpmError::Store(format!(
+            "{prefix}failed to inspect {label} directory at {}: {e}",
+            path.display()
+        ))
+    })?;
+    validate_real_dir_metadata(path, &metadata, label, prefix)
+}
+
 pub(crate) fn ensure_child_dir(dir: &Path, label: &str) -> Result<(), LpmError> {
     match dir.symlink_metadata() {
-        Ok(_) => ensure_real_dir(dir, label),
+        Ok(metadata) => validate_real_dir_metadata(dir, &metadata, label, ""),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir)?;
             ensure_real_dir(dir, label)
@@ -316,25 +325,106 @@ pub(crate) fn validate_bin_target_confined(
         }
     }
 
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+        use rustix::io::Errno;
+
+        if !script_path.ends_with('/')
+            && let Ok(mut dir_fd) = rustix::fs::openat(
+                rustix::fs::CWD,
+                pkg_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        {
+            let mut components = rel_path
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(name) => Some(name),
+                    _ => None,
+                })
+                .peekable();
+            while let Some(name) = components.next() {
+                if components.peek().is_some() {
+                    match rustix::fs::openat(
+                        &dir_fd,
+                        name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(next_fd) => dir_fd = next_fd,
+                        Err(Errno::NOENT) => {
+                            return Err(format!(
+                                "cannot resolve bin target \"{script_path}\": No such file or directory"
+                            ));
+                        }
+                        // On macOS, `openat(O_DIRECTORY | O_NOFOLLOW)` returns `ENOTDIR` for
+                        // directory symlinks; fall back to canonical containment validation.
+                        Err(_) => break,
+                    }
+                } else {
+                    match rustix::fs::statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::Symlink => {
+                            return Ok(());
+                        }
+                        Ok(_) => break,
+                        Err(Errno::NOENT | Errno::NOTDIR) => {
+                            return Err(format!(
+                                "cannot resolve bin target \"{script_path}\": No such file or directory"
+                            ));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
     validate_bin_target(pkg_dir, script_path).map(|_| ())
 }
 
 #[cfg(test)]
 mod bin_target_confined_tests {
-    use super::validate_bin_target_confined;
+    use super::{validate_bin_target, validate_bin_target_confined};
 
     #[test]
     fn confined_bin_validation_accepts_contained_targets_and_rejects_escapes() {
         let root = tempfile::tempdir().unwrap();
         let pkg = root.path().join("pkg");
         std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        std::fs::create_dir_all(pkg.join("dist/bin")).unwrap();
         std::fs::write(pkg.join("bin/cli.js"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(pkg.join("dist/bin/real.js"), "#!/usr/bin/env node\n").unwrap();
         std::fs::write(root.path().join("outside.js"), "console.log('nope')\n").unwrap();
 
         assert!(validate_bin_target_confined(&pkg, "bin/cli.js").is_ok());
         assert!(validate_bin_target_confined(&pkg, "./bin/cli.js").is_ok());
+        assert_eq!(
+            validate_bin_target_confined(&pkg, "bin/cli.js/").is_ok(),
+            validate_bin_target(&pkg, "bin/cli.js/").is_ok(),
+            "trailing-slash behavior must match validate_bin_target"
+        );
         assert!(validate_bin_target_confined(&pkg, "bin/missing.js").is_err());
         assert!(validate_bin_target_confined(&pkg, "../outside.js").is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(pkg.join("dist/bin"), pkg.join("linked-bin")).unwrap();
+            assert!(
+                validate_bin_target_confined(&pkg, "linked-bin/real.js").is_ok(),
+                "in-package symlinked directory must remain valid"
+            );
+
+            let outside_dir = root.path().join("outside-dir");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::fs::write(outside_dir.join("escape.js"), "console.log('escape')\n").unwrap();
+            std::os::unix::fs::symlink(&outside_dir, pkg.join("escape-dir")).unwrap();
+            assert!(
+                validate_bin_target_confined(&pkg, "escape-dir/escape.js").is_err(),
+                "symlinked directory escaping package root must be rejected"
+            );
+        }
         assert!(validate_bin_target_confined(&pkg, "/etc/passwd").is_err());
 
         #[cfg(unix)]

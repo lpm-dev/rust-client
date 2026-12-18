@@ -318,7 +318,6 @@ where
                     .map_err(LpmError::Io)?
                     .map(|path| path.into_owned())
             };
-            validate_tar_path(&path, limits)?;
             if let Some(link_name) = &link_name {
                 validate_tar_path(link_name, limits)?;
             }
@@ -732,42 +731,53 @@ fn decompress_gzip_libdeflate_with_limits_and_budget<'a>(
     else {
         return Ok(BufferedGzipDecode::NeedsStreaming);
     };
-    let mut decompressor = libdeflater::Decompressor::new();
-    loop {
-        let mut output = system_buffer::SystemBuffer::zeroed(capacity);
-        match decompressor.gzip_decompress(compressed, &mut output) {
-            Ok(actual) => {
-                output.truncate(actual);
-                return Ok(BufferedGzipDecode::Decoded(BufferedGzipOutput {
-                    data: output,
-                    _budget: budget,
-                }));
-            }
-            Err(libdeflater::DecompressionError::InsufficientSpace) => {
-                if capacity >= max_buffered {
-                    return Ok(BufferedGzipDecode::NeedsStreaming);
+    std::thread_local! {
+        static LIBDEFLATE_DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    LIBDEFLATE_DECOMPRESSOR.with(|cell| {
+        let mut borrowed = cell.try_borrow_mut().ok();
+        let mut fallback = None;
+        let decompressor = match borrowed.as_deref_mut() {
+            Some(d) => d,
+            None => fallback.insert(libdeflater::Decompressor::new()),
+        };
+        loop {
+            let mut output = system_buffer::SystemBuffer::zeroed(capacity);
+            match decompressor.gzip_decompress(compressed, &mut output) {
+                Ok(actual) => {
+                    output.truncate(actual);
+                    return Ok(BufferedGzipDecode::Decoded(BufferedGzipOutput {
+                        data: output,
+                        _budget: budget,
+                    }));
                 }
-                // Drop the old buffer FIRST so its bytes leave the
-                // process before we acquire the larger budget — keeps
-                // peak memory at `new_capacity` rather than
-                // `old + new`.
-                drop(output);
-                capacity = capacity.saturating_mul(2).min(max_buffered);
-                drop(budget);
-                let Some(grown_budget) =
-                    extract_budget.try_acquire(capacity.saturating_add(compressed.len()) as u64)
-                else {
-                    return Ok(BufferedGzipDecode::NeedsStreaming);
-                };
-                budget = grown_budget;
-            }
-            Err(e) => {
-                return Err(LpmError::Archive(format!(
-                    "gzip decompression failed: {e:?}"
-                )));
+                Err(libdeflater::DecompressionError::InsufficientSpace) => {
+                    if capacity >= max_buffered {
+                        return Ok(BufferedGzipDecode::NeedsStreaming);
+                    }
+                    // Drop the old buffer FIRST so its bytes leave the
+                    // process before we acquire the larger budget — keeps
+                    // peak memory at `new_capacity` rather than
+                    // `old + new`.
+                    drop(output);
+                    capacity = capacity.saturating_mul(2).min(max_buffered);
+                    drop(budget);
+                    let Some(grown_budget) = extract_budget
+                        .try_acquire(capacity.saturating_add(compressed.len()) as u64)
+                    else {
+                        return Ok(BufferedGzipDecode::NeedsStreaming);
+                    };
+                    budget = grown_budget;
+                }
+                Err(e) => {
+                    return Err(LpmError::Archive(format!(
+                        "gzip decompression failed: {e:?}"
+                    )));
+                }
             }
         }
-    }
+    })
 }
 
 /// Maximum total extraction size (5 GB) — prevents zip-bomb / tar-bomb attacks.
@@ -2308,45 +2318,58 @@ fn strip_first_component(path: &Path) -> Option<PathBuf> {
 /// `?`, `*` and others): Windows can't create that file. Elsewhere these are
 /// ordinary names, and npm unpacks them.
 pub fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>, LpmError> {
-    let Some(relative_path) = strip_first_component(path) else {
+    let mut components = path.components();
+    if components.next().is_none() {
         return Ok(None);
-    };
-    if relative_path.components().any(|component| {
-        component
+    }
+    let mut relative_path = PathBuf::new();
+    let mut pending_error: Option<LpmError> = None;
+
+    for component in components {
+        if component
             .as_os_str()
             .to_str()
             .is_some_and(lpm_common::names::is_git_dir_name)
-    }) {
+        {
+            return Ok(None);
+        }
+        if pending_error.is_none() {
+            match component {
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    pending_error = Some(path_traversal_error(path));
+                }
+                #[cfg(windows)]
+                Component::Normal(name)
+                    if lpm_common::names::is_windows_device_name(&name.to_string_lossy()) =>
+                {
+                    pending_error = Some(LpmError::Archive(format!(
+                        "reserved Windows device name in tarball entry: {}",
+                        path.display()
+                    )));
+                }
+                #[cfg(windows)]
+                Component::Normal(name)
+                    if lpm_common::names::has_character_windows_forbids(
+                        &name.to_string_lossy(),
+                    ) =>
+                {
+                    pending_error = Some(LpmError::Archive(format!(
+                        "invalid Windows filename characters in tarball entry: {}",
+                        path.display()
+                    )));
+                }
+                Component::Normal(_) | Component::CurDir => {}
+            }
+        }
+        relative_path.push(component);
+    }
+
+    if relative_path.as_os_str().is_empty() {
         return Ok(None);
     }
-
-    for component in relative_path.components() {
-        match component {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(path_traversal_error(path));
-            }
-            #[cfg(windows)]
-            Component::Normal(name)
-                if lpm_common::names::is_windows_device_name(&name.to_string_lossy()) =>
-            {
-                return Err(LpmError::Archive(format!(
-                    "reserved Windows device name in tarball entry: {}",
-                    path.display()
-                )));
-            }
-            #[cfg(windows)]
-            Component::Normal(name)
-                if lpm_common::names::has_character_windows_forbids(&name.to_string_lossy()) =>
-            {
-                return Err(LpmError::Archive(format!(
-                    "invalid Windows filename characters in tarball entry: {}",
-                    path.display()
-                )));
-            }
-            Component::Normal(_) | Component::CurDir => {}
-        }
+    if let Some(error) = pending_error {
+        return Err(error);
     }
-
     Ok(Some(relative_path))
 }
 
@@ -2554,6 +2577,18 @@ fn case_fold_path_key_into(path: &Path, key: &mut String) {
 }
 
 fn append_case_fold_component_key(key: &mut String, component: &OsStr) {
+    let encoded = component.as_encoded_bytes();
+    if encoded.is_ascii() {
+        let mut end = encoded.len();
+        while end > 0 && matches!(encoded[end - 1], b' ' | b'.') {
+            end -= 1;
+        }
+        key.reserve(end);
+        for &byte in &encoded[..end] {
+            key.push(byte.to_ascii_lowercase() as char);
+        }
+        return;
+    }
     let component = component.to_string_lossy();
     let trimmed = component.trim_end_matches([' ', '.']);
     for ch in trimmed.chars() {

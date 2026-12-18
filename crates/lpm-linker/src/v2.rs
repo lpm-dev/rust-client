@@ -684,16 +684,19 @@ fn link_v2_one_inner(
         post_stage,
         force_restage,
     )?;
-    if !entry.freshly_populated {
-        plan.reused_link_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(entry.key.dir_name().to_string());
-    } else if force_restage {
-        plan.reused_link_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(entry.key.dir_name());
+    #[cfg(target_os = "linux")]
+    if !plan.compatibility_bin_names.is_empty() {
+        if !entry.freshly_populated {
+            plan.reused_link_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(entry.key.dir_name().to_string());
+        } else if force_restage {
+            plan.reused_link_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(entry.key.dir_name());
+        }
     }
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),

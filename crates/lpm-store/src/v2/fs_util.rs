@@ -145,12 +145,12 @@ fn read_verified_tier_identity(path: &Path) -> Option<StoreTierDirIdentity> {
 }
 
 fn ensured_store_tiers()
--> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, StoreTierDirIdentity>> {
+-> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, StoreTierDirIdentity>> {
     use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{LazyLock, RwLock};
 
-    static ENSURED: LazyLock<Mutex<HashMap<PathBuf, StoreTierDirIdentity>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static ENSURED: LazyLock<RwLock<HashMap<PathBuf, StoreTierDirIdentity>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
     &ENSURED
 }
 
@@ -164,7 +164,7 @@ pub(crate) fn ensure_store_tier_dir_locked_once(path: &Path) -> std::io::Result<
     use std::sync::PoisonError;
 
     let cached_identity = ensured_store_tiers()
-        .lock()
+        .read()
         .unwrap_or_else(PoisonError::into_inner)
         .get(path)
         .copied();
@@ -173,14 +173,14 @@ pub(crate) fn ensure_store_tier_dir_locked_once(path: &Path) -> std::io::Result<
             return Ok(());
         }
         ensured_store_tiers()
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(path);
     }
     ensure_store_tier_dir_locked(path)?;
     if let Some(identity) = read_verified_tier_identity(path) {
         ensured_store_tiers()
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.to_path_buf(), identity);
     }
@@ -191,7 +191,7 @@ pub(crate) fn invalidate_hardened_store_tier(path: &Path) {
     use std::sync::PoisonError;
 
     ensured_store_tiers()
-        .lock()
+        .write()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(path);
 }

@@ -153,16 +153,40 @@ fn materialize_dir_recursive(
     allow_hardlinks: bool,
     warm_source: bool,
 ) -> Result<(), LpmError> {
+    materialize_dir_recursive_inner(src, dst, allow_hardlinks, warm_source, true, true)
+}
+
+fn materialize_dir_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    allow_hardlinks: bool,
+    warm_source: bool,
+    allow_clonefile: bool,
+    create_parents: bool,
+) -> Result<(), LpmError> {
     // On macOS, try clonefile first (copies entire directory tree as CoW in one syscall)
     #[cfg(target_os = "macos")]
-    {
-        if try_clonefile(src, dst) {
-            return Ok(());
-        }
+    if allow_clonefile && try_clonefile(src, dst) {
+        return Ok(());
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = allow_clonefile;
 
     // Fallback: file-by-file hardlink/copy
-    std::fs::create_dir_all(dst)?;
+    if create_parents {
+        std::fs::create_dir_all(dst)?;
+    } else {
+        match std::fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(dst)?;
+                if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -171,7 +195,14 @@ fn materialize_dir_recursive(
 
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            materialize_dir_recursive(&src_path, &dst_path, allow_hardlinks, warm_source)?;
+            materialize_dir_recursive_inner(
+                &src_path,
+                &dst_path,
+                allow_hardlinks,
+                warm_source,
+                false,
+                false,
+            )?;
         } else if file_type.is_symlink() {
             return Err(LpmError::Store(format!(
                 "refusing to follow symlink while linking package store entry: {}",
@@ -261,5 +292,39 @@ mod libc {
             dst: *const std::os::raw::c_char,
             flags: u32,
         ) -> std::os::raw::c_int;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_materialization_rejects_regular_file_and_symlink_destination_collisions() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(src.join("empty-sub")).unwrap();
+
+        let dst_file = root.path().join("dst-file");
+        std::fs::create_dir_all(&dst_file).unwrap();
+        std::fs::write(dst_file.join("empty-sub"), b"not a directory").unwrap();
+        assert!(
+            materialize_dir_recursive_inner(&src, &dst_file, false, false, false, false).is_err(),
+            "empty source directory must not materialize over an existing regular file"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = root.path().join("real-target");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let dst_link = root.path().join("dst-link");
+            std::fs::create_dir_all(&dst_link).unwrap();
+            std::os::unix::fs::symlink(&real_dir, dst_link.join("empty-sub")).unwrap();
+            assert!(
+                materialize_dir_recursive_inner(&src, &dst_link, false, false, false, false)
+                    .is_err(),
+                "materialization must not follow an existing directory symlink at destination"
+            );
+        }
     }
 }

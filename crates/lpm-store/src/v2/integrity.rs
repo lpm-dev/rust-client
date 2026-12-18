@@ -1438,9 +1438,17 @@ pub(crate) fn object_tree_snapshot_matches_with_timings(
 
 pub(crate) fn read_tree_snapshot(dir: &Path) -> Option<TreeSnapshot> {
     let path = dir.join(TREE_SNAPSHOT_FILENAME);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+    let text = match lpm_common::read_text_file_capped_nofollow(&path, TREE_SNAPSHOT_MAX_BYTES) {
+        Ok(text) => text,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return None,
+        Err(lpm_common::BoundedReadError::TooLarge { limit, .. }) => {
+            tracing::debug!(
+                target = %path.display(),
+                limit,
+                "virtual store: ignoring oversized tree snapshot"
+            );
+            return None;
+        }
         Err(error) => {
             tracing::debug!(
                 target = %path.display(),
@@ -1449,28 +1457,7 @@ pub(crate) fn read_tree_snapshot(dir: &Path) -> Option<TreeSnapshot> {
             return None;
         }
     };
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return None;
-    }
-    if metadata.len() > TREE_SNAPSHOT_MAX_BYTES {
-        tracing::debug!(
-            target = %path.display(),
-            bytes = metadata.len(),
-            "virtual store: ignoring oversized tree snapshot"
-        );
-        return None;
-    }
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::debug!(
-                target = %path.display(),
-                "virtual store: ignoring unreadable tree snapshot: {error}"
-            );
-            return None;
-        }
-    };
-    let snapshot: TreeSnapshot = match serde_json::from_slice(&bytes) {
+    let snapshot: TreeSnapshot = match serde_json::from_str(&text) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::debug!(

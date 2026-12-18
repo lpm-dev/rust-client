@@ -143,6 +143,12 @@ pub(crate) fn read_object_record(object_dir: &Path) -> Option<ObjectRecord> {
     }
 }
 
+/// Pre-serialized object record created before publish so settlement avoids re-encoding JSON.
+pub(crate) struct PreparedObjectRecord {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
 /// Write the record for an object about to be renamed into `object_dir`,
 /// so the object is never visible without one.
 ///
@@ -155,17 +161,17 @@ pub(crate) fn read_object_record(object_dir: &Path) -> Option<ObjectRecord> {
 pub(crate) fn write_object_record_before_publish(
     object_dir: &Path,
     record: &ObjectRecord,
-) -> Result<(), LpmError> {
+) -> Result<PreparedObjectRecord, LpmError> {
     let path = object_record_path(object_dir)?;
     let bytes = record.to_bytes()?;
     ensure_record_dir(&path)?;
     match create_record(&path, &bytes) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(PreparedObjectRecord { path, bytes }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if record_is_torn(&path) {
                 replace_record_bytes(&path, &bytes)?;
             }
-            Ok(())
+            Ok(PreparedObjectRecord { path, bytes })
         }
         Err(error) => Err(LpmError::Store(format!(
             "failed to write virtual-store object record at {}: {error}",
@@ -183,14 +189,25 @@ pub(crate) fn settle_object_record_after_publish(
 ) -> Result<(), LpmError> {
     let path = object_record_path(object_dir)?;
     let bytes = record.to_bytes()?;
-    if parent_is_real_dir(&path)
-        && lpm_common::read_text_file_capped_nofollow(&path, OBJECT_RECORD_MAX_BYTES)
+    let prepared = PreparedObjectRecord { path, bytes };
+    settle_object_record_after_publish_prepared(object_dir, record, &prepared)
+}
+
+pub(crate) fn settle_object_record_after_publish_prepared(
+    object_dir: &Path,
+    record: &ObjectRecord,
+    prepared: &PreparedObjectRecord,
+) -> Result<(), LpmError> {
+    let path = &prepared.path;
+    let bytes = &prepared.bytes;
+    if parent_is_real_dir(path)
+        && lpm_common::read_text_file_capped_nofollow(path, OBJECT_RECORD_MAX_BYTES)
             .is_ok_and(|current| current.as_bytes() == bytes.as_slice())
     {
         return Ok(());
     }
-    ensure_record_dir(&path)?;
-    match replace_record_bytes(&path, &bytes) {
+    ensure_record_dir(path)?;
+    match replace_record_bytes(path, bytes) {
         Ok(()) => Ok(()),
         // The object is already in place. A record that names the same
         // source, identity and tree still describes it, so only a missing or
@@ -641,5 +658,35 @@ mod tests {
 
         assert!(!has_object_record(&object));
         assert_eq!(read_object_record(&object), None);
+    }
+
+    #[test]
+    fn prepared_settle_replaces_record_overwritten_between_write_and_settle() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let expected = record("sha512-AAAA");
+        let other = record("sha512-BBBB");
+        let prepared = write_object_record_before_publish(&object, &expected).unwrap();
+
+        let path = object_record_path(&object).unwrap();
+        std::fs::write(&path, other.to_bytes().unwrap()).unwrap();
+        assert_eq!(read_object_record(&object), Some(other));
+
+        settle_object_record_after_publish_prepared(&object, &expected, &prepared).unwrap();
+        assert_eq!(read_object_record(&object), Some(expected));
+    }
+
+    #[test]
+    fn prepared_settle_recreates_externally_removed_record() {
+        let root = tempfile::tempdir().unwrap();
+        let object = object_dir(root.path());
+        let expected = record("sha512-AAAA");
+        let prepared = write_object_record_before_publish(&object, &expected).unwrap();
+
+        remove_object_record_best_effort(&object);
+        assert!(!has_object_record(&object));
+
+        settle_object_record_after_publish_prepared(&object, &expected, &prepared).unwrap();
+        assert_eq!(read_object_record(&object), Some(expected));
     }
 }
