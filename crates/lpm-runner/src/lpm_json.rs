@@ -106,6 +106,9 @@ pub struct LpmJsonConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub env_schema_resolution: Option<std::sync::Arc<lpm_env_source::SchemaSnapshot>>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub root_content_digest: Option<[u8; 32]>,
 
     /// Optional advisory broker conversion hints (`key -> { presetId, reason? }`).
     /// Strictly preset-ID-only: Vault loads hosts, placements, and trust roots
@@ -1175,6 +1178,8 @@ fn finalize_parsed_lpm_json(
     project_dir: Option<&Path>,
     root: Option<std::sync::Arc<cap_std::fs::Dir>>,
 ) -> Result<LpmJsonConfig, ConfigReadError> {
+    use sha2::Digest as _;
+    config.root_content_digest = Some(sha2::Sha256::digest(content.as_bytes()).into());
     validate_task_cache_globs(&config)?;
 
     if let Some(vault_id) = config.vault.as_deref()

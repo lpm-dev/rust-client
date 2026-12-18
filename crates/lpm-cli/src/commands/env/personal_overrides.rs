@@ -87,7 +87,8 @@ fn set(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let (environment, config) = environment_with_config(env_input, project_dir)?;
-    let manifest_snapshot = super::write_validation::ManifestWriteSnapshot::capture(project_dir);
+    let manifest_snapshot =
+        super::write_validation::ManifestWriteSnapshot::from_config(config.as_ref());
     let request = super::value_input::Request {
         entries: &values.entries,
         stdin: values.stdin,

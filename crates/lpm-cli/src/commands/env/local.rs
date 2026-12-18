@@ -11,7 +11,8 @@ pub(super) fn env_set(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
-    let manifest_snapshot = super::write_validation::ManifestWriteSnapshot::capture(project_dir);
+    let manifest_snapshot =
+        super::write_validation::ManifestWriteSnapshot::from_config(config.as_ref());
     let env_label = resolved_env.as_deref().unwrap_or("default");
     let request = super::value_input::Request {
         entries: &values.entries,
@@ -350,7 +351,8 @@ pub(super) fn env_import(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
-    let manifest_snapshot = super::write_validation::ManifestWriteSnapshot::capture(project_dir);
+    let manifest_snapshot =
+        super::write_validation::ManifestWriteSnapshot::from_config(config.as_ref());
     let env_label = resolved_env.as_deref().unwrap_or("default");
 
     let verify_snapshot = || manifest_snapshot.verify(project_dir, config.as_ref());

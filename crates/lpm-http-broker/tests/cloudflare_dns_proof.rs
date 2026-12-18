@@ -336,42 +336,44 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
     //    and `_method` / `X-HTTP-Method-Override` smuggling are all refused BEFORE hitting upstream.
     let hits_before_negatives = hits.load(Ordering::SeqCst);
 
-    for (method, path, extra) in [
-        (Method::POST, allowed_path.as_str(), &[][..]),
+    for (method, path, extra, expect_strict_403) in [
+        (Method::POST, allowed_path.as_str(), &[][..], true),
         (
             Method::PATCH,
             "/client/v4/zones/zone_demo_01/dns_records/rec_1",
             &[][..],
+            true,
         ),
         (
             Method::DELETE,
             "/client/v4/zones/zone_demo_01/dns_records/rec_1",
             &[][..],
+            true,
         ),
         (
             Method::GET,
             "/client/v4/zones/zone_other_99/dns_records",
             &[][..],
+            true,
         ),
-        (
-            Method::HEAD,
-            allowed_path.as_str(),
-            &[][..],
-        ),
+        (Method::HEAD, allowed_path.as_str(), &[][..], true),
         (
             Method::GET,
             "/client/v4/zones/zone_demo_01/dns_records/../../../user/tokens",
             &[][..],
+            false,
         ),
         (
             Method::GET,
             "/client/v4/zones/zone_demo_01/dns_records/%2e%2e/%2e%2e/user/tokens",
             &[][..],
+            false,
         ),
         (
             Method::GET,
             "/client/v4/zones/zone_demo_01/dns_records_x",
             &[][..],
+            true,
         ),
     ] {
         let (code, err_body) = send_proxied_h1(
@@ -384,10 +386,18 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
             extra,
         )
         .await;
-        assert!(
-            code == StatusCode::FORBIDDEN || code == StatusCode::BAD_REQUEST,
-            "expected 400 or 403 for {method} {path}, got {code}: {err_body}"
-        );
+        if expect_strict_403 {
+            assert_eq!(
+                code,
+                StatusCode::FORBIDDEN,
+                "expected 403 for {method} {path}, got {code}: {err_body}"
+            );
+        } else {
+            assert!(
+                code == StatusCode::FORBIDDEN || code == StatusCode::BAD_REQUEST,
+                "expected 400 or 403 for {method} {path}, got {code}: {err_body}"
+            );
+        }
         assert!(!err_body.contains(REAL_CF_TOKEN));
     }
 
@@ -508,8 +518,8 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
         .env("CURL_CA_BUNDLE", &ca_path)
         .env("CLOUDFLARE_ZONE_ID", ALLOWED_ZONE_ID)
         .env("CLOUDFLARE_API_TOKEN", standin);
+    let hits_before_curl = hits.load(Ordering::SeqCst);
     if let Ok(curl_out) = curl_cmd.output() {
-        let before_curl_hits = hits.load(Ordering::SeqCst);
         assert!(
             curl_out.status.success(),
             "curl via broker failed: stdout={} stderr={}",
@@ -519,9 +529,10 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
         let stdout = String::from_utf8_lossy(&curl_out.stdout);
         assert!(stdout.contains("app.example.com"));
         assert!(!stdout.contains(REAL_CF_TOKEN));
-        assert!(
-            before_curl_hits >= 2,
-            "curl must have reached the fake local upstream via broker"
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_before_curl + 1,
+            "curl must have incremented the fake local upstream hit count by exactly 1"
         );
     }
 

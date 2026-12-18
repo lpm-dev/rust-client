@@ -1833,6 +1833,11 @@ pub(crate) fn load_project_env_layers_for_inspect(
     vault_env: Option<&[String]>,
     target_key: &str,
 ) -> Result<(ProjectEnvLayers, Option<String>), LpmError> {
+    if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
+        && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
+    {
+        return Ok((ProjectEnvLayers::default(), None));
+    }
     let mut cache = DotenvFileCache::default();
     let layers = load_project_env_layers_with_vault_env_cached(
         project_dir,
@@ -2006,6 +2011,17 @@ pub struct DotenvFileCache {
     bound_project_dir: Option<PathBuf>,
     project_root: Option<Result<PathBuf, String>>,
     files: HashMap<String, Result<HashMap<String, String>, String>>,
+}
+
+impl Drop for DotenvFileCache {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        for map in self.files.values_mut().flatten() {
+            for value in map.values_mut() {
+                value.zeroize();
+            }
+        }
+    }
 }
 
 impl DotenvFileCache {
@@ -2217,8 +2233,7 @@ fn find_key_in_dotenv_cascade_cached(
         standard_dotenv_paths(env_name)
     };
 
-    let mut winning_file: Option<String> = None;
-    for path in file_paths {
+    for path in file_paths.into_iter().rev() {
         let parsed = cache.load_file(project_dir, &path)?;
         let matches = if cfg!(windows) {
             parsed.keys().any(|k| k.eq_ignore_ascii_case(target_key))
@@ -2226,10 +2241,10 @@ fn find_key_in_dotenv_cascade_cached(
             parsed.contains_key(target_key)
         };
         if matches {
-            winning_file = Some(path);
+            return Ok(Some(path));
         }
     }
-    Ok(winning_file)
+    Ok(None)
 }
 
 fn standard_dotenv_paths(mode: Option<&str>) -> Vec<String> {
@@ -2425,6 +2440,7 @@ fn evaluate_child_env_with_case_policy(
         vars,
         overrides,
         origins,
+        stripped_vault_keys,
         protection,
         brokered,
         values_environment,
@@ -2495,8 +2511,17 @@ fn evaluate_child_env_with_case_policy(
                 }
             }
         }
+        let is_stripped_key = |key: &str| {
+            stripped_vault_keys.iter().any(|k| {
+                if case_insensitive {
+                    k.eq_ignore_ascii_case(key)
+                } else {
+                    k == key
+                }
+            })
+        };
         let is_brokered_key = |key: &str| {
-            if !protection.is_protected() {
+            if !protection.is_protected() || is_stripped_key(key) {
                 return false;
             }
             let in_requested = !requested_environment.is_empty()

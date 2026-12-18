@@ -18,6 +18,12 @@ impl ZeroizingSecretMap {
     fn with_capacity(cap: usize) -> Self {
         Self(HashMap::with_capacity(cap))
     }
+
+    fn insert_secret(&mut self, key: String, value: String) {
+        if let Some(mut old) = self.0.insert(key, value) {
+            old.zeroize();
+        }
+    }
 }
 
 impl std::ops::Deref for ZeroizingSecretMap {
@@ -543,7 +549,7 @@ fn preview_stored_write_env_with_case_policy(
 
     // Evaluate stored values without personal overrides so a valid local
     // override on this machine never masks an invalid shared project write.
-    let mut before = check_stored_env_slice(
+    let (mut before, before_groups) = check_stored_env_slice_with_groups(
         validator,
         environment,
         own,
@@ -554,12 +560,19 @@ fn preview_stored_write_env_with_case_policy(
         context,
         case_insensitive,
     )?;
+    let reads_default_before = before.reads_default_environment;
+    let before_signatures: BTreeSet<(String, String)> = before
+        .errors
+        .iter()
+        .map(problem_signature)
+        .collect();
+    wipe_stored_check(&mut before);
 
     let mut candidate_own = ZeroizingSecretMap::new(own.cloned().unwrap_or_default());
     for (&key, &edit) in &final_edits {
         match edit {
             WriteEdit::Set(value) => {
-                candidate_own.insert(key.to_owned(), value.to_owned());
+                candidate_own.insert_secret(key.to_owned(), value.to_owned());
             }
             WriteEdit::Remove => {
                 if let Some(mut old) = candidate_own.remove(key) {
@@ -574,7 +587,7 @@ fn preview_stored_write_env_with_case_policy(
     } else {
         default
     };
-    let mut after = check_stored_env_slice(
+    let (mut after, after_groups) = check_stored_env_slice_with_groups(
         validator,
         environment,
         Some(&*candidate_own),
@@ -586,8 +599,7 @@ fn preview_stored_write_env_with_case_policy(
         case_insensitive,
     )?;
 
-    let fallback_dropped_keys = if before.reads_default_environment && !after.reads_default_environment
-    {
+    let fallback_dropped_keys = if reads_default_before && !after.reads_default_environment {
         let mut dropped: Vec<String> = default
             .into_iter()
             .flat_map(HashMap::keys)
@@ -603,12 +615,6 @@ fn preview_stored_write_env_with_case_policy(
         Vec::new()
     };
 
-    let before_signatures: BTreeSet<(String, String)> = before
-        .errors
-        .iter()
-        .map(problem_signature)
-        .collect();
-    wipe_stored_check(&mut before);
     for value in after.defaults.values_mut() {
         value.zeroize();
     }
@@ -623,6 +629,8 @@ fn preview_stored_write_env_with_case_policy(
         let is_blocking = classify_preview_problem(
             &error,
             newly_introduced,
+            &before_groups,
+            &after_groups,
             schema,
             &is_touched,
         );
@@ -639,7 +647,7 @@ fn preview_stored_write_env_with_case_policy(
 
     Ok(WritePreview {
         environment: environment.to_owned(),
-        reads_default_environment_before: before.reads_default_environment,
+        reads_default_environment_before: reads_default_before,
         reads_default_environment_after: after.reads_default_environment,
         fallback_dropped_keys,
         blocking,
@@ -652,6 +660,8 @@ fn preview_stored_write_env_with_case_policy(
 fn classify_preview_problem(
     error: &ValidationError,
     newly_introduced: bool,
+    before_groups: &BTreeMap<String, BTreeSet<String>>,
+    after_groups: &BTreeMap<String, BTreeSet<String>>,
     schema: &crate::EnvSchema,
     is_touched: &impl Fn(&str) -> bool,
 ) -> bool {
@@ -659,7 +669,8 @@ fn classify_preview_problem(
         return true;
     }
     if let ValidationErrorKind::GroupViolation { group, .. } = &error.kind {
-        return newly_introduced
+        let membership_changed = before_groups.get(group) != after_groups.get(group);
+        return (newly_introduced || membership_changed)
             && (is_touched(&error.key)
                 || schema
                     .groups
@@ -782,7 +793,7 @@ pub fn preview_override_write_env(
         stage,
         service,
     };
-    let mut before = check_stored_env_slice(
+    let (mut before, before_groups) = check_stored_env_slice_with_groups(
         validator,
         environment,
         own,
@@ -793,7 +804,12 @@ pub fn preview_override_write_env(
         context,
         case_insensitive,
     )?;
-    let mut after = check_stored_env_slice(
+    let reads_default_before = before.reads_default_environment;
+    let before_signatures: BTreeSet<(String, String)> =
+        before.errors.iter().map(problem_signature).collect();
+    wipe_stored_check(&mut before);
+
+    let (mut after, after_groups) = check_stored_env_slice_with_groups(
         validator,
         environment,
         own,
@@ -804,10 +820,6 @@ pub fn preview_override_write_env(
         context,
         case_insensitive,
     )?;
-
-    let before_signatures: BTreeSet<(String, String)> =
-        before.errors.iter().map(problem_signature).collect();
-    wipe_stored_check(&mut before);
     for value in after.defaults.values_mut() {
         value.zeroize();
     }
@@ -822,6 +834,8 @@ pub fn preview_override_write_env(
         let is_blocking = classify_preview_problem(
             &error,
             newly_introduced,
+            &before_groups,
+            &after_groups,
             schema,
             &is_touched,
         );
@@ -838,7 +852,7 @@ pub fn preview_override_write_env(
 
     Ok(WritePreview {
         environment: environment.to_owned(),
-        reads_default_environment_before: before.reads_default_environment,
+        reads_default_environment_before: reads_default_before,
         reads_default_environment_after: after.reads_default_environment,
         fallback_dropped_keys: Vec::new(),
         blocking,
@@ -907,6 +921,32 @@ fn check_stored_env_slice(
     context: EvalContext<'_>,
     case_insensitive: bool,
 ) -> Result<StoredValuesCheck, CasingConflict> {
+    check_stored_env_slice_with_groups(
+        validator,
+        environment,
+        own,
+        default,
+        overrides,
+        env_brokered,
+        default_brokered,
+        context,
+        case_insensitive,
+    )
+    .map(|(check, _)| check)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_stored_env_slice_with_groups(
+    validator: &EnvValidator<'_>,
+    environment: &str,
+    own: Option<&HashMap<String, String>>,
+    default: Option<&HashMap<String, String>>,
+    overrides: Option<PersonalOverrideLayer<'_>>,
+    env_brokered: &BTreeSet<String>,
+    default_brokered: &BTreeSet<String>,
+    context: EvalContext<'_>,
+    case_insensitive: bool,
+) -> Result<(StoredValuesCheck, BTreeMap<String, BTreeSet<String>>), CasingConflict> {
     let has_own = own.is_some_and(|values| !values.is_empty()) || !env_brokered.is_empty();
     let reads_default = reads_default_environment(environment, has_own);
     let stored = if reads_default { default } else { own };
@@ -962,7 +1002,7 @@ fn check_stored_env_slice(
             value.zeroize();
             ignored.push(key);
         } else if !unusable || schema.vars.contains_key(&key) {
-            values.insert(key, value);
+            values.insert_secret(key, value);
         } else {
             value.zeroize();
         }
@@ -1021,15 +1061,32 @@ fn check_stored_env_slice(
             error.forget_value();
         }
     }
+    let mut group_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (group_name, group) in &schema.groups {
+        let mut present = BTreeSet::new();
+        for member in &group.vars {
+            let has_value = values.get(member).is_some_and(|v| !v.is_empty());
+            let has_brokered = active_brokered.contains(member)
+                || (case_insensitive
+                    && active_brokered_folded.contains(&crate::EnvName::new(member)));
+            if has_value || has_brokered {
+                present.insert(member.clone());
+            }
+        }
+        group_members.insert(group_name.clone(), present);
+    }
     let applied_overrides = origins.names().into_iter().map(str::to_owned).collect();
-    Ok(StoredValuesCheck {
-        reads_default_environment: reads_default,
-        errors,
-        defaults,
-        ignored,
-        from_overrides,
-        applied_overrides,
-    })
+    Ok((
+        StoredValuesCheck {
+            reads_default_environment: reads_default,
+            errors,
+            defaults,
+            ignored,
+            from_overrides,
+            applied_overrides,
+        },
+        group_members,
+    ))
 }
 
 #[cfg(test)]
@@ -1955,5 +2012,37 @@ mod tests {
         )
         .unwrap();
         assert!(!rotate.is_blocked());
+    }
+
+    #[test]
+    fn setting_both_members_of_empty_exactly_one_group_blocks() {
+        let schema: crate::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": {
+                    "API_KEY": {},
+                    "OAUTH_TOKEN": {}
+                },
+                "groups": {
+                    "auth": {"mode": "exactlyOne", "vars": ["API_KEY", "OAUTH_TOKEN"]}
+                }
+            }"#,
+        )
+        .unwrap();
+        let validator = EnvValidator::new(&schema);
+        let stored = environments(&[("default", &[])]);
+
+        let both = preview_stored_write(
+            &validator,
+            "default",
+            &stored,
+            &[
+                ("API_KEY", WriteEdit::Set("k")),
+                ("OAUTH_TOKEN", WriteEdit::Set("t")),
+            ],
+            &WritePreviewOptions::default(),
+        )
+        .unwrap();
+        assert!(both.is_blocked());
+        assert_eq!(both.blocking.len(), 2);
     }
 }

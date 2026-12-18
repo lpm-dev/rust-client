@@ -23,14 +23,10 @@ pub(super) struct ManifestWriteSnapshot {
 }
 
 impl ManifestWriteSnapshot {
-    pub(super) fn capture(project_dir: &Path) -> Self {
-        let path = project_dir.join("lpm.json");
-        let root_digest = match lpm_common::read_text_file_capped(&path, CONFIG_FILE_SIZE_CAP_BYTES)
-        {
-            Ok(content) => Some(Sha256::digest(content.as_bytes()).into()),
-            Err(_) => None,
-        };
-        Self { root_digest }
+    pub(super) fn from_config(config: Option<&LpmJsonConfig>) -> Self {
+        Self {
+            root_digest: config.and_then(|c| c.root_content_digest),
+        }
     }
 
     pub(super) fn verify(

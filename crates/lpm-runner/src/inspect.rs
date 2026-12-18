@@ -347,15 +347,15 @@ pub fn inspect_project_env_key(
 
     let mut key_schema_problems: Vec<String> = Vec::new();
     let schema_default_value = if active_broker.is_none() {
-        let before_eval_val = env_map_get(child.vars(), key).cloned();
+        let before_eval_was_empty = env_map_get(child.vars(), key).map(String::is_empty);
         let verdict = child.evaluate(validator.as_ref(), eval_context)?;
         for err in &verdict.errors {
             if error_mentions_key(err, key) {
                 key_schema_problems.push(err.format_without_value());
             }
         }
-        let after_eval_val = env_map_get(child.vars(), key).cloned();
-        match (&before_eval_val, &after_eval_val) {
+        let after_eval_val = env_map_get(child.vars(), key);
+        match (before_eval_was_empty, after_eval_val) {
             (None, Some(after)) => {
                 // Applied if process.env was absent, or process.env was "" and replaced by default.
                 if process_env_value.as_deref() != Some(after.as_str()) {
@@ -364,9 +364,7 @@ pub fn inspect_project_env_key(
                     None
                 }
             }
-            (Some(before), Some(after)) if before.is_empty() && after != before => {
-                Some(after.clone())
-            }
+            (Some(true), Some(after)) if !after.is_empty() => Some(after.clone()),
             _ => None,
         }
     } else {
@@ -406,7 +404,9 @@ pub fn inspect_project_env_key(
             }
         } else if let Some(val) = service_env_value.clone() {
             if post_filter_override_unset {
-                if let Some(proc_val) = process_env_value.clone() {
+                if !stripped_by_vault_env
+                    && let Some(proc_val) = process_env_value.clone()
+                {
                     if proc_val.is_empty() && let Some(default_val) = schema_default_value {
                         override_unset_note = Some(
                             "personal override unset dropped project and Vault values; schema default supplies the effective value"
@@ -663,7 +663,6 @@ pub fn inspect_project_env_key(
         lpm_vault::EffectiveProtection::FailClosed { .. }
     );
     let schema_secret = schema_rule.is_some_and(|r| r.secret);
-    let schema_explicitly_public = schema_rule.is_some_and(|r| !r.secret);
     let (visibility, display_value, brokered_summary) =
         if let Some((broker_env, entry)) = active_broker {
             let authoritative = vault_id.as_deref().and_then(|vid| {
@@ -777,9 +776,15 @@ pub fn inspect_project_env_key(
             } else {
                 (KeyVisibility::Public, raw_effective_value, None)
             }
-        } else if raw_effective_value.is_some() && !schema_explicitly_public {
-            // On an unprotected project, never disclose values by default unless
-            // explicitly declared non-secret in `envSchema`.
+        } else if let Some(raw_val) = raw_effective_value.as_deref()
+            && unprotected_value_is_hidden(
+                schema_key,
+                schema_rule,
+                schema_ref,
+                winning_source,
+                raw_val,
+            )
+        {
             (
                 KeyVisibility::Hidden,
                 Some(format_generic_mask(key)),
@@ -802,17 +807,39 @@ pub fn inspect_project_env_key(
     );
 
     let effective_required = validator.as_ref().is_some_and(|v| {
-        v.is_key_effectively_required(schema_key, child.vars(), eval_context, |k| {
-            lookup_brokered_for_env(
-                child.brokered(),
-                &requested_vault_env,
-                &values_env,
-                k,
-            )
-            .ok()
-            .flatten()
-            .is_some()
-        })
+        let is_brokered = |k: &str| {
+            let stripped = child.stripped_vault_keys().iter().any(|s| keys_match(s, k));
+            !stripped
+                && lookup_brokered_for_env(
+                    child.brokered(),
+                    &requested_vault_env,
+                    &values_env,
+                    k,
+                )
+                .ok()
+                .flatten()
+                .is_some()
+        };
+        if let Some(cond_var) = schema_rule
+            .and_then(|r| r.required_when.as_ref())
+            .map(lpm_env::RequiredWhen::variable)
+            && env_map_get(child.vars(), cond_var).is_none()
+            && !crate::shell::inherited_env_is_stripped(cond_var)
+            && !lpm_vault::override_marker::names_the_marker(std::ffi::OsStr::new(cond_var))
+            && let Ok(inherited_val) = std::env::var(cond_var)
+        {
+            let mut cond_map = std::collections::HashMap::with_capacity(1);
+            cond_map.insert(cond_var.to_owned(), inherited_val);
+            let required =
+                v.is_key_effectively_required(schema_key, &cond_map, eval_context, is_brokered);
+            for value in cond_map.values_mut() {
+                use zeroize::Zeroize as _;
+                value.zeroize();
+            }
+            required
+        } else {
+            v.is_key_effectively_required(schema_key, child.vars(), eval_context, is_brokered)
+        }
     });
 
     let schema_inspection = build_schema_inspection(
@@ -895,11 +922,108 @@ fn query_authoritative_binding_metadata(
         return None;
     }
     response.bindings.into_iter().find(|b| {
-        keys_match(&b.key, key)
-            && b.environment == environment
+        b.environment == environment
             && b.binding_id == expected_binding_id
             && b.generation == expected_generation
     })
+}
+
+fn unprotected_value_is_hidden(
+    canonical_key: &str,
+    schema_rule: Option<&lpm_env::EnvVarRule>,
+    schema: Option<&lpm_env::EnvSchema>,
+    winning_source: WinningSource,
+    value: &str,
+) -> bool {
+    if winning_source == WinningSource::SchemaDefault {
+        return false;
+    }
+    if schema_rule.is_some_and(|r| r.client)
+        || schema.is_some_and(|s| s.has_client_prefix(canonical_key))
+        || lpm_env::EnvSchema::has_framework_client_prefix(canonical_key)
+    {
+        return false;
+    }
+    let Some(_) = schema_rule else {
+        return true;
+    };
+    key_name_looks_secret(canonical_key) || value_looks_secret(value)
+}
+
+fn key_name_looks_secret(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if upper.contains("PUBLIC") || upper.contains("PUBLISHABLE") {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "DATABASE_URL"
+            | "POSTGRES_URL"
+            | "POSTGRESQL_URL"
+            | "MYSQL_URL"
+            | "REDIS_URL"
+            | "MONGO_URL"
+            | "MONGODB_URL"
+            | "CONNECTION_STRING"
+            | "CONN_STR"
+    ) || upper.ends_with("_DATABASE_URL")
+        || upper.ends_with("_POSTGRES_URL")
+        || upper.ends_with("_POSTGRESQL_URL")
+        || upper.ends_with("_MYSQL_URL")
+        || upper.ends_with("_REDIS_URL")
+        || upper.ends_with("_MONGO_URL")
+        || upper.ends_with("_MONGODB_URL")
+        || upper.ends_with("_CONNECTION_STRING")
+    {
+        return true;
+    }
+    upper.split('_').any(|segment| {
+        matches!(
+            segment,
+            "SECRET"
+                | "SECRETS"
+                | "TOKEN"
+                | "TOKENS"
+                | "PASSWORD"
+                | "PASSWD"
+                | "PWD"
+                | "KEY"
+                | "KEYS"
+                | "PRIVATE"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "AUTH"
+                | "BEARER"
+                | "JWT"
+                | "SIGNING"
+                | "ENCRYPTION"
+                | "COOKIE"
+                | "WEBHOOK"
+                | "DSN"
+                | "PASSPHRASE"
+                | "PEM"
+                | "CERT"
+                | "CERTIFICATE"
+        )
+    })
+}
+
+fn value_looks_secret(value: &str) -> bool {
+    if lpm_common::secret_mask::known_key_prefix(value).is_some()
+        || value.contains("-----BEGIN ")
+    {
+        return true;
+    }
+    if let Some(scheme_end) = value.find("://") {
+        let after_scheme = &value[scheme_end + 3..];
+        let auth_end = after_scheme
+            .find(['/', '?', '#', '\\'])
+            .unwrap_or(after_scheme.len());
+        if after_scheme[..auth_end].contains('@') {
+            return true;
+        }
+    }
+    false
 }
 
 fn lookup_brokered_for_env(

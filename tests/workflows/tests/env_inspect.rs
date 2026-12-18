@@ -765,4 +765,66 @@ fn env_inspect_masks_unprotected_secrets_sanitizes_control_bytes_and_matches_sta
     );
     assert_eq!(cond_req_json["schema"]["required"], true);
     assert_eq!(cond_req_json["schema"]["evaluation"], "invalid");
+
+    // 4. Inherited shell trigger for requiredWhen (no default on trigger) must also report required: true,
+    //    and declared DATABASE_URL / API_KEY without explicit `secret: true` must still be masked on unprotected vaults.
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "SHELL_TRIGGER": {},
+                    "SHELL_COND_REQ": { "requiredWhen": { "variable": "SHELL_TRIGGER", "equals": "on" } },
+                    "DATABASE_URL": { "required": true, "format": "url" },
+                    "API_KEY": { "required": true }
+                }
+            }
+        }"#,
+    );
+    let shell_cond_json = parse_json(
+        &lpm(&project)
+            .env("SHELL_TRIGGER", "on")
+            .env_remove("SHELL_COND_REQ")
+            .args(["env", "inspect", "SHELL_COND_REQ", "--json"])
+            .output()
+            .expect("inspect shell requiredWhen"),
+        "inspect shell requiredWhen",
+    );
+    assert_eq!(shell_cond_json["schema"]["required"], true);
+    assert_eq!(shell_cond_json["schema"]["evaluation"], "invalid");
+
+    let db_canary = "postgres://admin:S3cretPassw0rd@db.internal:5432/app";
+    let key_canary = "sk_live_DECLARED_KEY_CANARY_999";
+    let set_declared = lpm(&project)
+        .args([
+            "env",
+            "set",
+            &format!("DATABASE_URL={db_canary}"),
+            &format!("API_KEY={key_canary}"),
+        ])
+        .output()
+        .expect("set declared secrets");
+    assert!(set_declared.status.success());
+
+    let db_json = parse_json(
+        &lpm(&project)
+            .env_remove("DATABASE_URL")
+            .args(["env", "inspect", "DATABASE_URL", "--json"])
+            .output()
+            .expect("inspect DATABASE_URL"),
+        "inspect DATABASE_URL",
+    );
+    assert_eq!(db_json["visibility"], "hidden");
+    assert_ne!(db_json["value"], db_canary);
+
+    let key_json = parse_json(
+        &lpm(&project)
+            .env_remove("API_KEY")
+            .args(["env", "inspect", "API_KEY", "--json"])
+            .output()
+            .expect("inspect API_KEY"),
+        "inspect API_KEY",
+    );
+    assert_eq!(key_json["visibility"], "hidden");
+    assert_ne!(key_json["value"], key_canary);
 }

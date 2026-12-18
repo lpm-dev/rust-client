@@ -668,6 +668,22 @@ struct PreviewWriteEditInput {
     value: Option<String>,
 }
 
+impl Drop for PreviewWriteInput {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for env_map in self.environments.values_mut() {
+            for value in env_map.values_mut() {
+                value.zeroize();
+            }
+        }
+        for edit in &mut self.edits {
+            if let Some(value) = edit.value.as_mut() {
+                value.zeroize();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum PreviewWriteOp {
@@ -810,9 +826,9 @@ pub unsafe extern "C" fn lpm_env_preview_write(
             return failure(1, lpm_env_source::declaration_code(&error.kind));
         }
         let brokered_set: std::collections::BTreeSet<String> =
-            input.brokered_keys.into_iter().collect();
+            input.brokered_keys.iter().cloned().collect();
         let default_brokered_set: std::collections::BTreeSet<String> =
-            input.default_brokered_keys.into_iter().collect();
+            input.default_brokered_keys.iter().cloned().collect();
         let opts = lpm_env::WritePreviewOptions {
             overrides: None,
             brokered_keys: Some(&brokered_set),
