@@ -164,6 +164,10 @@ name = "env_broker_http"
 path = "tests/env_broker_http.rs"
 
 [[test]]
+name = "env_inspect"
+path = "tests/env_inspect.rs"
+
+[[test]]
 name = "env_protection"
 path = "tests/env_protection.rs"
 
