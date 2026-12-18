@@ -1056,6 +1056,55 @@ class MultiLibraryAndReproducibilityTests(unittest.TestCase):
             out_dir, _, _ = self._run_library_export('LPMAgentCore', temporary)
             self.assertTrue((out_dir / 'LPMAgentCore.xcframework').is_dir())
 
+    def test_export_uses_pinned_sysroot_cargo_and_clears_rustc_wrappers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'source'
+            write_sources(root)
+            output = Path(temporary) / 'engine'
+            paths = b'\0'.join(str(path.relative_to(root)).encode() for path in root.rglob('*') if path.is_file()) + b'\0'
+            sysroot = fake_sysroot(Path(temporary) / 'sysroot')
+            (sysroot / 'bin').mkdir(parents=True, exist_ok=True)
+            sysroot_cargo = sysroot / 'bin/cargo'
+            sysroot_rustc = sysroot / 'bin/rustc'
+            sysroot_cargo.write_text('#!/bin/sh\n')
+            sysroot_rustc.write_text('#!/bin/sh\n')
+            seen_build_calls = []
+
+            def command(args, **kwargs):
+                if args[0] == str(sysroot_cargo):
+                    seen_build_calls.append((args, kwargs['env']))
+                    library = Path(kwargs['env']['CARGO_TARGET_DIR']) / args[-1] / 'release/liblpm_env_ffi.a'
+                    library.parent.mkdir(parents=True, exist_ok=True)
+                    library.write_bytes(b'library')
+                elif args[0] == 'lipo':
+                    Path(args[-1]).write_bytes(b'library')
+                elif args[0] == 'xcodebuild':
+                    artifact = Path(args[-1])
+                    artifact.mkdir()
+                    (artifact / 'library').write_bytes(b'bundle')
+
+            def read(args, **kwargs):
+                if args[:2] == ['git', 'show']:
+                    return (root / args[2].split(':', 1)[1]).read_bytes()
+                if args[0] == 'rustc':
+                    return stub_rustc_output(args, sysroot)
+                if args[0] == 'otool':
+                    return stub_otool_output(args)
+                if args[0] == str(sysroot_cargo):
+                    return engine_cargo(['cargo', '+' + FULL_PINNED_TOOLCHAIN, *args[1:]])
+                return paths if args[1] == 'ls-files' else 'a' * 40 + '\n'
+
+            with patch.object(exporter.subprocess, 'run', side_effect=command), patch.object(exporter.subprocess, 'check_output', side_effect=read):
+                exporter.export(root, Path(temporary) / 'target', output)
+
+            self.assertEqual(len(seen_build_calls), 2)
+            for args, call_env in seen_build_calls:
+                self.assertEqual(args[0], str(sysroot_cargo))
+                self.assertEqual(args[1], 'build')
+                self.assertEqual(call_env['RUSTC'], str(sysroot_rustc))
+                self.assertEqual(call_env['RUSTC_WRAPPER'], '')
+                self.assertEqual(call_env['RUSTC_WORKSPACE_WRAPPER'], '')
+
 
 if __name__ == '__main__':
     unittest.main()

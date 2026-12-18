@@ -258,6 +258,9 @@ pub struct ProjectEnvLayers {
     /// Vault/override keys stripped by `tasks.<name>.vaultEnv` so launchers
     /// also remove any copy inherited from the parent process environment.
     stripped_vault_keys: Vec<String>,
+    /// Task `tasks.<name>.vaultEnv` allowlist when set; scopes `envSchema`
+    /// required checks to the task's permitted Vault variable surface.
+    vault_env_allowlist: Option<Vec<String>>,
     /// Optional subset of Level-3 broker binding IDs permitted by `vaultEnv`.
     /// `None` means open all bindings for the environment; `Some(vec![])`
     /// means `vaultEnv` excluded every brokered key for this task.
@@ -287,6 +290,7 @@ impl Default for ProjectEnvLayers {
             raw_vault_read: None,
             cached_classification: None,
             stripped_vault_keys: Vec::new(),
+            vault_env_allowlist: None,
             broker_binding_ids: None,
         }
     }
@@ -336,6 +340,8 @@ pub struct ChildEnv {
     /// Vault/override keys stripped by `tasks.<name>.vaultEnv` so child
     /// launchers also strip inherited copies from the parent environment.
     stripped_vault_keys: Vec<String>,
+    /// Task `tasks.<name>.vaultEnv` allowlist when set.
+    vault_env_allowlist: Option<Vec<String>>,
     /// Effective secret-protection policy for this project (`Unprotected` when
     /// hiding is inactive).
     protection: lpm_vault::EffectiveProtection,
@@ -367,6 +373,7 @@ impl Default for ChildEnv {
             applied_names: Vec::new(),
             validated: Vec::new(),
             stripped_vault_keys: Vec::new(),
+            vault_env_allowlist: None,
             protection: lpm_vault::EffectiveProtection::Unprotected,
             brokered: lpm_vault::EffectiveBrokered::None,
             values_environment: String::new(),
@@ -666,6 +673,7 @@ impl ProjectEnvLayers {
             raw_vault_read: None,
             cached_classification: None,
             stripped_vault_keys: Vec::new(),
+            vault_env_allowlist: None,
             broker_binding_ids: None,
         }
     }
@@ -991,6 +999,7 @@ impl ProjectEnvLayers {
         vault_keys.sort();
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
         child.stripped_vault_keys = self.stripped_vault_keys;
+        child.vault_env_allowlist = self.vault_env_allowlist;
         child.protection = self.protection;
         child.brokered = self.brokered;
         child.values_environment = values_environment;
@@ -1049,6 +1058,7 @@ impl ProjectEnvLayers {
         vault_keys.sort();
         let mut child = apply_layer_four(vars, &self.overrides, self.overrides_identity);
         child.stripped_vault_keys = self.stripped_vault_keys.clone();
+        child.vault_env_allowlist = self.vault_env_allowlist.clone();
         child.protection = self.protection.clone();
         child.brokered = self.brokered.clone();
         child.values_environment = values_environment;
@@ -1097,6 +1107,7 @@ fn apply_layer_four(
         applied_names,
         validated: Vec::new(),
         stripped_vault_keys: Vec::new(),
+        vault_env_allowlist: None,
         protection: lpm_vault::EffectiveProtection::Unprotected,
         brokered: lpm_vault::EffectiveBrokered::None,
         values_environment: String::new(),
@@ -1995,6 +2006,7 @@ fn load_project_env_layers_with_vault_env_cached(
         requested_environment,
         raw_vault_read,
         stripped_vault_keys,
+        vault_env_allowlist: vault_env.map(|allowed| allowed.to_vec()),
         broker_binding_ids,
         cached_classification: None,
     })
@@ -2441,6 +2453,7 @@ fn evaluate_child_env_with_case_policy(
         overrides,
         origins,
         stripped_vault_keys,
+        vault_env_allowlist,
         protection,
         brokered,
         values_environment,
@@ -2537,11 +2550,26 @@ fn evaluate_child_env_with_case_policy(
                 );
             in_requested || in_values
         };
-        let mut errors = validator.validate_with_brokered_policy(
+        let enforce_required = |key: &str| {
+            if is_stripped_key(key) {
+                return false;
+            }
+            vault_env_allowlist.as_ref().is_none_or(|allowed| {
+                allowed.iter().any(|candidate| {
+                    if case_insensitive {
+                        candidate.eq_ignore_ascii_case(key)
+                    } else {
+                        candidate == key
+                    }
+                })
+            })
+        };
+        let mut errors = validator.validate_with_policies(
             vars,
             context,
             |key| !is_denied_env_var(key),
             is_brokered_key,
+            enforce_required,
         );
         let inherits = |name: &str| {
             schema.vars.contains_key(name)
@@ -4111,6 +4139,7 @@ mod tests {
             requested_environment: "default".into(),
             raw_vault_read: Some(Arc::new(raw)),
             stripped_vault_keys: Vec::new(),
+            vault_env_allowlist: None,
             broker_binding_ids: None,
             cached_classification: None,
         };

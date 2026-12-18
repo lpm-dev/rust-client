@@ -825,40 +825,48 @@ pub fn inspect_project_env_key(
             | WinningSource::BrokerStandin
     );
 
-    let effective_required = validator.as_ref().is_some_and(|v| {
-        let is_brokered = |k: &str| {
-            let stripped = child.stripped_vault_keys().iter().any(|s| keys_match(s, k));
-            !stripped
-                && lookup_brokered_for_env(child.brokered(), &requested_vault_env, &values_env, k)
+    let key_enforced_by_vault_env = !stripped_by_vault_env
+        && vault_env.is_none_or(|allowed| allowed.iter().any(|k| keys_match(k, schema_key)));
+    let effective_required = key_enforced_by_vault_env
+        && validator.as_ref().is_some_and(|v| {
+            let is_brokered = |k: &str| {
+                let stripped = child.stripped_vault_keys().iter().any(|s| keys_match(s, k));
+                !stripped
+                    && lookup_brokered_for_env(
+                        child.brokered(),
+                        &requested_vault_env,
+                        &values_env,
+                        k,
+                    )
                     .ok()
                     .flatten()
                     .is_some()
-        };
-        if let Some(cond_var) = schema_rule
-            .and_then(|r| r.required_when.as_ref())
-            .map(lpm_env::RequiredWhen::variable)
-            && env_map_get(child.vars(), cond_var).is_none()
-            && !child
-                .stripped_vault_keys()
-                .iter()
-                .any(|s| keys_match(s, cond_var))
-            && !crate::shell::inherited_env_is_stripped(cond_var)
-            && !lpm_vault::override_marker::names_the_marker(std::ffi::OsStr::new(cond_var))
-            && let Ok(inherited_val) = std::env::var(cond_var)
-        {
-            let mut cond_map = std::collections::HashMap::with_capacity(1);
-            cond_map.insert(cond_var.to_owned(), inherited_val);
-            let required =
-                v.is_key_effectively_required(schema_key, &cond_map, eval_context, is_brokered);
-            for value in cond_map.values_mut() {
-                use zeroize::Zeroize as _;
-                value.zeroize();
+            };
+            if let Some(cond_var) = schema_rule
+                .and_then(|r| r.required_when.as_ref())
+                .map(lpm_env::RequiredWhen::variable)
+                && env_map_get(child.vars(), cond_var).is_none()
+                && !child
+                    .stripped_vault_keys()
+                    .iter()
+                    .any(|s| keys_match(s, cond_var))
+                && !crate::shell::inherited_env_is_stripped(cond_var)
+                && !lpm_vault::override_marker::names_the_marker(std::ffi::OsStr::new(cond_var))
+                && let Ok(inherited_val) = std::env::var(cond_var)
+            {
+                let mut cond_map = std::collections::HashMap::with_capacity(1);
+                cond_map.insert(cond_var.to_owned(), inherited_val);
+                let required =
+                    v.is_key_effectively_required(schema_key, &cond_map, eval_context, is_brokered);
+                for value in cond_map.values_mut() {
+                    use zeroize::Zeroize as _;
+                    value.zeroize();
+                }
+                required
+            } else {
+                v.is_key_effectively_required(schema_key, child.vars(), eval_context, is_brokered)
             }
-            required
-        } else {
-            v.is_key_effectively_required(schema_key, child.vars(), eval_context, is_brokered)
-        }
-    });
+        });
 
     let schema_inspection = build_schema_inspection(
         schema_ref,
