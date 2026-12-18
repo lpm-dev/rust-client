@@ -1232,3 +1232,19 @@ pub struct HttpClients {
     pub(super) next_policy_metadata_lane: std::sync::atomic::AtomicUsize,
     pub(super) firewall_connection: super::http::FirewallConnection,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_client_initializes_inside_tokio_local_set_without_panicking() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let client = LazyDefaultClient::new();
+                let _ = client.select(super::super::http::ClientPool::ManualRedirect(0));
+            })
+            .await;
+    }
+}

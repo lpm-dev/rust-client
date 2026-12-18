@@ -528,7 +528,11 @@ impl HttpClients {
         }
     }
 
-    async fn for_url_pool(&self, url: &str, pool: ClientPool) -> Result<reqwest::Client, LpmError> {
+    pub(super) async fn for_url_pool(
+        &self,
+        url: &str,
+        pool: ClientPool,
+    ) -> Result<reqwest::Client, LpmError> {
         let Some(origin) = OriginKey::from_request_url(url) else {
             return Ok(self.default.select(pool));
         };

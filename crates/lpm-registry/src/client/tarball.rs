@@ -1025,15 +1025,20 @@ pub(super) async fn read_buffered_tarball_response(
 }
 
 async fn verify_downloaded_tarball_integrity(
-    downloaded: DownloadedTarball,
+    mut downloaded: DownloadedTarball,
     expected_integrity: &str,
 ) -> Result<DownloadedTarball, LpmError> {
-    use lpm_common::integrity::Integrity;
+    use lpm_common::integrity::{HashAlgorithm, Integrity};
 
     let expected = Integrity::parse(expected_integrity)?;
+    if expected.algorithm == HashAlgorithm::Sha512 {
+        let actual = Integrity::parse(&downloaded.sha512_sri)?;
+        expected.verify_integrity(&actual)?;
+        downloaded.sri = expected.to_string();
+        return Ok(downloaded);
+    }
     tokio::task::spawn_blocking(move || {
         expected.verify_file(downloaded.file.path())?;
-        let mut downloaded = downloaded;
         downloaded.sri = expected.to_string();
         Ok(downloaded)
     })
@@ -1189,5 +1194,29 @@ mod file_ownership_tests {
             "the blocking verifier must retain its spool budget"
         );
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn verify_downloaded_tarball_integrity_reuses_sha512_and_rejects_mismatch() {
+        use lpm_common::integrity::{HashAlgorithm, Integrity};
+
+        let budget = CompressedTarballSpoolBudget::new(64);
+        let reservation = budget.reserve(Some(15), 64).await.unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"tarball-payload").unwrap();
+        let sha512 = Integrity::from_bytes(HashAlgorithm::Sha512, b"tarball-payload").to_string();
+        let downloaded =
+            DownloadedTarball::new(file, sha512.clone(), sha512.clone(), 15, reservation).unwrap();
+        let verified = verify_downloaded_tarball_integrity(downloaded, &sha512)
+            .await
+            .expect("matching sha512 succeeds");
+        assert_eq!(verified.sri, sha512);
+
+        let wrong_sha512 =
+            Integrity::from_bytes(HashAlgorithm::Sha512, b"different-payload").to_string();
+        let err = verify_downloaded_tarball_integrity(verified, &wrong_sha512)
+            .await
+            .expect_err("mismatched sha512 fails closed");
+        assert!(matches!(err, LpmError::IntegrityMismatch { .. }));
     }
 }

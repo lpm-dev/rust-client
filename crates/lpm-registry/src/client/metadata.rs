@@ -122,18 +122,86 @@ enum MetadataCachePolicy {
 /// first caller through this guard fetches and writes the cache; every
 /// waiter re-reads the cache after acquiring the guard and turns into
 /// a cache hit.
-async fn metadata_fetch_flight_guard(cache_key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+struct MetadataFetchFlight {
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    completions: std::sync::atomic::AtomicU64,
+}
+
+struct MetadataFetchFlightToken {
+    flight: Arc<MetadataFetchFlight>,
+    before_gen: u64,
+}
+
+impl MetadataFetchFlightToken {
+    async fn lock(self) -> MetadataFetchFlightGuard {
+        let (guard, waited) = match Arc::clone(&self.flight.mutex).try_lock_owned() {
+            Ok(guard) => (guard, false),
+            Err(_) => (Arc::clone(&self.flight.mutex).lock_owned().await, true),
+        };
+        let observed_gen = self
+            .flight
+            .completions
+            .load(std::sync::atomic::Ordering::Acquire);
+        MetadataFetchFlightGuard {
+            flight: self.flight,
+            _guard: guard,
+            waited,
+            before_gen: self.before_gen,
+            observed_gen,
+        }
+    }
+}
+
+struct MetadataFetchFlightGuard {
+    flight: Arc<MetadataFetchFlight>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    waited: bool,
+    before_gen: u64,
+    observed_gen: u64,
+}
+
+impl MetadataFetchFlightGuard {
+    fn should_recheck_disk(&self) -> bool {
+        self.waited || self.observed_gen != self.before_gen
+    }
+}
+
+impl Drop for MetadataFetchFlightGuard {
+    fn drop(&mut self) {
+        // Bump while `_guard` is still held (struct fields drop after `Drop::drop`)
+        // so any subsequent `try_lock_owned` observes the incremented generation.
+        self.flight
+            .completions
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn metadata_fetch_flight_entry(cache_key: &str) -> Arc<MetadataFetchFlight> {
     static FLIGHTS: std::sync::OnceLock<
-        std::sync::Mutex<super::state::WeakEntryMap<String, tokio::sync::Mutex<()>>>,
+        std::sync::Mutex<super::state::WeakEntryMap<String, MetadataFetchFlight>>,
     > = std::sync::OnceLock::new();
-    let flight = {
-        let mut flights = FLIGHTS
-            .get_or_init(|| std::sync::Mutex::new(super::state::WeakEntryMap::new()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        flights.get_or_insert(cache_key, || Arc::new(tokio::sync::Mutex::new(())))
-    };
-    flight.lock_owned().await
+    let mut flights = FLIGHTS
+        .get_or_init(|| std::sync::Mutex::new(super::state::WeakEntryMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    flights.get_or_insert(cache_key, || {
+        Arc::new(MetadataFetchFlight {
+            mutex: Arc::new(tokio::sync::Mutex::new(())),
+            completions: std::sync::atomic::AtomicU64::new(0),
+        })
+    })
+}
+
+fn metadata_fetch_flight_token(cache_key: &str) -> MetadataFetchFlightToken {
+    let flight = metadata_fetch_flight_entry(cache_key);
+    let before_gen = flight
+        .completions
+        .load(std::sync::atomic::Ordering::Acquire);
+    MetadataFetchFlightToken { flight, before_gen }
+}
+
+async fn metadata_fetch_flight_guard(cache_key: &str) -> MetadataFetchFlightGuard {
+    metadata_fetch_flight_token(cache_key).lock().await
 }
 
 #[derive(serde::Deserialize)]
@@ -169,8 +237,8 @@ impl<'de> serde::Deserialize<'de> for LenientJsonBatchPackages {
             {
                 let mut packages = Vec::with_capacity(map.size_hint().unwrap_or(0));
                 while let Some(name) = map.next_key::<String>()? {
-                    let value = map.next_value::<serde_json::Value>()?;
-                    if let Ok(metadata) = serde_json::from_value(value) {
+                    let raw = map.next_value::<&'de serde_json::value::RawValue>()?;
+                    if let Ok(metadata) = serde_json::from_str::<PackageMetadata>(raw.get()) {
                         packages.push((name, metadata));
                     }
                 }
@@ -849,7 +917,13 @@ impl RegistryClient {
             }
             return Ok(Self::apply_http3_request_version(req));
         }
-        let mut req = self.http.for_url(url).await?.get(url);
+        // Callers convert this builder into a `Request` and send via the manual-redirect
+        // transport, so using lane 0 avoids initializing the General client pool.
+        let mut req = self
+            .http
+            .for_url_pool(url, super::http::ClientPool::ManualRedirect(0))
+            .await?
+            .get(url);
         if let Some(bearer) = bearer {
             req = req.bearer_auth(bearer);
         }
@@ -863,7 +937,13 @@ impl RegistryClient {
         if let Some(client) = self.worker_metadata_http3_client_for(url).await? {
             return Ok(Self::apply_http3_request_version(client.post(url)));
         }
-        Ok(self.http.for_url(url).await?.post(url))
+        // Callers convert this builder into a `Request` and send via the manual-redirect
+        // transport, so using lane 0 avoids initializing the General client pool.
+        Ok(self
+            .http
+            .for_url_pool(url, super::http::ClientPool::ManualRedirect(0))
+            .await?
+            .post(url))
     }
 
     fn build_direct_get_request(
@@ -1911,6 +1991,9 @@ impl RegistryClient {
         let cache_key = self.lpm_metadata_cache_key(&scoped)?;
         let mut timings = PackageMetadataFetchTimings::default();
 
+        let flight_token = (cache_policy == MetadataCachePolicy::UseFresh)
+            .then(|| metadata_fetch_flight_token(&cache_key));
+
         let cache_read_start = std::time::Instant::now();
         if cache_policy == MetadataCachePolicy::UseFresh
             && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
@@ -1928,9 +2011,10 @@ impl RegistryClient {
         timings.cache_read_ms = cache_read_start.elapsed().as_millis();
         crate::timing::record_metadata_cache_miss();
 
-        let _flight = if cache_policy == MetadataCachePolicy::UseFresh {
-            let flight = metadata_fetch_flight_guard(&cache_key).await;
-            if let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        let _flight = if let Some(token) = flight_token {
+            let flight = token.lock().await;
+            if flight.should_recheck_disk()
+                && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
                 && batch_metadata_entry_matches_name(&scoped, &cached)
             {
                 timings.cache_hit = true;
@@ -2331,6 +2415,8 @@ impl RegistryClient {
         let memory_cache_key = self.direct_metadata_memory_cache_key(&cache_key);
         let mut timings = PackageMetadataFetchTimings::default();
 
+        let flight_token = metadata_fetch_flight_token(&cache_key);
+
         let memory_read_start = std::time::Instant::now();
         if cache_policy == MetadataCachePolicy::UseFresh
             && let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
@@ -2369,7 +2455,7 @@ impl RegistryClient {
         timings.cache_read_ms = cache_read_start.elapsed().as_millis();
         crate::timing::record_metadata_cache_miss();
 
-        let _flight = metadata_fetch_flight_guard(&cache_key).await;
+        let flight = flight_token.lock().await;
         if cache_policy == MetadataCachePolicy::UseFresh
             && let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
             && batch_metadata_entry_matches_name(name, &cached)
@@ -2381,31 +2467,33 @@ impl RegistryClient {
                 timings,
             });
         }
-        let coalesced_read_start = std::time::Instant::now();
-        if cache_policy == MetadataCachePolicy::UseFresh
-            && let Some(cached) = self
-                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
-                .await
-            && batch_metadata_entry_matches_name(name, &cached.value)
-        {
+        if flight.should_recheck_disk() {
+            let coalesced_read_start = std::time::Instant::now();
+            if cache_policy == MetadataCachePolicy::UseFresh
+                && let Some(cached) = self
+                    .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                    .await
+                && batch_metadata_entry_matches_name(name, &cached.value)
+            {
+                timings.cache_read_ms = timings
+                    .cache_read_ms
+                    .saturating_add(coalesced_read_start.elapsed().as_millis());
+                timings.cache_hit = true;
+                tracing::debug!("metadata cache hit (direct, coalesced): npm:{name}");
+                self.remember_metadata_for_command(
+                    &memory_cache_key,
+                    &cached.value,
+                    cached.remaining_freshness,
+                );
+                return Ok(TimedPackageMetadata {
+                    metadata: cached.value,
+                    timings,
+                });
+            }
             timings.cache_read_ms = timings
                 .cache_read_ms
                 .saturating_add(coalesced_read_start.elapsed().as_millis());
-            timings.cache_hit = true;
-            tracing::debug!("metadata cache hit (direct, coalesced): npm:{name}");
-            self.remember_metadata_for_command(
-                &memory_cache_key,
-                &cached.value,
-                cached.remaining_freshness,
-            );
-            return Ok(TimedPackageMetadata {
-                metadata: cached.value,
-                timings,
-            });
         }
-        timings.cache_read_ms = timings
-            .cache_read_ms
-            .saturating_add(coalesced_read_start.elapsed().as_millis());
 
         let rpc_start = std::time::Instant::now();
         macro_rules! finish {
@@ -5352,6 +5440,8 @@ impl RegistryClient {
         let memory_cache_key = format!("custom:{cache_key}");
 
         let memory_read_start = std::time::Instant::now();
+        let flight_token = metadata_fetch_flight_token(&memory_cache_key);
+
         if cache_policy == MetadataCachePolicy::UseFresh
             && let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
         {
@@ -5394,7 +5484,7 @@ impl RegistryClient {
         timings.cache_read_ms = cache_read_start.elapsed().as_millis();
         crate::timing::record_metadata_cache_miss();
 
-        let _flight = metadata_fetch_flight_guard(&memory_cache_key).await;
+        let flight = flight_token.lock().await;
         if cache_policy == MetadataCachePolicy::UseFresh
             && let Some(cached) = self.read_metadata_memory_cache(&memory_cache_key)
         {
@@ -5408,33 +5498,35 @@ impl RegistryClient {
             }
             self.forget_metadata_for_command(&memory_cache_key);
         }
-        let coalesced_read_start = std::time::Instant::now();
-        if cache_policy == MetadataCachePolicy::UseFresh
-            && let Some(cached) = self
-                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
-                .await
-        {
-            if batch_metadata_entry_matches_name(name, &cached.value) {
-                timings.cache_read_ms = timings
-                    .cache_read_ms
-                    .saturating_add(coalesced_read_start.elapsed().as_millis());
-                timings.cache_hit = true;
-                tracing::debug!("metadata cache hit (custom, coalesced)");
-                self.remember_metadata_for_command(
-                    &memory_cache_key,
-                    &cached.value,
-                    cached.remaining_freshness,
-                );
-                return Ok(TimedPackageMetadata {
-                    metadata: cached.value,
-                    timings,
-                });
+        if flight.should_recheck_disk() {
+            let coalesced_read_start = std::time::Instant::now();
+            if cache_policy == MetadataCachePolicy::UseFresh
+                && let Some(cached) = self
+                    .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                    .await
+            {
+                if batch_metadata_entry_matches_name(name, &cached.value) {
+                    timings.cache_read_ms = timings
+                        .cache_read_ms
+                        .saturating_add(coalesced_read_start.elapsed().as_millis());
+                    timings.cache_hit = true;
+                    tracing::debug!("metadata cache hit (custom, coalesced)");
+                    self.remember_metadata_for_command(
+                        &memory_cache_key,
+                        &cached.value,
+                        cached.remaining_freshness,
+                    );
+                    return Ok(TimedPackageMetadata {
+                        metadata: cached.value,
+                        timings,
+                    });
+                }
+                self.invalidate_metadata_cache_key(&cache_key);
             }
-            self.invalidate_metadata_cache_key(&cache_key);
+            timings.cache_read_ms = timings
+                .cache_read_ms
+                .saturating_add(coalesced_read_start.elapsed().as_millis());
         }
-        timings.cache_read_ms = timings
-            .cache_read_ms
-            .saturating_add(coalesced_read_start.elapsed().as_millis());
 
         let validator_start = std::time::Instant::now();
         let cache_validator = self.read_cache_validator_async(&cache_key).await;
@@ -6137,4 +6229,26 @@ fn package_metadata_matches_version_doc(
         .versions
         .get(expected_version)
         .is_some_and(|version| version.name == expected_name && version.version == expected_version)
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn flight_token_requests_disk_recheck_when_concurrent_flight_completes_before_lock() {
+        let key = "flight-token-generation-test-key";
+        let first_token = metadata_fetch_flight_token(key);
+        let second_token = metadata_fetch_flight_token(key);
+
+        let first_guard = first_token.lock().await;
+        assert!(!first_guard.should_recheck_disk());
+        drop(first_guard);
+
+        // Second caller acquires via `try_lock_owned` (`waited == false`),
+        // yet MUST re-check disk because `first_guard` completed after `second_token` was captured.
+        let second_guard = second_token.lock().await;
+        assert!(!second_guard.waited);
+        assert!(second_guard.should_recheck_disk());
+    }
 }

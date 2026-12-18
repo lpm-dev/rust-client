@@ -159,6 +159,97 @@ pub fn ensure_private_metadata_cache_dir(path: &std::path::Path) -> std::io::Res
     Ok(())
 }
 
+#[cfg(unix)]
+type VerifiedCacheDirMap = std::collections::HashMap<std::path::PathBuf, (u64, u64)>;
+
+#[cfg(not(unix))]
+type VerifiedCacheDirMap = std::collections::HashSet<std::path::PathBuf>;
+
+fn verified_private_metadata_cache_dirs() -> &'static std::sync::RwLock<VerifiedCacheDirMap> {
+    static DIRS: std::sync::OnceLock<std::sync::RwLock<VerifiedCacheDirMap>> =
+        std::sync::OnceLock::new();
+    DIRS.get_or_init(|| std::sync::RwLock::new(VerifiedCacheDirMap::new()))
+}
+
+pub(super) fn ensure_private_metadata_cache_dir_cached(
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    let dirs = verified_private_metadata_cache_dirs();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if let Some(&(expected_dev, expected_ino)) = dirs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            && let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.is_dir()
+            && meta.dev() == expected_dev
+            && meta.ino() == expected_ino
+            && (meta.mode() & 0o777) == 0o700
+        {
+            return Ok(());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "metadata cache directory must not be a symlink",
+            ));
+        }
+        ensure_private_metadata_cache_dir(path)?;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.is_dir()
+            && (meta.mode() & 0o777) == 0o700
+        {
+            let mut guard = dirs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= 1024 {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (meta.dev(), meta.ino()));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if dirs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(path)
+        {
+            return Ok(());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "metadata cache directory must not be a symlink",
+            ));
+        }
+        ensure_private_metadata_cache_dir(path)?;
+        let mut guard = dirs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf());
+        Ok(())
+    }
+}
+
+pub(super) fn forget_private_metadata_cache_dir(path: &std::path::Path) {
+    verified_private_metadata_cache_dirs()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(path);
+}
+
 fn write_metadata_cache_file(
     path: &std::path::Path,
     content: &MetadataCacheBuffer,
@@ -167,26 +258,43 @@ fn write_metadata_cache_file(
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path has no parent")
     })?;
-    ensure_private_metadata_cache_dir(parent)?;
+    ensure_private_metadata_cache_dir_cached(parent)?;
 
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(path) {
-        Ok(mut file) => {
-            content.write_to(&mut file)?;
-            set_metadata_cache_file_expiry(&file, expires_at)?;
-            return Ok(());
+    let mut retried_dir = false;
+    loop {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+        match options.open(path) {
+            Ok(mut file) => {
+                content.write_to(&mut file)?;
+                set_metadata_cache_file_expiry(&file, expires_at)?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !retried_dir => {
+                retried_dir = true;
+                forget_private_metadata_cache_dir(parent);
+                ensure_private_metadata_cache_dir_cached(parent)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
     }
 
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            forget_private_metadata_cache_dir(parent);
+            ensure_private_metadata_cache_dir_cached(parent)?;
+            tempfile::NamedTempFile::new_in(parent)?
+        }
+        Err(error) => return Err(error),
+    };
     content.write_to(&mut file)?;
     set_metadata_cache_file_expiry(file.as_file(), expires_at)?;
     file.persist(path).map(|_| ()).map_err(|error| error.error)
@@ -318,7 +426,8 @@ fn refresh_validated_metadata_cache_entry(
         return false;
     };
     let (line_len, recorded) = {
-        let mut reader = std::io::BufReader::new(&file);
+        const HEADER_READ_BUF_BYTES: usize = 256;
+        let mut reader = std::io::BufReader::with_capacity(HEADER_READ_BUF_BYTES, &file);
         let mut magic = [0u8; METADATA_CACHE_MAGIC.len()];
         if reader.read_exact(&mut magic).is_err() || magic != *METADATA_CACHE_MAGIC {
             return false;
@@ -488,7 +597,11 @@ pub(super) fn open_metadata_cache_entry(
         );
         return None;
     }
-    let mut reader = std::io::BufReader::new(std::io::Read::take(file, METADATA_CACHE_FILE_CAP));
+    let buf_capacity = (file_metadata.len() as usize).clamp(4096, 64 * 1024);
+    let mut reader = std::io::BufReader::with_capacity(
+        buf_capacity,
+        std::io::Read::take(file, METADATA_CACHE_FILE_CAP),
+    );
     let mut magic = [0u8; METADATA_CACHE_MAGIC.len()];
     reader.read_exact(&mut magic).ok()?;
     if magic != *METADATA_CACHE_MAGIC {
@@ -502,15 +615,24 @@ pub(super) fn open_metadata_cache_entry(
     })
 }
 
-/// Read only the header `content_id` of an on-disk metadata cache entry using a
-/// small header buffer instead of allocating a full payload `BufReader`.
-pub(super) fn read_metadata_cache_content_id(path: &std::path::Path) -> Option<u128> {
+fn open_metadata_cache_header(
+    path: &std::path::Path,
+    warn_on_oversize: bool,
+) -> Option<(MetadataCacheHeader, std::fs::Metadata)> {
     use std::io::Read as _;
 
     const HEADER_READ_BUF_BYTES: usize = 256;
     let file = std::fs::File::open(path).ok()?;
     let file_metadata = file.metadata().ok()?;
     if file_metadata.len() > METADATA_CACHE_FILE_CAP {
+        if warn_on_oversize {
+            tracing::warn!(
+                path = %path.display(),
+                size = file_metadata.len(),
+                cap = METADATA_CACHE_FILE_CAP,
+                "metadata cache entry exceeds size cap — treating as miss"
+            );
+        }
         return None;
     }
     let mut reader = std::io::BufReader::with_capacity(
@@ -522,26 +644,210 @@ pub(super) fn read_metadata_cache_content_id(path: &std::path::Path) -> Option<u
     if magic != *METADATA_CACHE_MAGIC {
         return None;
     }
-    Some(read_metadata_cache_header(&mut reader)?.content_id)
+    let header = read_metadata_cache_header(&mut reader)?;
+    Some((header, file_metadata))
 }
 
-pub(super) fn decode_zstd_msgpack_with_seed<R, T, S>(reader: R, seed: S) -> Option<T>
+/// Read only the header `content_id` of an on-disk metadata cache entry using a
+/// small header buffer instead of allocating a full payload `BufReader`.
+pub(super) fn read_metadata_cache_content_id(path: &std::path::Path) -> Option<u128> {
+    Some(open_metadata_cache_header(path, false)?.0.content_id)
+}
+
+const ZSTD_POOL_MAX: usize = 8;
+const ZSTD_DECODE_SCRATCH_CAP: usize = 1024 * 1024;
+const ZSTD_DECODE_SCRATCH_RETAIN_CAP: usize = 64 * 1024;
+const ZSTD_STREAM_OUTPUT_BUF_BYTES: usize = 64 * 1024;
+
+fn zstd_decode_ctx_pool() -> &'static std::sync::Mutex<Vec<zstd::zstd_safe::DCtx<'static>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<zstd::zstd_safe::DCtx<'static>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(ZSTD_POOL_MAX)))
+}
+
+fn zstd_encode_ctx_pool() -> &'static std::sync::Mutex<Vec<zstd::zstd_safe::CCtx<'static>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<zstd::zstd_safe::CCtx<'static>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(ZSTD_POOL_MAX)))
+}
+
+fn zstd_decode_scratch_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(ZSTD_POOL_MAX)))
+}
+
+struct PooledZstdDCtx(Option<zstd::zstd_safe::DCtx<'static>>);
+
+impl PooledZstdDCtx {
+    fn acquire() -> Self {
+        let ctx = zstd_decode_ctx_pool()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(zstd::zstd_safe::DCtx::create);
+        Self(Some(ctx))
+    }
+
+    fn as_mut(&mut self) -> &mut zstd::zstd_safe::DCtx<'static> {
+        self.0.as_mut().expect("pooled DCtx present until drop")
+    }
+}
+
+impl Drop for PooledZstdDCtx {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0.take() {
+            let mut pool = zstd_decode_ctx_pool()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pool.len() < ZSTD_POOL_MAX {
+                pool.push(ctx);
+            }
+        }
+    }
+}
+
+struct PooledZstdCCtx(Option<zstd::zstd_safe::CCtx<'static>>);
+
+impl PooledZstdCCtx {
+    fn acquire() -> Self {
+        let ctx = zstd_encode_ctx_pool()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(zstd::zstd_safe::CCtx::create);
+        Self(Some(ctx))
+    }
+
+    fn as_mut(&mut self) -> &mut zstd::zstd_safe::CCtx<'static> {
+        self.0.as_mut().expect("pooled CCtx present until drop")
+    }
+}
+
+impl Drop for PooledZstdCCtx {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0.take() {
+            let mut pool = zstd_encode_ctx_pool()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pool.len() < ZSTD_POOL_MAX {
+                pool.push(ctx);
+            }
+        }
+    }
+}
+
+struct PooledDecodeScratch(Option<Vec<u8>>);
+
+impl PooledDecodeScratch {
+    fn acquire() -> Self {
+        let mut buf = zstd_decode_scratch_pool()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default();
+        buf.clear();
+        Self(Some(buf))
+    }
+
+    fn as_mut(&mut self) -> &mut Vec<u8> {
+        self.0
+            .as_mut()
+            .expect("pooled decode scratch present until drop")
+    }
+}
+
+impl Drop for PooledDecodeScratch {
+    fn drop(&mut self) {
+        if let Some(mut buf) = self.0.take() {
+            buf.clear();
+            if buf.capacity() > ZSTD_DECODE_SCRATCH_RETAIN_CAP {
+                buf.shrink_to(ZSTD_DECODE_SCRATCH_RETAIN_CAP);
+            }
+            let mut pool = zstd_decode_scratch_pool()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pool.len() < ZSTD_POOL_MAX {
+                pool.push(buf);
+            }
+        }
+    }
+}
+
+fn decode_zstd_msgpack_with_dctx<R, T, S>(
+    mut reader: R,
+    seed: S,
+    dctx: &mut zstd::zstd_safe::DCtx<'static>,
+    scratch: &mut Vec<u8>,
+) -> Option<T>
 where
-    R: std::io::Read,
+    R: std::io::BufRead,
     S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
 {
     use std::io::Read as _;
 
-    let mut decoder = zstd::stream::read::Decoder::new(reader).ok()?;
-    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).ok()?;
+    scratch.clear();
+    if let Ok(peek) = reader.fill_buf()
+        && let Ok(Some(content_size)) = zstd::zstd_safe::get_frame_content_size(peek)
+        && content_size > 0
+        && content_size <= ZSTD_DECODE_SCRATCH_CAP as u64
+    {
+        scratch.reserve_exact(content_size as usize);
+    }
+
+    dctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
+        .ok()?;
+    dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+        ZSTD_WINDOW_LOG_MAX,
+    ))
+    .ok()?;
+    let decoder = zstd::stream::read::Decoder::with_context(reader, dctx);
     let mut limited = std::io::Read::take(decoder, METADATA_CACHE_FILE_CAP + 1);
-    let mut deserializer = rmp_serde::Deserializer::new(&mut limited);
+
+    std::io::copy(
+        &mut std::io::Read::take(&mut limited, ZSTD_DECODE_SCRATCH_CAP as u64),
+        scratch,
+    )
+    .ok()?;
+
+    let mut extra = [0u8; 1];
+    let extra_read = limited.read(&mut extra).ok()?;
+    if extra_read == 0 {
+        let slice = scratch.as_slice();
+        let mut deserializer = rmp_serde::Deserializer::from_read_ref(slice);
+        let value = seed.deserialize(&mut deserializer).ok()?;
+        // Non-recursive marker probe: rejects every non-empty trailing byte
+        // sequence (including truncated containers like 0x91 / 0x81) and accepts
+        // only clean EOF before the next marker.
+        match <u8 as serde::Deserialize>::deserialize(&mut deserializer) {
+            Err(rmp_serde::decode::Error::InvalidMarkerRead(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            _ => return None,
+        }
+        return Some(value);
+    }
+
+    let buffered_tail = std::io::BufReader::with_capacity(ZSTD_STREAM_OUTPUT_BUF_BYTES, limited);
+    let mut chained = std::io::Read::chain(
+        std::io::Read::chain(scratch.as_slice(), &extra[..extra_read]),
+        buffered_tail,
+    );
+    let mut deserializer = rmp_serde::Deserializer::new(&mut chained);
     let value = seed.deserialize(&mut deserializer).ok()?;
     let mut trailing = [0u8; 1];
-    if limited.read(&mut trailing).ok()? != 0 || limited.limit() == 0 {
+    if chained.read(&mut trailing).ok()? != 0 || chained.into_inner().1.into_inner().limit() == 0 {
         return None;
     }
     Some(value)
+}
+
+pub(super) fn decode_zstd_msgpack_with_seed<R, T, S>(reader: R, seed: S) -> Option<T>
+where
+    R: std::io::BufRead,
+    S: for<'de> serde::de::DeserializeSeed<'de, Value = T>,
+{
+    let mut dctx = PooledZstdDCtx::acquire();
+    let mut scratch = PooledDecodeScratch::acquire();
+    decode_zstd_msgpack_with_dctx(reader, seed, dctx.as_mut(), scratch.as_mut())
 }
 
 #[cfg(test)]
@@ -562,20 +868,31 @@ where
 
     if reader.fill_buf().ok()?.first() == Some(&METADATA_CACHE_JSON_MARKER) {
         reader.consume(1);
-        let mut head = [0u8; ZSTD_FRAME_MAGIC.len()];
+        const ZSTD_FRAME_HEADER_MAX_BYTES: usize = 18;
+        let mut head = [0u8; ZSTD_FRAME_HEADER_MAX_BYTES];
         let mut read_len = 0usize;
-        while read_len < head.len() {
-            match reader.read(&mut head[read_len..]) {
+        while read_len < ZSTD_FRAME_MAGIC.len() {
+            match reader.read(&mut head[read_len..ZSTD_FRAME_MAGIC.len()]) {
                 Ok(0) => break,
                 Ok(n) => read_len += n,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return None,
             }
         }
-        let chained = std::io::Read::chain(&head[..read_len], reader);
-        if read_len == ZSTD_FRAME_MAGIC.len() && head == *ZSTD_FRAME_MAGIC {
+        if read_len == ZSTD_FRAME_MAGIC.len() && head[..ZSTD_FRAME_MAGIC.len()] == *ZSTD_FRAME_MAGIC
+        {
+            while read_len < head.len() {
+                match reader.read(&mut head[read_len..]) {
+                    Ok(0) => break,
+                    Ok(n) => read_len += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            }
+            let chained = std::io::Read::chain(&head[..read_len], reader);
             decode_zstd_msgpack_with_seed(chained, seed)
         } else {
+            let chained = std::io::Read::chain(&head[..read_len], reader);
             let mut deserializer = serde_json::Deserializer::from_reader(chained);
             let value = seed.deserialize(&mut deserializer).ok()?;
             deserializer.end().ok()?;
@@ -2118,18 +2435,18 @@ impl RegistryClient {
     }
 
     pub(super) fn read_cache_validator_path(path: &std::path::Path) -> Option<CacheValidator> {
-        let entry = open_metadata_cache_entry(path)?;
-        let validated_at = entry
-            .header
+        let (header, file_metadata) = open_metadata_cache_header(path, true)?;
+        let modified = file_metadata.modified().ok()?;
+        let validated_at = header
             .validated_at
-            .or_else(|| entry.modified.checked_sub(entry.header.fresh_for))?;
+            .or_else(|| modified.checked_sub(header.fresh_for))?;
         let age_seconds = std::time::SystemTime::now()
             .duration_since(validated_at)
             .ok()
             .map(|age| age.as_secs());
 
         Some(CacheValidator {
-            etag: entry.header.etag,
+            etag: header.etag,
             age_seconds,
         })
     }
@@ -3191,6 +3508,27 @@ fn encode_metadata_cache_buffer<T: serde::Serialize + 'static>(
     Ok((content, prefix_len, used_json_fallback))
 }
 
+fn compress_metadata_cache_with_cctx(
+    content: &MetadataCacheBuffer,
+    prefix_len: usize,
+    payload_len: usize,
+    compressed_buf: MetadataCacheBuffer,
+    cctx: &mut zstd::zstd_safe::CCtx<'static>,
+) -> Option<MetadataCacheBuffer> {
+    cctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
+        .ok()?;
+    cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(
+        ZSTD_COMPRESS_LEVEL,
+    ))
+    .ok()?;
+    let mut encoder = zstd::stream::write::Encoder::with_context(compressed_buf, cctx);
+    encoder
+        .set_pledged_src_size(Some(payload_len as u64))
+        .ok()?;
+    content.write_payload_to(prefix_len, &mut encoder).ok()?;
+    encoder.finish().ok()
+}
+
 fn compress_metadata_cache_buffer(
     mut content: MetadataCacheBuffer,
     prefix_len: usize,
@@ -3215,15 +3553,17 @@ fn compress_metadata_cache_buffer(
             budget,
             &compressed_prefix,
             content.len().saturating_sub(1),
-        ) && let Ok(mut encoder) =
-            zstd::stream::write::Encoder::new(compressed_buf, ZSTD_COMPRESS_LEVEL)
-            && encoder
-                .set_pledged_src_size(Some(payload_len as u64))
-                .is_ok()
-            && content.write_payload_to(prefix_len, &mut encoder).is_ok()
-            && let Ok(compressed) = encoder.finish()
-        {
-            content = compressed;
+        ) {
+            let mut cctx = PooledZstdCCtx::acquire();
+            if let Some(compressed) = compress_metadata_cache_with_cctx(
+                &content,
+                prefix_len,
+                payload_len,
+                compressed_buf,
+                cctx.as_mut(),
+            ) {
+                content = compressed;
+            }
         }
     }
     content
@@ -5082,6 +5422,108 @@ mod timeline_tests {
         assert!(
             path.exists(),
             "older NoStore removal must not clobber a newer published cache file"
+        );
+    }
+
+    #[test]
+    fn zstd_msgpack_decode_rejects_trailing_valid_and_invalid_bytes() {
+        let payload = serde_json::json!({"name": "demo", "versions": {"1.0.0": {}}});
+        let encoded = rmp_serde::to_vec_named(&payload).unwrap();
+
+        let valid_zstd = zstd::stream::encode_all(encoded.as_slice(), ZSTD_COMPRESS_LEVEL).unwrap();
+        let decoded: serde_json::Value = decode_zstd_msgpack_payload(&valid_zstd).unwrap();
+        assert_eq!(decoded, payload);
+
+        let mut with_valid_trailing = encoded.clone();
+        with_valid_trailing.push(0x00);
+        let zstd_valid_trailing =
+            zstd::stream::encode_all(with_valid_trailing.as_slice(), ZSTD_COMPRESS_LEVEL).unwrap();
+        assert!(decode_zstd_msgpack_payload::<serde_json::Value>(&zstd_valid_trailing).is_none());
+
+        let mut with_invalid_trailing = encoded.clone();
+        with_invalid_trailing.push(0xc1);
+        let zstd_invalid_trailing =
+            zstd::stream::encode_all(with_invalid_trailing.as_slice(), ZSTD_COMPRESS_LEVEL)
+                .unwrap();
+        assert!(decode_zstd_msgpack_payload::<serde_json::Value>(&zstd_invalid_trailing).is_none());
+
+        for truncated_marker in [0x91u8, 0x81u8, 0xccu8] {
+            let mut with_truncated = encoded.clone();
+            with_truncated.push(truncated_marker);
+            let zstd_truncated =
+                zstd::stream::encode_all(with_truncated.as_slice(), ZSTD_COMPRESS_LEVEL).unwrap();
+            assert!(
+                decode_zstd_msgpack_payload::<serde_json::Value>(&zstd_truncated).is_none(),
+                "truncated trailing marker 0x{truncated_marker:02x} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_private_metadata_cache_dir_recovers_after_external_directory_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("metadata");
+        let budget = Arc::new(tokio::sync::Semaphore::new(1024 * 1024));
+        let buf = MetadataCacheBuffer::with_limit(&budget, &[b"hello"], 1024).unwrap();
+        let now = std::time::SystemTime::now();
+
+        let first = cache_dir.join("entry-a");
+        write_metadata_cache_file(&first, &buf, now).unwrap();
+        assert!(first.exists());
+
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+        assert!(!cache_dir.exists());
+
+        let second = cache_dir.join("entry-b");
+        write_metadata_cache_file(&second, &buf, now).unwrap();
+        assert!(second.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_private_metadata_cache_dir_re_enforces_0700_after_chmod_or_replacement() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("metadata");
+        ensure_private_metadata_cache_dir_cached(&cache_dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_metadata_cache_dir_cached(&cache_dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir(&cache_dir).unwrap();
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_metadata_cache_dir_cached(&cache_dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let target = temp.path().join("unrelated-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+        std::os::unix::fs::symlink(&target, &cache_dir).unwrap();
+        assert!(ensure_private_metadata_cache_dir_cached(&cache_dir).is_err());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "symlinked cache directory must be refused without altering target permissions"
         );
     }
 }

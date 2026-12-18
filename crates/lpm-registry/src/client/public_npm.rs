@@ -90,9 +90,11 @@ impl RegistryClient {
         accept: &'static str,
         access: PublicNpmAccess<'_>,
     ) -> Result<reqwest::RequestBuilder, LpmError> {
+        // Callers convert this builder into a `Request` and send via the manual-redirect
+        // transport, so using lane 0 avoids initializing the General client pool.
         let request = self
             .http
-            .for_url(url)
+            .for_url_pool(url, super::http::ClientPool::ManualRedirect(0))
             .await?
             .get(url)
             .header("Accept", accept);

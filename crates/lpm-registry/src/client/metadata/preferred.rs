@@ -782,6 +782,7 @@ impl RegistryClient {
         let mut timings = PackageMetadataFetchTimings::default();
 
         let cache_read_start = std::time::Instant::now();
+        let flight_token = metadata_fetch_flight_token(&cache_key);
         let mut kept_by_window = None;
         if let Some((hit, freshness_state)) = self
             .read_direct_complete_resolution_under::<P>(name, &cache_key, freshness)
@@ -840,29 +841,10 @@ impl RegistryClient {
         timings.cache_read_ms = cache_read_start.elapsed().as_millis();
         crate::timing::record_metadata_cache_miss();
 
-        let _flight = metadata_fetch_flight_guard(&cache_key).await;
-        let coalesced_read_start = std::time::Instant::now();
-        if let Some(hit) = self
-            .read_direct_complete_resolution::<P>(name, &cache_key)
-            .await
-        {
-            timings.cache_read_ms = timings
-                .cache_read_ms
-                .saturating_add(coalesced_read_start.elapsed().as_millis());
-            timings.cache_hit = true;
-            return Ok(TimedDirectResolution {
-                metadata: hit.0,
-                projection_slot: hit.1,
-                timings,
-                expired_within_window: false,
-            });
-        }
+        let flight = flight_token.lock().await;
         if let Some(cached) = self.read_metadata_memory_cache_arc(&memory_cache_key)
             && batch_metadata_entry_matches_name(name, &cached)
         {
-            timings.cache_read_ms = timings
-                .cache_read_ms
-                .saturating_add(coalesced_read_start.elapsed().as_millis());
             timings.cache_hit = true;
             return Ok(TimedDirectResolution {
                 metadata: ResolutionMetadata::Document {
@@ -874,9 +856,27 @@ impl RegistryClient {
                 expired_within_window: false,
             });
         }
-        timings.cache_read_ms = timings
-            .cache_read_ms
-            .saturating_add(coalesced_read_start.elapsed().as_millis());
+        if flight.should_recheck_disk() {
+            let coalesced_read_start = std::time::Instant::now();
+            if let Some(hit) = self
+                .read_direct_complete_resolution::<P>(name, &cache_key)
+                .await
+            {
+                timings.cache_read_ms = timings
+                    .cache_read_ms
+                    .saturating_add(coalesced_read_start.elapsed().as_millis());
+                timings.cache_hit = true;
+                return Ok(TimedDirectResolution {
+                    metadata: hit.0,
+                    projection_slot: hit.1,
+                    timings,
+                    expired_within_window: false,
+                });
+            }
+            timings.cache_read_ms = timings
+                .cache_read_ms
+                .saturating_add(coalesced_read_start.elapsed().as_millis());
+        }
 
         let rpc_start = std::time::Instant::now();
         macro_rules! finish {
