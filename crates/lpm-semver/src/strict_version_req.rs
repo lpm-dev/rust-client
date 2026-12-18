@@ -107,6 +107,20 @@ impl StrictVersionReq {
             .iter()
             .any(|range| range.satisfies(&node_ver))
     }
+
+    /// Returns `true` when at least one version strictly greater than `current`
+    /// satisfies this requirement (including bounded future ranges like `^0.95.0`
+    /// or exact pins like `0.95.0`).
+    pub fn allows_version_above(&self, current: &Version) -> bool {
+        let Ok(above) = parse_node_semver_range(&format!(">{current}")) else {
+            return false;
+        };
+        self.alternatives.iter().any(|range| {
+            range
+                .intersect(&above)
+                .is_some_and(|inter| inter.min_version().is_some_and(|v| inter.satisfies(&v)))
+        })
+    }
 }
 
 fn validate_partial(input: &str) -> Option<()> {

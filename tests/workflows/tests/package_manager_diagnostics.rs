@@ -485,6 +485,11 @@ fn pnpm_workspace_yaml_member_inherits_root_package_manager_and_root_lpm_toml() 
         "member with settings-only pnpm-workspace.yaml and empty workspaces must still inherit root policy: stderr={}",
         String::from_utf8_lossy(&settings_member_err.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&settings_member_err.stderr).contains("pnpm@9.15.0"),
+        "expected root packageManager mismatch for settings-only member, got: {}",
+        String::from_utf8_lossy(&settings_member_err.stderr)
+    );
 }
 
 #[test]
@@ -722,6 +727,24 @@ fn nested_lpm_run_deduplicates_warnings_and_strips_nested_pm_translation_marker(
         String::from_utf8_lossy(&leak_check.stderr).contains("pnpm@9.15.0"),
         "expected packageManager error from nested project, got: {}",
         String::from_utf8_lossy(&leak_check.stderr)
+    );
+
+    // Project `.env` cannot inject LPM_INTERNAL_NESTED_PM_TRANSLATED=1 into child scripts.
+    outer.write_file(".env", "LPM_INTERNAL_NESTED_PM_TRANSLATED=1\n");
+    let dotenv_leak_check = lpm(&outer)
+        .args(["run", "call-other"])
+        .output()
+        .expect("spawn outer lpm run with .env attempting marker injection");
+    assert!(
+        !dotenv_leak_check.status.success(),
+        "project .env must not be able to inject LPM_INTERNAL_NESTED_PM_TRANSLATED=1: stdout={} stderr={}",
+        String::from_utf8_lossy(&dotenv_leak_check.stdout),
+        String::from_utf8_lossy(&dotenv_leak_check.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dotenv_leak_check.stderr).contains("pnpm@9.15.0"),
+        "expected packageManager error despite .env injection attempt, got: {}",
+        String::from_utf8_lossy(&dotenv_leak_check.stderr)
     );
 }
 

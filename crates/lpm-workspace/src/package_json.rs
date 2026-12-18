@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::error::WorkspaceError;
 use crate::trust::TrustedDependencies;
 use lpm_common::{
-    BoundedReadError, CONFIG_FILE_SIZE_CAP_BYTES, read_file_capped, read_text_file_capped,
-    strip_utf8_bom_bytes, strip_utf8_bom_str,
+    BoundedReadError, CONFIG_FILE_SIZE_CAP_BYTES, read_file_capped, strip_utf8_bom_bytes,
+    strip_utf8_bom_str,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -1208,8 +1208,9 @@ pub struct PatchedDependencyEntry {
 }
 
 pub fn read_package_json(path: &Path) -> Result<PackageJson, WorkspaceError> {
-    let content =
-        read_text_file_capped(path, CONFIG_FILE_SIZE_CAP_BYTES).map_err(map_manifest_read_error)?;
+    let (content, _) =
+        lpm_common::read_text_regular_file_capped_with_metadata(path, CONFIG_FILE_SIZE_CAP_BYTES)
+            .map_err(map_manifest_read_error)?;
 
     serde_json::from_str(strip_utf8_bom_str(&content))
         .map_err(|e| WorkspaceError::Parse(format!("failed to parse {}: {e}", path.display())))

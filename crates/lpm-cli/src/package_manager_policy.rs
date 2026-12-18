@@ -590,15 +590,17 @@ fn evaluate_classification(
                 .iter()
                 .any(|entry| entry.name.eq_ignore_ascii_case("lpm"))
             {
+                let current_parsed = lpm_semver::Version::parse(compat_version)
+                    .or_else(|_| lpm_semver::Version::parse(current_version));
                 let upgrade_could_satisfy = entries.iter().any(|entry| {
                     entry.name.eq_ignore_ascii_case("lpm")
                         && entry.version.as_deref().is_none_or(|spec| {
                             lpm_semver::StrictVersionReq::parse(spec)
                                 .ok()
                                 .is_some_and(|req| {
-                                    let high = lpm_semver::Version::parse("9999.0.0")
-                                        .expect("static version parses");
-                                    req.matches(&high)
+                                    current_parsed
+                                        .as_ref()
+                                        .is_ok_and(|cur| req.allows_version_above(cur))
                                 })
                         })
                 });
@@ -1168,5 +1170,84 @@ mod tests {
             extract_manifest_header(runtime_only_invalid).declaration,
             ManifestPmDeclaration::None
         ));
+    }
+
+    #[test]
+    fn hints_cover_bounded_future_ranges_nightly_compat_version_and_invalid_declarations() {
+        let default_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Warn,
+            explicit: false,
+        };
+
+        // Bounded future ranges (exact, caret, tilde) and open future ranges suggest self-update.
+        for range in ["0.95.0", "^0.95.0", "~1.2.0", ">=99.0.0"] {
+            let raw = format!(
+                r#"{{"devEngines":{{"packageManager":{{"name":"lpm","version":"{range}"}}}}}}"#
+            );
+            match eval_raw(&raw, default_cfg, "0.90.0", "0.90.0") {
+                PackageManagerCheckOutcome::Error(LpmError::PackageJson(msg)) => {
+                    assert!(
+                        msg.contains("lpm self-update"),
+                        "range {range} must suggest self-update: {msg}"
+                    );
+                }
+                other => panic!("expected error for {range}, got {other:?}"),
+            }
+        }
+
+        // Ranges strictly below current omit self-update.
+        for range in ["<0.50.0", "^0.80.0", "0.80.0"] {
+            let raw = format!(
+                r#"{{"devEngines":{{"packageManager":{{"name":"lpm","version":"{range}"}}}}}}"#
+            );
+            match eval_raw(&raw, default_cfg, "0.90.0", "0.90.0") {
+                PackageManagerCheckOutcome::Error(LpmError::PackageJson(msg)) => {
+                    assert!(
+                        !msg.contains("lpm self-update")
+                            && msg.contains("Update `devEngines.packageManager`"),
+                        "range {range} must suggest updating manifest: {msg}"
+                    );
+                }
+                other => panic!("expected error for {range}, got {other:?}"),
+            }
+        }
+
+        // Nightly running-newer hint suggests stable compat_version, not the nightly string.
+        match eval_raw(
+            r#"{"packageManager":"lpm@0.80.0"}"#,
+            default_cfg,
+            "0.91.0-nightly.20261217.1.abc",
+            "0.90.0",
+        ) {
+            PackageManagerCheckOutcome::Warn(msg) => {
+                assert!(msg.contains("lpm@0.90.0"), "msg={msg}");
+                assert!(!msg.contains("lpm@0.91.0-nightly"), "msg={msg}");
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
+
+        // Invalid declarations include the silence hint.
+        match eval_raw(
+            r#"{"packageManager":"lpm@invalid"}"#,
+            default_cfg,
+            "0.90.0",
+            "0.90.0",
+        ) {
+            PackageManagerCheckOutcome::Warn(msg) => {
+                assert!(msg.contains("LPM_PM_ON_FAIL=ignore"), "msg={msg}");
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
+        match eval_raw(
+            r#"{"devEngines":{"packageManager":123}}"#,
+            default_cfg,
+            "0.90.0",
+            "0.90.0",
+        ) {
+            PackageManagerCheckOutcome::Error(LpmError::Config(msg)) => {
+                assert!(msg.contains("LPM_PM_ON_FAIL=ignore"), "msg={msg}");
+            }
+            other => panic!("expected config error, got {other:?}"),
+        }
     }
 }

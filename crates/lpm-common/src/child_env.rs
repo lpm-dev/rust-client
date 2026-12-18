@@ -197,6 +197,12 @@ mod tests {
     fn stripped_names_match_without_regard_to_case() {
         assert!(inherited_env_is_stripped("npm_token"));
         assert!(inherited_env_is_stripped("My_Service_Secret"));
+        assert!(inherited_env_is_stripped(
+            "LPM_INTERNAL_NESTED_PM_TRANSLATED"
+        ));
+        assert!(inherited_env_is_stripped(
+            "lpm_internal_nested_pm_translated"
+        ));
         assert!(!inherited_env_is_stripped("PATH"));
     }
 }
