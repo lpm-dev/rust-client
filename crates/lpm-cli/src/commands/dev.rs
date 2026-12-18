@@ -1069,6 +1069,8 @@ async fn prepare_service_runtime_hints(
         ))
     })?;
     hints_by_directory.insert(project_root.clone(), root_hint.clone());
+    let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
+    let mut cached_root_selectors = None;
     let mut ordered_names: Vec<_> = services.keys().cloned().collect();
     ordered_names.sort_unstable();
     for name in ordered_names {
@@ -1085,19 +1087,40 @@ async fn prepare_service_runtime_hints(
         } else {
             let selectors = lpm_runtime::detect::detect_runtime_versions(&service_dir)?;
             let hint = if selectors.is_empty() {
+                if service_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file() {
+                    let service_locked =
+                        super::run::load_locked_runtimes_for_project(&service_dir)?;
+                    super::run::verify_runtime_hint_against_locked(
+                        &project_root,
+                        &[],
+                        root_hint,
+                        &service_locked,
+                        &mut cached_root_selectors,
+                    )?;
+                }
                 root_hint.clone()
             } else {
-                let selected_runtimes: Vec<_> =
-                    selectors.iter().map(|selector| selector.runtime).collect();
-                super::run::ensure_detected_runtimes(selectors)
-                    .await
-                    .inherit_unselected_from(root_hint, &selected_runtimes)
+                let locked_runtimes = super::run::load_locked_runtimes_for_project(&service_dir)?;
+                super::run::ensure_member_runtimes_with_root(
+                    &service_dir,
+                    &project_root,
+                    selectors,
+                    root_hint,
+                    &locked_runtimes,
+                    None,
+                    None,
+                    &mut cached_root_selectors,
+                    &mut node_versions,
+                    &mut bun_versions,
+                )
+                .await?
             };
-            super::run::validate_runtime_with_cache(
+            super::run::validate_runtime_with_cache_and_bun(
                 &service_dir,
                 &hint,
                 false,
                 &mut node_versions,
+                &mut bun_versions,
             )?;
             hints_by_directory.insert(service_dir, hint.clone());
             hint
@@ -1577,12 +1600,13 @@ pub async fn run(
                 Ok::<_, LpmError>(None)
             }
         },
-        super::run::ensure_detected_runtimes(detected_runtimes),
+        super::run::ensure_detected_runtimes_for_project(project_dir, detected_runtimes),
     )
     .await?;
 
     startup.env_status = env_status;
     let https_setup: Option<DevCertSetup> = https_setup;
+    let runtime_hint = runtime_hint?;
     let script_path =
         lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, &runtime_hint)?;
     let node_versions = Arc::new(crate::engine_check::path_node_versions());
@@ -1600,6 +1624,14 @@ pub async fn run(
             false,
         )?;
     }
+    let mut root_bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
+    super::run::validate_dev_engine_runtime_constraints(
+        project_dir,
+        std::ffi::OsStr::new(&script_path),
+        Some(&effective_node),
+        &mut root_bun_versions,
+        false,
+    )?;
     if let Some(version) = effective_node.version() {
         startup.node_version = Some(format!("v{version}"));
         startup.node_source = Some(node_source_for_resolution(

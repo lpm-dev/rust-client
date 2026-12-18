@@ -321,8 +321,25 @@ async fn run_single_runner(
         StdioMode::Inherit
     };
     let preparation = async {
-        let root_hint = super::run::ensure_runtime(&boundary).await?;
-        prepare_runner_runtime(&project_dir, &boundary, &root_hint, json_output).await
+        let root_hint = super::run::ensure_runtime_bounded(&boundary, &boundary).await?;
+        let root_dev_engine_constraints =
+            lpm_runtime::detect::detect_dev_engine_runtime_constraints(&boundary, None)?;
+        let mut cached_locked_runtimes = None;
+        let mut cached_root_selectors = None;
+        let mut node_versions = crate::engine_check::path_node_versions();
+        let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
+        prepare_runner_runtime(
+            &project_dir,
+            &boundary,
+            &root_hint,
+            &root_dev_engine_constraints,
+            &mut cached_locked_runtimes,
+            &mut cached_root_selectors,
+            &mut node_versions,
+            &mut bun_versions,
+            json_output,
+        )
+        .await
     }
     .await;
     // Created once the runtime is ready: while one lives, Ctrl+C is left to
@@ -452,35 +469,95 @@ fn detect_bench_runner_from_package(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_runner_runtime(
     project_dir: &Path,
     boundary: &Path,
     root_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
+    root_dev_engine_constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
+    cached_locked_runtimes: &mut Option<
+        std::collections::BTreeMap<lpm_runtime::detect::RuntimeKind, lpm_runtime::LockedRuntimePin>,
+    >,
+    cached_root_selectors: &mut Option<Vec<lpm_runtime::detect::DetectedRuntimeVersion>>,
+    node_versions: &mut lpm_runtime::effective::PathNodeVersionCache,
+    bun_versions: &mut lpm_runtime::effective::PathBunVersionCache,
     json_output: bool,
 ) -> Result<lpm_runner::bin_path::ManagedRuntimeHint, LpmError> {
     let hint = if project_dir == boundary {
         root_hint.clone()
     } else {
         let selected = lpm_runtime::detect::detect_runtime_versions(project_dir)?;
+        let member_has_local_lock = project_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file();
         if selected.is_empty() {
+            if member_has_local_lock {
+                let member_locked = super::run::load_locked_runtimes_for_project(project_dir)?;
+                super::run::verify_runtime_hint_against_locked(
+                    boundary,
+                    &[],
+                    root_hint,
+                    &member_locked,
+                    cached_root_selectors,
+                )?;
+            }
             root_hint.clone()
         } else {
-            let runtimes = selected
-                .iter()
-                .map(|entry| entry.runtime)
-                .collect::<Vec<_>>();
-            super::run::ensure_detected_runtimes(selected)
-                .await
-                .inherit_unselected_from(root_hint, &runtimes)
+            let member_owned_locked;
+            let locked_runtimes = if member_has_local_lock {
+                member_owned_locked = super::run::load_locked_runtimes_for_project(project_dir)?;
+                &member_owned_locked
+            } else {
+                match cached_locked_runtimes.as_ref() {
+                    Some(cached) => cached,
+                    None => {
+                        let loaded = super::run::load_locked_runtimes_for_project(boundary)?;
+                        cached_locked_runtimes.insert(loaded)
+                    }
+                }
+            };
+            super::run::ensure_member_runtimes_with_root(
+                project_dir,
+                boundary,
+                selected,
+                root_hint,
+                locked_runtimes,
+                Some(root_dev_engine_constraints),
+                Some(boundary),
+                cached_root_selectors,
+                node_versions,
+                bun_versions,
+            )
+            .await?
         }
     };
     let requirements =
         crate::engine_check::resolve_execution_node_engine_requirements(project_dir)?;
-    if !requirements.is_empty() {
-        let path =
-            lpm_runner::bin_path::build_path_with_bins_bounded(project_dir, boundary, &hint)?;
-        let node = crate::engine_check::path_node_versions()
-            .resolve(project_dir, std::ffi::OsStr::new(&path));
+    let own_constraints = if project_dir == boundary {
+        Vec::new()
+    } else {
+        lpm_runtime::detect::detect_dev_engine_runtime_constraints(project_dir, None)?
+    };
+    let constraints: &[lpm_runtime::detect::DetectedRuntimeVersion] = if own_constraints.is_empty()
+    {
+        root_dev_engine_constraints
+    } else {
+        &own_constraints
+    };
+    let active_constraints: &[lpm_runtime::detect::DetectedRuntimeVersion] =
+        if super::run::dev_engine_constraints_require_probe(constraints) {
+            constraints
+        } else {
+            &[]
+        };
+    if requirements.is_empty() && active_constraints.is_empty() {
+        return Ok(hint);
+    }
+    let path = lpm_runner::bin_path::build_path_with_bins_bounded(project_dir, boundary, &hint)?;
+    let needs_node = !requirements.is_empty()
+        || active_constraints
+            .iter()
+            .any(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node);
+    let node = needs_node.then(|| node_versions.resolve(project_dir, std::ffi::OsStr::new(&path)));
+    if let Some(node) = node.as_ref() {
         for requirement in requirements {
             crate::engine_check::enforce_resolved_node_requirement_for_run(
                 requirement.required,
@@ -491,6 +568,14 @@ async fn prepare_runner_runtime(
             )?;
         }
     }
+    super::run::enforce_dev_engine_runtime_checks(
+        project_dir,
+        std::ffi::OsStr::new(&path),
+        node.as_ref(),
+        bun_versions,
+        active_constraints,
+        json_output,
+    )?;
     Ok(hint)
 }
 
@@ -967,7 +1052,14 @@ async fn member_tool_workspace(
 
     let runner_preparations = if let MemberTool::Runner(runner_tool) = tool {
         let boundary = Arc::new(workspace.root.clone());
-        let root_hint = super::run::ensure_runtime(&workspace.root).await?;
+        let root_hint =
+            super::run::ensure_runtime_bounded(&workspace.root, &workspace.root).await?;
+        let root_dev_engine_constraints =
+            lpm_runtime::detect::detect_dev_engine_runtime_constraints(&workspace.root, None)?;
+        let mut cached_locked_runtimes = None;
+        let mut cached_root_selectors = None;
+        let mut node_versions = crate::engine_check::path_node_versions();
+        let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
         let mut tasks = Vec::with_capacity(workspace.members.len());
         for (index, member) in workspace.members.iter().enumerate() {
             let runner = match runner_tool {
@@ -976,9 +1068,19 @@ async fn member_tool_workspace(
             }
             .map_err(PreparationFailure::from);
             let runtime_hint = if target_set.contains(&index) && runner.is_ok() {
-                prepare_runner_runtime(&member.path, &workspace.root, &root_hint, json_output)
-                    .await
-                    .map_err(PreparationFailure::from)
+                prepare_runner_runtime(
+                    &member.path,
+                    &workspace.root,
+                    &root_hint,
+                    &root_dev_engine_constraints,
+                    &mut cached_locked_runtimes,
+                    &mut cached_root_selectors,
+                    &mut node_versions,
+                    &mut bun_versions,
+                    json_output,
+                )
+                .await
+                .map_err(PreparationFailure::from)
             } else {
                 Ok(lpm_runner::bin_path::ManagedRuntimeHint::Absent)
             };

@@ -86,6 +86,197 @@ impl Lockfile {
         })
     }
 
+    /// Read only the locked `[runtimes]` pins for `project_dir` without parsing
+    /// `[packages]` or reading unrelated ancestor lockfiles.
+    pub fn read_project_runtimes(
+        project_dir: &Path,
+    ) -> Result<crate::LockfileRuntimes, LockfileError> {
+        let project_root = project_view_root(project_dir);
+        let local_lock = project_root.join(LOCKFILE_NAME);
+        let content = if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_root)
+            && ws_root.join(LOCKFILE_NAME).is_file()
+        {
+            if lpm_workspace::is_same_directory(&ws_root, project_root) {
+                read_authoritative_toml(&ws_root.join(LOCKFILE_NAME))?
+            } else {
+                let ws_path = ws_root.join(LOCKFILE_NAME);
+                let ws_content = read_authoritative_toml(&ws_path)?;
+                if !local_lock.is_file() {
+                    // Member has no local lockfile, so inherit workspace-level `[runtimes]`
+                    // directly without scanning `[importers]`.
+                    ws_content
+                } else {
+                    let relative = project_root.strip_prefix(&ws_root).ok();
+                    let importer = relative.and_then(importer_path);
+                    let ws_declares_importer = if let Some(imp) = importer.as_deref() {
+                        let quoted_table = format!("[importers.\"{imp}\"]");
+                        let quoted_subtable = format!("[importers.\"{imp}\".");
+                        let bare_table = format!("[importers.{imp}]");
+                        let bare_subtable = format!("[importers.{imp}.");
+                        let mut matched = false;
+                        let mut saw_non_canonical_importers = false;
+                        let mut seen_any_table = false;
+                        for line in ws_content.lines() {
+                            let trimmed = line.trim_start();
+                            if trimmed.is_empty() || trimmed.starts_with('#') {
+                                continue;
+                            }
+                            if trimmed.starts_with('[') {
+                                seen_any_table = true;
+                                // Trim comments only after the closing `]`, preserving `#`
+                                // characters inside quoted importer paths (e.g. `packages/c#`).
+                                let header = trimmed
+                                    .rfind(']')
+                                    .map_or(trimmed, |idx| &trimmed[..=idx])
+                                    .trim();
+                                if header == quoted_table
+                                    || header == bare_table
+                                    || header.starts_with(&quoted_subtable)
+                                    || header.starts_with(&bare_subtable)
+                                {
+                                    matched = true;
+                                    break;
+                                }
+                                // Skip standard canonical `[importers."other"]` /
+                                // `[importers.other]` headers naming a different
+                                // importer so only non-canonical TOML spellings
+                                // trigger the full lockfile parse fallback.
+                                let is_canonical_other_importer = header
+                                    .strip_prefix("[importers.\"")
+                                    .and_then(|rest| rest.strip_suffix(']'))
+                                    .is_some_and(|rest| {
+                                        !rest.contains('\\')
+                                            && rest.split_once('"').is_some_and(|(_, tail)| {
+                                                tail.is_empty() || tail.starts_with('.')
+                                            })
+                                    })
+                                    || header
+                                        .strip_prefix("[importers.")
+                                        .and_then(|rest| rest.strip_suffix(']'))
+                                        .is_some_and(|rest| {
+                                            !rest.is_empty()
+                                                && rest.bytes().all(|b| {
+                                                    b.is_ascii_alphanumeric()
+                                                        || matches!(b, b'_' | b'-' | b'.')
+                                                })
+                                        });
+                                if is_canonical_other_importer {
+                                    continue;
+                                }
+                                let inner = header
+                                    .strip_prefix('[')
+                                    .and_then(|s| s.strip_suffix(']'))
+                                    .map(str::trim);
+                                if let Some(inner) = inner {
+                                    let first_seg = inner
+                                        .trim_start_matches('[')
+                                        .trim()
+                                        .split(['.', ' ', '\t', ']'])
+                                        .next()
+                                        .unwrap_or("");
+                                    if first_seg.contains('\\')
+                                        || first_seg.trim_matches(['"', '\'']) == "importers"
+                                    {
+                                        saw_non_canonical_importers = true;
+                                    }
+                                }
+                            } else if !seen_any_table {
+                                let first_seg =
+                                    trimmed.split(['=', '.', ' ', '\t']).next().unwrap_or("");
+                                if first_seg.contains('\\')
+                                    || first_seg.trim_matches(['"', '\'']) == "importers"
+                                {
+                                    saw_non_canonical_importers = true;
+                                }
+                            }
+                        }
+                        if matched {
+                            true
+                        } else if saw_non_canonical_importers {
+                            Self::from_toml_shared(&ws_content)?
+                                .importers
+                                .contains_key(imp)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if ws_declares_importer {
+                        ws_content
+                    } else {
+                        read_authoritative_toml(&local_lock)?
+                    }
+                }
+            }
+        } else if local_lock.is_file() {
+            read_authoritative_toml(&local_lock)?
+        } else {
+            return Err(LockfileError::NotFound(format!(
+                "no {LOCKFILE_NAME} found for {}",
+                project_root.display()
+            )));
+        };
+        let mut section = String::new();
+        let mut in_runtimes = false;
+        let mut seen_any_table = false;
+        let mut saw_non_canonical = false;
+        for line in content.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('[') {
+                seen_any_table = true;
+                let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
+                let inner = header
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .map(str::trim);
+                in_runtimes =
+                    inner.is_some_and(|key| key == "runtimes" || key.starts_with("runtimes."));
+                if !in_runtimes {
+                    let raw_first_seg = inner
+                        .map(|key| key.trim_start_matches('[').trim())
+                        .and_then(|key| key.split(['.', ' ', '\t', ']']).next())
+                        .unwrap_or("");
+                    if raw_first_seg.contains('\\')
+                        || raw_first_seg.trim_matches(['"', '\'']) == "runtimes"
+                    {
+                        saw_non_canonical = true;
+                    }
+                }
+            } else if !seen_any_table && !trimmed.is_empty() && !trimmed.starts_with('#') {
+                let raw_first_seg = trimmed.split(['=', '.', ' ', '\t']).next().unwrap_or("");
+                if raw_first_seg.contains('\\')
+                    || raw_first_seg.trim_matches(['"', '\'']) == "runtimes"
+                {
+                    saw_non_canonical = true;
+                }
+            }
+            if in_runtimes {
+                section.push_str(line);
+                section.push('\n');
+            }
+        }
+        if section.is_empty() && !saw_non_canonical {
+            return Ok(crate::LockfileRuntimes::new());
+        }
+        #[derive(serde::Deserialize)]
+        struct RuntimesSection {
+            #[serde(default)]
+            runtimes: crate::LockfileRuntimes,
+        }
+        if !section.is_empty()
+            && !saw_non_canonical
+            && let Ok(parsed) = toml::from_str::<RuntimesSection>(&section)
+        {
+            return Ok(parsed.runtimes);
+        }
+        // Handles non-canonical or mixed valid TOML spellings such as
+        // `["runtimes".node.checksums]`, `["runt\u0069mes".node.checksums]`, or
+        // dotted `runtimes.node.version = ...` without re-reading disk.
+        let shared = Self::from_toml_shared(&content)?;
+        Ok(shared.runtimes.clone())
+    }
+
     /// Read only the target project's lockfile view along with its owning
     /// lockfile path and importer key, skipping the ancestor workspace root
     /// projection and dropping raw TOML text.

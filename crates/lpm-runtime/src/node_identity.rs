@@ -254,6 +254,38 @@ pub(crate) fn shim_selection_key(
     Some(hasher.finish())
 }
 
+/// Cache discriminator for `bun --version` probes: `None` only for direct
+/// native Bun runtime binaries (safely shared across workspace members), or a
+/// selection-context / directory key for shims and custom shell launchers that
+/// may select different Bun versions depending on `cwd`.
+pub(crate) fn bun_probe_cache_context(executable: &Path, cwd: &Path) -> Option<String> {
+    let canonical = executable.canonicalize().ok();
+    let Some(canonical) = canonical else {
+        return Some(cwd.to_string_lossy().into_owned());
+    };
+    let environment = SelectorEnvironment::from_process();
+    if is_version_manager_shim(executable, &canonical, cwd, &environment) {
+        return shim_selection_key(executable, &canonical, cwd, &environment, RuntimeKind::Bun)
+            .or_else(|| Some(cwd.to_string_lossy().into_owned()));
+    }
+    let is_native_bun = canonical.metadata().ok().is_some_and(|meta| {
+        !matches!(
+            classify_runtime_binary(
+                &canonical,
+                &meta,
+                RuntimeKind::Bun,
+                environment.has_loader_override(),
+            ),
+            RuntimeBinaryMatch::NotBinary
+        )
+    });
+    if is_native_bun {
+        None
+    } else {
+        Some(cwd.to_string_lossy().into_owned())
+    }
+}
+
 /// Digest of the version files from `cwd` up to the workspace `root`, named
 /// by their paths from `root`, so that checkouts at other paths agree. A
 /// shim's version and the environment that some managers set come from these

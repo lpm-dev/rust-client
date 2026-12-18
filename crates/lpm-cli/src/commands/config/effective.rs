@@ -1201,6 +1201,20 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
 
+    let global_runtime_auto_download =
+        read_optional_bool(global, "runtime-auto-download", global_path)?;
+    let runtime_auto_download = global_runtime_auto_download.unwrap_or(true);
+    entries.push(EffectiveConfigEntry::new(
+        "runtime-auto-download",
+        runtime_auto_download,
+        if global_runtime_auto_download.is_some() {
+            user_source
+        } else {
+            DEFAULT_SOURCE
+        },
+        GROUP_INSTALL,
+    ));
+
     let lpm = package.lpm.as_ref();
     let global_strict_peers = read_optional_bool(global, "strict-peer-dependencies", global_path)?;
     let strict_peers = lpm

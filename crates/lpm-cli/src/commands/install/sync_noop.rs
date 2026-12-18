@@ -1952,9 +1952,22 @@ pub(crate) fn try_workspace_up_to_date(
         return Ok(None);
     }
 
-    suppression_warnings.flush(json_output);
     if root_lifecycle.has_scripts() {
-        root_lifecycle.run_after_successful_install(workspace_root, json_output)?;
+        let Some(runtime_hint) = crate::commands::run::try_prepare_root_lifecycle_runtime_sync(
+            workspace_root,
+            json_output,
+        )?
+        else {
+            return Ok(None);
+        };
+        suppression_warnings.flush(json_output);
+        root_lifecycle.run_after_successful_install_with_runtime(
+            workspace_root,
+            json_output,
+            &runtime_hint,
+        )?;
+    } else {
+        suppression_warnings.flush(json_output);
     }
     Ok(Some(WorkspaceSyncNoopHit {
         targets: state.targets,

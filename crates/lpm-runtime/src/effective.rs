@@ -495,6 +495,82 @@ pub fn resolve_node_on_path_with_observed(
     PathNodeVersionCache::default().resolve_with_observed(cwd, path, observed)
 }
 
+/// In-memory cache of `bun --version` results keyed by resolved executable path
+/// (plus shim selection context for version-manager shims), avoiding redundant
+/// subprocess spawns across workspace members or `lpm dev` services without
+/// cross-contaminating cwd-dependent shims.
+#[derive(Debug, Default)]
+pub struct PathBunVersionCache {
+    by_executable: std::collections::HashMap<(PathBuf, Option<String>), PathNodeResolution>,
+}
+
+impl PathBunVersionCache {
+    pub fn resolve(&mut self, cwd: &Path, path: &OsStr) -> PathNodeResolution {
+        let Some(executable) = runtime_executable_in_path(cwd, path, detect::RuntimeKind::Bun)
+        else {
+            return PathNodeResolution {
+                version: None,
+                runtime_fingerprint: None,
+                executable: None,
+            };
+        };
+        let key = (
+            executable.clone(),
+            crate::node_identity::bun_probe_cache_context(&executable, cwd),
+        );
+        if let Some(cached) = self.by_executable.get(&key) {
+            return cached.clone();
+        }
+        let version = bun_version_on_path(cwd, path, Some(&executable));
+        let resolution = PathNodeResolution {
+            version,
+            runtime_fingerprint: None,
+            executable: Some(executable),
+        };
+        self.by_executable.insert(key, resolution.clone());
+        resolution
+    }
+}
+
+/// Resolve the Bun executable and version on an explicit script `PATH`.
+pub fn resolve_bun_on_path(cwd: &Path, path: &OsStr) -> PathNodeResolution {
+    PathBunVersionCache::default().resolve(cwd, path)
+}
+
+#[cfg(not(windows))]
+fn bun_version_on_path(cwd: &Path, path: &OsStr, executable: Option<&Path>) -> Option<String> {
+    parse_system_bun_version(node_version_output(
+        Command::new(executable?)
+            .arg("--version")
+            .current_dir(cwd)
+            .env("PATH", path),
+    )?)
+}
+
+#[cfg(windows)]
+fn bun_version_on_path(cwd: &Path, path: &OsStr, _executable: Option<&Path>) -> Option<String> {
+    let mut command = Command::new("cmd");
+    command
+        .args(["/D", "/S", "/C", "bun --version"])
+        .current_dir(cwd)
+        .env("PATH", path);
+    let _directory = lpm_common::script_directory::ScriptDirectory::reach_for(&mut command).ok();
+    parse_system_bun_version(node_version_output(&mut command)?)
+}
+
+fn parse_system_bun_version(output: std::process::Output) -> Option<String> {
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let trimmed = stdout.trim();
+    let bare = trimmed
+        .strip_prefix("bun-v")
+        .or_else(|| trimmed.strip_prefix('v'))
+        .unwrap_or(trimmed);
+    lpm_semver::Version::parse(bare).ok().map(|v| v.to_string())
+}
+
 /// Fingerprint the Node executable selected by a script's cwd and `PATH`.
 pub fn probe_node_fingerprint_on_path(cwd: &Path, path: &OsStr) -> Option<String> {
     let executable = node_executable_in_path(cwd, path)?;
@@ -985,6 +1061,7 @@ mod tests {
             runtime: detect::RuntimeKind::Node,
             spec: ">=18".to_string(),
             source: detect::VersionSource::PackageJsonEngines,
+            on_fail: None,
         };
 
         assert!(matches!(

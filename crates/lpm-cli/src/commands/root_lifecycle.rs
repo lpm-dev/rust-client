@@ -190,7 +190,13 @@ impl RootProjectLifecycle {
 
     fn run_dev_preinstall(&self, project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
         match &self.dev_preinstall {
-            Some(script) => self.run_script(project_dir, script, json_output),
+            Some(script) => {
+                let runtime_hint = crate::commands::run::prepare_root_lifecycle_runtime_sync(
+                    project_dir,
+                    json_output,
+                )?;
+                self.run_script(project_dir, script, json_output, &runtime_hint)
+            }
             None => Ok(()),
         }
     }
@@ -200,8 +206,22 @@ impl RootProjectLifecycle {
         project_dir: &Path,
         json_output: bool,
     ) -> Result<(), LpmError> {
+        if self.after_install.is_empty() {
+            return Ok(());
+        }
+        let runtime_hint =
+            crate::commands::run::prepare_root_lifecycle_runtime_sync(project_dir, json_output)?;
+        self.run_after_successful_install_with_runtime(project_dir, json_output, &runtime_hint)
+    }
+
+    pub fn run_after_successful_install_with_runtime(
+        &self,
+        project_dir: &Path,
+        json_output: bool,
+        runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
+    ) -> Result<(), LpmError> {
         for script in &self.after_install {
-            self.run_script(project_dir, script, json_output)?;
+            self.run_script(project_dir, script, json_output, runtime_hint)?;
         }
         Ok(())
     }
@@ -211,6 +231,7 @@ impl RootProjectLifecycle {
         project_dir: &Path,
         script: &RootLifecycleScript,
         json_output: bool,
+        runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     ) -> Result<(), LpmError> {
         if !json_output {
             install_ui::phase_line(crate::install_ui::terminal_line!(
@@ -241,7 +262,7 @@ impl RootProjectLifecycle {
                 &[],
                 None,
                 &envs,
-                &ManagedRuntimeHint::Unknown,
+                runtime_hint,
             );
             match output {
                 Ok(output) => {
@@ -267,7 +288,7 @@ impl RootProjectLifecycle {
                 &[],
                 None,
                 &envs,
-                &ManagedRuntimeHint::Unknown,
+                runtime_hint,
             )
         };
 

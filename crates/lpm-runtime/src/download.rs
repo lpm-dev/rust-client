@@ -95,6 +95,209 @@ impl RuntimeInstallReport {
     }
 }
 
+/// Sidecar file stored inside `~/.lpm/runtimes/<kind>/<version>/` recording the
+/// verified archive filename and SHA-256 (plus any peer-platform checksums from
+/// `SHASUMS256.txt`) so `lpm.lock` can lock multi-platform runtime checksums.
+const RUNTIME_ARCHIVE_METADATA_FILE: &str = ".lpm-archive.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstalledRuntimeChecksums {
+    pub filename: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub platform_checksums: std::collections::BTreeMap<String, String>,
+}
+
+/// Validate that an archive checksum entry has a safe filename and a 64-hex SHA-256 digest.
+pub fn is_valid_runtime_checksum_entry(filename: &str, sha256: &str) -> bool {
+    if filename.is_empty()
+        || filename.len() > 256
+        || filename.contains(['/', '\\', '\0'])
+        || filename == "."
+        || filename == ".."
+    {
+        return false;
+    }
+    let hex = sha256
+        .trim()
+        .strip_prefix("sha256-")
+        .or_else(|| sha256.trim().strip_prefix("sha256:"))
+        .unwrap_or(sha256.trim());
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Read the verified archive checksum metadata recorded when a managed runtime
+/// was installed into `~/.lpm/runtimes/<kind>/<version>/`.
+pub fn read_installed_runtime_checksums(
+    runtime: crate::detect::RuntimeKind,
+    version: &str,
+) -> Option<InstalledRuntimeChecksums> {
+    let dir = match runtime {
+        crate::detect::RuntimeKind::Node => node::node_version_dir(version).ok()?,
+        crate::detect::RuntimeKind::Bun => bun::bun_version_dir(version).ok()?,
+    };
+    let raw = lpm_common::read_text_file_capped(
+        &dir.join(RUNTIME_ARCHIVE_METADATA_FILE),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let meta: InstalledRuntimeChecksums = serde_json::from_str(&raw).ok()?;
+    if !is_valid_runtime_checksum_entry(&meta.filename, &meta.sha256) {
+        return None;
+    }
+    Some(meta)
+}
+
+pub fn node_archive_filename(release: &NodeRelease, platform: &Platform) -> String {
+    let ext = if platform.os == "win" {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    format!("node-{}-{}.{ext}", release.version, platform.node_suffix())
+}
+
+/// Resolve the expected SHA-256 checksum for `filename` from a locked runtime's
+/// checksum table. Fails closed when the lockfile pins checksums for this runtime
+/// version but omits the current platform's archive.
+pub(crate) fn expected_locked_sha256_for_archive<'a>(
+    checksums: &'a std::collections::BTreeMap<String, String>,
+    filename: &str,
+    runtime: crate::detect::RuntimeKind,
+    version: &str,
+) -> Result<Option<&'a str>, LpmError> {
+    if checksums.is_empty() {
+        return Ok(None);
+    }
+    match checksums.get(filename) {
+        Some(expected) if is_valid_runtime_checksum_entry(filename, expected) => {
+            Ok(Some(expected.as_str()))
+        }
+        Some(expected) => Err(LpmError::Runtime(format!(
+            "lpm.lock pins {runtime}@{version} with an invalid checksum entry for archive {filename}: {expected}"
+        ))),
+        None => Err(LpmError::Runtime(format!(
+            "lpm.lock pins {runtime}@{version} with checksums, but has no checksum entry for archive {filename}"
+        ))),
+    }
+}
+
+pub(crate) fn verify_locked_expected_sha256(
+    expected_sha256: Option<&str>,
+    actual_sha256: &str,
+    filename: &str,
+) -> Result<(), LpmError> {
+    let Some(expected_raw) = expected_sha256 else {
+        return Ok(());
+    };
+    fn normalize_sha256_hex(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        trimmed
+            .strip_prefix("sha256-")
+            .or_else(|| trimmed.strip_prefix("sha256:"))
+            .unwrap_or(trimmed)
+    }
+    let expected = normalize_sha256_hex(expected_raw);
+    let actual = normalize_sha256_hex(actual_sha256);
+    if !expected.eq_ignore_ascii_case(actual) {
+        return Err(LpmError::Runtime(format!(
+            "checksum mismatch for runtime archive {filename}: lpm.lock expects sha256-{expected}, got sha256-{actual}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_installed_sidecar_against_expected_sha256(
+    runtime: crate::detect::RuntimeKind,
+    version: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), LpmError> {
+    let Some(expected) = expected_sha256 else {
+        return Ok(());
+    };
+    let sidecar = read_installed_runtime_checksums(runtime, version).ok_or_else(|| {
+        LpmError::Runtime(format!(
+            "lpm.lock pins {runtime}@{version} with checksums, but the installed runtime is missing a valid .lpm-archive.json checksum record — remove it with `lpm use --remove {runtime}@{version}` and rerun to reinstall against the locked checksum"
+        ))
+    })?;
+    verify_locked_expected_sha256(Some(expected), &sidecar.sha256, &sidecar.filename)
+}
+
+pub(crate) fn is_locked_checksum_or_sidecar_error(error: &LpmError) -> bool {
+    if matches!(error, LpmError::IntegrityMismatch { .. }) {
+        return true;
+    }
+    let msg = error.to_string();
+    msg.contains("checksum mismatch")
+        || msg.contains(".lpm-archive.json")
+        || msg.contains("lpm.lock pins")
+}
+
+fn write_runtime_archive_metadata(
+    target_dir: &Path,
+    filename: &str,
+    sha256: &str,
+    platform_checksums: std::collections::BTreeMap<String, String>,
+) {
+    let meta = InstalledRuntimeChecksums {
+        filename: filename.to_string(),
+        sha256: sha256.to_string(),
+        platform_checksums,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+        let _ = std::fs::write(target_dir.join(RUNTIME_ARCHIVE_METADATA_FILE), bytes);
+    }
+}
+
+fn collect_standard_node_shasums(
+    body: &str,
+    version_tag: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let prefix = format!("node-{version_tag}-");
+    for line in body.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name.starts_with(&prefix)
+            && (name.ends_with(".tar.gz") || name.ends_with(".zip"))
+            && !name.ends_with("-headers.tar.gz")
+        {
+            out.insert(
+                name.to_string(),
+                format!("sha256-{}", hash.to_ascii_lowercase()),
+            );
+        }
+    }
+    out
+}
+
+fn collect_bun_shasums(body: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in body.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name.starts_with("bun-") && name.ends_with(".zip") {
+            out.insert(
+                name.to_string(),
+                format!("sha256-{}", hash.to_ascii_lowercase()),
+            );
+        }
+    }
+    out
+}
+
 /// Download and install a Node.js release.
 ///
 /// 1. Download the tarball from nodejs.org
@@ -117,6 +320,17 @@ pub async fn install_node_with_report(
     release: &NodeRelease,
     platform: &Platform,
 ) -> Result<RuntimeInstallReport, LpmError> {
+    install_node_with_expected_sha256(client, release, platform, None).await
+}
+
+/// Download, verify (against both upstream `SHASUMS256.txt` and an optional
+/// lockfile-pinned SHA-256), extract, and install a Node.js release.
+pub async fn install_node_with_expected_sha256(
+    client: &reqwest::Client,
+    release: &NodeRelease,
+    platform: &Platform,
+    expected_sha256: Option<&str>,
+) -> Result<RuntimeInstallReport, LpmError> {
     if let Some(reason) = platform.node_unavailable_reason() {
         return Err(LpmError::Runtime(format!(
             "cannot install Node.js: {reason}"
@@ -131,6 +345,11 @@ pub async fn install_node_with_report(
     });
 
     if runtime_is_complete(&target_dir, executable_relative_path) {
+        verify_installed_sidecar_against_expected_sha256(
+            crate::detect::RuntimeKind::Node,
+            version,
+            expected_sha256,
+        )?;
         tracing::debug!(
             "node {version} already installed at {}",
             target_dir.display()
@@ -141,6 +360,11 @@ pub async fn install_node_with_report(
     let lock_path = runtime_install_lock_path(&target_dir)?;
     let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
     if runtime_is_complete(&target_dir, executable_relative_path) {
+        verify_installed_sidecar_against_expected_sha256(
+            crate::detect::RuntimeKind::Node,
+            version,
+            expected_sha256,
+        )?;
         return Ok(RuntimeInstallReport::already_installed(version));
     }
     if target_dir.exists() {
@@ -178,7 +402,10 @@ pub async fn install_node_with_report(
     );
 
     // Verify SHA-256 checksum — hard failure on mismatch
-    let sha256 = verify_checksum(client, release, platform, &bytes).await?;
+    let (sha256, platform_checksums) =
+        verify_checksum_with_shasums(client, release, platform, &bytes).await?;
+    let archive_filename = node_archive_filename(release, platform);
+    verify_locked_expected_sha256(expected_sha256, &sha256, &archive_filename)?;
 
     // Extract tarball
     let staging = RuntimeStagingDir::create(parent, version)?;
@@ -199,6 +426,7 @@ pub async fn install_node_with_report(
             "Node archive does not contain a valid runtime executable".into(),
         ));
     }
+    write_runtime_archive_metadata(&inner_dir, &archive_filename, &sha256, platform_checksums);
 
     // Rename with TOCTOU race recovery
     rename_with_fallback(&inner_dir, &target_dir)?;
@@ -234,6 +462,17 @@ pub async fn install_bun_with_report(
     release: &BunRelease,
     asset: &BunAsset,
 ) -> Result<RuntimeInstallReport, LpmError> {
+    install_bun_with_expected_sha256(client, release, asset, None).await
+}
+
+/// Download, verify (against upstream GitHub digest / `SHASUMS256.txt` AND an
+/// optional lockfile-pinned SHA-256), extract, and install a Bun release.
+pub async fn install_bun_with_expected_sha256(
+    client: &reqwest::Client,
+    release: &BunRelease,
+    asset: &BunAsset,
+    expected_sha256: Option<&str>,
+) -> Result<RuntimeInstallReport, LpmError> {
     let version = release.version_bare();
     let target_dir = bun::bun_version_dir(version)?;
     let binary_name = if cfg!(windows) { "bun.exe" } else { "bun" };
@@ -244,6 +483,11 @@ pub async fn install_bun_with_report(
     });
 
     if runtime_is_complete(&target_dir, executable_relative_path) {
+        verify_installed_sidecar_against_expected_sha256(
+            crate::detect::RuntimeKind::Bun,
+            version,
+            expected_sha256,
+        )?;
         tracing::debug!(
             "bun {version} already installed at {}",
             target_dir.display()
@@ -254,6 +498,11 @@ pub async fn install_bun_with_report(
     let lock_path = runtime_install_lock_path(&target_dir)?;
     let _install_lock = lpm_common::acquire_single_file_exclusive_lock_async(lock_path).await?;
     if runtime_is_complete(&target_dir, executable_relative_path) {
+        verify_installed_sidecar_against_expected_sha256(
+            crate::detect::RuntimeKind::Bun,
+            version,
+            expected_sha256,
+        )?;
         return Ok(RuntimeInstallReport::already_installed(version));
     }
     if target_dir.exists() {
@@ -292,7 +541,9 @@ pub async fn install_bun_with_report(
 
     let (bytes, total_size) = read_download_body(resp, "bun", version).await?;
 
-    let sha256 = verify_bun_checksum(client, release, asset, &bytes).await?;
+    let (sha256, platform_checksums) =
+        verify_bun_checksum_with_shasums(client, release, asset, &bytes).await?;
+    verify_locked_expected_sha256(expected_sha256, &sha256, &asset.name)?;
 
     let staging = RuntimeStagingDir::create(parent, version)?;
     let temp_dir = staging.path();
@@ -326,6 +577,7 @@ pub async fn install_bun_with_report(
         std::fs::set_permissions(&staged_binary, std::fs::Permissions::from_mode(0o755))?;
     }
 
+    write_runtime_archive_metadata(&stage_dir, &asset.name, &sha256, platform_checksums);
     rename_with_fallback(&stage_dir, &target_dir)?;
     tracing::debug!("installed bun {version} to {}", target_dir.display());
     Ok(RuntimeInstallReport {
@@ -957,12 +1209,12 @@ fn rename_with_fallback(source: &Path, target: &Path) -> Result<(), LpmError> {
 ///
 /// Fetches the checksum file, computes SHA-256 of the downloaded bytes,
 /// and compares. Returns the verified hash on match.
-async fn verify_checksum(
+async fn verify_checksum_with_shasums(
     client: &reqwest::Client,
     release: &node::NodeRelease,
     platform: &Platform,
     data: &[u8],
-) -> Result<String, LpmError> {
+) -> Result<(String, std::collections::BTreeMap<String, String>), LpmError> {
     let shasums_url = release.shasums_url()?;
 
     let resp = client
@@ -990,13 +1242,7 @@ async fn verify_checksum(
     let body = std::str::from_utf8(&body)
         .map_err(|e| LpmError::Network(format!("SHASUMS256 is not valid UTF-8: {e}")))?;
 
-    // Find the expected hash for our platform's archive
-    let ext = if platform.os == "win" {
-        "zip"
-    } else {
-        "tar.gz"
-    };
-    let expected_filename = format!("node-{}-{}.{ext}", release.version, platform.node_suffix());
+    let expected_filename = node_archive_filename(release, platform);
 
     let expected_hash = checksum_from_shasums(body, &expected_filename).ok_or_else(|| {
         LpmError::Network(format!(
@@ -1005,31 +1251,29 @@ async fn verify_checksum(
     })?;
 
     compare_checksum(&expected_hash, data)?;
+    let mut platform_checksums = collect_standard_node_shasums(body, &release.version);
+    platform_checksums.insert(
+        expected_filename,
+        format!("sha256-{}", expected_hash.to_ascii_lowercase()),
+    );
 
-    // SHASUMS256.txt is fetched over HTTPS from nodejs.org but the
-    // detached `.sig` GPG signature is NOT verified, so a CA-trusted
-    // MITM (corporate proxy, mis-issued cert) or a mirror operator
-    // can swap both `node-*.tar.gz` AND `SHASUMS256.txt` in lockstep
-    // and the hash compare would still pass. Trust is anchored on
-    // nodejs.org TLS only — there is no second leg of verification.
-    // Operators on hardened CI can pin the expected Node version
-    // ahead of time and refuse to install unfamiliar major versions.
     tracing::warn!(
         target: "lpm_runtime::download",
         url = %shasums_url,
         "Node runtime SHASUMS256 verified via upstream HTTPS only — no GPG signature check. Trust is anchored on nodejs.org TLS; a CA-trusted MITM or mirror operator can substitute the asset + checksum together.",
     );
 
-    Ok(expected_hash)
+    Ok((expected_hash, platform_checksums))
 }
 
-async fn verify_bun_checksum(
+async fn verify_bun_checksum_with_shasums(
     client: &reqwest::Client,
     release: &BunRelease,
     asset: &BunAsset,
     data: &[u8],
-) -> Result<String, LpmError> {
+) -> Result<(String, std::collections::BTreeMap<String, String>), LpmError> {
     let mut verified_hash = None;
+    let mut platform_checksums = std::collections::BTreeMap::new();
 
     if let Some(expected_hash) = asset
         .digest
@@ -1075,15 +1319,21 @@ async fn verify_bun_checksum(
             ))
         })?;
         compare_checksum(&expected_hash, data)?;
+        platform_checksums = collect_bun_shasums(body);
         verified_hash = Some(expected_hash);
     }
 
-    verified_hash.ok_or_else(|| {
+    let hash = verified_hash.ok_or_else(|| {
         LpmError::Network(format!(
             "no SHA-256 checksum available for Bun asset {}",
             asset.name
         ))
-    })
+    })?;
+    platform_checksums.insert(
+        asset.name.clone(),
+        format!("sha256-{}", hash.to_ascii_lowercase()),
+    );
+    Ok((hash, platform_checksums))
 }
 
 fn parse_github_sha256_digest(digest: &str) -> Result<String, LpmError> {
@@ -2112,5 +2362,61 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  *bun-linux-x64
             checksum_from_shasums(body, "bun-linux-x64-musl.zip").as_deref(),
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+    }
+
+    #[test]
+    fn verify_locked_expected_sha256_accepts_matching_prefixes_and_rejects_mismatch() {
+        let actual = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        verify_locked_expected_sha256(None, actual, "node-v22.14.0-darwin-arm64.tar.gz").unwrap();
+        verify_locked_expected_sha256(
+            Some(&format!("sha256-{actual}")),
+            actual,
+            "node-v22.14.0-darwin-arm64.tar.gz",
+        )
+        .unwrap();
+        verify_locked_expected_sha256(
+            Some(&format!("sha256:{}", actual.to_uppercase())),
+            actual,
+            "node-v22.14.0-darwin-arm64.tar.gz",
+        )
+        .unwrap();
+        verify_locked_expected_sha256(
+            Some(&format!("sha256-{actual}")),
+            &format!("sha256-{actual}"),
+            "node-v22.14.0-darwin-arm64.tar.gz",
+        )
+        .unwrap();
+        verify_locked_expected_sha256(
+            Some(actual),
+            &format!("sha256:{}", actual.to_uppercase()),
+            "node-v22.14.0-darwin-arm64.tar.gz",
+        )
+        .unwrap();
+
+        let mismatched = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let err = verify_locked_expected_sha256(
+            Some(&format!("sha256-{mismatched}")),
+            actual,
+            "node-v22.14.0-darwin-arm64.tar.gz",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "expected checksum mismatch error, got: {err}"
+        );
+        assert!(is_locked_checksum_or_sidecar_error(&err));
+        assert!(is_locked_checksum_or_sidecar_error(
+            &LpmError::IntegrityMismatch {
+                subject: Some("node@22.14.0".into()),
+                expected: actual.into(),
+                actual: mismatched.into(),
+            }
+        ));
+        assert!(is_locked_checksum_or_sidecar_error(&LpmError::Runtime(
+            "missing a valid .lpm-archive.json checksum record".into()
+        )));
+        assert!(!is_locked_checksum_or_sidecar_error(&LpmError::Runtime(
+            "network timeout".into()
+        )));
     }
 }

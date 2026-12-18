@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use crate::model::{
     CatalogSnapshotEntry, CatalogSnapshots, ImporterSnapshot, LockedPackage, LockedProvenance,
     LockedRegistrySignature, LockedRootResolution, Lockfile, LockfileMetadata, LockfilePatch,
-    LockfilePatches, RootResolutions,
+    LockfilePatches, LockfileRuntimes, RootResolutions,
 };
 
 #[inline]
@@ -285,6 +285,20 @@ fn write_root_resolutions(out: &mut String, path: &mut String, resolutions: &Roo
     for (key, resolution) in resolutions {
         let saved = push_child_path(path, key);
         write_root_resolution(out, path, resolution);
+        path.truncate(saved);
+    }
+}
+
+fn write_runtimes(out: &mut String, path: &mut String, runtimes: &LockfileRuntimes) {
+    for (name, runtime) in runtimes {
+        let saved = push_child_path(path, name);
+        write_table_header(out, path);
+        write_kv_bare_str(out, "version", &runtime.version);
+        if !runtime.checksums.is_empty() {
+            let saved_checksums = push_child_path(path, "checksums");
+            write_string_map_table(out, path, &runtime.checksums);
+            path.truncate(saved_checksums);
+        }
         path.truncate(saved);
     }
 }
@@ -649,11 +663,17 @@ fn estimate_lockfile_capacity(
     package_count: usize,
     importer_count: usize,
     root_resolution_count: usize,
+    runtimes: &LockfileRuntimes,
 ) -> usize {
+    let runtime_bytes: usize = runtimes
+        .values()
+        .map(|rt| 64 + rt.checksums.len().saturating_mul(128))
+        .sum();
     512 + package_count
         .saturating_mul(1152)
         .saturating_add(importer_count.saturating_mul(512))
         .saturating_add(root_resolution_count.saturating_mul(160))
+        .saturating_add(runtime_bytes)
 }
 
 pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
@@ -661,6 +681,7 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
         lockfile.packages.len() + lockfile.workspace_packages.len(),
         lockfile.importers.len(),
         lockfile.root_resolutions.len(),
+        &lockfile.runtimes,
     );
     let mut out = String::with_capacity(cap);
     let mut path = String::with_capacity(128);
@@ -739,6 +760,12 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
         write_removed_peers_table(&mut out, "removed-peers", &lockfile.removed_peers);
     }
 
+    if !lockfile.runtimes.is_empty() {
+        path.push_str("runtimes");
+        write_runtimes(&mut out, &mut path, &lockfile.runtimes);
+        path.clear();
+    }
+
     out
 }
 
@@ -746,8 +773,10 @@ pub(crate) fn serialize_projected_importer_to_toml(
     metadata: &LockfileMetadata,
     snapshot: &ImporterSnapshot,
     packages: &[&LockedPackage],
+    runtimes: &LockfileRuntimes,
 ) -> String {
-    let cap = estimate_lockfile_capacity(packages.len(), 1, snapshot.root_resolutions.len());
+    let cap =
+        estimate_lockfile_capacity(packages.len(), 1, snapshot.root_resolutions.len(), runtimes);
     let mut out = String::with_capacity(cap);
     let mut path = String::with_capacity(128);
 
@@ -806,6 +835,12 @@ pub(crate) fn serialize_projected_importer_to_toml(
 
     if !snapshot.removed_peers.is_empty() {
         write_removed_peers_table(&mut out, "removed-peers", &snapshot.removed_peers);
+    }
+
+    if !runtimes.is_empty() {
+        path.push_str("runtimes");
+        write_runtimes(&mut out, &mut path, runtimes);
+        path.clear();
     }
 
     out
