@@ -877,6 +877,7 @@ pub(super) fn command_enforces_package_manager_check(command: &Commands) -> bool
         Commands::ApproveScripts(args) => !args.global,
         Commands::Ci(_)
         | Commands::Upgrade(_)
+        | Commands::Dedupe(_)
         | Commands::Add(_)
         | Commands::Remove(_)
         | Commands::Fetch(_)
