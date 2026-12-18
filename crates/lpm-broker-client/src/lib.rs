@@ -923,7 +923,8 @@ mod tests {
                 | BrokerWireRequestRef::CloseSession(_)
                 | BrokerWireRequestRef::SessionStatus(_)
                 | BrokerWireRequestRef::CancelSessionQueries(_)
-                | BrokerWireRequestRef::SessionLog(_) => {
+                | BrokerWireRequestRef::SessionLog(_)
+                | BrokerWireRequestRef::InspectBindings(_) => {
                     Err(TransportError::Broker(BrokerError::new(
                         BrokerErrorCode::HelperIncompatible,
                         "session RPC not scripted in unit test transport",

@@ -551,7 +551,7 @@ fn env_inspect_queries_authoritative_agent_metadata_and_validates_broker_suggest
     let mut fake_state = FakeAgentState::default();
     fake_state.level3_sessions_enabled = true;
     fake_state.level3_inspected_bindings.insert(
-        (vault_id.clone(), "live".to_owned()),
+        (vault_id, "live".to_owned()),
         vec![BindingMetadataProjection {
             binding_id: "bind_cf_ro_1".to_owned(),
             generation: 2,
