@@ -52,9 +52,10 @@ pub use schema::{
 };
 pub use scopes::{EnvStage, EvalContext, ScopeSelector, ScopedDefault};
 pub use stored::{
-    DEFAULT_ENVIRONMENT, INHERITED_RUNTIME_HOOKS, StoredValuesCheck, check_stored_values,
-    check_stored_values_with_overrides, is_denied_env_var, is_never_passed,
-    reads_default_environment,
+    DEFAULT_ENVIRONMENT, INHERITED_RUNTIME_HOOKS, StoredValuesCheck, WriteEdit, WritePreview,
+    WritePreviewOptions, WritePreviewProblem, check_stored_values,
+    check_stored_values_with_overrides, compute_fallback_dropped_keys, is_denied_env_var,
+    is_never_passed, preview_override_write, preview_stored_write, reads_default_environment,
 };
 pub use unknown_fields::{
     UnknownField, first_unknown_definition_field, first_unknown_schema_field,

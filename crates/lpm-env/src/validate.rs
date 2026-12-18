@@ -80,6 +80,27 @@ impl ValidationError {
             *got = REDACTED_VALUE.to_owned();
         }
     }
+
+    /// Formats the error with its key and rule details only, never including
+    /// the submitted value even when the schema omits `secret: true`.
+    pub fn format_without_value(&self) -> String {
+        let key = TerminalSafe(&self.key);
+        match &self.kind {
+            ValidationErrorKind::InvalidFormat { expected, .. } => {
+                format!("{key}: invalid format, expected {expected}")
+            }
+            ValidationErrorKind::PatternMismatch { pattern, .. } => {
+                format!("{key}: must match pattern `{}`", TerminalSafe(pattern))
+            }
+            ValidationErrorKind::NotInEnum { allowed, .. } => {
+                let mut out = format!("{key}: must be one of [");
+                let _ = write_allowed_values(&mut out, allowed, self.is_secret);
+                out.push(']');
+                out
+            }
+            _ => self.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Display for ValidationError {
@@ -202,7 +223,7 @@ impl std::fmt::Display for TerminalSafe<'_> {
 }
 
 fn write_allowed_values(
-    f: &mut std::fmt::Formatter<'_>,
+    f: &mut impl std::fmt::Write,
     allowed: &[String],
     is_secret: bool,
 ) -> std::fmt::Result {
@@ -574,6 +595,19 @@ impl<'a> EnvValidator<'a> {
         context: crate::EvalContext<'_>,
         allow_default: impl Fn(&str) -> bool,
     ) -> Vec<ValidationError> {
+        self.validate_with_brokered_policy(env_vars, context, allow_default, |_| false)
+    }
+
+    /// Like [`Self::validate_with_default_policy`], while treating active
+    /// brokered keys (`is_brokered(key) == true`) as present for `required` and
+    /// group checks without evaluating their values or injecting defaults.
+    pub fn validate_with_brokered_policy(
+        &self,
+        env_vars: &mut HashMap<String, String>,
+        context: crate::EvalContext<'_>,
+        allow_default: impl Fn(&str) -> bool,
+        is_brokered: impl Fn(&str) -> bool,
+    ) -> Vec<ValidationError> {
         if !self.definition_errors.is_empty() {
             return self.definition_errors.clone();
         }
@@ -587,6 +621,9 @@ impl<'a> EnvValidator<'a> {
             )];
         }
         for compiled in &self.rules {
+            if is_brokered(compiled.key) {
+                continue;
+            }
             let missing = env_vars.get(compiled.key).is_none_or(|value| {
                 value.is_empty() && compiled.rule.empty == EmptyPolicy::Missing
             });
@@ -610,6 +647,10 @@ impl<'a> EnvValidator<'a> {
                     rule,
                     ValidationErrorKind::InvalidVariableName,
                 ));
+                continue;
+            }
+
+            if is_brokered(key) {
                 continue;
             }
 
@@ -643,10 +684,16 @@ impl<'a> EnvValidator<'a> {
                         .required_in
                         .iter()
                         .any(|selector| selector.matches(context))
-                    || rule
-                        .required_when
-                        .as_ref()
-                        .is_some_and(|condition| condition.matches(env_vars))
+                    || rule.required_when.as_ref().is_some_and(|condition| {
+                        match condition {
+                            crate::RequiredWhen::Present(present)
+                                if is_brokered(&present.variable) =>
+                            {
+                                present.present
+                            }
+                            _ => condition.matches(env_vars),
+                        }
+                    })
             };
             if is_missing_or_empty {
                 if is_required() {
@@ -672,7 +719,13 @@ impl<'a> EnvValidator<'a> {
             }
         }
 
-        crate::constraints::validate_groups(self.schema, &self.groups, env_vars, &mut errors);
+        crate::constraints::validate_groups(
+            self.schema,
+            &self.groups,
+            env_vars,
+            &is_brokered,
+            &mut errors,
+        );
         errors.sort_by(|a, b| a.key.cmp(&b.key));
         errors
     }

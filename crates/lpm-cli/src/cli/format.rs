@@ -704,6 +704,20 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
             }
             json
         }
+        lpm_common::LpmError::EnvWriteValidation(context) => {
+            let mut json = serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error": context.message,
+                "error_code": context.code,
+                "env": context.environment,
+                "personal_override": context.personal_override,
+            });
+            if !context.problems.is_empty() {
+                json["problems"] = serde_json::json!(context.problems);
+            }
+            json
+        }
         _ => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -1406,6 +1420,14 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
                 lpm_common::ENV_BROKER_APPROVAL_DECLINED
                 | lpm_common::ENV_BROKER_APPROVAL_CANCELLED => "Env access approval required",
                 _ => "LPM Vault helper error",
+            };
+            diagnostic_lines(heading, Some(&context.message), error)
+        }
+        lpm_common::LpmError::EnvWriteValidation(context) => {
+            let heading = match context.code {
+                lpm_common::ENV_SOURCE_CHANGED => "Schema changed before saving",
+                lpm_common::ENV_PAYLOAD_CHANGED => "Vault changed before saving",
+                _ => "Environment validation failed",
             };
             diagnostic_lines(heading, Some(&context.message), error)
         }

@@ -2453,7 +2453,6 @@ fn stored_value_check_reports_what_env_check_reports_for_vault_values() {
         "PARITY_PASSWORD":{"secret":true},
         "PARITY_OAUTH":{"secret":true}
     },"groups":{"parity_credentials":{"mode":"exactlyOne","vars":["PARITY_PASSWORD","PARITY_OAUTH"]}}}"#;
-    project.write_file("lpm.json", &format!(r#"{{"envSchema":{schema}}}"#));
     let stored: [(&str, &[(&str, &str)]); 2] = [
         (
             "default",
@@ -2489,6 +2488,17 @@ fn stored_value_check_reports_what_env_check_reports_for_vault_values() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    let existing_lpm_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("lpm.json")).expect("read seeded lpm.json"),
+    )
+    .expect("parse seeded lpm.json");
+    let vault_id = existing_lpm_json["vault"]
+        .as_str()
+        .expect("vault id created by env set");
+    project.write_file(
+        "lpm.json",
+        &format!(r#"{{"vault":"{vault_id}","envSchema":{schema}}}"#),
+    );
 
     let output = lpm(&project)
         .args(["--json", "env", "check"])
@@ -3749,10 +3759,6 @@ fn env_set_says_when_lpm_never_passes_a_stored_value() {
 #[test]
 fn env_check_lists_the_values_lpm_ignores_and_why_a_rule_for_one_fails() {
     let project = TempProject::empty(r#"{"name":"check-denied"}"#);
-    project.write_file(
-        "lpm.json",
-        r#"{"envSchema":{"vars":{"CLASSPATH":{"required":true},"TEAM_VALUE":{"required":true}}}}"#,
-    );
     lpm(&project)
         .args([
             "env",
@@ -3763,6 +3769,19 @@ fn env_check_lists_the_values_lpm_ignores_and_why_a_rule_for_one_fails() {
         ])
         .assert()
         .success();
+    let existing_lpm_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("lpm.json")).expect("read seeded lpm.json"),
+    )
+    .expect("parse seeded lpm.json");
+    let vault_id = existing_lpm_json["vault"]
+        .as_str()
+        .expect("vault id created by env set");
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{"vault":"{vault_id}","envSchema":{{"vars":{{"CLASSPATH":{{"required":true}},"TEAM_VALUE":{{"required":true}}}}}}}}"#
+        ),
+    );
 
     let output = lpm(&project).args(["env", "check"]).output().unwrap();
     assert!(!output.status.success());
@@ -4894,4 +4913,323 @@ fn a_mistyped_env_subcommand_argument_never_repeats_url_credentials() {
             }
         }
     }
+}
+
+#[test]
+fn env_set_rejects_pool_size_below_min_without_changing_value_or_history_and_accepts_valid_value() {
+    let project = TempProject::empty(r#"{"name":"env-write-validation","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "DB_POOL_MAX_CONNECTIONS": { "format": "integer", "min": 1 },
+                    "UNRELATED_REQUIRED": { "required": true }
+                }
+            }
+        }"#,
+    );
+
+    // Unrelated missing required key does not block incremental writes.
+    lpm(&project)
+        .args(["env", "set", "DB_POOL_MAX_CONNECTIONS=6"])
+        .assert()
+        .success();
+
+    let history_before = parse_json_stdout(
+        &lpm(&project)
+            .args(["--json", "env", "history"])
+            .output()
+            .expect("history before"),
+        "history before",
+    );
+    let count_before = history_before["entries"]
+        .as_array()
+        .expect("entries")
+        .len();
+    assert_eq!(count_before, 1);
+
+    // Invalid value 0 fails with structured value-free diagnostics.
+    let rejected = lpm(&project)
+        .args(["--json", "env", "set", "DB_POOL_MAX_CONNECTIONS=0"])
+        .output()
+        .expect("rejected env set");
+    assert!(!rejected.status.success());
+    let envelope = parse_json_stdout(&rejected, "rejected env set --json");
+    assert_eq!(envelope["success"], false);
+    assert_eq!(envelope["error_code"], "env.write_validation_failed");
+    assert_eq!(envelope["env"], "default");
+    assert_eq!(envelope["personal_override"], false);
+    assert_eq!(envelope["problems"][0]["key"], "DB_POOL_MAX_CONNECTIONS");
+    assert_eq!(envelope["problems"][0]["code"], "env.constraint");
+    assert_eq!(envelope["problems"][0]["constraint"], "min");
+    insta::assert_json_snapshot!("env_set_write_validation_rejected", envelope);
+
+    // Stored value remains 6 and no history entry was created.
+    let current = lpm(&project)
+        .args(["env", "get", "DB_POOL_MAX_CONNECTIONS", "--reveal"])
+        .output()
+        .expect("get after rejection");
+    assert!(current.status.success());
+    assert_eq!(String::from_utf8_lossy(&current.stdout).trim(), "6");
+
+    let history_after_reject = parse_json_stdout(
+        &lpm(&project)
+            .args(["--json", "env", "history"])
+            .output()
+            .expect("history after rejection"),
+        "history after rejection",
+    );
+    assert_eq!(
+        history_after_reject["entries"]
+            .as_array()
+            .expect("entries")
+            .len(),
+        count_before
+    );
+
+    // Valid value 9 succeeds.
+    lpm(&project)
+        .args(["env", "set", "DB_POOL_MAX_CONNECTIONS=9"])
+        .assert()
+        .success();
+    let updated = lpm(&project)
+        .args(["env", "get", "DB_POOL_MAX_CONNECTIONS", "--reveal"])
+        .output()
+        .expect("get after valid set");
+    assert!(updated.status.success());
+    assert_eq!(String::from_utf8_lossy(&updated.stdout).trim(), "9");
+}
+
+#[test]
+fn env_set_batch_with_one_invalid_value_commits_neither_key_nor_vault_id() {
+    let project = TempProject::empty(r#"{"name":"env-batch-atomic","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "DB_POOL_MAX_CONNECTIONS": { "format": "integer", "min": 1 },
+                    "APP_NAME": {}
+                }
+            }
+        }"#,
+    );
+
+    let out = lpm(&project)
+        .args([
+            "--json",
+            "env",
+            "set",
+            "APP_NAME=demo",
+            "DB_POOL_MAX_CONNECTIONS=0",
+        ])
+        .output()
+        .expect("atomic batch reject");
+    assert!(!out.status.success());
+    let envelope = parse_json_stdout(&out, "atomic batch reject");
+    assert_eq!(envelope["error_code"], "env.write_validation_failed");
+
+    // Brand-new project must not even have a vault ID written to lpm.json on rejection.
+    let lpm_json = std::fs::read_to_string(project.path().join("lpm.json")).expect("read lpm.json");
+    assert!(
+        !lpm_json.contains("\"vault\""),
+        "rejected write must not mutate lpm.json with a vault id: {lpm_json}"
+    );
+}
+
+#[test]
+fn env_set_resolves_alias_inherited_schema_and_never_echoes_hidden_canary() {
+    let project = TempProject::empty(r#"{"name":"env-alias-extends","version":"1.0.0"}"#);
+    project.write_file(
+        "base.schema.json",
+        r#"{
+            "vars": {
+                "API_ENDPOINT": { "format": "url" },
+                "ENABLE_CACHE": { "format": "boolean" },
+                "CACHE_URL": { "requiredWhen": { "variable": "ENABLE_CACHE", "equals": "true" } }
+            }
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "env": { "prod": ".env.production" },
+            "envSchema": {
+                "extends": ["./base.schema.json"]
+            }
+        }"#,
+    );
+
+    let canary = "CANARY_SECRET_NOT_A_URL_987654321";
+    for json in [false, true] {
+        let mut cmd = lpm(&project);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd
+            .args(["env", "set", "--env=prod", &format!("API_ENDPOINT={canary}")])
+            .output()
+            .expect("rejected url set");
+        assert!(!out.status.success(), "json={json}");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains(canary),
+            "json={json}: error must never repeat submitted value:\n{combined}"
+        );
+        if json {
+            let envelope = parse_json_stdout(&out, "alias error json");
+            assert_eq!(envelope["env"], "production");
+            assert_eq!(envelope["problems"][0]["code"], "env.invalid_format");
+            assert_eq!(envelope["problems"][0]["format"], "url");
+        }
+    }
+
+    // Enabling a requiredWhen dependency without providing CACHE_URL is blocked.
+    let req_when = lpm(&project)
+        .args(["--json", "env", "set", "--env=prod", "ENABLE_CACHE=true"])
+        .output()
+        .expect("requiredWhen rejection");
+    assert!(!req_when.status.success());
+    let envelope = parse_json_stdout(&req_when, "requiredWhen rejection");
+    assert_eq!(envelope["error_code"], "env.write_validation_failed");
+    assert_eq!(envelope["problems"][0]["key"], "CACHE_URL");
+    assert_eq!(envelope["problems"][0]["code"], "env.required");
+}
+
+#[test]
+fn env_import_rejects_invalid_values_atomically_and_respects_overwrite_flag() {
+    let project = TempProject::empty(r#"{"name":"env-import-validation","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "DB_POOL_MAX_CONNECTIONS": { "format": "integer", "min": 1 },
+                    "GOOD_KEY": {}
+                }
+            }
+        }"#,
+    );
+    write_dotenv(&project, ".env.bad", "GOOD_KEY=ok\nDB_POOL_MAX_CONNECTIONS=0\n");
+
+    let rejected = lpm(&project)
+        .args(["--json", "env", "import", ".env.bad"])
+        .output()
+        .expect("rejected import");
+    assert!(!rejected.status.success());
+    let envelope = parse_json_stdout(&rejected, "rejected import");
+    assert_eq!(envelope["error_code"], "env.write_validation_failed");
+    assert_eq!(envelope["problems"][0]["key"], "DB_POOL_MAX_CONNECTIONS");
+
+    // Seed valid pool size 6; importing .env.bad without --overwrite skips the
+    // existing key and writes only GOOD_KEY.
+    lpm(&project)
+        .args(["env", "set", "DB_POOL_MAX_CONNECTIONS=6"])
+        .assert()
+        .success();
+    lpm(&project)
+        .args(["env", "import", ".env.bad"])
+        .assert()
+        .success();
+
+    // Importing with --overwrite tries to replace 6 with 0 and is rejected.
+    let overwrite_rejected = lpm(&project)
+        .args(["--json", "env", "import", ".env.bad", "--overwrite"])
+        .output()
+        .expect("rejected overwrite import");
+    assert!(!overwrite_rejected.status.success());
+    let current = lpm(&project)
+        .args(["env", "get", "DB_POOL_MAX_CONNECTIONS", "--reveal"])
+        .output()
+        .expect("get after overwrite reject");
+    assert_eq!(String::from_utf8_lossy(&current.stdout).trim(), "6");
+}
+
+#[test]
+fn env_override_set_enforces_schema_without_echoing_value() {
+    let project = TempProject::empty(r#"{"name":"env-override-validation","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "DB_POOL_MAX_CONNECTIONS": { "format": "integer", "min": 1 }
+                }
+            }
+        }"#,
+    );
+    lpm(&project)
+        .args(["env", "set", "DB_POOL_MAX_CONNECTIONS=6"])
+        .assert()
+        .success();
+
+    let rejected = lpm(&project)
+        .args([
+            "--json",
+            "env",
+            "override",
+            "set",
+            "DB_POOL_MAX_CONNECTIONS=0",
+        ])
+        .output()
+        .expect("rejected override set");
+    assert!(!rejected.status.success());
+    let envelope = parse_json_stdout(&rejected, "rejected override set");
+    assert_eq!(envelope["error_code"], "env.write_validation_failed");
+    assert_eq!(envelope["personal_override"], true);
+    assert_eq!(envelope["problems"][0]["key"], "DB_POOL_MAX_CONNECTIONS");
+    assert_eq!(envelope["problems"][0]["personal_override"], true);
+    insta::assert_json_snapshot!("env_override_set_write_validation_rejected", envelope);
+
+    // Valid override succeeds.
+    lpm(&project)
+        .args(["env", "override", "set", "DB_POOL_MAX_CONNECTIONS=4"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn env_set_first_write_to_empty_named_env_warns_about_dropped_default_fallback_keys() {
+    let project = TempProject::empty(r#"{"name":"env-fallback-warning","version":"1.0.0"}"#);
+    lpm(&project)
+        .args(["env", "set", "ALPHA=1", "BETA=2"])
+        .assert()
+        .success();
+
+    let first_json = lpm(&project)
+        .args(["--json", "env", "set", "--env=staging", "GAMMA=3"])
+        .output()
+        .expect("first named env set json");
+    assert!(first_json.status.success());
+    let envelope = parse_json_stdout(&first_json, "first named env set json");
+    assert_eq!(
+        envelope["fallback_dropped_keys"],
+        serde_json::json!(["ALPHA", "BETA"])
+    );
+
+    // Second write into the now-non-empty staging env does not repeat the warning.
+    let second_json = lpm(&project)
+        .args(["--json", "env", "set", "--env=staging", "DELTA=4"])
+        .output()
+        .expect("second named env set json");
+    assert!(second_json.status.success());
+    let second_env = parse_json_stdout(&second_json, "second named env set json");
+    assert!(second_env.get("fallback_dropped_keys").is_none());
+
+    // Human mode prints the warning on first write to another empty named env.
+    let first_human = lpm(&project)
+        .args(["env", "set", "--env=preview", "GAMMA=3"])
+        .output()
+        .expect("first named env set human");
+    assert!(first_human.status.success());
+    let stderr = strip_ansi(&String::from_utf8_lossy(&first_human.stderr));
+    assert!(
+        stderr.contains("no longer inherits 2 keys from default (ALPHA, BETA)"),
+        "expected fallback break warning in stderr:\n{stderr}"
+    );
 }

@@ -2229,6 +2229,22 @@ fn read_mutation_base(
     ),
     String,
 > {
+    let (environments, _, pin) = read_mutation_base_with_digest(storage, directory, vault_id)?;
+    Ok((environments, pin))
+}
+
+fn read_mutation_base_with_digest(
+    storage: &mut impl ProjectStorage,
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+) -> Result<
+    (
+        EnvironmentMap,
+        Option<[u8; 32]>,
+        crate::storage_transaction::VaultLockPinGuard,
+    ),
+    String,
+> {
     let gen_before = crate::storage_transaction::vault_lock_release_generation();
     let mut read = read_environments_with_digest(storage, vault_id)?;
     let pin = crate::storage_transaction::enter_vault_lock_pin();
@@ -2245,15 +2261,18 @@ fn read_mutation_base(
             ),
         ));
     }
-    let environments = match read.0 {
+    let (environments, digest) = match read.0 {
         Some(environments) => {
             crate::history::scope::observe_read(vault_id, Some(&environments));
-            environments
+            (environments, read.1)
         }
-        None => crate::fallback::read_all_environments_unlocked(directory, vault_id)?
-            .unwrap_or_default(),
+        None => {
+            let (fallback_envs, fallback_digest) =
+                crate::fallback::read_all_environments_with_digest_unlocked(directory, vault_id)?;
+            (fallback_envs.unwrap_or_default(), fallback_digest)
+        }
     };
-    Ok((environments, pin))
+    Ok((environments, digest, pin))
 }
 
 pub(crate) fn vault_payload_digest_unlocked(vault_id: &str) -> Result<Option<[u8; 32]>, String> {
@@ -2375,6 +2394,81 @@ fn write_all_environments_following_with_storage(
         }
     }
     written
+}
+
+pub(crate) fn check_keys_writable_unlocked(
+    vault_id: &str,
+    env: &str,
+    keys: &[&str],
+) -> Result<(), String> {
+    let gate = companion_gate::authorize(&mut KeychainProjectStorage, vault_id, Operation::Write)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let brokered = companion_gate::read_keychain_brokered_for_write_with_gate(
+        &mut KeychainProjectStorage,
+        vault_id,
+        &gate,
+    )?;
+    crate::check_keys_against_brokered(&brokered, env, keys)
+}
+
+pub(crate) fn try_mutate_vault_env_with_brokered<T, E>(
+    vault_id: &str,
+    project_name: &str,
+    project_path: &str,
+    env: &str,
+    operation: impl FnOnce(
+        &EnvironmentMap,
+        Option<[u8; 32]>,
+        &crate::EffectiveBrokered,
+        &mut SecretMap,
+    ) -> Result<(T, bool), E>,
+    source: &crate::history::Source,
+    map_storage_err: impl Fn(String) -> E,
+) -> Result<T, E> {
+    let mut inner_err: Option<E> = None;
+    let outer = crate::storage_transaction::with_vault_transaction(|directory| {
+        recover_project_transaction(&mut KeychainProjectStorage)?;
+        let recording = crate::history::scope::begin(vault_id, source);
+        let (mut environments, payload_digest, _pin) =
+            read_mutation_base_with_digest(&mut KeychainProjectStorage, directory, vault_id)?;
+        let gate =
+            companion_gate::authorize(&mut KeychainProjectStorage, vault_id, Operation::Write)?;
+        let brokered = companion_gate::read_keychain_brokered_for_write_with_gate(
+            &mut KeychainProjectStorage,
+            vault_id,
+            &gate,
+        )?;
+        let mut next_env = environments.get(env).cloned().unwrap_or_default();
+        match operation(&environments, payload_digest, &brokered, &mut next_env) {
+            Ok((result, changed)) => {
+                if changed {
+                    environments.insert(env.to_owned(), next_env);
+                    write_all_environments_with_storage_and_brokered(
+                        &mut KeychainProjectStorage,
+                        vault_id,
+                        project_name,
+                        project_path,
+                        std::borrow::Cow::Owned(environments),
+                        &recording,
+                        Vec::new(),
+                        &brokered,
+                    )?;
+                }
+                Ok(Some(result))
+            }
+            Err(error) => {
+                inner_err = Some(error);
+                Ok(None)
+            }
+        }
+    });
+    match outer {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => Err(inner_err.expect("inner error stored on abort")),
+        Err(error) => Err(map_storage_err(error)),
+    }
 }
 
 pub(crate) fn mutate_vault_env<T>(

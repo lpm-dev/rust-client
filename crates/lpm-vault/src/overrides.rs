@@ -275,6 +275,56 @@ impl<'all> Decisions<'all> {
     }
 }
 
+/// [`change`] for edits to `project`, validated against `check` inside the
+/// vault lock before committing.
+pub fn change_checked_with_schema(
+    project_dir: &Path,
+    project: &Project,
+    edits: &[Edit],
+    check: &crate::SchemaWriteCheck<'_>,
+) -> Result<Change, crate::ValidatedWriteError> {
+    let vault_id = project
+        .still_named(
+            project_dir,
+            "while its values were read or asked for; nothing was stored",
+        )
+        .map_err(crate::ValidatedWriteError::Storage)?;
+    reported_change_validated(vault_id, || {
+        in_overrides_lock_validated(|directory| {
+            change_with_schema_unlocked(directory, vault_id, edits, Expect::Nothing, check)
+        })
+    })
+}
+
+/// [`change`] validated against `check` inside the vault lock before committing.
+pub fn change_with_schema(
+    project_dir: &Path,
+    edits: &[Edit],
+    check: &crate::SchemaWriteCheck<'_>,
+) -> Result<Change, crate::ValidatedWriteError> {
+    let Some(vault_id) =
+        crate::checked_linked_vault_id(project_dir).map_err(crate::ValidatedWriteError::Storage)?
+    else {
+        crate::override_marker::report_no_project(project_dir)
+            .map_err(crate::ValidatedWriteError::Storage)?;
+        return match effects_without_overrides(edits)
+            .map_err(|error| crate::ValidatedWriteError::Storage(error.to_string()))?
+        {
+            Some(effects) => Ok(Change {
+                effects,
+                activated: false,
+                over_admission_target: false,
+            }),
+            None => Err(crate::ValidatedWriteError::Storage(NO_PROJECT.to_owned())),
+        };
+    };
+    reported_change_validated(&vault_id, || {
+        in_overrides_lock_validated(|directory| {
+            change_with_schema_unlocked(directory, &vault_id, edits, Expect::Nothing, check)
+        })
+    })
+}
+
 /// [`change`] for edits to `project`, the one [`check_before_values`]
 /// checked, refused when `project_dir` names another project since.
 pub fn change_checked(
@@ -372,7 +422,7 @@ pub fn check_before_values(
         return Err(NO_PROJECT.to_owned());
     };
     crate::with_project_vault_transaction(|directory| {
-        check_unlocked(directory, &vault_id, &edits)
+        check_unlocked(directory, &vault_id, &edits, Some((environment, keys)))
     })?;
     Ok(Project { vault_id })
 }
@@ -471,10 +521,156 @@ pub(crate) fn read_all_scoped_unlocked(
     })
 }
 
+fn reported_change_validated(
+    vault_id: &str,
+    commit: impl FnOnce() -> Result<ChangePlan, crate::ValidatedWriteError>,
+) -> Result<Change, crate::ValidatedWriteError> {
+    crate::override_marker::report_access(crate::override_marker::Access::Change { vault_id })
+        .map_err(crate::ValidatedWriteError::Storage)?;
+    let plan = commit()?;
+    Ok(Change {
+        effects: plan.effects,
+        activated: plan.activated,
+        over_admission_target: plan.over_admission_target,
+    })
+}
+
+fn in_overrides_lock_validated<T>(
+    operation: impl FnOnce(&VaultStorageDirectory) -> Result<T, crate::ValidatedWriteError>,
+) -> Result<T, crate::ValidatedWriteError> {
+    let mut inner_err: Option<crate::ValidatedWriteError> = None;
+    let outer = in_overrides_lock(|directory| match operation(directory) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => {
+            inner_err = Some(error);
+            Ok(None)
+        }
+    });
+    match outer {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(inner_err.expect("inner validation error")),
+        Err(error) => Err(crate::ValidatedWriteError::Storage(error)),
+    }
+}
+
+fn validate_override_edits_unlocked(
+    directory: &VaultStorageDirectory,
+    vault_id: &str,
+    edits: &[Edit],
+    check: &crate::SchemaWriteCheck<'_>,
+) -> Result<Option<crate::storage_transaction::VaultLockPinGuard>, crate::ValidatedWriteError> {
+    if !edits.iter().any(|edit| matches!(edit, Edit::Set { .. })) {
+        if let Some(verify) = check.verify_snapshot {
+            verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
+        }
+        return Ok(None);
+    }
+    let Some(schema) = check.schema else {
+        if let Some(verify) = check.verify_snapshot {
+            verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
+        }
+        return Ok(None);
+    };
+
+    let gen_before = crate::storage_transaction::vault_lock_release_generation();
+    let mut stored = crate::read_all_run_environments_unlocked(directory, vault_id)
+        .map_err(crate::ValidatedWriteError::Storage)?;
+    let pin = crate::storage_transaction::enter_vault_lock_pin();
+    if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+        #[cfg(target_os = "macos")]
+        if !crate::force_file_vault_backend() {
+            crate::keychain::recover_project_transaction_unlocked()
+                .map_err(crate::ValidatedWriteError::Storage)?;
+        }
+        stored = crate::read_all_run_environments_unlocked(directory, vault_id)
+            .map_err(crate::ValidatedWriteError::Storage)?;
+    }
+
+    if let Some(verify) = check.verify_snapshot {
+        verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
+    }
+
+    let environments: BTreeMap<String, HashMap<String, String>> = stored
+        .values
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let default_brokered =
+        crate::brokered_keys_for_env(&stored.brokered, lpm_env::DEFAULT_ENVIRONMENT)
+            .map_err(crate::ValidatedWriteError::Storage)?;
+
+    let mut touched_by_env: BTreeMap<&str, Vec<&Edit>> = BTreeMap::new();
+    for edit in edits {
+        if let Edit::Set { environment, .. } = edit {
+            touched_by_env.entry(environment.as_str()).or_default().push(edit);
+        }
+    }
+
+    let validator = lpm_env::EnvValidator::new(schema);
+    for (env, env_edits) in touched_by_env {
+        let env_brokered = crate::brokered_keys_for_env(&stored.brokered, env)
+            .map_err(crate::ValidatedWriteError::Storage)?;
+        let current = stored.overrides.get(env).cloned().unwrap_or_default();
+        let mut candidate = current.clone();
+        let mut touched_keys = std::collections::BTreeSet::new();
+        for edit in env_edits {
+            if let Edit::Set { key, value, .. } = edit {
+                candidate.unset.retain(|u| u != key);
+                candidate.set.insert(key.clone(), (**value).clone());
+                touched_keys.insert(key.clone());
+            }
+        }
+        let current_unset: Vec<String> = current.unset.to_vec();
+        let candidate_unset: Vec<String> = candidate.unset.to_vec();
+        let current_layer = lpm_env::PersonalOverrideLayer {
+            set: &current.set,
+            unset: &current_unset,
+        };
+        let candidate_layer = lpm_env::PersonalOverrideLayer {
+            set: &candidate.set,
+            unset: &candidate_unset,
+        };
+        let preview = lpm_env::preview_override_write(
+            &validator,
+            env,
+            &environments,
+            current_layer,
+            candidate_layer,
+            &touched_keys,
+            &env_brokered,
+            &default_brokered,
+            lpm_env::EnvStage::Runtime,
+            None,
+        )
+        .map_err(|conflict| crate::ValidatedWriteError::Storage(conflict.to_string()))?;
+        if let Some(shadowed) = preview.shadowed_brokered.first() {
+            return Err(crate::ValidatedWriteError::Storage(
+                crate::format_converted_key_refusal(env, shadowed),
+            ));
+        }
+        if !preview.blocking.is_empty() {
+            return Err(crate::ValidatedWriteError::Validation(Box::new(preview)));
+        }
+    }
+    Ok(Some(pin))
+}
+
+fn change_with_schema_unlocked(
+    directory: &VaultStorageDirectory,
+    vault_id: &str,
+    edits: &[Edit],
+    expect: Expect<'_>,
+    check: &crate::SchemaWriteCheck<'_>,
+) -> Result<ChangePlan, crate::ValidatedWriteError> {
+    let _pin = validate_override_edits_unlocked(directory, vault_id, edits, check)?;
+    change_unlocked(directory, vault_id, edits, expect).map_err(crate::ValidatedWriteError::Storage)
+}
+
 fn check_unlocked(
     directory: &VaultStorageDirectory,
     vault_id: &str,
     edits: &[Edit],
+    brokered_set_keys: Option<(&str, &[&str])>,
 ) -> Result<(), String> {
     crate::broker::with_operation_scope(
         vault_id,
@@ -482,17 +678,25 @@ fn check_unlocked(
         || {
             if crate::force_file_vault_backend() {
                 return crate::fallback::companion::check_overrides_unlocked(
-                    directory, vault_id, edits,
+                    directory,
+                    vault_id,
+                    edits,
+                    brokered_set_keys,
                 );
             }
             #[cfg(target_os = "macos")]
             {
                 let _ = directory;
-                crate::keychain::overrides::check_unlocked(vault_id, edits)
+                crate::keychain::overrides::check_unlocked(vault_id, edits, brokered_set_keys)
             }
             #[cfg(not(target_os = "macos"))]
             {
-                crate::fallback::companion::check_overrides_unlocked(directory, vault_id, edits)
+                crate::fallback::companion::check_overrides_unlocked(
+                    directory,
+                    vault_id,
+                    edits,
+                    brokered_set_keys,
+                )
             }
         },
     )

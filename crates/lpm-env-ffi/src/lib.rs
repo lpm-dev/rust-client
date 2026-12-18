@@ -643,6 +643,218 @@ pub unsafe extern "C" fn lpm_env_check(
     .unwrap_or_else(|_| failure(3, "env.engine_panic"))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewWriteInput {
+    environment: String,
+    environments: BTreeMap<String, HashMap<String, String>>,
+    edits: Vec<PreviewWriteEditInput>,
+    #[serde(default)]
+    brokered_keys: Vec<String>,
+    #[serde(default)]
+    default_brokered_keys: Vec<String>,
+    #[serde(default)]
+    stage: lpm_env::EnvStage,
+    #[serde(default)]
+    service: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewWriteEditInput {
+    key: String,
+    op: PreviewWriteOp,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PreviewWriteOp {
+    Set,
+    Remove,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewWriteOutput {
+    abi_version: u32,
+    environment: String,
+    reads_default_environment_before: bool,
+    reads_default_environment_after: bool,
+    fallback_dropped_keys: Vec<String>,
+    blocking: Vec<Problem>,
+    unrelated: Vec<Problem>,
+    ignored: Vec<String>,
+    shadowed_brokered: Vec<String>,
+}
+
+/// Preview a proposed batch of edits to one canonical environment against a
+/// flat schema without mutating stored values or echoing submitted values.
+/// # Safety
+/// Both pointers must reference readable bytes for their lengths during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpm_env_preview_write(
+    schema: *const u8,
+    schema_length: usize,
+    input: *const u8,
+    input_length: usize,
+) -> LPMEnvResult {
+    if schema.is_null()
+        || input.is_null()
+        || schema_length == 0
+        || input_length == 0
+        || schema_length > lpm_env_source::MAX_SCHEMA_BYTES
+        || input_length > lpm_env_source::MAX_SCHEMA_BYTES
+    {
+        return failure(2, "env.invalid_input");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: The caller supplies live readable ranges; their lengths were bounded above.
+        let (schema, input) = unsafe {
+            (
+                std::slice::from_raw_parts(schema, schema_length),
+                std::slice::from_raw_parts(input, input_length),
+            )
+        };
+        if std::str::from_utf8(schema).is_err() || std::str::from_utf8(input).is_err() {
+            return failure(2, "env.invalid_utf8");
+        }
+        let Ok(schema) = serde_json::from_slice::<lpm_env::EnvSchema>(schema) else {
+            return flat_definition_failure(schema);
+        };
+        let Ok(frame::Object(input)) =
+            serde_json::from_slice::<frame::Object<PreviewWriteInput>>(input)
+        else {
+            return failure(2, "env.invalid_input");
+        };
+        if lpm_env::resolver::validate_env_name(&input.environment).is_err() {
+            return failure(2, "env.invalid_input");
+        }
+        if input.environments.iter().any(|(name, values)| {
+            lpm_env::resolver::validate_env_name(name).is_err()
+                || !values.keys().all(|key| lpm_env::is_valid_env_var_name(key))
+        }) {
+            return failure(2, "env.invalid_input");
+        }
+        if input.environments.len() > CHECK_ENVIRONMENT_LIMIT {
+            return failure(4, "env.check_budget");
+        }
+        if input
+            .brokered_keys
+            .iter()
+            .chain(&input.default_brokered_keys)
+            .any(|key| !lpm_env::is_valid_env_var_name(key))
+        {
+            return failure(2, "env.invalid_input");
+        }
+        let mut edits = Vec::with_capacity(input.edits.len());
+        for edit in input.edits {
+            if !lpm_env::is_valid_env_var_name(&edit.key) {
+                return failure(2, "env.invalid_input");
+            }
+            match (edit.op, edit.value) {
+                (PreviewWriteOp::Set, Some(value)) => {
+                    edits.push((edit.key, lpm_env::WriteEdit::Set(value)));
+                }
+                (PreviewWriteOp::Remove, None) => {
+                    edits.push((edit.key, lpm_env::WriteEdit::Remove));
+                }
+                _ => return failure(2, "env.invalid_input"),
+            }
+        }
+        let rule_work = schema.vars.values().fold(schema.vars.len(), |work, rule| {
+            rule.enum_values.as_ref().map_or(work, |allowed| {
+                allowed.iter().fold(work, |work, value| {
+                    work.saturating_add(1).saturating_add(value.len())
+                })
+            })
+        });
+        let per_eval = schema
+            .groups
+            .values()
+            .fold(
+                rule_work
+                    .saturating_add(schema.groups.len())
+                    .saturating_add(1),
+                |work, group| work.saturating_add(group.vars.len()),
+            )
+            .saturating_add(
+                input
+                    .environments
+                    .get(&input.environment)
+                    .map_or(0, HashMap::len),
+            )
+            .saturating_add(
+                input
+                    .environments
+                    .get(lpm_env::DEFAULT_ENVIRONMENT)
+                    .map_or(0, HashMap::len),
+            )
+            .saturating_add(edits.len())
+            .saturating_add(input.brokered_keys.len())
+            .saturating_add(input.default_brokered_keys.len());
+        if per_eval.saturating_mul(2) > CHECK_WORK_LIMIT {
+            return failure(4, "env.check_budget");
+        }
+        let validator = lpm_env::EnvValidator::new(&schema);
+        if let Some(error) = validator.schema_errors().first() {
+            return failure(1, lpm_env_source::declaration_code(&error.kind));
+        }
+        let brokered_set: std::collections::BTreeSet<String> =
+            input.brokered_keys.into_iter().collect();
+        let default_brokered_set: std::collections::BTreeSet<String> =
+            input.default_brokered_keys.into_iter().collect();
+        let opts = lpm_env::WritePreviewOptions {
+            overrides: None,
+            brokered_keys: Some(&brokered_set),
+            default_brokered_keys: Some(&default_brokered_set),
+            stage: input.stage,
+            service: input.service.as_deref(),
+        };
+        let preview = match lpm_env::preview_stored_write(
+            &validator,
+            &input.environment,
+            &input.environments,
+            &edits,
+            &opts,
+        ) {
+            Ok(preview) => preview,
+            Err(_) => return failure(1, "env.ambiguous_casing"),
+        };
+        let output = PreviewWriteOutput {
+            abi_version: ABI_VERSION,
+            environment: preview.environment,
+            reads_default_environment_before: preview.reads_default_environment_before,
+            reads_default_environment_after: preview.reads_default_environment_after,
+            fallback_dropped_keys: preview.fallback_dropped_keys,
+            blocking: preview
+                .blocking
+                .into_iter()
+                .map(|p| Problem {
+                    personal_override: p.personal_override,
+                    ..Problem::from(p.error)
+                })
+                .collect(),
+            unrelated: preview
+                .unrelated
+                .into_iter()
+                .map(|p| Problem {
+                    personal_override: p.personal_override,
+                    ..Problem::from(p.error)
+                })
+                .collect(),
+            ignored: preview.ignored,
+            shadowed_brokered: preview.shadowed_brokered,
+        };
+        match lpm_env_source::bounded_json(&output, OUTPUT_LIMIT) {
+            Ok(bytes) => result(0, bytes, None),
+            Err(_) => failure(4, "env.output_budget"),
+        }
+    }))
+    .unwrap_or_else(|_| failure(3, "env.engine_panic"))
+}
+
 /// Encrypt `plaintext` to a Curve25519 public key as a libsodium sealed box
 /// (`crypto_box_seal`), the form GitHub requires for an Actions secret. The
 /// output is the ephemeral public key followed by the box, 48 bytes longer
@@ -1744,5 +1956,59 @@ mod tests {
                     .was_contributory()
             );
         }
+    }
+
+    #[test]
+    fn preview_write_ffi_returns_value_free_blocking_diagnostics_brokered_shadows_and_fallback_drops()
+    {
+        let schema = br#"{
+            "vars": {
+                "DB_POOL_MAX_CONNECTIONS": {"format": "integer", "min": "1"},
+                "OTHER_REQUIRED": {"required": true},
+                "API_KEY": {"format": "integer"}
+            }
+        }"#;
+        let canary = "SECRET_CANARY_FFI_55555";
+        let input = serde_json::json!({
+            "environment": "dev",
+            "environments": {
+                "default": {"INHERITED_KEY": "from-default"}
+            },
+            "edits": [
+                {"key": "DB_POOL_MAX_CONNECTIONS", "op": "set", "value": "0"},
+                {"key": "API_KEY", "op": "set", "value": canary},
+                {"key": "BROKERED_KEY", "op": "set", "value": "overwrite-attempt"}
+            ],
+            "brokeredKeys": ["BROKERED_KEY"]
+        })
+        .to_string();
+        let res = unsafe {
+            lpm_env_preview_write(
+                schema.as_ptr(),
+                schema.len(),
+                input.as_ptr(),
+                input.len(),
+            )
+        };
+        assert_eq!(res.status, 0);
+        let body = unsafe { std::slice::from_raw_parts(res.data, res.length) };
+        let body_str = std::str::from_utf8(body).unwrap().to_owned();
+        unsafe { lpm_env_release(res) };
+
+        assert!(!body_str.contains(canary));
+        assert!(!body_str.contains("overwrite-attempt"));
+        let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(parsed["environment"], "dev");
+        assert_eq!(parsed["shadowedBrokered"], serde_json::json!(["BROKERED_KEY"]));
+        let blocking = parsed["blocking"].as_array().unwrap();
+        assert_eq!(blocking.len(), 2);
+        assert_eq!(blocking[0]["key"], "API_KEY");
+        assert_eq!(blocking[0]["code"], "env.invalid_format");
+        assert_eq!(blocking[1]["key"], "DB_POOL_MAX_CONNECTIONS");
+        assert_eq!(blocking[1]["code"], "env.constraint");
+        assert_eq!(blocking[1]["constraint"], "min");
+        let unrelated = parsed["unrelated"].as_array().unwrap();
+        assert_eq!(unrelated.len(), 1);
+        assert_eq!(unrelated[0]["key"], "OTHER_REQUIRED");
     }
 }

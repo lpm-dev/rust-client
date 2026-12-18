@@ -1753,10 +1753,6 @@ fn removing_an_override_and_an_empty_list_say_what_happened_where() {
 #[test]
 fn an_environment_with_overrides_and_no_values_is_checked_and_listed() {
     let (project, _) = project_with_team_value("{}");
-    extend_lpm_json(
-        &project,
-        serde_json::json!({"envSchema":{"vars":{"API_URL":{"format":"url"}}}}),
-    );
     lpm(&project)
         .args(["env", "set", "API_URL=https://team.example"])
         .assert()
@@ -1772,6 +1768,10 @@ fn an_environment_with_overrides_and_no_values_is_checked_and_listed() {
         ])
         .assert()
         .success();
+    extend_lpm_json(
+        &project,
+        serde_json::json!({"envSchema":{"vars":{"API_URL":{"format":"url"}}}}),
+    );
 
     let checked = lpm(&project)
         .args(["--json", "env", "check"])
@@ -1868,10 +1868,6 @@ fn a_warning_after_a_run_with_overrides_still_shows() {
 #[test]
 fn a_failure_an_override_caused_never_shows_its_value() {
     let (project, _) = project_with_team_value(r#"{"show":"node show.cjs"}"#);
-    extend_lpm_json(
-        &project,
-        serde_json::json!({"envSchema":{"vars":{"API_URL":{"format":"url"}}}}),
-    );
     lpm(&project)
         .args(["env", "set", "API_URL=https://team.example"])
         .assert()
@@ -1880,6 +1876,10 @@ fn a_failure_an_override_caused_never_shows_its_value() {
         .args(["env", "override", "set", "API_URL=fixture-not-a-url"])
         .assert()
         .success();
+    extend_lpm_json(
+        &project,
+        serde_json::json!({"envSchema":{"vars":{"API_URL":{"format":"url"}}}}),
+    );
     for args in [
         &["env", "check"][..],
         &["--json", "env", "check"],

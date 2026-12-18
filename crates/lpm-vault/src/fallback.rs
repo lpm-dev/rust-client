@@ -1040,6 +1040,67 @@ fn remove_legacy_vault_file(
     Ok(())
 }
 
+pub(crate) fn check_keys_writable_unlocked(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+    env: &str,
+    keys: &[&str],
+) -> Result<(), String> {
+    companion::authorize_unlocked(directory, vault_id, crate::companion::gate::Operation::Write)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let brokered = companion::read_brokered_for_write_unlocked(directory, vault_id)?;
+    crate::check_keys_against_brokered(&brokered, env, keys)
+}
+
+pub(crate) fn try_mutate_vault_file_env_with_brokered<T, E>(
+    vault_id: &str,
+    env: &str,
+    operation: impl FnOnce(
+        &EnvironmentMap,
+        Option<[u8; 32]>,
+        &crate::EffectiveBrokered,
+        &mut SecretMap,
+    ) -> Result<(T, bool), E>,
+    source: &crate::history::Source,
+    map_storage_err: impl Fn(String) -> E,
+) -> Result<T, E> {
+    let mut inner_err: Option<E> = None;
+    let outer = crate::storage_transaction::with_vault_transaction(|directory| {
+        let recording = crate::history::scope::begin(vault_id, source);
+        let (environments_opt, payload_digest) =
+            read_all_environments_with_digest_unlocked(directory, vault_id)?;
+        let mut environments = environments_opt.unwrap_or_default();
+        let brokered = companion::read_brokered_for_write_unlocked(directory, vault_id)?;
+        let mut next_env = environments.get(env).cloned().unwrap_or_default();
+        match operation(&environments, payload_digest, &brokered, &mut next_env) {
+            Ok((result, changed)) => {
+                if changed {
+                    environments.insert(env.to_owned(), next_env);
+                    commit_environments_with_brokered(
+                        directory,
+                        vault_id,
+                        std::borrow::Cow::Owned(environments),
+                        &recording,
+                        &brokered,
+                    )?;
+                }
+                Ok(Some(result))
+            }
+            Err(error) => {
+                inner_err = Some(error);
+                Ok(None)
+            }
+        }
+    });
+    match outer {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => Err(inner_err.expect("inner error stored on abort")),
+        Err(error) => Err(map_storage_err(error)),
+    }
+}
+
 pub(crate) fn mutate_vault_file_env<T>(
     vault_id: &str,
     env: &str,

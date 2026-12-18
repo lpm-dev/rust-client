@@ -61,9 +61,19 @@ pub(super) fn run(
 
 /// The environment `--env` names, resolved through lpm.json's aliases to the
 /// name overrides are stored under; `default` without one.
+fn environment_with_config(
+    env_input: Option<&str>,
+    project_dir: &std::path::Path,
+) -> Result<(String, Option<lpm_runner::lpm_json::LpmJsonConfig>), LpmError> {
+    let (resolved, config) = super::local::resolve_env_from_flag(env_input, project_dir)?;
+    Ok((
+        resolved.unwrap_or_else(|| lpm_env::DEFAULT_ENVIRONMENT.to_owned()),
+        config,
+    ))
+}
+
 fn environment(env_input: Option<&str>, project_dir: &std::path::Path) -> Result<String, LpmError> {
-    let (resolved, _config) = super::local::resolve_env_from_flag(env_input, project_dir)?;
-    Ok(resolved.unwrap_or_else(|| lpm_env::DEFAULT_ENVIRONMENT.to_owned()))
+    environment_with_config(env_input, project_dir).map(|(env, _)| env)
 }
 
 fn vault_error(error: String) -> LpmError {
@@ -76,7 +86,7 @@ fn set(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let environment = environment(env_input, project_dir)?;
+    let (environment, config) = environment_with_config(env_input, project_dir)?;
     let request = super::value_input::Request {
         entries: &values.entries,
         stdin: values.stdin,
@@ -125,11 +135,22 @@ fn set(
         })
         .collect();
     edits.reverse();
+    let verify_snapshot =
+        || super::write_validation::verify_schema_snapshot_for_write(project_dir, config.as_ref());
+    let check = lpm_vault::SchemaWriteCheck {
+        schema: config.as_ref().and_then(|c| c.env_schema.as_ref()),
+        verify_snapshot: Some(&verify_snapshot),
+        expected_payload_digest: None,
+    };
     let change = match &project {
-        Some(project) => lpm_vault::overrides::change_checked(project_dir, project, &edits),
-        None => lpm_vault::overrides::change(project_dir, &edits),
+        Some(project) => {
+            lpm_vault::overrides::change_checked_with_schema(project_dir, project, &edits, &check)
+        }
+        None => lpm_vault::overrides::change_with_schema(project_dir, &edits, &check),
     }
-    .map_err(vault_error)?;
+    .map_err(|error| {
+        super::write_validation::map_validated_write_error(error, &environment, true)
+    })?;
     let warnings: Vec<(&str, lpm_env::ValueCharacters)> = edits
         .iter()
         .filter_map(|edit| match edit {

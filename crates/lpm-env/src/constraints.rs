@@ -192,13 +192,17 @@ pub(crate) fn validate_groups(
     schema: &EnvSchema,
     groups: &[(&str, &VarGroup)],
     values: &HashMap<String, String>,
+    is_brokered: impl Fn(&str) -> bool,
     errors: &mut Vec<ValidationError>,
 ) {
     for &(name, group) in groups {
         let present = group
             .vars
             .iter()
-            .filter(|key| values.get(*key).is_some_and(|value| !value.is_empty()))
+            .filter(|key| {
+                is_brokered(key.as_str())
+                    || values.get(*key).is_some_and(|value| !value.is_empty())
+            })
             .count();
         if !group_holds(group.mode, present, group.vars.len()) {
             errors.extend(group.vars.iter().map(|key| ValidationError {
