@@ -659,6 +659,9 @@ impl ProjectEnvLayers {
         has_brokered_credentials: bool,
     ) -> Self {
         let brokered = child.brokered.clone();
+        let requested_environment = child.requested_environment.clone();
+        let stripped_vault_keys = child.stripped_vault_keys.clone();
+        let vault_env_allowlist = child.vault_env_allowlist.clone();
         Self {
             vars: HashMap::new(),
             overrides: Arc::clone(&child.overrides),
@@ -669,11 +672,11 @@ impl ProjectEnvLayers {
             protection,
             brokered,
             has_brokered_credentials,
-            requested_environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+            requested_environment,
             raw_vault_read: None,
             cached_classification: None,
-            stripped_vault_keys: Vec::new(),
-            vault_env_allowlist: None,
+            stripped_vault_keys,
+            vault_env_allowlist,
             broker_binding_ids: None,
         }
     }
@@ -911,14 +914,13 @@ impl ProjectEnvLayers {
         let vault_count = self.vault_count;
         let protection = self.protection.clone();
         let has_brokered_credentials = self.has_brokered_credentials;
+        let broker_binding_ids = self.broker_binding_ids.clone();
         let mut child = self.compose(None, None)?;
         validate(&mut child)?;
-        Ok(Self::already_composed(
-            child,
-            vault_count,
-            protection,
-            has_brokered_credentials,
-        ))
+        let mut composed =
+            Self::already_composed(child, vault_count, protection, has_brokered_credentials);
+        composed.broker_binding_ids = broker_binding_ids;
+        Ok(composed)
     }
 
     /// The environment of a child without service values, layers 1, 2 and 4.
@@ -935,6 +937,9 @@ impl ProjectEnvLayers {
                 let brokered = layers.brokered.clone();
                 let has_brokered_credentials = layers.has_brokered_credentials;
                 let requested_environment = layers.requested_environment.clone();
+                let stripped_vault_keys = layers.stripped_vault_keys.clone();
+                let vault_env_allowlist = layers.vault_env_allowlist.clone();
+                let broker_binding_ids = layers.broker_binding_ids.clone();
                 let child = layers.compose(None, None)?;
                 *self = Self {
                     overrides,
@@ -943,6 +948,9 @@ impl ProjectEnvLayers {
                     brokered,
                     has_brokered_credentials,
                     requested_environment,
+                    stripped_vault_keys,
+                    vault_env_allowlist,
+                    broker_binding_ids,
                     ..Self::default()
                 };
                 Ok(child)
@@ -4454,6 +4462,60 @@ mod tests {
                 "endpoint=https://other-override-secret-445566.example.com/api"
             ),
             "[hidden:DERIVED_FROM_OVERRIDE]"
+        );
+    }
+
+    #[test]
+    fn take_child_env_and_into_validated_preserve_vault_env_broker_binding_ids() {
+        let mut mirror = lpm_vault::BrokeredMirror::default();
+        mirror.0.entry("dev".to_owned()).or_default().insert(
+            "CUSTOM_HTTP_TOKEN".to_owned(),
+            lpm_vault::BrokeredKeyEntry {
+                binding_id: "bind_custom_http".to_owned(),
+                generation: 1,
+                kind: "http".to_owned(),
+                label: "api.fixture.example".to_owned(),
+                hidden_form: "lpm_lpm*** → api.fixture.example".to_owned(),
+                placeholder_shape: "lpm_lpm".to_owned(),
+            },
+        );
+        mirror.0.entry("dev".to_owned()).or_default().insert(
+            "DATABASE_URL".to_owned(),
+            lpm_vault::BrokeredKeyEntry {
+                binding_id: "bind_pg_reader".to_owned(),
+                generation: 1,
+                kind: "postgresql".to_owned(),
+                label: "127.0.0.1:5432".to_owned(),
+                hidden_form: "postgresql://reader:[hidden]@127.0.0.1:5432/app".to_owned(),
+                placeholder_shape: "postgresql-stand-in".to_owned(),
+            },
+        );
+
+        let make_layers = || ProjectEnvLayers {
+            brokered: lpm_vault::EffectiveBrokered::Mirror(mirror.clone()),
+            has_brokered_credentials: true,
+            requested_environment: "dev".to_owned(),
+            stripped_vault_keys: vec!["DATABASE_URL".to_owned()],
+            vault_env_allowlist: Some(vec!["CUSTOM_HTTP_TOKEN".to_owned()]),
+            broker_binding_ids: Some(vec!["bind_custom_http".to_owned()]),
+            ..ProjectEnvLayers::default()
+        };
+
+        let mut layers_take = make_layers();
+        let _child = layers_take.take_child_env().expect("take child env");
+        assert_eq!(
+            layers_take.broker_binding_ids(),
+            Some(&["bind_custom_http".to_owned()][..]),
+            "take_child_env must preserve broker_binding_ids so open_broker_session excludes non-allowlisted PostgreSQL bindings"
+        );
+
+        let validated = make_layers()
+            .into_validated(|_| Ok(()))
+            .expect("into_validated");
+        assert_eq!(
+            validated.broker_binding_ids(),
+            Some(&["bind_custom_http".to_owned()][..]),
+            "into_validated must preserve broker_binding_ids"
         );
     }
 }

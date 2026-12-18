@@ -128,6 +128,23 @@ fn inspect_json(result: &InspectKeyResult, opened: bool) -> serde_json::Value {
         })
     });
 
+    let broker_request = result.broker_request.as_ref().map(|r| {
+        serde_json::json!({
+            "canonical_environment": r.canonical_environment,
+            "status": r.status,
+            "kind": r.kind,
+            "preset_id": r.preset_id,
+            "action": r.action,
+            "hosts": r.hosts,
+            "placements_summary": r.placements_summary,
+            "path_policy_summary": r.path_policy_summary,
+            "is_broad_grant": r.is_broad_grant,
+            "missing_inputs": r.missing_inputs,
+            "reason": r.reason,
+            "diagnostic": r.diagnostic,
+        })
+    });
+
     let broker_suggestion = result.broker_suggestion.as_ref().map(|s| {
         serde_json::json!({
             "preset_id": s.preset_id,
@@ -157,6 +174,7 @@ fn inspect_json(result: &InspectKeyResult, opened: bool) -> serde_json::Value {
         "layer_count": layers.len(),
         "schema": schema,
         "brokered": brokered,
+        "broker_request": broker_request,
         "broker_suggestion": broker_suggestion,
         "vault_id": result.vault_id,
         "vault_url": result.vault_url,
@@ -360,6 +378,43 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
                     "unavailable (LPM Vault Agent offline; showing shared mirror)".dimmed()
                 );
             }
+        }
+    }
+    if let Some(req) = &result.broker_request {
+        println!(
+            "  {} {} ({})",
+            "Proposed broker request:".dimmed(),
+            req.status.display_label(),
+            sanitize_terminal_inline(&req.canonical_environment)
+        );
+        if !req.hosts.is_empty() {
+            let hosts: Vec<String> = req
+                .hosts
+                .iter()
+                .map(|h| sanitize_terminal_inline(h).into_owned())
+                .collect();
+            println!("    {} {}", "Proposed hosts:".dimmed(), hosts.join(", "));
+        }
+        if let Some(policy) = &req.path_policy_summary {
+            println!(
+                "    {} {}",
+                "Proposed policy:".dimmed(),
+                sanitize_terminal_inline(policy)
+            );
+        }
+        if !req.missing_inputs.is_empty() {
+            println!(
+                "    {} {}",
+                "Missing inputs:".dimmed(),
+                req.missing_inputs.join(", ")
+            );
+        }
+        if let Some(diag) = &req.diagnostic {
+            println!(
+                "    {} {}",
+                "Diagnostic:".dimmed(),
+                sanitize_terminal_inline(diag)
+            );
         }
     }
     if let Some(suggestion) = &result.broker_suggestion {

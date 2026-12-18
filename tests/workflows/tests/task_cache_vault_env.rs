@@ -716,3 +716,169 @@ fs.writeFileSync('out.json', JSON.stringify({
         "error must name missing allowed key CLOUDFLARE_ZONE_ID"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn mixed_http_and_pg_bindings_with_vault_env_excludes_pg_standin_from_session_and_child() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use lpm_broker_client::ACCEPTANCE_BROKER_SOCKET_ENV;
+    use lpm_broker_client::fake_agent::{FakeAgentState, FakeBrokerAgent};
+    use lpm_broker_protocol::{EnvironmentClass, HttpProxyGrant, OpenedSession, SessionId};
+    use lpm_vault::{BrokeredKeyEntry, BrokeredMirror, ProtectionRecord};
+    use zeroize::Zeroizing;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    let project = TempProject::empty(
+        r#"{"name":"mixed-broker-vault-env","version":"1.0.0","scripts":{"custom-fixture":"node check.js"}}"#,
+    );
+    project.write_file(
+        "check.js",
+        r#"const fs = require('fs');
+fs.writeFileSync('child-env.json', JSON.stringify({
+  customPresent: typeof process.env.CUSTOM_HTTP_TOKEN === 'string',
+  customValue: process.env.CUSTOM_HTTP_TOKEN || null,
+  databasePresent: Object.prototype.hasOwnProperty.call(process.env, 'DATABASE_URL'),
+}));
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "envSchema": {
+    "vars": {
+      "CUSTOM_HTTP_TOKEN": { "secret": true },
+      "DATABASE_URL": { "secret": true, "format": "url" }
+    }
+  },
+  "tasks": {
+    "custom-fixture": {
+      "env": "dev",
+      "vaultEnv": ["CUSTOM_HTTP_TOKEN"]
+    }
+  }
+}"#,
+    );
+
+    lpm(&project)
+        .args(["env", "set", "--env", "dev", "DB_POOL_MAX_CONNECTIONS=6"])
+        .assert()
+        .success();
+
+    let vault_id = lpm_vault::vault_id::read_vault_id(project.path()).expect("vault id");
+    let record = ProtectionRecord::empty(&vault_id);
+    let mut mirror = BrokeredMirror::default();
+    mirror.0.entry("dev".to_owned()).or_default().insert(
+        "CUSTOM_HTTP_TOKEN".to_owned(),
+        BrokeredKeyEntry {
+            binding_id: "bind_custom_http".to_owned(),
+            generation: 1,
+            kind: "http".to_owned(),
+            label: "api.fixture.example".to_owned(),
+            hidden_form: "lpm_lpm*** → api.fixture.example".to_owned(),
+            placeholder_shape: "lpm_lpm".to_owned(),
+        },
+    );
+    mirror.0.entry("dev".to_owned()).or_default().insert(
+        "DATABASE_URL".to_owned(),
+        BrokeredKeyEntry {
+            binding_id: "bind_pg_reader".to_owned(),
+            generation: 1,
+            kind: "postgresql".to_owned(),
+            label: "127.0.0.1:5432".to_owned(),
+            hidden_form: "postgresql://reader:[hidden]@127.0.0.1:5432/app".to_owned(),
+            placeholder_shape: "postgresql-stand-in".to_owned(),
+        },
+    );
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_home = std::env::var_os("LPM_HOME");
+    let prev_file_vault = std::env::var_os("LPM_FORCE_FILE_VAULT");
+    unsafe {
+        std::env::set_var("LPM_HOME", project.home().join(".lpm"));
+        std::env::set_var("LPM_FORCE_FILE_VAULT", "1");
+    }
+    lpm_vault::test_protection::plant_protected_project(project.path(), &record, Some(&mirror))
+        .expect("plant protection");
+    unsafe {
+        match prev_home {
+            Some(v) => std::env::set_var("LPM_HOME", v),
+            None => std::env::remove_var("LPM_HOME"),
+        }
+        match prev_file_vault {
+            Some(v) => std::env::set_var("LPM_FORCE_FILE_VAULT", v),
+            None => std::env::remove_var("LPM_FORCE_FILE_VAULT"),
+        }
+    }
+    drop(_guard);
+
+    let mut standins = BTreeMap::new();
+    standins.insert(
+        "CUSTOM_HTTP_TOKEN".to_owned(),
+        "lpm_standin_custom_0123456789abcdef".to_owned(),
+    );
+    let mut fake_state = FakeAgentState::default();
+    fake_state.level3_sessions_enabled = true;
+    fake_state.level3_queued_opens.push_back(OpenedSession {
+        session_id: SessionId::new("sess_mixed_vault_env_1").expect("session id"),
+        vault_id,
+        environment: "dev".to_owned(),
+        environment_class: EnvironmentClass::Development,
+        bindings_generation: 1,
+        expires_at_ms: u64::MAX / 2,
+        pg_grants: Vec::new(),
+        http_proxy: Some(HttpProxyGrant {
+            local_port: 23620,
+            proxy_url: Zeroizing::new(
+                "http://lpm:lpmp_fake_proxy_token_0123456789abcdef0123456@127.0.0.1:23620"
+                    .to_owned(),
+            ),
+            proxy_token: Zeroizing::new("lpmp_fake_proxy_token_0123456789abcdef0123456".to_owned()),
+            root_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+                .to_owned(),
+            bound_hosts: vec!["api.fixture.example".to_owned()],
+            standins,
+        }),
+        preload_enabled: false,
+    });
+    let sock_path = project.home().join("fake-agent-mixed-vault-env.sock");
+    let agent = FakeBrokerAgent::start(sock_path, fake_state).expect("start fake agent");
+
+    let run = lpm(&project)
+        .env(ACCEPTANCE_BROKER_SOCKET_ENV, agent.socket_path())
+        .env_remove("DATABASE_URL")
+        .args(["run", "custom-fixture"])
+        .output()
+        .expect("run custom-fixture");
+    assert!(
+        run.status.success(),
+        "custom-fixture failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let state_arc = agent.state();
+    let state_guard = state_arc.lock().unwrap();
+    let open_requests = &state_guard.level3_open_requests;
+    assert_eq!(open_requests.len(), 1);
+    assert_eq!(
+        open_requests[0].binding_ids,
+        Some(vec!["bind_custom_http".to_owned()]),
+        "open_session must request ONLY the vaultEnv-allowed HTTP binding and never the excluded PostgreSQL binding"
+    );
+
+    let child_env: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(project.path().join("child-env.json")).expect("read child-env.json"),
+    )
+    .expect("parse child-env.json");
+    assert_eq!(child_env["customPresent"], true);
+    assert_eq!(
+        child_env["customValue"],
+        "lpm_standin_custom_0123456789abcdef"
+    );
+    assert_eq!(
+        child_env["databasePresent"], false,
+        "excluded DATABASE_URL must remain absent from the child environment"
+    );
+}

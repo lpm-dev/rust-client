@@ -1244,3 +1244,306 @@ fn env_inspect_validates_suggestion_actions_and_preserves_approved_binding_when_
         .expect("inspect mismatched action");
     assert!(!bad_out.status.success());
 }
+
+#[cfg(unix)]
+#[test]
+fn env_inspect_evaluates_broker_requests_across_prepared_missing_active_pending_change_and_invalid()
+{
+    use lpm_broker_client::ACCEPTANCE_BROKER_SOCKET_ENV;
+    use lpm_broker_client::fake_agent::{FakeAgentState, FakeBrokerAgent};
+    use lpm_broker_protocol::BindingMetadataProjection;
+
+    let project = TempProject::empty(r#"{"name":"declarative-broker-req","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "env": {
+                "prod": ".env.live"
+            },
+            "envSchema": {
+                "vars": {
+                    "OPENAI_API_KEY": { "required": true, "secret": true },
+                    "RESEND_API_KEY": { "secret": true },
+                    "CLOUDFLARE_API_TOKEN": { "secret": true },
+                    "CLOUDFLARE_ZONE_ID": {},
+                    "CUSTOM_API_KEY": { "secret": true },
+                    "BAD_REQUEST_KEY": { "secret": true }
+                }
+            },
+            "brokerRequests": {
+                "version": 1,
+                "environments": {
+                    "dev": {
+                        "OPENAI_API_KEY": { "presetId": "openai", "action": "use-api" },
+                        "RESEND_API_KEY": {
+                            "presetId": "resend",
+                            "action": "use-api",
+                            "restrictTo": { "methods": ["POST"], "path": "/emails", "match": "exact" }
+                        },
+                        "CUSTOM_API_KEY": {
+                            "custom": {
+                                "hosts": ["api.partner.example"],
+                                "placement": { "kind": "header", "name": "x-api-key" },
+                                "restrictTo": { "methods": ["GET"], "path": "/v1/items", "match": "exact" }
+                            }
+                        },
+                        "BAD_REQUEST_KEY": {
+                            "presetId": "stripe",
+                            "action": "read-dns-records"
+                        }
+                    },
+                    "live": {
+                        "CLOUDFLARE_API_TOKEN": { "presetId": "cloudflare", "action": "read-dns-records" }
+                    }
+                }
+            }
+        }"#,
+    );
+
+    // 1. Prepared OpenAI (broad host grant) and Resend (exact POST /emails) in dev.
+    let openai_json = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "OPENAI_API_KEY", "--env=dev", "--json"])
+            .output()
+            .expect("inspect openai"),
+        "inspect openai",
+    );
+    assert_eq!(openai_json["broker_request"]["status"], "prepared");
+    assert_eq!(openai_json["broker_request"]["hosts"][0], "api.openai.com");
+    assert_eq!(openai_json["broker_request"]["is_broad_grant"], true);
+
+    let resend_json = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "RESEND_API_KEY", "--env=dev", "--json"])
+            .output()
+            .expect("inspect resend"),
+        "inspect resend",
+    );
+    assert_eq!(resend_json["broker_request"]["status"], "prepared");
+    assert_eq!(resend_json["broker_request"]["hosts"][0], "api.resend.com");
+    assert_eq!(
+        resend_json["broker_request"]["path_policy_summary"],
+        "allow POST /emails (exact)"
+    );
+    assert_eq!(resend_json["broker_request"]["is_broad_grant"], false);
+
+    // 2. Custom HTTP request validates host, placement, and exact GET rule.
+    let custom_json = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "CUSTOM_API_KEY", "--env=dev", "--json"])
+            .output()
+            .expect("inspect custom"),
+        "inspect custom",
+    );
+    assert_eq!(custom_json["broker_request"]["status"], "prepared");
+    assert_eq!(
+        custom_json["broker_request"]["hosts"][0],
+        "api.partner.example"
+    );
+    assert_eq!(
+        custom_json["broker_request"]["placements_summary"][0],
+        "Header: x-api-key"
+    );
+    assert_eq!(
+        custom_json["broker_request"]["path_policy_summary"],
+        "allow GET /v1/items (exact)"
+    );
+
+    // 3. Invalid per-key request gives a targeted diagnostic without breaking other keys.
+    let bad_json = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "BAD_REQUEST_KEY", "--env=dev", "--json"])
+            .output()
+            .expect("inspect bad request"),
+        "inspect bad request",
+    );
+    assert_eq!(bad_json["broker_request"]["status"], "invalid");
+    assert!(
+        bad_json["broker_request"]["diagnostic"]
+            .as_str()
+            .is_some_and(|d| d.contains("BAD_REQUEST_KEY"))
+    );
+
+    // 4. Cloudflare request via alias `prod` -> canonical `live`, missing CLOUDFLARE_ZONE_ID first.
+    let cf_missing = parse_json(
+        &lpm(&project)
+            .args([
+                "env",
+                "inspect",
+                "CLOUDFLARE_API_TOKEN",
+                "--env=prod",
+                "--json",
+            ])
+            .output()
+            .expect("inspect cf missing zone"),
+        "inspect cf missing zone",
+    );
+    assert_eq!(cf_missing["canonical_env"], "live");
+    assert_eq!(
+        cf_missing["broker_request"]["canonical_environment"],
+        "live"
+    );
+    assert_eq!(cf_missing["broker_request"]["status"], "missing_input");
+    assert_eq!(
+        cf_missing["broker_request"]["missing_inputs"],
+        serde_json::json!(["CLOUDFLARE_ZONE_ID"])
+    );
+
+    // 5. Seed public CLOUDFLARE_ZONE_ID -> request becomes prepared with exact GET path.
+    let zone_a = "0123456789abcdef0123456789abcdef";
+    let seed = lpm(&project)
+        .args([
+            "env",
+            "set",
+            "--env=live",
+            &format!("CLOUDFLARE_ZONE_ID={zone_a}"),
+        ])
+        .output()
+        .expect("seed zone");
+    assert!(seed.status.success());
+
+    let vault_id = lpm_vault::vault_id::read_vault_id(project.path()).expect("vault id");
+    let mut record = ProtectionRecord::empty(&vault_id);
+    record.public.insert(
+        "live".to_owned(),
+        BTreeSet::from(["CLOUDFLARE_ZONE_ID".to_owned()]),
+    );
+    let mut mirror = BrokeredMirror::default();
+    mirror.0.entry("live".to_owned()).or_default().insert(
+        "CLOUDFLARE_API_TOKEN".to_owned(),
+        BrokeredKeyEntry {
+            binding_id: "bind_cf_live_1".to_owned(),
+            generation: 1,
+            kind: "http".to_owned(),
+            label: "Cloudflare · Read DNS records".to_owned(),
+            hidden_form: "cf_lpm*** → api.cloudflare.com".to_owned(),
+            placeholder_shape: "cf_lpm".to_owned(),
+        },
+    );
+    with_project_vault_env(&project, || {
+        lpm_vault::test_protection::plant_protected_project(project.path(), &record, Some(&mirror))
+            .expect("plant protection")
+    });
+
+    let mut fake_state = FakeAgentState::default();
+    fake_state.level3_sessions_enabled = true;
+    fake_state.level3_inspected_bindings.insert(
+        (vault_id.clone(), "live".to_owned()),
+        vec![BindingMetadataProjection {
+            binding_id: "bind_cf_live_1".to_owned(),
+            generation: 1,
+            environment: "live".to_owned(),
+            key: "CLOUDFLARE_API_TOKEN".to_owned(),
+            kind: "http".to_owned(),
+            preset_id: Some("cloudflare".to_owned()),
+            label: "Cloudflare · Read DNS records".to_owned(),
+            hidden_form: "cf_lpm*** → api.cloudflare.com".to_owned(),
+            placeholder_shape: "cf_lpm".to_owned(),
+            state: "active".to_owned(),
+            held_reason: None,
+            hosts: vec!["api.cloudflare.com".to_owned()],
+            placements_summary: vec!["Authorization: Bearer".to_owned()],
+            path_policy_summary: format!("allow GET /client/v4/zones/{zone_a}/dns_records (exact)"),
+            is_admin_class: false,
+        }],
+    );
+    let sock_path = project.home().join("fake-agent-broker-req.sock");
+    let agent = FakeBrokerAgent::start(sock_path, fake_state).expect("start fake agent");
+
+    // Active binding matches proposed scope -> status is `active`.
+    let cf_active = parse_json(
+        &lpm(&project)
+            .env(ACCEPTANCE_BROKER_SOCKET_ENV, agent.socket_path())
+            .args([
+                "env",
+                "inspect",
+                "CLOUDFLARE_API_TOKEN",
+                "--env=live",
+                "--json",
+            ])
+            .output()
+            .expect("inspect cf active"),
+        "inspect cf active",
+    );
+    assert_eq!(cf_active["broker_request"]["status"], "active");
+    assert_eq!(
+        cf_active["brokered"]["path_policy_summary"],
+        format!("allow GET /client/v4/zones/{zone_a}/dns_records (exact)")
+    );
+
+    // 6. Repo proposes wider scope (`use-api`) -> status is `pending_scope_change`,
+    // while `brokered` still reports the enforced active policy!
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{
+                "vault": "{vault_id}",
+                "brokerRequests": {{
+                    "version": 1,
+                    "environments": {{
+                        "live": {{
+                            "CLOUDFLARE_API_TOKEN": {{ "presetId": "cloudflare", "action": "use-api" }}
+                        }}
+                    }}
+                }}
+            }}"#
+        ),
+    );
+    let cf_pending = parse_json(
+        &lpm(&project)
+            .env(ACCEPTANCE_BROKER_SOCKET_ENV, agent.socket_path())
+            .args([
+                "env",
+                "inspect",
+                "CLOUDFLARE_API_TOKEN",
+                "--env=live",
+                "--json",
+            ])
+            .output()
+            .expect("inspect cf pending scope change"),
+        "inspect cf pending scope change",
+    );
+    assert_eq!(
+        cf_pending["broker_request"]["status"],
+        "pending_scope_change"
+    );
+    assert_eq!(
+        cf_pending["broker_request"]["path_policy_summary"],
+        "preset default (no extra denied paths)"
+    );
+    assert_eq!(
+        cf_pending["brokered"]["path_policy_summary"],
+        format!("allow GET /client/v4/zones/{zone_a}/dns_records (exact)"),
+        "active approved policy must remain completely separate and unchanged"
+    );
+
+    // 7. Unknown brokerRequests version returns `invalid` diagnostic without breaking active binding.
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{
+                "vault": "{vault_id}",
+                "brokerRequests": {{ "version": 99, "environments": {{}} }}
+            }}"#
+        ),
+    );
+    let cf_bad_ver = parse_json(
+        &lpm(&project)
+            .env(ACCEPTANCE_BROKER_SOCKET_ENV, agent.socket_path())
+            .args([
+                "env",
+                "inspect",
+                "CLOUDFLARE_API_TOKEN",
+                "--env=live",
+                "--json",
+            ])
+            .output()
+            .expect("inspect bad version"),
+        "inspect bad version",
+    );
+    assert_eq!(cf_bad_ver["broker_request"]["status"], "invalid");
+    assert_eq!(
+        cf_bad_ver["brokered"]["path_policy_summary"],
+        format!("allow GET /client/v4/zones/{zone_a}/dns_records (exact)")
+    );
+}

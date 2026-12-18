@@ -120,6 +120,17 @@ pub struct LpmJsonConfig {
     )]
     pub broker_suggestions: HashMap<String, BrokerSuggestion>,
 
+    /// Versioned per-environment declarative Through LPM binding proposals
+    /// (`{ version: 1, environments: { <env>: { <KEY>: ... } } }`).
+    /// Parsed leniently at load time so unknown versions or per-key errors
+    /// produce targeted diagnostics without breaking active approved bindings.
+    #[serde(
+        default,
+        rename = "brokerRequests",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub broker_requests: Option<serde_json::Value>,
+
     /// Named environment definitions with inheritance.
     /// e.g., `{"environments": {"staging": {"extends": "base", "file": ".env.staging"}}}`
     #[serde(default)]

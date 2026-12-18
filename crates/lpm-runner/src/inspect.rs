@@ -194,6 +194,8 @@ pub struct InspectKeyResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brokered: Option<BrokeredMirrorSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker_request: Option<crate::broker_requests::BrokerRequestInspection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub broker_suggestion: Option<BrokerSuggestionSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault_id: Option<String>,
@@ -315,6 +317,12 @@ pub fn inspect_project_env_key(
             .and_then(|svc| env_map_get(&svc.env, key).cloned())
     });
     let process_env_value = read_inherited_process_env(key).map(zeroize::Zeroizing::new);
+
+    let raw_cloudflare_zone_id = layers
+        .raw_vault_read()
+        .and_then(|raw| env_map_get(&raw.values, "CLOUDFLARE_ZONE_ID").cloned())
+        .or_else(|| env_map_get(layers.vault_values(), "CLOUDFLARE_ZONE_ID").cloned())
+        .map(zeroize::Zeroizing::new);
 
     let mut child = layers.compose(config.as_ref(), options.service)?;
     let schema_ref = config.as_ref().and_then(|c| c.env_schema.as_ref());
@@ -879,6 +887,54 @@ pub fn inspect_project_env_key(
         key_schema_problems,
     );
 
+    let public_cloudflare_zone_id: Option<String> = {
+        const ZONE_KEY: &str = "CLOUDFLARE_ZONE_ID";
+        let is_zone_brokered = lookup_brokered_for_env(
+            child.brokered(),
+            &requested_vault_env,
+            &values_env,
+            ZONE_KEY,
+        )
+        .ok()
+        .flatten()
+        .is_some();
+        if is_zone_brokered {
+            None
+        } else {
+            raw_cloudflare_zone_id
+                .as_deref()
+                .map(String::as_str)
+                .filter(|v| !v.is_empty())
+                .and_then(|val| {
+                    let is_public =
+                        match child.protection() {
+                            lpm_vault::EffectiveProtection::Protected(record) => {
+                                record.public.get(&values_env).is_some_and(|keys| {
+                                    keys.iter().any(|k| keys_match(k, ZONE_KEY))
+                                }) && !child.is_value_hidden(ZONE_KEY, val)
+                                    && !value_looks_secret(val)
+                            }
+                            lpm_vault::EffectiveProtection::FailClosed { .. } => false,
+                            lpm_vault::EffectiveProtection::Unprotected => {
+                                let rule = schema_ref.and_then(|s| s.vars.get(ZONE_KEY));
+                                rule.is_none_or(|r| !r.secret) && !value_looks_secret(val)
+                            }
+                        };
+                    is_public.then(|| val.to_owned())
+                })
+        }
+    };
+
+    let broker_request = config.as_ref().and_then(|c| {
+        crate::broker_requests::evaluate_broker_request(
+            c,
+            &canonical_env,
+            schema_key,
+            public_cloudflare_zone_id.as_deref(),
+            brokered_summary.as_ref(),
+        )
+    });
+
     let broker_suggestion = if visibility != KeyVisibility::ThroughLpm {
         config
             .as_ref()
@@ -923,6 +979,7 @@ pub fn inspect_project_env_key(
         layers: layer_list,
         schema: schema_inspection,
         brokered: brokered_summary,
+        broker_request,
         broker_suggestion,
         vault_id,
         vault_url,
