@@ -4222,7 +4222,9 @@ pub(super) async fn resolve_fused_pass(
                     let defer_foreign_optional = super::edge::edge_is_optional_in_context(
                         &edge, &state,
                     ) && matches!(&canonical, CanonicalKey::Npm { name } if is_likely_foreign_platform_package(name));
-                    parked.entry(request).or_default().push(edge);
+                    let slot = parked.entry(request).or_default();
+                    slot.push(edge);
+                    parked_max_depth = parked_max_depth.max(slot.len() as u32);
                     let worker_name = match &canonical {
                         CanonicalKey::Npm { name }
                             if range_aware_worker_batch
@@ -4292,7 +4294,9 @@ pub(super) async fn resolve_fused_pass(
                     };
                     let request = ordered_metadata.coalesce_request(request);
                     let new_fetch = ordered_metadata.start_request(&request)?;
-                    parked.entry(request.clone()).or_default().push(edge);
+                    let slot = parked.entry(request.clone()).or_default();
+                    slot.push(edge);
+                    parked_max_depth = parked_max_depth.max(slot.len() as u32);
                     if new_fetch {
                         let attempts = hydration_attempts.entry(request.clone()).or_insert(0);
                         *attempts += 1;
@@ -4321,7 +4325,9 @@ pub(super) async fn resolve_fused_pass(
                     let canonical = edge.canonical.clone();
                     let request = MetadataFetchKey::packument(canonical.clone());
                     let new_completion = ordered_metadata.start_request(&request)?;
-                    parked.entry(request.clone()).or_default().push(edge);
+                    let slot = parked.entry(request.clone()).or_default();
+                    slot.push(edge);
+                    parked_max_depth = parked_max_depth.max(slot.len() as u32);
                     if new_completion {
                         ordered_metadata.queue_cached_tracked(
                             canonical.clone(),
@@ -4457,7 +4463,9 @@ pub(super) async fn resolve_fused_pass(
             .then(|| edge.range.clone());
             let seed_range = new_fetch.then(|| edge.range.clone());
             let seed_is_direct = prefer_lowest_edge;
-            parked.entry(request).or_default().push(edge);
+            let slot = parked.entry(request).or_default();
+            slot.push(edge);
+            parked_max_depth = parked_max_depth.max(slot.len() as u32);
             if new_fetch {
                 let include_speculation = spec_tx.is_some();
                 let worker_name = match &canonical {
@@ -4749,15 +4757,7 @@ pub(super) async fn resolve_fused_pass(
             }
         }
 
-        // High-water samples. O(unique-canonicals-parked) per tick;
-        // ~tens of entries × ~134 ticks on bench/fixture-large is
-        // negligible vs the network wall.
         record_pending_high_water(&mut pending_high_water, ordered_metadata.len());
-        if let Some(max_park) = parked.values().map(|v| v.len() as u32).max()
-            && max_park > parked_max_depth
-        {
-            parked_max_depth = max_park;
-        }
 
         // ── Termination invariant + peer-drain hook ──────────────
         // Both queues empty + zero in-flight metadata jobs ⇒ no

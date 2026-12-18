@@ -6677,3 +6677,68 @@ fn mutating_one_validated_lockfile_leaves_a_later_read_of_the_same_text_unchange
         "a read shares the parsed lockfile, so a mutation must copy it first"
     );
 }
+
+#[test]
+fn lockfile_boundaries_reject_version_components_above_max_safe_integer() {
+    let base = sample_lockfile();
+    let valid_toml = base.to_toml().unwrap();
+
+    // 14-digit component is well below node_semver::MAX_SAFE_INTEGER and accepted.
+    let mut boundary_ok = base.clone();
+    boundary_ok.packages[0].version = "99999999999999.0.0".to_string();
+    let boundary_toml = boundary_ok
+        .to_toml()
+        .expect("14-digit semver component must serialize");
+    Lockfile::from_toml(&boundary_toml).expect("14-digit semver component must parse");
+
+    let mut base_with_edge = base.clone();
+    base_with_edge.packages[0].dependencies = vec!["child@1.0.0".to_string()];
+    let valid_edge_toml = base_with_edge.to_toml().unwrap();
+
+    for bad_version in [
+        "999999999999999.0.0",
+        "9007199254740992.0.0",
+        "1.2.9999999999999999999",
+    ] {
+        let mut bad_pkg = base.clone();
+        bad_pkg.packages[0].version = bad_version.to_string();
+        let write_err = bad_pkg
+            .to_toml()
+            .expect_err("to_toml must reject oversized package version");
+        assert!(
+            write_err.to_string().contains("MAX_SAFE_INTEGER"),
+            "unexpected to_toml error for {bad_version}: {write_err}"
+        );
+
+        let bad_toml = valid_toml.replacen(
+            "version = \"1.1.1\"",
+            &format!("version = \"{bad_version}\""),
+            1,
+        );
+        let read_err = Lockfile::from_toml(&bad_toml)
+            .expect_err("from_toml must reject oversized package version");
+        assert!(
+            read_err.to_string().contains("MAX_SAFE_INTEGER"),
+            "unexpected from_toml error for {bad_version}: {read_err}"
+        );
+
+        let mut bad_edge = base.clone();
+        bad_edge.packages[0].dependencies = vec![format!("child@{bad_version}")];
+        let edge_write_err = bad_edge
+            .to_toml()
+            .expect_err("to_toml must reject oversized dependency-edge version");
+        assert!(
+            edge_write_err.to_string().contains("MAX_SAFE_INTEGER"),
+            "unexpected edge to_toml error for {bad_version}: {edge_write_err}"
+        );
+
+        let bad_edge_toml =
+            valid_edge_toml.replacen("child@1.0.0", &format!("child@{bad_version}"), 1);
+        let edge_read_err = Lockfile::from_toml(&bad_edge_toml)
+            .expect_err("from_toml must reject oversized dependency-edge version");
+        assert!(
+            edge_read_err.to_string().contains("MAX_SAFE_INTEGER"),
+            "unexpected edge from_toml error for {bad_version}: {edge_read_err}"
+        );
+    }
+}

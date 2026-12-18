@@ -371,6 +371,9 @@ pub(super) struct ResolveState {
     /// Declared root-dependency nodes indexed by canonical for O(1) lookup in
     /// `newest_satisfying_root_node` instead of scanning all root children.
     pub(super) declared_root_nodes: AHashMap<CanonicalKey, Vec<NodeId>>,
+    /// Set of child node IDs already linked from the root node (node 0) so
+    /// optional-edge deduplication stays O(1) on large workspaces.
+    pub(super) root_children_set: AHashSet<NodeId>,
     /// Resolved nodes in declaration order. `nodes[i].id == i`.
     pub(super) nodes: Vec<ResolvedNodeBuilder>,
     /// Set of `(canonical, version)` pairs whose declared deps have
@@ -535,6 +538,7 @@ impl ResolveState {
             task_queue: VecDeque::with_capacity(256),
             resolved: AHashMap::with_capacity(512),
             declared_root_nodes: AHashMap::with_capacity(64),
+            root_children_set: AHashSet::with_capacity(64),
             nodes: Vec::with_capacity(512),
             children_enqueued: AHashSet::with_capacity(512),
             platform_skipped: 0,
@@ -867,13 +871,19 @@ impl ResolveState {
         let Some(root) = self.nodes.first() else {
             return HashMap::new();
         };
+        let ambient_set: Option<AHashSet<&str>> =
+            (!self.ambient_peer_installs.is_empty()).then(|| {
+                self.ambient_peer_installs
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            });
         let mut resolutions = HashMap::with_capacity(self.root_deps.len());
         for (local_name, node_id) in &root.children {
             let is_manifest_root = self.root_deps.contains_key(local_name);
-            let is_ambient_peer = self
-                .ambient_peer_installs
-                .iter()
-                .any(|peer| peer == local_name);
+            let is_ambient_peer = ambient_set
+                .as_ref()
+                .is_some_and(|set| set.contains(local_name.as_str()));
             if (!is_manifest_root && !is_ambient_peer)
                 || resolutions.contains_key(local_name)
                 || self.ambient_only_root_names.contains(local_name)

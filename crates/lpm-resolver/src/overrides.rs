@@ -448,11 +448,14 @@ impl OverrideHit {
 /// through [`OverrideSet::parse`] which validates fail-closed: any
 /// malformed entry produces a hard error rather than a silent no-op.
 #[derive(Debug)]
-pub struct OverrideSet {
+struct OverrideSetInner {
     /// All parsed entries, in deterministic order.
     entries: Vec<OverrideEntry>,
     /// Canonical package names targeted by at least one selector.
     target_names: HashSet<String>,
+    /// Entry indices grouped by canonical target package name, preserving
+    /// `entries` priority order.
+    entries_by_target: HashMap<String, Vec<usize>>,
     /// Canonical names that need split identity in the resolver because
     /// they appear as the target of at least one path selector.
     split_targets: HashSet<String>,
@@ -460,25 +463,39 @@ pub struct OverrideSet {
     has_removals: bool,
     /// Precomputed flag: whether any path entry restricts its parent version.
     has_parent_ranges: bool,
-    /// Apply trace buffer. Populated by `record_hit` during resolution
-    /// and drained by `take_hits` after.
-    hits: Mutex<Vec<OverrideHit>>,
     /// Pre-computed canonical fingerprint of the parsed set. Used to
     /// invalidate the lockfile fast path when overrides change.
     fingerprint: String,
 }
 
+static EMPTY_OVERRIDE_SET_INNER: std::sync::OnceLock<std::sync::Arc<OverrideSetInner>> =
+    std::sync::OnceLock::new();
+
+#[derive(Debug)]
+pub struct OverrideSet {
+    inner: std::sync::Arc<OverrideSetInner>,
+    /// Apply trace buffer. Populated by `record_hit` during resolution
+    /// and drained by `take_hits` after.
+    hits: Mutex<Vec<OverrideHit>>,
+}
+
 impl OverrideSet {
     /// Construct an empty override set with no entries.
     pub fn empty() -> Self {
+        let inner = EMPTY_OVERRIDE_SET_INNER.get_or_init(|| {
+            std::sync::Arc::new(OverrideSetInner {
+                entries: Vec::new(),
+                target_names: HashSet::new(),
+                entries_by_target: HashMap::new(),
+                split_targets: HashSet::new(),
+                has_removals: false,
+                has_parent_ranges: false,
+                fingerprint: empty_fingerprint(),
+            })
+        });
         OverrideSet {
-            entries: Vec::new(),
-            target_names: HashSet::new(),
-            split_targets: HashSet::new(),
-            has_removals: false,
-            has_parent_ranges: false,
+            inner: std::sync::Arc::clone(inner),
             hits: Mutex::new(Vec::new()),
-            fingerprint: empty_fingerprint(),
         }
     }
 
@@ -554,14 +571,25 @@ impl OverrideSet {
                 .then_with(|| a.selector.target_name().cmp(b.selector.target_name()))
         });
 
+        if entries.is_empty() {
+            return Ok(Self::empty());
+        }
+
         let mut target_names = HashSet::with_capacity(entries.len());
+        let mut entries_by_target: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(entries.len());
         let mut split_targets = HashSet::new();
         let mut has_removals = false;
         let mut has_parent_ranges = false;
-        for e in &entries {
-            target_names.insert(e.selector.target_name().to_string());
+        for (idx, e) in entries.iter().enumerate() {
+            let target = e.selector.target_name();
+            target_names.insert(target.to_string());
+            entries_by_target
+                .entry(target.to_string())
+                .or_default()
+                .push(idx);
             if e.selector.is_path() {
-                split_targets.insert(e.selector.target_name().to_string());
+                split_targets.insert(target.to_string());
             }
             if e.target.is_remove() {
                 has_removals = true;
@@ -574,64 +602,67 @@ impl OverrideSet {
         let fingerprint = compute_fingerprint(&entries);
 
         Ok(OverrideSet {
-            entries,
-            target_names,
-            split_targets,
-            has_removals,
-            has_parent_ranges,
+            inner: std::sync::Arc::new(OverrideSetInner {
+                entries,
+                target_names,
+                entries_by_target,
+                split_targets,
+                has_removals,
+                has_parent_ranges,
+                fingerprint,
+            }),
             hits: Mutex::new(Vec::new()),
-            fingerprint,
         })
     }
 
     /// Total number of parsed entries.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.inner.entries.len()
     }
 
     /// True if the set has no entries (i.e., no overrides declared).
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.inner.entries.is_empty()
     }
 
     /// Whether any selector targets this canonical package name.
     pub fn may_match_package(&self, canonical_name: &str) -> bool {
-        self.target_names.contains(canonical_name)
+        self.inner.target_names.contains(canonical_name)
     }
 
     /// Canonical package names targeted by at least one selector.
     pub fn target_names(&self) -> &HashSet<String> {
-        &self.target_names
+        &self.inner.target_names
     }
 
     /// Iterate every parsed entry in deterministic order.
     pub fn entries(&self) -> impl Iterator<Item = &OverrideEntry> {
-        self.entries.iter()
+        self.inner.entries.iter()
     }
 
     /// Canonical names that should be split (one identity per
     /// immediate parent) so path-selector overrides can match.
     pub fn split_targets(&self) -> &HashSet<String> {
-        &self.split_targets
+        &self.inner.split_targets
     }
 
     /// Deterministic SHA-256 fingerprint over the parsed set. Used to
     /// invalidate the lockfile fast path when overrides change between
     /// runs.
     pub fn fingerprint(&self) -> &str {
-        &self.fingerprint
+        &self.inner.fingerprint
     }
 
     /// True if any entry removes a transitive dependency (`"-"`).
     #[inline]
     pub fn has_removals(&self) -> bool {
-        self.has_removals
+        self.inner.has_removals
     }
 
     /// True if any path selector constrains its parent by a semver range (`foo@1>bar`).
     #[inline]
     pub fn has_parent_ranges(&self) -> bool {
-        self.has_parent_ranges
+        self.inner.has_parent_ranges
     }
 
     /// Look up overrides applicable to a given resolution context.
@@ -686,13 +717,12 @@ impl OverrideSet {
         parent_canonical: Option<&str>,
         parent_version: Option<&NpmVersion>,
     ) -> Option<&OverrideEntry> {
-        if !self.may_match_package(canonical_name) {
-            return None;
-        }
+        let candidate_indices = self.inner.entries_by_target.get(canonical_name)?;
 
         let mut best_path: Option<((u8, u8), &OverrideEntry)> = None;
         let mut best_name: Option<((u8, u8), &OverrideEntry)> = None;
-        for entry in &self.entries {
+        for &idx in candidate_indices {
+            let entry = &self.inner.entries[idx];
             match &entry.selector {
                 OverrideSelector::Path {
                     parent: p,
@@ -750,16 +780,18 @@ impl OverrideSet {
         parent_canonical: Option<&str>,
         parent_version: Option<&NpmVersion>,
     ) -> Option<&OverrideEntry> {
-        if !self.has_removals || !self.may_match_package(canonical_name) {
+        if !self.inner.has_removals {
             return None;
         }
+        let candidate_indices = self.inner.entries_by_target.get(canonical_name)?;
 
         let mut best_unranged_path: Option<((u8, u8), &OverrideEntry)> = None;
         let mut best_ranged_non_removal_path: Option<(u8, u8)> = None;
         let mut best_unranged_name: Option<(u8, &OverrideEntry)> = None;
         let mut best_ranged_non_removal_name_priority: Option<u8> = None;
 
-        for entry in &self.entries {
+        for &idx in candidate_indices {
+            let entry = &self.inner.entries[idx];
             match &entry.selector {
                 OverrideSelector::Path {
                     parent: p,
@@ -831,15 +863,19 @@ impl OverrideSet {
         parent_canonical: Option<&str>,
         parent_version: Option<&NpmVersion>,
     ) -> bool {
-        if !self.has_removals || !self.may_match_package(canonical_name) {
+        if !self.inner.has_removals {
             return false;
         }
+        let Some(candidate_indices) = self.inner.entries_by_target.get(canonical_name) else {
+            return false;
+        };
         let mut best_unranged_non_removal_path: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
         let mut best_removal_path: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
         let mut best_unranged_non_removal_name: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
         let mut best_removal_name: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
 
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for &idx in candidate_indices {
+            let entry = &self.inner.entries[idx];
             match &entry.selector {
                 OverrideSelector::Path {
                     parent,
@@ -950,13 +986,8 @@ pub fn sort_override_hits(hits: &mut [OverrideHit]) {
 impl Clone for OverrideSet {
     fn clone(&self) -> Self {
         OverrideSet {
-            entries: self.entries.clone(),
-            target_names: self.target_names.clone(),
-            split_targets: self.split_targets.clone(),
-            has_removals: self.has_removals,
-            has_parent_ranges: self.has_parent_ranges,
+            inner: std::sync::Arc::clone(&self.inner),
             hits: Mutex::new(self.hits.lock().clone()),
-            fingerprint: self.fingerprint.clone(),
         }
     }
 }

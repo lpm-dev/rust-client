@@ -260,16 +260,25 @@ pub(super) fn versions_by_npm_preference<'a>(
     info: &'a CachedPackageInfo,
     range: &'a NpmRange,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    let preferred_version = range.dist_tag().map_or_else(
-        || info.latest_version.as_ref(),
-        |_| info.tagged_version_for_range(range),
-    );
-    let preferred_version =
-        preferred_version.filter(|version| info.range_satisfies(range, version));
+    let tagged_version = range.dist_tag().and_then(|tag| info.dist_tag_version(tag));
+    let preferred_version = if range.dist_tag().is_some() {
+        tagged_version
+    } else {
+        info.latest_version.as_ref()
+    }
+    .filter(|version| range.satisfies_with_dist_tag(version, tagged_version));
+    let mut tail = range.narrow_descending_with_dist_tag(&info.versions, tagged_version);
+    if range.dist_tag() == Some("latest")
+        && let Some(latest) = tagged_version
+    {
+        let start = tail.partition_point(|version| version > latest);
+        tail = &tail[start..];
+    }
     preferred_version
         .into_iter()
-        .chain(info.versions.iter().filter(move |version| {
-            preferred_version != Some(*version) && info.range_satisfies(range, version)
+        .chain(tail.iter().filter(move |version| {
+            preferred_version != Some(*version)
+                && range.satisfies_with_dist_tag(version, tagged_version)
         }))
 }
 

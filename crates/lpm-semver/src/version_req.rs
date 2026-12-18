@@ -152,6 +152,74 @@ impl SimpleComparator {
             }
         }
     }
+
+    #[inline]
+    fn narrow_descending_bounds<T>(
+        &self,
+        descending: &[T],
+        to_version: &impl Fn(&T) -> &Version,
+    ) -> (usize, usize) {
+        let len = descending.len();
+        match self {
+            Self::Any => (0, len),
+            Self::Exact(target) => {
+                let start = descending.partition_point(|item| to_version(item) > target);
+                let end =
+                    start + descending[start..].partition_point(|item| to_version(item) >= target);
+                (start, end)
+            }
+            Self::HalfOpen {
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } => {
+                let start = descending.partition_point(|item| {
+                    let v = to_version(item);
+                    let tuple = (v.major(), v.minor(), v.patch());
+                    if *upper_inclusive {
+                        tuple > *upper
+                    } else {
+                        tuple >= *upper
+                    }
+                });
+                let end = start
+                    + descending[start..].partition_point(|item| {
+                        let v = to_version(item);
+                        if *lower_inclusive {
+                            v >= lower
+                        } else {
+                            v > lower
+                        }
+                    });
+                (start, end)
+            }
+            Self::Gte(lower) => {
+                let end = descending.partition_point(|item| to_version(item) >= lower);
+                (0, end)
+            }
+            Self::Gt(lower) => {
+                let end = descending.partition_point(|item| to_version(item) > lower);
+                (0, end)
+            }
+            Self::Lte(upper) => {
+                let start = descending.partition_point(|item| to_version(item) > upper);
+                (start, len)
+            }
+            Self::Lt(upper) => {
+                let start = descending.partition_point(|item| to_version(item) >= upper);
+                (start, len)
+            }
+            Self::BeforeTuple(major, minor, patch) => {
+                let bound = (*major, *minor, *patch);
+                let start = descending.partition_point(|item| {
+                    let v = to_version(item);
+                    (v.major(), v.minor(), v.patch()) >= bound
+                });
+                (start, len)
+            }
+        }
+    }
 }
 
 fn gt_successor(v: &Version) -> Option<Version> {
@@ -242,6 +310,42 @@ impl CompactRange {
         match &self.matcher {
             RangeMatcher::Single(SimpleComparator::Exact(version)) => Some(version),
             _ => None,
+        }
+    }
+
+    /// Narrow a descending-sorted slice to a sound subslice containing every
+    /// element that can satisfy this range.
+    #[inline]
+    pub fn narrow_descending_by<'a, T>(
+        &self,
+        descending: &'a [T],
+        to_version: impl Fn(&T) -> &Version,
+    ) -> &'a [T] {
+        if descending.is_empty() {
+            return descending;
+        }
+        match &self.matcher {
+            RangeMatcher::Single(comp) => {
+                let (start, end) = comp.narrow_descending_bounds(descending, &to_version);
+                &descending[start..end]
+            }
+            RangeMatcher::Disjunction(comps) => {
+                let mut min_start = descending.len();
+                let mut max_end = 0usize;
+                for comp in comps.iter() {
+                    let (start, end) = comp.narrow_descending_bounds(descending, &to_version);
+                    if start < end {
+                        min_start = min_start.min(start);
+                        max_end = max_end.max(end);
+                    }
+                }
+                if min_start < max_end {
+                    &descending[min_start..max_end]
+                } else {
+                    &[]
+                }
+            }
+            RangeMatcher::Fallback(_) => descending,
         }
     }
 
@@ -2253,6 +2357,66 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn narrow_descending_by_matches_full_scan_across_prereleases_and_disjunctions() {
+        let mut versions: Vec<Version> = [
+            "0.0.1",
+            "0.0.2-alpha.1",
+            "0.0.2",
+            "0.1.0",
+            "0.2.0",
+            "1.0.0-alpha.1",
+            "1.0.0-beta.2",
+            "1.0.0",
+            "1.2.3-rc.1",
+            "1.2.3",
+            "1.2.4",
+            "1.9.0",
+            "2.0.0-rc.1",
+            "2.0.0",
+            "2.1.0",
+            "3.0.0",
+        ]
+        .into_iter()
+        .map(|s| Version::parse(s).unwrap())
+        .collect();
+        versions.sort_by(|a, b| b.cmp(a));
+
+        for spec in [
+            "*",
+            "1.2.3",
+            "=1.0.0-alpha.1",
+            "^0.0.2-alpha.1",
+            "^1.0.0-alpha.1",
+            "^1.2.3",
+            "~1.2.3",
+            ">=1.0.0 <2.0.0",
+            ">=1.0.0-alpha.1 <=1.2.3",
+            ">1.0.0 <=2.0.0",
+            "<2.0.0",
+            "<=1.2.3-rc.1",
+            ">1.2.3",
+            ">=2.0.0-rc.1",
+            "1.x",
+            "1.2.x",
+            "^0.1.0 || ^2.0.0",
+            "1.0.0-alpha.1 || >=2.1.0",
+            "1.0.0 - 2.0.0",
+        ] {
+            let range = CompactRange::parse(spec).unwrap();
+            let expected: Vec<&Version> = versions.iter().filter(|v| range.matches(v)).collect();
+            let narrowed: Vec<&Version> = range
+                .narrow_descending_by(&versions, |v| v)
+                .iter()
+                .filter(|v| range.matches(v))
+                .collect();
+            assert_eq!(
+                narrowed, expected,
+                "narrow_descending_by dropped or reordered matches for {spec:?}"
+            );
         }
     }
 }

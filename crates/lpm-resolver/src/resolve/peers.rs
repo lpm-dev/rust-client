@@ -774,6 +774,61 @@ impl GlobPattern {
     }
 }
 
+fn resolve_peer_binding_ref<'a>(
+    consumer: &ResolverPackage,
+    peer_name: &str,
+    peer_range: Option<&NpmRange>,
+    resolved_by_name: &'a HashMap<String, Vec<&'a ResolvedPackage>>,
+    tagged_version: Option<&NpmVersion>,
+) -> Option<(&'a ResolvedPackage, bool)> {
+    let candidates = resolved_by_name.get(peer_name)?;
+
+    let select =
+        |filter: &dyn Fn(&ResolverPackage) -> bool| -> Option<(&'a ResolvedPackage, bool)> {
+            let mut first_candidate: Option<&'a ResolvedPackage> = None;
+            let mut newest_candidate: Option<&'a ResolvedPackage> = None;
+            let mut newest_satisfying: Option<&'a ResolvedPackage> = None;
+
+            for &candidate in candidates {
+                if !filter(&candidate.package) {
+                    continue;
+                }
+                first_candidate.get_or_insert(candidate);
+                if newest_candidate.is_none_or(|newest| candidate.version > newest.version) {
+                    newest_candidate = Some(candidate);
+                }
+                let satisfies = peer_range.is_none_or(|range| {
+                    range.satisfies_with_dist_tag(&candidate.version, tagged_version)
+                });
+                if satisfies
+                    && newest_satisfying.is_none_or(|newest| candidate.version > newest.version)
+                {
+                    newest_satisfying = Some(candidate);
+                }
+            }
+
+            if let Some(candidate) = newest_satisfying {
+                return Some((candidate, true));
+            }
+            if let Some(candidate) = newest_candidate {
+                return Some((candidate, false));
+            }
+            first_candidate.map(|candidate| (candidate, false))
+        };
+
+    if let Some(context) = consumer.context()
+        && let Some(selected) = select(&|pkg| pkg.context() == Some(context))
+    {
+        return Some(selected);
+    }
+
+    if let Some(selected) = select(&|pkg| pkg.context().is_none()) {
+        return Some(selected);
+    }
+
+    select(&|_| true)
+}
+
 /// Check the resolved tree for unmet peer dependencies.
 ///
 /// For each resolved package, looks up its *actual selected version's* peer deps
@@ -810,20 +865,9 @@ pub fn check_unmet_peers_with_removed_peers(
 ) -> Vec<PeerWarning> {
     use crate::ranges::NpmRange;
 
-    // Build lookup: canonical_name → all resolved instances for that package.
-    // Split packages may legitimately appear multiple times with different contexts.
-    let resolved_versions: HashMap<String, Vec<(ResolverPackage, String)>> =
-        resolved.iter().fold(HashMap::new(), |mut acc, package| {
-            acc.entry(package.package.canonical_name())
-                .or_default()
-                .push((package.package.clone(), package.version.to_string()));
-            acc
-        });
-
-    let resolved_by_id: HashMap<_, _> = resolved
-        .iter()
-        .map(|package| (package.resolution_id, package))
-        .collect();
+    let mut resolved_by_id: Option<HashMap<_, &ResolvedPackage>> = None;
+    let mut resolved_by_name: Option<HashMap<String, Vec<&ResolvedPackage>>> = None;
+    let mut range_cache: HashMap<&str, Option<NpmRange>> = HashMap::new();
     let removed_peers_by_node: HashMap<lpm_common::ResolutionNodeId, Vec<&str>> =
         if removed_peers.is_empty() {
             HashMap::new()
@@ -838,8 +882,6 @@ pub fn check_unmet_peers_with_removed_peers(
     let mut warnings = Vec::new();
 
     for resolved_pkg in resolved {
-        let canonical = resolved_pkg.package.canonical_name();
-
         // Look up this package's peer deps for its actual resolved
         // version. Canonicalize — split-retry variants share a single
         // cache entry under the canonical key.
@@ -852,6 +894,12 @@ pub fn check_unmet_peers_with_removed_peers(
         else {
             continue;
         };
+        if peer_dependencies.len() == 0 {
+            continue;
+        }
+
+        let mut canonical_cached: Option<String> = None;
+        let mut ver_str_cached: Option<String> = None;
 
         let removed_for_node = removed_peers_by_node.get(&resolved_pkg.resolution_id);
         for peer in peer_dependencies {
@@ -861,37 +909,41 @@ pub fn check_unmet_peers_with_removed_peers(
             }
             let peer_range_str = peer.range;
             let target_name = peer.alias.unwrap_or(peer_name);
-            let parsed_range = NpmRange::parse_registry_spec(peer_range_str).ok();
-            let target_info =
-                cache.get(&crate::effective_deps::effective_peer_canonical_key(&peer));
-            let tagged_version = parsed_range.as_ref().and_then(|range| {
-                target_info.and_then(|info| info.tagged_version_for_range(range))
+            let parsed_range = range_cache
+                .entry(peer_range_str)
+                .or_insert_with(|| NpmRange::parse_registry_spec(peer_range_str).ok())
+                .as_ref();
+            let tagged_version = parsed_range.and_then(|range| {
+                range.dist_tag()?;
+                cache
+                    .get(&crate::effective_deps::effective_peer_canonical_key(&peer))
+                    .and_then(|info| info.tagged_version_for_range(range))
             });
             enum ResolvedPeerCheck<'a> {
                 Satisfied,
-                Mismatch {
-                    version_str: std::borrow::Cow<'a, str>,
-                    parsed: Option<NpmVersion>,
-                },
+                Mismatch(&'a NpmVersion),
                 Missing,
             }
 
             let peer_check = if let Some(target) = resolved_pkg.peer_targets.get(peer_name) {
-                match resolved_by_id
+                let by_id = resolved_by_id.get_or_insert_with(|| {
+                    resolved
+                        .iter()
+                        .map(|package| (package.resolution_id, package))
+                        .collect()
+                });
+                match by_id
                     .get(target)
-                    .filter(|provider| provider.package.canonical_name() == target_name)
+                    .filter(|provider| provider.package.is_named(target_name))
                 {
                     Some(provider) => {
-                        let satisfies = parsed_range.as_ref().is_none_or(|range| {
+                        let satisfies = parsed_range.is_none_or(|range| {
                             range.satisfies_with_dist_tag(&provider.version, tagged_version)
                         });
                         if satisfies {
                             ResolvedPeerCheck::Satisfied
                         } else {
-                            ResolvedPeerCheck::Mismatch {
-                                version_str: std::borrow::Cow::Owned(provider.version.to_string()),
-                                parsed: Some(provider.version.clone()),
-                            }
+                            ResolvedPeerCheck::Mismatch(&provider.version)
                         }
                     }
                     None => ResolvedPeerCheck::Missing,
@@ -899,48 +951,54 @@ pub fn check_unmet_peers_with_removed_peers(
             } else if peer.optional && peer.alias.is_some() {
                 ResolvedPeerCheck::Missing
             } else {
-                match resolve_peer_binding_version(
+                let by_name = resolved_by_name.get_or_insert_with(|| {
+                    let mut map: HashMap<String, Vec<&ResolvedPackage>> =
+                        HashMap::with_capacity(resolved.len());
+                    for package in resolved {
+                        map.entry(package.package.canonical_name())
+                            .or_default()
+                            .push(package);
+                    }
+                    map
+                });
+                match resolve_peer_binding_ref(
                     &resolved_pkg.package,
                     target_name,
-                    parsed_range.as_ref(),
-                    &resolved_versions,
+                    parsed_range,
+                    by_name,
                     tagged_version,
                 ) {
-                    Some((_, _, true)) => ResolvedPeerCheck::Satisfied,
-                    Some((_, version, false)) => ResolvedPeerCheck::Mismatch {
-                        version_str: std::borrow::Cow::Borrowed(version.as_str()),
-                        parsed: NpmVersion::parse(version).ok(),
-                    },
+                    Some((_, true)) => ResolvedPeerCheck::Satisfied,
+                    Some((provider, false)) => ResolvedPeerCheck::Mismatch(&provider.version),
                     None => ResolvedPeerCheck::Missing,
                 }
             };
 
             match peer_check {
                 ResolvedPeerCheck::Satisfied => {}
-                ResolvedPeerCheck::Mismatch {
-                    version_str: resolved_ver,
-                    parsed: parsed_resolved,
-                } => {
+                ResolvedPeerCheck::Mismatch(resolved_ver) => {
                     if peer_rules.allow_any_matches(peer_name) {
                         continue;
                     }
-                    if let Some(v) = parsed_resolved.as_ref()
-                        && peer_rules.allowed_versions_satisfies(
-                            &canonical,
-                            &resolved_pkg.version,
-                            peer_name,
-                            v,
-                        )
-                    {
+                    let canonical = canonical_cached
+                        .get_or_insert_with(|| resolved_pkg.package.canonical_name());
+                    if peer_rules.allowed_versions_satisfies(
+                        canonical,
+                        &resolved_pkg.version,
+                        peer_name,
+                        resolved_ver,
+                    ) {
                         continue;
                     }
+                    let ver_str =
+                        ver_str_cached.get_or_insert_with(|| resolved_pkg.version.to_string());
                     warnings.push(PeerWarning {
                         package: canonical.clone(),
-                        version: resolved_pkg.version.to_string(),
+                        version: ver_str.clone(),
                         peer: peer_name.to_owned(),
                         target: target_name.to_owned(),
                         required_range: peer_range_str.to_owned(),
-                        resolved_version: Some(resolved_ver.into_owned()),
+                        resolved_version: Some(resolved_ver.to_string()),
                         optional: peer.optional,
                     });
                 }
@@ -960,9 +1018,13 @@ pub fn check_unmet_peers_with_removed_peers(
                     if peer.optional {
                         continue;
                     }
+                    let canonical = canonical_cached
+                        .get_or_insert_with(|| resolved_pkg.package.canonical_name());
+                    let ver_str =
+                        ver_str_cached.get_or_insert_with(|| resolved_pkg.version.to_string());
                     warnings.push(PeerWarning {
                         package: canonical.clone(),
-                        version: resolved_pkg.version.to_string(),
+                        version: ver_str.clone(),
                         peer: peer_name.to_owned(),
                         target: target_name.to_owned(),
                         required_range: peer_range_str.to_owned(),

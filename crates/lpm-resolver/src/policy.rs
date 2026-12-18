@@ -1268,7 +1268,87 @@ impl TrustEvidence {
     }
 }
 
+#[inline]
+fn parse_2_digits(b0: u8, b1: u8) -> Option<u8> {
+    if b0.is_ascii_digit() && b1.is_ascii_digit() {
+        Some((b0 - b'0') * 10 + (b1 - b'0'))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_4_digits(b: &[u8]) -> Option<i64> {
+    let hi = i64::from(parse_2_digits(b[0], b[1])?);
+    let lo = i64::from(parse_2_digits(b[2], b[3])?);
+    Some(hi * 100 + lo)
+}
+
+#[inline]
+fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Fast path for UTC RFC 3339 timestamps (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`),
+/// falling back to `time`'s full RFC 3339 parser for offsets or exotic forms.
+fn parse_utc_rfc3339_fast(input: &str) -> Option<i64> {
+    let b = input.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let tail = &b[19..];
+    match tail {
+        [b'Z'] => {}
+        [b'.', frac @ .., b'Z']
+            if !frac.is_empty() && frac.len() <= 9 && frac.iter().all(u8::is_ascii_digit) => {}
+        _ => return None,
+    }
+    let year = parse_4_digits(&b[0..4])?;
+    let month = parse_2_digits(b[5], b[6])?;
+    let day = parse_2_digits(b[8], b[9])?;
+    let hour = parse_2_digits(b[11], b[12])?;
+    let minute = parse_2_digits(b[14], b[15])?;
+    let second = parse_2_digits(b[17], b[18])?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
+}
+
 pub fn parse_npm_time_unix(input: &str) -> Option<i64> {
+    if let Some(ts) = parse_utc_rfc3339_fast(input) {
+        return Some(ts);
+    }
     OffsetDateTime::parse(input, &Rfc3339)
         .ok()
         .map(|dt| dt.unix_timestamp())
@@ -1722,5 +1802,38 @@ mod tests {
             subsec_policy.effective_global_time_cutoff_unix(),
             Some(before_secs + 1)
         );
+    }
+
+    #[test]
+    fn fast_utc_timestamp_parser_matches_rfc3339_across_leap_years_and_offsets() {
+        let cases = [
+            "1970-01-01T00:00:00Z",
+            "1970-01-01T00:00:00.000Z",
+            "2000-02-29T23:59:59.999Z",
+            "2024-02-29T12:34:56.123456789Z",
+            "2026-12-17T04:50:12.5Z",
+            "1900-02-28T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2023-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2024-06-15T10:20:30+02:00",
+            "2024-06-15T10:20:30-05:30",
+            "2024-06-15t10:20:30z",
+            "2024-13-01T00:00:00Z",
+            "2024-00-01T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2024-04-01T24:00:00Z",
+            "not-a-timestamp",
+        ];
+        for input in cases {
+            let expected = OffsetDateTime::parse(input, &Rfc3339)
+                .ok()
+                .map(|dt| dt.unix_timestamp());
+            assert_eq!(
+                parse_npm_time_unix(input),
+                expected,
+                "mismatch for timestamp {input:?}"
+            );
+        }
     }
 }
