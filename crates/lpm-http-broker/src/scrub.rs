@@ -545,6 +545,42 @@ pub enum JsonRedactError {
     SerializeFailed,
 }
 
+/// Precompiled JSON field redactor that normalizes target field names once
+/// per session/host instead of allocating per response or NDJSON/SSE line.
+#[derive(Debug, Clone)]
+pub struct CompiledJsonRedactor {
+    normalized_targets: Vec<Vec<u8>>,
+}
+
+impl CompiledJsonRedactor {
+    pub fn new(fields: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let normalized_targets = fields
+            .into_iter()
+            .map(|f| normalize_field_key_bytes(f.as_ref()))
+            .collect();
+        Self { normalized_targets }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.normalized_targets.is_empty()
+    }
+
+    pub fn redact(&self, body: &[u8]) -> Result<Option<Vec<u8>>, JsonRedactError> {
+        if self.normalized_targets.is_empty() || body.is_empty() {
+            return Ok(None);
+        }
+        let mut val: Value =
+            serde_json::from_slice(body).map_err(|_| JsonRedactError::InvalidJson)?;
+        let _ = redact_value(&mut val, &self.normalized_targets);
+        // Always re-serialize parsed JSON on redaction-required hosts so shadowed
+        // duplicate keys at any nesting level (`{"data":{"auth_token":"REAL"},"data":null}`)
+        // are guaranteed stripped from the emitted wire bytes.
+        let bytes = serde_json::to_vec(&val).map_err(|_| JsonRedactError::SerializeFailed)?;
+        Ok(Some(bytes))
+    }
+}
+
 /// Recursively redacts any JSON object field matching `redact_fields` (exact,
 /// case-insensitive, or underscore-stripped camelCase/snake_case match such as
 /// `auth_token` / `authToken`) to `"[redacted]"`.
@@ -561,17 +597,7 @@ pub fn redact_json_fields(
     if redact_fields.is_empty() || body.is_empty() {
         return Ok(None);
     }
-    let mut val: Value = serde_json::from_slice(body).map_err(|_| JsonRedactError::InvalidJson)?;
-    let normalized_targets: Vec<Vec<u8>> = redact_fields
-        .iter()
-        .map(|f| normalize_field_key_bytes(f))
-        .collect();
-    let _ = redact_value(&mut val, redact_fields, &normalized_targets);
-    // Always re-serialize parsed JSON on redaction-required hosts so shadowed
-    // duplicate keys at any nesting level (`{"data":{"auth_token":"REAL"},"data":null}`)
-    // are guaranteed stripped from the emitted wire bytes.
-    let bytes = serde_json::to_vec(&val).map_err(|_| JsonRedactError::SerializeFailed)?;
-    Ok(Some(bytes))
+    CompiledJsonRedactor::new(redact_fields).redact(body)
 }
 
 fn normalize_field_key_bytes(name: &str) -> Vec<u8> {
@@ -599,17 +625,14 @@ fn key_matches_normalized(key: &str, normalized_target: &[u8]) -> bool {
     }
 }
 
-fn redact_value(val: &mut Value, redact_fields: &[String], normalized_targets: &[Vec<u8>]) -> bool {
+fn redact_value(val: &mut Value, normalized_targets: &[Vec<u8>]) -> bool {
     match val {
         Value::Object(map) => {
             let mut changed = false;
             for (k, v) in map.iter_mut() {
-                let matches_field = redact_fields
+                let matches_field = normalized_targets
                     .iter()
-                    .any(|target| target == k || target.eq_ignore_ascii_case(k))
-                    || normalized_targets
-                        .iter()
-                        .any(|t| key_matches_normalized(k, t));
+                    .any(|t| key_matches_normalized(k, t));
                 if matches_field {
                     if !matches!(v, Value::Null) {
                         *v = Value::String(REDACTED_STR.to_owned());
@@ -618,7 +641,7 @@ fn redact_value(val: &mut Value, redact_fields: &[String], normalized_targets: &
                     // so shadowed duplicate keys (`{"auth_token":"REAL","auth_token":null}`)
                     // are stripped from the wire bytes.
                     changed = true;
-                } else if redact_value(v, redact_fields, normalized_targets) {
+                } else if redact_value(v, normalized_targets) {
                     changed = true;
                 }
             }
@@ -627,7 +650,7 @@ fn redact_value(val: &mut Value, redact_fields: &[String], normalized_targets: &
         Value::Array(items) => {
             let mut changed = false;
             for item in items.iter_mut() {
-                if redact_value(item, redact_fields, normalized_targets) {
+                if redact_value(item, normalized_targets) {
                     changed = true;
                 }
             }

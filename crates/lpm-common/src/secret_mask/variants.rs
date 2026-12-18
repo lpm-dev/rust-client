@@ -236,14 +236,19 @@ fn b64_encode(data: &[u8], url: bool, pad: bool) -> Zeroizing<Vec<u8>> {
     out
 }
 
-fn b64_decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+const B64_DECODE_TABLE: [u8; 256] = {
     let mut table = [255u8; 256];
-    for (i, &c) in B64_STD.iter().enumerate() {
-        table[c as usize] = i as u8;
+    let mut i = 0;
+    while i < 64 {
+        table[B64_STD[i] as usize] = i as u8;
+        i += 1;
     }
     table[b'-' as usize] = 62;
     table[b'_' as usize] = 63;
+    table
+};
 
+fn b64_decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::with_capacity(input.len() * 3 / 4));
     let mut acc = 0u32;
     let mut bits = 0u32;
@@ -251,7 +256,7 @@ fn b64_decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         if matches!(byte, b'=' | b'\n' | b'\r') {
             continue;
         }
-        let val = table[byte as usize];
+        let val = B64_DECODE_TABLE[byte as usize];
         if val == 255 {
             return None;
         }
@@ -293,49 +298,81 @@ fn push_hex_escape(out: &mut Vec<u8>, byte: u8, lowercase: bool) {
     out.push(hex[(byte & 0x0f) as usize]);
 }
 
-fn url_component_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
+#[inline]
+fn is_url_component_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte)
+}
+
+#[inline]
+fn is_url_rfc3986_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+}
+
+#[inline]
+fn is_url_python_quote_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte)
+}
+
+#[inline]
+fn is_url_form_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"*-._".contains(&byte)
+}
+
+fn url_component_encode_if_changed(value: &[u8], lowercase: bool) -> Option<Zeroizing<Vec<u8>>> {
+    if value.iter().all(|&b| is_url_component_safe(b)) {
+        return None;
+    }
     let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
     for &byte in value {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+        if is_url_component_safe(byte) {
             out.push(byte);
         } else {
             push_hex_escape(&mut out, byte, lowercase);
         }
     }
-    out
+    Some(out)
 }
 
 /// Strict RFC 3986 percent-encoding (Python `urllib.parse.quote(safe='')`,
 /// PHP `rawurlencode`).
-fn url_rfc3986_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
+fn url_rfc3986_encode_if_changed(value: &[u8], lowercase: bool) -> Option<Zeroizing<Vec<u8>>> {
+    if value.iter().all(|&b| is_url_rfc3986_safe(b)) {
+        return None;
+    }
     let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
     for &byte in value {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+        if is_url_rfc3986_safe(byte) {
             out.push(byte);
         } else {
             push_hex_escape(&mut out, byte, lowercase);
         }
     }
-    out
+    Some(out)
 }
 
 /// Python `urllib.parse.quote(s)` default encoding (keeps `/` unescaped).
-fn url_python_quote_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
+fn url_python_quote_encode_if_changed(value: &[u8], lowercase: bool) -> Option<Zeroizing<Vec<u8>>> {
+    if value.iter().all(|&b| is_url_python_quote_safe(b)) {
+        return None;
+    }
     let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
     for &byte in value {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+        if is_url_python_quote_safe(byte) {
             out.push(byte);
         } else {
             push_hex_escape(&mut out, byte, lowercase);
         }
     }
-    out
+    Some(out)
 }
 
-fn url_form_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
+fn url_form_encode_if_changed(value: &[u8], lowercase: bool) -> Option<Zeroizing<Vec<u8>>> {
+    if value.iter().all(|&b| is_url_form_safe(b)) {
+        return None;
+    }
     let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(3)));
     for &byte in value {
-        if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) {
+        if is_url_form_safe(byte) {
             out.push(byte);
         } else if byte == b' ' {
             out.push(b'+');
@@ -343,7 +380,7 @@ fn url_form_encode(value: &[u8], lowercase: bool) -> Zeroizing<Vec<u8>> {
             push_hex_escape(&mut out, byte, lowercase);
         }
     }
-    out
+    Some(out)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -373,16 +410,41 @@ fn percent_decode(value: &[u8]) -> Zeroizing<Vec<u8>> {
     out
 }
 
-fn json_escape(
-    value: &[u8],
+#[inline]
+fn push_u_escape(out: &mut Vec<u8>, unit: u16, uppercase_hex: bool) {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase_hex { HEX_UPPER } else { HEX_LOWER };
+    out.extend_from_slice(&[
+        b'\\',
+        b'u',
+        hex[((unit >> 12) & 0xf) as usize],
+        hex[((unit >> 8) & 0xf) as usize],
+        hex[((unit >> 4) & 0xf) as usize],
+        hex[(unit & 0xf) as usize],
+    ]);
+}
+
+fn json_escape_if_changed(
+    text: &str,
     escape_slash: bool,
     escape_non_ascii: bool,
     escape_html: bool,
     escape_dotnet_extra: bool,
     uppercase_hex: bool,
 ) -> Option<Zeroizing<Vec<u8>>> {
-    let text = std::str::from_utf8(value).ok()?;
-    let mut out = Zeroizing::new(Vec::with_capacity(value.len() + 8));
+    let needs_escape = text.chars().any(|ch| {
+        matches!(ch, '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}')
+            || (ch as u32) < 0x20
+            || (escape_slash && ch == '/')
+            || (escape_html && matches!(ch, '&' | '<' | '>' | '\u{2028}' | '\u{2029}'))
+            || (escape_dotnet_extra && matches!(ch, '+' | '\''))
+            || (escape_non_ascii && (ch as u32) > 0x7e)
+    });
+    if !needs_escape {
+        return None;
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(text.len() + 8));
     for ch in text.chars() {
         match ch {
             '"' => out.extend_from_slice(b"\\\""),
@@ -413,20 +475,12 @@ fn json_escape(
             '\u{2028}' if escape_html => out.extend_from_slice(b"\\u2028"),
             '\u{2029}' if escape_html => out.extend_from_slice(b"\\u2029"),
             c if (c as u32) < 0x20 => {
-                if uppercase_hex {
-                    out.extend_from_slice(format!("\\u{:04X}", c as u32).as_bytes());
-                } else {
-                    out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
-                }
+                push_u_escape(&mut out, c as u16, uppercase_hex);
             }
             c if escape_non_ascii && (c as u32) > 0x7e => {
                 let mut utf16 = [0u16; 2];
                 for unit in c.encode_utf16(&mut utf16) {
-                    if uppercase_hex {
-                        out.extend_from_slice(format!("\\u{unit:04X}").as_bytes());
-                    } else {
-                        out.extend_from_slice(format!("\\u{unit:04x}").as_bytes());
-                    }
+                    push_u_escape(&mut out, *unit, uppercase_hex);
                 }
             }
             c => {
@@ -1093,55 +1147,63 @@ impl BuilderCtx<'_> {
         word_boundary: bool,
         include_non_ascii: bool,
     ) {
-        let Some(std_json) = json_escape(value, false, false, false, false, false) else {
+        let Ok(text) = std::str::from_utf8(value) else {
             return;
         };
-        self.push_direct(key, word_boundary, std_json, None);
-        if let Some(v) = json_escape(value, true, false, false, false, false) {
+        if let Some(std_json) = json_escape_if_changed(text, false, false, false, false, false) {
+            self.push_direct(key, word_boundary, std_json, None);
+        }
+        if let Some(v) = json_escape_if_changed(text, true, false, false, false, false) {
             self.push_direct(key, word_boundary, v, None);
         }
         if include_non_ascii {
-            if let Some(v) = json_escape(value, false, true, false, false, false) {
+            if let Some(v) = json_escape_if_changed(text, false, true, false, false, false) {
                 self.push_direct(key, word_boundary, v, None);
             }
-            if let Some(v) = json_escape(value, true, true, false, false, false) {
+            if let Some(v) = json_escape_if_changed(text, true, true, false, false, false) {
                 self.push_direct(key, word_boundary, v, None);
             }
-            if let Some(v) = json_escape(value, false, true, false, false, true) {
+            if let Some(v) = json_escape_if_changed(text, false, true, false, false, true) {
                 self.push_direct(key, word_boundary, v, None);
             }
-            if let Some(v) = json_escape(value, false, true, true, true, true) {
+            if let Some(v) = json_escape_if_changed(text, false, true, true, true, true) {
                 self.push_direct(key, word_boundary, v, None);
             }
         }
-        if let Some(v) = json_escape(value, false, false, true, false, false) {
+        if let Some(v) = json_escape_if_changed(text, false, false, true, false, false) {
             self.push_direct(key, word_boundary, v, None);
         }
-        if let Some(v) = json_escape(value, false, false, true, true, true) {
+        if let Some(v) = json_escape_if_changed(text, false, false, true, true, true) {
             self.push_direct(key, word_boundary, v, None);
         }
     }
 
     fn push_full_variants(&mut self, key: u32, value: &[u8], word_boundary: bool) {
         self.push_direct(key, word_boundary, Zeroizing::new(value.to_vec()), None);
-        self.push_direct(key, word_boundary, url_component_encode(value, false), None);
-        self.push_direct(key, word_boundary, url_component_encode(value, true), None);
-        self.push_direct(key, word_boundary, url_rfc3986_encode(value, false), None);
-        self.push_direct(key, word_boundary, url_rfc3986_encode(value, true), None);
-        self.push_direct(
-            key,
-            word_boundary,
-            url_python_quote_encode(value, false),
-            None,
-        );
-        self.push_direct(
-            key,
-            word_boundary,
-            url_python_quote_encode(value, true),
-            None,
-        );
-        self.push_direct(key, word_boundary, url_form_encode(value, false), None);
-        self.push_direct(key, word_boundary, url_form_encode(value, true), None);
+        if let Some(v) = url_component_encode_if_changed(value, false) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if let Some(v) = url_component_encode_if_changed(value, true) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if let Some(v) = url_rfc3986_encode_if_changed(value, false) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if let Some(v) = url_rfc3986_encode_if_changed(value, true) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if let Some(v) = url_python_quote_encode_if_changed(value, false) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if let Some(v) = url_python_quote_encode_if_changed(value, true) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if let Some(v) = url_form_encode_if_changed(value, false) {
+            self.push_direct(key, word_boundary, v, None);
+        }
+        if let Some(v) = url_form_encode_if_changed(value, true) {
+            self.push_direct(key, word_boundary, v, None);
+        }
         self.push_json_variants(key, value, word_boundary, true);
         if value.len() >= MIN_BASE64_VALUE_BYTES {
             for url in [false, true] {
@@ -1347,8 +1409,12 @@ impl BuilderCtx<'_> {
             } else {
                 self.push_exact_and_json(key, effective, false);
                 if effective.len() <= MAX_LONG_VARIANT_BYTES {
-                    self.push_direct(key, false, url_component_encode(effective, false), None);
-                    self.push_direct(key, false, url_rfc3986_encode(effective, false), None);
+                    if let Some(v) = url_component_encode_if_changed(effective, false) {
+                        self.push_direct(key, false, v, None);
+                    }
+                    if let Some(v) = url_rfc3986_encode_if_changed(effective, false) {
+                        self.push_direct(key, false, v, None);
+                    }
                     for url in [false, true] {
                         for align in 0..3 {
                             let (core, _, _, _) = b64_core(effective, align, url);

@@ -441,6 +441,22 @@ impl SessionCa {
         Ok(certified)
     }
 
+    /// Returns an already-cached `rustls::ServerConfig` for `(connect_host, allow_h2)`
+    /// without minting a leaf certificate on the caller's thread.
+    pub fn cached_server_config_for_host(
+        &self,
+        connect_host: &str,
+        allow_h2: bool,
+    ) -> Result<Option<Arc<ServerConfig>>, CaError> {
+        let expected_host = canonicalize_dns_host(connect_host)?;
+        let cache_key = (expected_host, allow_h2);
+        Ok(self
+            .server_config_cache
+            .read()
+            .get(&cache_key)
+            .map(Arc::clone))
+    }
+
     /// Builds or returns a cached `rustls::ServerConfig` that serves `[leaf, intermediate]`
     /// ONLY when the TLS client's SNI matches `connect_host` exactly (case-insensitive,
     /// trailing dot stripped). Missing or mismatched SNI aborts the TLS handshake.

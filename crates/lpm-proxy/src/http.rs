@@ -497,31 +497,41 @@ pub(crate) async fn proxy_http_request_inner(
         upstream.authority(),
         upstream.upstream_path(path)
     );
-    let mut builder = axum::http::Request::builder()
-        .method(method)
-        .uri(upstream_url);
-
     let req_nominated = ConnectionNominated::from_headers(&parts.headers);
+    let mut forward_headers = axum::http::HeaderMap::with_capacity(parts.headers.len() + 5);
     for (name, value) in &parts.headers {
         if name != header::COOKIE
             && is_forwardable_request_header(name.as_str())
             && !req_nominated.contains(name)
         {
-            builder = builder.header(name.clone(), value.clone());
+            forward_headers.append(name.clone(), value.clone());
         }
     }
     if let Some(cookie) = joined_cookie_header(&parts.headers) {
-        builder = builder.header(header::COOKIE, cookie);
+        forward_headers.append(header::COOKIE, cookie);
     }
-    builder = builder
-        .header(header::HOST, upstream.authority())
-        .header("x-forwarded-for", forwarded_for)
-        .header("x-forwarded-host", host_header)
-        .header("x-forwarded-proto", state.forwarded_proto);
-
-    let upstream_request = builder.body(body).map_err(|_| {
+    let host_val = axum::http::HeaderValue::try_from(upstream.authority()).map_err(|_| {
         (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
     })?;
+    let forwarded_host_val = axum::http::HeaderValue::try_from(host_header).map_err(|_| {
+        (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
+    })?;
+    forward_headers.append(header::HOST, host_val);
+    forward_headers.append("x-forwarded-for", forwarded_for);
+    forward_headers.append("x-forwarded-host", forwarded_host_val);
+    forward_headers.append(
+        "x-forwarded-proto",
+        axum::http::HeaderValue::from_static(state.forwarded_proto),
+    );
+
+    let mut upstream_request = axum::http::Request::builder()
+        .method(method)
+        .uri(upstream_url)
+        .body(body)
+        .map_err(|_| {
+            (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
+        })?;
+    *upstream_request.headers_mut() = forward_headers;
     let upstream = match tokio::time::timeout(
         state.upstream_header_timeout,
         state.client.request(upstream_request),
@@ -550,8 +560,8 @@ pub(crate) async fn proxy_http_request_inner(
     // 304 response has none, so its declared length is the resource's and
     // only the upstream header can carry it.
     let keep_declared_length = is_head || upstream_parts.status == StatusCode::NOT_MODIFIED;
-    let mut response_builder = axum::http::Response::builder().status(upstream_parts.status);
     let resp_nominated = ConnectionNominated::from_headers(&upstream_parts.headers);
+    let mut response_headers = axum::http::HeaderMap::with_capacity(upstream_parts.headers.len());
     for (name, value) in &upstream_parts.headers {
         let forwardable = if name == header::CONTENT_LENGTH {
             keep_declared_length
@@ -559,12 +569,15 @@ pub(crate) async fn proxy_http_request_inner(
             is_forwardable_http_header(name.as_str()) && !resp_nominated.contains(name)
         };
         if forwardable {
-            response_builder = response_builder.header(name.clone(), value.clone());
+            response_headers.append(name.clone(), value.clone());
         }
     }
-    response_builder
+    let mut response = axum::http::Response::builder()
+        .status(upstream_parts.status)
         .body(Body::new(upstream_body))
-        .map_err(|_| (StatusCode::BAD_GATEWAY, "failed to build proxy response").into_response())
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "failed to build proxy response").into_response())?;
+    *response.headers_mut() = response_headers;
+    Ok(response)
 }
 
 async fn proxy_upgrade_request(
@@ -771,46 +784,46 @@ fn joined_cookie_header(headers: &axum::http::HeaderMap) -> Option<axum::http::H
     axum::http::HeaderValue::from_bytes(&joined).ok()
 }
 
+#[inline]
 fn is_forwardable_http_header(name: &str) -> bool {
-    ![
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "host",
-        "content-length",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-    ]
-    .iter()
-    .any(|blocked| name.eq_ignore_ascii_case(blocked))
+    !matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+            | "content-length"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
+    )
 }
 
 /// A client request header the dev server receives: not hop-by-hop, and not
 /// one through which a client could claim who it is or how it connected.
+#[inline]
 fn is_forwardable_request_header(name: &str) -> bool {
     is_forwardable_http_header(name) && !is_forwarding_identity_header(name)
 }
 
+#[inline]
 fn is_forwardable_upgrade_request_header(name: &str) -> bool {
-    ![
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "host",
-        "content-length",
-    ]
-    .iter()
-    .any(|blocked| name.eq_ignore_ascii_case(blocked))
-        && !is_forwarding_identity_header(name)
+    !matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "host"
+            | "content-length"
+    ) && !is_forwarding_identity_header(name)
 }
 
 /// A header through which a proxy tells the server who the client is or how
@@ -821,49 +834,68 @@ fn is_forwardable_upgrade_request_header(name: &str) -> bool {
 /// variables, such as `HTTP_X_FORWARDED_FOR`, read `x_forwarded_for` and
 /// `x.forwarded.for` as the same header.
 pub(crate) fn is_forwarding_identity_header(name: &str) -> bool {
+    let Some(&first) = name.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(
+        first.to_ascii_lowercase(),
+        b'c' | b'd' | b'f' | b'p' | b't' | b'w' | b'x'
+    ) {
+        return false;
+    }
+    if name.len() < 6 {
+        return false;
+    }
     const PREFIX: &str = "x-forwarded-";
-    name.get(..PREFIX.len())
+    if name
+        .get(..PREFIX.len())
         .is_some_and(|prefix| same_header_name(prefix, PREFIX))
-        || [
-            "forwarded",
-            "forwarded-for",
-            "x-forwarded",
-            "x-real-ip",
-            "x-client-ip",
-            "client-ip",
-            "true-client-ip",
-            "cf-connecting-ip",
-            "cf-connecting-ipv6",
-            "cf-pseudo-ipv4",
-            "fastly-client-ip",
-            "fly-client-ip",
-            "do-connecting-ip",
-            "x-cluster-client-ip",
-            "x-appengine-user-ip",
-            "x-azure-clientip",
-            "x-azure-socketip",
-            "x-envoy-external-address",
-            "x-vercel-forwarded-for",
-            "x-nf-client-connection-ip",
-            "x-originating-ip",
-            "x-original-forwarded-for",
-            "x-remote-ip",
-            "x-remote-addr",
-            "x-original-host",
-            "x-host",
-            "front-end-https",
-            "x-url-scheme",
-            "x-scheme",
-            "x-https",
-            "x-arr-ssl",
-            "x-original-for",
-            "x-original-proto",
-            "proxy-client-ip",
-            "wl-proxy-client-ip",
-            "x-proxyuser-ip",
-        ]
-        .iter()
-        .any(|identity| same_header_name(name, identity))
+    {
+        return true;
+    }
+    if name.len() > 26 {
+        return false;
+    }
+    [
+        "forwarded",
+        "forwarded-for",
+        "x-forwarded",
+        "x-real-ip",
+        "x-client-ip",
+        "client-ip",
+        "true-client-ip",
+        "cf-connecting-ip",
+        "cf-connecting-ipv6",
+        "cf-pseudo-ipv4",
+        "fastly-client-ip",
+        "fly-client-ip",
+        "do-connecting-ip",
+        "x-cluster-client-ip",
+        "x-appengine-user-ip",
+        "x-azure-clientip",
+        "x-azure-socketip",
+        "x-envoy-external-address",
+        "x-vercel-forwarded-for",
+        "x-nf-client-connection-ip",
+        "x-originating-ip",
+        "x-original-forwarded-for",
+        "x-remote-ip",
+        "x-remote-addr",
+        "x-original-host",
+        "x-host",
+        "front-end-https",
+        "x-url-scheme",
+        "x-scheme",
+        "x-https",
+        "x-arr-ssl",
+        "x-original-for",
+        "x-original-proto",
+        "proxy-client-ip",
+        "wl-proxy-client-ip",
+        "x-proxyuser-ip",
+    ]
+    .iter()
+    .any(|identity| same_header_name(name, identity))
 }
 
 /// Whether two header names match, ignoring ASCII case and treating any
@@ -885,19 +917,19 @@ pub(crate) fn forwarded_for(peer: SocketAddr) -> axum::http::HeaderValue {
         .expect("an IP address is a valid header value")
 }
 
+#[inline]
 fn is_forwardable_upgrade_response_header(name: &str) -> bool {
-    ![
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "content-length",
-    ]
-    .iter()
-    .any(|blocked| name.eq_ignore_ascii_case(blocked))
+    !matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "content-length"
+    )
 }
 
 struct ConnectionNominated<'a> {
