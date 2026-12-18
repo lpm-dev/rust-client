@@ -48,6 +48,49 @@ use zeroize::Zeroizing;
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(unix)]
+type UpgradeHandles = Arc<Mutex<Vec<tokio::task::JoinHandle<Result<(), hyper::Error>>>>>;
+
+#[cfg(unix)]
+fn spawn_ws_upgrade_drain(req: hyper::Request<hyper::body::Incoming>, handles: &UpgradeHandles) {
+    use hyper_util::rt::TokioIo;
+
+    let on_upgrade = hyper::upgrade::on(req);
+    let handle = tokio::spawn(async move {
+        let upgraded = on_upgrade.await?;
+        let mut upgraded = TokioIo::new(upgraded);
+        // Hold the upgraded TLS stream open until the client tears it down so
+        // the mock upstream never closes the socket before Node reads 101.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::copy(&mut upgraded, &mut tokio::io::sink()),
+        )
+        .await;
+        Ok(())
+    });
+    handles.lock().unwrap().push(handle);
+}
+
+#[cfg(unix)]
+async fn assert_ws_upgrades_completed(handles: &UpgradeHandles, expected_count: usize) {
+    let drained: Vec<_> = {
+        let mut guard = handles.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+    assert_eq!(
+        drained.len(),
+        expected_count,
+        "expected {expected_count} WebSocket upgrade handle(s)"
+    );
+    for handle in drained {
+        let upgrade_result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("WebSocket upgrade drain task timed out")
+            .expect("WebSocket upgrade drain task panicked");
+        upgrade_result.expect("mock upstream HTTP/1.1 WebSocket upgrade must complete cleanly");
+    }
+}
+
+#[cfg(unix)]
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -601,10 +644,13 @@ async fn https_broker_end_to_end_node_preload_substitutes_real_secret_ws_connect
     type ObservedRequest = (String, String, Option<String>);
     let observed_requests: Arc<Mutex<Vec<ObservedRequest>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_bg = Arc::clone(&observed_requests);
+    let upgrade_handles: UpgradeHandles = Arc::new(Mutex::new(Vec::new()));
+    let upgrade_handles_bg = Arc::clone(&upgrade_handles);
     let upstream_task = tokio::spawn(async move {
         while let Ok((stream, _)) = upstream_listener.accept().await {
             let acceptor = acceptor.clone();
             let observed = Arc::clone(&observed_bg);
+            let upgrade_handles = Arc::clone(&upgrade_handles_bg);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(stream).await else {
                     return;
@@ -615,6 +661,7 @@ async fn https_broker_end_to_end_node_preload_substitutes_real_secret_ws_connect
                         io,
                         service_fn(move |req| {
                             let observed = Arc::clone(&observed);
+                            let upgrade_handles = Arc::clone(&upgrade_handles);
                             async move {
                                 let path = req.uri().path().to_owned();
                                 let auth = req
@@ -647,6 +694,7 @@ async fn https_broker_end_to_end_node_preload_substitutes_real_secret_ws_connect
                                             tokio_tungstenite::tungstenite::handshake::derive_accept_key(
                                                 key.as_bytes(),
                                             );
+                                        spawn_ws_upgrade_drain(req, &upgrade_handles);
                                         return Ok::<_, std::convert::Infallible>(
                                             Response::builder()
                                                 .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -677,6 +725,7 @@ async fn https_broker_end_to_end_node_preload_substitutes_real_secret_ws_connect
                             }
                         }),
                     )
+                    .with_upgrades()
                     .await;
             });
         }
@@ -941,6 +990,7 @@ function doWsUpgrade(opts) {
     assert!(!BROKER_PRELOAD_SCRIPT.contains("require(\"http\")"));
 
     server.shutdown().await;
+    assert_ws_upgrades_completed(&upgrade_handles, 1).await;
     upstream_task.abort();
     let _ = fs::remove_dir_all(&run_dir);
 }
@@ -1021,9 +1071,12 @@ async fn https_broker_node_preload_verifies_ip_literal_ws_tls_certificate_agains
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream_listener.local_addr().unwrap();
 
+    let upgrade_handles: UpgradeHandles = Arc::new(Mutex::new(Vec::new()));
+    let upgrade_handles_bg = Arc::clone(&upgrade_handles);
     let upstream_task = tokio::spawn(async move {
         while let Ok((stream, _)) = upstream_listener.accept().await {
             let acceptor = acceptor.clone();
+            let upgrade_handles = Arc::clone(&upgrade_handles_bg);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(stream).await else {
                     return;
@@ -1032,27 +1085,32 @@ async fn https_broker_node_preload_verifies_ip_literal_ws_tls_certificate_agains
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(
                         io,
-                        service_fn(|req| async move {
-                            let ws_key = req
-                                .headers()
-                                .get("sec-websocket-key")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("");
-                            let accept =
-                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                                    ws_key.as_bytes(),
-                                );
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::SWITCHING_PROTOCOLS)
-                                    .header("upgrade", "websocket")
-                                    .header("connection", "Upgrade")
-                                    .header("sec-websocket-accept", accept)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap(),
-                            )
+                        service_fn(move |req| {
+                            let upgrade_handles = Arc::clone(&upgrade_handles);
+                            async move {
+                                let ws_key = req
+                                    .headers()
+                                    .get("sec-websocket-key")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("");
+                                let accept =
+                                    tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                        ws_key.as_bytes(),
+                                    );
+                                spawn_ws_upgrade_drain(req, &upgrade_handles);
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                                        .header("upgrade", "websocket")
+                                        .header("connection", "Upgrade")
+                                        .header("sec-websocket-accept", accept)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
                         }),
                     )
+                    .with_upgrades()
                     .await;
             });
         }
@@ -1156,9 +1214,6 @@ function doWs(hostname) {
     .await
     .unwrap();
 
-    proxy_task.abort();
-    upstream_task.abort();
-
     let stderr_str = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
@@ -1184,6 +1239,10 @@ function doWs(hostname) {
         parsed["mismatched"]["code"], "ERR_TLS_CERT_ALTNAME_INVALID",
         "wrong IP must fail certificate SAN check: {parsed}"
     );
+
+    assert_ws_upgrades_completed(&upgrade_handles, 1).await;
+    proxy_task.abort();
+    upstream_task.abort();
 }
 
 #[cfg(unix)]
