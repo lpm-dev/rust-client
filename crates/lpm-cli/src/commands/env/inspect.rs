@@ -131,6 +131,7 @@ fn inspect_json(result: &InspectKeyResult, opened: bool) -> serde_json::Value {
     let broker_suggestion = result.broker_suggestion.as_ref().map(|s| {
         serde_json::json!({
             "preset_id": s.preset_id,
+            "action": s.action,
             "reason": s.reason,
             "source": s.source,
         })
@@ -362,15 +363,21 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
         }
     }
     if let Some(suggestion) = &result.broker_suggestion {
+        let action = suggestion
+            .action
+            .as_deref()
+            .map(|a| format!(" · action '{a}'"))
+            .unwrap_or_default();
         let reason = suggestion
             .reason
             .as_deref()
             .map(|r| format!(" — {r}"))
             .unwrap_or_default();
         println!(
-            "  {} preset '{}' (from {}){}",
+            "  {} preset '{}'{} (from {}){}",
             "Suggested conversion:".dimmed(),
             suggestion.preset_id,
+            action,
             suggestion.source,
             reason
         );

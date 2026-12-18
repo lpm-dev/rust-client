@@ -167,7 +167,7 @@ where
     deserializer.deserialize_map(UniqueServicesVisitor)
 }
 
-/// Advisory repo hint suggesting a built-in Through LPM preset for a key.
+/// Advisory repo hint suggesting a built-in Through LPM preset and optional task action for a key.
 /// Never accepts hosts, placements, path policies, or custom CAs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -175,6 +175,9 @@ where
 pub struct BrokerSuggestion {
     /// Built-in broker preset identifier (e.g. `"cloudflare"`, `"stripe"`, `"postgresql"`).
     pub preset_id: String,
+    /// Optional built-in task/capability identifier scoped to `preset_id` (e.g. `"read-dns-records"` for `"cloudflare"`, `"connect-read-only"` for `"postgresql"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
     /// Optional short sanitized explanation (at most 240 UTF-8 bytes) shown in Vault before user review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -185,6 +188,17 @@ pub const MAX_BROKER_SUGGESTION_REASON_BYTES: usize = 240;
 
 pub fn is_known_broker_suggestion_preset(preset_id: &str) -> bool {
     preset_id == "postgresql" || lpm_vault::KNOWN_HTTP_PRESETS.contains(&preset_id)
+}
+
+pub fn is_known_broker_suggestion_action(preset_id: &str, action: &str) -> bool {
+    match preset_id {
+        "cloudflare" => matches!(action, "read-dns-records" | "use-api"),
+        "postgresql" => matches!(action, "connect-read-only" | "connect"),
+        other if other != "prisma-accelerate" && lpm_vault::KNOWN_HTTP_PRESETS.contains(&other) => {
+            action == "use-api"
+        }
+        _ => false,
+    }
 }
 
 fn validate_broker_suggestions(
@@ -207,6 +221,15 @@ fn validate_broker_suggestions(
             return Err(format!(
                 "invalid lpm.json data: brokerSuggestions.{key}.presetId {:?} is not a built-in LPM preset",
                 suggestion.preset_id
+            )
+            .into());
+        }
+        if let Some(action) = &suggestion.action
+            && !is_known_broker_suggestion_action(&suggestion.preset_id, action)
+        {
+            return Err(format!(
+                "invalid lpm.json data: brokerSuggestions.{key}.action {:?} is not a built-in action for preset {:?}",
+                action, suggestion.preset_id
             )
             .into());
         }

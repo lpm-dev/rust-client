@@ -159,6 +159,8 @@ pub struct BrokeredMirrorSummary {
 pub struct BrokerSuggestionSummary {
     pub preset_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub source: String,
 }
@@ -887,6 +889,7 @@ pub fn inspect_project_env_key(
             })
             .map(|s| BrokerSuggestionSummary {
                 preset_id: s.preset_id.clone(),
+                action: s.action.clone(),
                 reason: s
                     .reason
                     .as_deref()
