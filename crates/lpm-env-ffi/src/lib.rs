@@ -668,16 +668,20 @@ struct PreviewWriteEditInput {
     value: Option<String>,
 }
 
+impl Drop for PreviewWriteEditInput {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(value) = self.value.as_mut() {
+            value.zeroize();
+        }
+    }
+}
+
 impl Drop for PreviewWriteInput {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         for env_map in self.environments.values_mut() {
             for value in env_map.values_mut() {
-                value.zeroize();
-            }
-        }
-        for edit in &mut self.edits {
-            if let Some(value) = edit.value.as_mut() {
                 value.zeroize();
             }
         }
@@ -739,7 +743,7 @@ pub unsafe extern "C" fn lpm_env_preview_write(
         let Ok(schema) = serde_json::from_slice::<lpm_env::EnvSchema>(schema) else {
             return flat_definition_failure(schema);
         };
-        let Ok(frame::Object(input)) =
+        let Ok(frame::Object(mut input)) =
             serde_json::from_slice::<frame::Object<PreviewWriteInput>>(input)
         else {
             return failure(2, "env.invalid_input");
@@ -826,9 +830,13 @@ pub unsafe extern "C" fn lpm_env_preview_write(
             return failure(1, lpm_env_source::declaration_code(&error.kind));
         }
         let brokered_set: std::collections::BTreeSet<String> =
-            input.brokered_keys.iter().cloned().collect();
+            std::mem::take(&mut input.brokered_keys)
+                .into_iter()
+                .collect();
         let default_brokered_set: std::collections::BTreeSet<String> =
-            input.default_brokered_keys.iter().cloned().collect();
+            std::mem::take(&mut input.default_brokered_keys)
+                .into_iter()
+                .collect();
         let opts = lpm_env::WritePreviewOptions {
             overrides: None,
             brokered_keys: Some(&brokered_set),

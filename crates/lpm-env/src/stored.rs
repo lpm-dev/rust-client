@@ -559,6 +559,7 @@ fn preview_stored_write_env_with_case_policy(
         default_brokered_keys,
         context,
         case_insensitive,
+        true,
     )?;
     let reads_default_before = before.reads_default_environment;
     let before_signatures: BTreeSet<(String, String)> = before
@@ -597,6 +598,7 @@ fn preview_stored_write_env_with_case_policy(
         default_brokered_keys,
         context,
         case_insensitive,
+        true,
     )?;
 
     let fallback_dropped_keys = if reads_default_before && !after.reads_default_environment {
@@ -668,9 +670,17 @@ fn classify_preview_problem(
     if error.key == "envSchema" && matches!(error.kind, ValidationErrorKind::InvalidRule { .. }) {
         return true;
     }
-    if let ValidationErrorKind::GroupViolation { group, .. } = &error.kind {
-        let membership_changed = before_groups.get(group) != after_groups.get(group);
-        return (newly_introduced || membership_changed)
+    if let ValidationErrorKind::GroupViolation { group, mode } = &error.kind {
+        let before_set = before_groups.get(group);
+        let after_set = after_groups.get(group);
+        let membership_changed = before_set != after_set;
+        let regressed = membership_changed
+            && group_edit_regressed(
+                *mode,
+                before_set.map_or(0, BTreeSet::len),
+                after_set.map_or(0, BTreeSet::len),
+            );
+        return (newly_introduced || regressed)
             && (is_touched(&error.key)
                 || schema
                     .groups
@@ -803,6 +813,7 @@ pub fn preview_override_write_env(
         default_brokered_keys,
         context,
         case_insensitive,
+        true,
     )?;
     let reads_default_before = before.reads_default_environment;
     let before_signatures: BTreeSet<(String, String)> =
@@ -819,6 +830,7 @@ pub fn preview_override_write_env(
         default_brokered_keys,
         context,
         case_insensitive,
+        true,
     )?;
     for value in after.defaults.values_mut() {
         value.zeroize();
@@ -931,8 +943,23 @@ fn check_stored_env_slice(
         default_brokered,
         context,
         case_insensitive,
+        false,
     )
     .map(|(check, _)| check)
+}
+
+fn group_edit_regressed(
+    mode: crate::VarGroupMode,
+    before_present: usize,
+    after_present: usize,
+) -> bool {
+    match mode {
+        crate::VarGroupMode::ExactlyOne => {
+            !(before_present > 1 && after_present < before_present && after_present >= 1)
+        }
+        crate::VarGroupMode::AllOrNone => after_present == before_present,
+        crate::VarGroupMode::AtLeastOne => true,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -946,6 +973,7 @@ fn check_stored_env_slice_with_groups(
     default_brokered: &BTreeSet<String>,
     context: EvalContext<'_>,
     case_insensitive: bool,
+    collect_groups: bool,
 ) -> Result<(StoredValuesCheck, BTreeMap<String, BTreeSet<String>>), CasingConflict> {
     let has_own = own.is_some_and(|values| !values.is_empty()) || !env_brokered.is_empty();
     let reads_default = reads_default_environment(environment, has_own);
@@ -1062,18 +1090,20 @@ fn check_stored_env_slice_with_groups(
         }
     }
     let mut group_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (group_name, group) in &schema.groups {
-        let mut present = BTreeSet::new();
-        for member in &group.vars {
-            let has_value = values.get(member).is_some_and(|v| !v.is_empty());
-            let has_brokered = active_brokered.contains(member)
-                || (case_insensitive
-                    && active_brokered_folded.contains(&crate::EnvName::new(member)));
-            if has_value || has_brokered {
-                present.insert(member.clone());
+    if collect_groups {
+        for (group_name, group) in &schema.groups {
+            let mut present = BTreeSet::new();
+            for member in &group.vars {
+                let has_value = values.get(member).is_some_and(|v| !v.is_empty());
+                let has_brokered = active_brokered.contains(member)
+                    || (case_insensitive
+                        && active_brokered_folded.contains(&crate::EnvName::new(member)));
+                if has_value || has_brokered {
+                    present.insert(member.clone());
+                }
             }
+            group_members.insert(group_name.clone(), present);
         }
-        group_members.insert(group_name.clone(), present);
     }
     let applied_overrides = origins.names().into_iter().map(str::to_owned).collect();
     Ok((
@@ -2044,5 +2074,68 @@ mod tests {
         .unwrap();
         assert!(both.is_blocked());
         assert_eq!(both.blocking.len(), 2);
+    }
+
+    #[test]
+    fn moving_broken_group_closer_to_valid_is_allowed_while_worsening_blocks() {
+        let all_or_none_schema: crate::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": { "A": {}, "B": {}, "C": {} },
+                "groups": { "triple": {"mode": "allOrNone", "vars": ["A", "B", "C"]} }
+            }"#,
+        )
+        .unwrap();
+        let all_or_none_validator = EnvValidator::new(&all_or_none_schema);
+        let one_stored = environments(&[("default", &[("A", "1")])]);
+        let filling = preview_stored_write(
+            &all_or_none_validator,
+            "default",
+            &one_stored,
+            &[("B", WriteEdit::Set("2"))],
+            &WritePreviewOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !filling.is_blocked(),
+            "filling a partial allOrNone group one key at a time must not block: {:?}",
+            filling.blocking
+        );
+
+        let exactly_one_schema: crate::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": { "A": {}, "B": {}, "C": {} },
+                "groups": { "auth": {"mode": "exactlyOne", "vars": ["A", "B", "C"]} }
+            }"#,
+        )
+        .unwrap();
+        let exactly_one_validator = EnvValidator::new(&exactly_one_schema);
+        let three_stored = environments(&[("default", &[("A", "1"), ("B", "2"), ("C", "3")])]);
+        let trimming = preview_stored_write(
+            &exactly_one_validator,
+            "default",
+            &three_stored,
+            &[("C", WriteEdit::Remove)],
+            &WritePreviewOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !trimming.is_blocked(),
+            "trimming an over-full exactlyOne group toward valid must not block: {:?}",
+            trimming.blocking
+        );
+
+        let two_stored = environments(&[("default", &[("A", "1"), ("B", "2")])]);
+        let worsening = preview_stored_write(
+            &exactly_one_validator,
+            "default",
+            &two_stored,
+            &[("C", WriteEdit::Set("3"))],
+            &WritePreviewOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            worsening.is_blocked(),
+            "adding another member to an already over-full exactlyOne group must block"
+        );
     }
 }

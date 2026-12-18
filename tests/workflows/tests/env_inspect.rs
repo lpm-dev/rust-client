@@ -827,4 +827,103 @@ fn env_inspect_masks_unprotected_secrets_sanitizes_control_bytes_and_matches_sta
     );
     assert_eq!(key_json["visibility"], "hidden");
     assert_ne!(key_json["value"], key_canary);
+
+    // 5. Recognizable secret value under an undeclared client prefix (VITE_*) must still be hidden
+    //    in both human and JSON output.
+    let vite_secret = "sk_live_VITE_CLIENT_LEAK_CANARY_42";
+    let set_vite = lpm(&project)
+        .args(["env", "set", &format!("VITE_EXAMPLE={vite_secret}")])
+        .output()
+        .expect("set VITE_EXAMPLE");
+    assert!(set_vite.status.success());
+
+    let vite_json = parse_json(
+        &lpm(&project)
+            .env_remove("VITE_EXAMPLE")
+            .args(["env", "inspect", "VITE_EXAMPLE", "--json"])
+            .output()
+            .expect("inspect VITE_EXAMPLE json"),
+        "inspect VITE_EXAMPLE json",
+    );
+    assert_eq!(vite_json["visibility"], "hidden");
+    assert_ne!(vite_json["value"], vite_secret);
+
+    let vite_human = lpm(&project)
+        .env_remove("VITE_EXAMPLE")
+        .args(["env", "inspect", "VITE_EXAMPLE"])
+        .output()
+        .expect("inspect VITE_EXAMPLE human");
+    assert!(vite_human.status.success());
+    let vite_human_text = String::from_utf8_lossy(&vite_human.stdout);
+    assert!(
+        !vite_human_text.contains(vite_secret),
+        "human inspect must not print recognizable secret under client prefix: {vite_human_text}"
+    );
+
+    // 6. Vault keys filtered out by `vaultEnv: []` are stripped from the child before spawn, so
+    //    parent shell copies of those keys must not trigger `requiredWhen` or suppress schema defaults.
+    let set_filtered = lpm(&project)
+        .args(["env", "set", "FLAG=on", "DEFAULTED_FILTERED=from-vault"])
+        .output()
+        .expect("set filtered keys");
+    assert!(set_filtered.status.success());
+    let vault_id = lpm_vault::vault_id::read_vault_id(project.path()).expect("vault id");
+
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{
+            "vault": "{vault_id}",
+            "tasks": {{
+                "filtered": {{
+                    "command": "echo ok",
+                    "vaultEnv": []
+                }}
+            }},
+            "envSchema": {{
+                "vars": {{
+                    "FLAG": {{}},
+                    "GATED_BY_FLAG": {{ "requiredWhen": {{ "variable": "FLAG", "equals": "on" }} }},
+                    "DEFAULTED_FILTERED": {{ "default": "from-schema" }}
+                }}
+            }}
+        }}"#
+        ),
+    );
+    let gated_json = parse_json(
+        &lpm(&project)
+            .env("FLAG", "on")
+            .env_remove("GATED_BY_FLAG")
+            .args([
+                "env",
+                "inspect",
+                "GATED_BY_FLAG",
+                "--script=filtered",
+                "--json",
+            ])
+            .output()
+            .expect("inspect filtered requiredWhen"),
+        "inspect filtered requiredWhen",
+    );
+    assert_eq!(
+        gated_json["schema"]["required"], false,
+        "filtered parent shell FLAG=on must not trigger requiredWhen"
+    );
+
+    let defaulted_json = parse_json(
+        &lpm(&project)
+            .env("DEFAULTED_FILTERED", "from-shell")
+            .args([
+                "env",
+                "inspect",
+                "DEFAULTED_FILTERED",
+                "--script=filtered",
+                "--json",
+            ])
+            .output()
+            .expect("inspect filtered default"),
+        "inspect filtered default",
+    );
+    assert_eq!(defaulted_json["winning_source"], "schema_default");
+    assert_eq!(defaulted_json["value"], "from-schema");
 }

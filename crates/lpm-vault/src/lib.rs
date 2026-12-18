@@ -2557,14 +2557,21 @@ fn write_env_validated(
             };
             #[cfg(test)]
             tests::before_vault_id_is_created();
-            let Some(vault_id) = vault_id::create_vault_id(project_dir)? else {
-                if checked.is_some() {
-                    return Err(
-                        "this directory's env project changed while its values were read or asked for; nothing was stored"
-                            .to_owned(),
-                    );
+            let vault_id = match vault_id::create_vault_id_if(project_dir, check.verify_snapshot) {
+                Ok(Some(vault_id)) => vault_id,
+                Ok(None) => {
+                    if checked.is_some() {
+                        return Err(
+                            "this directory's env project changed while its values were read or asked for; nothing was stored"
+                                .to_owned(),
+                        );
+                    }
+                    return Ok(NewVaultAttempt::RaceCreated);
                 }
-                return Ok(NewVaultAttempt::RaceCreated);
+                Err(error) => {
+                    inner_err = Some(error);
+                    return Ok(NewVaultAttempt::ValidationFailed);
+                }
             };
             let folder = links::require_for_write(directory, project_dir, &vault_id)?;
             let mut environments = ZeroizingEnvironments(EnvironmentMap::new());
@@ -3872,6 +3879,14 @@ fn vault_payload_digest_unlocked(
                         "refusing to compare write snapshot against a projected partial environment view; approve all environment classes in LPM Vault",
                     )));
                 }
+                if digest.is_none()
+                    && matches!(
+                        project_protection_marker_state_for_vault_id(vault_id),
+                        ProjectMarkerProtection::Unprotected
+                    )
+                {
+                    return fallback::vault_payload_digest_unlocked(directory, vault_id);
+                }
                 Ok(digest)
             }
             #[cfg(not(target_os = "macos"))]
@@ -4302,14 +4317,21 @@ fn import_parsed_validated(
             };
             #[cfg(test)]
             tests::before_vault_id_is_created();
-            let Some(vault_id) = vault_id::create_vault_id(project_dir)? else {
-                if checked.is_some() {
-                    return Err(
-                        "this directory's env project changed while the values to import were read; nothing was stored"
-                            .to_owned(),
-                    );
+            let vault_id = match vault_id::create_vault_id_if(project_dir, check.verify_snapshot) {
+                Ok(Some(vault_id)) => vault_id,
+                Ok(None) => {
+                    if checked.is_some() {
+                        return Err(
+                            "this directory's env project changed while the values to import were read; nothing was stored"
+                                .to_owned(),
+                        );
+                    }
+                    return Ok(NewVaultAttempt::RaceCreated);
                 }
-                return Ok(NewVaultAttempt::RaceCreated);
+                Err(error) => {
+                    inner_err = Some(error);
+                    return Ok(NewVaultAttempt::ValidationFailed);
+                }
             };
             let folder = links::require_for_write(directory, project_dir, &vault_id)?;
             let mut environments = ZeroizingEnvironments(EnvironmentMap::new());
@@ -7731,6 +7753,113 @@ KEY3=no-quotes"#;
             assert!(
                 matches!(&import_err, ValidatedWriteError::Storage(msg) if links::is_refusal(msg)),
                 "expected link refusal, got {import_err:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn first_write_manifest_change_before_vault_id_aborts_set_and_import_without_creating_vault() {
+        with_forced_file_vault_backend(|| {
+            for is_import in [false, true] {
+                let project = tempfile::tempdir().expect("project");
+                let initial = r#"{"name":"first-write-race","envSchema":{"vars":{"PORT":{}}}}"#;
+                std::fs::write(project.path().join("lpm.json"), initial).expect("write initial");
+
+                let mutated_path = project.path().join("lpm.json");
+                let initial_owned = initial.to_owned();
+                let verify = || {
+                    let current = std::fs::read_to_string(&mutated_path).unwrap_or_default();
+                    if current != initial_owned {
+                        Err("env.source_changed at lpm.json".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                };
+
+                let hook_path = project.path().join("lpm.json");
+                BEFORE_VAULT_ID_IS_CREATED.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        std::fs::write(
+                            &hook_path,
+                            r#"{"name":"first-write-race","envSchema":{"vars":{"PORT":{"format":"port"}}}}"#,
+                        )
+                        .expect("mutate lpm.json");
+                    }));
+                });
+
+                let check = SchemaWriteCheck {
+                    schema: None,
+                    verify_snapshot: Some(&verify),
+                    expected_payload_digest: None,
+                };
+                let result = if is_import {
+                    import_env_content_with_schema(
+                        project.path(),
+                        Some("default"),
+                        "PORT=abc\n",
+                        true,
+                        &check,
+                        &history::Source::new(history::Action::Import),
+                    )
+                    .map(|_| ())
+                } else {
+                    set_env_with_schema(
+                        project.path(),
+                        "default",
+                        &[("PORT", "abc")],
+                        &check,
+                        &history::Source::new(history::Action::Set),
+                    )
+                    .map(|_| ())
+                };
+                let err = result.expect_err("manifest change before vault creation must abort");
+                assert!(
+                    matches!(err, ValidatedWriteError::SourceChanged(_)),
+                    "expected SourceChanged, got {err:?}"
+                );
+                assert!(
+                    vault_id::read_vault_id(project.path()).is_none(),
+                    "aborted first write must not persist a vault id into lpm.json"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn change_checked_refuses_non_default_override_of_inherited_default_brokered_key() {
+        with_forced_file_vault_backend(|| {
+            let project = tempfile::tempdir().expect("project");
+            std::fs::write(
+                project.path().join("lpm.json"),
+                r#"{"name":"ov-checked","vault":"proj-ov-checked"}"#,
+            )
+            .expect("write lpm.json");
+            set_env(project.path(), "default", &[("APP_NAME", "demo")]).expect("seed");
+            let mirror = sample_brokered_mirror("default", "DATABASE_URL");
+            let record = ProtectionRecord::empty("proj-ov-checked");
+            test_protection::plant_protected_project(project.path(), &record, Some(&mirror))
+                .expect("plant protection");
+
+            let checked = overrides::check_before_values(
+                project.path(),
+                "stage",
+                &["DATABASE_URL"],
+            )
+            .expect("preflight without decrypting");
+
+            let err = overrides::change_checked(
+                project.path(),
+                &checked,
+                &[overrides::Edit::Set {
+                    environment: "stage".to_owned(),
+                    key: "DATABASE_URL".to_owned(),
+                    value: zeroize::Zeroizing::new("postgres://raw".to_owned()),
+                }],
+            )
+            .expect_err("change_checked must refuse inherited default brokered key on empty stage");
+            assert!(
+                err.contains("converted key") && err.contains("DATABASE_URL"),
+                "unexpected error: {err}"
             );
         });
     }

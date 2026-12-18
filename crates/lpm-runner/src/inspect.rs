@@ -384,7 +384,7 @@ pub fn inspect_project_env_key(
     let mut override_unset_passthrough = false;
     let mut override_unset_note: Option<String> = None;
 
-    let (winning_source, raw_effective_value): (WinningSource, Option<String>) =
+    let (winning_source, mut raw_effective_value): (WinningSource, Option<String>) =
         if is_denied_env_var(key) {
             (WinningSource::DeniedVar, None)
         } else if let Some((broker_env, _)) = &active_broker {
@@ -445,7 +445,9 @@ pub fn inspect_project_env_key(
             (WinningSource::FilteredByVaultEnv, None)
         } else if post_filter_override_unset {
             winning_env = Some(requested_vault_env.clone());
-            if let Some(val) = process_env_value.clone() {
+            if !stripped_by_vault_env
+                && let Some(val) = process_env_value.clone()
+            {
                 if val.is_empty() && let Some(default_val) = schema_default_value {
                     override_unset_note = Some(
                         "personal override unset dropped project and Vault values; schema default supplies the effective value"
@@ -490,7 +492,9 @@ pub fn inspect_project_env_key(
                     (WinningSource::VaultEnv, Some(val))
                 }
             }
-        } else if let Some(val) = process_env_value.clone() {
+        } else if !stripped_by_vault_env
+            && let Some(val) = process_env_value.clone()
+        {
             if val.is_empty() && let Some(default_val) = schema_default_value {
                 (WinningSource::SchemaDefault, Some(default_val))
             } else {
@@ -712,8 +716,16 @@ pub fn inspect_project_env_key(
                     ),
                     Some(sanitize_terminal_inline(&auth.path_policy_summary).into_owned()),
                     Some(auth.is_admin_class),
-                    sanitize_terminal_inline(&auth.label).into_owned(),
-                    sanitize_terminal_inline(&auth.hidden_form).into_owned(),
+                    if keys_match(&auth.key, key) {
+                        sanitize_terminal_inline(&auth.label).into_owned()
+                    } else {
+                        sanitize_terminal_inline(&entry.label).into_owned()
+                    },
+                    if keys_match(&auth.key, key) {
+                        sanitize_terminal_inline(&auth.hidden_form).into_owned()
+                    } else {
+                        sanitize_terminal_inline(&entry.hidden_form).into_owned()
+                    },
                     auth.generation,
                 )
             } else {
@@ -774,7 +786,7 @@ pub fn inspect_project_env_key(
                     .map(|val| format_hidden_display(key, val));
                 (KeyVisibility::Hidden, masked, None)
             } else {
-                (KeyVisibility::Public, raw_effective_value, None)
+                (KeyVisibility::Public, raw_effective_value.take(), None)
             }
         } else if let Some(raw_val) = raw_effective_value.as_deref()
             && unprotected_value_is_hidden(
@@ -791,8 +803,12 @@ pub fn inspect_project_env_key(
                 None,
             )
         } else {
-            (KeyVisibility::Public, raw_effective_value, None)
+            (KeyVisibility::Public, raw_effective_value.take(), None)
         };
+    if let Some(mut hidden_val) = raw_effective_value {
+        use zeroize::Zeroize as _;
+        hidden_val.zeroize();
+    }
 
     let present = matches!(
         winning_source,
@@ -824,6 +840,10 @@ pub fn inspect_project_env_key(
             .and_then(|r| r.required_when.as_ref())
             .map(lpm_env::RequiredWhen::variable)
             && env_map_get(child.vars(), cond_var).is_none()
+            && !child
+                .stripped_vault_keys()
+                .iter()
+                .any(|s| keys_match(s, cond_var))
             && !crate::shell::inherited_env_is_stripped(cond_var)
             && !lpm_vault::override_marker::names_the_marker(std::ffi::OsStr::new(cond_var))
             && let Ok(inherited_val) = std::env::var(cond_var)
@@ -938,6 +958,9 @@ fn unprotected_value_is_hidden(
     if winning_source == WinningSource::SchemaDefault {
         return false;
     }
+    if value_looks_secret(value) {
+        return true;
+    }
     if schema_rule.is_some_and(|r| r.client)
         || schema.is_some_and(|s| s.has_client_prefix(canonical_key))
         || lpm_env::EnvSchema::has_framework_client_prefix(canonical_key)
@@ -947,7 +970,7 @@ fn unprotected_value_is_hidden(
     let Some(_) = schema_rule else {
         return true;
     };
-    key_name_looks_secret(canonical_key) || value_looks_secret(value)
+    key_name_looks_secret(canonical_key)
 }
 
 fn key_name_looks_secret(key: &str) -> bool {

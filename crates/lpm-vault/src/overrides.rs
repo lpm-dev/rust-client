@@ -336,8 +336,16 @@ pub fn change_checked(
         project_dir,
         "while its values were read or asked for; nothing was stored",
     )?;
+    let no_schema = crate::SchemaWriteCheck {
+        schema: None,
+        verify_snapshot: None,
+        expected_payload_digest: None,
+    };
     reported_change(vault_id, || {
-        in_overrides_lock(|directory| change_unlocked(directory, vault_id, edits, Expect::Nothing))
+        in_overrides_lock(|directory| {
+            change_with_schema_unlocked(directory, vault_id, edits, Expect::Nothing, &no_schema)
+                .map_err(validated_error_message)
+        })
     })
 }
 
@@ -357,9 +365,26 @@ pub fn change(project_dir: &Path, edits: &[Edit]) -> Result<Change, String> {
             None => Err(NO_PROJECT.to_owned()),
         };
     };
+    let no_schema = crate::SchemaWriteCheck {
+        schema: None,
+        verify_snapshot: None,
+        expected_payload_digest: None,
+    };
     reported_change(&vault_id, || {
-        in_overrides_lock(|directory| change_unlocked(directory, &vault_id, edits, Expect::Nothing))
+        in_overrides_lock(|directory| {
+            change_with_schema_unlocked(directory, &vault_id, edits, Expect::Nothing, &no_schema)
+                .map_err(validated_error_message)
+        })
     })
+}
+
+fn validated_error_message(error: crate::ValidatedWriteError) -> String {
+    match error {
+        crate::ValidatedWriteError::Storage(msg)
+        | crate::ValidatedWriteError::SourceChanged(msg)
+        | crate::ValidatedWriteError::PayloadChanged(msg) => msg,
+        crate::ValidatedWriteError::Validation(_) => "schema validation failed".to_owned(),
+    }
 }
 
 /// Purge personal overrides matching any key in `keys`, any non-empty set
@@ -582,29 +607,61 @@ fn validate_override_edits_unlocked(
             ));
 
     if !needs_full_read {
-        let pin = if let Some(expected) = check.expected_payload_digest {
-            let gen_before = crate::storage_transaction::vault_lock_release_generation();
-            let mut actual = crate::vault_payload_digest_unlocked(directory, vault_id)
-                .map_err(crate::ValidatedWriteError::Storage)?;
-            let pin = crate::storage_transaction::enter_vault_lock_pin();
-            if crate::storage_transaction::vault_lock_release_generation() != gen_before {
-                #[cfg(target_os = "macos")]
-                if !crate::force_file_vault_backend() {
-                    crate::keychain::recover_project_transaction_unlocked()
-                        .map_err(crate::ValidatedWriteError::Storage)?;
-                }
-                actual = crate::vault_payload_digest_unlocked(directory, vault_id)
+        let Some(expected) = check.expected_payload_digest else {
+            if let Some(verify) = check.verify_snapshot {
+                verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
+            }
+            return Ok(None);
+        };
+        let gen_before = crate::storage_transaction::vault_lock_release_generation();
+        let mut actual = crate::vault_payload_digest_unlocked(directory, vault_id)
+            .map_err(crate::ValidatedWriteError::Storage)?;
+        let pin = crate::storage_transaction::enter_vault_lock_pin();
+        if crate::storage_transaction::vault_lock_release_generation() != gen_before {
+            #[cfg(target_os = "macos")]
+            if !crate::force_file_vault_backend() {
+                crate::keychain::recover_project_transaction_unlocked()
                     .map_err(crate::ValidatedWriteError::Storage)?;
             }
-            if expected != actual {
-                return Err(crate::ValidatedWriteError::PayloadChanged(
-                    "stored vault values changed before saving; retry the command".to_owned(),
-                ));
+            let now_protected = !matches!(
+                crate::project_protection_marker_state_for_vault_id(vault_id),
+                crate::ProjectMarkerProtection::Unprotected
+            );
+            if has_non_default_sets && now_protected {
+                let stored = crate::read_all_run_environments_unlocked(directory, vault_id)
+                    .map_err(crate::ValidatedWriteError::Storage)?;
+                if stored.values_projected {
+                    return Err(crate::ValidatedWriteError::Storage(
+                        crate::broker::format_env_broker_error(&crate::broker::BrokerError::new(
+                            crate::broker::BrokerErrorCode::ScopeDenied,
+                            "refusing to validate personal overrides against a projected partial view; approve all environment classes in LPM Vault",
+                        )),
+                    ));
+                }
+                if expected != stored.payload_digest {
+                    return Err(crate::ValidatedWriteError::PayloadChanged(
+                        "stored vault values changed before saving; retry the command".to_owned(),
+                    ));
+                }
+                if let Some(verify) = check.verify_snapshot {
+                    verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
+                }
+                crate::check_override_edits_against_effective_brokered(
+                    &stored.brokered,
+                    edits,
+                    stored.values.as_ref(),
+                )
+                .map_err(crate::ValidatedWriteError::Storage)?;
+                return Ok(Some(pin));
             }
-            pin
-        } else {
-            crate::storage_transaction::enter_vault_lock_pin()
-        };
+            actual = crate::vault_payload_digest_unlocked(directory, vault_id)
+                .map_err(crate::ValidatedWriteError::Storage)?;
+        }
+        if expected != actual {
+            return Err(crate::ValidatedWriteError::PayloadChanged(
+                "stored vault values changed before saving; retry the command".to_owned(),
+            ));
+        }
         if let Some(verify) = check.verify_snapshot {
             verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
         }
@@ -625,6 +682,16 @@ fn validate_override_edits_unlocked(
             .map_err(crate::ValidatedWriteError::Storage)?;
     }
 
+    if (check.schema.is_some() || check.expected_payload_digest.is_some()) && stored.values_projected
+    {
+        return Err(crate::ValidatedWriteError::Storage(
+            crate::broker::format_env_broker_error(&crate::broker::BrokerError::new(
+                crate::broker::BrokerErrorCode::ScopeDenied,
+                "refusing to validate personal overrides against a projected partial view; approve all environment classes in LPM Vault",
+            )),
+        ));
+    }
+
     if let Some(expected) = check.expected_payload_digest
         && expected != stored.payload_digest
     {
@@ -639,15 +706,6 @@ fn validate_override_edits_unlocked(
 
     if !has_sets {
         return Ok(Some(pin));
-    }
-
-    if check.schema.is_some() && stored.values_projected {
-        return Err(crate::ValidatedWriteError::Storage(
-            crate::broker::format_env_broker_error(&crate::broker::BrokerError::new(
-                crate::broker::BrokerErrorCode::ScopeDenied,
-                "refusing to validate personal overrides against a projected partial view; approve all environment classes in LPM Vault",
-            )),
-        ));
     }
 
     crate::check_override_edits_against_effective_brokered(

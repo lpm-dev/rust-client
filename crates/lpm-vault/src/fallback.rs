@@ -1075,9 +1075,13 @@ pub(crate) fn try_mutate_vault_file_env_with_brokered<T, E>(
 ) -> Result<T, E> {
     let mut inner_err: Option<E> = None;
     let outer = crate::storage_transaction::with_vault_transaction(|directory| {
-        if !crate::is_listed(vault_id, &crate::links::link_folder_path(project_dir)) {
-            crate::links::require(directory, project_dir, vault_id)?;
-        }
+        let folder_path = crate::links::link_folder_path(project_dir);
+        let already_listed = crate::is_listed(vault_id, &folder_path);
+        let prechecked_listed = if !already_listed {
+            crate::links::require(directory, project_dir, vault_id)?
+        } else {
+            None
+        };
         let recording = crate::history::scope::begin(vault_id, source);
         let (environments_opt, payload_digest) =
             read_all_environments_with_digest_unlocked(directory, vault_id)?;
@@ -1088,17 +1092,17 @@ pub(crate) fn try_mutate_vault_file_env_with_brokered<T, E>(
         match operation(&environments.0, payload_digest, &brokered, &mut next_env.0) {
             Ok((result, changed)) => {
                 if changed {
-                    let newly_linked =
-                        if !crate::is_listed(vault_id, &crate::links::link_folder_path(project_dir))
-                        {
-                            Some(crate::links::require_for_write(
-                                directory,
-                                project_dir,
-                                vault_id,
-                            )?)
-                        } else {
-                            None
-                        };
+                    let newly_linked = if already_listed {
+                        None
+                    } else if let Some(folder) = prechecked_listed {
+                        Some(folder)
+                    } else {
+                        Some(crate::links::require_for_write(
+                            directory,
+                            project_dir,
+                            vault_id,
+                        )?)
+                    };
                     let moved_next = std::mem::take(&mut next_env.0);
                     if let Some(mut old_env) = environments.0.insert(env.to_owned(), moved_next) {
                         crate::history::wipe_environment(&mut old_env);

@@ -2458,11 +2458,21 @@ fn evaluate_child_env_with_case_policy(
         } else {
             std::collections::BTreeMap::new()
         };
+        let is_stripped_key = |key: &str| {
+            stripped_vault_keys.iter().any(|k| {
+                if case_insensitive {
+                    k.eq_ignore_ascii_case(key)
+                } else {
+                    k == key
+                }
+            })
+        };
         let mut inherited_values = Vec::with_capacity(schema.vars.len().min(32));
         // The marker an outer lpm passed this one is LPM's, never a value the
-        // schema checks.
+        // schema checks. Keys stripped by vaultEnv are also removed before spawn.
         let inherited_is_checked = |key: &str| {
-            !crate::shell::inherited_env_is_stripped(key)
+            !is_stripped_key(key)
+                && !crate::shell::inherited_env_is_stripped(key)
                 && !lpm_vault::override_marker::names_the_marker(std::ffi::OsStr::new(key))
         };
         let eligible = |key: &str| !vars.contains_key(key) && inherited_is_checked(key);
@@ -2511,15 +2521,6 @@ fn evaluate_child_env_with_case_policy(
                 }
             }
         }
-        let is_stripped_key = |key: &str| {
-            stripped_vault_keys.iter().any(|k| {
-                if case_insensitive {
-                    k.eq_ignore_ascii_case(key)
-                } else {
-                    k == key
-                }
-            })
-        };
         let is_brokered_key = |key: &str| {
             if !protection.is_protected() || is_stripped_key(key) {
                 return false;
@@ -2543,7 +2544,9 @@ fn evaluate_child_env_with_case_policy(
             is_brokered_key,
         );
         let inherits = |name: &str| {
-            schema.vars.contains_key(name) && !crate::shell::inherited_env_is_stripped(name)
+            schema.vars.contains_key(name)
+                && !is_stripped_key(name)
+                && !crate::shell::inherited_env_is_stripped(name)
         };
         let from_overrides = origins.attribute(&errors, vars, overrides.layer(), |name, before| {
             let inherited = (before.is_none() && inherits(name))
