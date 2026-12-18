@@ -661,6 +661,11 @@ pub(crate) enum Commands {
     #[command(name = "internal-sessions-menu", hide = true)]
     InternalSessionsMenu,
 
+    /// Hidden managed tunnel child spawned by the macOS Sessions menu for one
+    /// verified running dev session.
+    #[command(name = "internal-session-tunnel", hide = true)]
+    InternalSessionTunnel(network::InternalSessionTunnelArgs),
+
     /// Hidden tick dispatcher invoked by the OS scheduler (`launchd`, `systemd`,
     /// `crontab`, or Windows Task Scheduler).
     #[command(name = "internal-cron-tick", hide = true)]

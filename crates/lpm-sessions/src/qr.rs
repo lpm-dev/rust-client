@@ -582,7 +582,7 @@ fn format_lan_url(scheme: LocalScheme, ip: IpAddr, port: u16, base_path: &str) -
 
 /// Validates and normalizes a public tunnel domain (allowing at most one
 /// trailing DNS root dot) while rejecting IP literals and localhost names.
-fn safe_public_domain(raw: &str) -> Option<&str> {
+pub(crate) fn safe_public_domain(raw: &str) -> Option<&str> {
     let trimmed = raw.strip_suffix('.').unwrap_or(raw);
     if trimmed.is_empty()
         || !trimmed.contains('.')

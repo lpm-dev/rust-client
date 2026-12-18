@@ -37,7 +37,7 @@ pub enum OpenError {
     /// The preview host does not resolve to this computer only.
     NotLocal(String),
     /// Another process may answer at every address that would reach the
-    /// session, or the listening ports couldn't be read to rule it out.
+    /// session.
     Contested { port: u16 },
 }
 
@@ -121,6 +121,98 @@ pub fn resolve_exact(
     find_exact(&snapshot, id, generation)
         .and_then(verified_local_url)
         .map_err(|error| error.to_string())
+}
+
+/// Resolves an owner-verified, uncontested loopback IP (`127.0.0.1` or `::1`)
+/// for forwarding to a session's target `port`.
+///
+/// If `preferred` is `Some`, only that loopback family is accepted (matching
+/// `any_loopback_family == false`). Otherwise both `127.0.0.1` and `::1` are
+/// checked against the live listener table so a foreign process on the sibling
+/// loopback family can never hijack the forward.
+pub fn verified_loopback_ip(
+    owners: &[u32],
+    port: u16,
+    preferred: Option<IpAddr>,
+) -> Result<IpAddr, OpenError> {
+    if port == 0 || owners.is_empty() {
+        return Err(OpenError::NotListening);
+    }
+    let Some(listeners) =
+        lpm_runner::ports::list_listening_ports_on_port(port, owners, LISTENER_TABLE_TIMEOUT)
+    else {
+        return Err(OpenError::Unverified);
+    };
+    verified_loopback_ip_checked(
+        &listeners,
+        owners,
+        port,
+        preferred,
+        lpm_runner::ports::PORT_TABLE_LISTS_EVERY_USER,
+        |addr| {
+            PROBES_BEFORE_THE_TABLE
+                .then(|| lpm_runner::ports::probe_connection(addr, CONNECT_PROBE_TIMEOUT))
+        },
+    )
+}
+
+fn verified_loopback_ip_checked(
+    listeners: &[lpm_runner::ports::ListeningPort],
+    owners: &[u32],
+    port: u16,
+    preferred: Option<IpAddr>,
+    table_lists_everyone: bool,
+    probe: impl Fn(SocketAddr) -> Option<lpm_runner::ports::ConnectProbe>,
+) -> Result<IpAddr, OpenError> {
+    let owned_listeners: Vec<IpAddr> = listeners
+        .iter()
+        .filter(|listener| listener.pid.is_some_and(|pid| owners.contains(&pid)))
+        .filter_map(listening_address)
+        .collect();
+    if owned_listeners.is_empty() {
+        return Err(OpenError::NotListening);
+    }
+
+    let candidates: Vec<IpAddr> = match preferred.map(canonical) {
+        Some(ip) if ip.is_loopback() => vec![ip],
+        Some(_) => return Err(OpenError::NotListening),
+        None => vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ],
+    };
+
+    let mut contested = false;
+    for candidate in candidates {
+        let reach = probe(SocketAddr::new(candidate, port));
+        let verdict = if owned_listeners
+            .iter()
+            .any(|owned| canonical(*owned) == candidate)
+            && reach != Some(lpm_runner::ports::ConnectProbe::Refused)
+        {
+            table_verdict(listeners, owners, &owned_listeners, candidate)
+        } else {
+            reach_verdict(
+                reach,
+                || Some(listeners),
+                table_lists_everyone,
+                owners,
+                &owned_listeners,
+                candidate,
+            )
+        };
+        match verdict {
+            Probe::Session => return Ok(candidate),
+            Probe::Stranger => contested = true,
+            Probe::Nobody => {}
+        }
+    }
+
+    if contested {
+        Err(OpenError::Contested { port })
+    } else {
+        Err(OpenError::NotListening)
+    }
 }
 
 fn sessions_error(error: OpenError) -> lpm_common::LpmError {
@@ -1236,5 +1328,30 @@ mod tests {
             verified_local_url_with(&silent, |_| Probe::Nobody),
             Err(OpenError::NoPreview)
         );
+    }
+
+    #[test]
+    fn verified_loopback_ip_skips_foreign_ipv4_and_selects_owned_ipv6() {
+        use lpm_runner::ports::ConnectProbe;
+
+        let listeners = vec![
+            table_listener(Some(9999), Some("127.0.0.1")),
+            table_listener(Some(42), Some("::1")),
+        ];
+
+        let chosen = verified_loopback_ip_checked(&listeners, &[42], 3000, None, false, |_| {
+            Some(ConnectProbe::Accepted)
+        });
+        assert_eq!(chosen, Ok(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        let explicit_v4 = verified_loopback_ip_checked(
+            &listeners,
+            &[42],
+            3000,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            false,
+            |_| Some(ConnectProbe::Accepted),
+        );
+        assert_eq!(explicit_v4, Err(OpenError::Contested { port: 3000 }));
     }
 }

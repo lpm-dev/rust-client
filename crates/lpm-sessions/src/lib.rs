@@ -12,6 +12,7 @@ pub mod model;
 pub mod open;
 mod private_dir;
 pub mod qr;
+pub mod tunnel;
 
 pub use label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label, sanitize_path_label};
 pub use model::{

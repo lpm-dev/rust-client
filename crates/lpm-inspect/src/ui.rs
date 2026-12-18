@@ -161,42 +161,71 @@ fn push_with_nonce(page: &mut String, html: &str, nonce: &str) {
 const BOOTSTRAP: &str = r#"
 (function () {
   var KEY = "lpm_inspector_token";
+  var REQ_KEY = "lpm_inspector_initial_request";
+  var REQ_RE = /^[A-Za-z0-9_-]{1,64}$/;
   var T = null;
-  function suppliedToken() {
+  function suppliedParams() {
     try {
       var u = new URL(window.location.href);
-      return new URLSearchParams(u.hash.slice(1)).get("token") || u.searchParams.get("token");
-    } catch (_) { return null; }
+      var hashParams = new URLSearchParams(u.hash.slice(1));
+      var token = hashParams.get("token") || u.searchParams.get("token");
+      var req = hashParams.get("request") || u.searchParams.get("request");
+      if (req && !REQ_RE.test(req)) req = null;
+      return { token: token, request: req };
+    } catch (_) { return { token: null, request: null }; }
   }
-  function forgetSuppliedToken() {
+  function forgetSuppliedFragment() {
     try {
       var u = new URL(window.location.href);
       u.searchParams.delete("token");
+      u.searchParams.delete("request");
       window.history.replaceState(null, "", u.pathname + u.search);
     } catch (_) {}
   }
   function remember(token) {
     try { sessionStorage.setItem(KEY, token); return true; } catch (_) { return false; }
   }
+  function rememberRequest(req) {
+    if (!req) return;
+    try { sessionStorage.setItem(REQ_KEY, req); } catch (_) {}
+  }
+  function takeInitialRequest() {
+    try {
+      var req = sessionStorage.getItem(REQ_KEY);
+      if (req) sessionStorage.removeItem(REQ_KEY);
+      return req && REQ_RE.test(req) ? req : null;
+    } catch (_) { return null; }
+  }
 
-  var supplied = suppliedToken();
-  if (supplied) {
-    T = supplied;
-    forgetSuppliedToken();
+  var supplied = suppliedParams();
+  if (supplied.request) rememberRequest(supplied.request);
+  if (supplied.token) {
+    T = supplied.token;
+    forgetSuppliedFragment();
     remember(T);
   } else {
+    if (supplied.request) forgetSuppliedFragment();
     try { T = sessionStorage.getItem(KEY); } catch (_) { T = null; }
   }
+  var initialRequest = takeInitialRequest() || supplied.request;
   Object.defineProperty(window, "lpmInspectorHasToken", { value: Boolean(T) });
+  Object.defineProperty(window, "lpmInspectorInitialRequest", { value: initialRequest });
 
   // A link pasted into an open tab changes only the fragment, which doesn't
   // load the page again. When the key can't be stored, the reload carries it
   // in the fragment instead.
   window.addEventListener("hashchange", function () {
-    var next = suppliedToken();
-    if (!next) return;
-    if (remember(next)) forgetSuppliedToken();
-    window.location.reload();
+    var next = suppliedParams();
+    if (!next.token && !next.request) return;
+    if (next.request) rememberRequest(next.request);
+    if (next.token) {
+      if (remember(next.token)) forgetSuppliedFragment();
+      window.location.reload();
+    } else if (next.request) {
+      forgetSuppliedFragment();
+      var req = takeInitialRequest() || next.request;
+      window.dispatchEvent(new CustomEvent("lpm-inspector-select-request", { detail: req }));
+    }
   });
   if (!T) return;
 
@@ -258,6 +287,8 @@ mod tests {
         );
         assert_eq!(page.matches("<script").count(), 3);
         assert_eq!(page.matches("<script nonce=\"N0nce\">").count(), 2);
+        assert!(page.contains("lpmInspectorInitialRequest"));
+        assert!(page.contains("lpm-inspector-select-request"));
         assert_eq!(
             page.matches("<script nonce=\"N0nce\" type=\"module\"")
                 .count(),
