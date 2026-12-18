@@ -1024,7 +1024,71 @@ pub fn find_v2_baseline_for_package_dir(
 /// into in place. Dropping it releases them.
 #[must_use = "the link entries are only protected while this is held"]
 pub struct V2LinkWrites {
+    entries: Vec<LinkEntryForWrite>,
     _locks: Vec<lpm_common::SingleFileExclusiveLockHandle>,
+}
+
+impl V2LinkWrites {
+    /// Remove the tree snapshot of every locked virtual-store link entry before
+    /// mutating its files in place so a mid-write crash forces the next install
+    /// to heal from the pristine object.
+    pub fn invalidate_snapshots(&self) -> Result<(), lpm_common::LpmError> {
+        for entry in &self.entries {
+            crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Return true when every locked virtual-store link entry already carries a
+    /// layout-content tree snapshot bound to the current `policy`'s pristine
+    /// object integrity. Used on idempotent warm installs to avoid re-hashing
+    /// unchanged patched packages.
+    pub fn has_matching_layout_snapshots(&self, policy: crate::v2::ObjectIntegrityPolicy) -> bool {
+        self.entries.iter().all(|entry| {
+            let Ok(object_dir) = entry.store.paths().object_dir(&entry.meta.source_sri) else {
+                return false;
+            };
+            let Ok(expected_source) = crate::v2::integrity::object_integrity_for_link(
+                &object_dir,
+                &entry.meta.source_sri,
+                policy,
+            ) else {
+                return false;
+            };
+            crate::v2::integrity::read_tree_snapshot(&entry.link_dir).is_some_and(|snapshot| {
+                snapshot.content_integrity == expected_source
+                    && snapshot.layout_content_integrity.is_some()
+            })
+        })
+    }
+
+    /// Record a layout-content tree snapshot for every locked virtual-store
+    /// link entry after patching succeeds. Subsequent installs reuse the
+    /// patched entry through the store's native metadata/content verification
+    /// (healing any deleted or modified unpatched sibling file and refreshing
+    /// edited local `file:` sources), while preventing a second project's
+    /// failing install from overwriting another project's patched bytes.
+    pub fn record_patched_layout_snapshots(
+        &self,
+        policy: crate::v2::ObjectIntegrityPolicy,
+    ) -> Result<(), lpm_common::LpmError> {
+        for entry in &self.entries {
+            let object_dir = entry.store.paths().object_dir(&entry.meta.source_sri)?;
+            let expected_source = crate::v2::integrity::object_integrity_for_link(
+                &object_dir,
+                &entry.meta.source_sri,
+                policy,
+            )?;
+            let actual_patched =
+                crate::v2::tree_hash::compute_object_tree_integrities(&entry.package_dir)?;
+            crate::v2::integrity::write_tree_snapshot_with_layout_content(
+                &entry.link_dir,
+                &expected_source,
+                &actual_patched,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1045,6 +1109,25 @@ impl V2LinkWrites {
 pub fn begin_v2_link_writes<'a>(
     package_dirs: impl IntoIterator<Item = &'a Path>,
     lpm_root: &lpm_common::LpmRoot,
+) -> Result<V2LinkWrites, lpm_common::LpmError> {
+    acquire_v2_link_writes(package_dirs, lpm_root, true)
+}
+
+/// Acquire the build-entry locks of virtual-store link entries without
+/// immediately deleting their tree snapshots. Callers that are about to mutate
+/// files in place must call [`V2LinkWrites::invalidate_snapshots`] before the
+/// first write.
+pub fn begin_v2_link_writes_preserving_snapshots<'a>(
+    package_dirs: impl IntoIterator<Item = &'a Path>,
+    lpm_root: &lpm_common::LpmRoot,
+) -> Result<V2LinkWrites, lpm_common::LpmError> {
+    acquire_v2_link_writes(package_dirs, lpm_root, false)
+}
+
+fn acquire_v2_link_writes<'a>(
+    package_dirs: impl IntoIterator<Item = &'a Path>,
+    lpm_root: &lpm_common::LpmRoot,
+    forget_snapshots: bool,
 ) -> Result<V2LinkWrites, lpm_common::LpmError> {
     let mut entries = Vec::new();
     for package_dir in package_dirs {
@@ -1073,9 +1156,14 @@ pub fn begin_v2_link_writes<'a>(
                 entry.package_dir.display()
             )));
         }
-        crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+        if forget_snapshots {
+            crate::v2::integrity::forget_link_tree_snapshot(&entry.link_dir)?;
+        }
     }
-    Ok(V2LinkWrites { _locks: locks })
+    Ok(V2LinkWrites {
+        entries,
+        _locks: locks,
+    })
 }
 
 /// Drop the shallow guard of the virtual-store link entry holding
@@ -1291,6 +1379,193 @@ mod tests {
 
         assert_eq!(writes.lock_count(), 1);
         assert!(!link_dir.join(".lpm-tree-snapshot.json").exists());
+    }
+
+    #[test]
+    fn post_stage_patched_link_entry_is_reused_survives_failed_restage_and_heals_deleted_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
+        let policy = crate::v2::ObjectIntegrityPolicy::Tree;
+        let store = V2Store::from_lpm_root_for_version_with_object_integrity_policy(
+            &lpm_root,
+            crate::StoreVersion::V2,
+            policy,
+        );
+        let sri = synthetic_sri(b"lodash-sibling-test");
+        let object_dir = write_object(
+            &store,
+            &sri,
+            &[
+                ("package.json", br#"{"name":"lodash","version":"4.17.21"}"#),
+                ("index.js", b"module.exports = 'original';\n"),
+                ("sibling.js", b"module.exports = 'sibling';\n"),
+            ],
+        );
+        let graph_key = std::sync::Arc::new(sample_key("lodash", "4.17.21"));
+        let request = || LinkEntryRequest {
+            graph_key: graph_key.clone(),
+            source_sri: sri.clone(),
+            object_dir: object_dir.clone(),
+            deps: vec![],
+            platform: std::sync::Arc::new(sample_meta_platform()),
+        };
+
+        // 1. Atomic post-stage patch + layout snapshot publishes patched bytes.
+        let initial = store
+            .populate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'patched';\n",
+                )?;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(initial.freshly_populated);
+        let package_dir = initial.link_dir.join("node_modules/lodash");
+        let snapshot = crate::v2::integrity::read_tree_snapshot(&initial.link_dir).unwrap();
+        assert!(snapshot.layout_content_integrity.is_some());
+        assert!(snapshot.shallow_guard().is_none());
+
+        // 2. Subsequent populate reuses the patched entry in place.
+        let reused = store
+            .populate_link_entry_with_post_stage(request(), |_, _| {
+                panic!("healthy patched entry must be reused without re-staging")
+            })
+            .unwrap();
+        assert!(!reused.freshly_populated);
+
+        // 3. A failing post-stage hook (e.g. EFBIG) under a different integrity
+        // policy MUST leave the existing patched shared entry untouched.
+        let source_store = V2Store::from_lpm_root_for_version_with_object_integrity_policy(
+            &lpm_root,
+            crate::StoreVersion::V2,
+            crate::v2::ObjectIntegrityPolicy::Source,
+        );
+        let err = source_store
+            .populate_link_entry_with_post_stage(request(), |_, _| {
+                Err(lpm_common::LpmError::Io(std::io::Error::other(
+                    "simulated EFBIG during patch write",
+                )))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated EFBIG"));
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'patched';\n",
+            "failed post-stage write must preserve existing shared patched bytes"
+        );
+
+        // 4. Reverting the patched file back to pristine bytes must NOT be
+        // treated as a reusable entry for a post-stage caller; a failing repair
+        // must fail in private staging without touching the shared entry.
+        std::fs::write(
+            package_dir.join("index.js"),
+            "module.exports = 'original';\n",
+        )
+        .unwrap();
+        let revert_err = store
+            .populate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'half-patched';\n",
+                )?;
+                Err(lpm_common::LpmError::Io(std::io::Error::other(
+                    "simulated EFBIG on reverted entry repair",
+                )))
+            })
+            .unwrap_err();
+        assert!(revert_err.to_string().contains("simulated EFBIG"));
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'original';\n",
+            "failed repair of reverted entry must leave shared entry untouched"
+        );
+
+        // 5. Deleting an unpatched sibling file invalidates reuse and triggers a heal.
+        std::fs::remove_file(package_dir.join("sibling.js")).unwrap();
+        let healed = store
+            .populate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'patched';\n",
+                )?;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(healed.freshly_populated);
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("sibling.js")).unwrap(),
+            "module.exports = 'sibling';\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'patched';\n"
+        );
+
+        // 6. Forced atomic restage replaces an existing entry cleanly and
+        // preserves the existing entry if its post-stage hook fails.
+        let failed_force = store
+            .repopulate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'corrupt-stage';\n",
+                )?;
+                Err(lpm_common::LpmError::Io(std::io::Error::other(
+                    "simulated forced-restage failure",
+                )))
+            })
+            .unwrap_err();
+        assert!(
+            failed_force
+                .to_string()
+                .contains("simulated forced-restage failure")
+        );
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'patched';\n",
+            "failed forced restage must leave existing shared entry untouched"
+        );
+
+        let restaged = store
+            .repopulate_link_entry_with_post_stage(request(), |staging_pkg_dir, _| {
+                std::fs::write(
+                    staging_pkg_dir.join("index.js"),
+                    "module.exports = 'restaged-v2';\n",
+                )?;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(restaged.freshly_populated);
+        assert_eq!(
+            std::fs::read_to_string(package_dir.join("index.js")).unwrap(),
+            "module.exports = 'restaged-v2';\n"
+        );
+        let reused_after_restage = store
+            .populate_link_entry_with_post_stage(request(), |_, _| {
+                panic!("forced-restaged entry must be reused without re-staging")
+            })
+            .unwrap();
+        assert!(!reused_after_restage.freshly_populated);
+    }
+
+    #[test]
+    fn record_patched_layout_snapshots_records_and_matches_layout_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lpm_root, link_dir, package_dir) = populated_lodash_link(dir.path());
+        let policy = crate::v2::ObjectIntegrityPolicy::Source;
+        let writes =
+            begin_v2_link_writes_preserving_snapshots([package_dir.as_path()], &lpm_root).unwrap();
+        assert!(!writes.has_matching_layout_snapshots(policy));
+        std::fs::write(
+            package_dir.join("index.js"),
+            "module.exports = 'patched';\n",
+        )
+        .unwrap();
+        writes.record_patched_layout_snapshots(policy).unwrap();
+        assert!(writes.has_matching_layout_snapshots(policy));
+        let snapshot = crate::v2::integrity::read_tree_snapshot(&link_dir).unwrap();
+        assert!(snapshot.layout_content_integrity.is_some());
+        assert!(snapshot.shallow_guard().is_none());
     }
 
     #[cfg(unix)]

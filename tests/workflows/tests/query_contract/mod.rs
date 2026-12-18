@@ -1042,7 +1042,8 @@ fn query_from_lockfile_evaluates_scope_attributes_and_supply_chain_without_insta
         LockfilePatch {
             path: "patches/prod-pkg@2.1.0.patch".into(),
             sha256: format!("sha256-{}", "aa".repeat(32)),
-            original_integrity: prod_integrity,
+            original_integrity: Some(prod_integrity),
+            applied: Default::default(),
         },
     );
     let prod_prov_snapshot = lpm_common::ProvenanceSnapshot {

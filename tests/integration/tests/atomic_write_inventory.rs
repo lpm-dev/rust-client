@@ -371,7 +371,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "writes are inside an object staging directory that is published as a directory transaction",
     ),
     (
-        "crates/lpm-store/src/v2/store.rs::populate_link_entry_inner",
+        "crates/lpm-store/src/v2/store.rs::populate_link_entry_with_stage_hook",
         "publishes a complete link-entry directory after staging",
     ),
     (

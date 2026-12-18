@@ -458,3 +458,29 @@ pub(crate) struct InternalProxyServiceArgs {
     #[arg(last = true)]
     pub(crate) args: Vec<std::ffi::OsString>,
 }
+
+#[derive(Args)]
+pub(crate) struct InternalSessionTunnelArgs {
+    /// Exact dev session ID (`DevSessionId`, 32 lowercase hex chars) to share.
+    #[arg(long)]
+    pub(crate) session_id: String,
+    /// Expected launch generation for the target session.
+    #[arg(long)]
+    pub(crate) generation: u64,
+    /// Open without per-session tunnel authentication (default is Protected).
+    #[arg(long)]
+    pub(crate) public: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct InternalProfileSnapshotArgs {
+    /// Verify one specific connection identifier and return JSON without walking the local store.
+    #[arg(long)]
+    pub(crate) verify: Option<String>,
+    /// Skip local store sizing and prune preview.
+    #[arg(long)]
+    pub(crate) skip_store: bool,
+    /// Apply local store cleanup and emit a compact bounded JSON summary.
+    #[arg(long)]
+    pub(crate) prune_store: bool,
+}

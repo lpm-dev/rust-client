@@ -28,6 +28,7 @@ pub(super) struct OnlineInstallReportInput<'a> {
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_patch_fingerprint: &'a str,
     pub(super) applied_patches: &'a [patch_engine::AppliedPatch],
+    pub(super) unused_patches: &'a [String],
     pub(super) blocked_capture: &'a crate::build_state::BlockedSetCapture,
     pub(super) install_provenance_status_map:
         &'a HashMap<(String, String), lpm_common::ProvenanceStatus>,
@@ -104,6 +105,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         current_patches,
         current_patch_fingerprint,
         applied_patches,
+        unused_patches,
         blocked_capture,
         install_provenance_status_map,
         audit_summary_for_envelope,
@@ -633,6 +635,9 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         json["patches_count"] = serde_json::json!(current_patches.len());
         json["patches_fingerprint"] =
             fingerprint_json_value(current_patches.len(), current_patch_fingerprint);
+        if !unused_patches.is_empty() {
+            json["unused_patches"] = serde_json::json!(unused_patches);
+        }
 
         // surface the install-time blocked set so
         // agents and CI can drive `lpm approve-scripts` without re-scanning.

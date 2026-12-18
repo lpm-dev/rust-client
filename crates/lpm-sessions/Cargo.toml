@@ -8,8 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+jiff = { workspace = true }
 lpm-common = { workspace = true }
+lpm-cron = { workspace = true }
+lpm-network = { workspace = true }
 lpm-runner = { workspace = true }
+lpm-semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -50,10 +54,14 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSEvent",
     "NSFont",
     "NSImage",
+    "NSImageCell",
+    "NSImageRep",
+    "NSImageView",
     "NSLayoutAnchor",
     "NSLayoutConstraint",
     "NSParagraphStyle",
     "NSPasteboard",
+    "NSPasteboardItem",
     "NSPopover",
     "NSResponder",
     "NSRunningApplication",
@@ -63,6 +71,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
+    "NSSwitch",
     "NSText",
     "NSTextField",
     "NSUserInterfaceLayout",

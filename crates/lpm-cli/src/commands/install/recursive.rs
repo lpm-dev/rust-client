@@ -2531,6 +2531,8 @@ fn target_lockfile_is_replay_ready(
     }) else {
         return false;
     };
+    let allow_unused_patches =
+        validation::resolve_allow_unused_patches(package, Some(&workspace.root_package));
     let Ok(resolution_mode) = resolution_mode_base.resolve_for_member(project_dir, Some(package))
     else {
         return false;
@@ -2542,6 +2544,7 @@ fn target_lockfile_is_replay_ready(
         overrides.resolutions.as_ref(),
         overrides.override_catalogs,
         None,
+        allow_unused_patches,
         overrides.package_extensions.fingerprint(),
         crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
@@ -4801,6 +4804,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             None,
+            false,
             None,
             None,
             true,

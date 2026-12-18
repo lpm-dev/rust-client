@@ -62,7 +62,7 @@ pub enum SbomFormat {
 #[derive(Debug, Clone)]
 struct PatchMetadata {
     path: String,
-    original_integrity: String,
+    original_integrity: Option<String>,
     patch_sha256: String,
 }
 
@@ -265,7 +265,7 @@ async fn build_document(
         });
     }
 
-    let patch_metadata = read_patch_metadata(&lockfile);
+    let lockfile_patches = std::mem::take(&mut lockfile.patches);
 
     let (local_metadata, roots, adjacency, component_scopes) = {
         let initial_indexes = PackageIndexes::new(&lockfile.packages);
@@ -371,8 +371,18 @@ async fn build_document(
     let mut indexed_components = Vec::with_capacity(lockfile.packages.len());
     let mut spdx_iter = spdx_ids.into_iter();
     let need_artifact_key = !registry_metadata.is_empty() || !provenance_metadata.is_empty();
-    let has_patches = !patch_metadata.is_empty();
-    let mut selector_buf = String::new();
+    let parsed_patches: Vec<(
+        String,
+        crate::patch_engine::ParsedPatchKey,
+        &lpm_lockfile::LockfilePatch,
+    )> = lockfile_patches
+        .iter()
+        .map(|(k, v)| {
+            let parsed = crate::patch_engine::parse_persisted_patch_key(k)?;
+            Ok((k.clone(), parsed, v))
+        })
+        .collect::<Result<Vec<_>, LpmError>>()?;
+    let patch_index = crate::patch_engine::PatchIndex::build(&parsed_patches);
 
     for (index, (package, bom_ref)) in lockfile.packages.into_iter().zip(bom_refs).enumerate() {
         let key = need_artifact_key.then(|| package_artifact_key(&package));
@@ -386,12 +396,19 @@ async fn build_document(
             metadata.merge_missing_from(registry_meta);
         }
 
-        let patch = if has_patches {
-            selector_buf.clear();
-            selector_buf.push_str(&package.name);
-            selector_buf.push('@');
-            selector_buf.push_str(&package.version);
-            patch_metadata.get(&selector_buf).cloned()
+        let patch = if !patch_index.is_empty() {
+            patch_index
+                .resolve(&package.name, &package.version)?
+                .map(|(_, _, record)| PatchMetadata {
+                    path: record.path.clone(),
+                    original_integrity: record.original_integrity.clone().or_else(|| {
+                        record
+                            .applied
+                            .get(&package.version)
+                            .map(|applied| applied.original_integrity.clone())
+                    }),
+                    patch_sha256: record.sha256.clone(),
+                })
         } else {
             None
         };
@@ -856,21 +873,6 @@ fn provenance_from_status(status: ProvenanceStatus) -> ProvenanceMetadata {
     }
 }
 
-fn read_patch_metadata(lockfile: &Lockfile) -> BTreeMap<String, PatchMetadata> {
-    let mut out = BTreeMap::new();
-    for (selector, patch) in &lockfile.patches {
-        out.insert(
-            selector.clone(),
-            PatchMetadata {
-                path: patch.path.clone(),
-                original_integrity: patch.original_integrity.clone(),
-                patch_sha256: patch.sha256.clone(),
-            },
-        );
-    }
-    out
-}
-
 #[derive(Serialize)]
 struct CyclonedxProperty<'a> {
     name: &'static str,
@@ -1158,10 +1160,12 @@ fn cyclonedx_component(component: &SbomComponent) -> CyclonedxComponent<'_> {
             name: "lpm:patch:path",
             value: Cow::Borrowed(&patch.path),
         });
-        properties.push(CyclonedxProperty {
-            name: "lpm:patch:originalIntegrity",
-            value: Cow::Borrowed(&patch.original_integrity),
-        });
+        if let Some(original_integrity) = patch.original_integrity.as_deref() {
+            properties.push(CyclonedxProperty {
+                name: "lpm:patch:originalIntegrity",
+                value: Cow::Borrowed(original_integrity),
+            });
+        }
         properties.push(CyclonedxProperty {
             name: "lpm:patch:sha256",
             value: Cow::Borrowed(&patch.patch_sha256),
@@ -1500,10 +1504,9 @@ fn spdx_attribution(component: &SbomComponent) -> Vec<String> {
     }
     if let Some(patch) = &component.patch {
         out.push(format!("lpm:patch:path={}", patch.path));
-        out.push(format!(
-            "lpm:patch:originalIntegrity={}",
-            patch.original_integrity
-        ));
+        if let Some(original_integrity) = patch.original_integrity.as_deref() {
+            out.push(format!("lpm:patch:originalIntegrity={original_integrity}"));
+        }
         out.push(format!("lpm:patch:sha256={}", patch.patch_sha256));
     }
     if let Some(provenance) = &component.provenance {
@@ -1999,7 +2002,7 @@ mod tests {
                 },
                 patch: Some(PatchMetadata {
                     path: "patches/demo.patch".into(),
-                    original_integrity: "sha512-orig".into(),
+                    original_integrity: Some("sha512-orig".into()),
                     patch_sha256: "sha256-patch".into(),
                 }),
                 provenance: None,

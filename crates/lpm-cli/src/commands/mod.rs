@@ -55,6 +55,7 @@ pub mod plugin;
 pub mod policy;
 pub mod pool;
 pub mod ports;
+pub mod profile_snapshot;
 pub mod proxy;
 pub mod publish;
 pub mod publish_common;

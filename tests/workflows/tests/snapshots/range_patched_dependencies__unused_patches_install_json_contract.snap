@@ -1,0 +1,11 @@
+---
+source: tests/workflows/tests/range_patched_dependencies.rs
+expression: unused_contract
+---
+{
+  "patches_count": 1,
+  "applied_patches": [],
+  "unused_patches": [
+    "ghost@^1.0.0"
+  ]
+}

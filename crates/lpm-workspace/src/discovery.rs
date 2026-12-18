@@ -1683,6 +1683,10 @@ struct PnpmWorkspaceManifest {
         deserialize_with = "deserialize_present_yaml_value"
     )]
     package_extensions: Option<serde_yaml::Value>,
+    #[serde(default, rename = "allowUnusedPatches")]
+    allow_unused_patches: Option<bool>,
+    #[serde(default, rename = "patchedDependencies")]
+    patched_dependencies: HashMap<String, String>,
 }
 
 fn deserialize_present_yaml_value<'de, D>(
@@ -1715,6 +1719,8 @@ struct PnpmWorkspaceConfig {
     overrides: HashMap<String, String>,
     unsupported_override_values: Vec<String>,
     package_extensions: Option<serde_yaml::Value>,
+    allow_unused_patches: Option<bool>,
+    patched_dependencies: HashMap<String, String>,
 }
 
 impl PnpmWorkspaceManifest {
@@ -1756,6 +1762,8 @@ impl PnpmWorkspaceManifest {
             overrides,
             unsupported_override_values,
             package_extensions,
+            allow_unused_patches: self.allow_unused_patches,
+            patched_dependencies: self.patched_dependencies,
         }
     }
 }
@@ -1908,11 +1916,39 @@ fn merge_pnpm_workspace_config(
         let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
         lpm.workspace_yaml_package_extensions = Some(json_extensions);
     }
+    if let Some(allow_unused_patches) = config.allow_unused_patches {
+        let lpm = root_package.lpm.get_or_insert_with(LpmConfig::default);
+        if lpm.allow_unused_patches.is_none() {
+            lpm.allow_unused_patches = Some(allow_unused_patches);
+        }
+    }
     Ok(())
 }
 
-/// Merge only `packageExtensions` from `<dir>/pnpm-workspace.yaml` into `package`
-/// for a standalone (non-workspace) project.
+/// Patch settings (`patchedDependencies` and `allowUnusedPatches`) read from
+/// `<root>/pnpm-workspace.yaml` in one pass.
+#[derive(Debug, Default, Clone)]
+pub struct PnpmWorkspacePatchSettings {
+    pub patched_dependencies: HashMap<String, String>,
+    pub allow_unused_patches: Option<bool>,
+}
+
+/// Read `patchedDependencies` and `allowUnusedPatches` from `<root>/pnpm-workspace.yaml`
+/// if present, in a single YAML parse.
+pub fn read_pnpm_workspace_patch_settings(
+    root: &Path,
+) -> Result<PnpmWorkspacePatchSettings, WorkspaceError> {
+    let Some(config) = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))? else {
+        return Ok(PnpmWorkspacePatchSettings::default());
+    };
+    Ok(PnpmWorkspacePatchSettings {
+        patched_dependencies: config.patched_dependencies,
+        allow_unused_patches: config.allow_unused_patches,
+    })
+}
+
+/// Merge `packageExtensions` and `allowUnusedPatches` from `<dir>/pnpm-workspace.yaml`
+/// into `package` for a standalone (non-workspace) project.
 ///
 /// Leaves other workspace-only YAML settings untouched on standalone projects, and
 /// skips all file I/O when `<dir>/pnpm-workspace.yaml` does not exist.
@@ -1931,6 +1967,12 @@ pub fn merge_standalone_pnpm_workspace_package_extensions(
         let json_extensions = convert_yaml_package_extensions(yaml_extensions, &yaml_path)?;
         let lpm = package.lpm.get_or_insert_with(LpmConfig::default);
         lpm.workspace_yaml_package_extensions = Some(json_extensions);
+    }
+    if let Some(allow_unused_patches) = config.allow_unused_patches {
+        let lpm = package.lpm.get_or_insert_with(LpmConfig::default);
+        if lpm.allow_unused_patches.is_none() {
+            lpm.allow_unused_patches = Some(allow_unused_patches);
+        }
     }
     Ok(())
 }

@@ -25,7 +25,7 @@ use crate::patch_engine::{
 };
 use crate::patch_fs::error_detail;
 use lpm_common::LpmError;
-use lpm_lockfile::{Lockfile, LockfilePatch};
+use lpm_lockfile::{Lockfile, LockfilePatch, LockfilePatchApplied};
 use lpm_store::{
     find_installed_package_baseline_by_identity, find_unique_installed_package_baseline,
 };
@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 struct PatchTarget {
     name: String,
     version: String,
+    persisted_key: String,
     integrity: Option<String>,
 }
 
@@ -71,10 +72,11 @@ struct PatchBreadcrumb {
 pub async fn run_patch(
     project_dir: &Path,
     selector: &PatchSelector,
+    range: Option<&str>,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let project_dir = resolve_patch_project_root(project_dir)?;
-    let target = resolve_patch_target(&project_dir, selector)?;
+    let target = resolve_patch_target(&project_dir, selector, range)?;
     let lock_path = lpm_common::LpmRoot::from_env()?.store_lock();
     lpm_common::with_shared_lock_async(lock_path, run_patch_inner(target, json_output)).await
 }
@@ -148,8 +150,13 @@ fn validate_owned_staging_directory(staging_dir: &Path) -> Result<PathBuf, LpmEr
     Ok(canonical)
 }
 
-fn patch_file_relative_path(name: &str, key: &str) -> String {
-    if !name.contains('/') && key.len() <= 180 {
+pub(crate) fn patch_file_relative_path(name: &str, key: &str) -> String {
+    let is_plain_safe = !name.contains('/')
+        && key.len() <= 180
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'-' | b'_'));
+    if is_plain_safe {
         return format!("patches/{key}.patch");
     }
     let readable: String = key
@@ -166,9 +173,41 @@ fn patch_file_relative_path(name: &str, key: &str) -> String {
     format!("patches/{readable}-{}.patch", &digest["sha256-".len()..])
 }
 
+fn compute_persisted_patch_key(
+    selector: &PatchSelector,
+    range: Option<&str>,
+    name: &str,
+    version: &str,
+) -> Result<String, LpmError> {
+    let Some(range_arg) = range else {
+        return Ok(format!("{name}@{version}"));
+    };
+    let trimmed = range_arg.trim();
+    let candidate = if trimmed.is_empty() {
+        match selector {
+            PatchSelector::Range { range, .. } => format!("{name}@{range}"),
+            PatchSelector::Exact { .. } | PatchSelector::BareName(_) => {
+                format!("{name}@^{version}")
+            }
+        }
+    } else if trimmed == "*" {
+        format!("{name}@*")
+    } else {
+        format!("{name}@{trimmed}")
+    };
+    let parsed = patch_engine::parse_persisted_patch_key(&candidate)?;
+    if parsed.name() != name || !parsed.matches(name, version) {
+        return Err(LpmError::Patch(format!(
+            "patch range `{candidate}` does not match staged version {name}@{version}"
+        )));
+    }
+    Ok(candidate)
+}
+
 fn resolve_patch_target(
     project_dir: &Path,
     selector: &PatchSelector,
+    range: Option<&str>,
 ) -> Result<PatchTarget, LpmError> {
     match selector {
         PatchSelector::Exact { name, version } => {
@@ -186,9 +225,11 @@ fn resolve_patch_target(
                 .map(|lockfile| locked_integrity_for_coordinates(lockfile, name, version))
                 .transpose()?
                 .flatten();
+            let persisted_key = compute_persisted_patch_key(selector, range, name, version)?;
             Ok(PatchTarget {
                 name: name.clone(),
                 version: version.clone(),
+                persisted_key,
                 integrity,
             })
         }
@@ -196,9 +237,11 @@ fn resolve_patch_target(
             let lockfile = read_lockfile_for_patch_selector(project_dir)?;
             let (name, version) = resolve_patch_selector(&lockfile, selector)?;
             let integrity = locked_integrity_for_coordinates(&lockfile, &name, &version)?;
+            let persisted_key = compute_persisted_patch_key(selector, range, &name, &version)?;
             Ok(PatchTarget {
                 name,
                 version,
+                persisted_key,
                 integrity,
             })
         }
@@ -229,6 +272,7 @@ async fn run_patch_inner(target: PatchTarget, json_output: bool) -> Result<(), L
     let PatchTarget {
         name,
         version,
+        persisted_key,
         integrity,
     } = target;
     // Lookup goes
@@ -275,7 +319,7 @@ async fn run_patch_inner(target: PatchTarget, json_output: bool) -> Result<(), L
     // so a user who typed `lpm patch lodash@^4.0.0` still produces a
     // breadcrumb with `key: "lodash@4.17.21"` and `lpm patch-commit`
     // writes `patches/lodash@4.17.21.patch`.
-    let resolved_key = format!("{name}@{version}");
+    let resolved_key = persisted_key;
     let breadcrumb = json!({
         "name": name,
         "version": version,
@@ -384,13 +428,16 @@ async fn run_patch_commit_inner(
             breadcrumb.version
         )));
     }
-    let expected_key = format!("{}@{}", breadcrumb.name, breadcrumb.version);
-    if breadcrumb.key != expected_key {
+    let parsed_key = patch_engine::parse_persisted_patch_key(&breadcrumb.key)?;
+    if parsed_key.name() != breadcrumb.name
+        || !parsed_key.matches(&breadcrumb.name, &breadcrumb.version)
+    {
         return Err(LpmError::Patch(format!(
-            "staging breadcrumb key {:?} does not match identity {expected_key:?}",
-            breadcrumb.key
+            "staging breadcrumb key {:?} does not match identity {}@{}",
+            breadcrumb.key, breadcrumb.name, breadcrumb.version
         )));
     }
+    let is_exact_pin = matches!(parsed_key, patch_engine::ParsedPatchKey::Exact { .. });
     let name = breadcrumb.name.as_str();
     let version = breadcrumb.version.as_str();
     let key = breadcrumb.key.as_str();
@@ -439,6 +486,41 @@ async fn run_patch_commit_inner(
         )));
     }
 
+    if let Some(pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json")).ok()
+        && let Some(existing_patches) = pkg.lpm.as_ref().map(|l| &l.patched_dependencies)
+    {
+        let mut candidate_entries: Vec<(String, patch_engine::ParsedPatchKey, ())> =
+            existing_patches
+                .keys()
+                .filter(|existing_key| existing_key.as_str() != key)
+                .filter_map(|existing_key| {
+                    patch_engine::parse_persisted_patch_key(existing_key)
+                        .ok()
+                        .map(|parsed| (existing_key.clone(), parsed, ()))
+                })
+                .collect();
+        candidate_entries.push((key.to_string(), parsed_key.clone(), ()));
+        let candidate_index = patch_engine::PatchIndex::build(&candidate_entries);
+        match candidate_index.resolve(name, version) {
+            Err(err) => return Err(err),
+            Ok(Some((winning_key, _, _))) if winning_key != key => {
+                return Err(LpmError::Patch(format!(
+                    "patch selector `{key}` is shadowed for {name}@{version} by existing higher-precedence patch `{winning_key}`; remove `{winning_key}` first or edit it directly"
+                )));
+            }
+            Ok(_) => {}
+        }
+        if let Ok(lockfile) =
+            crate::commands::install::workspace_lockfile::read_project(project_dir)
+        {
+            for locked in &lockfile.packages {
+                if parsed_key.matches(&locked.name, &locked.version) {
+                    candidate_index.resolve(&locked.name, &locked.version)?;
+                }
+            }
+        }
+    }
+
     // 4. Original integrity comes from the v2 link sidecar
     // (`meta.source_sri`) or v1's `.integrity` sentinel — both
     // resolved in step 2's lookup, so no second probe needed.
@@ -465,8 +547,12 @@ async fn run_patch_commit_inner(
             &project_dirs,
             async {
                 let pkg_json_path = project_dir.join("package.json");
-                let manifest_plan =
-                    plan_package_json_patch_update(project_dir, key, &patch_file_rel, &integrity)?;
+                let manifest_plan = plan_package_json_patch_update(
+                    project_dir,
+                    key,
+                    &patch_file_rel,
+                    is_exact_pin.then_some(integrity.as_str()),
+                )?;
                 let lockfile_path =
                     crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
                 let lockfile_binary_path = lockfile_path.with_extension("lockb");
@@ -499,9 +585,12 @@ async fn run_patch_commit_inner(
                 let lockfile_updated = upsert_lockfile_patch_record(
                     project_dir,
                     key,
+                    &parsed_key,
+                    version,
                     &patch_file_rel,
                     &patch_sha256,
                     &integrity,
+                    is_exact_pin,
                 )?;
                 if let Some(obsolete) = manifest_plan.obsolete_patch {
                     project_root.remove_regular_file(&obsolete)?;
@@ -805,8 +894,11 @@ fn plan_package_json_patch_removal(
             key.clone(),
             crate::patch_fs::validate_manifest_patch_path(raw_path)?,
         );
-        let (name, _) = crate::patch_engine::parse_patch_key(key)?;
-        name_to_keys.entry(name).or_default().push(key.clone());
+        let parsed = crate::patch_engine::parse_persisted_patch_key(key)?;
+        name_to_keys
+            .entry(parsed.name().to_string())
+            .or_default()
+            .push(key.clone());
     }
     for keys in name_to_keys.values_mut() {
         keys.sort();
@@ -925,11 +1017,12 @@ fn apply_package_json_patch_removal(
     Ok(plan.outcome)
 }
 
-/// A `lpm patch-remove` argument: an exact patched key or a bare package
-/// name. Ranges can't name one registration, so the parser refuses them.
+/// A `lpm patch-remove` argument: an exact patched key, a semver range key,
+/// or a bare package name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PatchRemoveSelector {
     Exact { name: String, version: String },
+    Range { name: String, range: String },
     BareName(String),
 }
 
@@ -937,10 +1030,8 @@ pub(crate) enum PatchRemoveSelector {
 pub(crate) fn parse_patch_remove_selector(input: &str) -> Result<PatchRemoveSelector, String> {
     match parse_patch_selector(input)? {
         PatchSelector::Exact { name, version } => Ok(PatchRemoveSelector::Exact { name, version }),
+        PatchSelector::Range { name, range } => Ok(PatchRemoveSelector::Range { name, range }),
         PatchSelector::BareName(name) => Ok(PatchRemoveSelector::BareName(name)),
-        PatchSelector::Range { name, range } => Err(format!(
-            "patch-remove does not accept range selector {name}@{range}; use an exact patched key or a unique bare package name"
-        )),
     }
 }
 
@@ -960,7 +1051,20 @@ fn resolve_patch_remove_selector(
                 )))
             }
         }
+        PatchRemoveSelector::Range { name, range } => {
+            let key = format!("{name}@{range}");
+            if patches.contains_key(&key) {
+                Ok(key)
+            } else {
+                Err(LpmError::NotFound(format!(
+                    "no patch entry found for {key}; run `lpm patch-remove` with an existing `lpm.patchedDependencies` key"
+                )))
+            }
+        }
         PatchRemoveSelector::BareName(name) => {
+            if patches.contains_key(name) {
+                return Ok(name.clone());
+            }
             let matches = name_to_keys
                 .get(name)
                 .map(Vec::as_slice)
@@ -971,7 +1075,7 @@ fn resolve_patch_remove_selector(
                 ))),
                 1 => Ok(matches[0].clone()),
                 _ => Err(LpmError::Ambiguous(format!(
-                    "patch selector {name:?} is ambiguous; specify a precise version: {}",
+                    "patch selector {name:?} is ambiguous; specify a precise key: {}",
                     matches.join(", ")
                 ))),
             }
@@ -1028,7 +1132,7 @@ fn plan_package_json_patch_update(
     project_dir: &Path,
     key: &str,
     patch_file_rel: &str,
-    integrity: &str,
+    integrity: Option<&str>,
 ) -> Result<PatchCommitManifestPlan, LpmError> {
     let pkg_path = project_dir.join("package.json");
     let project_root = crate::patch_fs::SafeRoot::open(project_dir)?;
@@ -1108,13 +1212,16 @@ fn plan_package_json_patch_update(
         _ => None,
     };
 
-    patches_obj.insert(
-        key.to_string(),
-        json!({
+    let entry_value = match integrity {
+        Some(orig) => json!({
             "path": patch_file_rel,
-            "originalIntegrity": integrity,
+            "originalIntegrity": orig,
         }),
-    );
+        None => json!({
+            "path": patch_file_rel,
+        }),
+    };
+    patches_obj.insert(key.to_string(), entry_value);
 
     Ok(PatchCommitManifestPlan {
         manifest,
@@ -1134,16 +1241,20 @@ fn update_package_json_patches(
     patch_file_rel: &str,
     integrity: &str,
 ) -> Result<(), LpmError> {
-    let plan = plan_package_json_patch_update(project_dir, key, patch_file_rel, integrity)?;
+    let plan = plan_package_json_patch_update(project_dir, key, patch_file_rel, Some(integrity))?;
     write_package_json_value(project_dir, &plan.manifest)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upsert_lockfile_patch_record(
     project_dir: &Path,
     key: &str,
+    parsed_key: &patch_engine::ParsedPatchKey,
+    staged_version: &str,
     patch_file_rel: &str,
     patch_sha256: &str,
     integrity: &str,
+    is_exact_pin: bool,
 ) -> Result<bool, LpmError> {
     let mut lockfile = match crate::commands::install::workspace_lockfile::read_project(project_dir)
     {
@@ -1160,14 +1271,63 @@ fn upsert_lockfile_patch_record(
             "failed to upgrade lpm.lock while recording patch checksum: {error}"
         ))
     })?;
-    lockfile.patches.insert(
-        key.to_string(),
+    let record = if is_exact_pin {
         LockfilePatch {
             path: patch_file_rel.to_string(),
             sha256: patch_sha256.to_string(),
-            original_integrity: integrity.to_string(),
-        },
-    );
+            original_integrity: Some(integrity.to_string()),
+            applied: BTreeMap::new(),
+        }
+    } else {
+        let mut applied = BTreeMap::new();
+        // Seed matching locked versions for this selector (excluding any version
+        // shadowed by a higher-precedence selector declared in package.json).
+        let manifest_entries: Vec<(String, patch_engine::ParsedPatchKey, ())> =
+            lpm_workspace::read_package_json(&project_dir.join("package.json"))
+                .ok()
+                .and_then(|pkg| pkg.lpm.map(|l| l.patched_dependencies))
+                .unwrap_or_default()
+                .keys()
+                .filter_map(|k| {
+                    patch_engine::parse_persisted_patch_key(k)
+                        .ok()
+                        .map(|parsed| (k.clone(), parsed, ()))
+                })
+                .collect();
+        let manifest_index = patch_engine::PatchIndex::build(&manifest_entries);
+        for pkg in &lockfile.packages {
+            if parsed_key.matches(&pkg.name, &pkg.version) {
+                let shadowed = manifest_index
+                    .resolve(&pkg.name, &pkg.version)?
+                    .is_some_and(|(winner, _, _)| winner != key);
+                if !shadowed
+                    && let Some(pkg_integrity) = pkg.integrity.as_deref()
+                    && !pkg_integrity.is_empty()
+                {
+                    applied.insert(
+                        pkg.version.clone(),
+                        LockfilePatchApplied {
+                            original_integrity: pkg_integrity.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        applied.insert(
+            staged_version.to_string(),
+            LockfilePatchApplied {
+                original_integrity: integrity.to_string(),
+            },
+        );
+        LockfilePatch {
+            path: patch_file_rel.to_string(),
+            sha256: patch_sha256.to_string(),
+            original_integrity: None,
+            applied,
+        }
+    };
+    lockfile.patches.insert(key.to_string(), record);
+    sync_importer_patches_fingerprint(project_dir, &mut lockfile);
     crate::commands::install::workspace_lockfile::write(project_dir, lockfile).map_err(|e| {
         LpmError::Lockfile(format!(
             "failed to write lpm.lock after recording patch checksum: {e}"
@@ -1202,6 +1362,7 @@ fn remove_lockfile_patch_records(
         return Ok(false);
     }
 
+    sync_importer_patches_fingerprint(project_dir, &mut lockfile);
     lockfile.upgrade_version().map_err(|error| {
         LpmError::Lockfile(format!(
             "failed to upgrade lpm.lock while removing patch records: {error}"
@@ -1213,6 +1374,51 @@ fn remove_lockfile_patch_records(
         ))
     })?;
     Ok(true)
+}
+
+fn sync_importer_patches_fingerprint(project_dir: &Path, lockfile: &mut Lockfile) {
+    let Some(importer) = lockfile.importers.get_mut(".") else {
+        return;
+    };
+    let Ok(mut pkg) = lpm_workspace::read_package_json(&project_dir.join("package.json")) else {
+        return;
+    };
+    let _ =
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(project_dir, &mut pkg);
+    let patches = pkg
+        .lpm
+        .as_ref()
+        .map(|lpm| &lpm.patched_dependencies)
+        .filter(|map| !map.is_empty());
+    importer.patches_fingerprint = patches.map(crate::patch_state::compute_fingerprint);
+    let allow_unused = if patches.is_some() {
+        let ws_root_pkg = lpm_workspace::find_workspace_root(project_dir)
+            .ok()
+            .flatten()
+            .filter(|root| !lpm_workspace::is_same_directory(root, project_dir))
+            .and_then(|root| {
+                let mut root_pkg =
+                    lpm_workspace::read_package_json(&root.join("package.json")).ok()?;
+                let _ = lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+                    &root,
+                    &mut root_pkg,
+                );
+                Some(root_pkg)
+            });
+        pkg.lpm
+            .as_ref()
+            .and_then(|l| l.allow_unused_patches)
+            .or_else(|| {
+                ws_root_pkg
+                    .as_ref()
+                    .and_then(|root| root.lpm.as_ref())
+                    .and_then(|l| l.allow_unused_patches)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    importer.allow_unused_patches = allow_unused.then_some(true);
 }
 
 fn write_package_json_value(project_dir: &Path, value: &serde_json::Value) -> Result<(), LpmError> {
@@ -1374,7 +1580,7 @@ mod tests {
             dir.path(),
             "a@1.0.0",
             "patches/a@1.0.0.patch",
-            "sha512-new",
+            Some("sha512-new"),
         )
         .unwrap();
 
@@ -1770,5 +1976,67 @@ mod tests {
         assert_eq!(lf.packages.len(), 1);
         assert_eq!(lf.packages[0].name, "lodash");
         assert_eq!(lf.packages[0].version, "4.17.21");
+    }
+
+    #[test]
+    fn patch_file_relative_path_sanitizes_range_characters_for_windows_safety() {
+        assert_eq!(
+            patch_file_relative_path("lodash", "lodash@4.17.21"),
+            "patches/lodash@4.17.21.patch"
+        );
+        for range_key in [
+            "lodash@^4.17.0",
+            "lodash@>=4.0.0 <5.0.0",
+            "lodash@*",
+            "lodash@~4.17.0",
+        ] {
+            let rel = patch_file_relative_path("lodash", range_key);
+            assert!(
+                rel.starts_with("patches/") && rel.ends_with(".patch"),
+                "unexpected path: {rel}"
+            );
+            assert!(
+                !rel.contains(['^', '~', '*', '<', '>', '|', ' ', ':', '?', '"']),
+                "range path must be Windows-safe: {rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_remove_accepts_range_and_unversioned_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("patches")).unwrap();
+        std::fs::write(dir.path().join("patches/lodash-range.patch"), "diff\n").unwrap();
+        std::fs::write(dir.path().join("patches/lodash-any.patch"), "diff\n").unwrap();
+        write_pkg(
+            dir.path(),
+            r#"{
+                "name": "x",
+                "lpm": {
+                    "patchedDependencies": {
+                        "lodash@^4.17.0": { "path": "patches/lodash-range.patch" },
+                        "lodash": { "path": "patches/lodash-any.patch" }
+                    }
+                }
+            }"#,
+        );
+
+        let range_plan = plan_package_json_patch_removal(
+            dir.path(),
+            &remove_selectors(&["lodash@^4.17.0"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(range_plan.outcome.removed[0].key, "lodash@^4.17.0");
+
+        let bare_plan = plan_package_json_patch_removal(
+            dir.path(),
+            &remove_selectors(&["lodash"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bare_plan.outcome.removed[0].key, "lodash");
     }
 }

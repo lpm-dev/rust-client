@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod panel;
+mod session_bridge;
+
+pub(crate) use session_bridge::{emit_internal_tunnel_error, run_internal_session_tunnel};
 
 /// Run the `lpm tunnel` command.
 ///

@@ -64,6 +64,7 @@ impl RefreshState {
         self.running = false;
         let error_before = self.error.clone();
         let mut rows_changed = false;
+        let mut accepted_snapshot = false;
         match result {
             Ok(snapshot) => {
                 let would_lose_rows = !snapshot.discovery.complete()
@@ -86,6 +87,7 @@ impl RefreshState {
                     });
                     self.snapshot = Some(snapshot);
                     self.error = None;
+                    accepted_snapshot = true;
                 }
             }
             Err(error) => self.error = Some(error),
@@ -98,7 +100,11 @@ impl RefreshState {
             self.stale = false;
             false
         };
-        Finished { rescan, changed }
+        Finished {
+            rescan,
+            changed,
+            accepted_snapshot,
+        }
     }
 }
 
@@ -110,6 +116,8 @@ pub(super) struct Finished {
     /// The rows or the note differ from what is shown, so the view needs
     /// building again; otherwise only the header changes.
     pub(super) changed: bool,
+    /// True when the incoming snapshot replaced the stored snapshot.
+    pub(super) accepted_snapshot: bool,
 }
 
 #[cfg(test)]

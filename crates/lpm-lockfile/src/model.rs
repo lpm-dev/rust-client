@@ -142,7 +142,10 @@ pub const LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES: u32 =
 /// Every row lists its optional dependency slots, so a row without them has
 /// none.
 pub const LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES: u32 = 15;
-pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES;
+/// Range/unversioned `patchedDependencies` with per-version `applied.<ver>.original-integrity`
+/// bindings and optional manifest-level `original-integrity`.
+pub const LOCKFILE_VERSION_WITH_RANGE_PATCHES: u32 = 16;
+pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_RANGE_PATCHES;
 
 /// Default lockfile filename.
 pub const LOCKFILE_NAME: &str = "lpm.lock";
@@ -197,6 +200,13 @@ pub struct LockfileRuntime {
 /// Top-level map of managed runtime pins keyed by runtime name (`"node"`, `"bun"`).
 pub type LockfileRuntimes = BTreeMap<String, LockfileRuntime>;
 
+/// Per-version baseline integrity recorded for a range or unversioned patch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct LockfilePatchApplied {
+    /// Original package SRI integrity recorded when the patch applied to this version.
+    #[serde(rename = "original-integrity")]
+    pub original_integrity: String,
+}
 /// One patch file bound to the package bytes it is allowed to modify.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct LockfilePatch {
@@ -204,9 +214,19 @@ pub struct LockfilePatch {
     pub path: String,
     /// SHA-256 digest of the patch file contents, formatted as `sha256-<hex>`.
     pub sha256: String,
-    /// Original package SRI integrity recorded when the patch was authored.
-    #[serde(rename = "original-integrity")]
-    pub original_integrity: String,
+    /// Original package SRI integrity recorded when an exact-pin patch was authored.
+    /// Omitted for range and unversioned patches, which bind per-version integrities
+    /// in [`Self::applied`].
+    #[serde(
+        default,
+        rename = "original-integrity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub original_integrity: Option<String>,
+    /// Per-version baseline integrity records for range and unversioned patches,
+    /// keyed by resolved package version.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub applied: BTreeMap<String, LockfilePatchApplied>,
 }
 
 /// The manifest state a frozen install compares against.
@@ -259,6 +279,13 @@ pub struct ImporterSnapshot {
         skip_serializing_if = "Option::is_none"
     )]
     pub patches_fingerprint: Option<String>,
+    /// Resolved `allowUnusedPatches` policy active for this importer.
+    #[serde(
+        default,
+        rename = "allow-unused-patches",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_unused_patches: Option<bool>,
     /// Fingerprint for `package.json > lpm.peerDependencyRules`.
     #[serde(
         default,
@@ -1532,8 +1559,9 @@ impl Lockfile {
                 && !crate::libc_verification::rows_verified(rows.clone())
         {
             version
-        } else if rows
-            .any(|package| !package.peer_edges.is_empty() || !package.dependencies.is_empty())
+        } else if version < LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+            && rows
+                .any(|package| !package.peer_edges.is_empty() || !package.dependencies.is_empty())
         {
             LOCKFILE_VERSION_WITH_VERIFIED_LIBC
         } else {
@@ -2264,6 +2292,76 @@ impl Lockfile {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_patch_schema(
+        patches: &LockfilePatches,
+        lockfile_version: u32,
+    ) -> Result<(), String> {
+        for (key, patch) in patches {
+            if patch.original_integrity.as_deref() == Some("") {
+                return Err(format!(
+                    "patch {key:?} has an empty 'original-integrity'; omit the field instead"
+                ));
+            }
+            for (version, applied) in &patch.applied {
+                if applied.original_integrity.is_empty() {
+                    return Err(format!(
+                        "patch {key:?} applied version {version:?} has an empty 'original-integrity'"
+                    ));
+                }
+            }
+            if patch.original_integrity.is_some() && !patch.applied.is_empty() {
+                return Err(format!(
+                    "patch {key:?} cannot set both 'original-integrity' and 'applied' entries"
+                ));
+            }
+            let is_exact_key = match key.rfind('@') {
+                Some(idx) if idx > 0 => {
+                    let spec = &key[idx + 1..];
+                    node_semver::Version::parse(spec).is_ok_and(|parsed| parsed.to_string() == spec)
+                }
+                _ => false,
+            };
+            if is_exact_key {
+                if patch.original_integrity.is_none() {
+                    return Err(format!("exact patch {key:?} requires 'original-integrity'"));
+                }
+                if !patch.applied.is_empty() {
+                    return Err(format!(
+                        "exact patch {key:?} must not contain 'applied' entries"
+                    ));
+                }
+            } else if patch.original_integrity.is_some() {
+                return Err(format!(
+                    "range or unversioned patch {key:?} must not set 'original-integrity'"
+                ));
+            }
+            if lockfile_version < LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+                && (patch.original_integrity.is_none() || !patch.applied.is_empty())
+            {
+                return Err(format!(
+                    "patch {key:?} uses range-patch metadata before lockfile version {}",
+                    LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_importer_patch_schema(
+        snapshot: &ImporterSnapshot,
+        lockfile_version: u32,
+    ) -> Result<(), String> {
+        if lockfile_version < LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+            && snapshot.allow_unused_patches.is_some()
+        {
+            return Err(format!(
+                "importer uses 'allow-unused-patches' before lockfile version {}",
+                LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+            ));
+        }
+        Self::validate_patch_schema(&snapshot.patches, lockfile_version)
     }
 
     pub fn validate_package_name_and_version(

@@ -195,23 +195,48 @@ pub fn detect_patch_invalidation(
     candidate_from_version: &str,
     candidate_to_version: &str,
 ) -> Option<PatchInvalidation> {
-    if candidate_from_version == candidate_to_version {
+    if patches.is_empty() || candidate_from_version == candidate_to_version {
         return None;
     }
-    for (raw_key, entry) in patches {
-        let Ok((pname, pver)) = patch_engine::parse_patch_key(raw_key) else {
-            continue;
-        };
-        if pname == candidate_name && pver == candidate_from_version {
-            return Some(PatchInvalidation {
-                key: raw_key.clone(),
+    let parsed_entries: Vec<(
+        String,
+        patch_engine::ParsedPatchKey,
+        &PatchedDependencyEntry,
+    )> = patches
+        .iter()
+        .filter_map(|(k, v)| {
+            let parsed = patch_engine::parse_persisted_patch_key(k).ok()?;
+            (parsed.name() == candidate_name).then(|| (k.clone(), parsed, v))
+        })
+        .collect();
+    if parsed_entries.is_empty() {
+        return None;
+    }
+    let index = patch_engine::PatchIndex::build(&parsed_entries);
+    match index.resolve(candidate_name, candidate_from_version) {
+        Ok(Some((raw_key, parsed, entry))) => {
+            if !parsed.matches(candidate_name, candidate_to_version) {
+                return Some(PatchInvalidation {
+                    key: raw_key.to_string(),
+                    patch_path: entry.path.clone(),
+                    from_version: candidate_from_version.to_string(),
+                    to_version: candidate_to_version.to_string(),
+                });
+            }
+            None
+        }
+        Ok(None) => None,
+        Err(_) => index
+            .all_matching(candidate_name, candidate_from_version)
+            .into_iter()
+            .find(|(_, parsed, _)| !parsed.matches(candidate_name, candidate_to_version))
+            .map(|(raw_key, _, entry)| PatchInvalidation {
+                key: raw_key.to_string(),
                 patch_path: entry.path.clone(),
                 from_version: candidate_from_version.to_string(),
                 to_version: candidate_to_version.to_string(),
-            });
-        }
+            }),
     }
-    None
 }
 
 /// True iff the multiselect should pre-check this candidate's row.
@@ -492,7 +517,7 @@ mod tests {
     fn patch_entry(path: &str) -> PatchedDependencyEntry {
         PatchedDependencyEntry {
             path: path.into(),
-            original_integrity: "sha512-test".into(),
+            original_integrity: Some("sha512-test".into()),
         }
     }
 
@@ -534,6 +559,25 @@ mod tests {
         let result = detect_patch_invalidation(&patches, "@types/node", "20.0.0", "20.10.0");
         assert!(result.is_some());
         assert_eq!(result.unwrap().key, "@types/node@20.0.0");
+    }
+
+    #[test]
+    fn patch_invalidation_keeps_matching_range_patch_and_flags_out_of_range_upgrade() {
+        let mut patches = HashMap::new();
+        patches.insert(
+            "lodash@^4.17.0".into(),
+            PatchedDependencyEntry {
+                path: "patches/lodash.patch".into(),
+                original_integrity: None,
+            },
+        );
+        assert!(
+            detect_patch_invalidation(&patches, "lodash", "4.17.20", "4.17.21").is_none(),
+            "in-range upgrade must not orphan range patch"
+        );
+        let major = detect_patch_invalidation(&patches, "lodash", "4.17.21", "5.0.0")
+            .expect("out-of-range major upgrade must flag range patch invalidation");
+        assert_eq!(major.key, "lodash@^4.17.0");
     }
 
     #[test]

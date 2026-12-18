@@ -138,6 +138,42 @@ impl Drop for BuildCacheScratch {
     }
 }
 
+fn format_patch_row_for_version(
+    selector: &str,
+    patch: &lpm_lockfile::LockfilePatch,
+    version: Option<&str>,
+) -> String {
+    if let Some(version) = version {
+        let orig = patch
+            .original_integrity
+            .as_deref()
+            .or_else(|| {
+                patch
+                    .applied
+                    .get(version)
+                    .map(|entry| entry.original_integrity.as_str())
+            })
+            .unwrap_or("");
+        return format!(
+            "patch\0{selector}\0{}\0{}\0{orig}",
+            patch.path, patch.sha256
+        );
+    }
+    let mut row = format!(
+        "patch\0{selector}\0{}\0{}\0{}",
+        patch.path,
+        patch.sha256,
+        patch.original_integrity.as_deref().unwrap_or("")
+    );
+    for (applied_ver, entry) in &patch.applied {
+        row.push_str("\0applied\0");
+        row.push_str(applied_ver);
+        row.push('\0');
+        row.push_str(&entry.original_integrity);
+    }
+    row
+}
+
 struct ClosurePackageNode {
     name: String,
     version: String,
@@ -147,7 +183,7 @@ struct ClosurePackageNode {
     alias_dependencies: Vec<[String; 2]>,
     peers: Vec<String>,
     canonical_row: OnceLock<String>,
-    patch_key: String,
+    patch_row: Option<String>,
     instance_edges: Vec<lpm_common::PackageInstanceId>,
     legacy_edges: Vec<(String, String)>,
 }
@@ -217,13 +253,22 @@ impl LockfileClosureIndex {
         let mut by_instance = HashMap::with_capacity(lockfile.packages.len());
         let mut by_legacy_coords: HashMap<String, Vec<(String, usize)>> = HashMap::new();
 
-        for package in &lockfile.packages {
-            let mut patch_key =
-                String::with_capacity(package.name.len() + 1 + package.version.len());
-            patch_key.push_str(&package.name);
-            patch_key.push('@');
-            patch_key.push_str(&package.version);
+        let parsed_patches: Vec<(
+            String,
+            crate::patch_engine::ParsedPatchKey,
+            &lpm_lockfile::LockfilePatch,
+        )> = lockfile
+            .patches
+            .iter()
+            .filter_map(|(k, v)| {
+                crate::patch_engine::parse_persisted_patch_key(k)
+                    .ok()
+                    .map(|parsed| (k.clone(), parsed, v))
+            })
+            .collect();
+        let patch_index = crate::patch_engine::PatchIndex::build(&parsed_patches);
 
+        for package in &lockfile.packages {
             let instance_edges = package
                 .dependency_targets
                 .values()
@@ -258,6 +303,23 @@ impl LockfileClosureIndex {
                     .or_default()
                     .push((package.version.clone(), index));
             }
+            let patch_row = if patch_index.is_empty() {
+                None
+            } else {
+                let matches = patch_index.all_matching(&package.name, &package.version);
+                if matches.is_empty() {
+                    None
+                } else {
+                    let combined = matches
+                        .into_iter()
+                        .map(|(selector, _, patch)| {
+                            format_patch_row_for_version(selector, patch, Some(&package.version))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Some(combined)
+                }
+            };
             let mut dependencies = package.dependencies.clone();
             dependencies.sort_unstable();
             let mut alias_dependencies = package.alias_dependencies.clone();
@@ -273,7 +335,7 @@ impl LockfileClosureIndex {
                 alias_dependencies,
                 peers,
                 canonical_row: OnceLock::new(),
-                patch_key,
+                patch_row,
                 instance_edges,
                 legacy_edges,
             });
@@ -282,13 +344,10 @@ impl LockfileClosureIndex {
         let patches = lockfile
             .patches
             .iter()
-            .map(|(package, patch)| {
+            .map(|(selector, patch)| {
                 (
-                    package.clone(),
-                    format!(
-                        "patch\0{package}\0{}\0{}\0{}",
-                        patch.path, patch.sha256, patch.original_integrity
-                    ),
+                    selector.clone(),
+                    format_patch_row_for_version(selector, patch, None),
                 )
             })
             .collect();
@@ -384,10 +443,10 @@ impl LockfileClosureIndex {
             }
             let node = &self.nodes[index];
             rows.push(node.canonical_row());
-            if let Some(patch_row) = self.patches.get(&node.patch_key)
-                && included_patches.insert(node.patch_key.as_str())
+            if let Some(patch_row) = node.patch_row.as_deref()
+                && included_patches.insert(patch_row)
             {
-                rows.push(patch_row.as_str());
+                rows.push(patch_row);
             }
             if !node.instance_edges.is_empty() {
                 for target_id in &node.instance_edges {
@@ -981,10 +1040,7 @@ fn hash_lockfile_graph(lockfile: &lpm_lockfile::Lockfile) -> String {
         ));
     }
     for (package, patch) in &lockfile.patches {
-        rows.push(format!(
-            "patch\0{package}\0{}\0{}\0{}",
-            patch.path, patch.sha256, patch.original_integrity
-        ));
+        rows.push(format_patch_row_for_version(package, patch, None));
     }
     for (local, target) in &lockfile.root_aliases {
         rows.push(format!("root-alias\0{local}\0{target}"));
@@ -2721,7 +2777,8 @@ mod tests {
             lpm_lockfile::LockfilePatch {
                 path: "patches/leaf.patch".into(),
                 sha256: "sha256-first".into(),
-                original_integrity: "sha512-leaf".into(),
+                original_integrity: Some("sha512-leaf".into()),
+                applied: Default::default(),
             },
         );
         let mut second = first.clone();
@@ -2925,7 +2982,8 @@ mod tests {
             lpm_lockfile::LockfilePatch {
                 path: "patches/unrelated.patch".into(),
                 sha256: "sha256-unrelated".into(),
-                original_integrity: "sha512-unrelated".into(),
+                original_integrity: Some("sha512-unrelated".into()),
+                applied: Default::default(),
             },
         );
         assert_eq!(
@@ -2941,7 +2999,8 @@ mod tests {
             lpm_lockfile::LockfilePatch {
                 path: "patches/helper.patch".into(),
                 sha256: "sha256-helper".into(),
-                original_integrity: "sha512-helper-v1".into(),
+                original_integrity: Some("sha512-helper-v1".into()),
+                applied: Default::default(),
             },
         );
         assert_ne!(

@@ -493,6 +493,7 @@ pub(super) fn command_needs_global_state(cmd: &Commands) -> bool {
         {
             true
         }
+        Commands::InternalProfileSnapshot(args) if args.prune_store => true,
         // Any `cache clean` invocation, regardless of subcategory.
         // Bare `cache clean` cleans metadata + tasks + dlx + mcp, so the dlx
         // dir is always in scope; the per-subcategory form trivially is
@@ -858,6 +859,8 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
         Commands::Ci(args) => !args.offline,
         Commands::Doctor(_)
         | Commands::Sessions(_)
+        | Commands::InternalSessionTunnel(_)
+        | Commands::InternalProfileSnapshot(_)
         | Commands::Cron(_)
         | Commands::InternalCronTick(_)
         | Commands::InternalCronRun(_) => false,
@@ -965,6 +968,8 @@ pub(super) fn command_enforces_package_manager_check(command: &Commands) -> bool
         | Commands::InternalNestedPm(_)
         | Commands::InternalPackageSignals(_)
         | Commands::InternalSessionsMenu
+        | Commands::InternalSessionTunnel(_)
+        | Commands::InternalProfileSnapshot(_)
         | Commands::InternalCronTick(_)
         | Commands::InternalCronRun(_)
         | Commands::InternalVerifyRelease(_)
@@ -1516,6 +1521,15 @@ mod tests {
         ])));
         assert!(command_needs_global_state(&parse(&[
             "lpm", "cache", "prune", "--apply"
+        ])));
+        assert!(!command_needs_global_state(&parse(&[
+            "lpm",
+            "internal-profile-snapshot"
+        ])));
+        assert!(command_needs_global_state(&parse(&[
+            "lpm",
+            "internal-profile-snapshot",
+            "--prune-store"
         ])));
     }
 
@@ -2088,6 +2102,39 @@ mod tests {
         assert_eq!(
             package_root_below(&package, Some(&home), true),
             home.join("package")
+        );
+    }
+
+    #[test]
+    fn internal_session_tunnel_parses_flags_and_stays_hidden_from_help() {
+        use clap::{CommandFactory, Parser};
+
+        let parsed = super::super::args::Cli::try_parse_from([
+            "lpm",
+            "internal-session-tunnel",
+            "--session-id",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--generation",
+            "7",
+            "--public",
+        ])
+        .expect("internal-session-tunnel should parse valid flags");
+
+        match parsed.command {
+            Some(Commands::InternalSessionTunnel(args)) => {
+                assert_eq!(args.session_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                assert_eq!(args.generation, 7);
+                assert!(args.public);
+            }
+            _ => panic!("expected InternalSessionTunnel command"),
+        }
+
+        let help = super::super::args::Cli::command()
+            .render_long_help()
+            .to_string();
+        assert!(
+            !help.contains("internal-session-tunnel"),
+            "hidden internal subcommand must not appear in top-level --help"
         );
     }
 }
