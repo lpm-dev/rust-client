@@ -898,17 +898,19 @@ fn check_keys_writable_unlocked(
     env: &str,
     keys: &[&str],
 ) -> Result<(), String> {
-    if force_file_vault_backend() {
-        return fallback::check_keys_writable_unlocked(directory, vault_id, env, keys);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        keychain::check_keys_writable_unlocked(vault_id, env, keys)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        fallback::check_keys_writable_unlocked(directory, vault_id, env, keys)
-    }
+    broker::with_operation_scope(vault_id, broker::EnvironmentScope::single(env), || {
+        if force_file_vault_backend() {
+            return fallback::check_keys_writable_unlocked(directory, vault_id, env, keys);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            keychain::check_keys_writable_unlocked(vault_id, env, keys)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fallback::check_keys_writable_unlocked(directory, vault_id, env, keys)
+        }
+    })
 }
 
 fn with_project_vault_transaction<T>(
