@@ -269,6 +269,9 @@ pub fn execute_exec_plan_with_config_and_signals(
     if let Some(marker) = crate::script::verified_deps_marker() {
         env_vars.insert_runtime(crate::script::LPM_DEPS_VERIFIED_ENV.to_string(), marker);
     }
+    if let Some(marker) = crate::script::pm_warned_marker() {
+        env_vars.insert_runtime(crate::script::LPM_PM_POLICY_WARNED_ENV.to_string(), marker);
+    }
     let validator = config
         .filter(|_| !plan.no_env_check)
         .and_then(|config| config.env_schema.as_ref())

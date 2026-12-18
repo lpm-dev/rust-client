@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::error::WorkspaceError;
 use crate::trust::TrustedDependencies;
 use lpm_common::{
-    BoundedReadError, CONFIG_FILE_SIZE_CAP_BYTES, read_file_capped, read_text_file_capped,
-    strip_utf8_bom_bytes, strip_utf8_bom_str,
+    BoundedReadError, CONFIG_FILE_SIZE_CAP_BYTES, read_file_capped, strip_utf8_bom_bytes,
+    strip_utf8_bom_str,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -347,6 +347,28 @@ fn parse_dev_engine_list(
         });
     }
     out
+}
+
+pub fn parse_dev_engines_package_manager(
+    value: Option<&serde_json::Value>,
+) -> (Vec<DevEngineEntry>, Vec<String>) {
+    let Some(value) = value else {
+        return (Vec::new(), Vec::new());
+    };
+    if value.is_null() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut invalid_fields = Vec::new();
+    let Some(obj) = value.as_object() else {
+        invalid_fields.push("devEngines must be an object".to_string());
+        return (Vec::new(), invalid_fields);
+    };
+    let entries = parse_dev_engine_list(
+        "packageManager",
+        obj.get("packageManager"),
+        &mut invalid_fields,
+    );
+    (entries, invalid_fields)
 }
 
 fn dev_engines_from_value(value: Option<&serde_json::Value>) -> Option<Box<DevEngines>> {
@@ -1187,8 +1209,9 @@ pub struct PatchedDependencyEntry {
 }
 
 pub fn read_package_json(path: &Path) -> Result<PackageJson, WorkspaceError> {
-    let content =
-        read_text_file_capped(path, CONFIG_FILE_SIZE_CAP_BYTES).map_err(map_manifest_read_error)?;
+    let (content, _) =
+        lpm_common::read_text_regular_file_capped_with_metadata(path, CONFIG_FILE_SIZE_CAP_BYTES)
+            .map_err(map_manifest_read_error)?;
 
     serde_json::from_str(strip_utf8_bom_str(&content))
         .map_err(|e| WorkspaceError::Parse(format!("failed to parse {}: {e}", path.display())))
@@ -2704,5 +2727,23 @@ mod tests {
         assert_eq!(dev_multi.runtime[1].on_fail, DevEngineOnFail::Ignore);
         assert_eq!(dev_multi.invalid_fields.len(), 1);
         assert!(dev_multi.invalid_fields[0].contains("bogus"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_package_json_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("package.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let err = read_package_json(&fifo_path).unwrap_err();
+        assert!(
+            err.to_string().contains("regular file"),
+            "expected non-regular-file error, got: {err}"
+        );
     }
 }

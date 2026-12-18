@@ -757,9 +757,15 @@ async fn run_tool_binary(
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 ) -> Result<ToolOutcome, LpmError> {
     let mut command = Command::new(bin);
-    command.args(args).current_dir(cwd);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_remove(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV);
     if let Some(marker) = lpm_runner::script::verified_deps_marker() {
         command.env(lpm_runner::script::LPM_DEPS_VERIFIED_ENV, marker);
+    }
+    if let Some(marker) = lpm_runner::script::pm_warned_marker() {
+        command.env(lpm_runner::script::LPM_PM_POLICY_WARNED_ENV, marker);
     }
     Ok(process::run(command, stdio, signals).await)
 }

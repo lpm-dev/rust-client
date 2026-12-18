@@ -50,6 +50,7 @@ mod open_file_limit;
 mod outbound_http;
 mod output;
 pub mod overrides_state;
+mod package_manager_policy;
 pub mod patch_engine;
 mod patch_fs;
 pub mod patch_state;

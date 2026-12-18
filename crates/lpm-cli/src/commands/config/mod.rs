@@ -677,6 +677,17 @@ pub async fn run(
                                     .as_str()
                                     .to_string(),
                             )
+                        } else if key == crate::package_manager_policy::PM_ON_FAIL_KEY {
+                            toml::Value::String(
+                                crate::package_manager_policy::PmOnFailMode::parse_str(value)
+                                    .ok_or_else(|| {
+                                        LpmError::Config(format!(
+                                            "invalid value for configuration key `{key}`"
+                                        ))
+                                    })?
+                                    .as_str()
+                                    .to_string(),
+                            )
                         } else if key == RELEASE_AGE_POLICY_KEY {
                             toml::Value::String(
                                 crate::release_age_config::ReleaseAgePolicy::parse(key, value)?
@@ -724,6 +735,17 @@ pub async fn run(
                 } else if key == crate::verify_deps_config::VERIFY_DEPS_BEFORE_RUN_KEY {
                     serde_json::Value::String(
                         crate::verify_deps_config::VerifyDepsMode::parse_str(value)
+                            .ok_or_else(|| {
+                                LpmError::Config(format!(
+                                    "invalid value for configuration key `{key}`"
+                                ))
+                            })?
+                            .as_str()
+                            .to_string(),
+                    )
+                } else if key == crate::package_manager_policy::PM_ON_FAIL_KEY {
+                    serde_json::Value::String(
+                        crate::package_manager_policy::PmOnFailMode::parse_str(value)
                             .ok_or_else(|| {
                                 LpmError::Config(format!(
                                     "invalid value for configuration key `{key}`"

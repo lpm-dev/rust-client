@@ -1808,6 +1808,12 @@ pub async fn run(
             marker,
         ));
     }
+    if let Some(marker) = lpm_runner::script::pm_warned_marker() {
+        extra_env.push((
+            lpm_runner::script::LPM_PM_POLICY_WARNED_ENV.to_string(),
+            marker,
+        ));
+    }
     let tls_material = if let Some(cert_setup) = https_setup {
         let setup = cert_setup.setup;
         if setup.ca_freshly_installed {

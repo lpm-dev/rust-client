@@ -1243,7 +1243,11 @@ async fn run_under_store_lock(
                 );
             }
         }
-        std::env::vars_os().collect::<sandbox_env::ChildEnvironment>()
+        std::env::vars_os()
+            .filter(|(k, _)| {
+                !k.eq_ignore_ascii_case(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV)
+            })
+            .collect::<sandbox_env::ChildEnvironment>()
     };
     let unix_socket_connect_allow = sandbox_env::unix_socket_connect_allow(
         requested_capabilities
