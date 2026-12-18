@@ -436,6 +436,26 @@ impl SessionView {
         }
     }
 
+    /// The compact address shown on a menu row: prefers the first validated
+    /// `*.localhost` proxy hostname when ready and listening, falling back to
+    /// [`Self::address_line`].
+    pub fn display_address(&self) -> String {
+        if self.state == SessionState::Ready
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.listening)
+            && let Some(host) = self.proxy_hosts.iter().find(|host| {
+                let bytes = host.as_bytes();
+                bytes.len() > ".localhost".len()
+                    && bytes[bytes.len() - ".localhost".len()..].eq_ignore_ascii_case(b".localhost")
+            })
+        {
+            return host.clone();
+        }
+        self.address_line()
+    }
+
     /// What can be done with the session now.
     pub fn actions(&self) -> Vec<Action> {
         let mut actions = Vec::with_capacity(3);
@@ -484,12 +504,11 @@ pub fn snapshot_and_prune(root: &LpmRoot, labels: &mut LabelCache) -> Result<Sna
 /// names and it shows no cache state.
 pub fn snapshot_of(root: &LpmRoot, id_prefix: &str) -> Result<Snapshot, LpmError> {
     let observation = lpm_runner::dev_session::observe_sessions_with_id(root, id_prefix)?;
-    Ok(snapshot_from(
-        &observation,
-        ProjectLabel::of_folder,
-        |_| None,
-        now_ms(),
-    ))
+    Ok(snapshot_from_observation(&observation))
+}
+
+pub(crate) fn snapshot_from_observation(observation: &DevSessionObservation) -> Snapshot {
+    snapshot_from(observation, ProjectLabel::of_folder, |_| None, now_ms())
 }
 
 /// The recorded cache checks of `root`, each read once.
@@ -980,7 +999,11 @@ fn tunnel_view(tunnel: &lpm_runner::dev_session::TunnelExposure) -> Tunnel {
 }
 
 fn hostname(raw: &str) -> Option<String> {
-    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let trimmed = raw.trim();
+    let host = trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
     is_hostname(&host).then_some(host)
 }
 
@@ -1745,5 +1768,36 @@ mod tests {
             mixed[0].show_folder && mixed[1].show_folder,
             "service and script with the same visible label should disambiguate by folder"
         );
+    }
+
+    #[test]
+    fn display_address_prefers_proxy_host_only_when_ready_and_listening() {
+        let mut session = row("/code/shop", SessionState::Ready, None);
+        session.preview = Some(Preview {
+            url: "http://localhost:4321/".to_string(),
+            host: "localhost".to_string(),
+            scheme: LocalScheme::Http,
+            port: 4321,
+            base_path: "/".to_string(),
+            listening: true,
+            listeners: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            owners: vec![1],
+        });
+        session.proxy_hosts = vec!["shop.test".to_string(), "shop.localhost".to_string()];
+        assert_eq!(session.display_address(), "shop.localhost");
+
+        session.proxy_hosts = vec!["shop.test".to_string()];
+        assert_eq!(session.display_address(), "http://localhost:4321/");
+
+        session.proxy_hosts = vec!["shop.localhost".to_string()];
+        session.preview.as_mut().unwrap().listening = false;
+        assert_eq!(
+            session.display_address(),
+            "http://localhost:4321/ (not listening)"
+        );
+
+        session.preview.as_mut().unwrap().listening = true;
+        session.state = SessionState::NotListening;
+        assert_eq!(session.display_address(), "http://localhost:4321/");
     }
 }

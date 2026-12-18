@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 lpm-common = { workspace = true }
+lpm-network = { workspace = true }
 lpm-runner = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -50,6 +51,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSEvent",
     "NSFont",
     "NSImage",
+    "NSImageCell",
+    "NSImageRep",
+    "NSImageView",
     "NSLayoutAnchor",
     "NSLayoutConstraint",
     "NSParagraphStyle",

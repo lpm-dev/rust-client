@@ -4,12 +4,14 @@
 pub mod cache_check;
 #[cfg(target_os = "macos")]
 pub mod control;
+pub mod favicon;
 mod label;
 #[cfg(target_os = "macos")]
 pub mod menu;
 pub mod model;
 pub mod open;
 mod private_dir;
+pub mod qr;
 
 pub use label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label, sanitize_path_label};
 pub use model::{
