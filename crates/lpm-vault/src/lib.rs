@@ -7870,4 +7870,54 @@ KEY3=no-quotes"#;
             );
         });
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_switch_between_link_precheck_and_commit_refuses_unlinked_target() {
+        with_forced_file_vault_backend(|| {
+            let root = tempfile::tempdir().expect("root");
+            let linked_dir = root.path().join("linked");
+            let unlinked_dir = root.path().join("unlinked");
+            std::fs::create_dir_all(&linked_dir).expect("create linked");
+            std::fs::create_dir_all(&unlinked_dir).expect("create unlinked");
+            let manifest = r#"{"name":"symlink-recheck","vault":"proj-symlink-recheck"}"#;
+            std::fs::write(linked_dir.join("lpm.json"), manifest).expect("write linked");
+            std::fs::write(unlinked_dir.join("lpm.json"), manifest).expect("write unlinked");
+
+            set_env(&linked_dir, "default", &[("SEED", "1")]).expect("seed and link");
+            // Clear the in-process listed cache so precheck exercises `links::require`.
+            LISTED_FOLDERS.lock().unwrap().clear();
+
+            let link_path = root.path().join("active-project");
+            std::os::unix::fs::symlink(&linked_dir, &link_path).expect("symlink linked");
+
+            let switch_link = link_path.clone();
+            let switch_target = unlinked_dir;
+            let verify = move || {
+                std::fs::remove_file(&switch_link).expect("remove old symlink");
+                std::os::unix::fs::symlink(&switch_target, &switch_link)
+                    .expect("repoint symlink to unlinked");
+                Ok(())
+            };
+
+            let err = set_env_with_schema(
+                &link_path,
+                "default",
+                &[("NEW_KEY", "val")],
+                &SchemaWriteCheck {
+                    schema: None,
+                    verify_snapshot: Some(&verify),
+                    expected_payload_digest: None,
+                },
+                &history::Source::new(history::Action::Set),
+            )
+            .expect_err(
+                "repointing project symlink to an unlinked folder before commit must be refused",
+            );
+            assert!(
+                matches!(&err, ValidatedWriteError::Storage(msg) if links::is_refusal(msg)),
+                "expected link refusal, got {err:?}"
+            );
+        });
+    }
 }

@@ -1732,3 +1732,58 @@ fn unprotected_keychain_reads_never_read_protection_or_brokered_bodies() {
     assert_eq!(storage.reads.get(&prot_account).copied(), None);
     assert_eq!(storage.reads.get(&brokered_account).copied(), None);
 }
+
+#[test]
+fn keychain_change_with_storage_refuses_non_default_override_of_inherited_default_brokered_key() {
+    let mut storage = storage_with_values();
+    let mut protected_marker = crate::companion::marker::Marker::empty(
+        VAULT,
+        crate::companion::marker::ProjectState::Active,
+    );
+    protected_marker.features.insert(
+        crate::companion::protection::PROTECTION_FEATURE.to_owned(),
+        crate::companion::protection::protected_feature_entry(),
+    );
+    storage.values.insert(
+        marker_account(VAULT),
+        String::from_utf8(protected_marker.encode().expect("encode protected marker"))
+            .expect("marker utf-8"),
+    );
+    let brokered_account = record_account(crate::companion::protection::BROKERED_KIND, VAULT, None);
+    let mut mirror = crate::BrokeredMirror::default();
+    mirror.0.entry("default".to_owned()).or_default().insert(
+        "DATABASE_URL".to_owned(),
+        crate::BrokeredKeyEntry {
+            binding_id: "b-pg-1".to_owned(),
+            generation: 1,
+            kind: "postgresql".to_owned(),
+            label: "db.internal:5432/app".to_owned(),
+            hidden_form: "postgres://user:[hidden]@db.internal:5432/app".to_owned(),
+            placeholder_shape: "pg".to_owned(),
+        },
+    );
+    storage.values.insert(
+        brokered_account,
+        serde_json::to_string(&mirror).expect("serialize brokered mirror"),
+    );
+
+    let edits = vec![crate::overrides::Edit::Set {
+        environment: "stage".to_owned(),
+        key: "DATABASE_URL".to_owned(),
+        value: zeroize::Zeroizing::new("postgres://raw".to_owned()),
+    }];
+    let _scope = crate::companion::LockScope::enter();
+    let err = crate::keychain::overrides::change_with_storage(
+        &mut storage,
+        VAULT,
+        &edits,
+        crate::overrides::Expect::Nothing,
+    )
+    .expect_err(
+        "change_with_storage must refuse non-default override of inherited default brokered key",
+    );
+    assert!(
+        err.contains("converted key") && err.contains("DATABASE_URL"),
+        "unexpected error: {err}"
+    );
+}

@@ -791,7 +791,7 @@ pub fn inspect_project_env_key(
     } else if child.protection().is_protected() {
         let is_hidden = raw_effective_value.as_deref().map_or_else(
             || env_key_in_set(child.hidden_keys(), key),
-            |v| child.is_value_hidden(key, v),
+            |v| child.is_value_hidden(key, v) || value_looks_secret(v),
         );
         if is_hidden {
             let masked = raw_effective_value
@@ -1030,7 +1030,7 @@ fn key_name_looks_secret(key: &str) -> bool {
 }
 
 fn value_looks_secret(value: &str) -> bool {
-    let trimmed = value.trim();
+    let trimmed = value.trim_matches(|c: char| c.is_whitespace() || c.is_control());
     if lpm_common::secret_mask::known_key_prefix(trimmed).is_some() || value.contains("-----BEGIN ")
     {
         return true;

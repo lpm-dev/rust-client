@@ -157,15 +157,24 @@ pub(super) fn change_with_storage(
             matches!(edit, Edit::Set { environment, .. } if environment != lpm_env::DEFAULT_ENVIRONMENT)
         });
         if has_non_default_sets && brokered.is_present() {
-            let values_map =
-                super::companion_gate::read_values_excluding_overrides(&mut listed, vault_id)?
-                    .map(|text| {
-                        crate::selected_environment::parse_all_exact(&text).map_err(|error| {
-                            format!("vault keychain data is not valid JSON: {error}")
-                        })
-                    })
-                    .transpose()?
-                    .map(crate::ZeroizingEnvironments);
+            let raw_values =
+                super::companion_gate::read_values_excluding_overrides(&mut listed, vault_id)?;
+            let (values_projected, _) = crate::broker::take_current_scope_values_projection();
+            if values_projected {
+                return Err(crate::broker::format_env_broker_error(
+                    &crate::broker::BrokerError::new(
+                        crate::broker::BrokerErrorCode::ScopeDenied,
+                        "refusing to validate personal overrides against a projected partial view; approve all environment classes in LPM Vault",
+                    ),
+                ));
+            }
+            let values_map = raw_values
+                .map(|text| {
+                    crate::selected_environment::parse_all_exact(&text)
+                        .map_err(|error| format!("vault keychain data is not valid JSON: {error}"))
+                })
+                .transpose()?
+                .map(crate::ZeroizingEnvironments);
             crate::check_override_edits_against_effective_brokered(
                 &brokered,
                 edits,

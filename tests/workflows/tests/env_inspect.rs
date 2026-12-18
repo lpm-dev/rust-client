@@ -961,9 +961,12 @@ fn env_inspect_masks_unprotected_secrets_sanitizes_control_bytes_and_matches_sta
     assert_eq!(same_val_default_json["value"], "from-schema");
 
     // 8. Recognizable secrets in a client-prefixed schema default or with trailing newline
-    //    must still be hidden in both human and JSON output.
-    let newline_secret = "sk_live_NEWLINE_CLIENT_SECRET_77\n";
-    let default_secret = "sk_live_SCHEMA_DEFAULT_SECRET_88";
+    //    or control byte must be hidden in BOTH human and JSON output, on both unprotected
+    //    and protected projects.
+    let newline_secret_body = "NEWLINE_CLIENT_SECRET_77";
+    let newline_secret = format!("sk_live_{newline_secret_body}\n");
+    let default_secret_body = "SCHEMA_DEFAULT_SECRET_88";
+    let default_secret = format!("sk_live_{default_secret_body}");
     let set_nl = lpm(&project)
         .args(["env", "set", &format!("VITE_NL_SECRET={newline_secret}")])
         .output()
@@ -983,25 +986,64 @@ fn env_inspect_masks_unprotected_secrets_sanitizes_control_bytes_and_matches_sta
         ),
     );
 
-    let nl_json = parse_json(
-        &lpm(&project)
-            .env_remove("VITE_NL_SECRET")
-            .args(["env", "inspect", "VITE_NL_SECRET", "--json"])
+    let assert_secret_masked = |key: &str, body: &str, extra_env: Option<(&str, &str)>| {
+        let mut json_cmd = lpm(&project);
+        let mut human_cmd = lpm(&project);
+        if let Some((ek, ev)) = extra_env {
+            json_cmd.env(ek, ev);
+            human_cmd.env(ek, ev);
+        } else {
+            json_cmd.env_remove(key);
+            human_cmd.env_remove(key);
+        }
+        let j = parse_json(
+            &json_cmd
+                .args(["env", "inspect", key, "--json"])
+                .output()
+                .expect("inspect json"),
+            "inspect secret json",
+        );
+        assert_eq!(j["visibility"], "hidden", "{key} must be hidden in json");
+        let j_val = j["value"].as_str().unwrap_or_default();
+        assert!(
+            !j_val.contains(body),
+            "{key} leaked secret body in json: {j_val}"
+        );
+        let h_out = human_cmd
+            .args(["env", "inspect", key])
             .output()
-            .expect("inspect VITE_NL_SECRET"),
-        "inspect VITE_NL_SECRET",
-    );
-    assert_eq!(nl_json["visibility"], "hidden");
-    assert_ne!(nl_json["value"], newline_secret);
+            .expect("inspect human");
+        assert!(h_out.status.success());
+        let h_text = String::from_utf8_lossy(&h_out.stdout);
+        assert!(
+            !h_text.contains(body),
+            "{key} leaked secret body in human output: {h_text}"
+        );
+    };
 
-    let def_sec_json = parse_json(
-        &lpm(&project)
-            .env_remove("VITE_DEFAULT_SECRET")
-            .args(["env", "inspect", "VITE_DEFAULT_SECRET", "--json"])
-            .output()
-            .expect("inspect VITE_DEFAULT_SECRET"),
-        "inspect VITE_DEFAULT_SECRET",
+    assert_secret_masked("VITE_NL_SECRET", newline_secret_body, None);
+    assert_secret_masked("VITE_DEFAULT_SECRET", default_secret_body, None);
+    assert_secret_masked(
+        "VITE_ESC_SHELL",
+        "ESC_TAIL_SECRET_99",
+        Some(("VITE_ESC_SHELL", "sk_live_ESC_TAIL_SECRET_99\x1b")),
     );
-    assert_eq!(def_sec_json["visibility"], "hidden");
-    assert_ne!(def_sec_json["value"], default_secret);
+
+    // Enable Vault protection and confirm recognizable secrets in client-prefixed schema defaults
+    // and newline-terminated parent shell values are STILL masked in both human and JSON output.
+    let mut record = ProtectionRecord::empty(&vault_id);
+    record.public.insert(
+        "default".to_owned(),
+        BTreeSet::from(["VITE_DEFAULT_SECRET".to_owned()]),
+    );
+    with_project_vault_env(&project, || {
+        lpm_vault::test_protection::plant_protected_project(project.path(), &record, None)
+            .expect("plant protection")
+    });
+    assert_secret_masked("VITE_DEFAULT_SECRET", default_secret_body, None);
+    assert_secret_masked(
+        "VITE_NL_SHELL",
+        "PROTECTED_NL_SHELL_55",
+        Some(("VITE_NL_SHELL", "sk_live_PROTECTED_NL_SHELL_55\n")),
+    );
 }
