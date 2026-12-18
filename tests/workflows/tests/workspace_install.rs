@@ -6656,7 +6656,7 @@ async fn a_workspace_lockfile_from_before_optional_peer_edges_takes_a_member_wit
             install_in(&project, &mock, ".", &["--recursive", "--force"]);
             assert_eq!(
                 workspace_peer_consumer_edge(&project),
-                (15, true),
+                (lpm_lockfile::LOCKFILE_VERSION, true),
                 "{context}: resolving every importer again records the edge"
             );
         }

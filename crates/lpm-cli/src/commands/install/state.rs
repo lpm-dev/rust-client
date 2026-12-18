@@ -616,8 +616,15 @@ pub(super) async fn run_install_freshness_phase(
                 crate::install_state::parse_libc_answers_line(&state) == Some(expected.as_str())
             })
         });
-    let fast_path_base_eligible =
-        install_state.up_to_date && compatibility_bins_ready && libc_answers_current;
+    let has_patched_dependencies = input
+        .package
+        .lpm
+        .as_ref()
+        .is_some_and(|lpm| !lpm.patched_dependencies.is_empty());
+    let fast_path_base_eligible = install_state.up_to_date
+        && !has_patched_dependencies
+        && compatibility_bins_ready
+        && libc_answers_current;
     let route_table = fast_path_base_eligible
         .then(|| RouteTable::from_env_and_filesystem(input.project_dir).ok())
         .flatten();
@@ -1325,12 +1332,14 @@ fn decide_dependency_engine_freshness(
 pub(super) fn materialize_empty_install_artifacts(
     project_dir: &Path,
     current_importer_snapshot: &lpm_lockfile::ImporterSnapshot,
+    current_lockfile_patches: &lpm_lockfile::LockfilePatches,
 ) -> Result<bool, LpmError> {
     let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     let mut lockfile = lpm_lockfile::Lockfile::default();
     lockfile
         .importers
         .insert(".".to_string(), current_importer_snapshot.clone());
+    lockfile.patches = current_lockfile_patches.clone();
     let wrote_lockfile = if workspace_lockfile::stage(&lockfile) {
         false
     } else if lpm_lockfile::Lockfile::read_shared(&lockfile_path)

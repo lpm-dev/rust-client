@@ -129,10 +129,10 @@ async fn flow_install_patch_patch_commit_install_persists_patch() {
     );
 }
 
-/// An install that writes a patch into a link entry first removes the
-/// entry's tree snapshot, so if the install stops partway through its
-/// writes, the next install compares the package's content and repairs it
-/// instead of trusting the unchanged package root.
+/// An install that writes a patch into a link entry records a patched tree
+/// snapshot with full layout content (and no shallow guard), so if stray files
+/// appear below the package root, the next install walks the tree and repairs
+/// the entry instead of trusting the unchanged package root.
 #[tokio::test]
 async fn an_install_interrupted_while_writing_a_patch_is_repaired_by_the_next_install() {
     let (project, mock) = install_with_a_committed_patch().await;
@@ -150,7 +150,7 @@ async fn an_install_interrupted_while_writing_a_patch_is_repaired_by_the_next_in
         })
         .collect();
     assert_eq!(patched.len(), 1, "{patched:?}");
-    assert!(!patched[0].join(".lpm-tree-snapshot.json").exists());
+    assert!(patched[0].join(".lpm-tree-snapshot.json").exists());
     // What a write that stopped partway leaves below the package root.
     let residue = patched[0].join("node_modules/ms/lib/.partial-write");
     std::fs::write(&residue, b"partial").unwrap();

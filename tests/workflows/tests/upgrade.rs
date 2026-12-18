@@ -1798,7 +1798,8 @@ async fn workspace_member_upgrade_preserves_the_sibling_root_lockfile_projection
         lpm_lockfile::LockfilePatch {
             path: "patches/sibling.patch".into(),
             sha256: "sha256-sibling".into(),
-            original_integrity: "sha512-sibling".into(),
+            original_integrity: Some("sha512-sibling".into()),
+            applied: Default::default(),
         },
     );
     let mut root_lockfile = lpm_lockfile::Lockfile::new();

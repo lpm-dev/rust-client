@@ -2952,11 +2952,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
         }
         Commands::Patch(args) => {
-            let lifecycle_args::PatchArgs {
-                key,
-            } = args;
+            let lifecycle_args::PatchArgs { key, range } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            commands::patch::run_patch(&cwd, &key, cli.json).await
+            commands::patch::run_patch(&cwd, &key, range.as_deref(), cli.json).await
         }
         Commands::PatchCommit(args) => {
             let lifecycle_args::PatchCommitArgs {

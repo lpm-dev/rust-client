@@ -754,6 +754,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) gate_stats: Arc<GateStats>,
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
+    pub(super) require_locked_applied_patches: bool,
     pub(super) lockfile_provenance:
         &'a std::collections::BTreeMap<String, lpm_lockfile::LockedProvenance>,
     pub(super) trust_policy: &'a lpm_resolver::ResolverPolicy,
@@ -1016,6 +1017,7 @@ pub(super) async fn run_online_fetch_phase(
         gate_stats,
         current_patches,
         current_lockfile_patches,
+        require_locked_applied_patches,
         lockfile_provenance,
         trust_policy,
         used_lockfile,
@@ -1085,7 +1087,19 @@ pub(super) async fn run_online_fetch_phase(
     // Pre-compute the per-target patch fingerprint map so each `LinkTarget`
     // carries its own `Some("p-…")` when patched. v2's GraphKey folds it in,
     // splitting patched installs into project-isolated link entries.
-    let patch_fingerprints = compute_patch_fingerprints(current_patches, current_lockfile_patches)?;
+    let patch_fingerprints = compute_patch_fingerprints(
+        current_patches,
+        current_lockfile_patches,
+        Some(project_dir),
+        require_locked_applied_patches,
+        packages.iter().map(|pkg| {
+            (
+                pkg.name.as_str(),
+                pkg.version.as_str(),
+                pkg.integrity.as_deref(),
+            )
+        }),
+    )?;
 
     if used_lockfile {
         use futures::stream::{self, StreamExt as _, TryStreamExt as _};
@@ -1237,8 +1251,9 @@ pub(super) async fn run_online_fetch_phase(
     // as one batch. `LPM_SERIAL_LINK=1` reverts to the single-shot
     // `link_packages` path. The hoisted linker uses the serial path because
     // it has a different layout model.
-    let serial_link =
-        defer_link_for_peer_validation || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
+    let serial_link = defer_link_for_peer_validation
+        || !current_patches.is_empty()
+        || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
     let v2_mode = store_v2_handle.is_some();
     if let Some(store_v2) = store_v2_handle.as_ref() {
         fetch_stage_timings.local_source_count +=

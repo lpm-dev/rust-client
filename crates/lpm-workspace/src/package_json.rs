@@ -491,6 +491,10 @@ pub struct PnpmRaw {
     #[serde(default, rename = "patchedDependencies")]
     pub patched_dependencies: serde_json::Value,
 
+    /// `pnpm.allowUnusedPatches` — mirrored into `lpm.allowUnusedPatches` during migration.
+    #[serde(default, rename = "allowUnusedPatches")]
+    pub allow_unused_patches: Option<bool>,
+
     /// `pnpm.peerDependencyRules` — captured raw so the migrate
     /// translator can parse the three sub-keys (`ignoreMissing`,
     /// `allowedVersions`, `allowAny`) and so the install-time +
@@ -632,23 +636,21 @@ pub struct LpmConfig {
     #[serde(default)]
     pub overrides: HashMap<String, String>,
 
-    /// Local-only patches applied to packages after install (the
-    /// `patch-package` workflow). Map of selector → patch metadata.
+    /// Local-only patches applied to packages after install.
     ///
-    /// Selector format: `"<name>@<exact-version>"` (e.g.,
-    /// `"lodash@4.17.21"`). Only exact-version pins are accepted today;
-    /// range selectors are not supported yet.
-    ///
-    /// The patch metadata records the path to the `.patch` file (under
-    /// `patches/` next to this `package.json`) and the SRI integrity
-    /// hash of the original store entry the patch was authored against.
-    /// On every install, the patch engine verifies the store entry's
-    /// `.integrity` matches `originalIntegrity` — any drift is a hard
-    /// install error.
-    ///
-    /// See [`PatchedDependencyEntry`] for the on-disk shape.
+    /// Keys may be exact pins (`"lodash@4.17.21"`), semver ranges
+    /// (`"lodash@^4.17.0"`, `"lodash@4.x"`), or bare package names (`"lodash"`,
+    /// `"@scope/pkg"`). Exact pins record `originalIntegrity` in `package.json`;
+    /// range and unversioned selectors bind per-version baseline integrities in
+    /// `lpm.lock`.
     #[serde(default, rename = "patchedDependencies")]
     pub patched_dependencies: HashMap<String, PatchedDependencyEntry>,
+
+    /// When `true`, declared `lpm.patchedDependencies` selectors that match no
+    /// installed package emit a warning instead of failing the install.
+    /// Patch file path safety and SHA-256 checksums are still validated.
+    #[serde(default, rename = "allowUnusedPatches")]
+    pub allow_unused_patches: Option<bool>,
 
     /// Peer-dependency rules for the resolver. Uses the
     /// `pnpm.peerDependencyRules` shape verbatim so `lpm migrate` can
@@ -1013,17 +1015,16 @@ pub struct PatchedDependencyEntry {
     /// Windows correctly.
     pub path: String,
 
-    /// SRI integrity hash (`sha512-<base64>`) of the store entry the
-    /// patch was authored against. Read from `<store_dir>/.integrity`
-    /// at `lpm patch-commit` time, recorded into `package.json`, and
-    /// re-verified on every subsequent `lpm install`.
-    ///
-    /// If the store entry's `.integrity` no longer matches this value
-    /// (e.g., the user re-installed lodash from a different upstream
-    /// version), the patch engine refuses to apply and emits a hard
-    /// install error naming the package and both fingerprints.
-    #[serde(rename = "originalIntegrity")]
-    pub original_integrity: String,
+    /// SRI integrity hash (`sha512-<base64>`) of the store entry an exact-pin
+    /// patch was authored against. Required for exact pins (`name@1.2.3`);
+    /// omitted for range and unversioned selectors whose per-version baseline
+    /// integrities are bound in `lpm.lock`.
+    #[serde(
+        default,
+        rename = "originalIntegrity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub original_integrity: Option<String>,
 }
 
 pub fn read_package_json(path: &Path) -> Result<PackageJson, WorkspaceError> {
