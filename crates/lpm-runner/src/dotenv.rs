@@ -1809,6 +1809,60 @@ pub(crate) fn load_project_env_layers_with_vault_env(
     policy: OverridePolicy,
     vault_env: Option<&[String]>,
 ) -> Result<ProjectEnvLayers, LpmError> {
+    let mut cache = DotenvFileCache::default();
+    load_project_env_layers_with_vault_env_cached(
+        project_dir,
+        env_name,
+        configured_file_path,
+        lpm_config,
+        policy,
+        vault_env,
+        &mut cache,
+    )
+}
+
+/// Loads project env layers and also resolves the winning `.env*` filename for
+/// `target_key` from the exact same `DotenvFileCache` snapshot without reading
+/// files twice or cloning secret values.
+pub(crate) fn load_project_env_layers_for_inspect(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    configured_file_path: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+    vault_env: Option<&[String]>,
+    target_key: &str,
+) -> Result<(ProjectEnvLayers, Option<String>), LpmError> {
+    let mut cache = DotenvFileCache::default();
+    let layers = load_project_env_layers_with_vault_env_cached(
+        project_dir,
+        env_name,
+        configured_file_path,
+        lpm_config,
+        policy,
+        vault_env,
+        &mut cache,
+    )?;
+    let source = find_key_in_dotenv_cascade_cached(
+        project_dir,
+        env_name,
+        configured_file_path,
+        lpm_config,
+        target_key,
+        &mut cache,
+    )?;
+    Ok((layers, source))
+}
+
+fn load_project_env_layers_with_vault_env_cached(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    configured_file_path: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+    vault_env: Option<&[String]>,
+    cache: &mut DotenvFileCache,
+) -> Result<ProjectEnvLayers, LpmError> {
     if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
         && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
     {
@@ -1824,11 +1878,12 @@ pub(crate) fn load_project_env_layers_with_vault_env(
         lpm_env::resolver::validate_env_name(env_name).map_err(LpmError::EnvValidation)?;
     }
 
-    let mut loaded = load_project_env_files_with_config(
+    let mut loaded = load_project_env_files_with_config_cached(
         project_dir,
         env_name,
         configured_file_path,
         lpm_config,
+        cache,
     )?;
 
     if !loaded.is_empty() {
@@ -2112,14 +2167,20 @@ pub fn load_project_env_files_with_config_cached(
     Ok(loaded)
 }
 
-/// Maps each key defined in the project's `.env` file cascade to the relative
-/// filename of the winning `.env` file, before `process.env` filtering.
-pub(crate) fn load_project_env_file_sources(
+/// Returns the relative filename of the winning `.env*` file defining
+/// `target_key` using the already-populated `cache` (zero extra disk reads and
+/// zero secret value cloning).
+fn find_key_in_dotenv_cascade_cached(
     project_dir: &Path,
     env_name: Option<&str>,
     configured_file_path: Option<&str>,
     lpm_config: Option<&lpm_json::LpmJsonConfig>,
-) -> Result<HashMap<String, String>, LpmError> {
+    target_key: &str,
+    cache: &mut DotenvFileCache,
+) -> Result<Option<String>, LpmError> {
+    if is_denied_env_var(target_key) {
+        return Ok(None);
+    }
     let file_paths: Vec<String> = if let Some(env_name) = env_name
         && let Some(config) = lpm_config
         && let Some(envs_config) = &config.environments
@@ -2128,8 +2189,7 @@ pub(crate) fn load_project_env_file_sources(
             Ok(chain) => {
                 let mut paths = Vec::with_capacity(chain.len() * 2);
                 for file_path in chain {
-                    paths.push(format!("{file_path}.local"));
-                    let local = paths.pop().unwrap();
+                    let local = format!("{file_path}.local");
                     paths.push(file_path);
                     paths.push(local);
                 }
@@ -2157,18 +2217,19 @@ pub(crate) fn load_project_env_file_sources(
         standard_dotenv_paths(env_name)
     };
 
-    let mut cache = DotenvFileCache::default();
-    let mut sources = HashMap::new();
+    let mut winning_file: Option<String> = None;
     for path in file_paths {
-        let mut parsed = HashMap::new();
-        merge_cached_env_file(&mut parsed, project_dir, &path, &mut cache)?;
-        for key in parsed.into_keys() {
-            if !is_denied_env_var(&key) {
-                insert_project_env(&mut sources, key, path.clone());
-            }
+        let parsed = cache.load_file(project_dir, &path)?;
+        let matches = if cfg!(windows) {
+            parsed.keys().any(|k| k.eq_ignore_ascii_case(target_key))
+        } else {
+            parsed.contains_key(target_key)
+        };
+        if matches {
+            winning_file = Some(path);
         }
     }
-    Ok(sources)
+    Ok(winning_file)
 }
 
 fn standard_dotenv_paths(mode: Option<&str>) -> Vec<String> {
@@ -2434,9 +2495,10 @@ fn evaluate_child_env_with_case_policy(
                 }
             }
         }
-        let mut errors =
-            validator.validate_with_default_policy(vars, context, |key| !is_denied_env_var(key));
         let is_brokered_key = |key: &str| {
+            if !protection.is_protected() {
+                return false;
+            }
             let in_requested = !requested_environment.is_empty()
                 && matches!(
                     brokered_has_key(brokered, requested_environment, key),
@@ -2449,15 +2511,12 @@ fn evaluate_child_env_with_case_policy(
                 );
             in_requested || in_values
         };
-        if protection.is_protected() {
-            // Converted (brokered) credentials are absent from Vault values by
-            // design and satisfied at runtime by the broker; `env print` checks
-            // brokered required keys directly to report `required_key_hidden`.
-            errors.retain(|error| {
-                !(matches!(error.kind, lpm_env::ValidationErrorKind::Missing)
-                    && is_brokered_key(&error.key))
-            });
-        }
+        let mut errors = validator.validate_with_brokered_policy(
+            vars,
+            context,
+            |key| !is_denied_env_var(key),
+            is_brokered_key,
+        );
         let inherits = |name: &str| {
             schema.vars.contains_key(name) && !crate::shell::inherited_env_is_stripped(name)
         };

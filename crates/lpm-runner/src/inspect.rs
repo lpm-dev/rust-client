@@ -247,8 +247,9 @@ pub fn inspect_project_env_key(
     options: InspectEnvOptions<'_>,
 ) -> Result<InspectKeyResult, LpmError> {
     if !lpm_env::is_valid_env_var_name(key) {
+        let safe_key = sanitize_terminal_inline(key.split('=').next().unwrap_or(key));
         return Err(LpmError::EnvValidation(format!(
-            "invalid environment variable name '{key}'"
+            "invalid environment variable name '{safe_key}'"
         )));
     }
     let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::EnvValidation)?;
@@ -264,19 +265,14 @@ pub fn inspect_project_env_key(
     let load_mode = dotenv::resolved_load_mode(&resolved);
     let file_path = resolved.file_path.as_deref();
 
-    let dotenv_sources = dotenv::load_project_env_file_sources(
-        project_dir,
-        load_mode,
-        file_path,
-        config.as_ref(),
-    )?;
-    let layers = dotenv::load_project_env_layers_with_vault_env(
+    let (layers, dotenv_file_label) = dotenv::load_project_env_layers_for_inspect(
         project_dir,
         load_mode,
         file_path,
         config.as_ref(),
         OverridePolicy::Apply,
-        vault_env.as_deref(),
+        vault_env,
+        key,
     )?;
 
     let values_env = layers.values_environment().to_owned();
@@ -318,7 +314,6 @@ pub fn inspect_project_env_key(
             .and_then(|c| c.services.get(service_name))
             .and_then(|svc| env_map_get(&svc.env, key).cloned())
     });
-    let dotenv_file_label = env_map_get(&dotenv_sources, key).cloned();
     let process_env_value = read_inherited_process_env(key);
 
     let mut child = layers.compose(config.as_ref(), options.service)?;
@@ -330,6 +325,18 @@ pub fn inspect_project_env_key(
         service: options.service,
     };
 
+    let schema_entry = schema_ref.and_then(|s| {
+        s.vars.get_key_value(key).or_else(|| {
+            if cfg!(windows) {
+                s.vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))
+            } else {
+                None
+            }
+        })
+    });
+    let schema_key = schema_entry.map_or(key, |(k, _)| k.as_str());
+    let schema_rule = schema_entry.map(|(_, r)| r);
+
     // Determine whether a broker stand-in is active before evaluating schema rules
     // so Through LPM credentials are never re-evaluated against `lpm.json`.
     let active_broker = if !is_denied_env_var(key) && !stripped_by_vault_env {
@@ -340,24 +347,32 @@ pub fn inspect_project_env_key(
 
     let mut key_schema_problems: Vec<String> = Vec::new();
     let schema_default_value = if active_broker.is_none() {
-        let before_had_key = env_map_get(child.vars(), key).is_some();
+        let before_eval_val = env_map_get(child.vars(), key).cloned();
         let verdict = child.evaluate(validator.as_ref(), eval_context)?;
         for err in &verdict.errors {
             if error_mentions_key(err, key) {
                 key_schema_problems.push(err.format_without_value());
             }
         }
-        let after_val = env_map_get(child.vars(), key).cloned();
-        if !before_had_key && process_env_value.is_none() {
-            after_val
-        } else {
-            None
+        let after_eval_val = env_map_get(child.vars(), key).cloned();
+        match (&before_eval_val, &after_eval_val) {
+            (None, Some(after)) => {
+                // Applied if process.env was absent, or process.env was "" and replaced by default.
+                if process_env_value.as_deref() != Some(after.as_str()) {
+                    Some(after.clone())
+                } else {
+                    None
+                }
+            }
+            (Some(before), Some(after)) if before.is_empty() && after != before => {
+                Some(after.clone())
+            }
+            _ => None,
         }
     } else {
         None
     };
 
-    let schema_rule = schema_ref.and_then(|s| s.vars.get(key));
     let schema_has_default = schema_rule.is_some_and(|rule| {
         rule.default.is_some()
             || rule
@@ -382,21 +397,71 @@ pub fn inspect_project_env_key(
                 ));
             }
             (WinningSource::BrokerStandin, None)
+        } else if let Some(val) = post_filter_override_set {
+            if val.is_empty() && let Some(default_val) = schema_default_value {
+                (WinningSource::SchemaDefault, Some(default_val))
+            } else {
+                winning_env = Some(requested_vault_env.clone());
+                (WinningSource::PersonalOverrideSet, Some(val))
+            }
+        } else if let Some(val) = service_env_value.clone() {
+            if post_filter_override_unset {
+                if let Some(proc_val) = process_env_value.clone() {
+                    if proc_val.is_empty() && let Some(default_val) = schema_default_value {
+                        override_unset_note = Some(
+                            "personal override unset dropped project and Vault values; schema default supplies the effective value"
+                                .to_owned(),
+                        );
+                        (WinningSource::SchemaDefault, Some(default_val))
+                    } else {
+                        override_unset_passthrough = true;
+                        override_unset_note = Some(
+                            "personal override unset dropped project and Vault values, but the inherited shell environment variable still reaches the child process"
+                                .to_owned(),
+                        );
+                        (WinningSource::ProcessEnv, Some(proc_val))
+                    }
+                } else if let Some(default_val) = schema_default_value {
+                    override_unset_note = Some(
+                        "personal override unset dropped project and Vault values; schema default supplies the effective value"
+                            .to_owned(),
+                    );
+                    (WinningSource::SchemaDefault, Some(default_val))
+                } else {
+                    winning_env = Some(requested_vault_env.clone());
+                    override_unset_note = Some(
+                        "personal override unset removes project and Vault values on this machine"
+                            .to_owned(),
+                    );
+                    (WinningSource::PersonalOverrideUnset, None)
+                }
+            } else if val.is_empty() && let Some(default_val) = schema_default_value {
+                (WinningSource::SchemaDefault, Some(default_val))
+            } else {
+                winning_env = Some(requested_vault_env.clone());
+                (WinningSource::ServiceEnv, Some(val))
+            }
         } else if stripped_by_vault_env && schema_default_value.is_none() {
             (WinningSource::FilteredByVaultEnv, None)
-        } else if let Some(val) = post_filter_override_set {
-            winning_env = Some(requested_vault_env.clone());
-            (WinningSource::PersonalOverrideSet, Some(val))
         } else if post_filter_override_unset {
             winning_env = Some(requested_vault_env.clone());
             if let Some(val) = process_env_value.clone() {
-                override_unset_passthrough = true;
-                override_unset_note = Some(
-                    "personal override unset dropped project and Vault values, but the inherited shell environment variable still reaches the child process"
-                        .to_owned(),
-                );
-                winning_env = None;
-                (WinningSource::ProcessEnv, Some(val))
+                if val.is_empty() && let Some(default_val) = schema_default_value {
+                    override_unset_note = Some(
+                        "personal override unset dropped project and Vault values; schema default supplies the effective value"
+                            .to_owned(),
+                    );
+                    winning_env = None;
+                    (WinningSource::SchemaDefault, Some(default_val))
+                } else {
+                    override_unset_passthrough = true;
+                    override_unset_note = Some(
+                        "personal override unset dropped project and Vault values, but the inherited shell environment variable still reaches the child process"
+                            .to_owned(),
+                    );
+                    winning_env = None;
+                    (WinningSource::ProcessEnv, Some(val))
+                }
             } else if let Some(val) = schema_default_value {
                 override_unset_note = Some(
                     "personal override unset dropped project and Vault values; schema default supplies the effective value"
@@ -411,34 +476,43 @@ pub fn inspect_project_env_key(
                 );
                 (WinningSource::PersonalOverrideUnset, None)
             }
-        } else if let Some(val) = service_env_value.clone() {
-            winning_env = Some(requested_vault_env.clone());
-            (WinningSource::ServiceEnv, Some(val))
         } else if let Some(val) = post_filter_vault_value {
-            winning_env = Some(values_env.clone());
-            if fell_back_to_default {
-                fallback_explanation = Some(format!(
-                    "environment '{requested_vault_env}' has no stored Vault values, so LPM fell back to '{values_env}' for the whole environment"
-                ));
-                (WinningSource::VaultDefaultFallback, Some(val))
+            if val.is_empty() && let Some(default_val) = schema_default_value {
+                (WinningSource::SchemaDefault, Some(default_val))
             } else {
-                (WinningSource::VaultEnv, Some(val))
+                winning_env = Some(values_env.clone());
+                if fell_back_to_default {
+                    fallback_explanation = Some(format!(
+                        "environment '{requested_vault_env}' has no stored Vault values or bindings, so LPM fell back to '{values_env}' for the whole environment"
+                    ));
+                    (WinningSource::VaultDefaultFallback, Some(val))
+                } else {
+                    (WinningSource::VaultEnv, Some(val))
+                }
             }
         } else if let Some(val) = process_env_value.clone() {
-            // Inherited process.env takes precedence over `.env` files in `lpm run`.
-            (WinningSource::ProcessEnv, Some(val))
+            if val.is_empty() && let Some(default_val) = schema_default_value {
+                (WinningSource::SchemaDefault, Some(default_val))
+            } else {
+                // Inherited process.env takes precedence over `.env` files in `lpm run`.
+                (WinningSource::ProcessEnv, Some(val))
+            }
         } else if dotenv_file_label.is_some()
             && let Some(val) = env_map_get(child.vars(), key).cloned()
         {
-            winning_env = Some(requested_vault_env.clone());
-            (WinningSource::DotenvFile, Some(val))
+            if let Some(default_val) = schema_default_value {
+                (WinningSource::SchemaDefault, Some(default_val))
+            } else {
+                winning_env = Some(requested_vault_env.clone());
+                (WinningSource::DotenvFile, Some(val))
+            }
         } else if let Some(val) = schema_default_value {
             (WinningSource::SchemaDefault, Some(val))
         } else {
             (WinningSource::Missing, None)
         };
 
-    // Build ordered layer presence list (highest precedence first; labels only — never values or equality checks).
+    // Build ordered layer presence list (highest precedence first; labels only).
     let mut layer_list: Vec<LayerPresence> = Vec::new();
     if let Some((broker_env, _)) = &active_broker_lookup {
         let status = if winning_source == WinningSource::BrokerStandin {
@@ -529,7 +603,7 @@ pub fn inspect_project_env_key(
         layer_list.push(LayerPresence {
             source: src,
             label,
-            environment: Some(values_env),
+            environment: Some(values_env.clone()),
             status,
         });
     }
@@ -561,7 +635,7 @@ pub fn inspect_project_env_key(
         layer_list.push(LayerPresence {
             source: WinningSource::DotenvFile,
             label: file_label,
-            environment: Some(requested_vault_env),
+            environment: Some(requested_vault_env.clone()),
             status,
         });
     }
@@ -589,11 +663,18 @@ pub fn inspect_project_env_key(
         lpm_vault::EffectiveProtection::FailClosed { .. }
     );
     let schema_secret = schema_rule.is_some_and(|r| r.secret);
+    let schema_explicitly_public = schema_rule.is_some_and(|r| !r.secret);
     let (visibility, display_value, brokered_summary) =
         if let Some((broker_env, entry)) = active_broker {
-            let authoritative = vault_id
-                .as_deref()
-                .and_then(|vid| query_authoritative_binding_metadata(vid, &broker_env, key));
+            let authoritative = vault_id.as_deref().and_then(|vid| {
+                query_authoritative_binding_metadata(
+                    vid,
+                    &broker_env,
+                    key,
+                    &entry.binding_id,
+                    entry.generation,
+                )
+            });
             let (
                 metadata_status,
                 preset_id,
@@ -609,17 +690,31 @@ pub fn inspect_project_env_key(
             ) = if let Some(auth) = authoritative {
                 (
                     BrokerMetadataStatus::Authoritative,
-                    auth.preset_id,
-                    Some(auth.state),
+                    auth.preset_id
+                        .as_deref()
+                        .map(|p| sanitize_terminal_inline(p).into_owned()),
+                    Some(sanitize_terminal_inline(&auth.state).into_owned()),
                     auth.held_reason
                         .as_deref()
                         .map(|r| sanitize_terminal_inline(r).into_owned()),
-                    Some(auth.hosts),
-                    Some(auth.placements_summary),
-                    Some(auth.path_policy_summary),
+                    Some(
+                        auth.hosts
+                            .iter()
+                            .take(64)
+                            .map(|h| sanitize_terminal_inline(h).into_owned())
+                            .collect(),
+                    ),
+                    Some(
+                        auth.placements_summary
+                            .iter()
+                            .take(32)
+                            .map(|p| sanitize_terminal_inline(p).into_owned())
+                            .collect(),
+                    ),
+                    Some(sanitize_terminal_inline(&auth.path_policy_summary).into_owned()),
                     Some(auth.is_admin_class),
                     sanitize_terminal_inline(&auth.label).into_owned(),
-                    auth.hidden_form,
+                    sanitize_terminal_inline(&auth.hidden_form).into_owned(),
                     auth.generation,
                 )
             } else {
@@ -633,7 +728,7 @@ pub fn inspect_project_env_key(
                     None,
                     None,
                     sanitize_terminal_inline(&entry.label).into_owned(),
-                    entry.hidden_form.clone(),
+                    sanitize_terminal_inline(&entry.hidden_form).into_owned(),
                     entry.generation,
                 )
             };
@@ -660,30 +755,38 @@ pub fn inspect_project_env_key(
                 Some(effective_hidden_form),
                 Some(summary),
             )
-        } else {
-            let is_hidden = fail_closed
-                || schema_secret
-                || raw_effective_value
-                    .as_deref()
-                    .map_or_else(
-                        || {
-                            child.protection().is_protected()
-                                && env_key_in_set(child.hidden_keys(), key)
-                        },
-                        |v| child.is_value_hidden(key, v),
-                    );
+        } else if fail_closed || schema_secret {
+            let masked = raw_effective_value.as_deref().map(|val| {
+                if fail_closed {
+                    format_generic_mask(key)
+                } else {
+                    format_hidden_display(key, val)
+                }
+            });
+            (KeyVisibility::Hidden, masked, None)
+        } else if child.protection().is_protected() {
+            let is_hidden = raw_effective_value.as_deref().map_or_else(
+                || env_key_in_set(child.hidden_keys(), key),
+                |v| child.is_value_hidden(key, v),
+            );
             if is_hidden {
-                let masked = raw_effective_value.as_deref().map(|val| {
-                    if fail_closed {
-                        format_generic_mask(key)
-                    } else {
-                        format_hidden_display(key, val)
-                    }
-                });
+                let masked = raw_effective_value
+                    .as_deref()
+                    .map(|val| format_hidden_display(key, val));
                 (KeyVisibility::Hidden, masked, None)
             } else {
                 (KeyVisibility::Public, raw_effective_value, None)
             }
+        } else if raw_effective_value.is_some() && !schema_explicitly_public {
+            // On an unprotected project, never disclose values by default unless
+            // explicitly declared non-secret in `envSchema`.
+            (
+                KeyVisibility::Hidden,
+                Some(format_generic_mask(key)),
+                None,
+            )
+        } else {
+            (KeyVisibility::Public, raw_effective_value, None)
         };
 
     let present = matches!(
@@ -698,10 +801,25 @@ pub fn inspect_project_env_key(
             | WinningSource::BrokerStandin
     );
 
+    let effective_required = validator.as_ref().is_some_and(|v| {
+        v.is_key_effectively_required(schema_key, child.vars(), eval_context, |k| {
+            lookup_brokered_for_env(
+                child.brokered(),
+                &requested_vault_env,
+                &values_env,
+                k,
+            )
+            .ok()
+            .flatten()
+            .is_some()
+        })
+    });
+
     let schema_inspection = build_schema_inspection(
         schema_ref,
         schema_rule,
         eval_context,
+        effective_required,
         visibility == KeyVisibility::ThroughLpm,
         key_schema_problems,
     );
@@ -709,7 +827,11 @@ pub fn inspect_project_env_key(
     let broker_suggestion = if visibility != KeyVisibility::ThroughLpm {
         config
             .as_ref()
-            .and_then(|c| c.broker_suggestions.get(key))
+            .and_then(|c| {
+                c.broker_suggestions
+                    .get(schema_key)
+                    .or_else(|| c.broker_suggestions.get(key))
+            })
             .map(|s| BrokerSuggestionSummary {
                 preset_id: s.preset_id.clone(),
                 reason: s
@@ -741,7 +863,7 @@ pub fn inspect_project_env_key(
         fallback_explanation,
         override_unset_passthrough,
         override_unset_note,
-        vault_env_allowlist: vault_env,
+        vault_env_allowlist: vault_env.map(|slice| slice.to_vec()),
         layers: layer_list,
         schema: schema_inspection,
         brokered: brokered_summary,
@@ -755,6 +877,8 @@ fn query_authoritative_binding_metadata(
     vault_id: &str,
     environment: &str,
     key: &str,
+    expected_binding_id: &str,
+    expected_generation: u64,
 ) -> Option<BindingMetadataProjection> {
     let home = lpm_vault::home_scope_for_current_process().ok()?;
     let request = InspectBindingsRequest {
@@ -764,12 +888,18 @@ fn query_authoritative_binding_metadata(
         key: Some(key.to_owned()),
     };
     let mut client = BrokerClient::from_env_or_system(env!("CARGO_PKG_VERSION"))
+        .with_hello_timeouts(Duration::from_millis(1500), Duration::from_millis(1500))
         .with_request_timeout(Duration::from_secs(3));
     let response = client.inspect_bindings(&request).ok()?;
     if !response.ok {
         return None;
     }
-    response.bindings.into_iter().find(|b| keys_match(&b.key, key))
+    response.bindings.into_iter().find(|b| {
+        keys_match(&b.key, key)
+            && b.environment == environment
+            && b.binding_id == expected_binding_id
+            && b.generation == expected_generation
+    })
 }
 
 fn lookup_brokered_for_env(
@@ -805,6 +935,7 @@ fn build_schema_inspection(
     schema: Option<&EnvSchema>,
     rule: Option<&EnvVarRule>,
     context: EvalContext<'_>,
+    effective_required: bool,
     is_through_lpm: bool,
     problems: Vec<String>,
 ) -> SchemaRuleInspection {
@@ -831,11 +962,7 @@ fn build_schema_inspection(
         };
     };
 
-    let required = rule.required
-        || rule
-            .required_in
-            .iter()
-            .any(|selector| selector.matches(context));
+    let required = effective_required;
     let has_default = rule.default.is_some()
         || rule
             .defaults_in

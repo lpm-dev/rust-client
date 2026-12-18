@@ -11,6 +11,7 @@ pub(super) fn env_set(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
+    let manifest_snapshot = super::write_validation::ManifestWriteSnapshot::capture(project_dir);
     let env_label = resolved_env.as_deref().unwrap_or("default");
     let request = super::value_input::Request {
         entries: &values.entries,
@@ -43,8 +44,7 @@ pub(super) fn env_set(
         .map(|assignment| (assignment.key.as_str(), assignment.value.as_str()))
         .collect();
 
-    let verify_snapshot =
-        || super::write_validation::verify_schema_snapshot_for_write(project_dir, config.as_ref());
+    let verify_snapshot = || manifest_snapshot.verify(project_dir, config.as_ref());
     let check = lpm_vault::SchemaWriteCheck {
         schema: config.as_ref().and_then(|c| c.env_schema.as_ref()),
         verify_snapshot: Some(&verify_snapshot),
@@ -350,10 +350,10 @@ pub(super) fn env_import(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let (resolved_env, config) = resolve_env_from_flag(env_input, project_dir)?;
+    let manifest_snapshot = super::write_validation::ManifestWriteSnapshot::capture(project_dir);
     let env_label = resolved_env.as_deref().unwrap_or("default");
 
-    let verify_snapshot =
-        || super::write_validation::verify_schema_snapshot_for_write(project_dir, config.as_ref());
+    let verify_snapshot = || manifest_snapshot.verify(project_dir, config.as_ref());
     let check = lpm_vault::SchemaWriteCheck {
         schema: config.as_ref().and_then(|c| c.env_schema.as_ref()),
         verify_snapshot: Some(&verify_snapshot),

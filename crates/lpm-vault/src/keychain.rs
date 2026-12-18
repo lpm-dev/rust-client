@@ -2413,7 +2413,9 @@ pub(crate) fn check_keys_writable_unlocked(
     crate::check_keys_against_brokered(&brokered, env, keys)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_mutate_vault_env_with_brokered<T, E>(
+    project_dir: &std::path::Path,
     vault_id: &str,
     project_name: &str,
     project_path: &str,
@@ -2444,21 +2446,40 @@ pub(crate) fn try_mutate_vault_env_with_brokered<T, E>(
         match operation(&environments, payload_digest, &brokered, &mut next_env) {
             Ok((result, changed)) => {
                 if changed {
-                    environments.insert(env.to_owned(), next_env);
-                    write_all_environments_with_storage_and_brokered(
+                    if !crate::is_listed(vault_id, &crate::links::link_folder_path(project_dir)) {
+                        match crate::links::require_for_write(directory, project_dir, vault_id) {
+                            Ok(folder) => crate::remember_listed(vault_id, folder),
+                            Err(err) => {
+                                crate::history::wipe_environment(&mut next_env);
+                                crate::history::wipe_values(&mut environments);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    if let Some(mut old_env) = environments.insert(env.to_owned(), next_env) {
+                        crate::history::wipe_environment(&mut old_env);
+                    }
+                    let commit_result = write_all_environments_with_storage_and_brokered(
                         &mut KeychainProjectStorage,
                         vault_id,
                         project_name,
                         project_path,
-                        std::borrow::Cow::Owned(environments),
+                        std::borrow::Cow::Borrowed(&environments),
                         &recording,
                         Vec::new(),
                         &brokered,
-                    )?;
+                    );
+                    crate::history::wipe_values(&mut environments);
+                    commit_result?;
+                } else {
+                    crate::history::wipe_environment(&mut next_env);
+                    crate::history::wipe_values(&mut environments);
                 }
                 Ok(Some(result))
             }
             Err(error) => {
+                crate::history::wipe_environment(&mut next_env);
+                crate::history::wipe_values(&mut environments);
                 inner_err = Some(error);
                 Ok(None)
             }

@@ -87,6 +87,7 @@ fn set(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let (environment, config) = environment_with_config(env_input, project_dir)?;
+    let manifest_snapshot = super::write_validation::ManifestWriteSnapshot::capture(project_dir);
     let request = super::value_input::Request {
         entries: &values.entries,
         stdin: values.stdin,
@@ -135,8 +136,7 @@ fn set(
         })
         .collect();
     edits.reverse();
-    let verify_snapshot =
-        || super::write_validation::verify_schema_snapshot_for_write(project_dir, config.as_ref());
+    let verify_snapshot = || manifest_snapshot.verify(project_dir, config.as_ref());
     let check = lpm_vault::SchemaWriteCheck {
         schema: config.as_ref().and_then(|c| c.env_schema.as_ref()),
         verify_snapshot: Some(&verify_snapshot),

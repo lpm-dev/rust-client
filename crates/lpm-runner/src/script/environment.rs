@@ -369,17 +369,17 @@ pub(crate) fn resolve_and_load_env_with_schema_validation(
     )
 }
 
-pub(crate) struct ResolvedScriptEnv {
+pub(crate) struct ResolvedScriptEnv<'a> {
     pub(crate) resolved: lpm_env::ResolvedEnv,
     pub(crate) source: &'static str,
-    pub(crate) vault_env: Option<Vec<String>>,
+    pub(crate) vault_env: Option<&'a [String]>,
 }
 
-pub(crate) fn resolve_env_for_script(
+pub(crate) fn resolve_env_for_script<'a>(
     script_name: Option<&str>,
     explicit_mode: Option<&str>,
-    config: Option<&lpm_json::LpmJsonConfig>,
-) -> Result<ResolvedScriptEnv, LpmError> {
+    config: Option<&'a lpm_json::LpmJsonConfig>,
+) -> Result<ResolvedScriptEnv<'a>, LpmError> {
     let (resolved, source) = if let Some(m) = explicit_mode {
         let resolved = match config {
             Some(c) => lpm_env::resolver::resolve_checked(m, &c.env, c.environments.as_ref())
@@ -418,7 +418,7 @@ pub(crate) fn resolve_env_for_script(
     })?;
     let vault_env = script_name
         .and_then(|script| config.and_then(|c| c.tasks.get(script)))
-        .and_then(|task| task.vault_env.clone());
+        .and_then(|task| task.vault_env.as_deref());
     Ok(ResolvedScriptEnv {
         resolved,
         source,
@@ -452,7 +452,7 @@ fn resolve_and_load_env_inner(
         file_path,
         config,
         policy,
-        vault_env.as_deref(),
+        vault_env,
     )?;
     let classification = layers.classify_hidden_values_opts(
         load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),

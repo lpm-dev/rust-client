@@ -559,18 +559,41 @@ fn validate_override_edits_unlocked(
     edits: &[Edit],
     check: &crate::SchemaWriteCheck<'_>,
 ) -> Result<Option<crate::storage_transaction::VaultLockPinGuard>, crate::ValidatedWriteError> {
-    if !edits.iter().any(|edit| matches!(edit, Edit::Set { .. })) {
+    let has_sets = edits.iter().any(|edit| matches!(edit, Edit::Set { .. }));
+    let needs_digest_check = check.expected_payload_digest.is_some();
+
+    if !has_sets && !needs_digest_check {
         if let Some(verify) = check.verify_snapshot {
             verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
         }
         return Ok(None);
     }
-    let Some(schema) = check.schema else {
+
+    // Even without an envSchema, we must pin and check payload CAS digest and
+    // effective brokered keys (including inherited `default` bindings).
+    let needs_full_read = check.schema.is_some()
+        || (has_sets
+            && !matches!(
+                crate::project_protection_marker_state_for_vault_id(vault_id),
+                crate::ProjectMarkerProtection::Unprotected
+            ));
+
+    if !needs_full_read {
+        let pin = crate::storage_transaction::enter_vault_lock_pin();
+        if let Some(expected) = check.expected_payload_digest {
+            let actual = crate::vault_payload_digest_unlocked(directory, vault_id)
+                .map_err(crate::ValidatedWriteError::Storage)?;
+            if expected != actual {
+                return Err(crate::ValidatedWriteError::PayloadChanged(
+                    "stored vault values changed before saving; retry the command".to_owned(),
+                ));
+            }
+        }
         if let Some(verify) = check.verify_snapshot {
             verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
         }
-        return Ok(None);
-    };
+        return Ok(Some(pin));
+    }
 
     let gen_before = crate::storage_transaction::vault_lock_release_generation();
     let mut stored = crate::read_all_run_environments_unlocked(directory, vault_id)
@@ -582,76 +605,129 @@ fn validate_override_edits_unlocked(
             crate::keychain::recover_project_transaction_unlocked()
                 .map_err(crate::ValidatedWriteError::Storage)?;
         }
+        if let Some(mut old_values) = stored.values.take() {
+            crate::history::wipe_values(&mut old_values);
+        }
         stored = crate::read_all_run_environments_unlocked(directory, vault_id)
             .map_err(crate::ValidatedWriteError::Storage)?;
     }
 
-    if let Some(verify) = check.verify_snapshot {
-        verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
-    }
-
-    let environments: BTreeMap<String, HashMap<String, String>> = stored
-        .values
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let default_brokered =
-        crate::brokered_keys_for_env(&stored.brokered, lpm_env::DEFAULT_ENVIRONMENT)
-            .map_err(crate::ValidatedWriteError::Storage)?;
-
-    let mut touched_by_env: BTreeMap<&str, Vec<&Edit>> = BTreeMap::new();
-    for edit in edits {
-        if let Edit::Set { environment, .. } = edit {
-            touched_by_env.entry(environment.as_str()).or_default().push(edit);
-        }
-    }
-
-    let validator = lpm_env::EnvValidator::new(schema);
-    for (env, env_edits) in touched_by_env {
-        let env_brokered = crate::brokered_keys_for_env(&stored.brokered, env)
-            .map_err(crate::ValidatedWriteError::Storage)?;
-        let current = stored.overrides.get(env).cloned().unwrap_or_default();
-        let mut candidate = current.clone();
-        let mut touched_keys = std::collections::BTreeSet::new();
-        for edit in env_edits {
-            if let Edit::Set { key, value, .. } = edit {
-                candidate.unset.retain(|u| u != key);
-                candidate.set.insert(key.clone(), (**value).clone());
-                touched_keys.insert(key.clone());
+    let result = (|| -> Result<(), crate::ValidatedWriteError> {
+        if let Some(expected) = check.expected_payload_digest {
+            let actual = crate::vault_payload_digest_unlocked(directory, vault_id)
+                .map_err(crate::ValidatedWriteError::Storage)?;
+            if expected != actual {
+                return Err(crate::ValidatedWriteError::PayloadChanged(
+                    "stored vault values changed before saving; retry the command".to_owned(),
+                ));
             }
         }
-        let current_unset: Vec<String> = current.unset.to_vec();
-        let candidate_unset: Vec<String> = candidate.unset.to_vec();
-        let current_layer = lpm_env::PersonalOverrideLayer {
-            set: &current.set,
-            unset: &current_unset,
-        };
-        let candidate_layer = lpm_env::PersonalOverrideLayer {
-            set: &candidate.set,
-            unset: &candidate_unset,
-        };
-        let preview = lpm_env::preview_override_write(
-            &validator,
-            env,
-            &environments,
-            current_layer,
-            candidate_layer,
-            &touched_keys,
-            &env_brokered,
-            &default_brokered,
-            lpm_env::EnvStage::Runtime,
-            None,
-        )
-        .map_err(|conflict| crate::ValidatedWriteError::Storage(conflict.to_string()))?;
-        if let Some(shadowed) = preview.shadowed_brokered.first() {
+
+        if let Some(verify) = check.verify_snapshot {
+            verify().map_err(crate::ValidatedWriteError::SourceChanged)?;
+        }
+
+        if !has_sets {
+            return Ok(());
+        }
+
+        if stored.values_projected {
             return Err(crate::ValidatedWriteError::Storage(
-                crate::format_converted_key_refusal(env, shadowed),
+                crate::broker::format_env_broker_error(&crate::broker::BrokerError::new(
+                    crate::broker::BrokerErrorCode::ScopeDenied,
+                    "refusing to validate personal overrides against a projected partial view; approve all environment classes in LPM Vault",
+                )),
             ));
         }
-        if !preview.blocking.is_empty() {
-            return Err(crate::ValidatedWriteError::Validation(Box::new(preview)));
+
+        crate::check_override_edits_against_effective_brokered(
+            &stored.brokered,
+            edits,
+            stored.values.as_ref(),
+        )
+        .map_err(crate::ValidatedWriteError::Storage)?;
+
+        let Some(schema) = check.schema else {
+            return Ok(());
+        };
+
+        let default_brokered =
+            crate::brokered_keys_for_env(&stored.brokered, lpm_env::DEFAULT_ENVIRONMENT)
+                .map_err(crate::ValidatedWriteError::Storage)?;
+
+        let mut touched_by_env: BTreeMap<&str, Vec<&Edit>> = BTreeMap::new();
+        for edit in edits {
+            if let Edit::Set { environment, .. } = edit {
+                touched_by_env
+                    .entry(environment.as_str())
+                    .or_default()
+                    .push(edit);
+            }
         }
+
+        let validator = lpm_env::EnvValidator::new(schema);
+        let default_env = stored
+            .values
+            .as_ref()
+            .and_then(|envs| envs.get(lpm_env::DEFAULT_ENVIRONMENT));
+        for (env, env_edits) in touched_by_env {
+            let env_brokered = crate::brokered_keys_for_env(&stored.brokered, env)
+                .map_err(crate::ValidatedWriteError::Storage)?;
+            let mut current = stored.overrides.get(env).cloned().unwrap_or_default();
+            let mut candidate = current.clone();
+            let mut touched_keys = std::collections::BTreeSet::new();
+            for edit in env_edits {
+                if let Edit::Set { key, value, .. } = edit {
+                    candidate.unset.retain(|u| u != key);
+                    candidate.set.insert(key.clone(), (**value).clone());
+                    touched_keys.insert(key.clone());
+                }
+            }
+            let current_layer = lpm_env::PersonalOverrideLayer {
+                set: &current.set,
+                unset: &current.unset,
+            };
+            let candidate_layer = lpm_env::PersonalOverrideLayer {
+                set: &candidate.set,
+                unset: &candidate.unset,
+            };
+            let own_env = stored.values.as_ref().and_then(|envs| envs.get(env));
+            let preview = lpm_env::preview_override_write_env(
+                &validator,
+                env,
+                own_env,
+                default_env,
+                current_layer,
+                candidate_layer,
+                &touched_keys,
+                &env_brokered,
+                &default_brokered,
+                lpm_env::EnvStage::Runtime,
+                None,
+            );
+            crate::history::wipe_environment(&mut current.set);
+            crate::history::wipe_environment(&mut candidate.set);
+            let preview = preview
+                .map_err(|conflict| crate::ValidatedWriteError::Storage(conflict.to_string()))?;
+            if let Some(shadowed) = preview.shadowed_brokered.first() {
+                return Err(crate::ValidatedWriteError::Storage(
+                    crate::format_converted_key_refusal(env, shadowed),
+                ));
+            }
+            if !preview.blocking.is_empty() {
+                return Err(crate::ValidatedWriteError::Validation(Box::new(preview)));
+            }
+        }
+        Ok(())
+    })();
+
+    if let Some(mut values) = stored.values.take() {
+        crate::history::wipe_values(&mut values);
     }
+    for env_override in stored.overrides.values_mut() {
+        crate::history::wipe_environment(&mut env_override.set);
+    }
+    result?;
     Ok(Some(pin))
 }
 
@@ -677,27 +753,70 @@ fn check_unlocked(
         crate::broker::EnvironmentScope::AllProjectEnvironments,
         || {
             if crate::force_file_vault_backend() {
-                return crate::fallback::companion::check_overrides_unlocked(
-                    directory,
-                    vault_id,
-                    edits,
-                    brokered_set_keys,
-                );
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = directory;
-                crate::keychain::overrides::check_unlocked(vault_id, edits, brokered_set_keys)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
                 crate::fallback::companion::check_overrides_unlocked(
                     directory,
                     vault_id,
                     edits,
                     brokered_set_keys,
-                )
+                )?;
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::keychain::overrides::check_unlocked(vault_id, edits, brokered_set_keys)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    crate::fallback::companion::check_overrides_unlocked(
+                        directory,
+                        vault_id,
+                        edits,
+                        brokered_set_keys,
+                    )?;
+                }
             }
+            // Also refuse setting an override on a key inherited from a `default`
+            // brokered binding when `env` has no own values or bindings.
+            if let Some((env, keys)) = brokered_set_keys
+                && !keys.is_empty()
+                && env != lpm_env::DEFAULT_ENVIRONMENT
+                && !matches!(
+                    crate::project_protection_marker_state_for_vault_id(vault_id),
+                    crate::ProjectMarkerProtection::Unprotected
+                )
+            {
+                let mut stored = crate::read_all_run_environments_unlocked(directory, vault_id)?;
+                let check_res = if stored.brokered.is_present() {
+                    let has_own_values = stored
+                        .values
+                        .as_ref()
+                        .and_then(|envs| envs.get(env))
+                        .is_some_and(|m| !m.is_empty());
+                    let has_own_brokered = stored
+                        .brokered
+                        .environment_entries(env)
+                        .map_err(|_| crate::format_unreadable_brokered_refusal(env))?
+                        .is_some_and(|e| !e.is_empty());
+                    if lpm_env::reads_default_environment(env, has_own_values || has_own_brokered) {
+                        crate::check_keys_against_brokered(
+                            &stored.brokered,
+                            lpm_env::DEFAULT_ENVIRONMENT,
+                            keys,
+                        )
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+                if let Some(mut values) = stored.values.take() {
+                    crate::history::wipe_values(&mut values);
+                }
+                for ov in stored.overrides.values_mut() {
+                    crate::history::wipe_environment(&mut ov.set);
+                }
+                check_res?;
+            }
+            Ok(())
         },
     )
 }

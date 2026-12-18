@@ -172,7 +172,7 @@ where
 pub struct BrokerSuggestion {
     /// Built-in broker preset identifier (e.g. `"cloudflare"`, `"stripe"`, `"postgresql"`).
     pub preset_id: String,
-    /// Optional short sanitized explanation shown in Vault before user review.
+    /// Optional short sanitized explanation (at most 240 UTF-8 bytes) shown in Vault before user review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

@@ -15,12 +15,18 @@ pub(super) fn env_inspect(
     project_dir: &Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    let effective_stage = scope.stage.unwrap_or_else(|| {
+        script.map_or_else(
+            lpm_env::EnvStage::default,
+            lpm_env::EnvStage::for_script,
+        )
+    });
     let result = inspect_project_env_key(
         project_dir,
         key,
         InspectEnvOptions {
             env: env_input,
-            stage: scope.stage.unwrap_or_default(),
+            stage: effective_stage,
             service: scope.service.as_deref(),
             script,
         },
@@ -31,7 +37,11 @@ pub(super) fn env_inspect(
     }
 
     if json_output {
-        println!("{}", inspect_json(&result, open));
+        let payload = inspect_json(&result, open);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("serialize env inspect json")
+        );
     } else {
         print_human(&result, open);
     }
@@ -48,7 +58,7 @@ fn open_in_vault(result: &InspectKeyResult) -> Result<(), LpmError> {
     };
     #[cfg(target_os = "macos")]
     {
-        let status = std::process::Command::new("open")
+        let status = std::process::Command::new("/usr/bin/open")
             .arg(url)
             .status()
             .map_err(|err| LpmError::Env(format!("failed to launch LPM Vault: {err}")))?;
@@ -71,15 +81,89 @@ fn open_in_vault(result: &InspectKeyResult) -> Result<(), LpmError> {
 }
 
 fn inspect_json(result: &InspectKeyResult, opened: bool) -> serde_json::Value {
-    let mut map = match serde_json::to_value(result) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ => serde_json::Map::new(),
-    };
-    map.insert("success".to_owned(), serde_json::Value::Bool(true));
-    if opened {
+    let layers: Vec<serde_json::Value> = result
+        .layers
+        .iter()
+        .map(|layer| {
+            serde_json::json!({
+                "source": layer.source,
+                "label": layer.label,
+                "environment": layer.environment,
+                "status": layer.status,
+            })
+        })
+        .collect();
+
+    let schema = serde_json::json!({
+        "declared": result.schema.declared,
+        "required": result.schema.required,
+        "secret": result.schema.secret,
+        "client": result.schema.client,
+        "format": result.schema.format,
+        "description": result.schema.description,
+        "has_default": result.schema.has_default,
+        "constraints": result.schema.constraints,
+        "evaluation": result.schema.evaluation,
+        "evaluation_note": result.schema.evaluation_note,
+        "problems": result.schema.problems,
+    });
+
+    let brokered = result.brokered.as_ref().map(|b| {
+        serde_json::json!({
+            "binding_id": b.binding_id,
+            "generation": b.generation,
+            "kind": b.kind,
+            "label": b.label,
+            "hidden_form": b.hidden_form,
+            "placeholder_shape": b.placeholder_shape,
+            "context": b.context,
+            "metadata_status": b.metadata_status,
+            "preset_id": b.preset_id,
+            "state": b.state,
+            "held_reason": b.held_reason,
+            "hosts": b.hosts,
+            "placements_summary": b.placements_summary,
+            "path_policy_summary": b.path_policy_summary,
+            "is_admin_class": b.is_admin_class,
+        })
+    });
+
+    let broker_suggestion = result.broker_suggestion.as_ref().map(|s| {
+        serde_json::json!({
+            "preset_id": s.preset_id,
+            "reason": s.reason,
+            "source": s.source,
+        })
+    });
+
+    let mut obj = serde_json::json!({
+        "success": true,
+        "key": result.key,
+        "requested_env": result.requested_env,
+        "alias": result.alias,
+        "canonical_env": result.canonical_env,
+        "resolution_source": result.resolution_source,
+        "winning_env": result.winning_env,
+        "winning_source": result.winning_source,
+        "visibility": result.visibility,
+        "present": result.present,
+        "value": result.value,
+        "fallback_explanation": result.fallback_explanation,
+        "override_unset_passthrough": result.override_unset_passthrough,
+        "override_unset_note": result.override_unset_note,
+        "vault_env_allowlist": result.vault_env_allowlist,
+        "layers": layers,
+        "layer_count": layers.len(),
+        "schema": schema,
+        "brokered": brokered,
+        "broker_suggestion": broker_suggestion,
+        "vault_id": result.vault_id,
+        "vault_url": result.vault_url,
+    });
+    if opened && let Some(map) = obj.as_object_mut() {
         map.insert("opened".to_owned(), serde_json::Value::Bool(true));
     }
-    serde_json::Value::Object(map)
+    obj
 }
 
 fn print_human(result: &InspectKeyResult, opened: bool) {
@@ -144,13 +228,17 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
         println!("  {} {}", "Override:".dimmed(), note);
     }
     if let Some(allowlist) = &result.vault_env_allowlist {
+        let sanitized: Vec<String> = allowlist
+            .iter()
+            .map(|entry| sanitize_terminal_inline(entry).into_owned())
+            .collect();
         println!(
             "  {} {}",
             "Task vaultEnv:".dimmed(),
-            if allowlist.is_empty() {
+            if sanitized.is_empty() {
                 "(none)".to_owned()
             } else {
-                allowlist.join(", ")
+                sanitized.join(", ")
             }
         );
     }
@@ -187,7 +275,12 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
         if let Some(fmt) = &schema.format {
             rule_parts.push(format!("format: {fmt}"));
         }
-        rule_parts.extend(schema.constraints.iter().cloned());
+        rule_parts.extend(
+            schema
+                .constraints
+                .iter()
+                .map(|c| sanitize_terminal_inline(c).into_owned()),
+        );
         if schema.has_default {
             rule_parts.push("has default".to_owned());
         }
@@ -198,7 +291,11 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
         };
         println!("  {} {}", "Schema rule:".dimmed(), summary);
         if let Some(desc) = &schema.description {
-            println!("  {} {}", "Description:".dimmed(), desc);
+            println!(
+                "  {} {}",
+                "Description:".dimmed(),
+                sanitize_terminal_inline(desc)
+            );
         }
     }
 
@@ -218,18 +315,38 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
         match brokered.metadata_status {
             lpm_runner::inspect::BrokerMetadataStatus::Authoritative => {
                 if let Some(state) = &brokered.state {
-                    println!("  {} {}", "Broker state:".dimmed(), state);
+                    println!(
+                        "  {} {}",
+                        "Broker state:".dimmed(),
+                        sanitize_terminal_inline(state)
+                    );
                 }
                 if let Some(held) = &brokered.held_reason {
-                    println!("  {} {}", "Held reason:".dimmed(), held);
+                    println!(
+                        "  {} {}",
+                        "Held reason:".dimmed(),
+                        sanitize_terminal_inline(held)
+                    );
                 }
                 if let Some(hosts) = &brokered.hosts
                     && !hosts.is_empty()
                 {
-                    println!("  {} {}", "Allowed hosts:".dimmed(), hosts.join(", "));
+                    let sanitized_hosts: Vec<String> = hosts
+                        .iter()
+                        .map(|h| sanitize_terminal_inline(h).into_owned())
+                        .collect();
+                    println!(
+                        "  {} {}",
+                        "Allowed hosts:".dimmed(),
+                        sanitized_hosts.join(", ")
+                    );
                 }
                 if let Some(policy) = &brokered.path_policy_summary {
-                    println!("  {} {}", "Path policy:".dimmed(), policy);
+                    println!(
+                        "  {} {}",
+                        "Path policy:".dimmed(),
+                        sanitize_terminal_inline(policy)
+                    );
                 }
             }
             lpm_runner::inspect::BrokerMetadataStatus::Unavailable => {

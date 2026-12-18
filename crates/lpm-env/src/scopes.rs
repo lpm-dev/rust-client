@@ -78,7 +78,7 @@ impl Default for EvalContext<'_> {
 }
 
 impl EvalContext<'_> {
-    pub(crate) fn is_valid(self) -> bool {
+    pub fn is_valid(self) -> bool {
         valid_name(self.environment) && self.service.is_none_or(valid_name)
     }
 }

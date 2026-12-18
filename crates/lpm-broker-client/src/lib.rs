@@ -215,8 +215,8 @@ impl BrokerClient {
         }
     }
 
-    /// Overrides the `hello` timeouts (useful in tests for fast timeout checks).
-    #[cfg(any(test, feature = "acceptance-test-hooks"))]
+    /// Overrides the `hello` timeouts (used by best-effort metadata inspection
+    /// and tests to keep offline/hung helper fallback bounded).
     pub fn with_hello_timeouts(mut self, initial: Duration, after_interrupt: Duration) -> Self {
         self.initial_hello_timeout = initial;
         self.retry_hello_timeout = after_interrupt;

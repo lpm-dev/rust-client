@@ -5,7 +5,51 @@ use crate::{
     ValidationError, ValidationErrorKind, apply_personal_overrides,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use zeroize::Zeroize;
+
+struct ZeroizingSecretMap(HashMap<String, String>);
+
+impl ZeroizingSecretMap {
+    fn new(map: HashMap<String, String>) -> Self {
+        Self(map)
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        Self(HashMap::with_capacity(cap))
+    }
+}
+
+impl std::ops::Deref for ZeroizingSecretMap {
+    type Target = HashMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingSecretMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingSecretMap {
+    fn drop(&mut self) {
+        for value in self.0.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+
+fn wipe_stored_check(check: &mut StoredValuesCheck) {
+    for error in &mut check.errors {
+        error.forget_value();
+    }
+    for value in check.defaults.values_mut() {
+        value.zeroize();
+    }
+}
 
 /// The environment whose stored values an environment without values of its own uses.
 pub const DEFAULT_ENVIRONMENT: &str = "default";
@@ -267,9 +311,9 @@ pub fn check_stored_values_with_overrides(
 }
 
 /// A single proposed change to an environment's stored values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WriteEdit {
-    Set(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteEdit<'a> {
+    Set(&'a str),
     Remove,
 }
 
@@ -296,8 +340,9 @@ pub struct WritePreview {
     pub environment: String,
     pub reads_default_environment_before: bool,
     pub reads_default_environment_after: bool,
-    /// Keys from `default` that were inherited before this write and will no
-    /// longer be inherited once `environment` has its own stored entries.
+    /// Keys from `default` (both stored values and brokered bindings) that were
+    /// inherited before this write and will no longer be inherited once
+    /// `environment` has its own stored entries.
     pub fallback_dropped_keys: Vec<String>,
     /// Blocking problems caused by or directly affecting touched keys.
     /// Every error has its offending value erased (`forget_value()`).
@@ -317,46 +362,69 @@ impl WritePreview {
     }
 }
 
-/// Computes which `default` environment keys stop being inherited when
-/// applying `edits` into a previously empty named `environment` (even when
-/// no `envSchema` is declared).
+/// Computes which `default` environment keys (stored values and brokered
+/// bindings) stop being inherited when applying `edits` into a previously
+/// empty named `environment` (even when no `envSchema` is declared).
 pub fn compute_fallback_dropped_keys(
     environment: &str,
     environments: &BTreeMap<String, HashMap<String, String>>,
-    edits: &[(String, WriteEdit)],
+    edits: &[(&str, WriteEdit<'_>)],
     brokered_keys: &BTreeSet<String>,
+    default_brokered_keys: &BTreeSet<String>,
+) -> Vec<String> {
+    compute_fallback_dropped_keys_env(
+        environment,
+        environments.get(environment),
+        environments.get(DEFAULT_ENVIRONMENT),
+        edits,
+        brokered_keys,
+        default_brokered_keys,
+    )
+}
+
+/// Like [`compute_fallback_dropped_keys`], operating directly on the target and
+/// `default` environment maps without cloning unrelated environments or values.
+pub fn compute_fallback_dropped_keys_env(
+    environment: &str,
+    own: Option<&HashMap<String, String>>,
+    default: Option<&HashMap<String, String>>,
+    edits: &[(&str, WriteEdit<'_>)],
+    brokered_keys: &BTreeSet<String>,
+    default_brokered_keys: &BTreeSet<String>,
 ) -> Vec<String> {
     if environment == DEFAULT_ENVIRONMENT {
         return Vec::new();
     }
-    let has_own_before = environments
-        .get(environment)
-        .is_some_and(|m| !m.is_empty())
-        || !brokered_keys.is_empty();
+    let has_own_before = own.is_some_and(|m| !m.is_empty()) || !brokered_keys.is_empty();
     if !reads_default_environment(environment, has_own_before) {
         return Vec::new();
     }
-    let mut after_own = environments.get(environment).cloned().unwrap_or_default();
-    for (key, edit) in edits {
+    let mut after_keys: HashSet<&str> = own
+        .into_iter()
+        .flat_map(HashMap::keys)
+        .map(String::as_str)
+        .collect();
+    for &(key, edit) in edits {
         match edit {
-            WriteEdit::Set(value) => {
-                after_own.insert(key.clone(), value.clone());
+            WriteEdit::Set(_) => {
+                after_keys.insert(key);
             }
             WriteEdit::Remove => {
-                after_own.remove(key);
+                after_keys.remove(key);
             }
         }
     }
-    let has_own_after = !after_own.is_empty() || !brokered_keys.is_empty();
+    let has_own_after = !after_keys.is_empty() || !brokered_keys.is_empty();
     if reads_default_environment(environment, has_own_after) {
         return Vec::new();
     }
-    let mut dropped: Vec<String> = environments
-        .get(DEFAULT_ENVIRONMENT)
+    let mut dropped: Vec<String> = default
         .into_iter()
         .flat_map(HashMap::keys)
-        .filter(|key| !after_own.contains_key(*key) && !brokered_keys.contains(*key))
-        .cloned()
+        .map(String::as_str)
+        .chain(default_brokered_keys.iter().map(String::as_str))
+        .filter(|key| !after_keys.contains(*key))
+        .map(ToOwned::to_owned)
         .collect();
     dropped.sort();
     dropped.dedup();
@@ -369,25 +437,55 @@ pub fn preview_stored_write(
     validator: &EnvValidator<'_>,
     environment: &str,
     environments: &BTreeMap<String, HashMap<String, String>>,
-    edits: &[(String, WriteEdit)],
+    edits: &[(&str, WriteEdit<'_>)],
     options: &WritePreviewOptions<'_>,
 ) -> Result<WritePreview, CasingConflict> {
-    preview_stored_write_with_case_policy(validator, environment, environments, edits, options, cfg!(windows))
+    preview_stored_write_env_with_case_policy(
+        validator,
+        environment,
+        environments.get(environment),
+        environments.get(DEFAULT_ENVIRONMENT),
+        edits,
+        options,
+        cfg!(windows),
+    )
 }
 
-fn preview_stored_write_with_case_policy(
+/// Like [`preview_stored_write`], accepting only the target and `default`
+/// environment maps directly to avoid copying unrelated environments.
+pub fn preview_stored_write_env(
     validator: &EnvValidator<'_>,
     environment: &str,
-    environments: &BTreeMap<String, HashMap<String, String>>,
-    edits: &[(String, WriteEdit)],
+    own: Option<&HashMap<String, String>>,
+    default: Option<&HashMap<String, String>>,
+    edits: &[(&str, WriteEdit<'_>)],
+    options: &WritePreviewOptions<'_>,
+) -> Result<WritePreview, CasingConflict> {
+    preview_stored_write_env_with_case_policy(
+        validator,
+        environment,
+        own,
+        default,
+        edits,
+        options,
+        cfg!(windows),
+    )
+}
+
+fn preview_stored_write_env_with_case_policy(
+    validator: &EnvValidator<'_>,
+    environment: &str,
+    own: Option<&HashMap<String, String>>,
+    default: Option<&HashMap<String, String>>,
+    edits: &[(&str, WriteEdit<'_>)],
     options: &WritePreviewOptions<'_>,
     case_insensitive: bool,
 ) -> Result<WritePreview, CasingConflict> {
-    let mut final_edits: BTreeMap<String, &WriteEdit> = BTreeMap::new();
-    for (key, edit) in edits {
-        final_edits.insert(key.clone(), edit);
+    let mut final_edits: BTreeMap<&str, WriteEdit<'_>> = BTreeMap::new();
+    for &(key, edit) in edits {
+        final_edits.insert(key, edit);
     }
-    let touched_keys: BTreeSet<String> = final_edits.keys().cloned().collect();
+    let touched_keys: BTreeSet<&str> = final_edits.keys().copied().collect();
     let touched_folded: BTreeSet<crate::EnvName> = if case_insensitive {
         touched_keys.iter().map(|k| crate::EnvName::new(k)).collect()
     } else {
@@ -404,18 +502,23 @@ fn preview_stored_write_with_case_policy(
     let empty_brokered = BTreeSet::new();
     let brokered_keys = options.brokered_keys.unwrap_or(&empty_brokered);
     let default_brokered_keys = options.default_brokered_keys.unwrap_or(&empty_brokered);
+    let brokered_folded: BTreeSet<crate::EnvName> = if case_insensitive {
+        brokered_keys
+            .iter()
+            .map(|k| crate::EnvName::new(k))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
 
     let mut shadowed_brokered: Vec<String> = final_edits
         .iter()
-        .filter_map(|(key, edit)| {
+        .filter_map(|(&key, edit)| {
             if matches!(edit, WriteEdit::Set(_))
                 && (brokered_keys.contains(key)
-                    || (case_insensitive
-                        && brokered_keys
-                            .iter()
-                            .any(|b| b.eq_ignore_ascii_case(key))))
+                    || (case_insensitive && brokered_folded.contains(&crate::EnvName::new(key))))
             {
-                Some(key.clone())
+                Some(key.to_owned())
             } else {
                 None
             }
@@ -426,8 +529,8 @@ fn preview_stored_write_with_case_policy(
 
     let mut ignored: Vec<String> = final_edits
         .iter()
-        .filter(|(key, edit)| matches!(edit, WriteEdit::Set(_)) && is_denied_env_var(key))
-        .map(|(key, _)| key.clone())
+        .filter(|&(key, edit)| matches!(edit, WriteEdit::Set(_)) && is_denied_env_var(key))
+        .map(|(&key, _)| key.to_owned())
         .collect();
     ignored.sort();
     ignored.dedup();
@@ -440,10 +543,11 @@ fn preview_stored_write_with_case_policy(
 
     // Evaluate stored values without personal overrides so a valid local
     // override on this machine never masks an invalid shared project write.
-    let before = check_stored_values_with_options(
+    let mut before = check_stored_env_slice(
         validator,
         environment,
-        environments,
+        own,
+        default,
         None,
         brokered_keys,
         default_brokered_keys,
@@ -451,27 +555,30 @@ fn preview_stored_write_with_case_policy(
         case_insensitive,
     )?;
 
-    let mut candidate_environments = environments.clone();
-    {
-        let target_map = candidate_environments
-            .entry(environment.to_owned())
-            .or_default();
-        for (key, edit) in &final_edits {
-            match edit {
-                WriteEdit::Set(value) => {
-                    target_map.insert(key.clone(), value.clone());
-                }
-                WriteEdit::Remove => {
-                    target_map.remove(key);
+    let mut candidate_own = ZeroizingSecretMap::new(own.cloned().unwrap_or_default());
+    for (&key, &edit) in &final_edits {
+        match edit {
+            WriteEdit::Set(value) => {
+                candidate_own.insert(key.to_owned(), value.to_owned());
+            }
+            WriteEdit::Remove => {
+                if let Some(mut old) = candidate_own.remove(key) {
+                    old.zeroize();
                 }
             }
         }
     }
 
-    let after = check_stored_values_with_options(
+    let after_default = if environment == DEFAULT_ENVIRONMENT {
+        Some(&*candidate_own)
+    } else {
+        default
+    };
+    let mut after = check_stored_env_slice(
         validator,
         environment,
-        &candidate_environments,
+        Some(&*candidate_own),
+        after_default,
         None,
         brokered_keys,
         default_brokered_keys,
@@ -481,16 +588,13 @@ fn preview_stored_write_with_case_policy(
 
     let fallback_dropped_keys = if before.reads_default_environment && !after.reads_default_environment
     {
-        let after_own = candidate_environments.get(environment);
-        let mut dropped: Vec<String> = environments
-            .get(DEFAULT_ENVIRONMENT)
+        let mut dropped: Vec<String> = default
             .into_iter()
             .flat_map(HashMap::keys)
-            .filter(|key| {
-                !after_own.is_some_and(|m| m.contains_key(*key))
-                    && !brokered_keys.contains(*key)
-            })
-            .cloned()
+            .map(String::as_str)
+            .chain(default_brokered_keys.iter().map(String::as_str))
+            .filter(|key| !candidate_own.contains_key(*key))
+            .map(ToOwned::to_owned)
             .collect();
         dropped.sort();
         dropped.dedup();
@@ -504,32 +608,24 @@ fn preview_stored_write_with_case_policy(
         .iter()
         .map(problem_signature)
         .collect();
-    let schema = validator.schema();
+    wipe_stored_check(&mut before);
+    for value in after.defaults.values_mut() {
+        value.zeroize();
+    }
 
+    let schema = validator.schema();
     let mut blocking = Vec::new();
     let mut unrelated = Vec::new();
     for (mut error, from_override) in after.errors.into_iter().zip(after.from_overrides) {
         error.forget_value();
         let sig = problem_signature(&error);
         let newly_introduced = !before_signatures.contains(&sig);
-        let is_blocking = if is_touched(&error.key) {
-            true
-        } else if newly_introduced {
-            match &error.kind {
-                ValidationErrorKind::Missing => schema
-                    .vars
-                    .get(&error.key)
-                    .and_then(|rule| rule.required_when.as_ref())
-                    .is_some_and(|cond| is_touched(cond.variable())),
-                ValidationErrorKind::GroupViolation { group, .. } => schema
-                    .groups
-                    .get(group)
-                    .is_some_and(|g| g.vars.iter().any(|v| is_touched(v))),
-                _ => false,
-            }
-        } else {
-            false
-        };
+        let is_blocking = classify_preview_problem(
+            &error,
+            newly_introduced,
+            schema,
+            &is_touched,
+        );
         let problem = WritePreviewProblem {
             error,
             personal_override: from_override,
@@ -553,6 +649,39 @@ fn preview_stored_write_with_case_policy(
     })
 }
 
+fn classify_preview_problem(
+    error: &ValidationError,
+    newly_introduced: bool,
+    schema: &crate::EnvSchema,
+    is_touched: &impl Fn(&str) -> bool,
+) -> bool {
+    if error.key == "envSchema" && matches!(error.kind, ValidationErrorKind::InvalidRule { .. }) {
+        return true;
+    }
+    if let ValidationErrorKind::GroupViolation { group, .. } = &error.kind {
+        return newly_introduced
+            && (is_touched(&error.key)
+                || schema
+                    .groups
+                    .get(group)
+                    .is_some_and(|g| g.vars.iter().any(|v| is_touched(v))));
+    }
+    if is_touched(&error.key) {
+        return true;
+    }
+    if newly_introduced {
+        return match &error.kind {
+            ValidationErrorKind::Missing => schema
+                .vars
+                .get(&error.key)
+                .and_then(|rule| rule.required_when.as_ref())
+                .is_some_and(|cond| is_touched(cond.variable())),
+            _ => false,
+        };
+    }
+    false
+}
+
 /// Preview proposed personal override edits against the effective environment
 /// (`stored` + `candidate_overrides`) without mutating inputs.
 #[allow(clippy::too_many_arguments)]
@@ -560,6 +689,37 @@ pub fn preview_override_write(
     validator: &EnvValidator<'_>,
     environment: &str,
     environments: &BTreeMap<String, HashMap<String, String>>,
+    current_overrides: PersonalOverrideLayer<'_>,
+    candidate_overrides: PersonalOverrideLayer<'_>,
+    touched_keys: &BTreeSet<String>,
+    brokered_keys: &BTreeSet<String>,
+    default_brokered_keys: &BTreeSet<String>,
+    stage: crate::EnvStage,
+    service: Option<&str>,
+) -> Result<WritePreview, CasingConflict> {
+    preview_override_write_env(
+        validator,
+        environment,
+        environments.get(environment),
+        environments.get(DEFAULT_ENVIRONMENT),
+        current_overrides,
+        candidate_overrides,
+        touched_keys,
+        brokered_keys,
+        default_brokered_keys,
+        stage,
+        service,
+    )
+}
+
+/// Like [`preview_override_write`], accepting only the target and `default`
+/// environment maps directly to avoid copying unrelated environments.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_override_write_env(
+    validator: &EnvValidator<'_>,
+    environment: &str,
+    own: Option<&HashMap<String, String>>,
+    default: Option<&HashMap<String, String>>,
     current_overrides: PersonalOverrideLayer<'_>,
     candidate_overrides: PersonalOverrideLayer<'_>,
     touched_keys: &BTreeSet<String>,
@@ -581,11 +741,28 @@ pub fn preview_override_write(
             touched_keys.contains(key)
         }
     };
+    let has_own = own.is_some_and(|values| !values.is_empty()) || !brokered_keys.is_empty();
+    let reads_default = reads_default_environment(environment, has_own);
+    let effective_brokered = if reads_default {
+        default_brokered_keys
+    } else {
+        brokered_keys
+    };
+    let effective_brokered_folded: BTreeSet<crate::EnvName> = if case_insensitive {
+        effective_brokered
+            .iter()
+            .map(|k| crate::EnvName::new(k))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut shadowed_brokered: Vec<String> = touched_keys
         .iter()
         .filter(|key| {
-            brokered_keys.contains(*key)
-                || (case_insensitive && brokered_keys.iter().any(|b| b.eq_ignore_ascii_case(key)))
+            candidate_overrides.set.contains_key(*key)
+                && (effective_brokered.contains(*key)
+                    || (case_insensitive
+                        && effective_brokered_folded.contains(&crate::EnvName::new(key))))
         })
         .cloned()
         .collect();
@@ -605,20 +782,22 @@ pub fn preview_override_write(
         stage,
         service,
     };
-    let before = check_stored_values_with_options(
+    let mut before = check_stored_env_slice(
         validator,
         environment,
-        environments,
+        own,
+        default,
         Some(current_overrides),
         brokered_keys,
         default_brokered_keys,
         context,
         case_insensitive,
     )?;
-    let after = check_stored_values_with_options(
+    let mut after = check_stored_env_slice(
         validator,
         environment,
-        environments,
+        own,
+        default,
         Some(candidate_overrides),
         brokered_keys,
         default_brokered_keys,
@@ -628,6 +807,11 @@ pub fn preview_override_write(
 
     let before_signatures: BTreeSet<(String, String)> =
         before.errors.iter().map(problem_signature).collect();
+    wipe_stored_check(&mut before);
+    for value in after.defaults.values_mut() {
+        value.zeroize();
+    }
+
     let schema = validator.schema();
     let mut blocking = Vec::new();
     let mut unrelated = Vec::new();
@@ -635,24 +819,12 @@ pub fn preview_override_write(
         error.forget_value();
         let sig = problem_signature(&error);
         let newly_introduced = !before_signatures.contains(&sig);
-        let is_blocking = if is_touched(&error.key) {
-            true
-        } else if newly_introduced {
-            match &error.kind {
-                ValidationErrorKind::Missing => schema
-                    .vars
-                    .get(&error.key)
-                    .and_then(|rule| rule.required_when.as_ref())
-                    .is_some_and(|cond| is_touched(cond.variable())),
-                ValidationErrorKind::GroupViolation { group, .. } => schema
-                    .groups
-                    .get(group)
-                    .is_some_and(|g| g.vars.iter().any(|v| is_touched(v))),
-                _ => false,
-            }
-        } else {
-            false
-        };
+        let is_blocking = classify_preview_problem(
+            &error,
+            newly_introduced,
+            schema,
+            &is_touched,
+        );
         let problem = WritePreviewProblem {
             error,
             personal_override: from_override,
@@ -710,10 +882,11 @@ fn check_stored_values_with_case_policy(
         environment,
         ..Default::default()
     };
-    check_stored_values_with_options(
+    check_stored_env_slice(
         validator,
         environment,
-        environments,
+        environments.get(environment),
+        environments.get(DEFAULT_ENVIRONMENT),
         overrides,
         &empty_brokered,
         &empty_brokered,
@@ -723,28 +896,32 @@ fn check_stored_values_with_case_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_stored_values_with_options(
+fn check_stored_env_slice(
     validator: &EnvValidator<'_>,
     environment: &str,
-    environments: &BTreeMap<String, HashMap<String, String>>,
+    own: Option<&HashMap<String, String>>,
+    default: Option<&HashMap<String, String>>,
     overrides: Option<PersonalOverrideLayer<'_>>,
     env_brokered: &BTreeSet<String>,
     default_brokered: &BTreeSet<String>,
     context: EvalContext<'_>,
     case_insensitive: bool,
 ) -> Result<StoredValuesCheck, CasingConflict> {
-    let own = environments.get(environment);
     let has_own = own.is_some_and(|values| !values.is_empty()) || !env_brokered.is_empty();
     let reads_default = reads_default_environment(environment, has_own);
-    let stored = if reads_default {
-        environments.get(DEFAULT_ENVIRONMENT)
-    } else {
-        own
-    };
+    let stored = if reads_default { default } else { own };
     let active_brokered = if reads_default {
         default_brokered
     } else {
         env_brokered
+    };
+    let active_brokered_folded: BTreeSet<crate::EnvName> = if case_insensitive {
+        active_brokered
+            .iter()
+            .map(|k| crate::EnvName::new(k))
+            .collect()
+    } else {
+        BTreeSet::new()
     };
     if case_insensitive {
         let mut stored_names = BTreeSet::new();
@@ -766,10 +943,10 @@ fn check_stored_values_with_options(
         None => (Cow::Borrowed(stored), PersonalOverrideOrigins::default()),
     };
     let schema = validator.schema();
-    let mut values = HashMap::with_capacity(selected.len());
+    let mut values = ZeroizingSecretMap::with_capacity(selected.len());
     let mut ignored = Vec::new();
     let mut errors = Vec::new();
-    let mut take = |key: String, value: String| {
+    let mut take = |key: String, mut value: String| {
         // The runner rejects a NUL anywhere before it drops denied variables.
         let unusable = value.as_bytes().contains(&0);
         let denied = is_denied_env_var(&key);
@@ -782,9 +959,12 @@ fn check_stored_values_with_options(
             });
         }
         if denied {
+            value.zeroize();
             ignored.push(key);
         } else if !unusable || schema.vars.contains_key(&key) {
             values.insert(key, value);
+        } else {
+            value.zeroize();
         }
     };
     // The values the overrides were applied to are this check's own to move.
@@ -814,7 +994,10 @@ fn check_stored_values_with_options(
         &mut values,
         context,
         |key| !is_denied_env_var(key),
-        |key| active_brokered.contains(key),
+        |key| {
+            active_brokered.contains(key)
+                || (case_insensitive && active_brokered_folded.contains(&crate::EnvName::new(key)))
+        },
     ));
     errors.sort_by(|a, b| a.key.cmp(&b.key));
     let defaults = schema
@@ -1477,7 +1660,7 @@ mod tests {
             &validator,
             "dev",
             &stored,
-            &[("DB_POOL_MAX_CONNECTIONS".to_owned(), WriteEdit::Set("0".to_owned()))],
+            &[("DB_POOL_MAX_CONNECTIONS", WriteEdit::Set("0"))],
             &opts,
         )
         .unwrap();
@@ -1497,7 +1680,7 @@ mod tests {
             &validator,
             "dev",
             &stored,
-            &[("DB_POOL_MAX_CONNECTIONS".to_owned(), WriteEdit::Set("9".to_owned()))],
+            &[("DB_POOL_MAX_CONNECTIONS", WriteEdit::Set("9"))],
             &opts,
         )
         .unwrap();
@@ -1534,12 +1717,9 @@ mod tests {
             "dev",
             &stored,
             &[
-                ("AUTH_MODE".to_owned(), WriteEdit::Set("oauth".to_owned())),
-                ("PAIR_A".to_owned(), WriteEdit::Set("1".to_owned())),
-                (
-                    "HIDDEN_NON_SCHEMA_SECRET".to_owned(),
-                    WriteEdit::Set(canary.to_owned()),
-                ),
+                ("AUTH_MODE", WriteEdit::Set("oauth")),
+                ("PAIR_A", WriteEdit::Set("1")),
+                ("HIDDEN_NON_SCHEMA_SECRET", WriteEdit::Set(canary)),
             ],
             &opts,
         )
@@ -1591,10 +1771,7 @@ mod tests {
             &validator,
             "dev",
             &stored,
-            &[(
-                "DB_POOL_MAX_CONNECTIONS".to_owned(),
-                WriteEdit::Set("9".to_owned()),
-            )],
+            &[("DB_POOL_MAX_CONNECTIONS", WriteEdit::Set("9"))],
             &opts,
         )
         .unwrap();
@@ -1617,10 +1794,7 @@ mod tests {
             &validator,
             "dev",
             &stored,
-            &[(
-                "DB_POOL_MAX_CONNECTIONS".to_owned(),
-                WriteEdit::Set("9".to_owned()),
-            )],
+            &[("DB_POOL_MAX_CONNECTIONS", WriteEdit::Set("9"))],
             &brokered_opts,
         )
         .unwrap();
@@ -1637,14 +1811,149 @@ mod tests {
             &validator,
             "dev",
             &stored,
-            &[(
-                "DATABASE_URL".to_owned(),
-                WriteEdit::Set("https://evil.example.com".to_owned()),
-            )],
+            &[("DATABASE_URL", WriteEdit::Set("https://evil.example.com"))],
             &brokered_opts,
         )
         .unwrap();
         assert!(shadow_write.is_blocked());
         assert_eq!(shadow_write.shadowed_brokered, vec!["DATABASE_URL"]);
+    }
+
+    #[test]
+    fn fallback_dropped_keys_include_default_brokered_and_override_blocks_inherited_brokered() {
+        let schema: crate::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": {
+                    "DATABASE_URL": {"required": true, "format": "url"},
+                    "APP_NAME": {},
+                    "OTHER": {}
+                }
+            }"#,
+        )
+        .unwrap();
+        let validator = EnvValidator::new(&schema);
+        let stored = environments(&[("default", &[("APP_NAME", "demo")])]);
+        let default_brokered = BTreeSet::from(["DATABASE_URL".to_owned()]);
+        let empty_brokered = BTreeSet::new();
+
+        // Both preview_stored_write and no-schema compute_fallback_dropped_keys include default brokered keys.
+        let opts = WritePreviewOptions {
+            default_brokered_keys: Some(&default_brokered),
+            ..Default::default()
+        };
+        let preview = preview_stored_write(
+            &validator,
+            "staging",
+            &stored,
+            &[("OTHER", WriteEdit::Set("1"))],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            preview.fallback_dropped_keys,
+            vec!["APP_NAME", "DATABASE_URL"]
+        );
+
+        let no_schema_dropped = compute_fallback_dropped_keys(
+            "staging",
+            &stored,
+            &[("OTHER", WriteEdit::Set("1"))],
+            &empty_brokered,
+            &default_brokered,
+        );
+        assert_eq!(no_schema_dropped, vec!["APP_NAME", "DATABASE_URL"]);
+
+        // Personal override on empty `staging` blocks shadowing inherited default brokered key,
+        // while allowing removing/unsetting an override on that key.
+        let empty_set = HashMap::new();
+        let current_ov = PersonalOverrideLayer {
+            set: &empty_set,
+            unset: &[],
+        };
+        let mut candidate_set = HashMap::new();
+        candidate_set.insert("DATABASE_URL".to_owned(), "https://raw.example.com".to_owned());
+        let candidate_ov = PersonalOverrideLayer {
+            set: &candidate_set,
+            unset: &[],
+        };
+        let touched = BTreeSet::from(["DATABASE_URL".to_owned()]);
+        let ov_set_preview = preview_override_write(
+            &validator,
+            "staging",
+            &stored,
+            current_ov,
+            candidate_ov,
+            &touched,
+            &empty_brokered,
+            &default_brokered,
+            crate::EnvStage::Runtime,
+            None,
+        )
+        .unwrap();
+        assert!(ov_set_preview.is_blocked());
+        assert_eq!(ov_set_preview.shadowed_brokered, vec!["DATABASE_URL"]);
+
+        let remove_ov = PersonalOverrideLayer {
+            set: &empty_set,
+            unset: &[],
+        };
+        let ov_remove_preview = preview_override_write(
+            &validator,
+            "staging",
+            &stored,
+            candidate_ov,
+            remove_ov,
+            &touched,
+            &empty_brokered,
+            &default_brokered,
+            crate::EnvStage::Runtime,
+            None,
+        )
+        .unwrap();
+        assert!(ov_remove_preview.shadowed_brokered.is_empty());
+    }
+
+    #[test]
+    fn write_preview_fails_closed_on_invalid_service_context_and_allows_rotating_preexisting_group_member()
+    {
+        let schema: crate::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": {
+                    "PAIR_A": {},
+                    "PAIR_B": {}
+                },
+                "groups": {
+                    "pair": {"mode": "allOrNone", "vars": ["PAIR_A", "PAIR_B"]}
+                }
+            }"#,
+        )
+        .unwrap();
+        let validator = EnvValidator::new(&schema);
+        let stored = environments(&[("dev", &[("PAIR_A", "old")])]);
+
+        let bad_service = WritePreviewOptions {
+            service: Some("bad service"),
+            ..Default::default()
+        };
+        let rejected = preview_stored_write(
+            &validator,
+            "dev",
+            &stored,
+            &[("PAIR_A", WriteEdit::Set("new"))],
+            &bad_service,
+        )
+        .unwrap();
+        assert!(rejected.is_blocked());
+        assert!(rejected.blocking.iter().any(|p| p.error.key == "envSchema"));
+
+        let rotate = preview_stored_write(
+            &validator,
+            "dev",
+            &stored,
+            &[("PAIR_A", WriteEdit::Set("new"))],
+            &WritePreviewOptions::default(),
+        )
+        .unwrap();
+        assert!(!rotate.is_blocked());
     }
 }

@@ -730,6 +730,36 @@ impl<'a> EnvValidator<'a> {
         errors
     }
 
+    /// Returns whether `key` is effectively required in `context` given the
+    /// evaluated `env_vars` and active brokered keys (combining `required`,
+    /// `requiredIn`, and `requiredWhen`).
+    pub fn is_key_effectively_required(
+        &self,
+        key: &str,
+        env_vars: &HashMap<String, String>,
+        context: crate::EvalContext<'_>,
+        is_brokered: impl Fn(&str) -> bool,
+    ) -> bool {
+        let Some(rule) = self.schema.vars.get(key) else {
+            return false;
+        };
+        rule.required
+            || rule
+                .required_in
+                .iter()
+                .any(|selector| selector.matches(context))
+            || rule.required_when.as_ref().is_some_and(|condition| {
+                match condition {
+                    crate::RequiredWhen::Present(present)
+                        if is_brokered(&present.variable) =>
+                    {
+                        present.present
+                    }
+                    _ => condition.matches(env_vars),
+                }
+            })
+    }
+
     fn matches_pattern(
         &self,
         value: &str,

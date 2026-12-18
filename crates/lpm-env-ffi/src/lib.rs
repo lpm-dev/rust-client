@@ -668,7 +668,7 @@ struct PreviewWriteEditInput {
     value: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum PreviewWriteOp {
     Set,
@@ -731,6 +731,14 @@ pub unsafe extern "C" fn lpm_env_preview_write(
         if lpm_env::resolver::validate_env_name(&input.environment).is_err() {
             return failure(2, "env.invalid_input");
         }
+        let preview_context = lpm_env::EvalContext {
+            environment: &input.environment,
+            stage: input.stage,
+            service: input.service.as_deref(),
+        };
+        if !preview_context.is_valid() {
+            return failure(2, "env.invalid_input");
+        }
         if input.environments.iter().any(|(name, values)| {
             lpm_env::resolver::validate_env_name(name).is_err()
                 || !values.keys().all(|key| lpm_env::is_valid_env_var_name(key))
@@ -749,16 +757,16 @@ pub unsafe extern "C" fn lpm_env_preview_write(
             return failure(2, "env.invalid_input");
         }
         let mut edits = Vec::with_capacity(input.edits.len());
-        for edit in input.edits {
+        for edit in &input.edits {
             if !lpm_env::is_valid_env_var_name(&edit.key) {
                 return failure(2, "env.invalid_input");
             }
-            match (edit.op, edit.value) {
+            match (edit.op, edit.value.as_deref()) {
                 (PreviewWriteOp::Set, Some(value)) => {
-                    edits.push((edit.key, lpm_env::WriteEdit::Set(value)));
+                    edits.push((edit.key.as_str(), lpm_env::WriteEdit::Set(value)));
                 }
                 (PreviewWriteOp::Remove, None) => {
-                    edits.push((edit.key, lpm_env::WriteEdit::Remove));
+                    edits.push((edit.key.as_str(), lpm_env::WriteEdit::Remove));
                 }
                 _ => return failure(2, "env.invalid_input"),
             }
@@ -2010,5 +2018,30 @@ mod tests {
         let unrelated = parsed["unrelated"].as_array().unwrap();
         assert_eq!(unrelated.len(), 1);
         assert_eq!(unrelated[0]["key"], "OTHER_REQUIRED");
+    }
+
+    #[test]
+    fn preview_write_ffi_rejects_invalid_service_name_instead_of_failing_open() {
+        let schema = br#"{"vars":{"PORT":{"format":"integer"}}}"#;
+        let input = serde_json::json!({
+            "environment": "dev",
+            "environments": {},
+            "edits": [{"key": "PORT", "op": "set", "value": "not-an-int"}],
+            "service": "bad service"
+        })
+        .to_string();
+        let res = unsafe {
+            lpm_env_preview_write(
+                schema.as_ptr(),
+                schema.len(),
+                input.as_ptr(),
+                input.len(),
+            )
+        };
+        assert_eq!(res.status, 2);
+        let body = unsafe { std::slice::from_raw_parts(res.data, res.length) };
+        let body_str = std::str::from_utf8(body).unwrap().to_owned();
+        unsafe { lpm_env_release(res) };
+        assert!(body_str.contains("env.invalid_input"));
     }
 }

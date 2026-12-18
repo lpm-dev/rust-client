@@ -11,42 +11,58 @@ use lpm_common::{
 };
 use lpm_env::ValidationErrorKind;
 use lpm_runner::lpm_json::LpmJsonConfig;
+use sha2::{Digest, Sha256};
 
 use crate::{install_ui, output};
 
-/// Re-verifies `lpm.json` and any imported schema fragments inside the vault
-/// write lock so intervening edits abort without saving.
-pub(super) fn verify_schema_snapshot_for_write(
-    project_dir: &Path,
-    config: Option<&LpmJsonConfig>,
-) -> Result<(), String> {
-    let snapshot = config.and_then(|c| c.env_schema_resolution.as_deref());
-    let path = project_dir.join("lpm.json");
-    match snapshot {
-        Some(snapshot) => {
-            let content = lpm_common::read_text_file_capped(&path, CONFIG_FILE_SIZE_CAP_BYTES)
-                .map_err(|_| "env.source_changed at lpm.json".to_owned())?;
-            if !snapshot.matches_root_content(content.as_bytes()) {
-                return Err("env.source_changed at lpm.json".to_owned());
-            }
-            snapshot
-                .verify_dependencies()
-                .map_err(|error| error.to_string())
-        }
-        None => {
-            // Confirm no `envSchema` was introduced or broken after config read.
-            match lpm_common::read_text_file_capped(&path, CONFIG_FILE_SIZE_CAP_BYTES) {
-                Ok(content) => {
-                    let parsed = lpm_runner::lpm_json::parse_lpm_json_in(project_dir, &content)
-                        .map_err(|_| "env.source_changed at lpm.json".to_owned())?;
-                    if parsed.env_schema.is_some() {
+/// Captures the exact `lpm.json` state (including absence and non-schema fields
+/// such as environment aliases) before reading user input so concurrent config
+/// edits abort the write under the lock.
+pub(super) struct ManifestWriteSnapshot {
+    root_digest: Option<[u8; 32]>,
+}
+
+impl ManifestWriteSnapshot {
+    pub(super) fn capture(project_dir: &Path) -> Self {
+        let path = project_dir.join("lpm.json");
+        let root_digest = match lpm_common::read_text_file_capped(&path, CONFIG_FILE_SIZE_CAP_BYTES)
+        {
+            Ok(content) => Some(Sha256::digest(content.as_bytes()).into()),
+            Err(_) => None,
+        };
+        Self { root_digest }
+    }
+
+    pub(super) fn verify(
+        &self,
+        project_dir: &Path,
+        config: Option<&LpmJsonConfig>,
+    ) -> Result<(), String> {
+        let path = project_dir.join("lpm.json");
+        let snapshot = config.and_then(|c| c.env_schema_resolution.as_deref());
+        match lpm_common::read_text_file_capped(&path, CONFIG_FILE_SIZE_CAP_BYTES) {
+            Ok(content) => {
+                let actual: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+                if self.root_digest != Some(actual) {
+                    return Err("env.source_changed at lpm.json".to_owned());
+                }
+                if let Some(snapshot) = snapshot {
+                    if !snapshot.matches_root_content(content.as_bytes()) {
                         return Err("env.source_changed at lpm.json".to_owned());
                     }
-                    Ok(())
+                    snapshot
+                        .verify_dependencies()
+                        .map_err(|error| error.to_string())?;
                 }
-                Err(lpm_common::BoundedReadError::NotFound { .. }) => Ok(()),
-                Err(_) => Err("env.source_changed at lpm.json".to_owned()),
+                Ok(())
             }
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                if self.root_digest.is_some() || snapshot.is_some() {
+                    return Err("env.source_changed at lpm.json".to_owned());
+                }
+                Ok(())
+            }
+            Err(_) => Err("env.source_changed at lpm.json".to_owned()),
         }
     }
 }
@@ -112,7 +128,9 @@ fn to_common_problem(
     let mut mode = None;
     match &problem.error.kind {
         ValidationErrorKind::InvalidFormat { expected, .. } => {
-            format = Some(format!("{expected:?}").to_ascii_lowercase());
+            format = serde_json::to_value(expected)
+                .ok()
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
         }
         ValidationErrorKind::ConstraintViolation { constraint: c, .. } => {
             constraint = Some((*c).to_owned());
@@ -121,7 +139,9 @@ fn to_common_problem(
             group: g, mode: m, ..
         } => {
             group = Some(g.clone());
-            mode = Some(format!("{m:?}").to_ascii_lowercase());
+            mode = serde_json::to_value(m)
+                .ok()
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
         }
         _ => {}
     }

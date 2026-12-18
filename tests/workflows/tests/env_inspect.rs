@@ -122,11 +122,11 @@ fn env_inspect_winner_shifts_across_layers_and_matches_lpm_run() {
         .output()
         .expect("inspect fallback");
     let fallback_json = parse_json(&fallback_out, "inspect fallback");
-    assert_eq!(fallback_json["winningSource"], "vault_default_fallback");
-    assert_eq!(fallback_json["winningEnv"], "default");
-    assert_eq!(fallback_json["canonicalEnv"], "staging");
+    assert_eq!(fallback_json["winning_source"], "vault_default_fallback");
+    assert_eq!(fallback_json["winning_env"], "default");
+    assert_eq!(fallback_json["canonical_env"], "staging");
     assert_eq!(fallback_json["value"], "4");
-    assert!(fallback_json["fallbackExplanation"].as_str().is_some());
+    assert!(fallback_json["fallback_explanation"].as_str().is_some());
     assert_eq!(run_echo_key(&project, &["--env=staging"], None), "4");
 
     // 2. Set `staging` value -> winner shifts to `vault_env`.
@@ -142,10 +142,10 @@ fn env_inspect_winner_shifts_across_layers_and_matches_lpm_run() {
         .output()
         .expect("inspect vault_env");
     let vault_env_json = parse_json(&vault_env_out, "inspect vault_env");
-    assert_eq!(vault_env_json["winningSource"], "vault_env");
-    assert_eq!(vault_env_json["winningEnv"], "staging");
+    assert_eq!(vault_env_json["winning_source"], "vault_env");
+    assert_eq!(vault_env_json["winning_env"], "staging");
     assert_eq!(vault_env_json["value"], "8");
-    assert!(vault_env_json["fallbackExplanation"].is_null());
+    assert!(vault_env_json["fallback_explanation"].is_null());
     assert_eq!(run_echo_key(&project, &["--env=staging"], None), "8");
 
     // 3. Personal override set -> winner shifts to `personal_override_set`.
@@ -161,7 +161,7 @@ fn env_inspect_winner_shifts_across_layers_and_matches_lpm_run() {
         .output()
         .expect("inspect override set");
     let ov_set_json = parse_json(&ov_set_out, "inspect override set");
-    assert_eq!(ov_set_json["winningSource"], "personal_override_set");
+    assert_eq!(ov_set_json["winning_source"], "personal_override_set");
     assert_eq!(ov_set_json["value"], "12");
     assert_eq!(run_echo_key(&project, &["--env=staging"], None), "12");
 
@@ -178,9 +178,9 @@ fn env_inspect_winner_shifts_across_layers_and_matches_lpm_run() {
         .output()
         .expect("inspect override unset");
     let ov_unset_json = parse_json(&ov_unset_out, "inspect override unset");
-    assert_eq!(ov_unset_json["winningSource"], "personal_override_unset");
+    assert_eq!(ov_unset_json["winning_source"], "personal_override_unset");
     assert_eq!(ov_unset_json["present"], false);
-    assert_eq!(ov_unset_json["overrideUnsetPassthrough"], false);
+    assert_eq!(ov_unset_json["override_unset_passthrough"], false);
     assert_eq!(run_echo_key(&project, &["--env=staging"], None), "<unset>");
 
     // 5. Personal override unset WITH parent shell variable -> `process_env` passes through.
@@ -190,11 +190,11 @@ fn env_inspect_winner_shifts_across_layers_and_matches_lpm_run() {
         .output()
         .expect("inspect override unset passthrough");
     let ov_pass_json = parse_json(&ov_pass_out, "inspect override unset passthrough");
-    assert_eq!(ov_pass_json["winningSource"], "process_env");
+    assert_eq!(ov_pass_json["winning_source"], "process_env");
     assert_eq!(ov_pass_json["value"], "24");
-    assert_eq!(ov_pass_json["overrideUnsetPassthrough"], true);
+    assert_eq!(ov_pass_json["override_unset_passthrough"], true);
     assert!(
-        ov_pass_json["overrideUnsetNote"]
+        ov_pass_json["override_unset_note"]
             .as_str()
             .is_some_and(|s| s.contains("inherited shell"))
     );
@@ -210,6 +210,12 @@ fn env_inspect_respects_task_vault_env_allowlist_and_service_env() {
     project.write_file(
         "lpm.json",
         r#"{
+            "envSchema": {
+                "vars": {
+                    "CLOUDFLARE_ZONE_ID": {},
+                    "SERVICE_PORT": {}
+                }
+            },
             "tasks": {
                 "dns-check": {
                     "command": "echo ok",
@@ -253,8 +259,8 @@ fn env_inspect_respects_task_vault_env_allowlist_and_service_env() {
             .expect("inspect allowed"),
         "inspect allowed",
     );
-    assert_eq!(allowed["canonicalEnv"], "live");
-    assert_eq!(allowed["winningSource"], "vault_env");
+    assert_eq!(allowed["canonical_env"], "live");
+    assert_eq!(allowed["winning_source"], "vault_env");
     assert_eq!(allowed["value"], "zone_123");
 
     let filtered = parse_json(
@@ -270,18 +276,26 @@ fn env_inspect_respects_task_vault_env_allowlist_and_service_env() {
             .expect("inspect filtered"),
         "inspect filtered",
     );
-    assert_eq!(filtered["winningSource"], "filtered_by_vault_env");
+    assert_eq!(filtered["winning_source"], "filtered_by_vault_env");
     assert_eq!(filtered["present"], false);
     assert!(filtered["value"].is_null());
 
+    // Service env still reaches child even when task vaultEnv excludes the key from Vault.
     let service_key = parse_json(
         &lpm(&project)
-            .args(["env", "inspect", "SERVICE_PORT", "--service=api", "--json"])
+            .args([
+                "env",
+                "inspect",
+                "SERVICE_PORT",
+                "--script=dns-check",
+                "--service=api",
+                "--json",
+            ])
             .output()
             .expect("inspect service"),
         "inspect service",
     );
-    assert_eq!(service_key["winningSource"], "service_env");
+    assert_eq!(service_key["winning_source"], "service_env");
     assert_eq!(service_key["value"], "4010");
 }
 
@@ -346,7 +360,7 @@ fn env_inspect_enforces_hidden_brokered_and_oracle_boundaries() {
     );
     assert_eq!(public_json["visibility"], "public");
     assert_eq!(public_json["value"], "zone_public_abc");
-    let vault_url = public_json["vaultUrl"].as_str().expect("vaultUrl present");
+    let vault_url = public_json["vault_url"].as_str().expect("vault_url present");
     assert_eq!(
         vault_url,
         format!("lpm-vault://open?vault={vault_id}&env=default&key=CLOUDFLARE_ZONE_ID")
@@ -374,7 +388,7 @@ fn env_inspect_enforces_hidden_brokered_and_oracle_boundaries() {
     );
     let hidden_json = parse_json(&hidden_same_raw, "inspect hidden");
     assert_eq!(hidden_json["visibility"], "hidden");
-    assert_eq!(hidden_json["winningSource"], "vault_env");
+    assert_eq!(hidden_json["winning_source"], "vault_env");
 
     // 3. Through LPM brokered key is never re-evaluated against lpm.json and emits broker hidden form.
     let broker_json = parse_json(
@@ -385,17 +399,17 @@ fn env_inspect_enforces_hidden_brokered_and_oracle_boundaries() {
         "inspect brokered",
     );
     assert_eq!(broker_json["visibility"], "through_lpm");
-    assert_eq!(broker_json["winningSource"], "broker_standin");
+    assert_eq!(broker_json["winning_source"], "broker_standin");
     assert_eq!(
         broker_json["value"],
         "postgres://app:[hidden]@db.example.com:5432/app"
     );
     assert_eq!(broker_json["schema"]["evaluation"], "not_evaluated_through_lpm");
     assert_eq!(
-        broker_json["schema"]["evaluationNote"],
+        broker_json["schema"]["evaluation_note"],
         "not evaluated (Through LPM)"
     );
-    assert!(broker_json["schema"]["problems"].is_null());
+    assert_eq!(broker_json["schema"]["problems"], serde_json::json!([]));
 
     // 4. Missing key reports missing cleanly.
     let missing_json = parse_json(
@@ -405,7 +419,7 @@ fn env_inspect_enforces_hidden_brokered_and_oracle_boundaries() {
             .expect("inspect missing"),
         "inspect missing",
     );
-    assert_eq!(missing_json["winningSource"], "missing");
+    assert_eq!(missing_json["winning_source"], "missing");
     assert_eq!(missing_json["present"], false);
 }
 
@@ -443,14 +457,14 @@ fn env_inspect_json_snapshots_for_success_and_error() {
     );
     let vault_id = lpm_vault::vault_id::read_vault_id(project.path()).expect("vault id");
     assert_eq!(success_json["success"], true);
-    assert_eq!(success_json["winningSource"], "vault_env");
+    assert_eq!(success_json["winning_source"], "vault_env");
     assert_eq!(success_json["visibility"], "public");
     assert_eq!(success_json["schema"]["evaluation"], "valid");
     if let Some(obj) = success_json.as_object_mut() {
-        obj.insert("vaultId".to_owned(), Value::String("<VAULT_ID>".to_owned()));
-        if let Some(url) = obj.get("vaultUrl").and_then(Value::as_str) {
+        obj.insert("vault_id".to_owned(), Value::String("<VAULT_ID>".to_owned()));
+        if let Some(url) = obj.get("vault_url").and_then(Value::as_str) {
             obj.insert(
-                "vaultUrl".to_owned(),
+                "vault_url".to_owned(),
                 Value::String(url.replace(&vault_id, "<VAULT_ID>")),
             );
         }
@@ -544,7 +558,7 @@ fn env_inspect_queries_authoritative_agent_metadata_and_validates_broker_suggest
         "inspect offline",
     );
     assert_eq!(offline_json["visibility"], "through_lpm");
-    assert_eq!(offline_json["brokered"]["metadataStatus"], "unavailable");
+    assert_eq!(offline_json["brokered"]["metadata_status"], "unavailable");
     assert!(offline_json["brokered"]["hosts"].is_null());
 
     // 2. Agent available -> returns authoritative allowlisted metadata without opening a session.
@@ -587,12 +601,12 @@ fn env_inspect_queries_authoritative_agent_metadata_and_validates_broker_suggest
             .expect("inspect online"),
         "inspect online",
     );
-    assert_eq!(online_json["brokered"]["metadataStatus"], "authoritative");
-    assert_eq!(online_json["brokered"]["presetId"], "cloudflare");
+    assert_eq!(online_json["brokered"]["metadata_status"], "authoritative");
+    assert_eq!(online_json["brokered"]["preset_id"], "cloudflare");
     assert_eq!(online_json["brokered"]["state"], "active");
     assert_eq!(online_json["brokered"]["hosts"][0], "api.cloudflare.com");
     assert_eq!(
-        online_json["brokered"]["pathPolicySummary"],
+        online_json["brokered"]["path_policy_summary"],
         "allow GET /client/v4/zones/zone_demo_01/dns_records"
     );
     assert_eq!(
@@ -615,8 +629,8 @@ fn env_inspect_queries_authoritative_agent_metadata_and_validates_broker_suggest
             .expect("inspect suggestion"),
         "inspect suggestion",
     );
-    assert_eq!(suggestion_json["brokerSuggestion"]["presetId"], "stripe");
-    assert_eq!(suggestion_json["brokerSuggestion"]["source"], "lpm.json");
+    assert_eq!(suggestion_json["broker_suggestion"]["preset_id"], "stripe");
+    assert_eq!(suggestion_json["broker_suggestion"]["source"], "lpm.json");
 
     // 4. Repo attempting to supply hosts in brokerSuggestions is rejected at parse time.
     let bad_project = TempProject::empty(r#"{"name":"bad-suggestion","version":"1.0.0"}"#);
@@ -636,4 +650,119 @@ fn env_inspect_queries_authoritative_agent_metadata_and_validates_broker_suggest
         .output()
         .expect("inspect bad suggestion");
     assert!(!bad_out.status.success());
+}
+
+#[test]
+fn env_inspect_masks_unprotected_secrets_sanitizes_control_bytes_and_matches_stage_default_and_required_when()
+{
+    let project = TempProject::empty(r#"{"name":"security-inspect","version":"1.0.0"}"#);
+    let secret_canary = "sk_live_UNPROTECTED_CANARY_424242";
+    let seed = lpm(&project)
+        .args([
+            "env",
+            "set",
+            &format!("STRIPE_SECRET_KEY={secret_canary}"),
+        ])
+        .output()
+        .expect("seed unprotected secret");
+    assert!(seed.status.success());
+
+    // 1. Unprotected Vault without envSchema MUST mask stored secrets in both text and JSON.
+    let text_out = lpm(&project)
+        .args(["env", "inspect", "STRIPE_SECRET_KEY"])
+        .output()
+        .expect("inspect unprotected text");
+    assert!(text_out.status.success());
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(!text_stdout.contains(secret_canary));
+    assert!(text_stdout.contains("hidden"));
+
+    let json_out = parse_json(
+        &lpm(&project)
+            .args(["env", "inspect", "STRIPE_SECRET_KEY", "--json"])
+            .output()
+            .expect("inspect unprotected json"),
+        "inspect unprotected json",
+    );
+    assert_eq!(json_out["visibility"], "hidden");
+    assert_ne!(json_out["value"], secret_canary);
+    assert!(!json_out.to_string().contains(secret_canary));
+
+    // 2. Invalid key argument containing `KEY=SECRET` must never echo the secret value.
+    let typo_out = lpm(&project)
+        .args(["env", "inspect", "API_KEY=sk_live_TYPO_SECRET_CANARY", "--json"])
+        .output()
+        .expect("inspect typo");
+    assert!(!typo_out.status.success());
+    assert!(!String::from_utf8_lossy(&typo_out.stdout).contains("TYPO_SECRET_CANARY"));
+
+    // 3. ANSI control bytes in tasks.<name>.vaultEnv must be stripped from terminal output,
+    //    `--script build` infers EnvStage::Build, empty process.env adopts schema default,
+    //    and `requiredWhen` reports `required: true`.
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "build": {
+                    "command": "echo build",
+                    "vaultEnv": ["STAGE_VAR", "BAD\u001b[2K\u001b]0;pwned\u0007"]
+                }
+            },
+            "envSchema": {
+                "vars": {
+                    "STAGE_VAR": {
+                        "default": "runtime-val",
+                        "defaultsIn": [{ "when": { "stage": ["build"] }, "value": "build-val" }]
+                    },
+                    "CHECK_DEFAULT": { "default": "blue" },
+                    "TRIGGER": { "default": "yes" },
+                    "COND_REQ": { "requiredWhen": { "variable": "TRIGGER", "equals": "yes" } }
+                }
+            }
+        }"#,
+    );
+
+    let build_text = lpm(&project)
+        .env_remove("STAGE_VAR")
+        .args(["env", "inspect", "STAGE_VAR", "--script=build"])
+        .output()
+        .expect("inspect build text");
+    assert!(build_text.status.success());
+    let build_stdout = String::from_utf8_lossy(&build_text.stdout);
+    assert!(!build_stdout.contains('\x1b'), "raw ESC leaked into stdout");
+    assert!(!build_stdout.contains('\x07'), "raw BEL leaked into stdout");
+
+    let build_json = parse_json(
+        &lpm(&project)
+            .env_remove("STAGE_VAR")
+            .args(["env", "inspect", "STAGE_VAR", "--script=build", "--json"])
+            .output()
+            .expect("inspect build json"),
+        "inspect build json",
+    );
+    assert_eq!(build_json["winning_source"], "schema_default");
+    assert_eq!(build_json["value"], "build-val");
+
+    let empty_default_json = parse_json(
+        &lpm(&project)
+            .env("CHECK_DEFAULT", "")
+            .args(["env", "inspect", "CHECK_DEFAULT", "--json"])
+            .output()
+            .expect("inspect empty default"),
+        "inspect empty default",
+    );
+    assert_eq!(empty_default_json["winning_source"], "schema_default");
+    assert_eq!(empty_default_json["value"], "blue");
+
+    let cond_req_json = parse_json(
+        &lpm(&project)
+            .env_remove("TRIGGER")
+            .env_remove("COND_REQ")
+            .args(["env", "inspect", "COND_REQ", "--json"])
+            .output()
+            .expect("inspect requiredWhen"),
+        "inspect requiredWhen",
+    );
+    assert_eq!(cond_req_json["schema"]["required"], true);
+    assert_eq!(cond_req_json["schema"]["evaluation"], "invalid");
 }

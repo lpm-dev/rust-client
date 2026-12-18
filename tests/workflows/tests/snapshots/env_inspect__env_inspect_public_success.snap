@@ -3,15 +3,21 @@ source: tests/workflows/tests/env_inspect.rs
 expression: success_json
 ---
 {
+  "success": true,
   "key": "DB_POOL_MAX_CONNECTIONS",
-  "canonicalEnv": "default",
-  "resolutionSource": "default",
-  "winningEnv": "default",
-  "winningSource": "vault_env",
+  "requested_env": null,
+  "alias": null,
+  "canonical_env": "default",
+  "resolution_source": "default",
+  "winning_env": "default",
+  "winning_source": "vault_env",
   "visibility": "public",
   "present": true,
   "value": "6",
-  "overrideUnsetPassthrough": false,
+  "fallback_explanation": null,
+  "override_unset_passthrough": false,
+  "override_unset_note": null,
+  "vault_env_allowlist": null,
   "layers": [
     {
       "source": "vault_env",
@@ -20,6 +26,7 @@ expression: success_json
       "status": "active"
     }
   ],
+  "layer_count": 1,
   "schema": {
     "declared": true,
     "required": true,
@@ -27,13 +34,16 @@ expression: success_json
     "client": false,
     "format": "integer",
     "description": "Maximum database pool connections",
-    "hasDefault": false,
+    "has_default": false,
     "constraints": [
       "min: 1"
     ],
-    "evaluation": "valid"
+    "evaluation": "valid",
+    "evaluation_note": null,
+    "problems": []
   },
-  "vaultId": "<VAULT_ID>",
-  "vaultUrl": "lpm-vault://open?vault=<VAULT_ID>&env=default&key=DB_POOL_MAX_CONNECTIONS",
-  "success": true
+  "brokered": null,
+  "broker_suggestion": null,
+  "vault_id": "<VAULT_ID>",
+  "vault_url": "lpm-vault://open?vault=<VAULT_ID>&env=default&key=DB_POOL_MAX_CONNECTIONS"
 }

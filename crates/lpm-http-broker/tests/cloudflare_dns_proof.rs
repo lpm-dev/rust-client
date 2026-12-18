@@ -353,6 +353,26 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
             "/client/v4/zones/zone_other_99/dns_records",
             &[][..],
         ),
+        (
+            Method::HEAD,
+            allowed_path.as_str(),
+            &[][..],
+        ),
+        (
+            Method::GET,
+            "/client/v4/zones/zone_demo_01/dns_records/../../../user/tokens",
+            &[][..],
+        ),
+        (
+            Method::GET,
+            "/client/v4/zones/zone_demo_01/dns_records/%2e%2e/%2e%2e/user/tokens",
+            &[][..],
+        ),
+        (
+            Method::GET,
+            "/client/v4/zones/zone_demo_01/dns_records_x",
+            &[][..],
+        ),
     ] {
         let (code, err_body) = send_proxied_h1(
             proxy_addr,
@@ -364,10 +384,9 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
             extra,
         )
         .await;
-        assert_eq!(
-            code,
-            StatusCode::FORBIDDEN,
-            "expected 403 for {method} {path}, got {code}: {err_body}"
+        assert!(
+            code == StatusCode::FORBIDDEN || code == StatusCode::BAD_REQUEST,
+            "expected 400 or 403 for {method} {path}, got {code}: {err_body}"
         );
         assert!(!err_body.contains(REAL_CF_TOKEN));
     }
@@ -402,7 +421,7 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
     assert_eq!(
         hits.load(Ordering::SeqCst),
         hits_before_negatives,
-        "none of the refused mutations/wrong-zone/override requests may reach upstream"
+        "none of the refused mutations/wrong-zone/override/path-traversal requests may reach upstream"
     );
 
     // 3. Non-brokerable client connecting directly to upstream with child env receives ONLY the
@@ -436,16 +455,50 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
     }
 
     // 4. Real `curl` subprocess against the broker proxy with public CLOUDFLARE_ZONE_ID.
-    let ca_path = std::env::temp_dir().join(format!(
-        "lpm-cf-proof-ca-{}.pem",
-        std::process::id()
-    ));
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let proof_dir = TempDirGuard(std::env::temp_dir().join(format!(
+        "lpm-cf-proof-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&proof_dir.0).expect("create temp proof dir");
+    let ca_path = proof_dir.0.join("ca.pem");
+    let sink_path = proof_dir.0.join("curl-body.out");
     std::fs::write(&ca_path, &session.root_cert_pem).unwrap();
     let proxy_url = format!("http://lpm:{}@{proxy_addr}", session.proxy_token.as_str());
+    let wrong_proxy_url = format!("http://lpm:wrong-token@{proxy_addr}");
 
-    if let Ok(curl_out) = Command::new("curl")
+    let scrub_proxy_env = |cmd: &mut Command| {
+        for var in [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+        ] {
+            cmd.env_remove(var);
+        }
+    };
+
+    let mut curl_cmd = Command::new("curl");
+    scrub_proxy_env(&mut curl_cmd);
+    curl_cmd
         .args([
+            "-q",
             "-sS",
+            "--max-time",
+            "10",
             "--fail-with-body",
             "-H",
             &format!("Authorization: Bearer {standin}"),
@@ -454,9 +507,9 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
         .env("HTTPS_PROXY", &proxy_url)
         .env("CURL_CA_BUNDLE", &ca_path)
         .env("CLOUDFLARE_ZONE_ID", ALLOWED_ZONE_ID)
-        .env("CLOUDFLARE_API_TOKEN", standin)
-        .output()
-    {
+        .env("CLOUDFLARE_API_TOKEN", standin);
+    if let Ok(curl_out) = curl_cmd.output() {
+        let before_curl_hits = hits.load(Ordering::SeqCst);
         assert!(
             curl_out.status.success(),
             "curl via broker failed: stdout={} stderr={}",
@@ -466,16 +519,23 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
         let stdout = String::from_utf8_lossy(&curl_out.stdout);
         assert!(stdout.contains("app.example.com"));
         assert!(!stdout.contains(REAL_CF_TOKEN));
+        assert!(
+            before_curl_hits >= 2,
+            "curl must have reached the fake local upstream via broker"
+        );
     }
 
     // 5. Real Node `fetch` subprocess when supported Node (>= 22.21 / >= 24.5 / >= 25) is installed.
     if node_supports_env_proxy() {
-        let node_out = Command::new("node")
+        let hits_before_node = hits.load(Ordering::SeqCst);
+        let mut node_cmd = Command::new("node");
+        scrub_proxy_env(&mut node_cmd);
+        let node_out = node_cmd
             .args([
                 "-e",
                 r#"
                 const url = `https://api.cloudflare.com/client/v4/zones/${process.env.CLOUDFLARE_ZONE_ID}/dns_records`;
-                fetch(url, { headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` } })
+                fetch(url, { headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` }, signal: AbortSignal.timeout(10000) })
                   .then(async (r) => {
                     const text = await r.text();
                     if (!r.ok) { console.error(r.status, text); process.exit(1); }
@@ -500,14 +560,25 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
         let stdout = String::from_utf8_lossy(&node_out.stdout);
         assert!(stdout.contains("app.example.com"));
         assert!(!stdout.contains(REAL_CF_TOKEN));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_before_node + 1,
+            "node fetch must have hit the fake local upstream exactly once via broker"
+        );
     }
 
-    // 6. Wrong zone via `curl` must also fail (403).
-    if let Ok(curl_wrong) = Command::new("curl")
+    // 6. Wrong zone and wrong proxy token via `curl` must fail before hitting upstream.
+    let hits_before_curl_neg = hits.load(Ordering::SeqCst);
+    let mut curl_wrong = Command::new("curl");
+    scrub_proxy_env(&mut curl_wrong);
+    curl_wrong
         .args([
+            "-q",
             "-sS",
+            "--max-time",
+            "10",
             "-o",
-            "/dev/null",
+            sink_path.to_str().unwrap(),
             "-w",
             "%{http_code}",
             "-H",
@@ -515,13 +586,35 @@ async fn cloudflare_dns_readonly_proof_enforces_get_zone_allowlist_and_hides_tok
             &format!("https://api.cloudflare.com/client/v4/zones/{OTHER_ZONE_ID}/dns_records"),
         ])
         .env("HTTPS_PROXY", &proxy_url)
-        .env("CURL_CA_BUNDLE", &ca_path)
-        .output()
-    {
-        assert_eq!(String::from_utf8_lossy(&curl_wrong.stdout).trim(), "403");
+        .env("CURL_CA_BUNDLE", &ca_path);
+    if let Ok(out) = curl_wrong.output() {
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "403");
     }
 
-    let _ = std::fs::remove_file(&ca_path);
+    let mut curl_bad_proxy = Command::new("curl");
+    scrub_proxy_env(&mut curl_bad_proxy);
+    curl_bad_proxy
+        .args([
+            "-q",
+            "-sS",
+            "--max-time",
+            "10",
+            "-o",
+            sink_path.to_str().unwrap(),
+            "-H",
+            &format!("Authorization: Bearer {standin}"),
+            &format!("https://api.cloudflare.com/client/v4/zones/{ALLOWED_ZONE_ID}/dns_records"),
+        ])
+        .env("HTTPS_PROXY", &wrong_proxy_url)
+        .env("CURL_CA_BUNDLE", &ca_path);
+    if let Ok(out) = curl_bad_proxy.output() {
+        assert!(!out.status.success(), "wrong proxy token must be rejected");
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        hits_before_curl_neg,
+        "wrong zone and wrong proxy token must never reach upstream"
+    );
 
     server.shutdown().await;
 }
