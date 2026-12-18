@@ -1187,6 +1187,7 @@ jobs:
         env:
           APPLE_CLI_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_CLI_PROVISIONING_PROFILE_BASE64 }}
           MATRIX_BINARY: ${{ matrix.binary }}
+          RELEASE_VERSION: ${{ needs.release-metadata.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -1217,7 +1218,8 @@ jobs:
           "$GITHUB_WORKSPACE/scripts/assemble-macos-app.sh" \
             "$RUNNER_TEMP/lpm-rs-app-bundle" \
             "$APP_BUNDLE" \
-            "$PROFILE_PATH"
+            "$PROFILE_PATH" \
+            "$RELEASE_VERSION"
 
           "$GITHUB_WORKSPACE/scripts/ci/with-apple-service-retry.sh" codesign \
             --force --timestamp --options runtime \
@@ -1237,6 +1239,10 @@ jobs:
           SIGNED_IDENTIFIER=$(codesign -dvv "$APP_BUNDLE" 2>&1 | awk -F= '/^Identifier=/{print $2}')
           test "$SIGNED_TEAM_ID" = "$APPLE_TEAM_ID"
           test "$SIGNED_IDENTIFIER" = "$APPLE_CODESIGN_IDENTIFIER"
+          SIGNED_SHORT_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")
+          SIGNED_BUNDLE_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")
+          test "$SIGNED_SHORT_VERSION" = "$RELEASE_VERSION"
+          test "$SIGNED_BUNDLE_VERSION" = "${RELEASE_VERSION%%[-+]*}"
 
       - name: Archive signed macOS notarization inputs
         env:
@@ -1454,6 +1460,7 @@ jobs:
           set -euo pipefail
           VERSION="${RELEASE_VERSION}"
           APP_EXECUTABLE="$RUNNER_TEMP/${MATRIX_BINARY}-bundle/LPM CLI.app/Contents/MacOS/lpm-rs"
+          APP_INFO_PLIST="$RUNNER_TEMP/${MATRIX_BINARY}-bundle/LPM CLI.app/Contents/Info.plist"
           case "${MATRIX_TARGET}" in
             aarch64-apple-darwin)
               actual=$(arch -arm64 "$APP_EXECUTABLE" --version)
@@ -1463,6 +1470,8 @@ jobs:
               ;;
           esac
           test "$actual" = "lpm $VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_INFO_PLIST")" = "$VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_INFO_PLIST")" = "${VERSION%%[-+]*}"
           file "$APP_EXECUTABLE"
 
   build-windows:
@@ -2369,6 +2378,10 @@ jobs:
           test "$(readlink "$HOME/.lpm/bin/lpm")" = "$expected_link"
           test "$(readlink "$HOME/.lpm/bin/lpx")" = "$expected_link"
           test "$("$executable" --version)" = "$expected_version"
+          expected_short_version="${LPM_INSTALL_VERSION#v}"
+          expected_bundle_version="${expected_short_version%%[-+]*}"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$expected_short_version"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "$expected_bundle_version"
 
           /usr/bin/codesign --verify --strict --verbose=4 "$app"
           signature_details=$(/usr/bin/codesign -dvv "$app" 2>&1)

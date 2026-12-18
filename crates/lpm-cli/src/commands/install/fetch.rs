@@ -891,7 +891,7 @@ fn weaker_pins(
     proven
 }
 
-fn provenance_lockfile_id(package: &InstallPackage) -> Result<String, LpmError> {
+pub(super) fn provenance_lockfile_id(package: &InstallPackage) -> Result<String, LpmError> {
     let source = lpm_lockfile::Source::parse(&package.source).map_err(|error| {
         LpmError::ProvenanceVerification(format!(
             "cannot record provenance for {}@{} with invalid source: {error}",

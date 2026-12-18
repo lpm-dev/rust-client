@@ -610,6 +610,7 @@ async fn migrate_and_install(
                             &firewall_bypass_report,
                         )),
                         skip_root_lifecycle: false,
+                        dedupe_options: None,
                         before_cutoff_nanos: None,
                     },
                 )

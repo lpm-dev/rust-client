@@ -1433,6 +1433,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                                 workspace_concurrency,
                                 firewall_bypass_report: None,
                                 skip_root_lifecycle: false,
+                                dedupe_options: None,
                                 before_cutoff_nanos,
                             },
                         ))
@@ -2244,6 +2245,23 @@ async fn async_main(cli: Cli) -> Result<()> {
                 cli.json,
             );
             commands::catalog::run(&cwd, action, cli.json)
+        }
+        Commands::Dedupe(args) => {
+            let cwd = package_root_for(
+                &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
+                cli.json,
+            );
+            let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                &cwd,
+                args.prefer_offline,
+                args.no_prefer_offline,
+                false,
+                None,
+            )?;
+            let prefer_offline_client = eff_prefer_offline
+                .then(|| client.clone_with_config().with_prefer_offline(true));
+            let client = prefer_offline_client.as_ref().unwrap_or(&client);
+            commands::dedupe::run(client, &cwd, args, cli.json).await
         }
         Commands::Global(args) => commands::global::run(&client, args.action, cli.json).await,
         Commands::Trust(args) => {
@@ -3458,6 +3476,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         workspace_concurrency: None,
                         firewall_bypass_report: None,
                         skip_root_lifecycle: false,
+                        dedupe_options: None,
                         before_cutoff_nanos,
                     },
                 ))

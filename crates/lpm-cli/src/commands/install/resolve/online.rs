@@ -50,6 +50,9 @@ pub(in crate::commands::install) struct OnlineResolutionPhaseInput<'a> {
     /// require, rather than downloading while it runs.
     pub(in crate::commands::install) tarball_prefetch_held: bool,
     pub(in crate::commands::install) force: bool,
+    pub(in crate::commands::install) bypass_lockfile_reuse: bool,
+    pub(in crate::commands::install) pin_unchanged_locked_roots: bool,
+    pub(in crate::commands::install) skip_tarball_prefetch: bool,
     pub(in crate::commands::install) offline: bool,
     pub(in crate::commands::install) omit_policy: InstallOmitPolicy,
     pub(in crate::commands::install) root_optional_dependency_names: &'a HashSet<String>,
@@ -165,6 +168,9 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         locked_integrities,
         tarball_prefetch_held,
         force,
+        bypass_lockfile_reuse,
+        pin_unchanged_locked_roots,
+        skip_tarball_prefetch,
         offline,
         omit_policy,
         root_optional_dependency_names,
@@ -233,6 +239,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             socket_precheck: None,
         }
     } else {
+        if bypass_lockfile_reuse
+            && pin_unchanged_locked_roots
+            && let Some(pinned) = pin_unchanged_locked_roots_from_lockfile(lockfile_path, deps)
+        {
+            *deps = pinned;
+        }
         pre_resolve_non_registry_deps_with_optional_registry_roots(
             &arc_client,
             &store,
@@ -345,6 +357,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                 let mut constrained_deps = root_versions::constrain(project_dir, deps)?;
                 let speculation_enabled = !(resolve_ahead
                     || force
+                    || skip_tarball_prefetch
                     || omit_policy.optional
                     || npm_firewall_mode.disables_tarball_prefetch()
                     || tarball_prefetch_held
@@ -374,12 +387,13 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                     "greedy-fusion"
                 };
 
-                let incremental_attempt = if fusion_enabled_local {
-                    let fetch_overlap_allowed_local = fetch_overlap_enabled(
-                        fusion_enabled_local,
-                        force,
-                        omit_policy.dev || omit_policy.optional,
-                    );
+                let incremental_attempt = if fusion_enabled_local && !bypass_lockfile_reuse {
+                    let fetch_overlap_allowed_local = !skip_tarball_prefetch
+                        && fetch_overlap_enabled(
+                            fusion_enabled_local,
+                            force,
+                            omit_policy.dev || omit_policy.optional,
+                        );
                     let preflight_disables_tarball_prefetch = npm_firewall_mode
                         .disables_tarball_prefetch()
                         || tarball_prefetch_held
@@ -433,11 +447,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
 
                 match incremental_attempt {
                     Some(super::incremental::IncrementalResolutionAttempt::Hit(outcome)) => {
-                        let fetch_overlap_allowed_local = fetch_overlap_enabled(
-                            fusion_enabled_local,
-                            force,
-                            omit_policy.dev || omit_policy.optional,
-                        );
+                        let fetch_overlap_allowed_local = !skip_tarball_prefetch
+                            && fetch_overlap_enabled(
+                                fusion_enabled_local,
+                                force,
+                                omit_policy.dev || omit_policy.optional,
+                            );
                         if fetch_overlap_allowed_local
                             && (npm_firewall_mode.disables_tarball_prefetch()
                                 || tarball_prefetch_held
@@ -834,11 +849,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             u128,
                             Option<Arc<workspace_resolution::UnionMetadataRelease>>,
                         ) = if fusion_enabled_local {
-                            let fetch_overlap_allowed_local = fetch_overlap_enabled(
-                                fusion_enabled_local,
-                                force,
-                                omit_policy.dev || omit_policy.optional,
-                            );
+                            let fetch_overlap_allowed_local = !skip_tarball_prefetch
+                                && fetch_overlap_enabled(
+                                    fusion_enabled_local,
+                                    force,
+                                    omit_policy.dev || omit_policy.optional,
+                                );
                             let preflight_disables_tarball_prefetch = npm_firewall_mode
                                 .disables_tarball_prefetch()
                                 || tarball_prefetch_held;
@@ -1797,6 +1813,132 @@ fn top_registry_packages_present_in_store_v2(
     true
 }
 
+fn pin_unchanged_locked_roots_from_lockfile(
+    lockfile_path: &Path,
+    deps: &HashMap<String, String>,
+) -> Option<HashMap<String, String>> {
+    workspace_lockfile::with_existing_projection_packages(lockfile_path, |prior, prior_packages| {
+        pin_unchanged_locked_roots_in_projection(prior, prior_packages, deps)
+    })
+    .flatten()
+}
+
+fn pin_unchanged_locked_roots_in_projection(
+    prior: &lpm_lockfile::Lockfile,
+    prior_packages: &[&lpm_lockfile::LockedPackage],
+    deps: &HashMap<String, String>,
+) -> Option<HashMap<String, String>> {
+    let importer = prior.importers.get(".")?;
+    let mut pinned: Option<HashMap<String, String>> = None;
+
+    for (local_name, raw_spec) in deps {
+        let declared = importer
+            .dependencies
+            .get(local_name)
+            .or_else(|| importer.dev_dependencies.get(local_name))
+            .or_else(|| importer.optional_dependencies.get(local_name));
+        if declared.map(String::as_str) != Some(raw_spec.as_str()) {
+            continue;
+        }
+        let replacement = match lpm_resolver::Specifier::parse(raw_spec) {
+            Ok(lpm_resolver::Specifier::Git { url, refspec }) => {
+                locked_root_package_for_name(prior, prior_packages, local_name).and_then(|pkg| {
+                    let source = pkg.source.as_deref()?;
+                    if super::super::lockfile::locked_github_source_matches_request(
+                        source,
+                        &url,
+                        refspec.as_deref(),
+                    ) {
+                        Some(source.to_string())
+                    } else if !url.starts_with("git+https://github.com/") {
+                        let (locked_url, commit) = source.rsplit_once('#')?;
+                        let explicit_sha_matches = refspec.as_deref().is_none_or(|r| {
+                            r.len() != 40
+                                || !r.bytes().all(|b| b.is_ascii_hexdigit())
+                                || commit.eq_ignore_ascii_case(r)
+                        });
+                        if locked_url == url
+                            && commit.len() == 40
+                            && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                            && explicit_sha_matches
+                        {
+                            Some(format!("{locked_url}#{commit}"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+            }
+            Ok(lpm_resolver::Specifier::Tarball {
+                url,
+                integrity: None,
+            }) => locked_root_package_for_name(prior, prior_packages, local_name).and_then(|pkg| {
+                let source_url = pkg.source.as_deref()?.strip_prefix("tarball+")?;
+                let sri = pkg.integrity.as_deref()?;
+                (source_url == url && !sri.is_empty()).then(|| format!("{url}#{sri}"))
+            }),
+            Ok(lpm_resolver::Specifier::SemverRange(_)) => {
+                pin_unchanged_dist_tag_root(prior, prior_packages, local_name, None, raw_spec)
+            }
+            Ok(lpm_resolver::Specifier::NpmAlias { target, range }) => pin_unchanged_dist_tag_root(
+                prior,
+                prior_packages,
+                local_name,
+                Some(&target),
+                &range,
+            ),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            pinned
+                .get_or_insert_with(|| deps.clone())
+                .insert(local_name.clone(), replacement);
+        }
+    }
+    pinned
+}
+
+fn pin_unchanged_dist_tag_root(
+    prior: &lpm_lockfile::Lockfile,
+    prior_packages: &[&lpm_lockfile::LockedPackage],
+    local_name: &str,
+    alias_target: Option<&str>,
+    range_str: &str,
+) -> Option<String> {
+    let parsed = lpm_resolver::NpmRange::parse_registry_spec(range_str).ok()?;
+    parsed.dist_tag()?;
+    let locked = locked_root_package_for_name(prior, prior_packages, local_name)?;
+    let expected_name = alias_target.unwrap_or(local_name);
+    if locked.name != expected_name
+        || !locked
+            .source
+            .as_deref()
+            .is_none_or(|s| s.starts_with("registry+"))
+    {
+        return None;
+    }
+    lpm_resolver::NpmVersion::parse(&locked.version).ok()?;
+    Some(match alias_target {
+        Some(target) => format!("npm:{target}@{}", locked.version),
+        None => locked.version.clone(),
+    })
+}
+
+fn locked_root_package_for_name<'a>(
+    lockfile: &lpm_lockfile::Lockfile,
+    packages: &[&'a lpm_lockfile::LockedPackage],
+    local_name: &str,
+) -> Option<&'a lpm_lockfile::LockedPackage> {
+    let root = lockfile.root_resolutions.get(local_name)?;
+    packages.iter().copied().find(|pkg| {
+        pkg.name == root.package
+            && pkg.version == root.version
+            && (root.instance_id.is_none() || pkg.instance_id == root.instance_id)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1888,5 +2030,161 @@ mod tests {
             &[dup_a1, dup_a2, dup_a3, present_b],
             &store_v2
         ));
+    }
+
+    #[test]
+    fn pin_unchanged_locked_roots_handles_git_tarball_dist_tags_and_aliases() {
+        let mut prior = lpm_lockfile::Lockfile::default();
+        let mut importer = lpm_lockfile::ImporterSnapshot::default();
+        importer
+            .dependencies
+            .insert("gh-dep".to_string(), "github:acme/widget#main".to_string());
+        importer.dependencies.insert(
+            "tgz-dep".to_string(),
+            "https://example.com/pkg.tgz".to_string(),
+        );
+        importer
+            .dependencies
+            .insert("tag-dep".to_string(), "legacy".to_string());
+        importer
+            .dependencies
+            .insert("alias-tag".to_string(), "npm:tag-dep@beta".to_string());
+        importer
+            .dependencies
+            .insert("range-dep".to_string(), "^1.0.0".to_string());
+        prior.importers.insert(".".to_string(), importer);
+
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let gh_pkg = lpm_lockfile::LockedPackage {
+            name: "gh-dep".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(format!("git+https://github.com/acme/widget.git#{sha}")),
+            ..Default::default()
+        };
+        let tgz_pkg = lpm_lockfile::LockedPackage {
+            name: "tgz-dep".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("tarball+https://example.com/pkg.tgz".to_string()),
+            integrity: Some("sha512-abc123".to_string()),
+            ..Default::default()
+        };
+        let tag_v1 = lpm_lockfile::LockedPackage {
+            name: "tag-dep".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("registry+https://registry.npmjs.org".to_string()),
+            ..Default::default()
+        };
+        let tag_v2 = lpm_lockfile::LockedPackage {
+            name: "tag-dep".to_string(),
+            version: "2.0.0-beta.1".to_string(),
+            source: Some("registry+https://registry.npmjs.org".to_string()),
+            ..Default::default()
+        };
+        let range_pkg = lpm_lockfile::LockedPackage {
+            name: "range-dep".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("registry+https://registry.npmjs.org".to_string()),
+            ..Default::default()
+        };
+        prior.root_resolutions.insert(
+            "gh-dep".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                package: "gh-dep".to_string(),
+                version: "1.0.0".to_string(),
+                instance_id: None,
+                source: None,
+            },
+        );
+        prior.root_resolutions.insert(
+            "tgz-dep".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                package: "tgz-dep".to_string(),
+                version: "1.0.0".to_string(),
+                instance_id: None,
+                source: None,
+            },
+        );
+        prior.root_resolutions.insert(
+            "tag-dep".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                package: "tag-dep".to_string(),
+                version: "1.0.0".to_string(),
+                instance_id: None,
+                source: None,
+            },
+        );
+        prior.root_resolutions.insert(
+            "alias-tag".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                package: "tag-dep".to_string(),
+                version: "2.0.0-beta.1".to_string(),
+                instance_id: None,
+                source: None,
+            },
+        );
+        prior.root_resolutions.insert(
+            "range-dep".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                package: "range-dep".to_string(),
+                version: "1.0.0".to_string(),
+                instance_id: None,
+                source: None,
+            },
+        );
+
+        let packages = vec![&gh_pkg, &tgz_pkg, &tag_v1, &tag_v2, &range_pkg];
+        let deps = HashMap::from_iter([
+            ("gh-dep".to_string(), "github:acme/widget#main".to_string()),
+            (
+                "tgz-dep".to_string(),
+                "https://example.com/pkg.tgz".to_string(),
+            ),
+            ("tag-dep".to_string(), "legacy".to_string()),
+            ("alias-tag".to_string(), "npm:tag-dep@beta".to_string()),
+            ("range-dep".to_string(), "^1.0.0".to_string()),
+        ]);
+
+        let pinned = pin_unchanged_locked_roots_in_projection(&prior, &packages, &deps)
+            .expect("unchanged git, tarball, and dist-tag roots must pin");
+        assert_eq!(
+            pinned.get("gh-dep").map(String::as_str),
+            Some(format!("git+https://github.com/acme/widget.git#{sha}").as_str())
+        );
+        assert_eq!(
+            pinned.get("tgz-dep").map(String::as_str),
+            Some("https://example.com/pkg.tgz#sha512-abc123")
+        );
+        assert_eq!(pinned.get("tag-dep").map(String::as_str), Some("1.0.0"));
+        assert_eq!(
+            pinned.get("alias-tag").map(String::as_str),
+            Some("npm:tag-dep@2.0.0-beta.1")
+        );
+        assert_eq!(
+            pinned.get("range-dep").map(String::as_str),
+            Some("^1.0.0"),
+            "normal semver ranges must stay unpinned so dedupe can collapse them"
+        );
+
+        // An explicit GitHub commit SHA that differs from the stale lockfile must NOT be overridden.
+        let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
+        let mut stale_prior = prior.clone();
+        stale_prior
+            .importers
+            .get_mut(".")
+            .unwrap()
+            .dependencies
+            .insert(
+                "gh-dep".to_string(),
+                format!("git+https://github.com/acme/widget.git#{other_sha}"),
+            );
+        let stale_deps = HashMap::from_iter([(
+            "gh-dep".to_string(),
+            format!("git+https://github.com/acme/widget.git#{other_sha}"),
+        )]);
+        assert!(
+            pin_unchanged_locked_roots_in_projection(&stale_prior, &packages, &stale_deps)
+                .is_none(),
+            "stale lockfile commit must not override a mismatched explicit GitHub SHA"
+        );
     }
 }
