@@ -94,13 +94,32 @@ fn find_best_version_with_policy_impl(
     let prefer_lowest = is_direct
         && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
         && range.dist_tag().is_none();
+    if !policy.has_preferred_versions() {
+        return if prefer_lowest {
+            select_version_from_candidates(
+                canonical,
+                info,
+                policy,
+                record_policy_profile,
+                versions_by_lowest_preference(info, range),
+            )
+        } else {
+            select_version_from_candidates(
+                canonical,
+                info,
+                policy,
+                record_policy_profile,
+                versions_by_npm_preference(info, range),
+            )
+        };
+    }
     if prefer_lowest {
         select_version_from_candidates(
             canonical,
             info,
             policy,
             record_policy_profile,
-            versions_by_lowest_preference(info, range),
+            versions_by_policy_lowest_preference(canonical, info, range, policy),
         )
     } else {
         select_version_from_candidates(
@@ -108,7 +127,7 @@ fn find_best_version_with_policy_impl(
             info,
             policy,
             record_policy_profile,
-            versions_by_npm_preference(info, range),
+            versions_by_policy_preference(canonical, info, range, policy),
         )
     }
 }
@@ -188,6 +207,52 @@ fn select_version_from_candidates<'a>(
         return VersionPick::Picked(v.clone());
     }
     first_policy_block.unwrap_or(VersionPick::NoSatisfying)
+}
+
+pub(super) fn versions_by_policy_preference<'a>(
+    canonical: &CanonicalKey,
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+    policy: &'a ResolverPolicy,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    let preferred_locked = range
+        .dist_tag()
+        .is_none()
+        .then(|| policy.preferred_versions_for(canonical))
+        .flatten();
+    let preferred_iter = preferred_locked
+        .into_iter()
+        .flatten()
+        .filter(move |version| {
+            info.contains_version(version) && info.range_satisfies(range, version)
+        });
+    preferred_iter.chain(
+        versions_by_npm_preference(info, range)
+            .filter(move |version| !preferred_locked.is_some_and(|list| list.contains(*version))),
+    )
+}
+
+pub(super) fn versions_by_policy_lowest_preference<'a>(
+    canonical: &CanonicalKey,
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+    policy: &'a ResolverPolicy,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    let preferred_locked = range
+        .dist_tag()
+        .is_none()
+        .then(|| policy.preferred_versions_for(canonical))
+        .flatten();
+    let preferred_iter = preferred_locked
+        .into_iter()
+        .flat_map(|list| list.iter().rev())
+        .filter(move |version| {
+            info.contains_version(version) && info.range_satisfies(range, version)
+        });
+    preferred_iter.chain(
+        versions_by_lowest_preference(info, range)
+            .filter(move |version| !preferred_locked.is_some_and(|list| list.contains(*version))),
+    )
 }
 
 #[inline]

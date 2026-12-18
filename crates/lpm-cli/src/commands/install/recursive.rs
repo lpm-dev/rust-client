@@ -90,6 +90,7 @@ pub(crate) struct RecursiveInstallOptions {
     /// `postinstall`, `prepare`, `pnpm:devPreinstall`). Used by automatic
     /// `verifyDepsBeforeRun` installs so member hooks do not run silently.
     pub(crate) skip_root_lifecycle: bool,
+    pub(crate) dedupe_options: Option<super::DedupeInstallOptions>,
     pub(crate) before_cutoff_nanos: Option<i128>,
 }
 
@@ -125,6 +126,7 @@ pub(super) fn test_options() -> RecursiveInstallOptions {
         workspace_concurrency: None,
         firewall_bypass_report: None,
         skip_root_lifecycle: false,
+        dedupe_options: None,
         before_cutoff_nanos: None,
     }
 }
@@ -470,20 +472,36 @@ async fn run_selected_workspace_install(
 
         let replay_check_started = Instant::now();
         let targets_need_materialization = workspace_targets_need_materialization(&targets);
-        let lockfile_replay_ready = crate::workspace_discovery_cache::with_discovery(
-            Arc::clone(&workspace),
-            Arc::clone(&workspace_freshness_cache),
-            || {
-                workspace_targets_are_lockfile_replay_ready(
-                    client,
-                    &workspace,
-                    &targets,
-                    &options,
-                    &workspace_lockfile_coordinator,
-                    root_provider_fingerprint.as_deref(),
-                )
-            },
-        );
+        let dedupe_bypasses_lockfile = options
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.bypass_lockfile_reuse);
+        let dedupe_skip_workspace_mutation = options
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.output_mode != super::InstallOutputMode::Full);
+        let dedupe_capture_only = options
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.output_mode == super::InstallOutputMode::CaptureOnly);
+        let lockfile_replay_ready = if dedupe_bypasses_lockfile || dedupe_skip_workspace_mutation {
+            false
+        } else {
+            crate::workspace_discovery_cache::with_discovery(
+                Arc::clone(&workspace),
+                Arc::clone(&workspace_freshness_cache),
+                || {
+                    workspace_targets_are_lockfile_replay_ready(
+                        client,
+                        &workspace,
+                        &targets,
+                        &options,
+                        &workspace_lockfile_coordinator,
+                        root_provider_fingerprint.as_deref(),
+                    )
+                },
+            )
+        };
         let replay_check_ms = duration_ms(replay_check_started.elapsed());
         let unshared_local_source_roots = scripted_local_source_provider_roots(&targets);
         let explicit_concurrency =
@@ -504,7 +522,9 @@ async fn run_selected_workspace_install(
         // Decided from every target's planned scripts before any of them runs
         // a pre-install hook that could rewrite its manifest. Each install
         // pass also checks the whole workspace before it links.
-        if targets.iter().any(|target| target.lifecycle.has_scripts()) {
+        if !dedupe_skip_workspace_mutation
+            && targets.iter().any(|target| target.lifecycle.has_scripts())
+        {
             lpm_store::v2::distrust_clone_guards();
         }
         let automatic_parallel_replay = automatic_policy.parallel_replay();
@@ -516,31 +536,40 @@ async fn run_selected_workspace_install(
             && !explicit_concurrency
             && !automatic_parallel_fresh
             && targets.len() > 1
-            && targets
-                .iter()
-                .all(|target| !target.lifecycle.has_scripts() && target.resolve_ahead_eligible);
+            && targets.iter().all(|target| {
+                (dedupe_skip_workspace_mutation || !target.lifecycle.has_scripts())
+                    && target.resolve_ahead_eligible
+            });
         let script_waits = targets_waiting_for_scripts(&workspace, &targets);
-        let mut waits_for_scripts: Vec<bool> =
-            script_waits.iter().map(|wait| wait.waits()).collect();
+        let mut waits_for_scripts: Vec<bool> = if dedupe_skip_workspace_mutation {
+            vec![false; targets.len()]
+        } else {
+            script_waits.iter().map(|wait| wait.waits()).collect()
+        };
         // The scripted targets a deferring root links still hold up what
         // waits on the root: a replay starts them first all the same.
         let awaited_scripts = waits_for_scripts.clone();
         // A target's links leave out the projects placed after it in its own
         // cycle, so a scripted one there counts for the root as well.
-        let root_deferring_member_bins = root_target_index.filter(|&index| {
-            root_defers_member_bins(&targets[index], script_waits[index])
-                && (waits_for_scripts[index] || cycle_has_other_scripted_target(&targets, index))
-        });
+        let root_deferring_member_bins = (!dedupe_skip_workspace_mutation)
+            .then_some(root_target_index)
+            .flatten()
+            .filter(|&index| {
+                root_defers_member_bins(&targets[index], script_waits[index])
+                    && (waits_for_scripts[index]
+                        || cycle_has_other_scripted_target(&targets, index))
+            });
         if let Some(index) = root_deferring_member_bins {
             waits_for_scripts[index] = false;
         }
         let mut workspace_union_participants = if !lockfile_replay_ready
             && !options.offline
             && !options.force
-            && !workspace.root.join(lpm_lockfile::LOCKFILE_NAME).exists()
-            && targets
-                .iter()
-                .all(|target| !target.path.join(lpm_lockfile::LOCKFILE_NAME).exists())
+            && (dedupe_bypasses_lockfile
+                || (!workspace.root.join(lpm_lockfile::LOCKFILE_NAME).exists()
+                    && targets
+                        .iter()
+                        .all(|target| !target.path.join(lpm_lockfile::LOCKFILE_NAME).exists())))
         {
             targets
                 .iter()
@@ -548,15 +577,15 @@ async fn run_selected_workspace_install(
                 .filter_map(|(index, target)| {
                     // The root's hooks wait for every target, unless a
                     // member links it and needs them first.
-                    let scripts_allow_union =
-                        if target.kind == "root" && !target.has_workspace_dependents {
+                    let scripts_allow_union = dedupe_skip_workspace_mutation
+                        || if target.kind == "root" && !target.has_workspace_dependents {
                             !target.lifecycle.has_dev_preinstall()
                         } else {
                             !target.lifecycle.has_scripts()
                         };
                     (target.has_registry_resolution_roots
                         && scripts_allow_union
-                        && !waits_for_scripts[index]
+                        && (dedupe_skip_workspace_mutation || !waits_for_scripts[index])
                         && target.resolve_ahead_eligible)
                         .then_some(index)
                 })
@@ -750,7 +779,11 @@ async fn run_selected_workspace_install(
             // A target followed in its cycle by a scripted one installs before
             // that one builds its bins: its shims go in again as each scripted
             // project of its cycle finishes.
-            let later_scripted = later_scripted_cycle_mates(&targets);
+            let later_scripted = if dedupe_skip_workspace_mutation {
+                vec![false; target_count]
+            } else {
+                later_scripted_cycle_mates(&targets)
+            };
             let scripted: Vec<bool> = targets
                 .iter()
                 .map(|target| target.lifecycle.has_scripts())
@@ -816,7 +849,8 @@ async fn run_selected_workspace_install(
                                 return root_target_index == Some(index);
                             }
                             // Only hooks read a deferring root's shims.
-                            let runs_hooks = runs_hooks_in_task(plan);
+                            let runs_hooks =
+                                !dedupe_skip_workspace_mutation && runs_hooks_in_task(plan);
                             let complete = |dep: &usize| {
                                 if runs_hooks { finished[*dep] } else { done[*dep] }
                             };
@@ -834,7 +868,8 @@ async fn run_selected_workspace_install(
                             continue;
                         }
                         let plan = plans[index].take().expect("ready target plan present");
-                        let defer_after_install = plan.kind == "root"
+                        let defer_after_install = !dedupe_skip_workspace_mutation
+                            && plan.kind == "root"
                             && !plan.has_workspace_dependents
                             && plan.lifecycle.has_scripts()
                             && !plan.schedule_after.iter().all(|dep| finished[*dep]);
@@ -1078,11 +1113,29 @@ async fn run_selected_workspace_install(
             .iter()
             .map(|outcome| outcome.importer.clone())
             .collect::<Vec<_>>();
-        let lockfile_committed = if frozen_commit_validated || !commits_lockfile {
-            false
+        let commit_mode = if dedupe_capture_only {
+            workspace_lockfile::WorkspaceCommitMode::CaptureOnly
+        } else if options
+            .dedupe_options
+            .as_ref()
+            .and_then(|opts| opts.captured_lockfile.as_ref())
+            .is_some()
+        {
+            workspace_lockfile::WorkspaceCommitMode::WriteAndCapture
         } else {
-            match workspace_lockfile_coordinator.commit(&required_importers) {
-                Ok(committed) => committed,
+            workspace_lockfile::WorkspaceCommitMode::WriteOnly
+        };
+        let commit_outcome = if frozen_commit_validated || !commits_lockfile {
+            workspace_lockfile::WorkspaceCommitOutcome {
+                committed: false,
+                wrote_lockfile: false,
+                captured: None,
+            }
+        } else {
+            match workspace_lockfile_coordinator
+                .commit_with_capture(&required_importers, commit_mode)
+            {
+                Ok(result) => result,
                 Err(error) => {
                     return Err(rollback_workspace_project_state(
                         &workspace_project_state_coordinator,
@@ -1091,10 +1144,35 @@ async fn run_selected_workspace_install(
                 }
             }
         };
+        let lockfile_committed = commit_outcome.committed;
+        if let Some(opts) = options.dedupe_options.as_ref() {
+            if commit_outcome.wrote_lockfile {
+                opts.updated_lockfile
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(slot) = opts.captured_lockfile.as_ref()
+                && let Some(lockfile) = commit_outcome.captured
+            {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lockfile);
+            }
+        }
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         workspace_project_state_coordinator.commit();
-        if lockfile_committed && !workspace_frozen {
+        if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
             workspace_lockfile::remove_member_lockfiles(&legacy_importers);
+        }
+        if dedupe_skip_workspace_mutation {
+            if !dedupe_capture_only {
+                sync_noop::remove_workspace_sync_noop_state(&workspace_root);
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                client.flush_pending_cache_writes(),
+            )
+            .await;
+            return Ok(completion);
         }
         // The members the targets reached through packages in their graphs
         // get their own installs before the run reports, so a failure among
@@ -1490,7 +1568,12 @@ async fn run_workspace_target_install(
         firewall_bypass_root: None,
         firewall_bypass_report: options.firewall_bypass_report.clone(),
         manifest_finalizer: None,
-        skip_root_lifecycle: options.skip_root_lifecycle,
+        skip_root_lifecycle: options.skip_root_lifecycle
+            || options
+                .dedupe_options
+                .as_ref()
+                .is_some_and(|opts| opts.output_mode != super::InstallOutputMode::Full),
+        dedupe_options: options.dedupe_options.clone(),
         resolution_mode_override: options.resolution_mode_override,
         before_cutoff_nanos: options.before_cutoff_nanos,
     });

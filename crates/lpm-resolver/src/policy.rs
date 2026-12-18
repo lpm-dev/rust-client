@@ -287,6 +287,100 @@ pub const MAX_RELEASE_AGE_CACHE_WINDOW: Duration = Duration::from_secs(24 * 60 *
 /// releases the cutoff is compared with.
 const RELEASE_AGE_CACHE_CLOCK_MARGIN: Duration = Duration::from_secs(5 * 60);
 
+/// Ordered version preferences per package (for example locked versions sorted
+/// descending with exact-pinned patched versions prioritized) used by
+/// lockfile-guided deduplication.
+pub type PreferredVersionMap = ahash::AHashMap<CanonicalKey, Vec<NpmVersion>>;
+
+/// Pre-fingerprinted set of preferred package versions for `ResolverPolicy`.
+///
+/// Precomputes its workspace grouping digest once at construction so
+/// `ResolverPolicy::workspace_resolution_key` borrows `&str` in O(1).
+#[derive(Debug, Clone)]
+pub struct PreferredVersionSet {
+    versions: PreferredVersionMap,
+    fingerprint: String,
+}
+
+impl PreferredVersionSet {
+    pub fn new(versions: PreferredVersionMap) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut entries: Vec<(String, &[NpmVersion])> = versions
+            .iter()
+            .map(|(canonical, list)| (canonical.to_string(), list.as_slice()))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut hasher = Sha256::new();
+        for (name, list) in entries {
+            hasher.update(name.as_bytes());
+            hasher.update(b"=");
+            for (idx, version) in list.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                hasher.update(version.to_string().as_bytes());
+            }
+            hasher.update(b"\0");
+        }
+        let digest = hasher.finalize();
+        let mut fingerprint = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut fingerprint, "{byte:02x}");
+        }
+        Self {
+            versions,
+            fingerprint,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.versions.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, package: &CanonicalKey) -> Option<&[NpmVersion]> {
+        self.versions.get(package).map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Return a new set that prioritizes the specified `(canonical, version)`
+    /// pairs ahead of other locked versions for this importer, or `None` when
+    /// every matching version is already at the front (avoiding a map clone).
+    pub fn with_prioritized_versions(
+        &self,
+        prioritized: &[(CanonicalKey, NpmVersion)],
+    ) -> Option<Self> {
+        let needs_reorder = prioritized.iter().any(|(canonical, target)| {
+            self.versions
+                .get(canonical)
+                .and_then(|list| list.iter().position(|v| v == target))
+                .is_some_and(|pos| pos > 0)
+        });
+        if !needs_reorder {
+            return None;
+        }
+        let mut versions = self.versions.clone();
+        for (canonical, target) in prioritized {
+            if let Some(list) = versions.get_mut(canonical)
+                && let Some(pos) = list.iter().position(|v| v == target)
+                && pos > 0
+            {
+                let item = list.remove(pos);
+                list.insert(0, item);
+            }
+        }
+        Some(Self::new(versions))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
@@ -309,6 +403,7 @@ pub struct ResolverPolicy {
     /// Whether [`Self::cached_metadata_window`] may grant a window.
     cached_metadata_reuse: bool,
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
+    preferred_versions: Option<Arc<PreferredVersionSet>>,
     resolution_mode: ResolutionMode,
 }
 
@@ -330,6 +425,7 @@ impl Default for ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -360,8 +456,9 @@ impl ResolverPolicy {
             "direct"
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
+        let preferred_versions_key = self.preferred_versions_fingerprint().unwrap_or("");
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}",
+            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}",
             self.minimum_release_age_secs,
             self.cutoff_unix,
             self.before_cutoff_nanos,
@@ -373,6 +470,7 @@ impl ResolverPolicy {
             self.trust_policy_ignore_after_cutoff_unix,
             self.block_exotic_subdeps,
             package_extensions_key,
+            preferred_versions_key,
             self.resolution_mode.as_str(),
         )
     }
@@ -501,6 +599,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -582,6 +681,31 @@ impl ResolverPolicy {
             .and_then(crate::package_extensions::PackageExtensionSet::fingerprint)
     }
 
+    #[must_use]
+    pub fn with_preferred_versions(mut self, versions: Arc<PreferredVersionSet>) -> Self {
+        self.preferred_versions = (!versions.is_empty()).then_some(versions);
+        self
+    }
+
+    #[inline]
+    pub fn has_preferred_versions(&self) -> bool {
+        self.preferred_versions.is_some()
+    }
+
+    #[inline]
+    pub fn preferred_versions_fingerprint(&self) -> Option<&str> {
+        self.preferred_versions
+            .as_deref()
+            .map(PreferredVersionSet::fingerprint)
+    }
+
+    #[inline]
+    pub fn preferred_versions_for(&self, package: &CanonicalKey) -> Option<&[NpmVersion]> {
+        self.preferred_versions
+            .as_deref()
+            .and_then(|set| set.get(package))
+    }
+
     #[cfg(test)]
     pub fn with_cutoff_unix(
         minimum_release_age_secs: u64,
@@ -604,6 +728,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -631,6 +756,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -658,6 +784,7 @@ impl ResolverPolicy {
             block_exotic_subdeps: true,
             cached_metadata_reuse: true,
             package_extensions: None,
+            preferred_versions: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }

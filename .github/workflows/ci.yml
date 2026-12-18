@@ -659,6 +659,10 @@ jobs:
             target/debug/lpm-rs \
             "$RUNNER_TEMP/LPM CLI.app" \
             "$RUNNER_TEMP/lpm-cli.provisionprofile"
+          expected_short_version="$(target/debug/lpm-rs --version | awk '{print $NF}')"
+          expected_bundle_version="${expected_short_version%%[-+]*}"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/LPM CLI.app/Contents/Info.plist")" = "$expected_short_version"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$RUNNER_TEMP/LPM CLI.app/Contents/Info.plist")" = "$expected_bundle_version"
 
       # Only macOS runs the installer's macOS checks, among them that it needs
       # no developer tools, Gatekeeper assessor or Apple service.
