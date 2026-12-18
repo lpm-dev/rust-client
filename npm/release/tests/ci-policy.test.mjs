@@ -105,18 +105,18 @@ test("macOS workspace tests compile lpm-rs once, with the hermetic test feature"
   const crates = escapeRegExp(`--locked "\${crates[@]}" ${feature}`);
   assert.match(
     ciStep(job, "Build crate tests") ?? "",
-    new RegExp(`cargo nextest run ${crates} --no-run$`, "m"),
+    new RegExp(`^ +cargo nextest run ${crates} --no-run$`, "m"),
   );
   assert.match(
     ciStep(job, "Crate tests") ?? "",
-    new RegExp(`scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${crates} `, "m"),
+    new RegExp(`^ +scripts/ci/with-hermetic-workflow-cli\\.sh --prebuilt python3 scripts/ci/nextest-run\\.py ${crates} `, "m"),
   );
   const workflows = ciStep(job, "Build macOS workflow tests") ?? "";
-  assert.match(workflows, /cargo nextest run --locked -p lpm-workflows --test workflows_macos --no-run$/m);
+  assert.match(workflows, /^ +run: cargo nextest run --locked -p lpm-workflows --test workflows_macos --no-run$/m);
   assert.doesNotMatch(workflows, /--features/, "a feature here would rebuild lpm-rs without the mock");
   assert.match(
     ciStep(job, "macOS workflow tests") ?? "",
-    /scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows --test workflows_macos /,
+    /^ +run: scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked -p lpm-workflows --test workflows_macos /m,
   );
 });
 

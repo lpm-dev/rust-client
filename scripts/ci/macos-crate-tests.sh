@@ -19,13 +19,22 @@ markers=(-e 'target_os = "macos"' -e 'target_vendor = "apple"' -e 'not(target_os
 
 package_name() {
 	awk '
-		/^\[package\]/ { in_pkg = 1; next }
-		/^\[/ { in_pkg = 0 }
-		in_pkg && /^name[[:space:]]*=/ {
-			sub(/^[^"]*"/, "")
-			sub(/".*$/, "")
-			print
-			exit
+		/^[[:space:]]*\[package\][[:space:]]*(#.*)?$/ { in_pkg = 1; next }
+		/^[[:space:]]*\[/ { in_pkg = 0 }
+		in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
+			line = $0
+			sub(/^[[:space:]]*name[[:space:]]*=[[:space:]]*/, "", line)
+			if (substr(line, 1, 1) == "\"") {
+				sub(/^"/, "", line)
+				sub(/".*$/, "", line)
+				print line
+				exit
+			} else if (substr(line, 1, 1) == "\x27") {
+				sub(/^\x27/, "", line)
+				sub(/\x27.*$/, "", line)
+				print line
+				exit
+			}
 		}
 	' "$1"
 }
@@ -36,13 +45,13 @@ for manifest in crates/*/Cargo.toml tests/integration/Cargo.toml; do
 done
 
 all_names=()
-for manifest in "${manifests[@]}"; do
+for manifest in ${manifests[@]+"${manifests[@]}"}; do
 	name="$(package_name "$manifest")"
 	[ -n "$name" ] && all_names+=("$name")
 done
 
 for req in "${REQUIRED_CRATES[@]}"; do
-	if ! printf '%s\n' "${all_names[@]}" | grep -qxF "$req"; then
+	if [ "${#all_names[@]}" -eq 0 ] || ! printf '%s\n' "${all_names[@]}" | grep -qxF "$req"; then
 		echo "error: required focused macOS crate '$req' was not found under $root" >&2
 		exit 1
 	fi
@@ -51,14 +60,15 @@ done
 selected=$(
 	{
 		printf '%s\n' "${REQUIRED_CRATES[@]}"
-		for manifest in "${manifests[@]}"; do
+		for manifest in ${manifests[@]+"${manifests[@]}"}; do
 			dir="${manifest%/Cargo.toml}"
 			paths=("$manifest")
 			[ -f "$dir/build.rs" ] && paths+=("$dir/build.rs")
 			[ -d "$dir/src" ] && paths+=("$dir/src")
 			[ -d "$dir/tests" ] && paths+=("$dir/tests")
 			if grep -rqF "${markers[@]}" "${paths[@]}"; then
-				package_name "$manifest"
+				name="$(package_name "$manifest")"
+				[ -n "$name" ] && echo "$name"
 			fi
 		done
 	} | sort -u

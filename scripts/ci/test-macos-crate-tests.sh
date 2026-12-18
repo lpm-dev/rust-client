@@ -48,7 +48,7 @@ pub fn apple_only() {}
 EOF
 cat > "$tmp/crates/lpm-build-script/Cargo.toml" <<'EOF'
 [package]
-name = "lpm-build-script-pkg"
+  name = 'lpm-build-script-pkg'
 EOF
 cat > "$tmp/crates/lpm-build-script/build.rs" <<'EOF'
 fn main() { let _ = cfg!(target_os = "macos"); }
@@ -83,6 +83,17 @@ if [ "$got" != "$expected" ]; then
 	exit 1
 fi
 
+empty_tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp" "$empty_tmp"' EXIT
+if err="$(bash "$script" "$empty_tmp" 2>&1)"; then
+	echo "expected empty root to fail cleanly" >&2
+	exit 1
+fi
+if ! printf '%s\n' "$err" | grep -qF "required focused macOS crate 'lpm-cli' was not found"; then
+	echo "unexpected empty-root error: $err" >&2
+	exit 1
+fi
+
 real_got="$(bash "$script" "$repo_root")"
 for must_have in lpm-cli lpm-integration-tests lpm-workspace lpm-store lpm-linker lpm-sandbox lpm-keyring lpm-cert lpm-sessions lpm-runner; do
 	if ! printf '%s\n' "$real_got" | grep -qxF "$must_have"; then
@@ -90,7 +101,7 @@ for must_have in lpm-cli lpm-integration-tests lpm-workspace lpm-store lpm-linke
 		exit 1
 	fi
 done
-for must_skip in lpm-semver lpm-audit-corpus lpm-agent-ffi; do
+for must_skip in lpm-semver lpm-audit-corpus lpm-agent-ffi lpm-workflows; do
 	if printf '%s\n' "$real_got" | grep -qxF "$must_skip"; then
 		echo "unexpected pure-logic crate selected for focused macOS suite: $must_skip" >&2
 		exit 1

@@ -74,6 +74,15 @@ mod harness_coverage {
                 && let Some(stem) = rest.strip_suffix(r#".rs"]"#)
                 && !stem.contains('/')
             {
+                let prev = idx
+                    .checked_sub(1)
+                    .and_then(|i| lines.get(i))
+                    .map(|l| l.trim())
+                    .unwrap_or_default();
+                assert!(
+                    !prev.starts_with("#[cfg"),
+                    "harness {harness_name} must not gate `../{stem}.rs` with `{prev}`; put platform gating inside the test module itself"
+                );
                 let next = lines.get(idx + 1).map(|l| l.trim()).unwrap_or_default();
                 let expected_ident = if stem == "use" { "r#use" } else { stem };
                 let expected_mod = format!("mod {expected_ident};");
@@ -85,6 +94,57 @@ mod harness_coverage {
             }
         }
         modules
+    }
+
+    fn has_bare_exact_current_exe_call(src: &str) -> bool {
+        if !src.contains("current_exe()") || !src.contains("\"--exact\"") {
+            return false;
+        }
+        let lines: Vec<&str> = src.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if line.contains("\"--exact\"") {
+                let compact: String = lines[idx..lines.len().min(idx + 3)]
+                    .iter()
+                    .flat_map(|l| l.chars())
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if compact.contains("\"--exact\",\"") || compact.contains("\"--exact\").arg(\"") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn mutates_process_env(src: &str) -> bool {
+        src.contains("set_var(") || src.contains("remove_var(")
+    }
+
+    #[test]
+    fn bare_exact_guard_catches_multiline_and_chained_current_exe_invocations() {
+        let multiline = r#"
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "emit_large_output_for_deadline_helper",
+                "--nocapture",
+            ]);
+        "#;
+        assert!(has_bare_exact_current_exe_call(multiline));
+
+        let chained = r#"
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("helper_fn");
+        "#;
+        assert!(has_bare_exact_current_exe_call(chained));
+
+        let qualified = r#"
+            let helper = exact_test_name("emit_large_output_for_deadline_helper");
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &helper, "--nocapture"]);
+        "#;
+        assert!(!has_bare_exact_current_exe_call(qualified));
     }
 
     fn dir_contains_macos_marker(dir: &Path) -> bool {
@@ -219,8 +279,7 @@ mod harness_coverage {
                 let mod_src = fs::read_to_string(tests_dir.join(format!("{module}.rs")))
                     .expect("read mounted workflow test file");
                 assert!(
-                    !mod_src.contains("std::env::set_var")
-                        && !mod_src.contains("std::env::remove_var"),
+                    !mutates_process_env(&mod_src),
                     "workflow test {module}.rs mutates process-wide env vars and must be a standalone [[test]] binary instead of sharing harness {harness_name}"
                 );
                 if let Some(prev) = owner_by_module.insert(module.clone(), harness_name.clone()) {
@@ -278,19 +337,11 @@ mod harness_coverage {
             if owner_by_module
                 .get(stem)
                 .is_some_and(|owner| owner.starts_with("workflows_"))
-                && src.contains("current_exe()")
-                && src.contains("\"--exact\"")
             {
-                let lines: Vec<&str> = src.lines().collect();
-                for (idx, line) in lines.iter().enumerate() {
-                    if line.contains("\"--exact\"") {
-                        let window = lines[idx..lines.len().min(idx + 3)].join(" ");
-                        assert!(
-                            !window.contains("\"--exact\", \""),
-                            "{stem}.rs passes a bare string literal after `--exact` to current_exe(); qualify it via module_path!()"
-                        );
-                    }
-                }
+                assert!(
+                    !has_bare_exact_current_exe_call(&src),
+                    "{stem}.rs passes a bare string literal after `--exact` to current_exe(); qualify it via module_path!()"
+                );
             }
         }
         assert!(
@@ -308,6 +359,16 @@ mod harness_coverage {
                     declared_tests.contains_key(target),
                     ".config/nextest.toml references missing lpm-workflows target `{target}`"
                 );
+                if let Some(mod_rest) = line.split("test(/^").nth(1)
+                    && let Some(module) = mod_rest.split("::/").next()
+                {
+                    assert_eq!(
+                        owner_by_module.get(module).map(String::as_str),
+                        Some(target),
+                        ".config/nextest.toml pairs binary_id(lpm-workflows::{target}) with module `{module}`, which is owned by {:?}",
+                        owner_by_module.get(module)
+                    );
+                }
             }
         }
     }
