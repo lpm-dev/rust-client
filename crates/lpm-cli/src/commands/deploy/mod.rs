@@ -319,6 +319,7 @@ pub async fn run(
             firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
+            dedupe_options: None,
             resolution_mode_override: Some(source_resolution_mode),
             before_cutoff_nanos: None,
         }),

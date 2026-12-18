@@ -82,6 +82,7 @@ impl MemberClosureOptions<'_> {
             workspace_concurrency: None,
             firewall_bypass_report: None,
             skip_root_lifecycle: self.skip_root_lifecycle,
+            dedupe_options: None,
             resolution_mode_override: self.resolution_mode_override,
             before_cutoff_nanos: self.before_cutoff_nanos,
         }

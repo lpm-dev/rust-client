@@ -1016,3 +1016,124 @@ test("stable and nightly release notes include verified macOS bootstrap recovery
   assert.match(notes, /LPM_INSTALL_CHANNEL=nightly sh/);
   assert.doesNotMatch(notes, /LPM_INSTALL_INSECURE=1/);
 });
+
+test(
+  "assemble-macos-app stamps CFBundleShortVersionString and CFBundleVersion into Info.plist",
+  { skip: process.platform !== "darwin" },
+  () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+    const assembler = path.join(repoRoot, "scripts/assemble-macos-app.sh");
+    const cargoToml = fs.readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8");
+    const workspaceVersionMatch = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+    assert.ok(workspaceVersionMatch, "Cargo.toml must declare [workspace.package] version");
+    const workspaceVersion = workspaceVersionMatch[1];
+
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-assemble-version-"));
+    try {
+      const dummyExec = path.join(tempRoot, "lpm-rs");
+      const dummyProfile = path.join(tempRoot, "test.provisionprofile");
+      fs.writeFileSync(dummyExec, "#!/bin/sh\necho lpm\n");
+      fs.chmodSync(dummyExec, 0o755);
+      fs.writeFileSync(dummyProfile, "fixture-profile");
+
+      const defaultApp = path.join(tempRoot, "Default.app");
+      const defaultRes = spawnSync(assembler, [dummyExec, defaultApp, dummyProfile], {
+        encoding: "utf8",
+      });
+      assert.equal(defaultRes.status, 0, defaultRes.stderr);
+      const defaultPlist = path.join(defaultApp, "Contents/Info.plist");
+      const shortDefault = spawnSync(
+        "/usr/libexec/PlistBuddy",
+        ["-c", "Print :CFBundleShortVersionString", defaultPlist],
+        { encoding: "utf8" },
+      );
+      const bundleDefault = spawnSync(
+        "/usr/libexec/PlistBuddy",
+        ["-c", "Print :CFBundleVersion", defaultPlist],
+        { encoding: "utf8" },
+      );
+      assert.equal(shortDefault.status, 0, shortDefault.stderr);
+      assert.equal(bundleDefault.status, 0, bundleDefault.stderr);
+      assert.equal(shortDefault.stdout.trim(), workspaceVersion);
+      assert.equal(bundleDefault.stdout.trim(), workspaceVersion.split(/[-+]/, 1)[0]);
+
+      const nightlyVersion = "0.91.0-nightly.20261217.1.abcdef0";
+      const nightlyApp = path.join(tempRoot, "Nightly.app");
+      const nightlyRes = spawnSync(
+        assembler,
+        [dummyExec, nightlyApp, dummyProfile, nightlyVersion],
+        { encoding: "utf8" },
+      );
+      assert.equal(nightlyRes.status, 0, nightlyRes.stderr);
+      const nightlyPlist = path.join(nightlyApp, "Contents/Info.plist");
+      const shortNightly = spawnSync(
+        "/usr/libexec/PlistBuddy",
+        ["-c", "Print :CFBundleShortVersionString", nightlyPlist],
+        { encoding: "utf8" },
+      );
+      const bundleNightly = spawnSync(
+        "/usr/libexec/PlistBuddy",
+        ["-c", "Print :CFBundleVersion", nightlyPlist],
+        { encoding: "utf8" },
+      );
+      assert.equal(shortNightly.status, 0, shortNightly.stderr);
+      assert.equal(bundleNightly.status, 0, bundleNightly.stderr);
+      assert.equal(shortNightly.stdout.trim(), nightlyVersion);
+      assert.equal(bundleNightly.stdout.trim(), "0.91.0");
+
+      const invalidApp = path.join(tempRoot, "Invalid.app");
+      const invalidRes = spawnSync(
+        assembler,
+        [dummyExec, invalidApp, dummyProfile, "not-a-version"],
+        { encoding: "utf8" },
+      );
+      assert.notEqual(invalidRes.status, 0, "invalid version must be rejected");
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+test("macOS release signing and install channels verify signed bundle version metadata", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const releaseWorkflow = fs
+    .readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8")
+    .replaceAll("\r\n", "\n");
+  const ciWorkflow = fs
+    .readFileSync(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8")
+    .replaceAll("\r\n", "\n");
+  const smokeInstall = fs
+    .readFileSync(path.join(repoRoot, "npm/release/smoke-install.mjs"), "utf8")
+    .replaceAll("\r\n", "\n");
+  const localBuild = fs
+    .readFileSync(path.join(repoRoot, "scripts/build-signed-macos.sh"), "utf8")
+    .replaceAll("\r\n", "\n");
+
+  const signStart = releaseWorkflow.indexOf("- name: Sign app bundle (macOS)");
+  const signEnd = releaseWorkflow.indexOf("- name: Archive signed macOS notarization inputs", signStart);
+  assert.ok(signStart >= 0 && signEnd > signStart);
+  const signStep = releaseWorkflow.slice(signStart, signEnd);
+  assert.match(signStep, /RELEASE_VERSION:\s*\$\{\{\s*needs\.release-metadata\.outputs\.version\s*\}\}/);
+  assert.match(signStep, /assemble-macos-app\.sh[\s\S]*"\$RELEASE_VERSION"/);
+  assert.match(signStep, /CFBundleShortVersionString/);
+  assert.match(signStep, /CFBundleVersion/);
+
+  const execStart = releaseWorkflow.indexOf("- name: Execute notarized app bundle");
+  const execEnd = releaseWorkflow.indexOf("\n  build-windows:\n", execStart);
+  assert.ok(execStart >= 0 && execEnd > execStart);
+  const execStep = releaseWorkflow.slice(execStart, execEnd);
+  assert.match(execStep, /CFBundleShortVersionString/);
+  assert.match(execStep, /CFBundleVersion/);
+
+  const installStart = releaseWorkflow.indexOf('app="$HOME/.lpm/libexec/LPM CLI.app"');
+  const installEnd = releaseWorkflow.indexOf("- name: Restore developer tools", installStart);
+  assert.ok(installStart >= 0 && installEnd > installStart);
+  const installStep = releaseWorkflow.slice(installStart, installEnd);
+  assert.match(installStep, /CFBundleShortVersionString/);
+  assert.match(installStep, /CFBundleVersion/);
+
+  assert.match(smokeInstall, /CFBundleShortVersionString/);
+  assert.match(smokeInstall, /CFBundleVersion/);
+  assert.match(ciWorkflow, /CFBundleShortVersionString/);
+  assert.match(localBuild, /CFBundleShortVersionString/);
+});

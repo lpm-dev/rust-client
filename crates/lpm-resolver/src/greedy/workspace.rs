@@ -1951,24 +1951,18 @@ fn select_union_peer_candidate<'a>(
         }
         Ok(None)
     };
+    let preferred_locked = policy.preferred_versions_for(&canonical_key);
     let preferred_latest = info.latest_version.as_ref().filter(|latest| {
         requirements
             .iter()
             .any(|requirement| info.range_satisfies(&requirement.2, latest))
     });
-    let registry_versions = || {
-        preferred_latest.into_iter().chain(
-            info.versions
-                .iter()
-                .filter(move |candidate| preferred_latest != Some(*candidate)),
-        )
-    };
     // Versions known from partial metadata can be chosen only where nothing
     // the history holds could rank above them or change what's allowed.
-    let known_versions_settle = !partial
-        || (!policy.trust_policy_applies_to_package(&canonical_key)
-            && !policy.time_cutoff_applies_to_package(&canonical_key)
-            && (overrides.is_empty() || !overrides.may_match_package(canonical)));
+    let policy_allows_partial = !policy.trust_policy_applies_to_package(&canonical_key)
+        && !policy.time_cutoff_applies_to_package(&canonical_key)
+        && (overrides.is_empty() || !overrides.may_match_package(canonical));
+    let known_versions_settle = !partial || (preferred_locked.is_none() && policy_allows_partial);
     let selected = |version: &crate::NpmVersion| UnionPeerCandidate::Selected {
         version: version.to_string(),
         unsatisfied: Vec::new(),
@@ -1980,9 +1974,20 @@ fn select_union_peer_candidate<'a>(
         if let Some(version) = workspace_version {
             return selected(version);
         }
-        let registry_version = registry_versions()
-            .find(|version| satisfies(reqs, version) && usable(version) && accept(version));
-        if partial && (!known_versions_settle || registry_version.is_none()) {
+        let preferred_settles_tier = partial
+            && policy_allows_partial
+            && preferred_locked.is_some_and(|list| {
+                list.iter()
+                    .find(|version| satisfies(reqs, version) && accept(version))
+                    .is_some_and(|top| info.contains_version(top) && usable(top))
+            });
+        let registry_version =
+            find_union_registry_version(info, preferred_locked, preferred_latest, |version| {
+                satisfies(reqs, version) && usable(version) && accept(version)
+            });
+        if partial
+            && ((!known_versions_settle && !preferred_settles_tier) || registry_version.is_none())
+        {
             return UnionPeerCandidate::NeedsHistory;
         }
         if let Some(version) = registry_version {
@@ -1990,21 +1995,21 @@ fn select_union_peer_candidate<'a>(
         }
     }
     let mut best = None::<(&crate::NpmVersion, usize)>;
-    for candidate in registry_versions() {
+    for_each_union_registry_version(info, preferred_locked, preferred_latest, |candidate| {
         if !usable(candidate) {
-            continue;
+            return;
         }
         let hits = required
             .iter()
             .filter(|requirement| info.range_satisfies(&requirement.2, candidate))
             .count();
         if hits == 0 {
-            continue;
+            return;
         }
         if best.as_ref().is_none_or(|(_, best_hits)| hits > *best_hits) {
             best = Some((candidate, hits));
         }
-    }
+    });
     match best {
         Some((version, _)) => UnionPeerCandidate::Selected {
             version: version.to_string(),
@@ -2015,6 +2020,75 @@ fn select_union_peer_candidate<'a>(
                 .collect(),
         },
         None => UnionPeerCandidate::Unavailable,
+    }
+}
+
+fn find_union_registry_version<'a>(
+    info: &'a CachedPackageInfo,
+    preferred_locked: Option<&'a [crate::NpmVersion]>,
+    preferred_latest: Option<&'a crate::NpmVersion>,
+    mut pred: impl FnMut(&crate::NpmVersion) -> bool,
+) -> Option<&'a crate::NpmVersion> {
+    if let Some(preferred) = preferred_locked {
+        for candidate in preferred {
+            if info.contains_version(candidate) && pred(candidate) {
+                return Some(candidate);
+            }
+        }
+        if let Some(latest) = preferred_latest
+            && !preferred.contains(latest)
+            && pred(latest)
+        {
+            return Some(latest);
+        }
+        info.versions.iter().find(|candidate| {
+            preferred_latest != Some(*candidate)
+                && !preferred.contains(*candidate)
+                && pred(candidate)
+        })
+    } else {
+        if let Some(latest) = preferred_latest
+            && pred(latest)
+        {
+            return Some(latest);
+        }
+        info.versions
+            .iter()
+            .find(|candidate| preferred_latest != Some(*candidate) && pred(candidate))
+    }
+}
+
+fn for_each_union_registry_version<'a>(
+    info: &'a CachedPackageInfo,
+    preferred_locked: Option<&'a [crate::NpmVersion]>,
+    preferred_latest: Option<&'a crate::NpmVersion>,
+    mut visit: impl FnMut(&'a crate::NpmVersion),
+) {
+    if let Some(preferred) = preferred_locked {
+        for candidate in preferred {
+            if info.contains_version(candidate) {
+                visit(candidate);
+            }
+        }
+        if let Some(latest) = preferred_latest
+            && !preferred.contains(latest)
+        {
+            visit(latest);
+        }
+        for candidate in info.versions.iter() {
+            if preferred_latest != Some(candidate) && !preferred.contains(candidate) {
+                visit(candidate);
+            }
+        }
+    } else {
+        if let Some(latest) = preferred_latest {
+            visit(latest);
+        }
+        for candidate in info.versions.iter() {
+            if preferred_latest != Some(candidate) {
+                visit(candidate);
+            }
+        }
     }
 }
 

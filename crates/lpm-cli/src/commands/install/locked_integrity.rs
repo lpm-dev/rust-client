@@ -191,7 +191,10 @@ impl LockedIntegrities {
 
     /// The integrity the fetch must verify for `package`, when the record
     /// asks for more than the registry's: `None` when the registry's will do.
-    fn held_integrity(&self, package: &InstallPackage) -> Result<Option<String>, LpmError> {
+    pub(super) fn held_integrity(
+        &self,
+        package: &InstallPackage,
+    ) -> Result<Option<String>, LpmError> {
         let records: &[String] = match package.source.strip_prefix("tarball+") {
             Some(url) => tarball_key(url)
                 .and_then(|url| self.by_tarball.get(&url))
@@ -285,6 +288,19 @@ fn file_matches(record: &str, file: &Path) -> Result<bool, LpmError> {
         }
     }
     Ok(true)
+}
+
+pub(super) fn sri_is_strictly_stronger(candidate: &str, current: Option<&str>) -> bool {
+    let Some(candidate_strength) = strongest_algorithm(candidate) else {
+        return false;
+    };
+    let Some(current) = current else {
+        return true;
+    };
+    if compare_sri(candidate, current) == SriComparison::Disagree {
+        return false;
+    }
+    strongest_algorithm(current).is_none_or(|cur_strength| candidate_strength > cur_strength)
 }
 
 fn strongest_algorithm(sri: &str) -> Option<HashAlgorithm> {

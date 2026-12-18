@@ -74,7 +74,24 @@ impl LpmDependencyProvider {
         let info = self.cache.get(&key)?;
         let info = info.value();
 
+        let preferred_locked = self.policy.preferred_versions_for(&key);
+        if let Some(preferred) = preferred_locked {
+            for version in preferred {
+                if !info.contains_version(version) {
+                    continue;
+                }
+                if !range.contains(version) {
+                    continue;
+                }
+                if !version_allowed_by_policy(&key, info, version, &self.policy) {
+                    continue;
+                }
+                return Some(version.clone());
+            }
+        }
+
         if let Some(latest) = info.latest_version.as_ref()
+            && !preferred_locked.is_some_and(|list| list.contains(latest))
             && range.contains(latest)
             && version_allowed_by_policy(&key, info, latest, &self.policy)
         {
@@ -83,7 +100,9 @@ impl LpmDependencyProvider {
 
         // Versions are sorted newest-first; first match wins.
         for version in info.versions.iter() {
-            if info.latest_version.as_ref() == Some(version) {
+            if info.latest_version.as_ref() == Some(version)
+                || preferred_locked.is_some_and(|list| list.contains(version))
+            {
                 continue;
             }
             if !range.contains(version) {
