@@ -57,6 +57,9 @@ fn open_in_vault(result: &InspectKeyResult) -> Result<(), LpmError> {
     {
         let status = std::process::Command::new("/usr/bin/open")
             .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map_err(|err| LpmError::Env(format!("failed to launch LPM Vault: {err}")))?;
         if !status.success() {
