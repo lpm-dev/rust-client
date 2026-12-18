@@ -1,13 +1,19 @@
 use crate::{Version, parse_node_semver_range};
 use lpm_common::LpmError;
 
+#[derive(Debug, Clone)]
+struct StrictAlternative {
+    range: node_semver::Range,
+    prerelease_candidates: Vec<node_semver::Version>,
+}
+
 /// A fully validated selector whose comparator conjunctions remain intersections.
 ///
 /// Intended for explicit runtime selectors. Dependency ranges retain their
 /// existing npm-compatible loose parsing through `VersionReq`.
 #[derive(Debug, Clone)]
 pub struct StrictVersionReq {
-    alternatives: Vec<node_semver::Range>,
+    alternatives: Vec<StrictAlternative>,
 }
 
 impl StrictVersionReq {
@@ -91,7 +97,10 @@ impl StrictVersionReq {
                         .iter()
                         .any(|version| range.satisfies(version)))
             {
-                alternatives.push(range);
+                alternatives.push(StrictAlternative {
+                    range,
+                    prerelease_candidates,
+                });
             }
         }
         Ok(Self { alternatives })
@@ -105,20 +114,21 @@ impl StrictVersionReq {
         let node_ver = version.to_node_semver();
         self.alternatives
             .iter()
-            .any(|range| range.satisfies(&node_ver))
+            .any(|alt| alt.range.satisfies(&node_ver))
     }
 
     /// Returns `true` when at least one version strictly greater than `current`
-    /// satisfies this requirement (including bounded future ranges like `^0.95.0`
-    /// or exact pins like `0.95.0`).
+    /// satisfies this requirement (including bounded future ranges like `^0.95.0`,
+    /// exact pins like `0.95.0`, and prerelease-only windows like `>0.90.0 <0.90.1-rc.2`).
     pub fn allows_version_above(&self, current: &Version) -> bool {
         let Ok(above) = parse_node_semver_range(&format!(">{current}")) else {
             return false;
         };
-        self.alternatives.iter().any(|range| {
-            range
-                .intersect(&above)
-                .is_some_and(|inter| inter.min_version().is_some_and(|v| inter.satisfies(&v)))
+        self.alternatives.iter().any(|alt| {
+            alt.range.intersect(&above).is_some_and(|inter| {
+                inter.min_version().is_some_and(|v| inter.satisfies(&v))
+                    || alt.prerelease_candidates.iter().any(|v| inter.satisfies(v))
+            })
         })
     }
 }
@@ -287,5 +297,46 @@ mod tests {
                 .unwrap()
                 .matches(&Version::parse("22.1.0-rc.1").unwrap())
         );
+    }
+
+    #[test]
+    fn allows_version_above_handles_bounded_open_lower_and_prerelease_windows() {
+        let current = Version::parse("0.90.0").unwrap();
+        for spec in [
+            "0.95.0",
+            "^0.95.0",
+            "~1.2.0",
+            ">=99.0.0",
+            "1.x",
+            "0.80.0 || 1.0.0",
+            "*",
+            "0.90.x",
+            "^0.90.0",
+            "0.95.0-rc.1",
+            ">0.90.0 <0.90.1-rc.2",
+        ] {
+            let req = StrictVersionReq::parse(spec).unwrap();
+            assert!(
+                req.allows_version_above(&current),
+                "{spec} should allow a version above {current}"
+            );
+        }
+        for spec in [
+            "<0.50.0",
+            "^0.80.0",
+            "0.80.0",
+            "0.90.0",
+            "<=0.90.0",
+            ">0.89.0 <=0.90.0",
+            "<0.90.1-0",
+            ">0.90.0 <0.90.1",
+            ">=99 <20",
+        ] {
+            let req = StrictVersionReq::parse(spec).unwrap();
+            assert!(
+                !req.allows_version_above(&current),
+                "{spec} should not allow a version above {current}"
+            );
+        }
     }
 }

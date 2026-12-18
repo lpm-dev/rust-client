@@ -2727,4 +2727,22 @@ mod tests {
         assert_eq!(dev_multi.invalid_fields.len(), 1);
         assert!(dev_multi.invalid_fields[0].contains("bogus"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_package_json_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("package.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let err = read_package_json(&fifo_path).unwrap_err();
+        assert!(
+            err.to_string().contains("regular file"),
+            "expected non-regular-file error, got: {err}"
+        );
+    }
 }
