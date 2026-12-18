@@ -494,6 +494,7 @@ fn env_inspect_json_snapshots_for_success_and_error() {
     insta::assert_json_snapshot!("env_inspect_invalid_key_error", err_json);
 }
 
+#[cfg(unix)]
 #[test]
 fn env_inspect_queries_authoritative_agent_metadata_and_validates_broker_suggestions() {
     use lpm_broker_client::ACCEPTANCE_BROKER_SOCKET_ENV;
