@@ -71,7 +71,7 @@ use super::local_source::{
     write_local_source_fingerprint,
 };
 use super::object_record::{
-    ObjectRecord, object_record_path, settle_object_record_after_publish,
+    ObjectRecord, object_record_path, settle_object_record_after_publish_prepared,
     strip_object_metadata_names, write_object_record_before_publish,
 };
 use super::tree_hash::{
@@ -554,18 +554,33 @@ impl StoreV2Paths {
 /// writes, avoiding the intermediate `hex::encode` String a naïve
 /// `format!` would produce.
 fn sri_to_segment(sri: &str) -> Result<String, LpmError> {
-    use std::fmt::Write as _;
-    let int = Integrity::parse(sri)?;
-    let algo = match int.algorithm {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut raw = [0u8; 64];
+    let (algorithm, hash_bytes): (HashAlgorithm, &[u8]) =
+        if let Some((algorithm, len)) = Integrity::decode_into(sri, &mut raw) {
+            (algorithm, &raw[..len])
+        } else {
+            let parsed = Integrity::parse(sri)?;
+            let len = parsed.hash.len();
+            if len > raw.len() {
+                return Err(LpmError::InvalidIntegrity(format!(
+                    "integrity digest length {len} exceeds maximum supported size"
+                )));
+            }
+            raw[..len].copy_from_slice(&parsed.hash);
+            (parsed.algorithm, &raw[..len])
+        };
+    let algo = match algorithm {
         HashAlgorithm::Sha1 => "sha1",
         HashAlgorithm::Sha256 => "sha256",
         HashAlgorithm::Sha512 => "sha512",
     };
-    let mut result = String::with_capacity(algo.len() + 1 + int.hash.len() * 2);
+    let mut result = String::with_capacity(algo.len() + 1 + hash_bytes.len() * 2);
     result.push_str(algo);
     result.push('-');
-    for byte in &int.hash {
-        let _ = write!(result, "{byte:02x}");
+    for &byte in hash_bytes {
+        result.push(HEX[(byte >> 4) as usize] as char);
+        result.push(HEX[(byte & 0x0f) as usize] as char);
     }
     Ok(result)
 }
@@ -2613,12 +2628,12 @@ impl Store {
                 super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
                     .with_clone_preserved(clone_preserved.clone()),
             );
-            write_object_record_before_publish(&object_dir, &record)?;
+            let prepared_record = write_object_record_before_publish(&object_dir, &record)?;
             let integrities = TreeIntegrities {
                 content: object_identity,
                 ..streamed_integrities
             };
-            (integrities, Some(record))
+            (integrities, Some((record, prepared_record)))
         } else {
             let integrities = write_object_integrity_for_policy_with_tree_unpublished(
                 tmp_dir,
@@ -2663,8 +2678,12 @@ impl Store {
         tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::TRACE, success = rename_result.is_ok());
         let result = match rename_result {
             Ok(()) => {
-                if let Some(record) = &record {
-                    settle_object_record_after_publish(&object_dir, record)?;
+                if let Some((record, prepared_record)) = &record {
+                    settle_object_record_after_publish_prepared(
+                        &object_dir,
+                        record,
+                        prepared_record,
+                    )?;
                 }
                 #[cfg(unix)]
                 {
@@ -2712,7 +2731,7 @@ impl Store {
                     "virtual-store extract",
                     error,
                     policy,
-                    record.as_ref(),
+                    record.as_ref().map(|(record, _)| record),
                 )?;
                 timings.finalize_collision_recovery_ms = collision_start.elapsed().as_millis();
                 tracing::event!(name: "collision_recovery_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
@@ -3308,7 +3327,10 @@ impl Store {
         } = request;
 
         let final_dir = self.paths.link_dir(&graph_key);
-        let sidecar_dir_relpath = self.paths.relative_object_path(&source_sri)?;
+        let mut sri_check = [0u8; 64];
+        if Integrity::decode_into(&source_sri, &mut sri_check).is_none() {
+            let _ = Integrity::parse(&source_sri)?;
+        }
         let cas_tree_digest = self
             .file_cas
             .as_ref()
@@ -3565,6 +3587,7 @@ impl Store {
             })?;
         }
 
+        let sidecar_dir_relpath = self.paths.relative_object_path(&source_sri)?;
         let tmp_dir = tmp_sibling(&final_dir);
         if tmp_dir.exists() {
             let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -5103,15 +5126,15 @@ fn populate_into(
         })?;
     }
     let materialize_start = std::time::Instant::now();
-    let clone_started_nanos = super::integrity::now_nanos();
     let local_source = object.local_source;
     #[cfg(unix)]
     let adopted = object
         .taken_copy
         .and_then(|taken| taken.place(object.dir, &pkg_dir));
     #[cfg(not(unix))]
-    let adopted = None;
+    let adopted: Option<super::tree_hash::TreeMetadataDigests> = None;
     timings.adopted_preclone = adopted.is_some();
+    let clone_started_nanos = super::integrity::now_nanos();
     let materialized_metadata_integrity = match adopted {
         Some(digests) => Some(digests),
         None => materialize_into_with_integrity(

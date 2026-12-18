@@ -280,13 +280,47 @@ impl OutputTree {
                 return Ok(());
             }
         }
-        let mut current = None::<File>;
+        let mut current: Option<Arc<File>> = None;
         let mut prefix = PathBuf::with_capacity(parent.as_os_str().len());
         let mut identity = self.root_identity;
-        for component in parent.components() {
+        // Start from the deepest ancestor already open in `recent_parents` so
+        // sibling subdirectories avoid re-opening every ancestor from root.
+        let mut start_ancestor: Option<&Path> = None;
+        {
+            let recent = self
+                .recent_parents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for ancestor in parent.ancestors().skip(1) {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                let Some(record) = self.directories.get(ancestor) else {
+                    continue;
+                };
+                if let Some((file, cached_identity)) = recent
+                    .index
+                    .get(ancestor)
+                    .and_then(|&slot| recent.nodes.get(slot).and_then(Option::as_ref))
+                    .filter(|node| node.parent.identity == record.identity)
+                    .map(|node| (Arc::clone(&node.parent.file), node.parent.identity))
+                {
+                    current = Some(file);
+                    prefix.push(ancestor);
+                    identity = cached_identity;
+                    start_ancestor = Some(ancestor);
+                    break;
+                }
+            }
+        }
+        let remaining_components = match start_ancestor {
+            Some(ancestor) => parent.strip_prefix(ancestor).unwrap_or(parent).components(),
+            None => parent.components(),
+        };
+        for component in remaining_components {
             prefix.push(component);
             let name = CString::new(component.as_os_str().as_bytes()).map_err(invalid_path)?;
-            let base = current.as_ref().unwrap_or(&self.root).as_raw_fd();
+            let base = current.as_deref().unwrap_or(&self.root).as_raw_fd();
             let known = self.directories.get(&prefix);
             let open_or_retry = || match open_directory(base, &name) {
                 Ok(next) => Ok(next),
@@ -308,20 +342,37 @@ impl OutputTree {
                 }
                 Err(error) => Err(error),
             };
-            let (next, created) = match open_or_retry() {
-                Ok(next) => (next, false),
-                Err(error) if error.kind() == io::ErrorKind::NotFound && known.is_none() => {
-                    budget.reserve(&prefix)?;
-                    mkdir(base, &name)?;
-                    match open_or_retry() {
+            let (next, created) = if known.is_none() {
+                budget.reserve(&prefix)?;
+                match mkdir(base, &name) {
+                    Ok(()) => match open_or_retry() {
                         Ok(directory) => (directory, true),
                         Err(error) => {
                             let _ = unlink(base, &name, libc::AT_REMOVEDIR);
                             return Err(path_error(error, &prefix));
                         }
+                    },
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        match open_or_retry() {
+                            Ok(next) => (next, false),
+                            Err(_) if error.kind() == io::ErrorKind::PermissionDenied => {
+                                return Err(path_error(error, &prefix));
+                            }
+                            Err(open_err) => return Err(path_error(open_err, &prefix)),
+                        }
                     }
+                    Err(error) => return Err(path_error(error, &prefix)),
                 }
-                Err(error) => return Err(path_error(error, &prefix)),
+            } else {
+                match open_or_retry() {
+                    Ok(next) => (next, false),
+                    Err(error) => return Err(path_error(error, &prefix)),
+                }
             };
             identity = Identity::from_metadata(&next.metadata()?);
             if let Some(record) = known {
@@ -338,20 +389,17 @@ impl OutputTree {
                         existing_dir.display()
                     )));
                 }
-                if !created {
-                    budget.reserve(&prefix)?;
-                }
                 self.directories
                     .insert(prefix.clone(), DirectoryRecord { identity, created });
                 self.directory_identities.insert(identity, prefix.clone());
             }
-            current = Some(next);
+            current = Some(Arc::new(next));
         }
         if let Some(file) = current {
             self.parent = Some(Parent {
                 path: prefix,
                 name: c_path(parent)?,
-                file: Arc::new(file),
+                file,
                 identity,
             });
         }
@@ -438,28 +486,129 @@ impl OutputTree {
     /// stamp can't represent one of them.
     pub(crate) fn validate(&mut self) -> Result<Option<Vec<ExtractedDirStamp>>, LpmError> {
         self.parent = None;
-        self.recent_parents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        let validate_stack_cap = {
+            let mut recent = self
+                .recent_parents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            recent.clear();
+            recent.capacity
+        };
         self.validate_root()?;
-        let mut stamps = Some(Vec::with_capacity(self.directories.len()));
-        for (path, record) in &self.directories {
-            let metadata = if let Some((directory, _)) = open_known_parent(&self.root, path)? {
-                let metadata = directory.metadata()?;
-                if Identity::from_metadata(&metadata) != record.identity {
+        let mut sorted: Vec<(&Path, Identity)> = self
+            .directories
+            .iter()
+            .map(|(path, record)| (path.as_path(), record.identity))
+            .collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let mut stamps = Some(Vec::with_capacity(sorted.len()));
+        let mut stack: Vec<(&Path, File)> = Vec::new();
+
+        for (index, &(path, expected_identity)) in sorted.iter().enumerate() {
+            let parent_path = path.parent().unwrap_or(Path::new(""));
+            while let Some((top_path, _)) = stack.last() {
+                if parent_path == *top_path || parent_path.starts_with(top_path) {
+                    break;
+                }
+                stack.pop();
+            }
+            let next_is_descendant = sorted
+                .get(index + 1)
+                .is_some_and(|(next_path, _)| next_path.starts_with(path));
+            let direct_parent_fd = if parent_path.as_os_str().is_empty() {
+                Some(self.root.as_raw_fd())
+            } else {
+                stack
+                    .last()
+                    .filter(|(top_path, _)| *top_path == parent_path)
+                    .map(|(_, dir)| dir.as_raw_fd())
+            };
+
+            if !next_is_descendant
+                && let Some(parent_fd) = direct_parent_fd
+                && let Some(leaf) = path.file_name()
+            {
+                let name = CString::new(leaf.as_bytes()).map_err(invalid_path)?;
+                let st = match stat_at(parent_fd, &name) {
+                    Ok(st) => st,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(changed_directory(path));
+                    }
+                    Err(error) => return Err(path_error(error, path)),
+                };
+                if st.st_mode & libc::S_IFMT != libc::S_IFDIR
+                    || Identity::from_stat(&st) != expected_identity
+                {
                     return Err(changed_directory(path));
                 }
-                Some(metadata)
+                if let Some(list) = stamps.as_mut() {
+                    match dir_stamp_from_stat(path, &st) {
+                        Some(stamp) => list.push(stamp),
+                        None => stamps = None,
+                    }
+                }
+                continue;
+            }
+
+            let opened_dir = if let Some(parent_fd) = direct_parent_fd
+                && let Some(leaf) = path.file_name()
+            {
+                let name = CString::new(leaf.as_bytes()).map_err(invalid_path)?;
+                match open_directory(parent_fd, &name) {
+                    Ok(directory) => {
+                        let metadata = directory.metadata()?;
+                        if Identity::from_metadata(&metadata) != expected_identity {
+                            return Err(changed_directory(path));
+                        }
+                        Some((directory, metadata))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(changed_directory(path));
+                    }
+                    Err(error) if is_descriptor_exhaustion(&error) && !stack.is_empty() => {
+                        stack.clear();
+                        if let Some((directory, _)) = open_known_parent(&self.root, path)? {
+                            let metadata = directory.metadata()?;
+                            if Identity::from_metadata(&metadata) != expected_identity {
+                                return Err(changed_directory(path));
+                            }
+                            Some((directory, metadata))
+                        } else {
+                            self.open_recorded_directory(path)?
+                                .map(|directory| {
+                                    let metadata = directory.metadata()?;
+                                    Ok::<_, io::Error>((directory, metadata))
+                                })
+                                .transpose()?
+                        }
+                    }
+                    Err(error) => return Err(path_error(error, path)),
+                }
+            } else if let Some((directory, _)) = open_known_parent(&self.root, path)? {
+                let metadata = directory.metadata()?;
+                if Identity::from_metadata(&metadata) != expected_identity {
+                    return Err(changed_directory(path));
+                }
+                Some((directory, metadata))
             } else {
                 self.open_recorded_directory(path)?
-                    .map(|directory| directory.metadata())
+                    .map(|directory| {
+                        let metadata = directory.metadata()?;
+                        Ok::<_, io::Error>((directory, metadata))
+                    })
                     .transpose()?
             };
-            if let (Some(list), Some(metadata)) = (stamps.as_mut(), metadata) {
-                match dir_stamp_from_metadata(path, &metadata) {
-                    Some(stamp) => list.push(stamp),
-                    None => stamps = None,
+
+            if let Some((directory, metadata)) = opened_dir {
+                if let Some(list) = stamps.as_mut() {
+                    match dir_stamp_from_metadata(path, &metadata) {
+                        Some(stamp) => list.push(stamp),
+                        None => stamps = None,
+                    }
+                }
+                if next_is_descendant && stack.len() < validate_stack_cap {
+                    stack.push((path, directory));
                 }
             }
         }
@@ -625,6 +774,17 @@ fn dir_stamp_from_metadata(path: &Path, meta: &Metadata) -> Option<ExtractedDirS
         mode: meta.mode() & 0o7777,
         mtime_ns: unix_timespec_to_ns(meta.mtime(), meta.mtime_nsec())?,
         ctime_ns: unix_timespec_to_ns(meta.ctime(), meta.ctime_nsec())?,
+    })
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn dir_stamp_from_stat(path: &Path, st: &libc::stat) -> Option<ExtractedDirStamp> {
+    Some(ExtractedDirStamp {
+        relative_path: path.to_path_buf(),
+        size: u64::try_from(st.st_size).ok()?,
+        mode: (st.st_mode as u32) & 0o7777,
+        mtime_ns: unix_timespec_to_ns(st.st_mtime as i64, st.st_mtime_nsec as i64)?,
+        ctime_ns: unix_timespec_to_ns(st.st_ctime as i64, st.st_ctime_nsec as i64)?,
     })
 }
 
@@ -833,7 +993,12 @@ fn open_known_parent(root: &File, path: &Path) -> io::Result<Option<(File, CStri
         0,
     ) {
         Ok(directory) => Ok(Some((directory, path))),
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => {
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTSUP | libc::ENAMETOOLONG)
+            ) =>
+        {
             Ok(None)
         }
         Err(error) => Err(error),
@@ -867,6 +1032,7 @@ fn confined_open_unavailable(error: rustix::io::Errno) -> bool {
             | rustix::io::Errno::INVAL
             | rustix::io::Errno::NOTSUP
             | rustix::io::Errno::PERM
+            | rustix::io::Errno::NAMETOOLONG
     )
 }
 
@@ -1116,5 +1282,57 @@ mod parent_cache_tests {
             .expect("file creation must evict cached parent dirfds on EMFILE");
         pending.commit();
         drop(fillers);
+    }
+
+    #[test]
+    fn validate_handles_depth_beyond_fd_stack_cap_and_detects_swapped_leaf_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut output =
+            OutputTree::new(dir.path().to_path_buf(), dir.path().to_path_buf()).unwrap();
+        let mut budget = PathLedgerBudget::new(1024 * 1024);
+
+        // Build a 40-deep nested path (exceeds the per-extraction parent cache cap)
+        // plus sibling leaf dirs sharing cached ancestors.
+        let mut deep = PathBuf::new();
+        for i in 0..40 {
+            deep.push(format!("d{i:02}"));
+        }
+        let deep_file = deep.join("leaf.js");
+        output.prepare_parent(&deep_file, &mut budget).unwrap();
+        output.create_file(&deep_file, false).unwrap().commit();
+
+        let sibling_a = PathBuf::from("d00/d01/sib-a/a.js");
+        let sibling_b = PathBuf::from("d00/d01/sib-b/b.js");
+        output.prepare_parent(&sibling_a, &mut budget).unwrap();
+        output.create_file(&sibling_a, false).unwrap().commit();
+        output.prepare_parent(&sibling_b, &mut budget).unwrap();
+        output.create_file(&sibling_b, false).unwrap().commit();
+
+        // Build a long nested path (>1024 bytes total so root-relative `openat`
+        // hits `ENAMETOOLONG` on macOS when the fd stack cap is exceeded).
+        let mut long_path = PathBuf::new();
+        for i in 0..12 {
+            long_path.push(format!("seg_{i:02}_{}", "x".repeat(95)));
+        }
+        let long_file = long_path.join("deep.js");
+        output.prepare_parent(&long_file, &mut budget).unwrap();
+        output.create_file(&long_file, false).unwrap().commit();
+
+        let stamps = output
+            .validate()
+            .expect("unmodified deep and long-path tree must validate");
+        assert!(stamps.is_some());
+
+        // Rename the leaf directory aside before creating a replacement so filesystems
+        // like ext4 cannot immediately reuse the freed inode number.
+        let swapped = dir.path().join("d00/d01/sib-b");
+        let displaced = dir.path().join("d00/d01/sib-b-old");
+        std::fs::rename(&swapped, &displaced).unwrap();
+        std::fs::create_dir(&swapped).unwrap();
+        assert!(
+            output.validate().is_err(),
+            "swapped leaf directory must fail validation"
+        );
+        std::fs::remove_dir_all(&displaced).unwrap();
     }
 }

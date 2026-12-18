@@ -501,7 +501,7 @@ fn copy_job(shared: &Shared, job: &Job) {
     // The slot is taken before the copy is marked in progress, so an entry
     // waiting for a copy in progress always leaves a slot to its worker.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let _writer_slot = super::store::acquire_volume_populate_permit();
+    let writer_slot = super::store::acquire_volume_populate_permit();
     // Copying may have stopped while this worker waited for its slot.
     if shared.stopped.load(Ordering::Acquire) {
         return;
@@ -519,7 +519,14 @@ fn copy_job(shared: &Shared, job: &Job) {
         sequence = job.sequence
     )
     .entered();
-    let staged = copy_object(&job.object_dir, &copy.path, job.sequence, &shared.stopped);
+    let staged = copy_object_with_permit(
+        &job.object_dir,
+        &copy.path,
+        job.sequence,
+        &shared.stopped,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some(writer_slot),
+    );
     tracing::event!(name: "copy_result", target: "lpm_install_timeline", tracing::Level::TRACE, success = staged.is_some());
     copy.finish(staged);
 }
@@ -592,20 +599,45 @@ impl Drop for CopyInProgress<'_> {
 /// Copies an object the way a link entry would on a volume that serializes
 /// link writes, recording the copy's identity and metadata digests so
 /// adoption can tell it was left alone.
+#[cfg(test)]
 fn copy_object(
     object_dir: &Path,
     path: &Path,
     sequence: u64,
     stopped: &AtomicBool,
 ) -> Option<Staged> {
+    copy_object_with_permit(
+        object_dir,
+        path,
+        sequence,
+        stopped,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        None,
+    )
+}
+
+fn copy_object_with_permit(
+    object_dir: &Path,
+    path: &Path,
+    sequence: u64,
+    stopped: &AtomicBool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))] writer_slot: Option<
+        super::store::VolumePopulatePermit,
+    >,
+) -> Option<Staged> {
     let object_identity = directory_identity(object_dir)?;
-    let digests =
-        match materialize_into_with_integrity(object_dir, path, false, false, false).ok()? {
-            Some(digests) => digests,
-            // The tree walk is skipped for a copy the install no longer wants.
-            None if stopped.load(Ordering::Acquire) => return None,
-            None => compute_tree_metadata_integrities(path).ok()?,
-        };
+    let materialized =
+        materialize_into_with_integrity(object_dir, path, false, false, false).ok()?;
+    // Release the volume writer permit immediately after the mutating clone/copy
+    // so read-only metadata walks never stall other link populates.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    drop(writer_slot);
+    let digests = match materialized {
+        Some(digests) => digests,
+        // The tree walk is skipped for a copy the install no longer wants.
+        None if stopped.load(Ordering::Acquire) => return None,
+        None => compute_tree_metadata_integrities(path).ok()?,
+    };
     let identity = directory_identity(path)?;
     if directory_identity(object_dir)? != object_identity {
         return None;

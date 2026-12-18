@@ -818,34 +818,36 @@ fn compat_entry_sibling_links_match(
         };
         let path = item.path();
         let name = item.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = path.symlink_metadata() else {
-            return false;
-        };
-        if name.starts_with('@') && meta.is_dir() && !is_symlink_or_junction(&meta) {
-            let Ok(scope_entries) = std::fs::read_dir(&path) else {
+        if name.starts_with('@') {
+            let Ok(meta) = path.symlink_metadata() else {
                 return false;
             };
-            let mut scope_count = 0usize;
-            for scoped in scope_entries {
-                let Ok(scoped) = scoped else {
+            if meta.is_dir() && !is_symlink_or_junction(&meta) {
+                let Ok(scope_entries) = std::fs::read_dir(&path) else {
                     return false;
                 };
-                let full_name = format!("{name}/{}", scoped.file_name().to_string_lossy());
-                if !expected_slots.contains(&full_name) {
+                let mut scope_count = 0usize;
+                for scoped in scope_entries {
+                    let Ok(scoped) = scoped else {
+                        return false;
+                    };
+                    let full_name = format!("{name}/{}", scoped.file_name().to_string_lossy());
+                    if !expected_slots.contains(&full_name) {
+                        return false;
+                    }
+                    scope_count += 1;
+                }
+                if scope_count == 0 {
                     return false;
                 }
-                scope_count += 1;
+                actual_count += scope_count;
+                continue;
             }
-            if scope_count == 0 {
-                return false;
-            }
-            actual_count += scope_count;
-        } else {
-            if !expected_slots.contains(&name) {
-                return false;
-            }
-            actual_count += 1;
         }
+        if !expected_slots.contains(&name) {
+            return false;
+        }
+        actual_count += 1;
     }
     if actual_count != expected_slots.len() {
         return false;
@@ -862,12 +864,6 @@ fn compat_entry_sibling_links_match(
         let target_package_dir = compatibility_package_dir(store_island, &dep_key);
         if target_package_dir == own_package_dir {
             continue;
-        }
-        let Ok(meta) = link_path.symlink_metadata() else {
-            return false;
-        };
-        if !meta.file_type().is_symlink() {
-            return false;
         }
         let expected_rel = relative_compat_sibling_target(&link_path, &target_package_dir);
         if std::fs::read_link(&link_path).ok().as_deref() != Some(expected_rel.as_path()) {
@@ -1617,6 +1613,16 @@ fn ensure_compatibility_package_copy(
             source_package_dir.display()
         )));
     }
+    // `clonefile(2)` on macOS fails with `ENOENT` unless `dst`'s parent exists.
+    if let Some(parent) = tmp_package_dir.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(LpmError::Store(format!(
+            "virtual-store linker: failed to create compatibility package parent at {}: {error}",
+            parent.display()
+        )));
+    }
 
     if let Err(error) = copy_dir_recursive(&source_package_dir, &tmp_package_dir, warm_source) {
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1787,15 +1793,16 @@ fn reconcile_compatibility_node_modules(
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_real_dir = path
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_dir() && !is_symlink_or_junction(&metadata));
-        if name.starts_with('@') && is_real_dir {
-            reconcile_scoped_root_dir(&path, &name, desired)?;
-            if std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none()) {
-                let _ = std::fs::remove_dir(&path);
+        if name.starts_with('@') {
+            let is_real_dir = path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir() && !is_symlink_or_junction(&metadata));
+            if is_real_dir {
+                if reconcile_scoped_root_dir(&path, &name, desired)? == 0 {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                continue;
             }
-            continue;
         }
         if !desired.contains(&name) {
             remove_node_modules_entry(&path, "stale compatibility sibling")?;

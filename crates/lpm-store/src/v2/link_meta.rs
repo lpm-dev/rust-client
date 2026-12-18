@@ -381,7 +381,7 @@ impl LinkMeta {
     pub fn write_to(&self, link_dir: &Path) -> Result<PathBuf, LpmError> {
         let final_path = link_dir.join(LINK_META_FILENAME);
 
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
+        let bytes = serde_json::to_vec(self).map_err(|e| {
             LpmError::Store(format!(
                 "failed to serialize virtual-store link sidecar: {e}"
             ))
@@ -412,7 +412,7 @@ impl LinkMeta {
     /// entry × hundreds of packages).
     pub fn write_to_unpublished(&self, staging_dir: &Path) -> Result<PathBuf, LpmError> {
         let final_path = staging_dir.join(LINK_META_FILENAME);
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
+        let bytes = serde_json::to_vec(self).map_err(|e| {
             LpmError::Store(format!(
                 "failed to serialize virtual-store link sidecar: {e}"
             ))
@@ -457,29 +457,27 @@ pub fn validate_name_for_path_join(name: &str) -> Result<(), &'static str> {
     if name.len() > 214 {
         return Err("exceeds 214-char npm limit");
     }
-    let parts: Vec<&str> = name.split('/').collect();
-    let segments: Vec<&str> = match parts.as_slice() {
-        [single] => {
-            if single.starts_with('@') {
+    match name.split_once('/') {
+        None => {
+            if name.starts_with('@') {
                 return Err("scoped name missing /package component");
             }
-            vec![*single]
+            validate_path_segment(name)
         }
-        [scope, pkg] => {
+        Some((scope, pkg)) => {
+            if pkg.contains('/') {
+                return Err("name has more than one /");
+            }
             if !scope.starts_with('@') {
                 return Err("two-component name must start with @scope");
             }
             if scope.len() < 2 {
                 return Err("empty scope after @");
             }
-            vec![&scope[1..], *pkg]
+            validate_path_segment(&scope[1..])?;
+            validate_path_segment(pkg)
         }
-        _ => return Err("name has more than one /"),
-    };
-    for seg in segments {
-        validate_path_segment(seg)?;
     }
-    Ok(())
 }
 
 fn validate_path_segment(s: &str) -> Result<(), &'static str> {

@@ -879,7 +879,9 @@ pub fn link_workspace_member(
     // Make sure the parent of the link path exists. For scoped packages
     // (`@scope/name`) this creates the `@scope/` directory; for unscoped
     // packages this is a no-op because `node_modules/` itself is the parent.
-    if let Some(link_parent) = link_path.parent() {
+    if let Some(link_parent) = link_path.parent()
+        && link_parent != node_modules_dir
+    {
         ensure_child_dir(link_parent, "workspace member scope")?;
     }
 
@@ -897,11 +899,33 @@ pub fn link_workspace_member(
 
     #[cfg(unix)]
     {
-        if link_path
-            .symlink_metadata()
-            .is_ok_and(|metadata| !is_symlink_or_junction(&metadata))
-        {
-            let _ = remove_path_entry(&link_path);
+        match std::fs::read_link(&link_path) {
+            Ok(existing) if existing == relative_target => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::os::unix::fs::symlink(&relative_target, &link_path) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        return Err(LpmError::Io(std::io::Error::new(
+                            error.kind(),
+                            format!(
+                                "failed to link workspace member at {} to {}: {error}",
+                                link_path.display(),
+                                relative_target.display()
+                            ),
+                        )));
+                    }
+                }
+            }
+            Err(_) => {
+                if link_path
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| !is_symlink_or_junction(&metadata))
+                {
+                    let _ = remove_path_entry(&link_path);
+                }
+            }
         }
         lpm_common::replace_symlink_atomic(&link_path, &relative_target).map_err(|error| {
             LpmError::Io(std::io::Error::new(
