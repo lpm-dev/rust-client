@@ -871,3 +871,166 @@ fn invalid_pm_on_fail_env_and_malformed_dev_engines_package_manager_fail_closed(
         "malformed devEngines.runtime must not emit a packageManager error: stderr={runtime_stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pm_on_fail_download_executes_verified_cached_version_and_blocks_repo_opt_in_and_tampering() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::time::UNIX_EPOCH;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "pm-auto-switch-test",
+            "version": "1.0.0",
+            "packageManager": "lpm@0.99.0",
+            "scripts": { "check": "echo host-ran" }
+        }"#,
+    );
+
+    // 1. Repository lpm.toml CANNOT opt into `pm-on-fail = "download"`.
+    project.write_file("lpm.toml", "pm-on-fail = \"download\"\n");
+    let repo_download_err = lpm(&project)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn lpm run with repo lpm.toml download");
+    assert!(
+        !repo_download_err.status.success(),
+        "repo lpm.toml must not be allowed to enable pm-on-fail = download"
+    );
+    assert!(
+        String::from_utf8_lossy(&repo_download_err.stderr).contains("machine-global opt-in"),
+        "stderr={}",
+        String::from_utf8_lossy(&repo_download_err.stderr)
+    );
+    std::fs::remove_file(project.path().join("lpm.toml")).unwrap();
+
+    // 2. Global `lpm config set pm-on-fail download` succeeds.
+    let set_global = lpm(&project)
+        .args(["config", "set", "pm-on-fail", "download"])
+        .output()
+        .expect("spawn config set pm-on-fail download");
+    assert!(
+        set_global.status.success(),
+        "global config set pm-on-fail download must succeed: stderr={}",
+        String::from_utf8_lossy(&set_global.stderr)
+    );
+
+    // 3. Populate a valid verified cached version at <LPM_HOME>/versions/0.99.0/.
+    let lpm_root = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_root).unwrap();
+    std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let versions_dir = lpm_root.join("versions");
+    let ver_dir = versions_dir.join("0.99.0");
+    #[cfg(target_os = "macos")]
+    let relpath = "LPM CLI.app/Contents/MacOS/lpm-rs";
+    #[cfg(not(target_os = "macos"))]
+    let relpath = "lpm";
+    let exe_path = ver_dir.join(relpath);
+    std::fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+    std::fs::set_permissions(&versions_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&ver_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        &exe_path,
+        b"#!/bin/sh\necho \"SWITCHED_TO_0_99_0:$LPM_PM_SWITCHED:$*\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let meta = std::fs::symlink_metadata(&exe_path).unwrap();
+    let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+    let manifest_json = serde_json::json!({
+        "schema_version": 1,
+        "version": "0.99.0",
+        "executable_relpath": relpath,
+        "manifest_sha256": "a".repeat(64),
+        "asset_sha256": "b".repeat(64),
+        "signed_at": "2026-12-01T00:00:00Z",
+        "size": meta.len(),
+        "mtime_secs": mtime.as_secs() as i64,
+        "mtime_nanos": mtime.subsec_nanos(),
+        "inode": meta.ino(),
+    });
+    std::fs::write(
+        ver_dir.join("verified-manifest.json"),
+        serde_json::to_vec_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    // 4. Running `lpm run check` executes the verified cached binary with LPM_PM_SWITCHED=0.99.0.
+    let switched = lpm(&project)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn switched lpm run");
+    assert!(
+        switched.status.success(),
+        "cached verified auto-switch must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&switched.stdout),
+        String::from_utf8_lossy(&switched.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&switched.stdout);
+    assert!(
+        stdout.contains("SWITCHED_TO_0_99_0:0.99.0:run check"),
+        "expected switched binary output with LPM_PM_SWITCHED and forwarded args, got: {stdout}"
+    );
+
+    // 5. Recursion guard refuses switching again when LPM_PM_SWITCHED is already set.
+    let recursive_err = lpm(&project)
+        .env("LPM_PM_SWITCHED", "0.99.0")
+        .args(["run", "check"])
+        .output()
+        .expect("spawn recursive switch check");
+    assert!(
+        !recursive_err.status.success(),
+        "LPM_PM_SWITCHED recursion guard must refuse re-switching"
+    );
+    assert!(
+        String::from_utf8_lossy(&recursive_err.stderr).contains("recursive"),
+        "stderr={}",
+        String::from_utf8_lossy(&recursive_err.stderr)
+    );
+
+    // 6. Tampering with mode (0755 instead of 0555) under --offline refuses execution!
+    std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tampered_err = lpm(&project)
+        .args(["install", "--offline"])
+        .output()
+        .expect("spawn tampered cached binary check");
+    assert!(
+        !tampered_err.status.success(),
+        "tampered cached binary must fail closed under --offline"
+    );
+    let tampered_stdout = String::from_utf8_lossy(&tampered_err.stdout);
+    assert!(
+        !tampered_stdout.contains("SWITCHED_TO_0_99_0"),
+        "tampered binary must NEVER be executed: stdout={tampered_stdout}"
+    );
+    assert!(
+        String::from_utf8_lossy(&tampered_err.stderr).contains("0555"),
+        "stderr={}",
+        String::from_utf8_lossy(&tampered_err.stderr)
+    );
+
+    // 7. Downgrade below minimum security floor (0.89.0) fails closed even if cached!
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "pm-auto-switch-test",
+            "version": "1.0.0",
+            "packageManager": "lpm@0.89.0",
+            "scripts": { "check": "echo host-ran" }
+        }"#,
+    );
+    let floor_err = lpm(&project)
+        .args(["run", "check"])
+        .output()
+        .expect("spawn below-floor auto-switch check");
+    assert!(
+        !floor_err.status.success(),
+        "auto-switch below compiled minimum security floor must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&floor_err.stderr).contains("minimum security floor"),
+        "stderr={}",
+        String::from_utf8_lossy(&floor_err.stderr)
+    );
+}

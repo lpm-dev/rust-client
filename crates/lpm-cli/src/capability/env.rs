@@ -30,6 +30,7 @@ const RUNTIME_ENV: &[&str] = &[
     "XCRUN_DB",
     "LPM_PERSONAL_OVERRIDES_MARKER",
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
+    "LPM_PM_SWITCHED",
 ];
 
 pub(crate) fn reserved_env_name(name: &str) -> bool {

@@ -760,7 +760,8 @@ async fn run_tool_binary(
     command
         .args(args)
         .current_dir(cwd)
-        .env_remove(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV);
+        .env_remove(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV)
+        .env_remove(lpm_common::child_env::LPM_PM_SWITCHED_ENV);
     if let Some(marker) = lpm_runner::script::verified_deps_marker() {
         command.env(lpm_runner::script::LPM_DEPS_VERIFIED_ENV, marker);
     }

@@ -22,9 +22,10 @@ pub enum ApprovalScope {
     TrustPolicyDisable,
     ExoticSubdepsDisable,
     FloorEdit,
+    PackageManagerDowngrade,
 }
 
-const ALL_APPROVAL_SCOPES: [ApprovalScope; 19] = [
+const ALL_APPROVAL_SCOPES: [ApprovalScope; 20] = [
     ApprovalScope::CooldownBypass,
     ApprovalScope::CooldownWindow,
     ApprovalScope::ProvenanceIgnoreDrift,
@@ -44,6 +45,7 @@ const ALL_APPROVAL_SCOPES: [ApprovalScope; 19] = [
     ApprovalScope::TrustPolicyDisable,
     ApprovalScope::ExoticSubdepsDisable,
     ApprovalScope::FloorEdit,
+    ApprovalScope::PackageManagerDowngrade,
 ];
 
 const DEFAULT_UNLOCK_SCOPES: [ApprovalScope; 15] = [
@@ -94,6 +96,7 @@ impl ApprovalScope {
             Self::TrustPolicyDisable => "trust-policy-disable",
             Self::ExoticSubdepsDisable => "exotic-subdeps-disable",
             Self::FloorEdit => "floor-edit",
+            Self::PackageManagerDowngrade => "package-manager-downgrade",
         }
     }
 }
@@ -159,6 +162,10 @@ pub struct AuthorizedPosture {
     pub trust_policy_ignore_after_secs: Option<u64>,
     #[serde(default = "default_block_exotic_subdeps")]
     pub block_exotic_subdeps: bool,
+    /// Preserves security posture fields written by newer LPM releases so a
+    /// round-trip through an older binary cannot silently strip them.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -232,6 +239,7 @@ impl Default for AuthorizedPosture {
             trust_policy_exclude: Vec::new(),
             trust_policy_ignore_after_secs: None,
             block_exotic_subdeps: default_block_exotic_subdeps(),
+            extra_fields: BTreeMap::new(),
         }
     }
 }
@@ -450,6 +458,9 @@ pub struct EffectiveAuthorizedPosture {
     /// The managed policy's `[firewall].bypass` and `bypass-malware` lists.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub managed_firewall_bypass: Vec<ManagedFirewallBypass>,
+    /// Minimum LPM version required by managed security policy (`min-lpm-version`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_min_lpm_version: Option<String>,
 }
 
 /// One entry of the managed policy's `[firewall].bypass` or
@@ -532,6 +543,7 @@ pub(super) struct ManagedPolicy {
     /// `Some(None)` means the managed policy explicitly sets `0` (enforce on all ages).
     pub(super) trust_policy_ignore_after_secs: Option<Option<u64>>,
     pub(super) block_exotic_subdeps: Option<bool>,
+    pub(super) min_lpm_version: Option<lpm_semver::Version>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

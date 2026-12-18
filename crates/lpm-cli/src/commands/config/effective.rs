@@ -1228,24 +1228,29 @@ fn add_install_entries(
         crate::package_manager_policy::read_pm_on_fail_env()?
     {
         (value, crate::package_manager_policy::PM_ON_FAIL_ENV)
-    } else if let Some(value) =
-        crate::package_manager_policy::read_pm_on_fail_from_table(project_toml, project_toml_path)?
-    {
+    } else if let Some(value) = crate::package_manager_policy::read_pm_on_fail_from_table_scoped(
+        project_toml,
+        project_toml_path,
+        false,
+    )? {
         (value, PROJECT_TOML_SOURCE)
     } else if let Some(owned_ws_root) = workspace_root_for_verify
         && !lpm_workspace::is_same_directory(project_dir_for_verify, owned_ws_root)
         && workspace_toml_path.parent().is_some_and(|workspace_dir| {
             lpm_workspace::is_same_directory(workspace_dir, owned_ws_root)
         })
-        && let Some(value) = crate::package_manager_policy::read_pm_on_fail_from_table(
+        && let Some(value) = crate::package_manager_policy::read_pm_on_fail_from_table_scoped(
             workspace_toml,
             workspace_toml_path,
+            false,
         )?
     {
         (value, WORKSPACE_TOML_SOURCE)
-    } else if let Some(value) =
-        crate::package_manager_policy::read_pm_on_fail_from_table(global.table(), global_path)?
-    {
+    } else if let Some(value) = crate::package_manager_policy::read_pm_on_fail_from_table_scoped(
+        global.table(),
+        global_path,
+        true,
+    )? {
         (value, user_source)
     } else {
         (

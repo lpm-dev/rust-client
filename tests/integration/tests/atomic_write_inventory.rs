@@ -259,6 +259,18 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "swaps a validated app bundle and launchers from an exclusively created same-directory TempDir with rollback",
     ),
     (
+        "crates/lpm-cli/src/commands/self_update.rs::stage_verified_version_into",
+        "moves a verified staged binary or macOS app bundle into an exclusively created private staging directory before publication",
+    ),
+    (
+        "crates/lpm-cli/src/commands/self_update/sandbox_helper.rs::persist_into_staged_dir",
+        "persists a verified sandbox helper NamedTempFile into an exclusively created private version staging directory",
+    ),
+    (
+        "crates/lpm-cli/src/package_manager_switch.rs::publish_staged_version_dir",
+        "publishes a verified version directory from an exclusively created same-parent TempDir with rollback",
+    ),
+    (
         "crates/lpm-cli/src/commands/skills/managed.rs::commit_staged_install",
         "publishes an exclusively created skill directory transaction",
     ),

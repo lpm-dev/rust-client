@@ -38,7 +38,10 @@ const STRIPPED_INHERITED_CREDENTIALS: &[&str] = &[
     "VERCEL_OIDC_TOKEN_FILE",
 ];
 
-const STRIPPED_INHERITED_INTERNAL_MARKERS: &[&str] = &["LPM_INTERNAL_NESTED_PM_TRANSLATED"];
+pub const LPM_PM_SWITCHED_ENV: &str = "LPM_PM_SWITCHED";
+
+const STRIPPED_INHERITED_INTERNAL_MARKERS: &[&str] =
+    &["LPM_INTERNAL_NESTED_PM_TRANSLATED", LPM_PM_SWITCHED_ENV];
 
 const STRIPPED_INHERITED_ENV_SUFFIXES: &[&str] = &[
     "_SECRET",
@@ -203,6 +206,8 @@ mod tests {
         assert!(inherited_env_is_stripped(
             "lpm_internal_nested_pm_translated"
         ));
+        assert!(inherited_env_is_stripped("LPM_PM_SWITCHED"));
+        assert!(inherited_env_is_stripped("lpm_pm_switched"));
         assert!(!inherited_env_is_stripped("PATH"));
     }
 }

@@ -174,6 +174,9 @@ pub fn load_effective_authorized_posture() -> Result<EffectiveAuthorizedPosture,
             .as_ref()
             .map(|policy| policy.firewall_bypass.clone())
             .unwrap_or_default(),
+        managed_min_lpm_version: managed_policy
+            .as_ref()
+            .and_then(|policy| policy.min_lpm_version.as_ref().map(ToString::to_string)),
         managed_policy: managed_policy.map(|policy| policy.status),
     })
 }

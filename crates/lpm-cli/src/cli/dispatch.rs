@@ -167,11 +167,15 @@ pub(crate) fn run() -> Result<()> {
                 .is_some_and(install_state::is_workspace_root_content)
                 || install_state::has_pnpm_workspace_yaml(&cwd);
 
-            if let Err(error) = crate::package_manager_policy::enforce_on_install_fast_lane(
+            match crate::package_manager_policy::enforce_on_install_fast_lane(
                 &cwd,
                 pkg_content_opt.as_deref(),
+                false,
+                fast_lane.json,
             ) {
-                exit_with_lpm_error(&error, fast_lane.json);
+                Ok(Some(switch_req)) => handle_package_manager_switch(&switch_req),
+                Ok(None) => {}
+                Err(error) => exit_with_lpm_error(&error, fast_lane.json),
             }
 
             if workspace_root_install {
@@ -251,6 +255,48 @@ pub(crate) fn run() -> Result<()> {
 pub(super) enum SyncDispatch {
     Handled(Result<()>),
     ContinueAsync(Box<Cli>),
+}
+
+fn command_requests_offline(command: &Commands) -> bool {
+    match command {
+        Commands::Install(args) => args.offline,
+        Commands::Ci(args) => args.offline,
+        _ => false,
+    }
+}
+
+fn handle_package_manager_switch(
+    request: &crate::package_manager_switch::PackageManagerSwitchRequest,
+) -> ! {
+    match crate::package_manager_switch::authorize_and_try_sync_cache_hit(request) {
+        Ok(Some(exe_path)) => {
+            if let Err(error) = crate::package_manager_switch::exec_switched_binary(
+                &exe_path,
+                &request.target_version,
+            ) {
+                exit_with_lpm_error(&error, request.json_output);
+            }
+            std::process::exit(0);
+        }
+        Ok(None) => {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(err), request.json_output);
+                }
+            };
+            let result =
+                runtime.block_on(crate::package_manager_switch::download_and_exec(request));
+            if let Err(error) = result {
+                exit_with_lpm_error(&error, request.json_output);
+            }
+            std::process::exit(0);
+        }
+        Err(error) => exit_with_lpm_error(&error, request.json_output),
+    }
 }
 
 fn init_tracing_once(command: &Commands, verbose: bool) {
@@ -456,9 +502,16 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
 
     if command_enforces_package_manager_check(command)
         && let Ok(cwd) = std::env::current_dir()
-        && let Err(error) = crate::package_manager_policy::enforce_for_invocation_dir(&cwd)
     {
-        exit_with_lpm_error(&error, cli.json);
+        match crate::package_manager_policy::enforce_for_invocation_dir(
+            &cwd,
+            command_requests_offline(command),
+            cli.json,
+        ) {
+            Ok(Some(switch_req)) => handle_package_manager_switch(&switch_req),
+            Ok(None) => {}
+            Err(error) => exit_with_lpm_error(&error, cli.json),
+        }
     }
 
     let sync_eligible = match command {
