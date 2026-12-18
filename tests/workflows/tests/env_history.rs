@@ -4,7 +4,8 @@
 //! `status`, `on`, `off` and `forget`, `lpm env rollback`, and the notice
 //! commands that write values give when a change isn't recorded.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions::parse_json_output;
 use support::{TempProject, lpm};

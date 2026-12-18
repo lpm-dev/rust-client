@@ -1,7 +1,8 @@
 //! Tests of the request gate in `support`: what each way of breaking a
 //! bounded pool makes it say, with an in-process client in place of lpm.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

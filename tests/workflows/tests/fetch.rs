@@ -1,7 +1,9 @@
 //! Workflow tests for lockfile-only `lpm fetch`.
 
+#[path = "fetch_contract/mod.rs"]
 mod fetch_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::libc_native::{
     LIBC_NATIVE, LIBC_PARENT, LIBC_VERSION, host_npm_cpu, native_linked_beside_parent_in,

@@ -1,5 +1,7 @@
+#[path = "stage_contract/mod.rs"]
 mod stage_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use flate2::read::GzDecoder;

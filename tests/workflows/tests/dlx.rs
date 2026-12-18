@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use lpm_common::LpmRoot;
 use std::time::{Duration, SystemTime};

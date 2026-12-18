@@ -3,7 +3,8 @@
 //! Vercel builds provide, and `lpm cache status` reporting it, all without
 //! Turborepo. The mock answers as Vercel's API did when probed live.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -11,7 +11,8 @@
 //! file covers `Uninstall` only. `lpm remove` coverage is queued
 //! separately.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::libc_native::{
     LIBC_PARENT, LIBC_VALUE, LIBC_VERSION, age_lockfile_to_version_13_without_libc,

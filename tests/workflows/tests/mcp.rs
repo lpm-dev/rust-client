@@ -6,7 +6,8 @@
 //! developer's real editor config. `lpm mcp serve` is driven over its stdio
 //! as an editor drives it, with the mock registry as the hosted MCP server.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};

@@ -1,6 +1,7 @@
 //! End-to-end workspace graph and runtime acceptance checks.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use serde_json::{Value, json};
 use std::path::Path;

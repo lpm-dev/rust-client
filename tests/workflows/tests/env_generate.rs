@@ -1,5 +1,6 @@
 //! Typed environment generation workflows, filesystem ownership, and JSON contracts.
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 use support::{TempProject, lpm};
 
 fn project() -> TempProject {

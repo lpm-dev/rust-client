@@ -2,7 +2,8 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::MockRegistry;
 use support::{TempProject, lpm_spawnable_with_registry, lpm_with_registry};

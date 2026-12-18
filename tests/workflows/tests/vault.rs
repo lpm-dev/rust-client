@@ -6,7 +6,8 @@
 //! keeps the user-facing CLI honest while the macOS app remains private
 //! and not ready for public support.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

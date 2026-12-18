@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::auth_state::{
     SessionSeed, credentials_path, custom_registries_path, read_credentials,

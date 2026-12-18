@@ -1,6 +1,7 @@
 //! Workflow contracts for recursive workspace installation.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{
     TempProject, lpm, lpm_spawnable, plain_path, store_versions, symlinks_available,

@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;

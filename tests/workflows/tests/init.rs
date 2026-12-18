@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[path = "init_contract/mod.rs"]
 mod init_contract;

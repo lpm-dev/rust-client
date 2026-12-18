@@ -46,7 +46,8 @@
 
 #![cfg(target_os = "windows")]
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::PathBuf;
 use support::mock_registry::{MockRegistry, make_tarball_from_pkg_json};

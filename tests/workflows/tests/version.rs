@@ -1,4 +1,6 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
+#[path = "version_contract/mod.rs"]
 mod version_contract;
 
 use support::assertions::{assert_fault_injection_aborted, parse_json_output};

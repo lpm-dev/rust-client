@@ -11,8 +11,10 @@
 //! `analyze_package` (the *uncached* entry point) directly, so a
 //! sidecar file is never consulted in this code path.
 
+#[path = "query_contract/mod.rs"]
 mod query_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::lpm_dependency_advisory::{
     ANCHOR, DEPENDENCY, WRAPPER, WrapperManifest, WrapperRelease, answer_osv_for_dependency,

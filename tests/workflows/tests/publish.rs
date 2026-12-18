@@ -2,8 +2,10 @@
 //!
 //! Tests dry-run, quality check, error cases, and mock registry publish.
 
+#[path = "publish_contract/mod.rs"]
 mod publish_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
@@ -477,15 +479,21 @@ fn publish_refuses_more_files_than_lpm_dev_takes_before_any_target_publishes() {
 /// `bytes` that gzip can't shrink.
 fn incompressible(bytes: usize) -> Vec<u8> {
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    (0..bytes.div_ceil(8))
-        .flat_map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()
-        })
-        .take(bytes)
-        .collect()
+    let mut out = vec![0u8; bytes];
+    let (chunks, remainder) = out.as_chunks_mut::<8>();
+    for chunk in chunks {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *chunk = state.to_le_bytes();
+    }
+    if !remainder.is_empty() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        remainder.copy_from_slice(&state.to_le_bytes()[..remainder.len()]);
+    }
+    out
 }
 
 #[tokio::test]

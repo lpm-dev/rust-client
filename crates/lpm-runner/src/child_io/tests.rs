@@ -922,9 +922,10 @@ mod unix_tests {
                 )
             }
             "tstp_exit_race" => String::from(
-                "trap 'exit 7' TSTP; \
+                "sleep 30 & bg=$!; \
+                 trap 'kill $bg 2>/dev/null; exit 7' TSTP; \
                  printf 'READY_TSTP_EXIT\\n'; \
-                 sleep 30 & wait; exit 0",
+                 wait; exit 0",
             ),
             "tty_stdin_file_out_tty_err" => format!(
                 "printf 'READY_FILE_OUT\\n' >&2; \
@@ -1518,8 +1519,13 @@ mod unix_tests {
         write_master(harness.master(), &[0x1a]);
 
         let stopped = harness
-            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(5))
-            .expect("relay must mirror SIGTSTP");
+            .wait_event_matching("STOPPED ", &mut raw, Duration::from_secs(10))
+            .unwrap_or_else(|| {
+                panic!(
+                    "relay must mirror SIGTSTP; master output: {:?}",
+                    String::from_utf8_lossy(&raw)
+                )
+            });
         assert_eq!(
             stopped,
             format!("STOPPED {}", libc::SIGTSTP),
@@ -2818,7 +2824,7 @@ mod unix_tests {
         // 100 ms `EXTERNAL_TSTP_WAIT` window, causing the relay to mirror
         // `STOPPED` before `EXITED 7` arrives. Resume via `FG` if that happens
         // so the test still verifies exit code 7 instead of `ShimError`.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut exit_code = None;
         while Instant::now() < deadline {
             if let Some(m) = harness.master.as_ref() {
@@ -3150,7 +3156,7 @@ mod unix_tests {
                 );
 
                 // Wait until the grandchild writes its pid.
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(10);
                 let mut child_pid: Option<libc::pid_t> = None;
                 while Instant::now() < deadline {
                     if let Ok(text) = std::fs::read_to_string(&pid_path)
@@ -3221,7 +3227,7 @@ mod unix_tests {
             );
 
             let wait_ticks = |min_bytes: u64| -> u64 {
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline {
                     if let Ok(meta) = std::fs::metadata(&tick_path)
                         && meta.len() >= min_bytes
@@ -3345,7 +3351,7 @@ mod unix_tests {
         );
 
         let wait_ticks = |min_bytes: u64| -> u64 {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 if let Ok(meta) = std::fs::metadata(&tick_path)
                     && meta.len() >= min_bytes

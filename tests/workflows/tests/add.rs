@@ -24,7 +24,8 @@
 //!    identical to its pre-`lpm add` state and the source-file dest
 //!    paths absent (or restored, for overwrites).
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use serde_json::json;
 use support::libc_native::{

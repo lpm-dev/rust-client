@@ -1,6 +1,7 @@
 #![cfg(debug_assertions)]
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use aes_gcm::{
     Aes256Gcm, KeyInit,

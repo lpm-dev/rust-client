@@ -3,7 +3,8 @@
 //! registry's kind of failure kept through resolution, and nothing a
 //! registry sends able to drive the terminal.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions::parse_json_output;
 use support::mock_registry::MockRegistry;

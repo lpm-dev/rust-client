@@ -5,7 +5,8 @@
 //! states no command leaves, such as damage or a newer version, seed the
 //! file store the `lpm` process reads, the way another client would.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use lpm_runner::dotenv::{personal_override_notice, personal_overrides_here};
 use support::{TempProject, lpm};

@@ -1,6 +1,8 @@
 //! Workflow tests for `lpm tidy`.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
+#[path = "tidy_contract/mod.rs"]
 mod tidy_contract;
 
 use support::mock_registry::{MockRegistry, make_tarball};

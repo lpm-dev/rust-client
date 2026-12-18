@@ -1,6 +1,7 @@
 #![cfg(debug_assertions)]
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 use std::process::{Child, Output, Stdio};

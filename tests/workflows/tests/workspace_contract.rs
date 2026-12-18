@@ -1,5 +1,6 @@
 //! Workspace path selection and deployment contracts.
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::MockRegistry;
 use support::{TempProject, lpm, lpm_with_registry};

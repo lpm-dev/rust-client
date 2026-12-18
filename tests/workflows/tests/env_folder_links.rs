@@ -3,7 +3,8 @@
 //! project on this machine. The file vault backend stands in for the
 //! macOS Keychain.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use support::{TempProject, lpm};

@@ -1,7 +1,8 @@
 //! Project-scoped commands run below the project act on the project, while
 //! the paths a user types stay relative to where the command ran.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

@@ -18,8 +18,10 @@
 //! that's out of scope for the policy gate. Dry-run exercises the same
 //! selection step in `build::run` without firing scripts.
 
+#[path = "rebuild_contract/mod.rs"]
 mod rebuild_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions;
 use support::{

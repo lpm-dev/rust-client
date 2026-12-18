@@ -4,7 +4,8 @@
 //! work deadlocks once the pool is full. A pool of one or two threads is the
 //! smallest cap that exposes it.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::time::Duration;
 

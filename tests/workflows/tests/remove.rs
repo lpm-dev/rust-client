@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};

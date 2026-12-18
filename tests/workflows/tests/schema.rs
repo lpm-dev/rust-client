@@ -8,7 +8,8 @@
 //! contract: stdout emission + `--out <path>` file writing + unknown
 //! kind error handling.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

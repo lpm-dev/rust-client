@@ -14,7 +14,8 @@
 //! all 10 flows land, flip `EXPECT_FULL_V2_FLOWS_BACKFILL = true`
 //! in `coverage_audit_v2.rs`.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::PathBuf;
 use support::assertions;

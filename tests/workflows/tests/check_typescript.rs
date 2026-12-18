@@ -13,7 +13,8 @@
 //! - Unsupported `lpm.json > tools` keys (anything other than `oxlint`
 //!   and `biome`) emit a single warning per process invocation.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions::parse_json_output;
 use support::{TempProject, lpm, lpm_with_registry};

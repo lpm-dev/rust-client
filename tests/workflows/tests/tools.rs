@@ -6,7 +6,8 @@
 //! fake Biome binary for `fmt`, a fake root `tsc` for `check`, and one
 //! optional real-network `lint` path gated behind `LPM_E2E_NETWORK=1`.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 #[test]

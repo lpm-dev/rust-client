@@ -11,7 +11,8 @@
 //! supported protocols and (when applicable) suggesting the
 //! Levenshtein-nearest known prefix.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::{TempProject, lpm};
 

@@ -4,7 +4,8 @@
 //! Each `TempProject` has its own directory and home, so a producer and a
 //! consumer stand in for two machines that share one remote cache.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::collections::HashMap;
 use std::ffi::OsString;

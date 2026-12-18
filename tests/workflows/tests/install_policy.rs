@@ -14,7 +14,8 @@
 //! - build-state and generated bins are refreshed after successful
 //!   install-time builds
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, compute_integrity, make_tarball_from_pkg_json};
 use support::{TempProject, lpm_with_registry, write_signed_unlock};

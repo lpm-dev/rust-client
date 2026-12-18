@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::auth_state::{SessionSeed, read_credentials, seed_sessions};
 use support::mock_registry::{MockRegistry, make_tarball};

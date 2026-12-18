@@ -4,7 +4,8 @@
 //! verdict; the verdict is still reported when the command finishes. Enforce
 //! mode must hold every download until the verdict allows it.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

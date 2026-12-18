@@ -1,6 +1,7 @@
 //! Human firewall verdict output during package installation.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball};
 use support::{TempProject, lpm_with_registry, write_npm_firewall_global_config};

@@ -54,7 +54,8 @@
 
 #![cfg(target_os = "linux")]
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::PathBuf;
 use std::time::Duration;

@@ -1,6 +1,7 @@
 //! Workflow tests for local and mocked network-backed `lpm doctor --fix` actions.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 use std::sync::Arc;

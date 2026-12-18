@@ -11,7 +11,8 @@
 mod configuration;
 #[path = "swift/manifest_variants.rs"]
 mod manifest_variants;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 #[path = "swift/xcode.rs"]
 mod xcode;
 

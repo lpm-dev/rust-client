@@ -13,7 +13,8 @@
 //!   the update cache — exits cleanly even when the network is down,
 //!   since the parent already checked staleness.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use futures_util::SinkExt;
 use std::collections::VecDeque;

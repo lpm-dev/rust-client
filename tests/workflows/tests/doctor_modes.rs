@@ -20,7 +20,8 @@
 //! 3. The JSON envelope carries a stable `"mode": "fast" | "all"` field
 //!    so automation can detect which sweep produced the rows.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::collections::HashSet;
 #[cfg(unix)]

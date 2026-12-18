@@ -2,7 +2,8 @@
 //! blocks, warns about and leaves unchecked, how it shares the install line
 //! with LPM Firewall, and the approval turning it off needs.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball};
 use support::{TempProject, lpm, lpm_with_registry, write_npm_firewall_global_config};

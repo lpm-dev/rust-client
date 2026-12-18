@@ -55,7 +55,8 @@
 //! `Abstain` paths (covered by `triage_advisor_session::tests` at
 //! the unit level). No drift / cooldown interactions.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(unix)]
 use std::path::Path;

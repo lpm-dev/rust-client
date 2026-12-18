@@ -2,7 +2,8 @@
 //! optional graph pruning, and strict integrity enforcement on non-materialized
 //! lockfile rows.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball, make_tarball_from_pkg_json};
 use support::{TempProject, lpm_with_registry};

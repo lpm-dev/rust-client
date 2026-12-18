@@ -2,7 +2,8 @@
 //! ship as `skills/<name>/SKILL.md` into agent folders, as the project's
 //! `package.json > lpm > skills` policy allows.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball_from_pkg_json};
 use support::{

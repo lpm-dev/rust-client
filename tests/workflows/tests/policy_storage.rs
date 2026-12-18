@@ -1,6 +1,7 @@
 //! Workflow coverage for release-age and lifecycle trust storage boundaries.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use lpm_common::atomic_write::is_atomic_temp_name;
 use support::mock_registry::{MockRegistry, compute_integrity, make_tarball};

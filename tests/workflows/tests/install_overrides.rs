@@ -27,7 +27,8 @@
 //!
 //! `lpm graph --why` + overrides-trace coverage lives in `graph.rs`.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[path = "install_overrides/rescue.rs"]
 mod rescue;

@@ -17,7 +17,8 @@
 //! This file holds the `.npmrc`-driven routing tests, where `.npmrc`
 //! rather than the harness chooses each package's registry.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;

@@ -17,8 +17,10 @@
 //! survivors in `approve_scripts_audit_regression.rs` (kept post-6.5
 //! for the TTY subset only).
 
+#[path = "approve_scripts_contract/mod.rs"]
 mod approve_scripts_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::PathBuf;
 use support::assertions;

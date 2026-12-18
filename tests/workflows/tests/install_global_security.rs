@@ -32,7 +32,8 @@
 //!   `next_step`; the live JSON path carries `next_step.origins` so
 //!   agents can compute the reinstall command set without parsing prose.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::assertions;
 use support::build_state::seed_global_install_blocked_state_with_tier;
@@ -325,16 +326,32 @@ commands = []
 }
 
 /// Run the global install command surface with a flag combination
-/// that previously hard-errored at the validator. The install will
-/// likely fail later (no real registry, no real package), but the
-/// validator's "not supported on `lpm install -g`" string must NOT
-/// appear in stderr — that was the bug this test pins.
+/// that previously hard-errored at the validator. Point at a local
+/// immediate-404 listener so the post-validation registry lookup fails
+/// immediately instead of sitting through unreachable-registry retries.
 fn assert_validator_no_longer_rejects(args: &[&str]) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local 404 listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+
     let project = TempProject::empty(r#"{ "name": "global-security-test", "version": "0.0.0" }"#);
-    let out = lpm(&project)
+    let registry_url = format!("http://{addr}");
+    let out = support::lpm_with_registry(&project, &registry_url)
         .args(args)
         .output()
         .expect("spawn lpm install");
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = server.join();
+
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(

@@ -1,7 +1,8 @@
 //! Lifecycle capability and execution-lifetime contracts against the real CLI.
 #![cfg(unix)]
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::PathBuf;
 use std::process::{Child, Output, Stdio};
@@ -50,9 +51,6 @@ impl Fixture {
             })
             .to_string(),
         );
-        project.write_file("lpm.lock", &format!(
-            "[metadata]\nlockfile-version = 2\nresolved-with = \"pubgrub\"\n\n[[packages]]\nname = \"{PACKAGE}\"\nversion = \"1.0.0\"\n"
-        ));
         let store = project
             .store_dir()
             .join("v1")
@@ -91,6 +89,9 @@ impl Fixture {
             .output()
             .unwrap();
         assert_success(&output);
+        project.write_file("lpm.lock", &format!(
+            "[metadata]\nlockfile-version = 2\nresolved-with = \"pubgrub\"\n\n[[packages]]\nname = \"{PACKAGE}\"\nversion = \"1.0.0\"\n"
+        ));
         Self {
             project,
             package,

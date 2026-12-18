@@ -1,4 +1,5 @@
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use support::mock_registry::{MockRegistry, PackumentRanges, make_tarball_from_pkg_json};

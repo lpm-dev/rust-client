@@ -25,7 +25,8 @@
 //! dir + breadcrumb format + JSON envelope; unit tests can't observe
 //! stdout/stderr separation or the on-disk artifact layout.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

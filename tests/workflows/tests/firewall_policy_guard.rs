@@ -1,7 +1,8 @@
 //! Approval for `[firewall.npm.policies]` settings that handle LPM Firewall
 //! verdicts more leniently than the approved machine posture.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::mock_registry::{MockRegistry, make_tarball};
 use support::{

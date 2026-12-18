@@ -38,7 +38,8 @@
 //!    enforcement layer, confirming the round-trip is byte-for-
 //!    byte consistent (hash written = hash enforced).
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::io::Write;
 use support::assertions;

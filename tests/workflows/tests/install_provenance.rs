@@ -18,7 +18,8 @@
 //! cert + bundle helpers are unique to this gate and `install.rs`
 //! is already past the ~2k-line review trigger.
 
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;

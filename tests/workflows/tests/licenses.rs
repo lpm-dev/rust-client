@@ -1,7 +1,9 @@
 //! Workflow tests for `lpm licenses`.
 
+#[path = "licenses_contract/mod.rs"]
 mod licenses_contract;
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use support::libc_native::{
     LIBC_NATIVE, LIBC_PARENT, project_frozen_installed_from_a_version_13_lockfile_missing_libc,
