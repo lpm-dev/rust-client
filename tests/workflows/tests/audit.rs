@@ -1976,7 +1976,8 @@ async fn workspace_member_audit_fix_preserves_the_sibling_root_lockfile_projecti
         lpm_lockfile::LockfilePatch {
             path: "patches/sibling.patch".into(),
             sha256: "sha256-sibling".into(),
-            original_integrity: "sha512-sibling".into(),
+            original_integrity: Some("sha512-sibling".into()),
+            applied: Default::default(),
         },
     );
     root_lockfile
@@ -4187,7 +4188,8 @@ async fn audit_scans_v1_materialized_bytes_for_a_patched_package() {
     let patch = lpm_lockfile::LockfilePatch {
         path: "patches/patched-pkg.patch".to_string(),
         sha256: patch_digest,
-        original_integrity: VALID_TEST_INTEGRITY.to_string(),
+        original_integrity: Some(VALID_TEST_INTEGRITY.to_string()),
+        applied: Default::default(),
     };
     lockfile
         .patches
@@ -4280,7 +4282,8 @@ async fn audit_scans_nested_v1_materialized_bytes_for_a_patched_version_conflict
     let patch = lpm_lockfile::LockfilePatch {
         path: "patches/shared-pkg.patch".to_string(),
         sha256: patch_digest,
-        original_integrity: VALID_TEST_INTEGRITY.to_string(),
+        original_integrity: Some(VALID_TEST_INTEGRITY.to_string()),
+        applied: Default::default(),
     };
     lockfile
         .patches

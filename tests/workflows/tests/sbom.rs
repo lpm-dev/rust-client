@@ -145,7 +145,8 @@ fn seed_lockfile(project: &TempProject) {
         lpm_lockfile::LockfilePatch {
             path: "patches/left-pad@1.3.0.patch".to_string(),
             sha256: patch_sha256(project, "patches/left-pad@1.3.0.patch"),
-            original_integrity: "sha512-leftpad-original".to_string(),
+            original_integrity: Some("sha512-leftpad-original".to_string()),
+            applied: Default::default(),
         },
     );
     support::finalize_exact_lockfile_fixture(&mut lockfile, &[("left-pad", "left-pad", "1.3.0")]);

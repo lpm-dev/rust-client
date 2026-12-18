@@ -1,0 +1,2 @@
+Icons in this directory are derived from Phosphor Icons (https://phosphoricons.com),
+licensed under the MIT License (Copyright (c) 2020 Phosphor Icons).

@@ -110,12 +110,313 @@ pub const STAGING_BREADCRUMB_FILE: &str = ".lpm-patch.json";
 
 // ── Key parsing ───────────────────────────────────────────────────────
 
-/// Parse a `lpm.patchedDependencies` key like `"lodash@4.17.21"` or
-/// `"@types/node@20.10.0"` into `(name, version)`. **Persisted keys
-/// are always exact pins** — the `lpm patch` author-time selector
-/// resolves ranges and bare names to a concrete version BEFORE the
-/// key is written. This parser enforces that invariant on read paths
-/// (state file, install-time consumer, upgrade engine).
+/// Parsed representation of a persisted `lpm.patchedDependencies` key.
+#[derive(Debug, Clone)]
+pub enum ParsedPatchKey {
+    /// Exact canonical pin (`lodash@4.17.21`).
+    Exact { name: String, version: String },
+    /// Semver range (`lodash@^4.17.0`, `lodash@4.x`, `@scope/pkg@>=1.0.0 <2.0.0`).
+    Range {
+        name: String,
+        range: String,
+        req: lpm_semver::VersionReq,
+    },
+    /// Unversioned package name (`lodash`, `@scope/pkg`).
+    Unversioned { name: String },
+}
+
+impl ParsedPatchKey {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Exact { name, .. } | Self::Range { name, .. } | Self::Unversioned { name } => {
+                name
+            }
+        }
+    }
+
+    pub fn is_exact(&self) -> bool {
+        matches!(self, Self::Exact { .. })
+    }
+
+    pub fn matches(&self, name: &str, version: &str) -> bool {
+        if self.name() != name {
+            return false;
+        }
+        match self {
+            Self::Exact {
+                version: target, ..
+            } => target == version,
+            Self::Range { req, .. } => {
+                lpm_semver::Version::parse(version).is_ok_and(|parsed| req.matches(&parsed))
+            }
+            Self::Unversioned { .. } => true,
+        }
+    }
+}
+
+/// Parse a persisted `lpm.patchedDependencies` key accepting exact pins,
+/// semver ranges, or bare unversioned package names.
+///
+/// Rejects empty keys, dist-tags (`latest`, `next`, etc.), leading-`v` exact
+/// pins (`foo@v1.2.3`), and malformed package names or ranges.
+pub fn parse_persisted_patch_key(key: &str) -> Result<ParsedPatchKey, LpmError> {
+    if key.is_empty() {
+        return Err(LpmError::Patch(
+            "patch key is empty (expected `name`, `name@version`, or `name@range`)".into(),
+        ));
+    }
+    let at = key.rfind('@');
+    let bare = matches!(at, None | Some(0));
+    if bare {
+        if key.starts_with('@') && !key.contains('/') {
+            return Err(LpmError::Patch(format!(
+                "`lpm.patchedDependencies` key {key:?} is a malformed scoped name (expected `@scope/name`)"
+            )));
+        }
+        validate_patch_package_name(key).map_err(|reason| {
+            LpmError::Patch(format!(
+                "`lpm.patchedDependencies` key {key:?} has an invalid package name {reason}"
+            ))
+        })?;
+        return Ok(ParsedPatchKey::Unversioned {
+            name: key.to_string(),
+        });
+    }
+    let (name, spec) = split_name_version(key).map_err(LpmError::Patch)?;
+    validate_patch_package_name(&name).map_err(|reason| {
+        LpmError::Patch(format!(
+            "`lpm.patchedDependencies` key {key:?} has an invalid package name {reason}"
+        ))
+    })?;
+    let trimmed_spec = spec.trim();
+    if trimmed_spec.is_empty() {
+        return Err(LpmError::Patch(format!(
+            "patch key {key:?} has an empty version or range segment"
+        )));
+    }
+    if trimmed_spec.starts_with(['v', 'V'])
+        && trimmed_spec[1..].starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Err(LpmError::Patch(format!(
+            "patch key {key:?} uses a leading `v` prefix ({spec:?}); use canonical semver (e.g. `{name}@{}`)",
+            &trimmed_spec[1..]
+        )));
+    }
+    if let Ok(parsed) = lpm_semver::Version::parse(trimmed_spec) {
+        let canonical = parsed.to_string();
+        if canonical != spec {
+            return Err(LpmError::Patch(format!(
+                "patch key {key:?} version {spec:?} is not canonical; expected {canonical:?}"
+            )));
+        }
+        return Ok(ParsedPatchKey::Exact {
+            name,
+            version: canonical,
+        });
+    }
+    if let Ok(req) = lpm_semver::VersionReq::parse(trimmed_spec) {
+        return Ok(ParsedPatchKey::Range {
+            name,
+            range: spec,
+            req,
+        });
+    }
+    if is_dist_tag(trimmed_spec) {
+        return Err(LpmError::Patch(format!(
+            "patch key {key:?} uses a dist-tag ({spec:?}); dist-tags are not allowed in `lpm.patchedDependencies`"
+        )));
+    }
+    Err(LpmError::Patch(format!(
+        "patch key {key:?} has invalid version or range segment {spec:?}"
+    )))
+}
+
+/// Validate a persisted `lpm.patchedDependencies` entry against its key kind.
+pub fn validate_patch_entry(
+    key: &str,
+    entry: &lpm_workspace::PatchedDependencyEntry,
+) -> Result<ParsedPatchKey, LpmError> {
+    let parsed = parse_persisted_patch_key(key)?;
+    match &parsed {
+        ParsedPatchKey::Exact { .. } => {
+            if entry
+                .original_integrity
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                return Err(LpmError::Patch(format!(
+                    "exact patch key {key:?} requires non-empty `originalIntegrity` in package.json"
+                )));
+            }
+        }
+        ParsedPatchKey::Range { .. } | ParsedPatchKey::Unversioned { .. } => {
+            if entry.original_integrity.is_some() {
+                return Err(LpmError::Patch(format!(
+                    "range or unversioned patch key {key:?} must not set `originalIntegrity` in package.json; per-version integrities are recorded in lpm.lock"
+                )));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+struct NamePatchBucket<'a, T> {
+    exact: std::collections::HashMap<&'a str, (&'a str, &'a ParsedPatchKey, &'a T)>,
+    ranges: Vec<(&'a str, &'a ParsedPatchKey, &'a T)>,
+    unversioned: Option<(&'a str, &'a ParsedPatchKey, &'a T)>,
+}
+
+impl<'a, T> Default for NamePatchBucket<'a, T> {
+    fn default() -> Self {
+        Self {
+            exact: std::collections::HashMap::new(),
+            ranges: Vec::new(),
+            unversioned: None,
+        }
+    }
+}
+
+/// Name-indexed lookup table over parsed `patchedDependencies` entries.
+///
+/// Gives O(1) package-name rejection and O(1) exact-version lookup instead of
+/// scanning every patch selector per package in the dependency graph.
+pub struct PatchIndex<'a, T> {
+    by_name: std::collections::HashMap<&'a str, NamePatchBucket<'a, T>>,
+}
+
+impl<'a, T> PatchIndex<'a, T> {
+    pub fn build(entries: &'a [(String, ParsedPatchKey, T)]) -> Self {
+        let mut by_name: std::collections::HashMap<&'a str, NamePatchBucket<'a, T>> =
+            std::collections::HashMap::with_capacity(entries.len());
+        for (key, parsed, value) in entries {
+            let bucket = by_name.entry(parsed.name()).or_default();
+            match parsed {
+                ParsedPatchKey::Exact { version, .. } => {
+                    bucket
+                        .exact
+                        .insert(version.as_str(), (key.as_str(), parsed, value));
+                }
+                ParsedPatchKey::Range { .. } => {
+                    bucket.ranges.push((key.as_str(), parsed, value));
+                }
+                ParsedPatchKey::Unversioned { .. } => {
+                    bucket.unversioned = Some((key.as_str(), parsed, value));
+                }
+            }
+        }
+        Self { by_name }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    #[inline]
+    pub fn contains_name(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    /// Resolve the winning patch selector for `(name, version)`.
+    ///
+    /// Priority: `Exact > Range > Unversioned`.
+    /// Returns [`LpmError::Ambiguous`] if two or more range selectors match
+    /// without an exact override.
+    pub fn resolve(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<(&'a str, &'a ParsedPatchKey, &'a T)>, LpmError> {
+        let Some(bucket) = self.by_name.get(name) else {
+            return Ok(None);
+        };
+        if let Some(&hit) = bucket.exact.get(version) {
+            return Ok(Some(hit));
+        }
+        if !bucket.ranges.is_empty()
+            && let Ok(parsed_version) = lpm_semver::Version::parse(version)
+        {
+            let mut matched: Option<(&'a str, &'a ParsedPatchKey, &'a T)> = None;
+            let mut ambiguous_keys: Vec<&'a str> = Vec::new();
+            for &(key, parsed, value) in &bucket.ranges {
+                let ParsedPatchKey::Range { req, .. } = parsed else {
+                    continue;
+                };
+                if !req.matches(&parsed_version) {
+                    continue;
+                }
+                if let Some((first_key, _, _)) = matched {
+                    if ambiguous_keys.is_empty() {
+                        ambiguous_keys.push(first_key);
+                    }
+                    ambiguous_keys.push(key);
+                } else {
+                    matched = Some((key, parsed, value));
+                }
+            }
+            if !ambiguous_keys.is_empty() {
+                ambiguous_keys.sort_unstable();
+                return Err(LpmError::Ambiguous(format!(
+                    "ambiguous overlapping range patches for {name}@{version}: {}",
+                    ambiguous_keys.join(", ")
+                )));
+            }
+            if let Some(hit) = matched {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(bucket.unversioned)
+    }
+
+    /// Return all matching selectors for `(name, version)` sorted by key.
+    /// Used by infallible cache fingerprinting so overlapping ranges never
+    /// silently collapse to "unpatched".
+    pub fn all_matching(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Vec<(&'a str, &'a ParsedPatchKey, &'a T)> {
+        let Some(bucket) = self.by_name.get(name) else {
+            return Vec::new();
+        };
+        if let Some(&hit) = bucket.exact.get(version) {
+            return vec![hit];
+        }
+        let mut out = Vec::new();
+        if !bucket.ranges.is_empty()
+            && let Ok(parsed_version) = lpm_semver::Version::parse(version)
+        {
+            for &(key, parsed, value) in &bucket.ranges {
+                if let ParsedPatchKey::Range { req, .. } = parsed
+                    && req.matches(&parsed_version)
+                {
+                    out.push((key, parsed, value));
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.sort_unstable_by_key(|(key, _, _)| *key);
+            return out;
+        }
+        bucket.unversioned.into_iter().collect()
+    }
+}
+
+/// Resolve the winning patch selector for a concrete `(name, version)` pair.
+///
+/// Priority: `Exact > Range > Unversioned`.
+/// If two or more range selectors match the same `(name, version)` without an
+/// exact override, returns an ambiguity error.
+pub fn resolve_patch_for_package<'a, T>(
+    parsed_entries: &'a [(String, ParsedPatchKey, T)],
+    name: &str,
+    version: &str,
+) -> Result<Option<(&'a str, &'a ParsedPatchKey, &'a T)>, LpmError> {
+    PatchIndex::build(parsed_entries).resolve(name, version)
+}
+
+/// Parse an exact-version patch key like `"lodash@4.17.21"` or
+/// `"@types/node@20.10.0"` into `(name, version)`.
 ///
 /// **Errors:**
 /// - Empty input.
@@ -1030,6 +1331,7 @@ fn parse_unified_range_count(range: &str) -> Option<usize> {
 /// the install JSON output and the patch state file.
 #[derive(Debug, Clone)]
 pub struct AppliedPatch {
+    pub selector: String,
     pub name: String,
     pub version: String,
     pub patch_path: PathBuf,
@@ -1449,6 +1751,29 @@ pub(crate) fn apply_patch_bytes_from_baseline(
     name: &str,
     version: &str,
 ) -> Result<AppliedPatch, LpmError> {
+    apply_patch_bytes_from_baseline_with_before_write(
+        locations,
+        patch_file,
+        patch_bytes,
+        baseline,
+        name,
+        version,
+        || Ok(()),
+    )
+}
+
+pub(crate) fn apply_patch_bytes_from_baseline_with_before_write<F>(
+    locations: &[&MaterializedPackage],
+    patch_file: &Path,
+    patch_bytes: &[u8],
+    baseline: &lpm_store::InstalledPackageBaseline,
+    name: &str,
+    version: &str,
+    mut on_before_first_write: F,
+) -> Result<AppliedPatch, LpmError>
+where
+    F: FnMut() -> Result<(), LpmError>,
+{
     if locations.is_empty() {
         return Err(LpmError::Internal(format!(
             "{name}@{version} has no patch destinations"
@@ -1468,6 +1793,15 @@ pub(crate) fn apply_patch_bytes_from_baseline(
     }
     preflight_destinations(&destination_roots, &prepared)?;
 
+    let mut notified_write = false;
+    let mut notify_write = || -> Result<(), LpmError> {
+        if !notified_write {
+            on_before_first_write()?;
+            notified_write = true;
+        }
+        Ok(())
+    };
+
     let mut files_modified = 0;
     let mut files_added = 0;
     let mut files_deleted = 0;
@@ -1480,19 +1814,24 @@ pub(crate) fn apply_patch_bytes_from_baseline(
                     mode_hint,
                 } => {
                     if !root.regular_file_equals(rel_path, bytes)? {
+                        notify_write()?;
                         root.write_regular_file(rel_path, bytes, *mode_hint)?;
                         files_modified += 1;
                     }
                 }
                 PreparedPatchOp::Add { rel_path, bytes } => {
                     if !root.regular_file_equals(rel_path, bytes)? {
+                        notify_write()?;
                         root.write_regular_file(rel_path, bytes, None)?;
                         files_added += 1;
                     }
                 }
                 PreparedPatchOp::Delete { rel_path } => {
-                    if root.remove_regular_file(rel_path)? {
-                        files_deleted += 1;
+                    if root.regular_file_exists(rel_path)? {
+                        notify_write()?;
+                        if root.remove_regular_file(rel_path)? {
+                            files_deleted += 1;
+                        }
                     }
                 }
                 PreparedPatchOp::Rename {
@@ -1502,11 +1841,15 @@ pub(crate) fn apply_patch_bytes_from_baseline(
                     mode_hint,
                 } => {
                     if !root.regular_file_equals(to, bytes)? {
+                        notify_write()?;
                         root.write_regular_file(to, bytes, *mode_hint)?;
                         files_added += 1;
                     }
-                    if root.remove_regular_file(from)? {
-                        files_deleted += 1;
+                    if root.regular_file_exists(from)? {
+                        notify_write()?;
+                        if root.remove_regular_file(from)? {
+                            files_deleted += 1;
+                        }
                     }
                 }
             }
@@ -1514,6 +1857,7 @@ pub(crate) fn apply_patch_bytes_from_baseline(
     }
 
     Ok(AppliedPatch {
+        selector: format!("{name}@{version}"),
         name: name.to_string(),
         version: version.to_string(),
         patch_path: patch_file.to_path_buf(),
@@ -3832,5 +4176,124 @@ mod tests {
                 .contains("--- a/same-size.js\n+++ b/same-size.js")
         );
         assert!(!generated.diff.contains("unchanged.js"));
+    }
+
+    #[test]
+    fn parse_persisted_patch_key_accepts_exact_range_unversioned_and_rejects_dist_tags_and_v_prefix()
+     {
+        assert!(matches!(
+            parse_persisted_patch_key("lodash@4.17.21").unwrap(),
+            ParsedPatchKey::Exact { ref name, ref version }
+                if name == "lodash" && version == "4.17.21"
+        ));
+        assert!(matches!(
+            parse_persisted_patch_key("@scope/pkg@^1.2.0").unwrap(),
+            ParsedPatchKey::Range { ref name, .. } if name == "@scope/pkg"
+        ));
+        assert!(matches!(
+            parse_persisted_patch_key("lodash").unwrap(),
+            ParsedPatchKey::Unversioned { ref name } if name == "lodash"
+        ));
+        assert!(matches!(
+            parse_persisted_patch_key("@scope/pkg").unwrap(),
+            ParsedPatchKey::Unversioned { ref name } if name == "@scope/pkg"
+        ));
+        assert!(matches!(
+            parse_persisted_patch_key("lodash@x").unwrap(),
+            ParsedPatchKey::Range { ref name, .. } if name == "lodash"
+        ));
+        assert!(matches!(
+            parse_persisted_patch_key("lodash@X").unwrap(),
+            ParsedPatchKey::Range { ref name, .. } if name == "lodash"
+        ));
+        assert!(matches!(
+            parse_persisted_patch_key("lodash@*").unwrap(),
+            ParsedPatchKey::Range { ref name, .. } if name == "lodash"
+        ));
+        assert!(parse_persisted_patch_key("lodash@latest").is_err());
+        assert!(parse_persisted_patch_key("lodash@next").is_err());
+        assert!(parse_persisted_patch_key("lodash@v4.17.21").is_err());
+        assert!(parse_persisted_patch_key("").is_err());
+    }
+
+    #[test]
+    fn validate_patch_entry_enforces_original_integrity_only_for_exact_pins() {
+        let with_integrity = lpm_workspace::PatchedDependencyEntry {
+            path: "patches/lodash.patch".into(),
+            original_integrity: Some("sha512-abc".into()),
+        };
+        let without_integrity = lpm_workspace::PatchedDependencyEntry {
+            path: "patches/lodash.patch".into(),
+            original_integrity: None,
+        };
+
+        assert!(validate_patch_entry("lodash@4.17.21", &with_integrity).is_ok());
+        assert!(validate_patch_entry("lodash@4.17.21", &without_integrity).is_err());
+        assert!(validate_patch_entry("lodash@^4.17.0", &without_integrity).is_ok());
+        assert!(validate_patch_entry("lodash@^4.17.0", &with_integrity).is_err());
+        assert!(validate_patch_entry("lodash", &without_integrity).is_ok());
+        assert!(validate_patch_entry("lodash", &with_integrity).is_err());
+    }
+
+    #[test]
+    fn resolve_patch_for_package_prefers_exact_over_range_over_unversioned() {
+        let entries = vec![
+            (
+                "lodash".to_string(),
+                parse_persisted_patch_key("lodash").unwrap(),
+                "unversioned",
+            ),
+            (
+                "lodash@^4.0.0".to_string(),
+                parse_persisted_patch_key("lodash@^4.0.0").unwrap(),
+                "range",
+            ),
+            (
+                "lodash@4.17.21".to_string(),
+                parse_persisted_patch_key("lodash@4.17.21").unwrap(),
+                "exact",
+            ),
+        ];
+
+        assert_eq!(
+            resolve_patch_for_package(&entries, "lodash", "4.17.21")
+                .unwrap()
+                .map(|(k, _, v)| (k, *v)),
+            Some(("lodash@4.17.21", "exact"))
+        );
+        assert_eq!(
+            resolve_patch_for_package(&entries, "lodash", "4.17.20")
+                .unwrap()
+                .map(|(k, _, v)| (k, *v)),
+            Some(("lodash@^4.0.0", "range"))
+        );
+        assert_eq!(
+            resolve_patch_for_package(&entries, "lodash", "3.10.1")
+                .unwrap()
+                .map(|(k, _, v)| (k, *v)),
+            Some(("lodash", "unversioned"))
+        );
+    }
+
+    #[test]
+    fn resolve_patch_for_package_errors_on_ambiguous_overlapping_ranges() {
+        let entries = vec![
+            (
+                "lodash@^4.0.0".to_string(),
+                parse_persisted_patch_key("lodash@^4.0.0").unwrap(),
+                "a",
+            ),
+            (
+                "lodash@>=4.17.0 <5.0.0".to_string(),
+                parse_persisted_patch_key("lodash@>=4.17.0 <5.0.0").unwrap(),
+                "b",
+            ),
+        ];
+
+        let err = resolve_patch_for_package(&entries, "lodash", "4.17.21").unwrap_err();
+        assert!(
+            matches!(err, LpmError::Ambiguous(_)),
+            "expected Ambiguous error, got {err:?}"
+        );
     }
 }

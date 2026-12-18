@@ -4474,9 +4474,13 @@ name = "lpm-sessions"
 version = "0.90.0"
 dependencies = [
  "hex",
+ "jiff",
  "libc",
  "lpm-common",
+ "lpm-cron",
+ "lpm-network",
  "lpm-runner",
+ "lpm-semver",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

@@ -5,6 +5,26 @@
 
 use qrcode::QrCode;
 
+/// Raw QR code module matrix (`width` by `width`, row-major, `true` = dark).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrMatrix {
+    pub width: usize,
+    pub dark: Vec<bool>,
+}
+
+/// Encodes `url` as a row-major QR module grid for native UI or terminal renderers.
+pub fn encode_qr_matrix(url: &str) -> Result<QrMatrix, String> {
+    let code =
+        QrCode::new(url.as_bytes()).map_err(|e| format!("failed to generate QR code: {e}"))?;
+    let width = code.width();
+    let dark = code
+        .to_colors()
+        .into_iter()
+        .map(|color| color == qrcode::Color::Dark)
+        .collect();
+    Ok(QrMatrix { width, dark })
+}
+
 /// Minimum terminal width required to render a QR code.
 const MIN_TERMINAL_WIDTH: u16 = 40;
 
@@ -137,5 +157,14 @@ mod tests {
         // COLORFGBG concurrently. The env var is set to a benign empty value.
         unsafe { std::env::set_var("COLORFGBG", "") };
         assert!(is_dark_background());
+    }
+
+    #[test]
+    fn encode_qr_matrix_produces_square_module_grid() {
+        let matrix = encode_qr_matrix("https://192.168.1.42:3000/").unwrap();
+        assert!(matrix.width >= 21);
+        assert_eq!(matrix.dark.len(), matrix.width * matrix.width);
+        assert!(matrix.dark.iter().any(|&dark| dark));
+        assert!(matrix.dark.iter().any(|&dark| !dark));
     }
 }

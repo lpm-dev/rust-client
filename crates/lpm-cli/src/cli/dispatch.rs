@@ -689,6 +689,10 @@ async fn async_main(cli: Cli) -> Result<()> {
     };
 
     if let Err(error) = provenance_fetch::EnforceMode::validate_from_env() {
+        if matches!(command, Commands::InternalSessionTunnel(_)) {
+            commands::tunnel::emit_internal_tunnel_error(&error);
+            exit_with_lpm_error(&lpm_common::LpmError::ExitCode(1), false);
+        }
         exit_with_lpm_error(&error, cli.json);
     }
 
@@ -873,10 +877,20 @@ async fn async_main(cli: Cli) -> Result<()> {
     // suppression scoped to this invocation only; the next command still
     // sees the banner.
     let is_self_update_command = matches!(command, Commands::SelfUpdate(_));
+    let is_internal_session_tunnel = matches!(
+        command,
+        Commands::InternalSessionTunnel(_) | Commands::InternalProfileSnapshot(_)
+    );
     let allow_background_update = command_allows_background_update(&command);
-    let suppress_banner = should_suppress_update_banner(is_self_update_command);
+    let suppress_banner =
+        should_suppress_update_banner(is_self_update_command) || is_internal_session_tunnel;
     let needs_update_check = (!cli.json && !suppress_banner) || allow_background_update;
-    let update_check = (!matches!(command, Commands::InternalUpdateCheck) && needs_update_check)
+    let update_check = (!matches!(
+        command,
+        Commands::InternalUpdateCheck
+            | Commands::InternalSessionTunnel(_)
+            | Commands::InternalProfileSnapshot(_)
+    ) && needs_update_check)
         .then(update_check::PendingUpdateCheck::start);
 
     // Wrap the entire dispatch in an async block so every
@@ -3010,11 +3024,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
         }
         Commands::Patch(args) => {
-            let lifecycle_args::PatchArgs {
-                key,
-            } = args;
+            let lifecycle_args::PatchArgs { key, range } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            commands::patch::run_patch(&cwd, &key, cli.json).await
+            commands::patch::run_patch(&cwd, &key, range.as_deref(), cli.json).await
         }
         Commands::PatchCommit(args) => {
             let lifecycle_args::PatchCommitArgs {
@@ -4042,6 +4054,31 @@ async fn async_main(cli: Cli) -> Result<()> {
             // spawn another internal-update-check child on every failure.
             update_check::refresh_cache_now().await;
             std::process::exit(0);
+        }
+        Commands::InternalSessionTunnel(args) => {
+            let relay_url = lpm_tunnel::resolve_relay_url();
+            let code = commands::tunnel::run_internal_session_tunnel(
+                &client,
+                &relay_url,
+                &args.session_id,
+                args.generation,
+                args.public,
+            )
+            .await;
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(lpm_common::LpmError::ExitCode(code))
+            }
+        }
+        Commands::InternalProfileSnapshot(args) => {
+            commands::profile_snapshot::run(
+                &client,
+                args.verify.as_deref(),
+                args.skip_store,
+                args.prune_store,
+            )
+            .await
         }
         Commands::InternalTsTransform(_)
         | Commands::InternalNestedPm(_)

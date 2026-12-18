@@ -281,7 +281,8 @@ impl DiscoveryResult {
     /// rows stay aligned for [`Self::remove_packages`] and the query graph.
     #[cfg(test)]
     pub(crate) fn include_workspace_root_graph(&mut self) {
-        self.include_workspace_root_graph_with_options(false, true, Reachability::Skip);
+        self.include_workspace_root_graph_with_options(false, true, Reachability::Skip)
+            .expect("workspace root graph should resolve without ambiguous patches");
     }
 
     pub(crate) fn include_workspace_root_graph_with_options(
@@ -289,9 +290,9 @@ impl DiscoveryResult {
         lockfile_only: bool,
         populate_lpm_dependencies: bool,
         reachability: Reachability,
-    ) {
+    ) -> Result<(), LpmError> {
         let Some(workspace) = self.workspace_root.as_ref() else {
-            return;
+            return Ok(());
         };
         let row_key = |package: &lpm_lockfile::LockedPackage| {
             (
@@ -325,7 +326,7 @@ impl DiscoveryResult {
             lockfile_only,
             false,
             populate_lpm_dependencies,
-        );
+        )?;
         for (package, row) in discovered.into_iter().zip(&workspace.lockfile.packages) {
             let package_key = package.analysis_key();
             let key = row_key(row);
@@ -351,6 +352,7 @@ impl DiscoveryResult {
         if let Some(workspace) = self.workspace_root.as_mut() {
             workspace.added_keys.extend(newly_added_keys);
         }
+        Ok(())
     }
 }
 
@@ -693,7 +695,7 @@ fn discover_from_lpm_lock(
         lockfile_only,
         compute_lpm_scopes,
         populate_lpm_dependencies,
-    );
+    )?;
 
     let lpm_lockfile = retain_lockfile.then(|| Arc::new(lockfile));
     Ok(DiscoveryResult {
@@ -750,7 +752,14 @@ fn discover_lpm_snapshot(
     let target_root = lpm_target_root(start_dir);
     let project = read_retained_lpm_project(&target_root)?;
     let lockfile = Arc::new(project.lockfile);
-    let packages = lpm_discovered_packages(&target_root, &lockfile, Reachability::Skip);
+    let packages = lpm_discovered_packages_with_options(
+        &target_root,
+        &lockfile,
+        Reachability::Skip,
+        false,
+        false,
+        true,
+    )?;
     let discovery = DiscoveryResult {
         manager: ManagerKind::Lpm,
         lockfile_path: Some(project.path.clone()),
@@ -866,12 +875,14 @@ fn discover_from_foreign_lockfile_only(
     })
 }
 
+#[cfg(test)]
 fn lpm_discovered_packages(
     project_root: &Path,
     lockfile: &lpm_lockfile::Lockfile,
     reachability: Reachability,
 ) -> Vec<DiscoveredPackage> {
     lpm_discovered_packages_with_options(project_root, lockfile, reachability, false, false, true)
+        .expect("discovered packages should resolve without ambiguous patches")
 }
 
 fn lpm_discovered_packages_with_options(
@@ -881,7 +892,7 @@ fn lpm_discovered_packages_with_options(
     lockfile_only: bool,
     compute_lpm_scopes: bool,
     populate_lpm_dependencies: bool,
-) -> Vec<DiscoveredPackage> {
+) -> Result<Vec<DiscoveredPackage>, LpmError> {
     let by_instance: HashMap<_, _> = if !lockfile_only {
         lockfile
             .packages
@@ -931,7 +942,19 @@ fn lpm_discovered_packages_with_options(
         _ => None,
     };
     let legacy_local_names = legacy_local_names(lockfile);
-    let has_patches = !lockfile.patches.is_empty();
+    let parsed_patches: Vec<(
+        String,
+        crate::patch_engine::ParsedPatchKey,
+        &lpm_lockfile::LockfilePatch,
+    )> = lockfile
+        .patches
+        .iter()
+        .map(|(k, v)| {
+            let parsed = crate::patch_engine::parse_persisted_patch_key(k)?;
+            Ok((k.clone(), parsed, v))
+        })
+        .collect::<Result<Vec<_>, LpmError>>()?;
+    let patch_index = crate::patch_engine::PatchIndex::build(&parsed_patches);
     lockfile
         .packages
         .iter()
@@ -944,12 +967,10 @@ fn lpm_discovered_packages_with_options(
                 installed_dependencies(p, &by_instance)
             };
 
-            let patch_sha256 = if has_patches {
-                let selector = format!("{}@{}", p.name, p.version);
-                lockfile
-                    .patches
-                    .get(&selector)
-                    .map(|patch| patch.sha256.clone())
+            let patch_sha256 = if !patch_index.is_empty() {
+                patch_index
+                    .resolve(&p.name, &p.version)?
+                    .map(|(_, _, patch)| patch.sha256.clone())
             } else {
                 None
             };
@@ -968,7 +989,7 @@ fn lpm_discovered_packages_with_options(
                     })
             };
 
-            DiscoveredPackage {
+            Ok(DiscoveredPackage {
                 name: p.name.clone(),
                 version: p.version.clone(),
                 instance_id: p.instance_id,
@@ -999,7 +1020,7 @@ fn lpm_discovered_packages_with_options(
                     && p.instance_id.is_some_and(|id| !unverified.contains(&id)),
                 installed: p.instance_id.and_then(|id| Some(reach.as_ref()?.of(id))),
                 dependencies,
-            }
+            })
         })
         .collect()
 }

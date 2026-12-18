@@ -1070,7 +1070,7 @@ async fn evaluate_selector_bucket(
                         bucket.from_lockfile,
                         !bucket.from_lockfile && populate_lpm_dependencies,
                         reachability,
-                    );
+                    )?;
                 }
                 let is_lpm_project =
                     pre_discovery.manager == crate::commands::audit::discovery::ManagerKind::Lpm;
@@ -1869,7 +1869,7 @@ pub(crate) async fn run(
             from_lockfile,
             !from_lockfile && populate_lpm_dependencies,
             reachability,
-        );
+        )?;
     }
     let is_lpm_project =
         pre_discovery.manager == crate::commands::audit::discovery::ManagerKind::Lpm;
@@ -5781,16 +5781,23 @@ fn load_diff_facts(
             HashMap::new()
         };
         let mut source_id_cache: HashMap<String, String> = HashMap::new();
-        let baseline_patches: HashMap<(&str, &str), &str> =
-            if need_patch && !baseline_lf.patches.is_empty() {
-                baseline_lf
-                    .patches
-                    .iter()
-                    .filter_map(|(k, v)| k.rsplit_once('@').map(|nv| (nv, v.sha256.as_str())))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
+        let parsed_baseline_patches: Vec<(
+            String,
+            crate::patch_engine::ParsedPatchKey,
+            &lpm_lockfile::LockfilePatch,
+        )> = if need_patch && !baseline_lf.patches.is_empty() {
+            baseline_lf
+                .patches
+                .iter()
+                .map(|(k, v)| {
+                    let parsed = crate::patch_engine::parse_persisted_patch_key(k)?;
+                    Ok((k.clone(), parsed, v))
+                })
+                .collect::<Result<Vec<_>, LpmError>>()?
+        } else {
+            Vec::new()
+        };
+        let baseline_patch_index = crate::patch_engine::PatchIndex::build(&parsed_baseline_patches);
 
         let mut baseline_by_name: HashMap<&str, Vec<(usize, &lpm_lockfile::LockedPackage)>> =
             HashMap::with_capacity(baseline_lf.packages.len());
@@ -5801,11 +5808,21 @@ fn load_diff_facts(
                 .push((bp_idx, bp));
         }
 
-        let baseline_patch_for = |bp: &lpm_lockfile::LockedPackage| -> Option<&str> {
-            if baseline_patches.is_empty() {
-                return None;
+        let mut baseline_patch_by_coords: HashMap<(&str, &str), &str> = HashMap::new();
+        if !baseline_patch_index.is_empty() {
+            for bp in &baseline_lf.packages {
+                let coords = (bp.name.as_str(), bp.version.as_str());
+                if baseline_patch_by_coords.contains_key(&coords) {
+                    continue;
+                }
+                if let Some((_, _, record)) = baseline_patch_index.resolve(&bp.name, &bp.version)? {
+                    baseline_patch_by_coords.insert(coords, record.sha256.as_str());
+                }
             }
-            baseline_patches
+        }
+
+        let baseline_patch_for = |bp: &lpm_lockfile::LockedPackage| -> Option<&str> {
+            baseline_patch_by_coords
                 .get(&(bp.name.as_str(), bp.version.as_str()))
                 .copied()
         };
@@ -8477,11 +8494,13 @@ mod tests {
             lockfile: std::sync::Arc::new(ws_lf),
             added_keys: HashSet::new(),
         });
-        discovery.include_workspace_root_graph_with_options(
-            true,
-            false,
-            crate::commands::audit::discovery::Reachability::Skip,
-        );
+        discovery
+            .include_workspace_root_graph_with_options(
+                true,
+                false,
+                crate::commands::audit::discovery::Reachability::Skip,
+            )
+            .unwrap();
 
         let inv = PackageInventory::from_lockfile_only(discovery);
         let scopes = build_scope_facts(
