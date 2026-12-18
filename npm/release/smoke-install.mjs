@@ -94,7 +94,7 @@ export function smokeInstall({ tarballsDir, expectedPlatform, expectedVersion, p
     }
 
     verifyInstalledBinaries({ platform, platformRecord, nativeRoot, wrapperRoot });
-    verifyPlatformSignatures({ platform, nativeRoot, wrapperRoot });
+    verifyPlatformSignatures({ platform, nativeRoot, wrapperRoot, expectedVersion: releaseVersion });
     verifyGeneratedCommands({ installPrefix, expectedVersion: releaseVersion });
 
     succeeded = true;
@@ -145,12 +145,35 @@ function verifyInstalledBinaries({ platform, platformRecord, nativeRoot, wrapper
   }
 }
 
-function verifyPlatformSignatures({ platform, nativeRoot, wrapperRoot }) {
+function verifyPlatformSignatures({ platform, nativeRoot, wrapperRoot, expectedVersion }) {
   if (platform.os === "darwin") {
     const appBundle = path.join(nativeRoot, "LPM CLI.app");
     const internalExecutable = path.join(appBundle, "Contents", "MacOS", "lpm-rs");
+    const infoPlist = path.join(appBundle, "Contents", "Info.plist");
     for (const binary of [appBundle, internalExecutable]) {
       runChecked("codesign", ["--verify", "--strict", "--verbose=4", binary]);
+    }
+    assertRegularFile(infoPlist, "installed macOS Info.plist");
+    const shortVersion = runChecked("/usr/libexec/PlistBuddy", [
+      "-c",
+      "Print :CFBundleShortVersionString",
+      infoPlist,
+    ]).stdout.trim();
+    const bundleVersion = runChecked("/usr/libexec/PlistBuddy", [
+      "-c",
+      "Print :CFBundleVersion",
+      infoPlist,
+    ]).stdout.trim();
+    const expectedBundleVersion = expectedVersion.split(/[-+]/, 1)[0];
+    if (shortVersion !== expectedVersion) {
+      throw new Error(
+        `installed macOS Info.plist CFBundleShortVersionString mismatch: expected ${expectedVersion}, got ${shortVersion}`,
+      );
+    }
+    if (bundleVersion !== expectedBundleVersion) {
+      throw new Error(
+        `installed macOS Info.plist CFBundleVersion mismatch: expected ${expectedBundleVersion}, got ${bundleVersion}`,
+      );
     }
     assertRegularFile(
       path.join(appBundle, "Contents", "embedded.provisionprofile"),

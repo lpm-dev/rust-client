@@ -155,6 +155,13 @@ if [ "$SIGNED_TEAM_ID" != "$EXPECTED_TEAM_ID" ]; then
 	exit 1
 fi
 
+SIGNED_SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGING_DIR/Contents/Info.plist")"
+SIGNED_BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$STAGING_DIR/Contents/Info.plist")"
+if [ -z "$SIGNED_SHORT_VERSION" ] || [ -z "$SIGNED_BUNDLE_VERSION" ]; then
+	echo "error: signed app bundle is missing version metadata in Info.plist" >&2
+	exit 1
+fi
+
 rm -rf -- "$APP_BUNDLE"
 mv "$STAGING_DIR" "$APP_BUNDLE"
 STAGING_DIR=""

@@ -144,7 +144,9 @@ where
         let mut saw_candidate = false;
         let pick_lowest = prefer_lowest && range.dist_tag().is_none();
         if pick_lowest {
-            for version in super::version::versions_by_lowest_preference(info, range) {
+            for version in
+                super::version::versions_by_policy_lowest_preference(canonical, info, range, policy)
+            {
                 saw_candidate = true;
                 if !candidate_allowed(canonical, info, version, policy) {
                     continue;
@@ -160,7 +162,9 @@ where
                 }
             }
         } else {
-            for version in super::version::versions_by_npm_preference(info, range) {
+            for version in
+                super::version::versions_by_policy_preference(canonical, info, range, policy)
+            {
                 saw_candidate = true;
                 if !candidate_allowed(canonical, info, version, policy) {
                     continue;

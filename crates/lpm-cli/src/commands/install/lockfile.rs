@@ -994,6 +994,7 @@ pub(super) struct OnlineLockfileWritePhaseInput<'a> {
     /// query or a fragment.
     pub(super) unrecordable_tarball_hints: u64,
     pub(super) obsolete_binary_lockfile: bool,
+    pub(super) skip_write_when_unchanged: bool,
     pub(super) json_output: bool,
 }
 
@@ -1017,6 +1018,33 @@ impl OnlineLockfileWritePhaseResult {
     }
 }
 
+pub(super) fn build_fresh_resolved_lockfile(
+    input: &OnlineLockfileWritePhaseInput<'_>,
+) -> Result<lpm_lockfile::Lockfile, LpmError> {
+    fresh_resolved_lockfile(input)
+}
+
+pub(super) fn persist_lockfile_without_linking(
+    lockfile: &lpm_lockfile::Lockfile,
+    lockfile_path: &Path,
+) -> Result<bool, LpmError> {
+    if workspace_lockfile::stage(lockfile) {
+        return Ok(false);
+    }
+    if lpm_lockfile::Lockfile::read_shared(lockfile_path)
+        .ok()
+        .as_deref()
+        == Some(lockfile)
+    {
+        lpm_lockfile::remove_obsolete_binary_lockfile(lockfile_path).map_err(|e| {
+            LpmError::Lockfile(format!("failed to remove obsolete binary lockfile: {e}"))
+        })?;
+        return Ok(false);
+    }
+    let _ = write_lockfile_and_measure(lockfile, lockfile_path, "write")?;
+    Ok(true)
+}
+
 pub(super) fn run_online_lockfile_write_phase(
     input: OnlineLockfileWritePhaseInput<'_>,
 ) -> Result<OnlineLockfileWritePhaseResult, LpmError> {
@@ -1024,6 +1052,18 @@ pub(super) fn run_online_lockfile_write_phase(
 
     if !input.used_lockfile {
         let lockfile = fresh_resolved_lockfile(&input)?;
+        if input.skip_write_when_unchanged
+            && !workspace_lockfile::active()
+            && !input.obsolete_binary_lockfile
+            && lpm_lockfile::Lockfile::read_shared(input.lockfile_path)
+                .ok()
+                .as_deref()
+                == Some(&lockfile)
+        {
+            result.committed_stamp = lockfile_stamp(input.lockfile_path);
+            result.committed_lockfile = Some(Arc::new(lockfile));
+            return Ok(result);
+        }
         result.record_write(write_lockfile_and_measure(
             &lockfile,
             input.lockfile_path,
@@ -1822,7 +1862,7 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
 
 pub(super) async fn run_empty_dependency_install_phase(
     input: EmptyDependencyInstallInput<'_>,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
     let EmptyDependencyInstallInput {
         project_dir,
         lpm_root,
@@ -1950,7 +1990,8 @@ pub(super) async fn run_empty_dependency_install_phase(
     {
         tracing::warn!("failed to delete stale overrides-state.json: {e}");
     }
-    materialize_empty_install_artifacts(project_dir, current_importer_snapshot)?;
+    let wrote_lockfile =
+        materialize_empty_install_artifacts(project_dir, current_importer_snapshot)?;
     // An install that left something out never records the project as up to
     // date, so the next default install links what it omitted.
     if omit_policy.is_default() {
@@ -1974,7 +2015,7 @@ pub(super) async fn run_empty_dependency_install_phase(
             resolution_mode,
         );
     }
-    Ok(())
+    Ok(wrote_lockfile)
 }
 
 pub(super) struct LockfileDriftInput<'a> {
