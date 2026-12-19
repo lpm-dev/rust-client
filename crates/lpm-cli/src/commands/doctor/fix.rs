@@ -407,10 +407,10 @@ mod tests {
         let check = Check::warn_with_fix_target(
             &doctor_catalog::PLUGIN_UPDATE_AVAILABLE,
             "wording can change freely",
-            FixTarget::PluginName("biome".into()),
+            FixTarget::PluginName("oxfmt".into()),
         );
 
-        assert_eq!(target_plugin_name(&check).unwrap(), "biome");
+        assert_eq!(target_plugin_name(&check).unwrap(), "oxfmt");
     }
 
     #[test]
@@ -458,8 +458,8 @@ mod tests {
         let checks = vec![
             Check::warn_with_fix_target(
                 &doctor_catalog::PLUGIN_UPDATE_AVAILABLE,
-                "biome update",
-                FixTarget::PluginName("biome".into()),
+                "oxfmt update",
+                FixTarget::PluginName("oxfmt".into()),
             ),
             Check::warn_with_fix_target(
                 &doctor_catalog::PLUGIN_UPDATE_AVAILABLE,
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(
             planned_actions(&checks).unwrap(),
             vec![
-                "lpm plugin update biome".to_string(),
+                "lpm plugin update oxfmt".to_string(),
                 "lpm plugin update oxlint".to_string(),
             ]
         );

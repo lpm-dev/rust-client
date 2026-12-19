@@ -1374,11 +1374,11 @@ pub static LINT_PROBE_FAILED: CheckEntry = CheckEntry {
 
 pub static FMT_CLEAN: CheckEntry = CheckEntry {
     code: "fmt_clean",
-    name: "Format (biome)",
+    name: "Format (oxfmt)",
     category: Category::CodeQuality,
     tier: Tier::Extended,
-    description: "Biome reports the project formatting is clean.",
-    when_fires: "`biome format .` exited cleanly.",
+    description: "Oxfmt reports the project formatting is clean.",
+    when_fires: "`oxfmt --list-different --no-error-on-unmatched-pattern .` exited cleanly.",
     remediation: "No action — informational pass.",
     possible_severities: &[Severity::Pass],
     auto_fix: None,
@@ -1386,11 +1386,11 @@ pub static FMT_CLEAN: CheckEntry = CheckEntry {
 
 pub static FMT_UNFORMATTED: CheckEntry = CheckEntry {
     code: "fmt_unformatted",
-    name: "Format (biome)",
+    name: "Format (oxfmt)",
     category: Category::CodeQuality,
     tier: Tier::Extended,
-    description: "Biome found files that need reformatting.",
-    when_fires: "`biome format .` exited non-zero with formatting issues.",
+    description: "Oxfmt found files that need reformatting.",
+    when_fires: "`oxfmt --list-different` exited 1 with unformatted file paths.",
     remediation: "Run `lpm fmt` to apply formatting.",
     possible_severities: &[Severity::Warn],
     auto_fix: Some(DoctorFix::FormatProject),
@@ -1398,24 +1398,24 @@ pub static FMT_UNFORMATTED: CheckEntry = CheckEntry {
 
 pub static FMT_OTHER_ISSUE: CheckEntry = CheckEntry {
     code: "fmt_other_issue",
-    name: "Format (biome)",
+    name: "Format (oxfmt)",
     category: Category::CodeQuality,
     tier: Tier::Extended,
-    description: "Biome reported a non-format issue (parse error, config error, etc.).",
-    when_fires: "Biome exited with an error not classified as plain unformatted code.",
-    remediation: "Run `lpm fmt --check` to see the raw biome output.",
+    description: "Oxfmt reported a non-format issue (parse error, config error, etc.).",
+    when_fires: "Oxfmt exited with an error not classified as plain unformatted code.",
+    remediation: "Run `lpm fmt --check` to see the raw oxfmt output.",
     possible_severities: &[Severity::Warn],
-    auto_fix: Some(DoctorFix::FormatProject),
+    auto_fix: None,
 };
 
 pub static FMT_PROBE_FAILED: CheckEntry = CheckEntry {
     code: "fmt_probe_failed",
-    name: "Format (biome)",
+    name: "Format (oxfmt)",
     category: Category::CodeQuality,
     tier: Tier::Extended,
-    description: "The trusted Biome binary could not complete the diagnostic probe.",
-    when_fires: "Biome cannot start, exceeds the deadline, or cannot be reaped.",
-    remediation: "Run `lpm fmt --check` directly; reinstall Biome if the binary cannot start.",
+    description: "The trusted Oxfmt binary could not complete the diagnostic probe.",
+    when_fires: "Oxfmt cannot start, exceeds the deadline, or cannot be reaped.",
+    remediation: "Run `lpm fmt --check` directly; reinstall Oxfmt if the binary cannot start.",
     possible_severities: &[Severity::Warn],
     auto_fix: None,
 };

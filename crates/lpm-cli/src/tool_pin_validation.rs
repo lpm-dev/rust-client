@@ -1,7 +1,7 @@
 //! Validate `lpm.json > tools` keys against the plugin-backed set.
 //!
 //! `lpm.json` accepts an arbitrary `tools` map by serde shape, but
-//! only `oxlint`, `biome`, and `rolldown` are plugin-backed and respect the pin.
+//! only `oxlint`, `oxfmt`, and `rolldown` are plugin-backed and respect the pin.
 //! A user-pinned `typescript` (or any other tool) is silently dropped
 //! today — this helper surfaces the gap once per process invocation
 //! so the warning fires once even when workspace mode runs the same
@@ -15,7 +15,7 @@ use crate::install_ui;
 use std::path::Path;
 use std::sync::OnceLock;
 
-const PLUGIN_BACKED_TOOLS: &[&str] = &["oxlint", "biome", "rolldown"];
+const PLUGIN_BACKED_TOOLS: &[&str] = &["oxlint", "oxfmt", "rolldown"];
 
 static WARNED: OnceLock<()> = OnceLock::new();
 
@@ -53,7 +53,27 @@ fn collect_unsupported(tools: &std::collections::HashMap<String, String>) -> Vec
 }
 
 fn emit_warning(unsupported: &[String]) {
-    install_ui::warn_line(format_warning(unsupported));
+    let has_biome = unsupported.iter().any(|name| name == "biome");
+    if has_biome {
+        install_ui::warn_line(format_biome_migration_warning());
+    }
+    let others: Vec<String> = unsupported
+        .iter()
+        .filter(|name| name.as_str() != "biome")
+        .cloned()
+        .collect();
+    if !others.is_empty() {
+        install_ui::warn_line(format_warning(&others));
+    }
+}
+
+fn format_biome_migration_warning() -> install_ui::TerminalLine {
+    install_ui::terminal_line!(
+        "{}: {} ignored — `lpm fmt` switched from Biome to Oxfmt; rename it to {}",
+        install_ui::cyan("lpm.json"),
+        install_ui::cyan("tools.biome"),
+        install_ui::yellow("tools.oxfmt"),
+    )
 }
 
 fn format_warning(unsupported: &[String]) -> install_ui::TerminalLine {
@@ -93,7 +113,7 @@ mod tests {
     fn collect_unsupported_filters_plugin_backed_keys() {
         let mut tools = HashMap::new();
         tools.insert("oxlint".to_string(), "1.58.0".to_string());
-        tools.insert("biome".to_string(), "2.4.10".to_string());
+        tools.insert("oxfmt".to_string(), "0.83.0".to_string());
         tools.insert("rolldown".to_string(), "1.0.2".to_string());
         tools.insert("typescript".to_string(), "5.4.0".to_string());
         tools.insert("eslint".to_string(), "9.0.0".to_string());
@@ -106,7 +126,7 @@ mod tests {
     fn collect_unsupported_returns_empty_for_only_plugin_backed_keys() {
         let mut tools = HashMap::new();
         tools.insert("oxlint".to_string(), "1.58.0".to_string());
-        tools.insert("biome".to_string(), "2.4.10".to_string());
+        tools.insert("oxfmt".to_string(), "0.83.0".to_string());
         tools.insert("rolldown".to_string(), "1.0.2".to_string());
 
         assert!(collect_unsupported(&tools).is_empty());
@@ -138,7 +158,14 @@ mod tests {
 
         assert_eq!(
             warning,
-            "lpm.json: tools.typescript, tools.eslint ignored — only oxlint, biome, and rolldown are plugin-backed today"
+            "lpm.json: tools.typescript, tools.eslint ignored — only oxlint, oxfmt, and rolldown are plugin-backed today"
         );
+    }
+
+    #[test]
+    fn biome_tool_pin_warning_names_oxfmt_replacement() {
+        let warning = console::strip_ansi_codes(&format_biome_migration_warning()).into_owned();
+        assert!(warning.contains("tools.biome"));
+        assert!(warning.contains("tools.oxfmt"));
     }
 }

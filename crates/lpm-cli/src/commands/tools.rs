@@ -162,7 +162,7 @@ pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Res
     finish_tool_outcome("lint", outcome, json_output)
 }
 
-/// Synchronous fast path for single-package `lpm fmt` when Biome is already
+/// Synchronous fast path for single-package `lpm fmt` when Oxfmt is already
 /// cached locally. Returns `Ok(None)` when async download is needed.
 pub fn try_fmt_sync(
     project_dir: &Path,
@@ -170,32 +170,36 @@ pub fn try_fmt_sync(
     check: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
-    let watch = validate_fmt_args(args, check, json_output)?;
+    let effective_check = check || oxfmt_args_specify_check_mode(args);
+    validate_fmt_args(args, effective_check)?;
+    if !json_output {
+        warn_legacy_biome_or_js_oxfmt_config(project_dir);
+    }
     let start = std::time::Instant::now();
-    let version = effective_tool_version(project_dir, "biome")?;
-    let Some(bin) = lpm_plugin::try_cached_plugin_sync("biome", version.as_deref())? else {
+    let version = effective_tool_version(project_dir, "oxfmt")?;
+    let Some(bin) = lpm_plugin::try_cached_plugin_sync("oxfmt", version.as_deref())? else {
         return Ok(None);
     };
 
     if !json_output {
         let version_label = tools_ui::plugin_version_label(&bin, version.as_deref());
-        tools_ui::using_tool("Biome", &version_label);
+        tools_ui::using_tool("Oxfmt", &version_label);
     }
 
-    let biome_args = build_biome_args(args, check);
+    let oxfmt_args = build_oxfmt_args(args, check);
     let signals = lpm_runner::execution::ExecutionSignals::new()?;
     let stdio = if json_output {
         StdioMode::Capture
     } else {
         StdioMode::Inherit
     };
-    let outcome = run_tool_binary_sync(&bin, &biome_args, project_dir, stdio, &signals);
+    let outcome = run_tool_binary_sync(&bin, &oxfmt_args, project_dir, stdio, &signals);
     if json_output {
         finish_single_tool(project_dir, outcome, start.elapsed(), &signals)?;
         return Ok(Some(()));
     }
     if outcome.success() {
-        if check || watch {
+        if effective_check {
             tools_ui::done_fmt_check(start.elapsed());
         } else {
             tools_ui::done_fmt_write_elapsed(start.elapsed());
@@ -205,28 +209,32 @@ pub fn try_fmt_sync(
     Ok(Some(()))
 }
 
-/// Run `lpm fmt` — delegates to biome via plugin system.
+/// Run `lpm fmt` — delegates to Oxfmt via the plugin system.
 ///
-/// `lpm fmt`         → `biome format . --write` (format and write)
-/// `lpm fmt --check` → `biome format .`         (check only, exit 1 if unformatted)
-/// `lpm fmt src/`    → `biome format src/ --write` (format specific dir)
+/// `lpm fmt`         → `oxfmt .`         (format and write in place)
+/// `lpm fmt --check` → `oxfmt --check .` (check only, exit 1 if unformatted)
+/// `lpm fmt src/`    → `oxfmt src/`      (format specific dir)
 pub async fn fmt(
     project_dir: &Path,
     args: &[String],
     check: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let watch = validate_fmt_args(args, check, json_output)?;
+    let effective_check = check || oxfmt_args_specify_check_mode(args);
+    validate_fmt_args(args, effective_check)?;
+    if !json_output {
+        warn_legacy_biome_or_js_oxfmt_config(project_dir);
+    }
     let start = std::time::Instant::now();
-    let version = effective_tool_version(project_dir, "biome")?;
-    let bin = lpm_plugin::ensure_plugin("biome", version.as_deref(), json_output).await?;
+    let version = effective_tool_version(project_dir, "oxfmt")?;
+    let bin = lpm_plugin::ensure_plugin("oxfmt", version.as_deref(), json_output).await?;
 
     if !json_output {
         let version_label = tools_ui::plugin_version_label(&bin, version.as_deref());
-        tools_ui::using_tool("Biome", &version_label);
+        tools_ui::using_tool("Oxfmt", &version_label);
     }
 
-    let biome_args = build_biome_args(args, check);
+    let oxfmt_args = build_oxfmt_args(args, check);
     let signals = Arc::new(lpm_runner::execution::ExecutionSignals::new()?);
     let stdio = if json_output {
         StdioMode::Capture
@@ -234,12 +242,12 @@ pub async fn fmt(
         StdioMode::Inherit
     };
     let outcome =
-        run_tool_binary(&bin, &biome_args, project_dir, stdio, Arc::clone(&signals)).await?;
+        run_tool_binary(&bin, &oxfmt_args, project_dir, stdio, Arc::clone(&signals)).await?;
     if json_output {
         return finish_single_tool(project_dir, outcome, start.elapsed(), &signals);
     }
     if outcome.success() {
-        if check || watch {
+        if effective_check {
             tools_ui::done_fmt_check(start.elapsed());
         } else {
             tools_ui::done_fmt_write_elapsed(start.elapsed());
@@ -251,10 +259,9 @@ pub async fn fmt(
 /// Apply project formatting for doctor without writing a nested command
 /// response or forwarding the formatter's stdout into doctor's JSON.
 pub(crate) async fn fmt_for_doctor(project_dir: &Path) -> Result<(), LpmError> {
-    let version = effective_tool_version(project_dir, "biome")?;
-    let bin = lpm_plugin::ensure_plugin("biome", version.as_deref(), true).await?;
-    let biome_args = build_biome_args(&[], false);
-    let args: Vec<&str> = biome_args.iter().map(String::as_str).collect();
+    let version = effective_tool_version(project_dir, "oxfmt")?;
+    let bin = lpm_plugin::ensure_plugin("oxfmt", version.as_deref(), true).await?;
+    let args = ["--no-error-on-unmatched-pattern", "."];
     let (_, _, code) =
         super::doctor::tooling::run_tool_with_timeout(&bin, &args, project_dir, None)
             .map_err(LpmError::Plugin)?;
@@ -265,62 +272,144 @@ pub(crate) async fn fmt_for_doctor(project_dir: &Path) -> Result<(), LpmError> {
     }
 }
 
-/// Build the biome args vector — extracted so the workspace path can call it
-/// per-member without duplicating the `--write` / default-`.` logic.
-fn build_biome_args(args: &[String], check: bool) -> Vec<String> {
-    let mut biome_args = vec!["format".to_string()];
-    if args.is_empty() {
-        biome_args.push(".".into());
-    } else {
-        biome_args.extend_from_slice(args);
-    }
-    let watch = args
-        .iter()
+fn oxfmt_args_specify_check_mode(args: &[String]) -> bool {
+    args.iter()
         .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| arg == "--watch");
-    if !check && !watch {
-        let position = biome_args
-            .iter()
-            .position(|arg| arg == "--")
-            .unwrap_or(biome_args.len());
-        biome_args.insert(position, "--write".into());
-    }
-    biome_args
+        .any(|arg| matches!(arg.as_str(), "--check" | "--list-different"))
 }
 
-fn validate_fmt_args(args: &[String], check: bool, json_output: bool) -> Result<bool, LpmError> {
-    let mut watch = false;
-    let mut write = false;
-    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
-        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-        match option {
-            "--watch" => {
-                if arg != "--watch" {
-                    return Err(LpmError::Usage {
-                        kind: UsageKind::TooManyValues,
-                        message: "Biome's --watch flag does not accept a value".into(),
-                    });
-                }
-                watch = true;
-            }
-            "--write" | "--fix" => write = true,
-            _ => {}
+fn oxfmt_args_specify_option(args: &[String], long_name: &str, short_name: Option<&str>) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            let opt = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            opt == long_name || short_name.is_some_and(|s| opt == s)
+        })
+}
+
+fn oxfmt_args_have_positional_paths(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    let mut after_sep = false;
+    while let Some(arg) = iter.next() {
+        if after_sep {
+            return true;
+        }
+        if arg == "--" {
+            after_sep = true;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "-c" | "--config" | "--ignore-path" | "--threads"
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if !arg.starts_with('-') {
+            return true;
         }
     }
-    if write && (check || watch) {
-        return Err(LpmError::Usage {
-            kind: UsageKind::ArgumentConflict,
-            message: "--check and --watch cannot be combined with Biome's --write or --fix options"
-                .into(),
-        });
+    false
+}
+
+fn warn_legacy_biome_or_js_oxfmt_config(project_dir: &Path) {
+    let has_biome =
+        project_dir.join("biome.json").is_file() || project_dir.join("biome.jsonc").is_file();
+    let has_oxfmt_or_prettier = [
+        ".oxfmtrc.json",
+        ".oxfmtrc.jsonc",
+        ".prettierrc",
+        ".prettierrc.json",
+        ".prettierrc.json5",
+        ".prettierrc.yaml",
+        ".prettierrc.yml",
+        "prettier.config.json",
+    ]
+    .iter()
+    .any(|name| project_dir.join(name).is_file());
+    if has_biome && !has_oxfmt_or_prettier {
+        install_ui::warn_line(install_ui::terminal_line!(
+            "{}: `lpm fmt` now uses Oxfmt instead of Biome; migrate to {}",
+            install_ui::cyan("biome.json"),
+            install_ui::yellow(".oxfmtrc.json"),
+        ));
     }
-    if watch && json_output {
-        return Err(LpmError::Usage {
-            kind: UsageKind::ArgumentConflict,
-            message: "--watch cannot be combined with --json for lpm fmt".into(),
-        });
+}
+
+/// Build the Oxfmt args vector — extracted so the workspace path can call it
+/// per-member without duplicating the `--check` / default-`.` logic.
+fn build_oxfmt_args(args: &[String], check: bool) -> Vec<String> {
+    let mut oxfmt_args = if args.is_empty() {
+        vec![".".to_string()]
+    } else {
+        args.to_vec()
+    };
+    if check && !oxfmt_args_specify_check_mode(args) {
+        oxfmt_args.insert(0, "--check".into());
     }
-    Ok(watch)
+    oxfmt_args
+}
+
+fn build_oxfmt_workspace_invocation<'a>(
+    workspace_root: &'a Path,
+    member_dir: &'a Path,
+    args: &[String],
+    check: bool,
+    thread_budget: Option<usize>,
+) -> (&'a Path, Vec<String>) {
+    let use_root_ignore = workspace_root.join(".prettierignore").is_file()
+        && !oxfmt_args_have_positional_paths(args)
+        && !oxfmt_args_specify_option(args, "--ignore-path", None)
+        && !oxfmt_args_specify_option(args, "--no-ignore", None);
+
+    let (cwd, mut oxfmt_args) = if use_root_ignore {
+        if let Ok(rel_member) = member_dir.strip_prefix(workspace_root) {
+            if !rel_member.as_os_str().is_empty() {
+                let mut built = Vec::with_capacity(args.len() + 5);
+                if check && !oxfmt_args_specify_check_mode(args) {
+                    built.push("--check".into());
+                }
+                built.push("--ignore-path=.prettierignore".into());
+                if member_dir.join(".prettierignore").is_file() {
+                    let member_ignore = rel_member.join(".prettierignore");
+                    built.push(format!("--ignore-path={}", member_ignore.display()));
+                }
+                built.extend(args.iter().cloned());
+                built.push(rel_member.to_string_lossy().into_owned());
+                (workspace_root, built)
+            } else {
+                (member_dir, build_oxfmt_args(args, check))
+            }
+        } else {
+            (member_dir, build_oxfmt_args(args, check))
+        }
+    } else {
+        (member_dir, build_oxfmt_args(args, check))
+    };
+
+    if let Some(threads) = thread_budget
+        && !oxfmt_args_specify_option(args, "--threads", None)
+    {
+        oxfmt_args.insert(0, format!("--threads={threads}"));
+    }
+
+    (cwd, oxfmt_args)
+}
+
+fn validate_fmt_args(args: &[String], check: bool) -> Result<(), LpmError> {
+    if !check {
+        return Ok(());
+    }
+    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
+        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if option == "--write" {
+            return Err(LpmError::Usage {
+                kind: UsageKind::ArgumentConflict,
+                message: "--check cannot be combined with Oxfmt's --write option".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub use super::check::check;
@@ -1149,7 +1238,9 @@ async fn member_tool_workspace(
     workspace_concurrency: WorkspaceConcurrency,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let fmt_watch = tool == MemberTool::Fmt && validate_fmt_args(args, check, json_output)?;
+    if tool == MemberTool::Fmt {
+        validate_fmt_args(args, check || oxfmt_args_specify_check_mode(args))?;
+    }
     let workspace = lpm_workspace::discover_workspace(project_dir)
         .map_err(|e| LpmError::Workspace(e.to_string()))?
         .ok_or_else(|| {
@@ -1171,13 +1262,6 @@ async fn member_tool_workspace(
         affected_base.is_some(),
         affected_base.unwrap_or("main"),
     )?;
-
-    if fmt_watch && target_set.len() != 1 {
-        return Err(LpmError::Workspace(format!(
-            "fmt watch mode requires exactly one selected workspace member (selected {})",
-            target_set.len()
-        )));
-    }
 
     if target_set.is_empty() {
         // `--affected` with no filter is the common "nothing changed since the
@@ -1250,7 +1334,7 @@ async fn member_tool_workspace(
                 &ws_graph,
                 &workspace.root,
                 &target_set,
-                "biome",
+                "oxfmt",
                 json_output,
             )
             .await,
@@ -1361,6 +1445,7 @@ async fn member_tool_workspace(
     let start = std::time::Instant::now();
     let shared_args: Arc<[String]> = args.to_vec().into();
     let member_results = run_selected_members(
+        &workspace.root,
         &ws_graph,
         &target_set,
         tool,
@@ -1475,6 +1560,7 @@ struct RunnerTask {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_selected_members(
+    workspace_root: &Path,
     ws_graph: &lpm_task::graph::WorkspaceGraph,
     target_set: &HashSet<usize>,
     tool: MemberTool,
@@ -1489,6 +1575,17 @@ async fn run_selected_members(
     let (mut unmet, mut ready) = selected_schedule_state(ws_graph, target_set)?;
     let mut in_flight = FuturesUnordered::new();
     let mut indexed_results = Vec::with_capacity(target_set.len());
+    let fmt_thread_budget = if tool == MemberTool::Fmt && target_set.len() > 1 {
+        let active = workspace_concurrency.min(target_set.len()).max(1);
+        if active > 1 {
+            let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+            Some((cpus / active).max(1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     loop {
         while in_flight.len() < workspace_concurrency {
@@ -1497,10 +1594,12 @@ async fn run_selected_members(
             };
             in_flight.push(run_indexed_member(
                 index,
+                workspace_root,
                 ws_graph,
                 tool,
                 Arc::clone(&args),
                 check,
+                fmt_thread_budget,
                 stdio,
                 prepared_plugins,
                 runner_tasks.and_then(|tasks| tasks.get(index)).cloned(),
@@ -1533,10 +1632,12 @@ async fn run_selected_members(
 #[allow(clippy::too_many_arguments)]
 async fn run_indexed_member(
     index: usize,
+    workspace_root: &Path,
     ws_graph: &lpm_task::graph::WorkspaceGraph,
     tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
+    fmt_thread_budget: Option<usize>,
     stdio: StdioMode,
     prepared_plugins: &Option<Vec<Option<PreparedPlugin>>>,
     runner_task: Option<RunnerTask>,
@@ -1544,11 +1645,13 @@ async fn run_indexed_member(
 ) -> (usize, MemberResult) {
     let member = &ws_graph.members[index];
     let result = run_one_member(
+        workspace_root,
         &member.path,
         &member.name,
         tool,
         args,
         check,
+        fmt_thread_budget,
         stdio,
         prepared_plugins
             .as_ref()
@@ -1565,11 +1668,13 @@ async fn run_indexed_member(
 /// Execute one member's tool invocation and convert into a `MemberResult`.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_member(
+    workspace_root: &Path,
     member_dir: &Path,
     member_name: &str,
     tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
+    fmt_thread_budget: Option<usize>,
     stdio: StdioMode,
     prepared_plugin: Option<PreparedPlugin>,
     runner_task: Option<RunnerTask>,
@@ -1591,12 +1696,18 @@ async fn run_one_member(
                 .unwrap_or_else(|| Err(LpmError::Internal("tool was not prepared".into()).into()))
             {
                 Ok(bin) => {
-                    let tool_args = if tool == MemberTool::Fmt {
-                        build_biome_args(&args, check)
+                    let (tool_cwd, tool_args) = if tool == MemberTool::Fmt {
+                        build_oxfmt_workspace_invocation(
+                            workspace_root,
+                            member_dir,
+                            &args,
+                            check,
+                            fmt_thread_budget,
+                        )
                     } else {
-                        args.to_vec()
+                        (member_dir, args.to_vec())
                     };
-                    run_tool_binary(&bin, &tool_args, member_dir, stdio, signals).await
+                    run_tool_binary(&bin, &tool_args, tool_cwd, stdio, signals).await
                 }
                 Err(failure) => Ok(failure.outcome()),
             }
@@ -1985,24 +2096,31 @@ mod tests {
         assert!(outcome.captured.stdout.contains("hello"));
     }
 
-    // --- biome args ---
-
     #[test]
-    fn fmt_default_adds_write() {
-        assert_eq!(build_biome_args(&[], false), vec!["format", ".", "--write"]);
+    fn fmt_default_targets_current_directory() {
+        assert_eq!(build_oxfmt_args(&[], false), vec!["."]);
     }
 
     #[test]
-    fn fmt_check_omits_write() {
-        assert_eq!(build_biome_args(&[], true), vec!["format", "."]);
+    fn fmt_check_prepends_check_flag() {
+        assert_eq!(build_oxfmt_args(&[], true), vec!["--check", "."]);
     }
 
     #[test]
-    fn fmt_with_path_arg() {
+    fn fmt_check_respects_existing_check_or_list_different() {
         assert_eq!(
-            build_biome_args(&["src/".to_string()], false),
-            vec!["format", "src/", "--write"]
+            build_oxfmt_args(&["--list-different".to_string(), "src/".to_string()], true),
+            vec!["--list-different", "src/"]
         );
+        assert_eq!(
+            build_oxfmt_args(&["--".to_string(), "--check".to_string()], true),
+            vec!["--check", "--", "--check"]
+        );
+    }
+
+    #[test]
+    fn fmt_with_path_arg_passes_verbatim() {
+        assert_eq!(build_oxfmt_args(&["src/".to_string()], false), vec!["src/"]);
     }
 
     // --- read_tool_version ---
@@ -2012,7 +2130,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("lpm.json"),
-            r#"{"tools":{"oxlint":"1.55.0","biome":"2.4.5"}}"#,
+            r#"{"tools":{"oxlint":"1.55.0","oxfmt":"0.83.0"}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -2020,8 +2138,8 @@ mod tests {
             Some("1.55.0".into())
         );
         assert_eq!(
-            read_tool_version(dir.path(), "biome").unwrap(),
-            Some("2.4.5".into())
+            read_tool_version(dir.path(), "oxfmt").unwrap(),
+            Some("0.83.0".into())
         );
     }
 
@@ -2033,7 +2151,7 @@ mod tests {
             r#"{"tools":{"oxlint":"1.55.0"}}"#,
         )
         .unwrap();
-        assert_eq!(read_tool_version(dir.path(), "biome").unwrap(), None);
+        assert_eq!(read_tool_version(dir.path(), "oxfmt").unwrap(), None);
     }
 
     #[test]
@@ -2553,5 +2671,56 @@ mod tests {
             crate::Commands::Lint(args) => assert_eq!(args.base, "main"),
             _ => panic!("expected Lint command"),
         }
+    }
+
+    #[test]
+    fn oxfmt_forwarded_check_flags_enable_check_validation_and_suppress_duplicate_flag() {
+        let forwarded_check = vec!["--check".to_string(), "src/".to_string()];
+        assert!(oxfmt_args_specify_check_mode(&forwarded_check));
+        assert_eq!(build_oxfmt_args(&forwarded_check, true), forwarded_check);
+
+        let list_diff = vec!["--list-different".to_string()];
+        assert!(oxfmt_args_specify_check_mode(&list_diff));
+        assert_eq!(build_oxfmt_args(&list_diff, true), list_diff);
+
+        let after_sep = vec!["--".to_string(), "--check".to_string()];
+        assert!(!oxfmt_args_specify_check_mode(&after_sep));
+
+        let conflicting = vec!["--check".to_string(), "--write".to_string()];
+        let err = validate_fmt_args(&conflicting, oxfmt_args_specify_check_mode(&conflicting))
+            .unwrap_err();
+        assert!(err.to_string().contains("--write"));
+    }
+
+    #[test]
+    fn oxfmt_workspace_invocation_uses_root_prettierignore_and_thread_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member = root.join("packages").join("app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(root.join(".prettierignore"), "packages/app/gen/\n").unwrap();
+        std::fs::write(member.join(".prettierignore"), "local/\n").unwrap();
+
+        let (cwd, args) = build_oxfmt_workspace_invocation(root, &member, &[], true, Some(2));
+        assert_eq!(cwd, root);
+        assert_eq!(args[0], "--threads=2");
+        assert!(args.contains(&"--check".to_string()));
+        assert!(args.contains(&"--ignore-path=.prettierignore".to_string()));
+        let rel_member = PathBuf::from("packages").join("app");
+        let member_ignore = format!(
+            "--ignore-path={}",
+            rel_member.join(".prettierignore").display()
+        );
+        assert!(args.contains(&member_ignore));
+        assert_eq!(
+            args.last().unwrap(),
+            &rel_member.to_string_lossy().into_owned()
+        );
+
+        let explicit_threads = vec!["--threads=1".to_string()];
+        let (_, args_user_threads) =
+            build_oxfmt_workspace_invocation(root, &member, &explicit_threads, false, Some(4));
+        assert!(!args_user_threads.contains(&"--threads=4".to_string()));
+        assert!(args_user_threads.contains(&"--threads=1".to_string()));
     }
 }

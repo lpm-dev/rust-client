@@ -3,7 +3,7 @@
 //! These tests primarily exercise the orchestrator's selection, JSON
 //! envelope, and failure-mode contracts without requiring real tool
 //! downloads. Happy-path coverage uses seeded local stand-ins: a cached
-//! fake Biome binary for `fmt`, a fake root `tsc` for `check`, and one
+//! fake Oxfmt binary for `fmt`, a fake root `tsc` for `check`, and one
 //! optional real-network `lint` path gated behind `LPM_E2E_NETWORK=1`.
 
 #[allow(unused_imports)]
@@ -751,8 +751,8 @@ fn lint_all_happy_path_e2e_network_gated() {
 #[test]
 fn fmt_all_happy_path_with_seeded_plugin_cache() {
     let project = TempProject::from_fixture("workspace-monorepo");
-    seed_workspace_tool_pin(&project, "biome", "1.0.0");
-    seed_fake_plugin(&project, "biome", "1.0.0", ".fmt-ok");
+    seed_workspace_tool_pin(&project, "oxfmt", "1.0.0");
+    seed_fake_plugin(&project, "oxfmt", "1.0.0", ".fmt-ok");
 
     let output = lpm(&project)
         .args(["--json", "fmt", "--all", "--check"])
@@ -922,8 +922,8 @@ fn lint_malformed_lpm_json_stops_before_running_an_unpinned_tool() {
 #[test]
 fn fmt_write_single_package_reports_slim_completion_with_elapsed_time() {
     let project = TempProject::empty(r#"{"name":"slim-fmt","version":"1.0.0"}"#);
-    project.write_file("lpm.json", r#"{"tools":{"biome":"1.0.0"}}"#);
-    seed_fake_plugin(&project, "biome", "1.0.0", ".fmt-ok");
+    project.write_file("lpm.json", r#"{"tools":{"oxfmt":"1.0.0"}}"#);
+    seed_fake_plugin(&project, "oxfmt", "1.0.0", ".fmt-ok");
 
     let output = lpm(&project)
         .args(["fmt"])
@@ -943,7 +943,7 @@ fn fmt_write_single_package_reports_slim_completion_with_elapsed_time() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("› Using Biome 1.0.0"),
+        stderr.contains("› Using Oxfmt 1.0.0"),
         "fmt must announce the selected tool, got:\n{stderr}"
     );
     assert!(
@@ -960,8 +960,8 @@ fn fmt_write_single_package_reports_slim_completion_with_elapsed_time() {
 #[test]
 fn fmt_check_single_package_reports_slim_completion_with_elapsed_time() {
     let project = TempProject::empty(r#"{"name":"slim-fmt-check","version":"1.0.0"}"#);
-    project.write_file("lpm.json", r#"{"tools":{"biome":"1.0.0"}}"#);
-    seed_fake_plugin(&project, "biome", "1.0.0", ".fmt-check-ok");
+    project.write_file("lpm.json", r#"{"tools":{"oxfmt":"1.0.0"}}"#);
+    seed_fake_plugin(&project, "oxfmt", "1.0.0", ".fmt-check-ok");
 
     let output = lpm(&project)
         .args(["fmt", "--check"])
@@ -2116,13 +2116,13 @@ fn test_with_jest_watch_all_under_json_is_refused_as_a_plugin_error() {
 }
 
 #[test]
-fn fmt_watch_with_write_is_a_usage_conflict_before_any_tool_download() {
-    let project = TempProject::empty(r#"{"name":"fmt-watch-write","version":"1.0.0"}"#);
+fn fmt_check_with_write_is_a_usage_conflict_before_any_tool_download() {
+    let project = TempProject::empty(r#"{"name":"fmt-check-write","version":"1.0.0"}"#);
 
     let output = lpm(&project)
-        .args(["--json", "fmt", "--", "--watch", "--write"])
+        .args(["--json", "fmt", "--check", "--", "--write"])
         .output()
-        .expect("failed to run lpm --json fmt -- --watch --write");
+        .expect("failed to run lpm --json fmt --check -- --write");
 
     assert_eq!(output.status.code(), Some(2));
     let envelope: serde_json::Value =
@@ -2498,7 +2498,7 @@ fn test_no_double_dash_claims_all_as_workspace_flag() {
 // ─── fmt: workspace dispatch + JSON envelope ────────────────────────
 //
 // These tests cover the orchestrator's selection / failure-mode contract
-// without requiring biome to be installed. The empty-match path never
+// without requiring oxfmt to be installed. The empty-match path never
 // invokes the underlying formatter, and the `PATH=""` path forces a
 // spawn failure to exercise the failure-envelope shape.
 
@@ -3448,7 +3448,7 @@ fn lint_workspace_reports_bad_member_config_without_skipping_healthy_members() {
 #[cfg(unix)]
 #[test]
 fn native_tools_keep_project_pins_when_run_from_nested_directories() {
-    for (command, plugin) in [("lint", "oxlint"), ("fmt", "biome")] {
+    for (command, plugin) in [("lint", "oxlint"), ("fmt", "oxfmt")] {
         for workspace in [false, true] {
             let project = TempProject::empty(if workspace {
                 r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#
@@ -3495,15 +3495,15 @@ fn native_tools_keep_project_pins_when_run_from_nested_directories() {
 
 #[cfg(unix)]
 #[test]
-fn fmt_check_rejects_write_flags_before_running_biome() {
-    for flag in ["--write", "--fix", "--write=true", "--fix=true"] {
+fn fmt_check_rejects_write_flags_before_running_oxfmt() {
+    for flag in ["--write", "--write=true"] {
         for workspace in [false, true] {
             let project = TempProject::from_fixture("workspace-monorepo");
-            seed_workspace_tool_pin(&project, "biome", "1.0.0");
-            project.write_file("lpm.json", r#"{"tools":{"biome":"1.0.0"}}"#);
+            seed_workspace_tool_pin(&project, "oxfmt", "1.0.0");
+            project.write_file("lpm.json", r#"{"tools":{"oxfmt":"1.0.0"}}"#);
             seed_fake_plugin_script(
                 &project,
-                "biome",
+                "oxfmt",
                 "1.0.0",
                 "#!/bin/sh\necho changed > changed\n",
             );
@@ -3527,76 +3527,12 @@ fn fmt_check_rejects_write_flags_before_running_biome() {
 
 #[cfg(unix)]
 #[test]
-fn fmt_watch_omits_implicit_write() {
-    let project = TempProject::from_fixture("workspace-monorepo");
-    seed_workspace_tool_pin(&project, "biome", "1.0.0");
-    project.write_file("lpm.json", r#"{"tools":{"biome":"1.0.0"}}"#);
-    seed_fake_plugin_script(
-        &project,
-        "biome",
-        "1.0.0",
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\n",
-    );
-    let output = lpm(&project)
-        .args(["fmt", "--", "--watch"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert_eq!(project.read_file("args"), "format\n--watch\n");
-}
-
-#[cfg(unix)]
-#[test]
-fn fmt_watch_rejects_multiple_members_empty_selections_and_json() {
-    let project = TempProject::from_fixture("workspace-monorepo");
-    seed_workspace_tool_pin(&project, "biome", "1.0.0");
-    project.write_file("lpm.json", r#"{"tools":{"biome":"1.0.0"}}"#);
-    seed_fake_plugin_script(&project, "biome", "1.0.0", "#!/bin/sh\nexit 0\n");
-    for args in [
-        vec!["fmt", "--all", "--", "--watch"],
-        vec!["fmt", "--filter", "missing", "--", "--watch"],
-        vec!["fmt", "--json", "--", "--watch"],
-    ] {
-        let output = lpm(&project).args(args).output().unwrap();
-        assert!(
-            !output.status.success(),
-            "watch admission allowed invalid run"
-        );
-    }
-    let output = lpm(&project)
-        .args(["fmt", "--filter", "@test/utils", "--", "--watch"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-}
-
-#[cfg(unix)]
-#[test]
-fn fmt_watch_rejects_write_flags_and_assigned_values_before_running() {
-    let project = TempProject::empty(r#"{"name":"watch"}"#);
-    project.write_file("lpm.json", r#"{"tools":{"biome":"1.0.0"}}"#);
-    seed_fake_plugin_script(&project, "biome", "1.0.0", "#!/bin/sh\nexit 0\n");
-    for args in [
-        vec!["fmt", "--", "--watch", "--write"],
-        vec!["fmt", "--", "--watch", "--fix"],
-        vec!["fmt", "--", "--watch=false"],
-    ] {
-        let output = lpm(&project).args(args).output().unwrap();
-        assert!(
-            !output.status.success(),
-            "invalid Biome flags reached the formatter"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
 fn fmt_json_captures_one_envelope_and_preserves_the_child_exit_code() {
     let project = TempProject::empty(r#"{"name":"fmt-json","version":"1.0.0"}"#);
-    project.write_file("lpm.json", r#"{"tools":{"biome":"1.0.0"}}"#);
+    project.write_file("lpm.json", r#"{"tools":{"oxfmt":"1.0.0"}}"#);
     seed_fake_plugin_script(
         &project,
-        "biome",
+        "oxfmt",
         "1.0.0",
         "#!/bin/sh\necho fmt-diagnostic\necho fmt-error >&2\nexit 7\n",
     );
@@ -3614,12 +3550,12 @@ fn fmt_json_captures_one_envelope_and_preserves_the_child_exit_code() {
 
 #[cfg(unix)]
 #[test]
-fn fmt_places_implicit_write_before_forwarded_option_separator() {
+fn fmt_places_check_flag_before_forwarded_option_separator() {
     let project = TempProject::empty(r#"{"name":"separator"}"#);
-    project.write_file("lpm.json", r#"{"tools":{"biome":"1.0.0"}}"#);
+    project.write_file("lpm.json", r#"{"tools":{"oxfmt":"1.0.0"}}"#);
     seed_fake_plugin_script(
         &project,
-        "biome",
+        "oxfmt",
         "1.0.0",
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\n",
     );
@@ -3628,47 +3564,13 @@ fn fmt_places_implicit_write_before_forwarded_option_separator() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(
-        project.read_file("args"),
-        "format\n--write\n--\nsample.js\n"
-    );
+    assert_eq!(project.read_file("args"), "--\nsample.js\n");
     let output = lpm(&project)
-        .args(["fmt", "--check", "--", "--", "--write", "--watch"])
+        .args(["fmt", "--check", "--", "--", "--write"])
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(project.read_file("args"), "format\n--\n--write\n--watch\n");
-}
-
-#[cfg(unix)]
-#[test]
-fn fmt_workspace_watch_validates_root_config_before_using_member_pin() {
-    let project = TempProject::from_fixture("workspace-monorepo");
-    seed_workspace_tool_pin(&project, "biome", "1.0.0");
-    project.write_file("lpm.json", "{ invalid");
-    seed_fake_plugin_script(&project, "biome", "1.0.0", "#!/bin/sh\necho ran > ran\n");
-    let output = lpm(&project)
-        .args(["fmt", "--filter", "@test/utils", "--", "--watch"])
-        .output()
-        .unwrap();
-    assert!(
-        !output.status.success(),
-        "watch skipped malformed root configuration"
-    );
-    assert!(!project.file_exists("packages/utils/ran"));
-}
-
-#[cfg(unix)]
-#[test]
-fn fmt_workspace_watch_keeps_the_workspace_failure_exit_code() {
-    let project = TempProject::from_fixture("workspace-monorepo");
-    seed_workspace_tool_pin(&project, "biome", "1.0.0");
-    seed_fake_plugin_script(&project, "biome", "1.0.0", "#!/bin/sh\nexit 7\n");
-    let output = lpm(&project)
-        .args(["fmt", "--filter", "@test/utils", "--", "--watch"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(project.read_file("args"), "--check\n--\n--write\n");
 }
 
 #[test]

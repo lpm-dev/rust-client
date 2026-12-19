@@ -357,44 +357,60 @@ fn run_lint_check_with_binary(bin: &Path, project_dir: &Path) -> Check {
     }
 }
 
-/// Run biome format in check mode silently (30s timeout).
+/// Run oxfmt in check mode silently (30s timeout).
 pub(super) fn run_fmt_check(
     project_dir: &Path,
     plugins: &[InstalledDoctorPlugin],
 ) -> Option<Check> {
     let plugin = plugins
         .iter()
-        .find(|plugin| plugin.definition.name == "biome")?;
+        .find(|plugin| plugin.definition.name == "oxfmt")?;
     Some(run_fmt_check_with_binary(&plugin.binary, project_dir))
 }
 
 fn run_fmt_check_with_binary(bin: &Path, project_dir: &Path) -> Check {
-    let output = match run_tool_output_with_timeout(bin, &["format", "."], project_dir, None) {
+    let output = match run_tool_output_with_timeout(
+        bin,
+        &["--list-different", "--no-error-on-unmatched-pattern", "."],
+        project_dir,
+        None,
+    ) {
         Ok(output) => output,
         Err(error) => return Check::warn(&doctor_catalog::FMT_PROBE_FAILED, &error),
     };
-    let code = output.status.code().unwrap_or(1);
 
-    if code == 0 {
-        return Check::pass(&doctor_catalog::FMT_CLEAN, "all files formatted");
-    }
-
-    // Try to count unformatted files, fall back to exit code
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let count = stderr
-        .lines()
-        .filter(|l| l.contains("Formatter would have printed"))
-        .count();
-    if count > 0 {
-        Check::warn(
-            &doctor_catalog::FMT_UNFORMATTED,
-            &format!("{count} file(s) need formatting — run: lpm fmt"),
-        )
-    } else {
-        Check::warn(
+    match output.status.code() {
+        Some(0) => Check::pass(&doctor_catalog::FMT_CLEAN, "all files formatted"),
+        Some(1) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let count = stdout
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            if count > 0 {
+                let count_label = if output.stdout.len() >= TOOL_OUTPUT_TAIL_CAP_BYTES {
+                    format!("at least {count}")
+                } else {
+                    count.to_string()
+                };
+                return Check::warn(
+                    &doctor_catalog::FMT_UNFORMATTED,
+                    &format!("{count_label} file(s) need formatting — run: lpm fmt"),
+                );
+            }
+            Check::warn(
+                &doctor_catalog::FMT_OTHER_ISSUE,
+                "formatting issues found (exit 1) — run: lpm fmt --check",
+            )
+        }
+        Some(code) => Check::warn(
             &doctor_catalog::FMT_OTHER_ISSUE,
-            &format!("formatting issues found (exit {code}) — run: lpm fmt"),
-        )
+            &format!("formatting issues found (exit {code}) — run: lpm fmt --check"),
+        ),
+        None => Check::warn(
+            &doctor_catalog::FMT_OTHER_ISSUE,
+            "formatting check terminated by signal — run: lpm fmt --check",
+        ),
     }
 }
 
@@ -526,14 +542,9 @@ pub(super) async fn check_plugins(plugins: &[InstalledDoctorPlugin]) -> Vec<Chec
                 .collect();
         }
     };
-    let futures: Vec<_> = plugins
-        .iter()
-        .map(|plugin| {
-            lpm_plugin::versions::peek_latest_from_github_with_client(plugin.definition, &client)
-        })
-        .collect();
-
-    let latest_versions = futures::future::join_all(futures).await;
+    let defs: Vec<_> = plugins.iter().map(|plugin| plugin.definition).collect();
+    let latest_versions =
+        lpm_plugin::versions::peek_latest_from_github_batch_with_client(&defs, &client).await;
 
     let mut checks = Vec::new();
     for (plugin, latest) in plugins.iter().zip(latest_versions) {
@@ -688,8 +699,57 @@ mod tests {
     #[test]
     fn format_spawn_failure_emits_a_coded_probe_result() {
         let dir = tempfile::tempdir().unwrap();
-        let check = run_fmt_check_with_binary(&dir.path().join("missing-biome"), dir.path());
+        let check = run_fmt_check_with_binary(&dir.path().join("missing-oxfmt"), dir.path());
 
         assert_eq!(check.code(), "fmt_probe_failed");
+    }
+
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn format_check_classifies_oxfmt_exit_codes_and_signal_termination() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let clean = write_executable_script(dir.path(), "fmt-clean", "exit 0");
+        assert_eq!(
+            run_fmt_check_with_binary(&clean, dir.path()).code(),
+            "fmt_clean"
+        );
+
+        let unformatted = write_executable_script(
+            dir.path(),
+            "fmt-unformatted",
+            "printf 'a.ts\\nb.ts\\n'\nexit 1",
+        );
+        let unformatted_check = run_fmt_check_with_binary(&unformatted, dir.path());
+        assert_eq!(unformatted_check.code(), "fmt_unformatted");
+        assert!(unformatted_check.detail.contains("2 file(s)"));
+
+        let exit1_empty = write_executable_script(dir.path(), "fmt-exit1-empty", "exit 1");
+        assert_eq!(
+            run_fmt_check_with_binary(&exit1_empty, dir.path()).code(),
+            "fmt_other_issue"
+        );
+
+        let parse_err =
+            write_executable_script(dir.path(), "fmt-parse-err", "printf 'a.ts\\n'\nexit 2");
+        assert_eq!(
+            run_fmt_check_with_binary(&parse_err, dir.path()).code(),
+            "fmt_other_issue"
+        );
+        assert!(doctor_catalog::FMT_OTHER_ISSUE.auto_fix.is_none());
+
+        let signaled =
+            write_executable_script(dir.path(), "fmt-signaled", "printf 'a.ts\\n'\nkill -9 $$");
+        assert_eq!(
+            run_fmt_check_with_binary(&signaled, dir.path()).code(),
+            "fmt_other_issue"
+        );
     }
 }

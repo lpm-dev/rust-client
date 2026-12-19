@@ -64,8 +64,8 @@ spinner (blue) at the glyph position while the work runs, then **settles**:
 - to `✓` / `✗` / `!` if it is the terminus that reports the outcome.
 
 The same line is a spinner while busy and a static glyph once done —
-matching the design captures (`⠦ Using Biome 2.4.8` live → `› Using Biome
-2.4.8` settled).
+matching the design captures (`⠦ Using Oxfmt 0.83.0` live → `› Using Oxfmt
+0.83.0` settled).
 
 **TTY-gated — this preserves the piping guarantee.** Animate only when
 stderr is an interactive TTY with color enabled. When piped, redirected,

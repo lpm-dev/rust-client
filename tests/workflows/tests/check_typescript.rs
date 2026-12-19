@@ -10,8 +10,8 @@
 //!   and missing-typescript cases with LPM-formatted errors instead
 //!   of letting tsc emit a less actionable message. The preflight is
 //!   argument-aware: explicit `-p` / positional file targets bypass it.
-//! - Unsupported `lpm.json > tools` keys (anything other than `oxlint`
-//!   and `biome`) emit a single warning per process invocation.
+//! - Unsupported `lpm.json > tools` keys (anything other than `oxlint`,
+//!   `oxfmt`, and `rolldown`) emit a single warning per process invocation.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -344,7 +344,7 @@ fn unsupported_tool_pin_emits_warning_on_tool_command() {
     project.write_file("tsconfig.json", r#"{"compilerOptions": {}}"#);
     project.write_file(
         "lpm.json",
-        r#"{"tools": {"typescript": "5.4.0", "biome": "2.4.10"}}"#,
+        r#"{"tools": {"typescript": "5.4.0", "oxfmt": "0.83.0"}}"#,
     );
     make_local_tsc(&project, "");
 
@@ -359,7 +359,7 @@ fn unsupported_tool_pin_emits_warning_on_tool_command() {
             || stderr.contains("tools.typescript")
                 && stderr.contains("ignored")
                 && stderr.contains("oxlint")
-                && stderr.contains("biome"),
+                && stderr.contains("oxfmt"),
         "expected unsupported-tools warning naming the offending key + supported set; got:\n{stderr}"
     );
 }
@@ -372,7 +372,7 @@ fn unsupported_tool_pin_silent_when_only_supported_keys() {
     project.write_file("tsconfig.json", r#"{"compilerOptions": {}}"#);
     project.write_file(
         "lpm.json",
-        r#"{"tools": {"oxlint": "1.58.0", "biome": "2.4.10"}}"#,
+        r#"{"tools": {"oxlint": "1.58.0", "oxfmt": "0.83.0"}}"#,
     );
     make_local_tsc(&project, "");
 
@@ -383,7 +383,7 @@ fn unsupported_tool_pin_silent_when_only_supported_keys() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !stderr.contains("ignored — only oxlint and biome"),
+        !stderr.contains("ignored — only"),
         "no warning expected when tools.* keys are all plugin-backed; got:\n{stderr}"
     );
 }

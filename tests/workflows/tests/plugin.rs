@@ -137,22 +137,14 @@ fn npm_version_metadata(
 async fn mount_github_latest(server: &MockServer) {
     let oxlint = lpm_plugin::registry::get_plugin("oxlint").unwrap();
     let oxlint_next = next_patch_version(oxlint.latest_version);
+    let oxfmt = lpm_plugin::registry::get_plugin("oxfmt").unwrap();
+    let oxfmt_next = next_patch_version(oxfmt.latest_version);
     Mock::given(method("GET"))
         .and(path("/repos/oxc-project/oxc/releases"))
         .and(query_param("per_page", "100"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            { "tag_name": oxlint.release_tag(&oxlint_next) }
-        ])))
-        .mount(server)
-        .await;
-
-    let biome = lpm_plugin::registry::get_plugin("biome").unwrap();
-    let biome_next = next_patch_version(biome.latest_version);
-    Mock::given(method("GET"))
-        .and(path("/repos/biomejs/biome/releases"))
-        .and(query_param("per_page", "100"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            { "tag_name": biome.release_tag(&biome_next) }
+            { "tag_name": oxlint.release_tag(&oxlint_next) },
+            { "tag_name": oxfmt.release_tag(&oxfmt_next) }
         ])))
         .mount(server)
         .await;
@@ -306,7 +298,7 @@ fn plugin_list_json_reports_installed_versions_and_known_latest_versions() {
     assert_eq!(envelope["count"], serde_json::json!(plugins.len()));
 
     let oxlint_latest = bundled_plugin_version("oxlint");
-    let biome_latest = bundled_plugin_version("biome");
+    let oxfmt_latest = bundled_plugin_version("oxfmt");
     let rolldown_latest = bundled_engine_version("rolldown");
 
     let oxlint = plugin_entry(plugins, "oxlint");
@@ -314,10 +306,10 @@ fn plugin_list_json_reports_installed_versions_and_known_latest_versions() {
     assert_eq!(oxlint["current"], serde_json::json!("1.57.0"));
     assert_eq!(oxlint["latest"], serde_json::json!(oxlint_latest));
 
-    let biome = plugin_entry(plugins, "biome");
-    assert_eq!(biome["installed"], serde_json::json!([]));
-    assert_eq!(biome["current"], serde_json::json!("not installed"));
-    assert_eq!(biome["latest"], serde_json::json!(biome_latest));
+    let oxfmt = plugin_entry(plugins, "oxfmt");
+    assert_eq!(oxfmt["installed"], serde_json::json!([]));
+    assert_eq!(oxfmt["current"], serde_json::json!("not installed"));
+    assert_eq!(oxfmt["latest"], serde_json::json!(oxfmt_latest));
 
     let rolldown = plugin_entry(plugins, "rolldown");
     assert_eq!(rolldown["installed"], serde_json::json!([]));
@@ -333,9 +325,9 @@ fn plugin_list_json_reports_installed_versions_and_known_latest_versions() {
 fn plugin_list_human_renders_table_and_slim_completion() {
     let project = TempProject::empty(r#"{"name":"plugin-test","version":"1.0.0"}"#);
     let oxlint_latest = bundled_plugin_version("oxlint");
-    let biome_latest = bundled_plugin_version("biome");
+    let oxfmt_latest = bundled_plugin_version("oxfmt");
     seed_installed_plugin(&project, "oxlint", "1.57.0");
-    seed_installed_plugin(&project, "biome", biome_latest);
+    seed_installed_plugin(&project, "oxfmt", oxfmt_latest);
 
     let output = lpm(&project)
         .args(["--color=always", "plugin", "list"])
@@ -360,7 +352,7 @@ fn plugin_list_human_renders_table_and_slim_completion() {
         "plugin list must render the installed plugin row, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("biome") && stdout.contains("current"),
+        stdout.contains("oxfmt") && stdout.contains("current"),
         "plugin list must render the current status row, got:\n{stdout}"
     );
     assert!(
@@ -423,8 +415,8 @@ async fn plugin_outdated_json_reports_managed_tools_and_project_owned_tsdown() {
 
     let oxlint_current = bundled_plugin_version("oxlint");
     let oxlint_next = next_patch_version(oxlint_current);
-    let biome_current = bundled_plugin_version("biome");
-    let biome_next = next_patch_version(biome_current);
+    let oxfmt_current = bundled_plugin_version("oxfmt");
+    let oxfmt_next = next_patch_version(oxfmt_current);
     let rolldown_current = bundled_engine_version("rolldown");
     let rolldown_next = rolldown_update_version();
 
@@ -432,8 +424,8 @@ async fn plugin_outdated_json_reports_managed_tools_and_project_owned_tsdown() {
     assert_eq!(envelope["outdated_count"], serde_json::json!(3));
     assert_eq!(plugin_entry(plugins, "oxlint")["current"], oxlint_current);
     assert_eq!(plugin_entry(plugins, "oxlint")["latest"], oxlint_next);
-    assert_eq!(plugin_entry(plugins, "biome")["current"], biome_current);
-    assert_eq!(plugin_entry(plugins, "biome")["latest"], biome_next);
+    assert_eq!(plugin_entry(plugins, "oxfmt")["current"], oxfmt_current);
+    assert_eq!(plugin_entry(plugins, "oxfmt")["latest"], oxfmt_next);
     assert_eq!(
         plugin_entry(plugins, "rolldown")["current"],
         rolldown_current
@@ -625,7 +617,7 @@ fn plugin_list_and_outdated_reject_a_name_while_parsing() {
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env("ALL_PROXY", "http://127.0.0.1:1")
             .env("NO_PROXY", "")
-            .args(["plugin", action, "biome", "--json"])
+            .args(["plugin", action, "oxfmt", "--json"])
             .output()
             .unwrap();
         assert_eq!(
@@ -902,5 +894,43 @@ async fn plugin_outdated_checks_later_release_pages_before_selecting_latest() {
     assert_eq!(
         plugin_entry(value["plugins"].as_array().unwrap(), "oxlint")["latest"],
         "99.0.0"
+    );
+}
+
+#[test]
+fn plugin_remove_biome_cleans_legacy_cached_versions() {
+    let project = TempProject::empty(r#"{"name":"plugin-remove-biome"}"#);
+    let legacy_dir = project
+        .home()
+        .join(".lpm")
+        .join("plugins")
+        .join("biome")
+        .join("2.6.11")
+        .join("darwin-arm64");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("biome"), "legacy-binary").unwrap();
+
+    let output = lpm(&project)
+        .args(["plugin", "remove", "biome", "--json"])
+        .output()
+        .expect("run lpm plugin remove biome");
+    assert!(
+        output.status.success(),
+        "lpm plugin remove biome failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = support::assertions::parse_json_output(&output.stdout);
+    assert_eq!(value["success"], true);
+    assert_eq!(value["plugin"], "biome");
+    assert_eq!(value["removed"], 1);
+    assert!(
+        !project
+            .home()
+            .join(".lpm")
+            .join("plugins")
+            .join("biome")
+            .join("2.6.11")
+            .exists()
     );
 }

@@ -61,7 +61,7 @@ pub struct LpmJsonConfig {
     pub remote_cache: Option<RemoteCacheConfig>,
 
     /// Pinned managed tool versions.
-    /// e.g., `{"oxlint": "1.57.0", "biome": "2.4.8", "rolldown": "1.0.2"}`
+    /// e.g., `{"oxlint": "1.98.0", "oxfmt": "0.83.0", "rolldown": "1.5.1"}`
     #[serde(default)]
     pub tools: HashMap<String, String>,
 

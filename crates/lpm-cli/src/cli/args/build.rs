@@ -85,7 +85,7 @@ pub(crate) struct FmtArgs {
     /// Exit non-zero if no workspace package matches the filter set.
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
-    /// Extra arguments passed to biome format.
+    /// Extra arguments passed to oxfmt.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
 }

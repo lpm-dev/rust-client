@@ -14,7 +14,7 @@ pub struct ReleaseTagScheme {
 /// A plugin definition.
 #[derive(Debug, Clone)]
 pub struct PluginDef {
-    /// Plugin name (e.g., "oxlint", "biome").
+    /// Plugin name (e.g., "oxlint", "oxfmt").
     pub name: &'static str,
     /// Name of the binary file inside the download.
     pub binary_name: &'static str,
@@ -159,49 +159,48 @@ static PLUGINS: &[PluginDef] = &[
             ),
         ],
     },
-    // Biome: distributed as direct binary downloads from biomejs/biome
-    // Tag format: @biomejs/biome@{version} (URL-encoded: %40biomejs/biome%40{version})
-    // Asset: biome-{platform} (direct binary, no archive)
     PluginDef {
-        name: "biome",
-        binary_name: "biome",
-        latest_version: "2.6.11",
-        url_template: "https://github.com/biomejs/biome/releases/download/{tag}/{platform}",
+        name: "oxfmt",
+        binary_name: "oxfmt",
+        latest_version: "0.83.0",
+        url_template: "https://github.com/oxc-project/oxc/releases/download/{tag}/{platform}",
         release_tags: &[ReleaseTagScheme {
             since: "0.0.0",
-            prefix: "@biomejs/biome@",
+            prefix: "oxfmt_v",
         }],
         platform_map: &[
-            ("darwin-arm64", "biome-darwin-arm64"),
-            ("darwin-x64", "biome-darwin-x64"),
-            ("linux-x64", "biome-linux-x64"),
-            ("linux-arm64", "biome-linux-arm64"),
-            ("win-x64", "biome-win32-x64.exe"),
+            ("darwin-arm64", "oxfmt-aarch64-apple-darwin.tar.gz"),
+            ("darwin-x64", "oxfmt-x86_64-apple-darwin.tar.gz"),
+            ("linux-x64", "oxfmt-x86_64-unknown-linux-gnu.tar.gz"),
+            ("linux-arm64", "oxfmt-aarch64-unknown-linux-gnu.tar.gz"),
+            ("win-x64", "oxfmt-x86_64-pc-windows-msvc.zip"),
+            ("win-arm64", "oxfmt-aarch64-pc-windows-msvc.zip"),
         ],
-        is_archive: false,
-        // SHA-256 checksums for the hardcoded latest_version binaries.
-        // These MUST be updated whenever latest_version is bumped.
-        // Computed from GitHub Release assets.
+        is_archive: true,
         checksums: &[
             (
                 "darwin-arm64",
-                "d8242c51befc5685867cf6d103455e67a54a3de203f2287887806a95352f3f2b",
+                "7586663017faa8b9183e867aeaf9641294131ecca81441b9fce422df06d9d03d",
             ),
             (
                 "darwin-x64",
-                "5f0719892639cbc60736db80f904a17dfbe678ac8828400c2aa6f568cae2f8ed",
+                "182849768980b02e9e544eb5dd263f465ea3cd87579345906eb3db2c7b83bb55",
             ),
             (
                 "linux-x64",
-                "c94c3ec02725db5bbeef2904990238f0321e8ba7c6a9f98b94f294719b0d3173",
+                "a5c76f580e4f57e4a853af57b6d4d8a217b1be25ad1736f5887fd64b62cd7df9",
             ),
             (
                 "linux-arm64",
-                "d79702c12ec362865d8865a0ab4932797bb337bf3ab71377180bd7a174a0057e",
+                "d5b0030d10f176c8cef7ebdab6a8c872f56e2290814cf19b05fa73a2b353ffb3",
             ),
             (
                 "win-x64",
-                "e9d5bfdb7fbcad553b1b3633b2001c6bba7d0c231c59618aaca8e749d3b7eb07",
+                "715a0593a448c68d691120bf3f644d0aa12ba27985e4816730e53bf48714a3fd",
+            ),
+            (
+                "win-arm64",
+                "1c9d17908ecd85095fcfb20a2b7228238c1ac9531cf87394909a99d3cdfb3616",
             ),
         ],
     },
@@ -219,10 +218,10 @@ mod tests {
     }
 
     #[test]
-    fn get_biome_plugin() {
-        let p = get_plugin("biome").unwrap();
-        assert_eq!(p.name, "biome");
-        assert!(!p.is_archive);
+    fn oxfmt_plugin_is_registered_as_archive() {
+        let p = get_plugin("oxfmt").unwrap();
+        assert_eq!(p.name, "oxfmt");
+        assert!(p.is_archive);
     }
 
     #[test]
@@ -238,10 +237,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_darwin_arm64_biome() {
-        let p = get_plugin("biome").unwrap();
+    fn oxfmt_resolves_darwin_arm64_tarball_asset() {
+        let p = get_plugin("oxfmt").unwrap();
         let asset = resolve_platform_asset(p, "darwin-arm64").unwrap();
-        assert_eq!(asset, "biome-darwin-arm64");
+        assert_eq!(asset, "oxfmt-aarch64-apple-darwin.tar.gz");
+    }
+
+    #[test]
+    fn oxfmt_resolves_win_arm64_zip_asset() {
+        let p = get_plugin("oxfmt").unwrap();
+        let asset = resolve_platform_asset(p, "win-arm64").unwrap();
+        assert_eq!(asset, "oxfmt-aarch64-pc-windows-msvc.zip");
     }
 
     #[test]
@@ -263,13 +269,34 @@ mod tests {
     }
 
     #[test]
-    fn biome_release_urls_percent_encode_the_scoped_tag() {
-        let p = get_plugin("biome").unwrap();
+    fn oxfmt_release_urls_use_oxfmt_v_tag_scheme() {
+        let p = get_plugin("oxfmt").unwrap();
 
-        assert_eq!(p.release_tag("2.6.2"), "@biomejs/biome@2.6.2");
+        assert_eq!(p.release_tag("0.83.0"), "oxfmt_v0.83.0");
         assert_eq!(
-            p.asset_url("2.6.2", "biome-darwin-arm64"),
-            "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.2/biome-darwin-arm64"
+            p.asset_url("0.83.0", "oxfmt-aarch64-apple-darwin.tar.gz"),
+            "https://github.com/oxc-project/oxc/releases/download/oxfmt_v0.83.0/oxfmt-aarch64-apple-darwin.tar.gz"
+        );
+    }
+
+    #[test]
+    fn scoped_release_urls_percent_encode_at_signs() {
+        let def = PluginDef {
+            name: "scoped",
+            binary_name: "scoped",
+            latest_version: "1.0.0",
+            url_template: "https://github.com/org/repo/releases/download/{tag}/{platform}",
+            release_tags: &[ReleaseTagScheme {
+                since: "0.0.0",
+                prefix: "@org/tool@",
+            }],
+            platform_map: &[],
+            is_archive: false,
+            checksums: &[],
+        };
+        assert_eq!(
+            def.asset_url("1.0.0", "tool-darwin-arm64"),
+            "https://github.com/org/repo/releases/download/%40org/tool%401.0.0/tool-darwin-arm64"
         );
     }
 
@@ -289,15 +316,12 @@ mod tests {
         assert_eq!(oxlint.version_from_release_tag("oxfmt_v0.74.0"), None);
         assert_eq!(oxlint.version_from_release_tag("crates_v0.155.0"), None);
 
-        let biome = get_plugin("biome").unwrap();
+        let oxfmt = get_plugin("oxfmt").unwrap();
         assert_eq!(
-            biome.version_from_release_tag("@biomejs/biome@2.6.2"),
-            Some("2.6.2")
+            oxfmt.version_from_release_tag("oxfmt_v0.83.0"),
+            Some("0.83.0")
         );
-        assert_eq!(
-            biome.version_from_release_tag("@biomejs/js-api@2.6.2"),
-            None
-        );
+        assert_eq!(oxfmt.version_from_release_tag("oxlint_v1.98.0"), None);
     }
 
     #[test]
@@ -325,10 +349,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_checksum_biome_returns_hash() {
-        let p = get_plugin("biome").unwrap();
+    fn oxfmt_resolves_bundled_sha256_for_known_platform() {
+        let p = get_plugin("oxfmt").unwrap();
         let hash = resolve_checksum(p, "linux-x64");
-        assert!(hash.is_some(), "biome should have checksum for linux-x64");
+        assert!(hash.is_some(), "oxfmt should have checksum for linux-x64");
         assert_eq!(hash.unwrap().len(), 64);
     }
 
