@@ -1549,8 +1549,8 @@ impl CachedPackageInfo {
             .collect();
 
         let mut version_records = self.core.versions.to_vec();
-        let mut dependencies = self.core.dependencies.to_vec();
-        let mut peers = self.core.peers.to_vec();
+        let mut dependencies = Vec::with_capacity(self.core.dependencies.len());
+        let mut peers = Vec::with_capacity(self.core.peers.len());
         let mut extension_conflicts = Vec::new();
         let mut any_modified = false;
 
@@ -1564,7 +1564,24 @@ impl CachedPackageInfo {
         let mut meta_rule_source: ahash::AHashMap<&str, (bool, &str)> = ahash::AHashMap::new();
 
         for (version_id, version) in self.versions.iter().enumerate() {
+            let copy_unmodified_version =
+                |dependencies: &mut Vec<DependencyRecord>,
+                 peers: &mut Vec<PeerRecord>,
+                 record: &mut VersionRecord| {
+                    let dep_start = dependencies.len();
+                    dependencies.extend_from_slice(self.core.dependency_records(version_id));
+                    record.dependencies =
+                        RecordSpan::from_start_and_end(dep_start, dependencies.len());
+                    let peer_start = peers.len();
+                    peers.extend_from_slice(self.core.peer_records(version_id));
+                    record.peers = RecordSpan::from_start_and_end(peer_start, peers.len());
+                };
             if self.workspace_versions.contains(version) {
+                copy_unmodified_version(
+                    &mut dependencies,
+                    &mut peers,
+                    &mut version_records[version_id],
+                );
                 continue;
             }
             matched_indices.clear();
@@ -1574,6 +1591,11 @@ impl CachedPackageInfo {
                 }
             }
             if matched_indices.is_empty() {
+                copy_unmodified_version(
+                    &mut dependencies,
+                    &mut peers,
+                    &mut version_records[version_id],
+                );
                 continue;
             }
 
@@ -1844,6 +1866,11 @@ impl CachedPackageInfo {
                 version_records[version_id].dependencies =
                     RecordSpan::from_start_and_end(dep_start, dependencies.len());
                 any_modified = true;
+            } else {
+                let dep_start = dependencies.len();
+                dependencies.extend_from_slice(self.core.dependency_records(version_id));
+                version_records[version_id].dependencies =
+                    RecordSpan::from_start_and_end(dep_start, dependencies.len());
             }
 
             if peers_changed {
@@ -1855,6 +1882,11 @@ impl CachedPackageInfo {
                 version_records[version_id].peers =
                     RecordSpan::from_start_and_end(peer_start, peers.len());
                 any_modified = true;
+            } else {
+                let peer_start = peers.len();
+                peers.extend_from_slice(self.core.peer_records(version_id));
+                version_records[version_id].peers =
+                    RecordSpan::from_start_and_end(peer_start, peers.len());
             }
         }
 

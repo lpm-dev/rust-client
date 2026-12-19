@@ -132,10 +132,17 @@ impl ResolverPackage {
 
     /// Get the canonical package name (without context).
     pub fn canonical_name(&self) -> String {
+        self.as_canonical_cow().into_owned()
+    }
+
+    /// Borrow the canonical package name without allocating for npm or root packages.
+    pub fn as_canonical_cow(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            ResolverPackage::Root => "<root>".to_string(),
-            ResolverPackage::Lpm { owner, name, .. } => format!("@lpm.dev/{owner}.{name}"),
-            ResolverPackage::Npm { name, .. } => name.clone(),
+            ResolverPackage::Root => std::borrow::Cow::Borrowed("<root>"),
+            ResolverPackage::Lpm { owner, name, .. } => {
+                std::borrow::Cow::Owned(format!("@lpm.dev/{owner}.{name}"))
+            }
+            ResolverPackage::Npm { name, .. } => std::borrow::Cow::Borrowed(name.as_str()),
         }
     }
 

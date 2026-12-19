@@ -169,7 +169,12 @@ impl NpmRange {
             return true;
         }
         let primary = lookup(spec.primary.as_str());
-        if self.satisfies_with_dist_tag(version, primary) {
+        let primary_matches = if spec.union_with_semver {
+            primary == Some(version)
+        } else {
+            self.satisfies_with_dist_tag(version, primary)
+        };
+        if primary_matches {
             return true;
         }
         for tag in &spec.extra {

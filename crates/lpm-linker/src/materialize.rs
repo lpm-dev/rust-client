@@ -153,13 +153,14 @@ fn materialize_dir_recursive(
     allow_hardlinks: bool,
     warm_source: bool,
 ) -> Result<(), LpmError> {
-    materialize_dir_recursive_inner(src, dst, allow_hardlinks, warm_source, true, true)
+    let mut allow_hardlinks = allow_hardlinks;
+    materialize_dir_recursive_inner(src, dst, &mut allow_hardlinks, warm_source, true, true)
 }
 
 fn materialize_dir_recursive_inner(
     src: &Path,
     dst: &Path,
-    mut allow_hardlinks: bool,
+    allow_hardlinks: &mut bool,
     warm_source: bool,
     allow_clonefile: bool,
     create_parents: bool,
@@ -209,7 +210,7 @@ fn materialize_dir_recursive_inner(
                 src_path.display()
             )));
         } else if file_type.is_file() {
-            if !allow_hardlinks {
+            if !*allow_hardlinks {
                 copy_regular_file(&src_path, &dst_path, warm_source)?;
             } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
                 // Short-circuit cross-device (`EXDEV`) failures for the rest of
@@ -217,7 +218,7 @@ fn materialize_dir_recursive_inner(
                 // on every file when store and workspace live on different mounts.
                 let is_cross_device = e.kind() == std::io::ErrorKind::CrossesDevices;
                 if is_cross_device {
-                    allow_hardlinks = false;
+                    *allow_hardlinks = false;
                 }
                 tracing::trace!(
                     src = %src_path.display(),
@@ -312,7 +313,8 @@ mod tests {
         std::fs::create_dir_all(&dst_file).unwrap();
         std::fs::write(dst_file.join("empty-sub"), b"not a directory").unwrap();
         assert!(
-            materialize_dir_recursive_inner(&src, &dst_file, false, false, false, false).is_err(),
+            materialize_dir_recursive_inner(&src, &dst_file, &mut false, false, false, false)
+                .is_err(),
             "empty source directory must not materialize over an existing regular file"
         );
 
@@ -324,7 +326,7 @@ mod tests {
             std::fs::create_dir_all(&dst_link).unwrap();
             std::os::unix::fs::symlink(&real_dir, dst_link.join("empty-sub")).unwrap();
             assert!(
-                materialize_dir_recursive_inner(&src, &dst_link, false, false, false, false)
+                materialize_dir_recursive_inner(&src, &dst_link, &mut false, false, false, false)
                     .is_err(),
                 "materialization must not follow an existing directory symlink at destination"
             );

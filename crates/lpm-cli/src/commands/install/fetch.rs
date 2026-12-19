@@ -1947,10 +1947,8 @@ pub(super) async fn run_online_fetch_phase(
         );
         verify_policy.skip = crate::provenance_fetch::SkipPolicy::None;
     }
-    let cooldown_policy = lpm_security::SecurityPolicy::with_resolved_min_age(
-        &policy_project_dir.join("package.json"),
-        effective_min_age_secs,
-    );
+    let mut cooldown_policy = (*super::linking::cached_security_policy(policy_project_dir)).clone();
+    cooldown_policy.minimum_release_age_secs = effective_min_age_secs;
 
     let publish_ages: HashMap<(String, String), u64> = if cooldown_policy.minimum_release_age_secs
         > 0
@@ -2134,17 +2132,15 @@ pub(super) async fn run_online_fetch_phase(
         || any_package_subject_to_trust_policy
         || availability_mode.is_strict()
     {
-        let trusted = lpm_security::SecurityPolicy::from_package_json(
-            &policy_project_dir.join("package.json"),
-        )
-        .trusted_dependencies;
+        let trusted =
+            &super::linking::cached_security_policy(policy_project_dir).trusted_dependencies;
 
         // Short-circuit the whole gate when there's no rich-form
         // approval to compare against. Projects with only legacy approvals
         // (or no `trustedDependencies` at all) skip the gate entirely: zero
         // network cost.
         let has_rich_approvals = matches!(
-            &trusted,
+            trusted,
             lpm_workspace::TrustedDependencies::Rich(map) if !map.is_empty()
         );
 
@@ -3156,6 +3152,19 @@ pub(super) async fn run_online_fetch_phase(
                 tracing::debug!("the store didn't record a checked integrity: {error}");
             }
         }
+    }
+    if !used_lockfile
+        && packages_for_lockfile.is_none()
+        && (!stored_integrities.is_empty()
+            || packages.iter().any(|p| {
+                !p.registry_signatures.is_empty()
+                    && p.integrity
+                        .as_deref()
+                        .is_some_and(|pin| !names_stored_object(pin))
+                    && integrity_map.contains_key(&install_pkg_key(p))
+            }))
+    {
+        packages_for_lockfile = Some(packages.clone());
     }
     apply_fetch_writebacks(&mut packages, false);
     if let Some(lockfile_packages) = packages_for_lockfile.as_deref_mut() {

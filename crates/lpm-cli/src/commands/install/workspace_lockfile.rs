@@ -144,8 +144,7 @@ impl WorkspaceLockfileCoordinator {
             }
             None => lpm_lockfile::ValidatedLockfile::new(),
         };
-        let union_before_legacy_importers = union.clone();
-        let mut absorbed_legacy_importer = false;
+        let mut union_before_legacy_importers: Option<lpm_lockfile::ValidatedLockfile> = None;
         for (importer, importer_root) in legacy_importers {
             if union.as_lockfile().importers.contains_key(importer) {
                 continue;
@@ -161,6 +160,7 @@ impl WorkspaceLockfileCoordinator {
                         importer_path.display()
                     ))
                 })?;
+            union_before_legacy_importers.get_or_insert_with(|| union.clone());
             // The union takes the older of the two versions, so a member's
             // own lockfile moves to the newest its rows allow first.
             lockfile.upgrade_version().map_err(lockfile_error)?;
@@ -168,7 +168,6 @@ impl WorkspaceLockfileCoordinator {
                 .absorb_importer(importer, lockfile)
                 .map_err(lockfile_error)?;
             migration_pending = true;
-            absorbed_legacy_importer = true;
         }
         let existing = (!union.as_lockfile().importers.is_empty()).then_some(union);
         let mut valid_importers = BTreeSet::from([".".to_string()]);
@@ -180,8 +179,7 @@ impl WorkspaceLockfileCoordinator {
         Ok(Self {
             root: root.to_path_buf(),
             existing,
-            union_before_legacy_importers: absorbed_legacy_importer
-                .then_some(union_before_legacy_importers),
+            union_before_legacy_importers,
             migration_pending,
             exact_graph_migration_pending,
             migrated_lockfile,

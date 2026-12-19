@@ -354,8 +354,9 @@ struct CachedExtendedCore {
 
 type ExtendedManifestCache = AHashMap<CanonicalKey, CachedExtendedCore>;
 
-/// Resolution-local overlay that materializes extended [`CachedPackageInfo`] instances
-/// without mutating [`crate::SharedCache`].
+/// Resolution-local overlay that memoizes extended [`CachedPackageInfo`]
+/// instances without mutating [`crate::SharedCache`] or retaining cached
+/// manifests past resolution completion.
 pub(crate) struct ExtendedManifestOverlay {
     rules: Option<Arc<PackageExtensionSet>>,
     cache: Mutex<ExtendedManifestCache>,

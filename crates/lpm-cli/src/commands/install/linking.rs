@@ -579,19 +579,71 @@ fn matches_pnpm_public_hoist_patterns(positives: &[&str], negatives: &[&str], na
         .any(|pat| *pat == "*" || pnpm_hoist_glob_matches(pat, name))
 }
 
+struct PublicHoistPatterns(Vec<String>);
+struct WorkspaceDeniedBuilds(HashSet<String>);
+
+fn cached_workspace_denied_builds(
+    ws: &Arc<lpm_workspace::Workspace>,
+) -> Arc<WorkspaceDeniedBuilds> {
+    crate::workspace_discovery_cache::memoized(ws, || {
+        Ok::<_, std::convert::Infallible>(WorkspaceDeniedBuilds(
+            lpm_workspace::read_pnpm_workspace_denied_builds(&ws.root),
+        ))
+    })
+    .unwrap_or_else(|_| {
+        Arc::new(WorkspaceDeniedBuilds(
+            lpm_workspace::read_pnpm_workspace_denied_builds(&ws.root),
+        ))
+    })
+}
+
+pub(super) fn cached_security_policy(policy_dir: &Path) -> Arc<lpm_security::SecurityPolicy> {
+    if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_dir) {
+        if ws.root == policy_dir
+            && let Ok(policy) = crate::workspace_discovery_cache::memoized(&ws, || {
+                // Read from disk rather than `ws.root_package` so cache invalidation
+                // after a `pnpm:devPreinstall` hook picks up mutated approvals.
+                Ok::<_, std::convert::Infallible>(lpm_security::SecurityPolicy::from_package_json(
+                    &ws.root.join("package.json"),
+                ))
+            })
+        {
+            return policy;
+        }
+        let mut policy =
+            lpm_security::SecurityPolicy::from_package_json(&policy_dir.join("package.json"));
+        let denied = cached_workspace_denied_builds(&ws);
+        if !denied.0.is_empty() {
+            policy
+                .denied_build_packages
+                .extend(denied.0.iter().cloned());
+        }
+        return Arc::new(policy);
+    }
+    Arc::new(lpm_security::SecurityPolicy::from_package_json(
+        &policy_dir.join("package.json"),
+    ))
+}
+
 pub(crate) fn security_policy_with_workspace_denials(
     policy_project_dir: &Path,
 ) -> lpm_security::SecurityPolicy {
-    let mut policy =
-        lpm_security::SecurityPolicy::from_package_json(&policy_project_dir.join("package.json"));
-    if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_project_dir)
-        && ws.root != policy_project_dir
+    (*cached_security_policy(policy_project_dir)).clone()
+}
+
+fn cached_public_hoist_patterns(policy_dir: &Path) -> Arc<PublicHoistPatterns> {
+    if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_dir)
+        && let Ok(patterns) = crate::workspace_discovery_cache::memoized(&ws, || {
+            Ok::<_, std::convert::Infallible>(PublicHoistPatterns(
+                lpm_workspace::read_pnpm_workspace_public_hoist_patterns(&ws.root),
+            ))
+        })
     {
-        policy
-            .denied_build_packages
-            .extend(lpm_workspace::read_pnpm_workspace_denied_builds(&ws.root));
+        return patterns;
     }
-    policy
+    Arc::new(PublicHoistPatterns(
+        lpm_workspace::read_pnpm_workspace_public_hoist_patterns(policy_dir),
+    ))
 }
 
 pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
@@ -599,17 +651,13 @@ pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
     link_targets: &mut [Arc<LinkTarget>],
     package_name: Option<&str>,
 ) {
-    let pnpm_dir = crate::workspace_discovery_cache::discover_workspace(policy_dir)
-        .ok()
-        .flatten()
-        .map_or_else(|| policy_dir.to_path_buf(), |ws| ws.root.clone());
-    let raw_patterns = lpm_workspace::read_pnpm_workspace_public_hoist_patterns(&pnpm_dir);
-    if raw_patterns.is_empty() {
+    let raw_patterns = cached_public_hoist_patterns(policy_dir);
+    if raw_patterns.0.is_empty() {
         return;
     }
-    let mut positives: Vec<&str> = Vec::with_capacity(raw_patterns.len());
+    let mut positives: Vec<&str> = Vec::with_capacity(raw_patterns.0.len());
     let mut negatives: Vec<&str> = Vec::new();
-    for raw in &raw_patterns {
+    for raw in &raw_patterns.0 {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;

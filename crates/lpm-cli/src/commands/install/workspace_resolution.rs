@@ -146,6 +146,8 @@ impl PartitionedWorkspaceCaches {
 
 pub(super) struct WorkspaceResolutionCoordinator {
     resolution_permits: Arc<Semaphore>,
+    isolated_resolution_permits: Arc<Semaphore>,
+    post_union_materialization_permits: Arc<Semaphore>,
     reserved_root_permit: std::sync::Mutex<Option<OwnedSemaphorePermit>>,
     release_age_reference_unix: i64,
     target_count: usize,
@@ -185,8 +187,13 @@ impl WorkspaceResolutionCoordinator {
         resolution_concurrency: usize,
         release_age_reference_unix: i64,
     ) -> Self {
+        let bounded_workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .clamp(4, 8);
         Self {
             resolution_permits: Arc::new(Semaphore::new(resolution_concurrency.max(1))),
+            isolated_resolution_permits: Arc::new(Semaphore::new(bounded_workers)),
+            post_union_materialization_permits: Arc::new(Semaphore::new(bounded_workers)),
             reserved_root_permit: std::sync::Mutex::new(None),
             release_age_reference_unix,
             target_count,
@@ -390,7 +397,8 @@ pub(super) struct WorkspaceUnionRequest {
     pub(super) overrides: lpm_resolver::OverrideSet,
     pub(super) route_table: lpm_registry::RouteTable,
     pub(super) npm_fanout: usize,
-    pub(super) shared_cache: lpm_resolver::SharedCache,
+    pub(super) shared_cache: Option<lpm_resolver::SharedCache>,
+    pub(super) workspace_members: Option<Arc<super::workspace::WorkspaceMemberIndex>>,
     pub(super) auto_install_peers: bool,
     pub(super) include_optional_dependencies: bool,
     pub(super) policy: lpm_resolver::ResolverPolicy,
@@ -1060,16 +1068,21 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
         }
         let roots = indices
             .iter()
-            .map(|index| requests[*index].root_dependencies.clone())
+            .map(|index| {
+                std::mem::replace(
+                    &mut requests[*index].root_dependencies,
+                    lpm_resolver::RootDependencies::required(HashMap::new()),
+                )
+            })
             .collect::<Vec<_>>();
         let policies = indices
             .iter()
-            .map(|index| requests[*index].policy.clone())
+            .map(|index| std::mem::take(&mut requests[*index].policy))
             .collect::<Vec<_>>();
         let union_selected_tx = indices
             .iter()
             .all(|index| requests[*index].selected_package_tx.is_some())
-            .then(|| requests[indices[0]].selected_package_tx.clone())
+            .then(|| requests[indices[0]].selected_package_tx.take())
             .flatten();
         let first = &mut requests[indices[0]];
         let fact_cache = coordinator.caches.fact_cache_for(&route_key);
@@ -1086,6 +1099,13 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                 .clone_with_config()
                 .without_metadata_memory_cache(),
         );
+        let union_shared_cache = first.shared_cache.take().unwrap_or_else(|| {
+            let cache = Arc::new(dashmap::DashMap::new());
+            if let Some(index) = first.workspace_members.as_ref() {
+                index.seed_resolver_cache(&cache, &first.overrides);
+            }
+            cache
+        });
         let resolved =
             lpm_resolver::resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events(
                 union_client,
@@ -1093,7 +1113,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                 first.overrides.clone(),
                 first.route_table.clone(),
                 first.npm_fanout,
-                Arc::clone(&first.shared_cache),
+                union_shared_cache,
                 first.auto_install_peers,
                 first.include_optional_dependencies,
                 policies,
@@ -2331,6 +2351,30 @@ pub(super) async fn wait_for_materialization() -> u128 {
     }
 }
 
+pub(super) async fn acquire_isolated_resolution_permit() -> Option<OwnedSemaphorePermit> {
+    let coordinator = ACTIVE_TASK
+        .try_with(|task| Arc::clone(&task.coordinator))
+        .ok()?;
+    Some(
+        Arc::clone(&coordinator.isolated_resolution_permits)
+            .acquire_owned()
+            .await
+            .expect("isolated resolution semaphore must outlive target tasks"),
+    )
+}
+
+pub(super) async fn acquire_post_union_materialization_permit() -> Option<OwnedSemaphorePermit> {
+    let coordinator = ACTIVE_TASK
+        .try_with(|task| Arc::clone(&task.coordinator))
+        .ok()?;
+    Some(
+        Arc::clone(&coordinator.post_union_materialization_permits)
+            .acquire_owned()
+            .await
+            .expect("post-union materialization semaphore must outlive target tasks"),
+    )
+}
+
 pub(super) fn enter_commit() -> u128 {
     if let Ok(task) = ACTIVE_TASK.try_with(Arc::clone) {
         task.enter_commit()
@@ -2378,7 +2422,8 @@ mod tests {
             overrides: lpm_resolver::OverrideSet::empty(),
             route_table,
             npm_fanout: 8,
-            shared_cache: Arc::new(dashmap::DashMap::new()),
+            shared_cache: Some(Arc::new(dashmap::DashMap::new())),
+            workspace_members: None,
             auto_install_peers: true,
             include_optional_dependencies: true,
             policy: lpm_resolver::ResolverPolicy::default(),

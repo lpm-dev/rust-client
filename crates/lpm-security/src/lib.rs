@@ -175,6 +175,28 @@ impl SecurityPolicy {
         }
     }
 
+    /// Build a policy from an already-parsed manifest and pre-loaded pnpm denied builds,
+    /// avoiding repeated disk reads of the workspace root `package.json`.
+    pub fn from_package_and_denied_builds(
+        pkg: &lpm_workspace::PackageJson,
+        denied_build_packages: std::collections::HashSet<String>,
+    ) -> Self {
+        let Some(lpm_config) = pkg.lpm.as_ref() else {
+            return SecurityPolicy {
+                denied_build_packages,
+                ..Self::default_policy()
+            };
+        };
+        let min_age = lpm_config
+            .minimum_release_age
+            .unwrap_or(Self::DEFAULT_MIN_RELEASE_AGE);
+        SecurityPolicy {
+            trusted_dependencies: lpm_config.trusted_dependencies.clone(),
+            minimum_release_age_secs: min_age,
+            denied_build_packages,
+        }
+    }
+
     /// Build a policy whose `trusted_dependencies` are read from
     /// `package.json` (same tolerance as [`Self::from_package_json`] —
     /// missing/malformed manifest yields `TrustedDependencies::default()`)

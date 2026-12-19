@@ -157,14 +157,17 @@ static ALLOC: macos_allocator::SystemWithMappedLargeBlocks =
 /// glibc defaults to `8 * nproc` arenas and dynamically raises its mmap
 /// threshold up to 32 MiB after freeing a large packument buffer, trapping
 /// subsequent multi-MiB decodes inside non-shrinking arenas. Fixing the
-/// thresholds at 4 MiB / 8 MiB keeps small-to-medium buffers fast in arenas
-/// while routing multi-MiB packuments straight through `mmap`/`munmap`, and
+/// thresholds at 256 KiB / 1 MiB keeps small buffers fast in arenas
+/// while routing multi-hundred-KiB packuments straight through `mmap`/`munmap`, and
 /// honors explicit `MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`, and
 /// `MALLOC_TRIM_THRESHOLD_` overrides set by the caller.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
 fn configure_process_allocator() {
-    const FIXED_MMAP_THRESHOLD_BYTES: libc::c_int = 4 * 1024 * 1024;
-    const FIXED_TRIM_THRESHOLD_BYTES: libc::c_int = 8 * 1024 * 1024;
+    // Route >=256 KiB packument/graph buffers straight through mmap/munmap so
+    // transient resolution spikes return to the OS immediately instead of being
+    // pinned across glibc arenas, and keep per-arena top-chunk retention <= 1 MiB.
+    const FIXED_MMAP_THRESHOLD_BYTES: libc::c_int = 256 * 1024;
+    const FIXED_TRIM_THRESHOLD_BYTES: libc::c_int = 1024 * 1024;
 
     // SAFETY: `mallopt` is called before any worker threads spawn and ignores
     // unsupported options safely.
