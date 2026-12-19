@@ -690,6 +690,8 @@ pub(super) async fn run_install_freshness_phase(
                                         .any(|val| {
                                             let t = val.trim();
                                             t.starts_with("workspace:")
+                                                || t.starts_with("catalog:")
+                                                || t.starts_with('$')
                                                 || (t.starts_with("npm:")
                                                     && t.contains("workspace:"))
                                         })

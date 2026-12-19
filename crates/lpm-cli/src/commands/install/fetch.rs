@@ -3152,7 +3152,8 @@ pub(super) async fn run_online_fetch_phase(
             }
         }
     }
-    if packages_for_lockfile.is_none()
+    if !used_lockfile
+        && packages_for_lockfile.is_none()
         && (!stored_integrities.is_empty()
             || packages.iter().any(|p| {
                 !p.registry_signatures.is_empty()

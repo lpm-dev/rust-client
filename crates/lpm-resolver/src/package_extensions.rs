@@ -119,20 +119,10 @@ impl CompiledPackageExtensionRule {
 }
 
 /// Compiled, immutable set of `packageExtensions` rules indexed by target [`CanonicalKey`].
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct PackageExtensionSet {
     rules_by_package: AHashMap<CanonicalKey, Vec<CompiledPackageExtensionRule>>,
     fingerprint: Option<String>,
-    overlay_cache: Mutex<ExtendedManifestCache>,
-}
-
-impl std::fmt::Debug for PackageExtensionSet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PackageExtensionSet")
-            .field("rules_by_package", &self.rules_by_package)
-            .field("fingerprint", &self.fingerprint)
-            .finish()
-    }
 }
 
 impl PackageExtensionSet {
@@ -283,7 +273,6 @@ impl PackageExtensionSet {
         Ok(Self {
             rules_by_package,
             fingerprint,
-            overlay_cache: Mutex::new(AHashMap::new()),
         })
     }
 
@@ -365,10 +354,12 @@ struct CachedExtendedCore {
 
 type ExtendedManifestCache = AHashMap<CanonicalKey, CachedExtendedCore>;
 
-/// Resolution-local handle onto the shared per-[`PackageExtensionSet`] overlay cache,
-/// materializing extended [`CachedPackageInfo`] instances without mutating [`crate::SharedCache`].
+/// Resolution-local overlay that memoizes extended [`CachedPackageInfo`]
+/// instances without mutating [`crate::SharedCache`] or retaining cached
+/// manifests past resolution completion.
 pub(crate) struct ExtendedManifestOverlay {
     rules: Option<Arc<PackageExtensionSet>>,
+    cache: Mutex<ExtendedManifestCache>,
 }
 
 impl ExtendedManifestOverlay {
@@ -376,6 +367,7 @@ impl ExtendedManifestOverlay {
         let active_rules = rules.filter(|set| !set.is_empty());
         Self {
             rules: active_rules,
+            cache: Mutex::new(AHashMap::new()),
         }
     }
 
@@ -394,7 +386,7 @@ impl ExtendedManifestOverlay {
 
         let base_core = base.core_arc();
         {
-            let mut guard = rules_set.overlay_cache.lock();
+            let mut guard = self.cache.lock();
             if let Some(entry) = guard.get_mut(canonical) {
                 if Arc::ptr_eq(&entry.last_base, &base) {
                     return Arc::clone(&entry.last_result);
@@ -419,7 +411,7 @@ impl ExtendedManifestOverlay {
             None => Arc::clone(&base),
         };
 
-        let mut guard = rules_set.overlay_cache.lock();
+        let mut guard = self.cache.lock();
         guard.insert(
             canonical.clone(),
             CachedExtendedCore {

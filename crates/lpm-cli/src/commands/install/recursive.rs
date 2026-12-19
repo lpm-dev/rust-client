@@ -406,21 +406,35 @@ async fn run_selected_workspace_install(
                         || range.starts_with("workspace:")
                         || self_name == Some(name)
                 };
-                let mut check_deps: HashMap<String, String> = pkg
-                    .dependencies
-                    .iter()
-                    .filter(|(name, range)| keep_for_preflight(name, range))
-                    .map(|(name, range)| (name.clone(), range.clone()))
-                    .collect();
-                if !options.omit_policy.dev {
-                    for (name, range) in &pkg.dev_dependencies {
+                // Apply `optionalDependencies > dependencies > devDependencies`
+                // precedence before filtering so a winning non-protocol entry
+                // still shadows a lower-precedence protocol entry.
+                let mut check_deps: HashMap<String, String> = HashMap::new();
+                if !options.omit_policy.optional {
+                    for (name, range) in &pkg.optional_dependencies {
                         if keep_for_preflight(name, range) {
-                            check_deps.entry(name.clone()).or_insert_with(|| range.clone());
+                            check_deps.insert(name.clone(), range.clone());
                         }
                     }
                 }
-                if !options.omit_policy.optional {
-                    for (name, range) in &pkg.optional_dependencies {
+                for (name, range) in &pkg.dependencies {
+                    if !options.omit_policy.optional
+                        && pkg.optional_dependencies.contains_key(name)
+                    {
+                        continue;
+                    }
+                    if keep_for_preflight(name, range) {
+                        check_deps.insert(name.clone(), range.clone());
+                    }
+                }
+                if !options.omit_policy.dev {
+                    for (name, range) in &pkg.dev_dependencies {
+                        if pkg.dependencies.contains_key(name)
+                            || (!options.omit_policy.optional
+                                && pkg.optional_dependencies.contains_key(name))
+                        {
+                            continue;
+                        }
                         if keep_for_preflight(name, range) {
                             check_deps.insert(name.clone(), range.clone());
                         }

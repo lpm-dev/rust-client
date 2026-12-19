@@ -3036,9 +3036,9 @@ pub(crate) fn filter_unsupported_yarn_resolutions_for_context(
 
 struct MemoizedRootOverrideState {
     lpm_overrides: HashMap<String, String>,
-    overrides: HashMap<String, String>,
-    resolutions: HashMap<String, String>,
-    pnpm_overrides: HashMap<String, String>,
+    overrides: Option<HashMap<String, String>>,
+    resolutions: Option<HashMap<String, String>>,
+    pnpm_overrides: Option<HashMap<String, String>>,
     override_catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
     override_set: OverrideSet,
     package_extensions: Arc<lpm_resolver::PackageExtensionSet>,
@@ -3153,6 +3153,7 @@ pub(super) fn prepare_override_resolution_state<'a>(
     input: OverrideResolutionInput<'a>,
 ) -> Result<OverrideResolutionState<'a>, LpmError> {
     if let (Some(ws), Some(root)) = (input.workspace, input.workspace_root)
+        && std::ptr::eq(root, &ws.root_package)
         && package_inherits_root_overrides_and_extensions_only(input.package, root)
         && let Some(active_ws) = crate::workspace_discovery_cache::active_workspace(&ws.root)
         && std::ptr::eq(active_ws.as_ref(), ws)
@@ -3160,17 +3161,32 @@ pub(super) fn prepare_override_resolution_state<'a>(
         let dependency_catalog_resolution_count = input.catalog_resolutions.len();
         let memo = crate::workspace_discovery_cache::memoized(&active_ws, || {
             let mut root_catalog_resolutions = Vec::new();
-            let state = prepare_override_resolution_state_uncached(OverrideResolutionInput {
-                package: &active_ws.root_package,
-                workspace_root: Some(&active_ws.root_package),
-                workspace: Some(active_ws.as_ref()),
-                catalog_resolutions: &mut root_catalog_resolutions,
-            })?;
+            let state = prepare_override_resolution_state_uncached(
+                OverrideResolutionInput {
+                    package: &active_ws.root_package,
+                    workspace_root: Some(&active_ws.root_package),
+                    workspace: Some(active_ws.as_ref()),
+                    catalog_resolutions: &mut root_catalog_resolutions,
+                },
+                false,
+            )?;
+            let overrides = match state.overrides {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(map) => Some(map),
+            };
+            let resolutions = match state.resolutions {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(map) => Some(map),
+            };
+            let pnpm_overrides = match state.pnpm_overrides {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(map) => Some(map),
+            };
             Ok::<_, LpmError>(MemoizedRootOverrideState {
                 lpm_overrides: state.lpm_overrides,
-                overrides: state.overrides.into_owned(),
-                resolutions: state.resolutions.into_owned(),
-                pnpm_overrides: state.pnpm_overrides.into_owned(),
+                overrides,
+                resolutions,
+                pnpm_overrides,
                 override_catalog_resolutions: state.override_catalog_resolutions,
                 override_set: state.override_set,
                 package_extensions: state.package_extensions,
@@ -3185,9 +3201,18 @@ pub(super) fn prepare_override_resolution_state<'a>(
         }
         return Ok(OverrideResolutionState {
             lpm_overrides: memo.lpm_overrides.clone(),
-            overrides: Cow::Owned(memo.overrides.clone()),
-            resolutions: Cow::Owned(memo.resolutions.clone()),
-            pnpm_overrides: Cow::Owned(memo.pnpm_overrides.clone()),
+            overrides: match &memo.overrides {
+                Some(map) => Cow::Owned(map.clone()),
+                None => Cow::Borrowed(&root.overrides),
+            },
+            resolutions: match &memo.resolutions {
+                Some(map) => Cow::Owned(map.clone()),
+                None => Cow::Borrowed(&root.resolutions),
+            },
+            pnpm_overrides: match &memo.pnpm_overrides {
+                Some(map) => Cow::Owned(map.clone()),
+                None => Cow::Borrowed(root.pnpm_overrides_map()),
+            },
             override_catalogs: &root.catalogs,
             override_catalog_resolutions: memo.override_catalog_resolutions.clone(),
             dependency_catalog_resolution_count,
@@ -3195,11 +3220,12 @@ pub(super) fn prepare_override_resolution_state<'a>(
             package_extensions: Arc::clone(&memo.package_extensions),
         });
     }
-    prepare_override_resolution_state_uncached(input)
+    prepare_override_resolution_state_uncached(input, true)
 }
 
 fn prepare_override_resolution_state_uncached<'a>(
     input: OverrideResolutionInput<'a>,
+    validate_removals: bool,
 ) -> Result<OverrideResolutionState<'a>, LpmError> {
     let empty_lpm_overrides = HashMap::new();
     let package_lpm_overrides = input
@@ -3321,7 +3347,9 @@ fn prepare_override_resolution_state_uncached<'a>(
         LpmError::PackageJson(format!("invalid override in {source_label}: {error}"))
     })?;
 
-    validate_direct_dependency_removals(input.package, &override_set)?;
+    if validate_removals {
+        validate_direct_dependency_removals(input.package, &override_set)?;
+    }
 
     let package_extensions = if package_extensions_config.entries.is_empty() {
         lpm_resolver::PackageExtensionSet::empty_arc()

@@ -1032,14 +1032,16 @@ fn has_ancestor_workspace_yaml_or_yarnrc_uncached(
     false
 }
 
+struct AncestorWorkspaceYamlOrYarnrc(bool);
+
 fn has_ancestor_workspace_yaml_or_yarnrc(project_dir: &std::path::Path) -> bool {
     if let Some(ws) = crate::workspace_discovery_cache::active_workspace(project_dir) {
         let root_has = crate::workspace_discovery_cache::memoized(&ws, || {
-            Ok::<_, std::convert::Infallible>(has_ancestor_workspace_yaml_or_yarnrc_uncached(
-                &ws.root, None,
+            Ok::<_, std::convert::Infallible>(AncestorWorkspaceYamlOrYarnrc(
+                has_ancestor_workspace_yaml_or_yarnrc_uncached(&ws.root, None),
             ))
         })
-        .is_ok_and(|val| *val);
+        .is_ok_and(|val| val.0);
         if root_has || project_dir == ws.root {
             return root_has;
         }

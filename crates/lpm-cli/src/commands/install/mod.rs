@@ -3580,7 +3580,7 @@ async fn run_with_options_under_store_lock(
     // cross-member resolution coordination (union barrier, root peer
     // reconciliation, finish_resolution) has completed so 300+ members don't
     // hold LinkPlanV2/LinkTarget allocations simultaneously.
-    let _post_union_materialization_permit = if workspace_fetch_is_shared {
+    let post_union_materialization_permit = if workspace_fetch_is_shared {
         workspace_resolution::acquire_post_union_materialization_permit().await
     } else {
         None
@@ -3854,6 +3854,8 @@ async fn run_with_options_under_store_lock(
             store_v2_handle.as_deref(),
         )
     });
+
+    drop(post_union_materialization_permit);
 
     let OnlineLifecyclePrepareResult {
         policy,
