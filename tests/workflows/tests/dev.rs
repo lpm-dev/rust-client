@@ -2965,7 +2965,7 @@ async fn dev_reuses_an_install_with_dependency_node_engines_after_a_script_edit(
     assert!(install.status.success(), "{install:?}");
     let state = project.read_file(".lpm/install-hash");
     assert!(
-        state.lines().any(|line| line.starts_with("e:1:")),
+        state.lines().any(|line| line.starts_with("e:w:")),
         "{state}"
     );
     let mut pkg: serde_json::Value =
@@ -3000,7 +3000,7 @@ async fn dev_reuses_an_install_with_dependency_node_engines_after_a_script_edit(
         project
             .read_file(".lpm/install-hash")
             .lines()
-            .any(|line| line == "e:1:89.0.1")
+            .any(|line| line == "e:w:89.0.1")
     );
 }
 
@@ -3058,7 +3058,7 @@ async fn dev_reuses_dependency_engines_from_a_workspace_member_install() {
     assert!(install.status.success(), "{install:?}");
     let state = project.read_file("packages/app/.lpm/install-hash");
     assert!(
-        state.lines().any(|line| line.starts_with("e:1:")),
+        state.lines().any(|line| line.starts_with("e:w:")),
         "{state}"
     );
     let output = lpm_with_registry(&project, &registry.url())

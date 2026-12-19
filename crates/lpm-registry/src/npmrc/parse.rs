@@ -968,15 +968,15 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
         return;
     }
     if key == "engine-strict" {
-        match value {
-            "true" | "false" => {
+        match parse_npmrc_bool_value(value) {
+            Some(parsed) => {
                 cfg.engine_strict = Some(TaggedBool {
-                    value: value == "true",
+                    value: parsed,
                     source: source_label.to_string(),
                     line: lineno,
                 });
             }
-            _ => cfg.push_warning(source_label, || {
+            None => cfg.push_warning(source_label, || {
                 format!("{source_label}:{lineno}: engine-strict expects true or false; skipped")
             }),
         }
@@ -988,19 +988,43 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
     }
 }
 
-pub(super) fn parse_engine_strict_value(content: &str) -> Option<bool> {
+fn parse_npmrc_bool_value(raw: &str) -> Option<bool> {
+    if raw.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(super) fn parse_engine_strict_value(
+    content: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<bool> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let has_literal_key = content
+        .as_bytes()
+        .windows("engine-strict".len())
+        .any(|window| window.eq_ignore_ascii_case(b"engine-strict"));
+    if !has_literal_key && !content.contains("${") {
+        return None;
+    }
     let mut warnings = Vec::new();
     let mut result = None;
     for setting in parse_npmrc_ini_settings(content, ".npmrc", &mut warnings) {
-        if setting.key.as_ref() != "engine-strict" {
+        let Ok(key) = interpolate_npmrc_env(&setting.key, env_lookup) else {
+            continue;
+        };
+        if key.as_ref() != "engine-strict" {
             continue;
         }
         for raw_value in setting.values {
-            match raw_value.value.as_ref() {
-                "true" => result = Some(true),
-                "false" => result = Some(false),
-                _ => {}
+            let Ok(value) = interpolate_npmrc_env(raw_value.value.as_ref(), env_lookup) else {
+                continue;
+            };
+            if let Some(parsed) = parse_npmrc_bool_value(value.as_ref()) {
+                result = Some(parsed);
             }
         }
     }

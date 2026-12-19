@@ -16,17 +16,22 @@ struct PreloadedLayer {
 
 impl NpmrcConfig {
     /// Read `engine-strict=true|false` from a single `.npmrc` regular file,
-    /// returning `None` when the file is missing, non-regular, unreadable, or
-    /// does not set a boolean `engine-strict` value.
+    /// returning `None` when the file is missing, non-regular, group/world-writable,
+    /// unreadable, or does not set a boolean `engine-strict` value.
     fn read_engine_strict_file(path: &Path) -> Option<bool> {
-        let (content, _) =
+        let (content, file_metadata) =
             read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES).ok()?;
-        super::parse::parse_engine_strict_value(&content)
+        if !lpm_common::npmrc_can_influence_config_discovery(&file_metadata) {
+            return None;
+        }
+        super::parse::parse_engine_strict_value(&content, &|name| std::env::var(name).ok())
     }
 
-    /// Read `engine-strict=true|false` from `<project_or_root_dir>/.npmrc`.
-    pub fn read_project_engine_strict(project_or_root_dir: &Path) -> Option<bool> {
-        Self::read_engine_strict_file(&project_or_root_dir.join(".npmrc"))
+    /// Read `engine-strict=true|false` from the project `.npmrc` layer for `cwd`,
+    /// obeying the same project-root and non-home boundaries as [`project_npmrc_dir`].
+    pub fn read_project_engine_strict(cwd: &Path, home: Option<&Path>) -> Option<bool> {
+        let selected = project_npmrc_dir(cwd, home)?;
+        Self::read_engine_strict_file(&selected.join(".npmrc"))
     }
 
     /// Read `engine-strict=true|false` from the user `.npmrc` layer
@@ -233,7 +238,7 @@ impl NpmrcConfig {
                         Some(warning) => CredentialPolicy::Refuse { warning },
                         None => CredentialPolicy::Accept,
                     };
-                    let layer = NpmrcConfig::parse_layer_with_credential_policy(
+                    let mut layer = NpmrcConfig::parse_layer_with_credential_policy(
                         &content,
                         &label,
                         source_dir,
@@ -241,6 +246,13 @@ impl NpmrcConfig {
                         credential_policy,
                         env_lookup,
                     );
+                    if let Some(tagged) = layer.engine_strict.clone() {
+                        if is_project {
+                            layer.project_engine_strict = Some(tagged);
+                        } else {
+                            layer.user_engine_strict = Some(tagged);
+                        }
+                    }
                     acc.merge_over(layer);
                 }
                 Err(BoundedReadError::NotFound { .. }) => {

@@ -473,11 +473,20 @@ pub async fn run_workspace(
         return Ok(());
     }
 
-    let engine_strict = crate::engine_strict_config::resolve_for_root_in_dir(
-        false,
-        &workspace.root,
-        &workspace.root_package,
-    );
+    let has_any_node_engine = workspace.root_package.engines.contains_key("node")
+        || workspace
+            .members
+            .iter()
+            .any(|member| member.package.engines.contains_key("node"));
+    let engine_strict = if has_any_node_engine {
+        crate::engine_strict_config::resolve_for_root_in_dir(
+            false,
+            &workspace.root,
+            &workspace.root_package,
+        )
+    } else {
+        true
+    };
     let member_engine_requirements: Vec<_> = workspace
         .members
         .iter()

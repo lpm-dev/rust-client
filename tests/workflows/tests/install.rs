@@ -10533,7 +10533,6 @@ async fn default_install_warns_on_incompatible_dependency_node_engine_while_enfo
             .exists()
     );
 
-    // Project root engines.node must still abort by default.
     let bad_root = TempProject::empty(
         r#"{"name":"engine-root-strict","version":"1.0.0","engines":{"node":">=999.0.0"}}"#,
     );
@@ -10543,6 +10542,69 @@ async fn default_install_warns_on_incompatible_dependency_node_engine_while_enfo
     assert!(
         !root_output.status.success(),
         "default install must still reject root engines.node mismatch"
+    );
+}
+
+#[tokio::test]
+async fn default_split_warm_install_reuses_sync_noop_and_invalidates_on_npmrc_strict_flip() {
+    let mock = MockRegistry::start().await;
+    mount_required_incompatible_engine(&mock).await;
+    let project = TempProject::empty(
+        r#"{"name":"engine-fast-lane","version":"1.0.0","dependencies":{"incompatible-engine":"1.0.0"}}"#,
+    );
+
+    let first = dependency_engine_install_command(&project, &mock.url())
+        .output()
+        .expect("run initial default-split install");
+    assert!(
+        first.status.success(),
+        "initial default-split install must succeed:\n{}",
+        String::from_utf8_lossy(&first.stderr),
+    );
+    let state = project.read_file(".lpm/install-hash");
+    assert!(
+        state.lines().any(|line| line.starts_with("e:w:")),
+        "default split must record e:w:<version> freshness key:\n{state}"
+    );
+
+    let warm = dependency_engine_install_command(&project, &mock.url())
+        .arg("--json")
+        .output()
+        .expect("run warm default-split install");
+    assert!(
+        warm.status.success(),
+        "warm default-split install must succeed:\n{}",
+        String::from_utf8_lossy(&warm.stderr),
+    );
+    let warm_json: serde_json::Value = serde_json::from_slice(&warm.stdout).unwrap();
+    assert_eq!(warm_json["up_to_date"], true, "{warm_json}");
+
+    project.write_file(".npmrc", "engine-strict=true\n");
+    let flipped = dependency_engine_install_command(&project, &mock.url())
+        .output()
+        .expect("run install after enabling .npmrc engine-strict=true");
+    assert!(
+        !flipped.status.success(),
+        "enabling .npmrc engine-strict=true must invalidate sync-noop and reject incompatible dep"
+    );
+}
+
+#[tokio::test]
+async fn project_npmrc_engine_strict_false_relaxes_root_engine_check() {
+    let mock = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{"name":"engine-root-npmrc-off","version":"1.0.0","engines":{"node":">=999.0.0"}}"#,
+    );
+    project.write_file(".npmrc", "engine-strict=false\n");
+
+    let output = dependency_engine_install_command(&project, &mock.url())
+        .output()
+        .expect("run root-engine install with .npmrc engine-strict=false");
+    assert!(
+        output.status.success(),
+        "project .npmrc engine-strict=false must relax root engines.node check\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
 }
 

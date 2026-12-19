@@ -13,9 +13,11 @@
 //! ## Defaults
 //!
 //! - Root `engines.lpm` and `engines.node` stay strict by default (mismatches abort).
-//! - Installed dependency `engines.node` warns by default and aborts (or skips
-//!   optional dependencies) when `engine-strict = true` is explicitly configured
-//!   via `package.json > lpm.engineStrict`, `.npmrc`, or `~/.lpm/config.toml`.
+//! - Installed optional dependency `engines.node` mismatches are skipped by default
+//!   (unless engine enforcement is explicitly disabled).
+//! - Installed required dependency `engines.node` warns by default and aborts when
+//!   `engine-strict = true` is explicitly configured via `package.json > lpm.engineStrict`,
+//!   project `.npmrc`, `~/.lpm/config.toml`, or user `~/.npmrc`.
 //! - Unknown `engines.<other-pm>` keys (`npm`, `pnpm`, `yarn`, `bun`),
 //!   `pnpm.overrides` / `pnpm.patchedDependencies` drift, and other
 //!   manifest-side silent drops produce one-line stderr warnings via
@@ -24,11 +26,12 @@
 //!   the gate skips silently. This preserves `lpm add`'s plain-source-
 //!   copy flow into directories without a manifest.
 //!
-//! Opt-out:
+//! Opt-out (highest precedence first):
 //! - `--no-engine-strict` CLI flag
 //! - `package.json > lpm > engineStrict: false`
-//! - `.npmrc` `engine-strict=false`
+//! - project `<root>/.npmrc` `engine-strict=false`
 //! - `~/.lpm/config.toml > engine-strict = false`
+//! - user `~/.npmrc` `engine-strict=false`
 //!
 //! Precedence is owned by [`crate::engine_strict_config`].
 
@@ -43,6 +46,7 @@ use lpm_workspace::{PackageJson, read_package_json};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 tokio::task_local! {
@@ -141,6 +145,8 @@ pub(crate) enum DependencyEngineDecision {
     Skip(String),
 }
 
+const MAX_DEPENDENCY_ENGINE_WARNINGS: usize = 5;
+
 pub(crate) struct DependencyEnginePolicy {
     engine_strict: ResolvedEngineStrict,
     json_output: bool,
@@ -148,6 +154,8 @@ pub(crate) struct DependencyEnginePolicy {
     script_path: OsString,
     node_versions: NodeVersionReuse,
     effective_node: OnceLock<PathNodeResolution>,
+    emitted_dep_warnings: AtomicUsize,
+    emitted_missing_node_warning: AtomicBool,
 }
 
 impl DependencyEnginePolicy {
@@ -164,6 +172,8 @@ impl DependencyEnginePolicy {
             script_path,
             node_versions: NodeVersionReuse::default(),
             effective_node: OnceLock::new(),
+            emitted_dep_warnings: AtomicUsize::new(0),
+            emitted_missing_node_warning: AtomicBool::new(false),
         }
     }
 
@@ -185,6 +195,8 @@ impl DependencyEnginePolicy {
             script_path: OsString::new(),
             node_versions: NodeVersionReuse::default(),
             effective_node: OnceLock::from(effective_node),
+            emitted_dep_warnings: AtomicUsize::new(0),
+            emitted_missing_node_warning: AtomicBool::new(false),
         }
     }
 
@@ -256,6 +268,10 @@ impl DependencyEnginePolicy {
         }
     }
 
+    pub(crate) fn resolved_engine_strict(&self) -> ResolvedEngineStrict {
+        self.engine_strict
+    }
+
     pub(crate) fn enforce_dependency(
         &self,
         package_name: &str,
@@ -266,7 +282,7 @@ impl DependencyEnginePolicy {
         match self.decide_dependency(package_name, package_version, required, optional)? {
             DependencyEngineDecision::Keep => Ok(true),
             DependencyEngineDecision::KeepWithWarning(warning) => {
-                self.warn(&warning);
+                self.warn_dependency_mismatch(&warning);
                 Ok(true)
             }
             DependencyEngineDecision::Skip(warning) => {
@@ -274,6 +290,33 @@ impl DependencyEnginePolicy {
                 Ok(false)
             }
         }
+    }
+
+    /// Enforce `engines.node` for an installed `lpm dlx` package: the requested
+    /// direct tool follows root enforcement (strict by default), while transitive
+    /// dependencies follow dependency enforcement.
+    pub(crate) fn enforce_dlx_package(
+        &self,
+        package_name: &str,
+        package_version: &str,
+        required: &str,
+        is_direct: bool,
+        optional: bool,
+    ) -> Result<bool, LpmError> {
+        if !is_direct {
+            return self.enforce_dependency(package_name, package_version, required, optional);
+        }
+        let source = format!("{package_name}@{package_version} > engines.node");
+        let Err(mismatch) = self.check_node_requirement(required, source) else {
+            return Ok(true);
+        };
+        if !self.engine_strict.root {
+            self.warn_dependency_mismatch(&format!(
+                "{package_name}@{package_version}: {mismatch} (engine-strict disabled, ignoring)"
+            ));
+            return Ok(true);
+        }
+        Err(mismatch.into_error("node"))
     }
 
     /// Decide one dependency's `engines.node` requirement without reporting it.
@@ -288,6 +331,16 @@ impl DependencyEnginePolicy {
         let Err(mismatch) = self.check_node_requirement(required, source) else {
             return Ok(DependencyEngineDecision::Keep);
         };
+        if optional {
+            if self.skips_optional_mismatches() {
+                return Ok(DependencyEngineDecision::Skip(format!(
+                    "skipping optional {package_name}@{package_version}: {mismatch}"
+                )));
+            }
+            return Ok(DependencyEngineDecision::KeepWithWarning(format!(
+                "{package_name}@{package_version}: {mismatch} (engine-strict disabled, ignoring)"
+            )));
+        }
         if !self.engine_strict.dependencies {
             let suffix = if !self.engine_strict.root {
                 "engine-strict disabled, ignoring"
@@ -298,17 +351,35 @@ impl DependencyEnginePolicy {
                 "{package_name}@{package_version}: {mismatch} ({suffix})"
             )));
         }
-        if optional {
-            return Ok(DependencyEngineDecision::Skip(format!(
-                "skipping optional {package_name}@{package_version}: {mismatch}"
-            )));
-        }
         Err(mismatch.into_error("node"))
     }
 
     /// Whether a mismatch can remove an optional dependency from the install.
     pub(crate) fn skips_optional_mismatches(&self) -> bool {
-        self.engine_strict.dependencies
+        self.engine_strict.root
+    }
+
+    fn warn_dependency_mismatch(&self, warning: &str) {
+        if self.json_output {
+            return;
+        }
+        if self.effective_node_version().is_none() {
+            if !self
+                .emitted_missing_node_warning
+                .swap(true, Ordering::Relaxed)
+            {
+                output::warn(warning);
+            }
+            return;
+        }
+        let prev = self.emitted_dep_warnings.fetch_add(1, Ordering::Relaxed);
+        if prev < MAX_DEPENDENCY_ENGINE_WARNINGS {
+            output::warn(warning);
+        } else if prev == MAX_DEPENDENCY_ENGINE_WARNINGS {
+            output::warn(
+                "additional dependencies declare incompatible engines.node (set engine-strict = true to enforce)",
+            );
+        }
     }
 
     pub(crate) fn warn(&self, warning: &str) {
@@ -372,9 +443,19 @@ impl DependencyEnginePolicy {
         self.constrained_freshness_key()
     }
 
+    pub(crate) fn freshness_prefix(&self) -> &'static str {
+        if self.engine_strict.dependencies {
+            "1:"
+        } else if self.engine_strict.root {
+            "w:"
+        } else {
+            "0:"
+        }
+    }
+
     pub(crate) fn constrained_freshness_key(&self) -> String {
         let version = self.effective_node_version().unwrap_or("unknown");
-        format!("{}:{version}", u8::from(self.engine_strict.dependencies))
+        format!("{}{version}", self.freshness_prefix())
     }
 
     pub(crate) fn node_resolution_is_ready(&self) -> bool {
@@ -393,16 +474,19 @@ impl DependencyEnginePolicy {
     }
 
     pub(crate) fn can_reuse_constrained_freshness_key(&self, key: &str) -> bool {
-        let prefix = if self.engine_strict.dependencies {
-            "1:"
-        } else {
-            "0:"
-        };
-        let Some(version) = key.strip_prefix(prefix) else {
+        let Some(version) = key.strip_prefix(self.freshness_prefix()) else {
             return false;
         };
         lpm_semver::Version::parse(version).is_ok()
     }
+}
+
+pub(crate) fn constrained_freshness_key_version(key: &str) -> Option<&str> {
+    let version = key
+        .strip_prefix("1:")
+        .or_else(|| key.strip_prefix("w:"))
+        .or_else(|| key.strip_prefix("0:"))?;
+    lpm_semver::Version::parse(version).ok().map(|_| version)
 }
 
 pub(crate) fn lockfile_has_dependency_node_engines(content: &str) -> bool {
@@ -461,22 +545,23 @@ pub(crate) fn prepare_dependency_policy_reusing(
     Ok(policy)
 }
 
-/// Prepare the policy for a standalone (non-workspace) root whose `PackageJson`
-/// and `GlobalConfig` are already loaded, avoiding duplicate ancestor walks and
-/// config reads on the sync up-to-date fast lane.
-pub(crate) fn prepare_dependency_policy_for_standalone_root(
+/// Prepare the policy for a standalone (non-workspace) root whose `PackageJson`,
+/// `GlobalConfig`, and `RouteTable` are already loaded, avoiding duplicate ancestor
+/// walks and `.npmrc` reads on the sync up-to-date fast lane.
+pub(crate) fn prepare_dependency_policy_for_standalone_root_with_routes(
     root_dir: &Path,
     root_pkg: &PackageJson,
     global: &crate::commands::config::GlobalConfig,
+    routes: &lpm_registry::RouteTable,
     cli_no_engine_strict: bool,
     json_output: bool,
     node_versions: NodeVersionReuse,
 ) -> Result<DependencyEnginePolicy, LpmError> {
-    let engine_strict = engine_strict_config::resolve_policy_with_global(
+    let engine_strict = engine_strict_config::resolve_policy_with_global_and_routes(
         cli_no_engine_strict,
-        Some(root_dir),
         root_pkg,
         global,
+        routes,
     );
     let script_path = lpm_runner::bin_path::build_path_with_bins(root_dir)?;
     let policy = DependencyEnginePolicy::new(
@@ -488,6 +573,33 @@ pub(crate) fn prepare_dependency_policy_for_standalone_root(
     .with_node_versions(node_versions);
     enforce_root_with_policy(root_pkg, &policy)?;
     Ok(policy)
+}
+
+/// Build a policy for checking freshness keys without running the root gate
+/// (used by `verifyDepsBeforeRun` workspace fast freshness checks).
+pub(crate) fn dependency_policy_for_freshness_with_routes(
+    root_dir: &Path,
+    root_pkg: &PackageJson,
+    global: &crate::commands::config::GlobalConfig,
+    routes: &lpm_registry::RouteTable,
+    cli_no_engine_strict: bool,
+    json_output: bool,
+    node_versions: NodeVersionReuse,
+) -> Result<DependencyEnginePolicy, LpmError> {
+    let engine_strict = engine_strict_config::resolve_policy_with_global_and_routes(
+        cli_no_engine_strict,
+        root_pkg,
+        global,
+        routes,
+    );
+    let script_path = lpm_runner::bin_path::build_path_with_bins(root_dir)?;
+    Ok(DependencyEnginePolicy::new(
+        root_dir.to_path_buf(),
+        script_path.into(),
+        engine_strict,
+        json_output,
+    )
+    .with_node_versions(node_versions))
 }
 
 pub(crate) fn prepare_dependency_policy_in_context(
@@ -510,11 +622,8 @@ pub(crate) fn prepare_dependency_policy_in_context(
         Some((dir, package)) => (Some(dir), package),
         None => (None, PackageJson::default()),
     };
-    let engine_strict = engine_strict_config::resolve_policy(
-        cli_no_engine_strict,
-        root_dir.as_deref().or(Some(policy_dir)),
-        &root_pkg,
-    );
+    let engine_strict =
+        engine_strict_config::resolve_policy(cli_no_engine_strict, root_dir.as_deref(), &root_pkg);
     let script_path = lpm_runner::bin_path::build_path_with_bins(install_dir)?;
     Ok(DependencyEnginePolicy::new(
         install_dir.to_path_buf(),
@@ -536,11 +645,7 @@ pub(crate) fn dependency_policy_for_command(
         Some((dir, package)) => (Some(dir), package),
         None => (None, PackageJson::default()),
     };
-    let engine_strict = engine_strict_config::resolve_policy(
-        false,
-        root_dir.as_deref().or(Some(policy_dir)),
-        &root_pkg,
-    );
+    let engine_strict = engine_strict_config::resolve_policy(false, root_dir.as_deref(), &root_pkg);
     let path = command
         .get_envs()
         .find_map(|(key, value)| (key == "PATH").then_some(value).flatten())
@@ -649,6 +754,7 @@ pub(crate) fn resolve_root_node_engine_requirement_with_global(
 }
 
 pub(crate) fn resolve_root_node_engine_requirement_from_package(
+    root_dir: &Path,
     root_package: &PackageJson,
     global: &crate::commands::config::GlobalConfig,
 ) -> Option<RootNodeEngineRequirement> {
@@ -657,8 +763,9 @@ pub(crate) fn resolve_root_node_engine_requirement_from_package(
         .get("node")
         .map(|required| RootNodeEngineRequirement {
             required: required.clone(),
-            engine_strict: engine_strict_config::resolve_for_root_with_global(
+            engine_strict: engine_strict_config::resolve_for_root_in_dir_with_global(
                 false,
+                root_dir,
                 root_package,
                 global,
             ),
@@ -667,6 +774,13 @@ pub(crate) fn resolve_root_node_engine_requirement_from_package(
 
 pub(crate) fn resolve_execution_node_engine_requirements(
     start_dir: &Path,
+) -> Result<Vec<NodeEngineRequirement>, LpmError> {
+    resolve_execution_node_engine_requirements_with_override(start_dir, false)
+}
+
+pub(crate) fn resolve_execution_node_engine_requirements_with_override(
+    start_dir: &Path,
+    cli_no_engine_strict: bool,
 ) -> Result<Vec<NodeEngineRequirement>, LpmError> {
     let workspace = crate::workspace_discovery_cache::find_workspace_root_package(start_dir)
         .map_err(|error| LpmError::Workspace(format!("could not discover workspace: {error}")))?;
@@ -680,19 +794,19 @@ pub(crate) fn resolve_execution_node_engine_requirements(
             let package = read_package_json(&package_path).map_err(|error| {
                 LpmError::Workspace(format!("could not read package.json: {error}"))
             })?;
-            let engine_strict =
-                engine_strict_config::resolve_for_root_in_dir(false, start_dir, &package);
-            return Ok(package
-                .engines
-                .get("node")
-                .map(|required| {
-                    vec![NodeEngineRequirement {
-                        required: required.clone(),
-                        engine_strict,
-                        source: "package.json > engines.node".to_string(),
-                    }]
-                })
-                .unwrap_or_default());
+            let Some(required) = package.engines.get("node") else {
+                return Ok(Vec::new());
+            };
+            let engine_strict = engine_strict_config::resolve_for_root_in_dir(
+                cli_no_engine_strict,
+                start_dir,
+                &package,
+            );
+            return Ok(vec![NodeEngineRequirement {
+                required: required.clone(),
+                engine_strict,
+                source: "package.json > engines.node".to_string(),
+            }]);
         }
     };
     let member_package = if start_dir != root_dir {
@@ -707,7 +821,15 @@ pub(crate) fn resolve_execution_node_engine_requirements(
     } else {
         None
     };
-    let engine_strict = engine_strict_config::resolve_for_root_in_dir(false, root_dir, root_pkg);
+    let has_node_engine = root_pkg.engines.contains_key("node")
+        || member_package
+            .as_ref()
+            .is_some_and(|pkg| pkg.engines.contains_key("node"));
+    if !has_node_engine {
+        return Ok(Vec::new());
+    }
+    let engine_strict =
+        engine_strict_config::resolve_for_root_in_dir(cli_no_engine_strict, root_dir, root_pkg);
     Ok(workspace_node_engine_requirements(
         root_pkg,
         member_package.as_ref(),
@@ -1331,7 +1453,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn default_split_warns_on_dependency_engine_mismatch_while_enforcing_root() {
+    fn default_split_warns_on_required_dep_skips_optional_dep_and_enforces_root() {
         let bin = tempdir().unwrap();
         let strict_policy = DependencyEnginePolicy::for_test_recorded_node(bin.path(), "20.11.0");
         let default_split_policy = DependencyEnginePolicy::new(
@@ -1346,7 +1468,6 @@ mod tests {
             "20.11.0",
         ))));
 
-        // Root mismatch still aborts under default split.
         let bad_root = PackageJson {
             engines: engines(&[("node", ">=999.0.0")]),
             ..Default::default()
@@ -1356,7 +1477,6 @@ mod tests {
             Err(LpmError::EngineMismatch(_))
         ));
 
-        // Dependency mismatch warns and keeps under default split.
         match default_split_policy
             .decide_dependency("dep-a", "1.0.0", ">=999.0.0", false)
             .unwrap()
@@ -1368,7 +1488,20 @@ mod tests {
             other => panic!("expected KeepWithWarning under default split, got {other:?}"),
         }
 
-        // Explicit strict still aborts on required dependency and skips optional dependency.
+        assert!(matches!(
+            default_split_policy
+                .decide_dependency("dep-opt", "1.0.0", ">=999.0.0", true)
+                .unwrap(),
+            DependencyEngineDecision::Skip(_)
+        ));
+        assert_eq!(
+            default_split_policy.constrained_freshness_key(),
+            "w:20.11.0"
+        );
+        assert!(default_split_policy.can_reuse_constrained_freshness_key("w:20.11.0"));
+        assert!(!default_split_policy.can_reuse_constrained_freshness_key("1:20.11.0"));
+        assert!(!default_split_policy.can_reuse_constrained_freshness_key("0:20.11.0"));
+
         assert!(matches!(
             strict_policy.decide_dependency("dep-a", "1.0.0", ">=999.0.0", false),
             Err(LpmError::EngineMismatch(_))

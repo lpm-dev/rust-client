@@ -1197,17 +1197,41 @@ fn add_install_entries(
         root_package,
         global,
     );
+    let project_npmrc_source = if workspace_detected {
+        root_dir.map_or_else(
+            || ".npmrc".to_string(),
+            |dir| dir.join(".npmrc").display().to_string(),
+        )
+    } else {
+        ".npmrc".to_string()
+    };
+    let user_npmrc_source = std::env::var_os("NPM_CONFIG_USERCONFIG")
+        .or_else(|| std::env::var_os("npm_config_userconfig"))
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || "~/.npmrc".to_string(),
+            |value| std::path::PathBuf::from(value).display().to_string(),
+        );
+    let engine_strict_source = match resolved_engine_strict.source {
+        crate::engine_strict_config::EngineStrictSource::PackageJson => PACKAGE_JSON_SOURCE,
+        crate::engine_strict_config::EngineStrictSource::ProjectNpmrc => {
+            project_npmrc_source.as_str()
+        }
+        crate::engine_strict_config::EngineStrictSource::GlobalConfig => user_source,
+        crate::engine_strict_config::EngineStrictSource::UserNpmrc => user_npmrc_source.as_str(),
+        crate::engine_strict_config::EngineStrictSource::CliFlag
+        | crate::engine_strict_config::EngineStrictSource::Default => DEFAULT_SOURCE,
+    };
     entries.push(EffectiveConfigEntry::new(
         "engine-strict",
         resolved_engine_strict.root,
-        match resolved_engine_strict.source {
-            crate::engine_strict_config::EngineStrictSource::PackageJson => PACKAGE_JSON_SOURCE,
-            crate::engine_strict_config::EngineStrictSource::ProjectNpmrc => ".npmrc",
-            crate::engine_strict_config::EngineStrictSource::GlobalConfig => user_source,
-            crate::engine_strict_config::EngineStrictSource::UserNpmrc => "~/.npmrc",
-            crate::engine_strict_config::EngineStrictSource::CliFlag
-            | crate::engine_strict_config::EngineStrictSource::Default => DEFAULT_SOURCE,
-        },
+        engine_strict_source,
+        GROUP_INSTALL,
+    ));
+    entries.push(EffectiveConfigEntry::new(
+        "engine-strict-dependencies",
+        resolved_engine_strict.dependencies,
+        engine_strict_source,
         GROUP_INSTALL,
     ));
 

@@ -1238,6 +1238,12 @@ fn revalidate_dependency_engine_key(
     cached: CachedDependencyEngineState<'_>,
     policy: &crate::engine_check::DependencyEnginePolicy,
 ) -> DependencyEngineFreshnessDecision {
+    if !cached.key.starts_with(policy.freshness_prefix()) {
+        return DependencyEngineFreshnessDecision {
+            key: format!("{}stale", policy.freshness_prefix()),
+            runtime_fingerprint_update: RuntimeFingerprintUpdate::Keep,
+        };
+    }
     let reusable = cached.runtime_fingerprint.is_some()
         && policy.can_reuse_constrained_freshness_key(cached.key);
     let probed_fingerprint = if reusable {
@@ -1272,11 +1278,7 @@ impl CachedDependencyEngineState<'_> {
     /// The Node version recorded in a constrained key, paired with the
     /// fingerprint it was observed under.
     pub(super) fn observed_node(&self) -> Option<lpm_runtime::effective::ObservedNodeVersion> {
-        let version = self
-            .key
-            .strip_prefix("1:")
-            .or_else(|| self.key.strip_prefix("0:"))?;
-        lpm_semver::Version::parse(version).ok()?;
+        let version = crate::engine_check::constrained_freshness_key_version(self.key)?;
         Some(lpm_runtime::effective::ObservedNodeVersion::new(
             self.runtime_fingerprint?,
             version,

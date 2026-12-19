@@ -745,6 +745,11 @@ async fn run_selected_workspace_install(
             automatic_parallel_fresh,
             "selected recursive workspace install concurrency"
         );
+        let initial_engine_strict = crate::engine_strict_config::resolve_policy(
+            options.no_engine_strict,
+            Some(&workspace_root),
+            &workspace.root_package,
+        );
         let materialization_coordinator = Arc::new(
             workspace_materialization::WorkspaceMaterializationCoordinator::new(
                 unshared_local_source_roots,
@@ -1227,7 +1232,9 @@ async fn run_selected_workspace_install(
             && let Some((_index, path, lifecycle)) = deferred_root_after_install
         {
             let hook_start = Instant::now();
-            let hook_result = lifecycle.run_after_successful_install(&path, options.json_output);
+            let hook_result = lifecycle
+                .with_no_engine_strict(options.no_engine_strict)
+                .run_after_successful_install(&path, options.json_output);
             workspace_freshness_cache.invalidate();
             hook_result?;
             if let Some(outcome) = outcomes.iter_mut().find(|o| o.path == path) {
@@ -1298,6 +1305,7 @@ async fn run_selected_workspace_install(
                 &options,
                 selection.selects_everything(),
                 workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
+                Some(initial_engine_strict),
             );
         }
 
@@ -1607,6 +1615,8 @@ async fn run_workspace_target_install(
             workspace_lockfile::validate_active_frozen_preflight()?;
         }
         plan.lifecycle
+            .clone()
+            .with_no_engine_strict(options.no_engine_strict)
             .run_before_install(&plan.path, options.json_output)?;
         if plan.lifecycle.has_dev_preinstall() {
             any_script_ran.store(true, Ordering::Release);
@@ -1745,6 +1755,8 @@ async fn run_workspace_target_install(
             workspace_lockfile::validate_active_frozen_preflight()?;
         }
         plan.lifecycle
+            .clone()
+            .with_no_engine_strict(options.no_engine_strict)
             .run_after_successful_install(&plan.path, options.json_output)?;
         if plan.lifecycle.has_scripts() {
             any_script_ran.store(true, Ordering::Release);

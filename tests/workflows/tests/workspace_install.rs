@@ -5493,6 +5493,7 @@ async fn an_own_workspace_peer_must_satisfy_the_engines_its_member_requires() {
   "name": "own-peer-engines",
   "version": "1.0.0",
   "private": true,
+  "lpm": { "engineStrict": true },
   "workspaces": ["packages/*"]
 }"#,
     );

@@ -409,6 +409,10 @@ fn check_dlx_execution_engines(
     }
     let installed =
         crate::commands::manifest_metadata::installed_lockfile_paths(install_dir, &lockfile)?;
+    let direct_names: std::collections::HashSet<String> =
+        lpm_workspace::read_package_json(&install_dir.join("package.json"))
+            .map(|manifest| manifest.dependencies.into_keys().collect())
+            .unwrap_or_default();
     let policy =
         crate::engine_check::dependency_policy_for_command(cwd, policy_dir, command, json_output)?;
     for package in &lockfile.packages {
@@ -435,7 +439,13 @@ fn check_dlx_execution_engines(
             )));
         }
         if let Some(required) = &package.node_engine {
-            policy.enforce_dependency(&package.name, &package.version, required, false)?;
+            policy.enforce_dlx_package(
+                &package.name,
+                &package.version,
+                required,
+                direct_names.contains(&package.name),
+                package.optional,
+            )?;
         }
     }
     Ok(())

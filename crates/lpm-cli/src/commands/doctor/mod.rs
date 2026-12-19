@@ -914,6 +914,9 @@ async fn run_inner(
             crate::engine_check::resolve_root_node_engine_requirement_from_package(
                 workspace
                     .as_ref()
+                    .map_or(project_dir, |workspace| workspace.root.as_path()),
+                workspace
+                    .as_ref()
                     .map_or_else(
                         || package_manifest.as_deref(),
                         |workspace| Some(&workspace.root_package),

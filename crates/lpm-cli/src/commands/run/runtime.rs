@@ -648,6 +648,14 @@ pub async fn prepare_runtime(
     project_dir: &Path,
     json_output: bool,
 ) -> Result<ManagedRuntimeHint, LpmError> {
+    prepare_runtime_with_override(project_dir, json_output, false).await
+}
+
+async fn prepare_runtime_with_override(
+    project_dir: &Path,
+    json_output: bool,
+    no_engine_strict: bool,
+) -> Result<ManagedRuntimeHint, LpmError> {
     let ws_root = find_parent_workspace_root(project_dir);
     let constraints =
         detect_dev_engine_runtime_constraints_with_root(project_dir, ws_root.as_deref())?;
@@ -668,13 +676,14 @@ pub async fn prepare_runtime(
     } else {
         ManagedRuntimeHint::Absent
     };
-    validate_runtime_with_constraints_and_caches(
+    validate_runtime_with_constraints_and_caches_with_override(
         project_dir,
         &hint,
         json_output,
         &mut node_versions,
         &mut bun_versions,
         &constraints,
+        no_engine_strict,
     )?;
     Ok(hint)
 }
@@ -758,6 +767,7 @@ pub fn try_prepare_runtime_sync(
 pub(crate) fn try_prepare_root_lifecycle_runtime_sync(
     project_dir: &Path,
     json_output: bool,
+    no_engine_strict: bool,
 ) -> Result<Option<ManagedRuntimeHint>, LpmError> {
     let ws_root = find_parent_workspace_root(project_dir);
     let constraints =
@@ -819,13 +829,14 @@ pub(crate) fn try_prepare_root_lifecycle_runtime_sync(
     }
     let (hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?;
     if dev_engine_constraints_require_probe(&constraints) {
-        validate_runtime_with_constraints_and_caches(
+        validate_runtime_with_constraints_and_caches_with_override(
             project_dir,
             &hint,
             json_output,
             &mut node_versions,
             &mut bun_versions,
             &constraints,
+            no_engine_strict,
         )?;
     }
     Ok(Some(hint))
@@ -837,15 +848,24 @@ pub(crate) fn try_prepare_root_lifecycle_runtime_sync(
 pub(crate) fn prepare_root_lifecycle_runtime_sync(
     project_dir: &Path,
     json_output: bool,
+    no_engine_strict: bool,
 ) -> Result<ManagedRuntimeHint, LpmError> {
-    if let Some(hint) = try_prepare_root_lifecycle_runtime_sync(project_dir, json_output)? {
+    if let Some(hint) =
+        try_prepare_root_lifecycle_runtime_sync(project_dir, json_output, no_engine_strict)?
+    {
         return Ok(hint);
     }
     // Needs async download or fail-closed check (e.g. runtime-auto-download = false).
     if let Ok(handle) = tokio::runtime::Handle::try_current()
         && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
     {
-        tokio::task::block_in_place(|| handle.block_on(prepare_runtime(project_dir, json_output)))
+        tokio::task::block_in_place(|| {
+            handle.block_on(prepare_runtime_with_override(
+                project_dir,
+                json_output,
+                no_engine_strict,
+            ))
+        })
     } else {
         let ws_root = find_parent_workspace_root(project_dir);
         let constraints =
@@ -918,13 +938,14 @@ pub(crate) fn prepare_root_lifecycle_runtime_sync(
             }
         }
         if dev_engine_constraints_require_probe(&constraints) {
-            validate_runtime_with_constraints_and_caches(
+            validate_runtime_with_constraints_and_caches_with_override(
                 project_dir,
                 &hint,
                 json_output,
                 &mut node_versions,
                 &mut bun_versions,
                 &constraints,
+                no_engine_strict,
             )?;
         }
         Ok(hint)
@@ -1166,8 +1187,31 @@ fn validate_runtime_with_constraints_and_caches(
     bun_versions: &mut PathBunVersionCache,
     constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
 ) -> Result<(), LpmError> {
+    validate_runtime_with_constraints_and_caches_with_override(
+        project_dir,
+        hint,
+        json_output,
+        node_versions,
+        bun_versions,
+        constraints,
+        false,
+    )
+}
+
+fn validate_runtime_with_constraints_and_caches_with_override(
+    project_dir: &Path,
+    hint: &ManagedRuntimeHint,
+    json_output: bool,
+    node_versions: &mut PathNodeVersionCache,
+    bun_versions: &mut PathBunVersionCache,
+    constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
+    no_engine_strict: bool,
+) -> Result<(), LpmError> {
     let requirements =
-        crate::engine_check::resolve_execution_node_engine_requirements(project_dir)?;
+        crate::engine_check::resolve_execution_node_engine_requirements_with_override(
+            project_dir,
+            no_engine_strict,
+        )?;
     let active_constraints: &[lpm_runtime::detect::DetectedRuntimeVersion] =
         if dev_engine_constraints_require_probe(constraints) {
             constraints

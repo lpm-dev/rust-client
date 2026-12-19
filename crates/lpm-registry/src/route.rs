@@ -215,6 +215,22 @@ impl RouteTable {
         Self::new(mode, npmrc)
     }
 
+    /// `engine-strict=true|false` parsed from the project `.npmrc` layer, if set.
+    pub fn project_engine_strict(&self) -> Option<bool> {
+        self.npmrc
+            .project_engine_strict
+            .as_ref()
+            .map(|entry| entry.value)
+    }
+
+    /// `engine-strict=true|false` parsed from non-project `.npmrc` layers (user/global), if set.
+    pub fn user_engine_strict(&self) -> Option<bool> {
+        self.npmrc
+            .user_engine_strict
+            .as_ref()
+            .map(|entry| entry.value)
+    }
+
     /// Deterministic 16-hex-char fingerprint covering every routing decision
     /// that can change which upstream registry URL a package resolves to.
     pub fn routing_fingerprint(&self) -> String {
