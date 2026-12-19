@@ -1177,12 +1177,18 @@ function doWs(hostname) {
         "Sec-WebSocket-Version": "13",
       },
     });
+    let errInfo = null;
     req.on("upgrade", (res, sock) => {
       sock.destroy();
       resolve({ ok: true, status: res.statusCode });
     });
     req.on("error", (err) => {
-      resolve({ ok: false, code: err.code || "", message: String(err.message || err) });
+      errInfo = { ok: false, code: err.code || "", message: String(err.message || err) };
+    });
+    req.on("close", () => {
+      if (errInfo) {
+        resolve(Object.assign(errInfo, { closed: true }));
+      }
     });
     req.end();
   });
@@ -1237,10 +1243,210 @@ function doWs(hostname) {
         parsed["mismatched"]["code"], "ERR_TLS_CERT_ALTNAME_INVALID",
         "wrong IP must fail certificate SAN check: {parsed}"
     );
+    assert_eq!(
+        parsed["mismatched"]["closed"], true,
+        "failed TLS handshake must emit close after error: {parsed}"
+    );
 
     assert_ws_upgrades_completed(&upgrade_handles, 1).await;
     proxy_task.abort();
     upstream_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn https_broker_node_preload_cancels_and_times_out_stalled_ws_tls_handshake() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let node_ver = std::process::Command::new("node").arg("-v").output();
+    let Ok(node_out) = node_ver else {
+        return;
+    };
+    if !node_out.status.success() {
+        return;
+    }
+    let ver_str = String::from_utf8_lossy(&node_out.stdout);
+    let ver_parts: Vec<u32> = ver_str
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    let supported_node = match ver_parts.as_slice() {
+        [22, minor, ..] => *minor >= 21,
+        [24, minor, ..] => *minor >= 5,
+        [major, ..] => *major >= 25,
+        _ => false,
+    };
+    if !supported_node {
+        return;
+    }
+
+    // Stalled upstream: accepts TCP and holds the socket open without answering TLS ClientHello.
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled_listener.local_addr().unwrap();
+    let stalled_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stalled_listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    // Blind CONNECT proxy forwarding to the stalled upstream.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy_listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let Ok(n) = client.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let Ok(mut upstream) = TcpStream::connect(stalled_addr).await else {
+                    return;
+                };
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let preload_path = tmp.path().join("lpm-proxy-preload.cjs");
+    fs::write(&preload_path, BROKER_PRELOAD_SCRIPT).unwrap();
+
+    let node_options = merge_trusted_node_options(None, &preload_path);
+    let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
+
+    let js_script = r#"
+const https = require("node:https");
+
+function makeWsReq(extraOpts) {
+  return https.request(Object.assign({
+    hostname: "stalled.example.test",
+    port: 443,
+    path: "/ws",
+    createConnection() {
+      throw new Error("ws createConnection must be replaced");
+    },
+    headers: {
+      Upgrade: "websocket",
+      Connection: "Upgrade",
+      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "Sec-WebSocket-Version": "13",
+    },
+  }, extraOpts || {}));
+}
+
+function testDestroy() {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const req = makeWsReq();
+    let errCode = null;
+    let errMsg = null;
+    let closed = false;
+    const watchdog = setTimeout(() => {
+      resolve({ watchdog: true, errCode, errMsg, closed, elapsed: Date.now() - start });
+    }, 2000);
+    req.on("error", (err) => {
+      errCode = err.code || "";
+      errMsg = String(err.message || err);
+    });
+    req.on("close", () => {
+      closed = true;
+      clearTimeout(watchdog);
+      resolve({ watchdog: false, errCode, errMsg, closed, elapsed: Date.now() - start });
+    });
+    req.end();
+    setTimeout(() => req.destroy(new Error("caller-cancelled")), 50);
+  });
+}
+
+function testTimeout() {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const req = makeWsReq();
+    let timedOut = false;
+    let closed = false;
+    const watchdog = setTimeout(() => {
+      resolve({ watchdog: true, timedOut, closed, elapsed: Date.now() - start });
+    }, 2000);
+    req.setTimeout(50, () => {
+      timedOut = true;
+      req.destroy();
+    });
+    req.on("error", () => {});
+    req.on("close", () => {
+      closed = true;
+      clearTimeout(watchdog);
+      resolve({ watchdog: false, timedOut, closed, elapsed: Date.now() - start });
+    });
+    req.end();
+  });
+}
+
+(async () => {
+  const destroyRes = await testDestroy();
+  const timeoutRes = await testTimeout();
+  console.log(JSON.stringify({ destroyRes, timeoutRes }));
+  process.exit(0);
+})();
+"#;
+
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("node")
+            .arg("-e")
+            .arg(js_script)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("NODE_USE_ENV_PROXY", "1")
+            .env("NODE_OPTIONS", &node_options)
+            .output()
+            .expect("spawn node for stalled TLS cancel/timeout check")
+    })
+    .await
+    .unwrap();
+
+    proxy_task.abort();
+    stalled_task.abort();
+
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "node stalled TLS cancel/timeout script failed: stdout={} stderr={stderr_str}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse JSON output");
+    assert_eq!(
+        parsed["destroyRes"]["watchdog"], false,
+        "req.destroy() must interrupt stalled TLS handshake promptly: {parsed}"
+    );
+    assert_eq!(parsed["destroyRes"]["closed"], true);
+    assert_eq!(parsed["destroyRes"]["errMsg"], "caller-cancelled");
+    assert_eq!(
+        parsed["timeoutRes"]["watchdog"], false,
+        "req.setTimeout() must interrupt stalled TLS handshake promptly: {parsed}"
+    );
+    assert_eq!(parsed["timeoutRes"]["timedOut"], true);
+    assert_eq!(parsed["timeoutRes"]["closed"], true);
 }
 
 #[cfg(unix)]
