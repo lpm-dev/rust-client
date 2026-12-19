@@ -82,6 +82,10 @@ pub enum OverrideSource {
     /// alias for `overrides` for ecosystem compatibility.
     #[serde(rename = "resolutions")]
     Resolutions,
+    /// `package.json :: pnpm.overrides` — pnpm's pre-v10 manifest location,
+    /// honored directly as the lowest-precedence fallback.
+    #[serde(rename = "pnpm.overrides")]
+    PnpmOverrides,
 }
 
 impl OverrideSource {
@@ -92,6 +96,7 @@ impl OverrideSource {
             OverrideSource::LpmOverrides => "lpm.overrides",
             OverrideSource::Overrides => "overrides",
             OverrideSource::Resolutions => "resolutions",
+            OverrideSource::PnpmOverrides => "pnpm.overrides",
         }
     }
 
@@ -103,6 +108,7 @@ impl OverrideSource {
             OverrideSource::LpmOverrides => 3,
             OverrideSource::Overrides => 2,
             OverrideSource::Resolutions => 1,
+            OverrideSource::PnpmOverrides => 0,
         }
     }
 }
@@ -574,10 +580,21 @@ impl OverrideSet {
         overrides: &HashMap<String, String>,
         resolutions: &HashMap<String, String>,
     ) -> Result<Self, OverrideError> {
+        let empty = HashMap::new();
+        Self::parse_with_pnpm_overrides(lpm_overrides, overrides, resolutions, &empty)
+    }
+
+    pub fn parse_with_pnpm_overrides(
+        lpm_overrides: &HashMap<String, String>,
+        overrides: &HashMap<String, String>,
+        resolutions: &HashMap<String, String>,
+        pnpm_overrides: &HashMap<String, String>,
+    ) -> Result<Self, OverrideError> {
         let sources = [
             (OverrideSource::LpmOverrides, lpm_overrides),
             (OverrideSource::Overrides, overrides),
             (OverrideSource::Resolutions, resolutions),
+            (OverrideSource::PnpmOverrides, pnpm_overrides),
         ];
 
         // Parse every (source, key, value) tuple. Collect into a BTreeMap
@@ -2652,5 +2669,31 @@ mod tests {
         assert!(!set.has_aliases());
         let d = set.find_match("d", &v("1.0.0"), None).unwrap();
         assert_eq!(d.target.raw(), "^2.0.0");
+    }
+
+    #[test]
+    fn pnpm_overrides_source_applies_at_lowest_precedence() {
+        let set = OverrideSet::parse_with_pnpm_overrides(
+            &map(&[("a", "4.0.0")]),
+            &map(&[("b", "3.0.0")]),
+            &map(&[("c", "2.0.0")]),
+            &map(&[("a", "1.0.0"), ("b", "1.0.0"), ("c", "1.0.0"), ("d", "1.5.0")]),
+        )
+        .expect("pnpm.overrides must parse");
+        assert_eq!(
+            set.find_match("a", &v("0.1.0"), None).unwrap().source,
+            OverrideSource::LpmOverrides
+        );
+        assert_eq!(
+            set.find_match("b", &v("0.1.0"), None).unwrap().source,
+            OverrideSource::Overrides
+        );
+        assert_eq!(
+            set.find_match("c", &v("0.1.0"), None).unwrap().source,
+            OverrideSource::Resolutions
+        );
+        let d = set.find_match("d", &v("0.1.0"), None).unwrap();
+        assert_eq!(d.source, OverrideSource::PnpmOverrides);
+        assert_eq!(d.target.raw(), "1.5.0");
     }
 }

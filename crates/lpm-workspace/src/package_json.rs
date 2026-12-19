@@ -198,6 +198,16 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
     let (resolutions, unsupported_resolutions) =
         override_map_from_value("resolutions", obj.get("resolutions"));
     unsupported_override_values.extend(unsupported_resolutions);
+    if let Some(pnpm_overrides_val) = obj
+        .get("pnpm")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|pnpm| pnpm.get("overrides"))
+        .filter(|val| !val.is_null())
+    {
+        let (_, unsupported_pnpm) =
+            override_map_from_value("pnpm.overrides", Some(pnpm_overrides_val));
+        unsupported_override_values.extend(unsupported_pnpm);
+    }
 
     Ok(PackageJson {
         name: string_field(obj, "name"),
@@ -227,6 +237,30 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
         catalogs: catalogs_from_package_json_object(obj),
         pnpm: optional_typed_field(obj, "pnpm")?,
     })
+}
+
+impl PackageJson {
+    /// Extract string-valued `package.json > pnpm.overrides` entries, if present.
+    pub fn pnpm_overrides_map(&self) -> HashMap<String, String> {
+        let Some(obj) = self
+            .pnpm
+            .as_ref()
+            .and_then(|pnpm| pnpm.overrides.as_object())
+        else {
+            return HashMap::new();
+        };
+        obj.iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect()
+    }
+
+    /// Return `package.json > pnpm.packageExtensions` when present and non-null.
+    pub fn pnpm_package_extensions_value(&self) -> Option<&serde_json::Value> {
+        self.pnpm
+            .as_ref()
+            .map(|pnpm| &pnpm.package_extensions)
+            .filter(|val| !val.is_null())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

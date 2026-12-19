@@ -2375,6 +2375,9 @@ async fn run_with_options_under_store_lock(
             .is_some_and(|lpm| lpm.overrides.values().any(|v| v.trim().starts_with('$')))
             || p.overrides.values().any(|v| v.trim().starts_with('$'))
             || p.resolutions.values().any(|v| v.trim().starts_with('$'))
+            || p.pnpm_overrides_map()
+                .values()
+                .any(|v| v.trim().starts_with('$'))
     };
     let workspace_root_for_overrides: Option<std::borrow::Cow<'_, lpm_workspace::PackageJson>> =
         workspace.as_deref().map(|ws| {
@@ -2395,6 +2398,7 @@ async fn run_with_options_under_store_lock(
         lpm_overrides,
         overrides,
         resolutions,
+        pnpm_overrides,
         override_catalogs,
         mut override_catalog_resolutions,
         mut dependency_catalog_resolution_count,
@@ -2453,6 +2457,7 @@ async fn run_with_options_under_store_lock(
         lpm_overrides: &lpm_overrides,
         overrides: overrides.as_ref(),
         resolutions: resolutions.as_ref(),
+        pnpm_overrides: &pnpm_overrides,
         catalogs: override_catalogs,
         package_extensions_fingerprint: package_extensions.fingerprint(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),

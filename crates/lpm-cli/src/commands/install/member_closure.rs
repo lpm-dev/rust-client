@@ -390,6 +390,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
                 if !same_entries(&recorded.lpm_overrides, &current.lpm_overrides)
                     || !same_entries(&recorded.overrides, &current.overrides)
                     || !same_entries(&recorded.resolutions, &current.resolutions)
+                    || !same_entries(&recorded.pnpm_overrides, &current.pnpm_overrides)
                     || recorded.package_extensions_fingerprint
                         != current.package_extensions_fingerprint
                 {
@@ -584,6 +585,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             lpm_overrides: state.lpm_overrides,
             overrides: state.overrides.into_owned(),
             resolutions: state.resolutions.into_owned(),
+            pnpm_overrides: state.pnpm_overrides,
             package_extensions_fingerprint: state
                 .package_extensions
                 .fingerprint()
@@ -737,6 +739,7 @@ struct ResolutionSettings<'w> {
     lpm_overrides: HashMap<String, String>,
     overrides: HashMap<String, String>,
     resolutions: HashMap<String, String>,
+    pnpm_overrides: HashMap<String, String>,
     package_extensions_fingerprint: Option<String>,
     catalogs: &'w HashMap<String, HashMap<String, String>>,
 }

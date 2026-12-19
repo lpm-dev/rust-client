@@ -343,7 +343,6 @@ async fn doctor_json_surfaces_manifest_compat_issues_with_stable_codes() {
     // severity = warn and the matching stable code.
     for code in [
         "unsupported_override_values",
-        "pnpm_overrides_drift",
         "pnpm_patches_drift",
         "engines_npm_ignored",
         "engines_pnpm_ignored",

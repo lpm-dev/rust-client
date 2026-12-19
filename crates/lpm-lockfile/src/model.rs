@@ -269,6 +269,13 @@ pub struct ImporterSnapshot {
     /// Yarn-compatible `resolutions`, after catalog protocol resolution.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resolutions: BTreeMap<String, String>,
+    /// `package.json > pnpm.overrides`, after catalog protocol resolution.
+    #[serde(
+        default,
+        rename = "pnpm-overrides",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub pnpm_overrides: BTreeMap<String, String>,
     /// Centralized catalog declarations visible to this importer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub catalogs: BTreeMap<String, BTreeMap<String, String>>,
@@ -387,6 +394,7 @@ impl ImporterSnapshot {
             lpm_overrides,
             overrides,
             resolutions,
+            pnpm_overrides,
             catalogs,
             patches_fingerprint,
             allow_unused_patches,
@@ -413,6 +421,7 @@ impl ImporterSnapshot {
             lpm_overrides: lpm_overrides.clone(),
             overrides: overrides.clone(),
             resolutions: resolutions.clone(),
+            pnpm_overrides: pnpm_overrides.clone(),
             catalogs: catalogs.clone(),
             patches_fingerprint: patches_fingerprint.clone(),
             allow_unused_patches: *allow_unused_patches,

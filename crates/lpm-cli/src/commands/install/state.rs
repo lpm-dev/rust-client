@@ -707,9 +707,21 @@ pub(super) async fn run_install_freshness_phase(
                                 fast.lockfile.importers.get(".").and_then(|importer| {
                                     importer.package_extensions_fingerprint.as_deref()
                                 });
+                            let locked_pnpm_overrides_match = fast
+                                .lockfile
+                                .importers
+                                .get(".")
+                                .map_or(
+                                    catalog_resolutions.pnpm_overrides().is_empty(),
+                                    |importer| {
+                                        &importer.pnpm_overrides
+                                            == catalog_resolutions.pnpm_overrides()
+                                    },
+                                );
                             if expected.as_deref().map(AsRef::as_ref) == locked
                                 && locked_ext
                                     == catalog_resolutions.package_extensions_fingerprint()
+                                && locked_pnpm_overrides_match
                                 && keeps_only_recordable_urls
                             {
                                 Some((fast.packages, Some(fast.lockfile)))

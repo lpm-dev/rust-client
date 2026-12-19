@@ -417,6 +417,7 @@ fn write_importer_snapshot(
         || !snapshot.lpm_overrides.is_empty()
         || !snapshot.overrides.is_empty()
         || !snapshot.resolutions.is_empty()
+        || !snapshot.pnpm_overrides.is_empty()
         || !snapshot.catalogs.is_empty()
         || (include_projection
             && (!snapshot.root_aliases.is_empty()
@@ -499,6 +500,11 @@ fn write_importer_snapshot(
     if !snapshot.resolutions.is_empty() {
         let saved = push_child_path(path, "resolutions");
         write_string_map_table(out, path, &snapshot.resolutions);
+        path.truncate(saved);
+    }
+    if !snapshot.pnpm_overrides.is_empty() {
+        let saved = push_child_path(path, "pnpm-overrides");
+        write_string_map_table(out, path, &snapshot.pnpm_overrides);
         path.truncate(saved);
     }
     if !snapshot.catalogs.is_empty() {

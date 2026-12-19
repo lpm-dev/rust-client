@@ -634,6 +634,17 @@ fn lockfile_roots_and_routes_match(
     if locked_ext != catalog_resolutions.package_extensions_fingerprint() {
         return false;
     }
+    let locked_pnpm_overrides = lockfile
+        .importers
+        .get(".")
+        .map(|importer| &importer.pnpm_overrides);
+    if locked_pnpm_overrides
+        .map_or(!catalog_resolutions.pnpm_overrides().is_empty(), |locked| {
+            locked != catalog_resolutions.pnpm_overrides()
+        })
+    {
+        return false;
+    }
     let locked_mode = lockfile
         .importers
         .get(".")

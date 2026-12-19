@@ -607,6 +607,7 @@ const IMP_PACKAGE_EXTENSIONS_FP: u32 = 1 << 16;
 const IMP_SUB_REMOVED_PEERS: u32 = 1 << 17;
 const IMP_RESOLUTION_MODE: u32 = 1 << 18;
 const IMP_ALLOW_UNUSED_PATCHES: u32 = 1 << 19;
+const IMP_SUB_PNPM_OVERRIDES: u32 = 1 << 20;
 
 #[derive(Clone, Copy)]
 enum ImporterMapField {
@@ -617,6 +618,7 @@ enum ImporterMapField {
     LpmOverrides,
     Overrides,
     Resolutions,
+    PnpmOverrides,
     RootAliases,
 }
 
@@ -1449,6 +1451,12 @@ impl ParserState {
                 self.section = Section::ImporterMap(ImporterMapField::Resolutions);
                 Some(())
             }
+            (3, "pnpm-overrides") => {
+                let imp = self.ensure_active_importer(imp_key)?;
+                mark_bit(&mut imp.seen, IMP_SUB_PNPM_OVERRIDES)?;
+                self.section = Section::ImporterMap(ImporterMapField::PnpmOverrides);
+                Some(())
+            }
             (3, "root-aliases") => {
                 let imp = self.ensure_active_importer(imp_key)?;
                 mark_bit(&mut imp.seen, IMP_SUB_ROOT_ALIASES)?;
@@ -1946,6 +1954,7 @@ impl ParserState {
                     ImporterMapField::LpmOverrides => &mut imp.snapshot.lpm_overrides,
                     ImporterMapField::Overrides => &mut imp.snapshot.overrides,
                     ImporterMapField::Resolutions => &mut imp.snapshot.resolutions,
+                    ImporterMapField::PnpmOverrides => &mut imp.snapshot.pnpm_overrides,
                     ImporterMapField::RootAliases => &mut imp.snapshot.root_aliases,
                 };
                 if map.insert(key.into_owned(), val).is_some() {
@@ -2182,6 +2191,7 @@ mod tests {
                 lpm_overrides: BTreeMap::from([("lodash".to_string(), "4.17.21".to_string())]),
                 overrides: BTreeMap::from([("foo".to_string(), "1.0.0".to_string())]),
                 resolutions: BTreeMap::from([("bar".to_string(), "2.0.0".to_string())]),
+                pnpm_overrides: BTreeMap::from([("baz".to_string(), "3.0.0".to_string())]),
                 catalogs: BTreeMap::from([(
                     "default".to_string(),
                     BTreeMap::from([("zod".to_string(), "^3.24.0".to_string())]),

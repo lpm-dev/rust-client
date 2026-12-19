@@ -921,21 +921,20 @@ fn package_extensions_json_contracts_for_migrate_and_doctor_drift() {
     assert_eq!(dry_json["pnpm_package_extensions_to_translate"], 1);
     insta::assert_json_snapshot!("migrate_dry_run_package_extensions", dry_json);
 
-    // 2. `lpm doctor --all --json` emits `pnpm_package_extensions_drift`.
+    // 2. `pnpm.packageExtensions` is honored directly without a doctor drift warning.
     let doctor = lpm(&project)
         .args(["doctor", "--all", "--json"])
         .output()
         .expect("doctor json");
     let doctor_json: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    let drift_check = doctor_json["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|check| check["code"] == "pnpm_package_extensions_drift")
-        .cloned()
-        .expect("doctor --all --json must report pnpm_package_extensions_drift");
-    assert_eq!(drift_check["severity"], "warn");
-    insta::assert_json_snapshot!("doctor_pnpm_package_extensions_drift", drift_check);
+    assert!(
+        !doctor_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["code"] == "pnpm_package_extensions_drift"),
+        "pnpm.packageExtensions is honored directly and must not emit drift:\n{doctor_json:#}"
+    );
 
     // 3. `lpm migrate --json` structured error envelope on conflict.
     project.write_file(
@@ -984,6 +983,55 @@ fn package_extensions_json_contracts_for_migrate_and_doctor_drift() {
             .as_str()
             .is_some_and(|msg| msg.contains("pnpm.packageExtensions")),
         "stdout JSON error envelope must explain the packageExtensions conflict: {err_stdout_json:#}"
+    );
+}
+
+#[tokio::test]
+async fn install_honors_pnpm_package_extensions_directly_without_drift_warning() {
+    let mock = MockRegistry::start().await;
+    for name in ["consumer-pkg", "helper-pkg"] {
+        mock.with_manifest_package(serde_json::json!({ "name": name, "version": "1.0.0" }), &[])
+            .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "direct-pnpm-ext",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            },
+            "pnpm": {
+                "packageExtensions": {
+                    "consumer-pkg": {
+                        "dependencies": {
+                            "helper-pkg": "^1.0.0"
+                        }
+                    }
+                }
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("direct pnpm.packageExtensions install");
+    assert!(
+        out.status.success(),
+        "install failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("pnpm.packageExtensions"),
+        "direct pnpm.packageExtensions must not emit drift warning:\n{stderr}"
+    );
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        lockfile.contains("name = \"helper-pkg\""),
+        "helper-pkg injected by pnpm.packageExtensions must be locked:\n{lockfile}"
     );
 }
 

@@ -3682,6 +3682,7 @@ fn finalized_importer_snapshot(
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
+        &overrides.pnpm_overrides,
         catalogs,
         patch_fingerprint.as_deref(),
         allow_unused_patches,

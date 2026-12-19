@@ -4924,6 +4924,7 @@ fn build_lpm_override_lookup<'a>(
     let mut lpm_overrides: HashMap<String, String> = HashMap::new();
     let mut npm_overrides: HashMap<String, String> = HashMap::new();
     let mut resolutions: HashMap<String, String> = HashMap::new();
+    let mut pnpm_overrides: HashMap<String, String> = HashMap::new();
     if let Some(root_importer) = lf.importers.get(".") {
         for (k, v) in &root_importer.lpm_overrides {
             lpm_overrides.insert(k.clone(), v.clone());
@@ -4934,13 +4935,19 @@ fn build_lpm_override_lookup<'a>(
         for (k, v) in &root_importer.resolutions {
             resolutions.insert(k.clone(), v.clone());
         }
+        for (k, v) in &root_importer.pnpm_overrides {
+            pnpm_overrides.insert(k.clone(), v.clone());
+        }
     }
     let filtered_resolutions =
         crate::commands::install::filter_unsupported_yarn_resolutions(&resolutions, false);
     let effective_resolutions = filtered_resolutions.as_ref().unwrap_or(&resolutions);
-    let Ok(parsed) =
-        lpm_resolver::OverrideSet::parse(&lpm_overrides, &npm_overrides, effective_resolutions)
-    else {
+    let Ok(parsed) = lpm_resolver::OverrideSet::parse_with_pnpm_overrides(
+        &lpm_overrides,
+        &npm_overrides,
+        effective_resolutions,
+        &pnpm_overrides,
+    ) else {
         return LpmOverrideLookup {
             known: false,
             entries_by_target: HashMap::new(),

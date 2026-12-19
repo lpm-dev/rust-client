@@ -2787,6 +2787,7 @@ pub(super) struct OverrideResolutionState<'a> {
     pub(super) lpm_overrides: HashMap<String, String>,
     pub(super) overrides: Cow<'a, HashMap<String, String>>,
     pub(super) resolutions: Cow<'a, HashMap<String, String>>,
+    pub(super) pnpm_overrides: HashMap<String, String>,
     pub(super) override_catalogs: &'a HashMap<String, HashMap<String, String>>,
     pub(super) override_catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
     pub(super) dependency_catalog_resolution_count: usize,
@@ -2800,6 +2801,7 @@ pub(super) struct CurrentCatalogResolutions {
     all: Vec<lpm_workspace::CatalogProtocolResolution>,
     dependency_count: usize,
     package_extensions_fingerprint: Option<String>,
+    pnpm_overrides: BTreeMap<String, String>,
 }
 
 impl CurrentCatalogResolutions {
@@ -2809,6 +2811,10 @@ impl CurrentCatalogResolutions {
 
     pub(super) fn package_extensions_fingerprint(&self) -> Option<&str> {
         self.package_extensions_fingerprint.as_deref()
+    }
+
+    pub(super) fn pnpm_overrides(&self) -> &BTreeMap<String, String> {
+        &self.pnpm_overrides
     }
 }
 
@@ -2828,7 +2834,7 @@ pub(super) fn current_catalog_resolutions(
         } else {
             Vec::new()
         };
-    let (dependency_count, package_extensions_fingerprint) = {
+    let (dependency_count, package_extensions_fingerprint, pnpm_overrides) = {
         let state = prepare_override_resolution_state(OverrideResolutionInput {
             package,
             workspace_root,
@@ -2838,12 +2844,14 @@ pub(super) fn current_catalog_resolutions(
         (
             state.dependency_catalog_resolution_count,
             state.package_extensions.fingerprint().map(str::to_owned),
+            state.pnpm_overrides.into_iter().collect(),
         )
     };
     Some(CurrentCatalogResolutions {
         all: catalog_resolutions,
         dependency_count,
         package_extensions_fingerprint,
+        pnpm_overrides,
     })
 }
 
@@ -2960,6 +2968,16 @@ pub(super) fn prepare_override_resolution_state<'a>(
         root_manifest,
         override_catalogs,
     )?;
+    let package_pnpm_overrides = input.package.pnpm_overrides_map();
+    let root_pnpm_overrides = input
+        .workspace_root
+        .map(lpm_workspace::PackageJson::pnpm_overrides_map);
+    let (pnpm_overrides_map, pnpm_override_catalog_resolutions) = resolve_effective_override_map(
+        &package_pnpm_overrides,
+        root_pnpm_overrides.as_ref(),
+        root_manifest,
+        override_catalogs,
+    )?;
     let resolutions_map: Cow<'_, HashMap<String, String>> =
         match filter_unsupported_yarn_resolutions(resolutions_map.as_ref(), true) {
             Some(filtered) => Cow::Owned(filtered),
@@ -2979,6 +2997,10 @@ pub(super) fn prepare_override_resolution_state<'a>(
         &mut override_catalog_resolutions,
         resolution_catalog_resolutions,
     );
+    extend_catalog_resolutions(
+        &mut override_catalog_resolutions,
+        pnpm_override_catalog_resolutions,
+    );
     let (package_extensions_config, ext_catalog_resolutions) =
         resolve_effective_package_extensions(
             input.package,
@@ -2991,10 +3013,11 @@ pub(super) fn prepare_override_resolution_state<'a>(
         override_catalog_resolutions.clone(),
     );
 
-    let override_set = OverrideSet::parse(
+    let override_set = OverrideSet::parse_with_pnpm_overrides(
         lpm_overrides_map.as_ref(),
         overrides_map.as_ref(),
         effective_resolutions,
+        pnpm_overrides_map.as_ref(),
     )
     .map_err(|error| {
         let from_yaml = error.key().is_some_and(|key| {
@@ -3042,6 +3065,7 @@ pub(super) fn prepare_override_resolution_state<'a>(
         lpm_overrides: lpm_overrides_map.into_owned(),
         overrides: overrides_map,
         resolutions: resolutions_map,
+        pnpm_overrides: pnpm_overrides_map.into_owned(),
         override_catalogs,
         override_catalog_resolutions,
         dependency_catalog_resolution_count,
@@ -3061,12 +3085,18 @@ fn resolve_effective_package_extensions(
     ),
     LpmError,
 > {
+    let root_pnpm_raw = workspace_root.and_then(|root| root.pnpm_package_extensions_value());
     let root_yaml_raw = workspace_root
         .and_then(|root| root.lpm.as_ref())
         .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref());
     let root_json_raw = workspace_root
         .and_then(|root| root.lpm.as_ref())
         .and_then(|lpm| lpm.package_extensions.as_ref());
+    let pkg_pnpm_raw = if workspace_root.is_none() {
+        package.pnpm_package_extensions_value()
+    } else {
+        None
+    };
     let pkg_yaml_raw = if workspace_root.is_none() {
         package
             .lpm
@@ -3079,8 +3109,10 @@ fn resolve_effective_package_extensions(
         .lpm
         .as_ref()
         .and_then(|lpm| lpm.package_extensions.as_ref());
-    if root_yaml_raw.is_none()
+    if root_pnpm_raw.is_none()
+        && root_yaml_raw.is_none()
         && root_json_raw.is_none()
+        && pkg_pnpm_raw.is_none()
         && pkg_yaml_raw.is_none()
         && pkg_json_raw.is_none()
     {
@@ -3091,6 +3123,14 @@ fn resolve_effective_package_extensions(
     }
 
     let mut merged = lpm_workspace::PackageExtensionsConfig::default();
+    if let Some(raw) = root_pnpm_raw {
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "invalid pnpm.packageExtensions in workspace root package.json: {error}"
+            ))
+        })?;
+        merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
+    }
     if let Some(raw) = root_yaml_raw {
         let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
             LpmError::PackageJson(format!(
@@ -3119,6 +3159,14 @@ fn resolve_effective_package_extensions(
                 }
             }
         }
+        merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
+    }
+    if let Some(raw) = pkg_pnpm_raw {
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "invalid pnpm.packageExtensions in package.json: {error}"
+            ))
+        })?;
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = pkg_yaml_raw {
@@ -3828,6 +3876,7 @@ fn override_alias_satisfies_root_selection(
                 .iter()
                 .chain(&imp.overrides)
                 .chain(&imp.resolutions)
+                .chain(&imp.pnpm_overrides)
             {
                 if lpm_resolver::override_selector_target_name(key)
                     .ok()

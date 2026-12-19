@@ -16,31 +16,39 @@ pub fn collect_catalog_references(package_json: &PackageJson, references: &mut C
     collect_catalog_references_from_deps(&package_json.peer_dependencies, references);
     collect_catalog_references_from_overrides(&package_json.overrides, references);
     collect_catalog_references_from_overrides(&package_json.resolutions, references);
+    let pnpm_overrides = package_json.pnpm_overrides_map();
+    if !pnpm_overrides.is_empty() {
+        collect_catalog_references_from_overrides(&pnpm_overrides, references);
+    }
+    let mut raw_extensions_list: Vec<&serde_json::Value> = Vec::new();
+    if let Some(pnpm_ext) = package_json.pnpm_package_extensions_value() {
+        raw_extensions_list.push(pnpm_ext);
+    }
     if let Some(lpm) = &package_json.lpm {
         collect_catalog_references_from_overrides(&lpm.overrides, references);
-        for raw_extensions in [
-            lpm.workspace_yaml_package_extensions.as_ref(),
-            lpm.package_extensions.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        if let Some(yaml_ext) = lpm.workspace_yaml_package_extensions.as_ref() {
+            raw_extensions_list.push(yaml_ext);
+        }
+        if let Some(lpm_ext) = lpm.package_extensions.as_ref() {
+            raw_extensions_list.push(lpm_ext);
+        }
+    }
+    for raw_extensions in raw_extensions_list {
+        if let Ok(parsed) =
+            crate::package_extensions::parse_package_extensions(Some(raw_extensions))
         {
-            if let Ok(parsed) =
-                crate::package_extensions::parse_package_extensions(Some(raw_extensions))
-            {
-                for spec in parsed.entries.values() {
-                    for (package, range) in spec
-                        .dependencies
-                        .iter()
-                        .chain(spec.optional_dependencies.iter())
-                        .chain(spec.peer_dependencies.iter())
-                    {
-                        if let Some(catalog_name) = catalog_name_from_reference(range) {
-                            references
-                                .entry(catalog_name.to_string())
-                                .or_default()
-                                .insert(package.clone());
-                        }
+            for spec in parsed.entries.values() {
+                for (package, range) in spec
+                    .dependencies
+                    .iter()
+                    .chain(spec.optional_dependencies.iter())
+                    .chain(spec.peer_dependencies.iter())
+                {
+                    if let Some(catalog_name) = catalog_name_from_reference(range) {
+                        references
+                            .entry(catalog_name.to_string())
+                            .or_default()
+                            .insert(package.clone());
                     }
                 }
             }

@@ -53,6 +53,7 @@ pub(super) struct LockfileValidationInput<'a> {
     pub(super) lpm_overrides: &'a HashMap<String, String>,
     pub(super) overrides: &'a HashMap<String, String>,
     pub(super) resolutions: &'a HashMap<String, String>,
+    pub(super) pnpm_overrides: &'a HashMap<String, String>,
     pub(super) catalogs: &'a HashMap<String, HashMap<String, String>>,
     pub(super) package_extensions_fingerprint: Option<&'a str>,
     pub(super) resolution_mode: Option<&'a str>,
@@ -140,6 +141,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
     lpm_overrides: &HashMap<String, String>,
     overrides: &HashMap<String, String>,
     resolutions: &HashMap<String, String>,
+    pnpm_overrides: &HashMap<String, String>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     patches_fingerprint: Option<&str>,
     allow_unused_patches: bool,
@@ -155,6 +157,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
         lpm_overrides: btree_from_hash_map(lpm_overrides),
         overrides: btree_from_hash_map(overrides),
         resolutions: btree_from_hash_map(resolutions),
+        pnpm_overrides: btree_from_hash_map(pnpm_overrides),
         catalogs: nested_btree_from_hash_map(catalogs),
         patches_fingerprint: patches_fingerprint.map(str::to_string),
         allow_unused_patches: (allow_unused_patches && patches_fingerprint.is_some())
@@ -187,6 +190,7 @@ fn current_importer_state(
     lpm_overrides: &HashMap<String, String>,
     overrides: &HashMap<String, String>,
     resolutions: &HashMap<String, String>,
+    pnpm_overrides: &HashMap<String, String>,
     catalogs: &HashMap<String, HashMap<String, String>>,
     package_extensions_fingerprint: Option<&str>,
     resolution_mode: Option<&str>,
@@ -206,6 +210,7 @@ fn current_importer_state(
         lpm_overrides,
         overrides,
         resolutions,
+        pnpm_overrides,
         catalogs,
         importer_patch_fingerprint,
         allow_unused_patches,
@@ -301,6 +306,7 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
+        &overrides.pnpm_overrides,
         overrides.override_catalogs,
         overrides.package_extensions.fingerprint(),
         crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
@@ -347,6 +353,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
+        &overrides.pnpm_overrides,
         overrides.override_catalogs,
         importer_patch_fingerprint,
         allow_unused_patches,
@@ -397,6 +404,7 @@ pub(super) fn validate_install_lockfile_state(
         input.lpm_overrides,
         input.overrides,
         input.resolutions,
+        input.pnpm_overrides,
         input.catalogs,
         input.package_extensions_fingerprint,
         input.resolution_mode,
@@ -498,6 +506,7 @@ fn importer_overrides_match(
     locked.lpm_overrides == current.lpm_overrides
         && locked.overrides == current.overrides
         && locked.resolutions == current.resolutions
+        && locked.pnpm_overrides == current.pnpm_overrides
 }
 
 fn validate_frozen_importer_snapshot(
@@ -696,6 +705,13 @@ fn first_importer_snapshot_diff(
         })
         .or_else(|| compare_string_maps("override", &current.overrides, &locked.overrides))
         .or_else(|| compare_string_maps("resolution", &current.resolutions, &locked.resolutions))
+        .or_else(|| {
+            compare_string_maps(
+                "pnpm override",
+                &current.pnpm_overrides,
+                &locked.pnpm_overrides,
+            )
+        })
         .or_else(|| compare_nested_string_maps("catalog", &current.catalogs, &locked.catalogs))
         .or_else(|| {
             compare_option(

@@ -494,6 +494,91 @@ fn prepare_override_resolution_state_inherits_root_maps_with_member_precedence()
 }
 
 #[test]
+fn prepare_override_resolution_state_honors_pnpm_overrides_and_package_extensions_precedence() {
+    let mut root_package: lpm_workspace::PackageJson = serde_json::from_value(serde_json::json!({
+        "name": "root",
+        "version": "1.0.0",
+        "pnpm": {
+            "overrides": {
+                "only-pnpm": "1.0.0",
+                "shadowed-by-lpm": "1.0.0"
+            },
+            "packageExtensions": {
+                "ext-pnpm": { "peerDependencies": { "helper-a": "^1.0.0" } },
+                "ext-shadow": { "peerDependencies": { "helper-b": "^1.0.0" } }
+            }
+        }
+    }))
+    .expect("valid root package.json");
+    root_package.lpm = Some(lpm_workspace::LpmConfig {
+        overrides: HashMap::from([("shadowed-by-lpm".to_string(), "2.0.0".to_string())]),
+        workspace_yaml_package_extensions: Some(serde_json::json!({
+            "ext-shadow": { "peerDependencies": { "helper-b": "^2.0.0" } }
+        })),
+        ..Default::default()
+    });
+
+    // Installing at workspace root passes `package == workspace_root`; `pnpm.packageExtensions`
+    // must NOT be merged a second time and clobber `pnpm-workspace.yaml` or `lpm.packageExtensions`.
+    let mut catalog_resolutions = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_package,
+        workspace_root: Some(&root_package),
+        catalog_resolutions: &mut catalog_resolutions,
+    })
+    .expect("pnpm.overrides and pnpm.packageExtensions should resolve");
+
+    assert_eq!(
+        state.pnpm_overrides.get("only-pnpm").map(String::as_str),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        state
+            .override_set
+            .entries()
+            .find(|e| e.raw_key == "only-pnpm")
+            .map(|e| e.source),
+        Some(lpm_resolver::OverrideSource::PnpmOverrides)
+    );
+    assert_eq!(
+        state
+            .override_set
+            .entries()
+            .find(|e| e.raw_key == "shadowed-by-lpm")
+            .map(|e| (e.source, e.target.raw())),
+        Some((lpm_resolver::OverrideSource::LpmOverrides, "2.0.0"))
+    );
+
+    let mut ext_shadow_peers = std::collections::BTreeMap::new();
+    let mut ext_shadow_meta = std::collections::BTreeMap::new();
+    state.package_extensions.apply_to_peer_manifest(
+        &lpm_resolver::CanonicalKey::npm("ext-shadow"),
+        &lpm_resolver::NpmVersion::parse("1.0.0").unwrap(),
+        &mut ext_shadow_peers,
+        &mut ext_shadow_meta,
+    );
+    assert_eq!(
+        ext_shadow_peers.get("helper-b").map(String::as_str),
+        Some("^2.0.0"),
+        "pnpm-workspace.yaml packageExtensions must win over root pnpm.packageExtensions"
+    );
+
+    let mut ext_pnpm_peers = std::collections::BTreeMap::new();
+    let mut ext_pnpm_meta = std::collections::BTreeMap::new();
+    state.package_extensions.apply_to_peer_manifest(
+        &lpm_resolver::CanonicalKey::npm("ext-pnpm"),
+        &lpm_resolver::NpmVersion::parse("1.0.0").unwrap(),
+        &mut ext_pnpm_peers,
+        &mut ext_pnpm_meta,
+    );
+    assert_eq!(
+        ext_pnpm_peers.get("helper-a").map(String::as_str),
+        Some("^1.0.0"),
+        "root pnpm.packageExtensions must apply when not shadowed"
+    );
+}
+
+#[test]
 fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_closed() {
     let mut root_package = lpm_workspace::PackageJson {
         dependencies: HashMap::from([

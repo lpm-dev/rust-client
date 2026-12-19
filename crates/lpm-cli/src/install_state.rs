@@ -1910,7 +1910,8 @@ impl<'a> FreshnessPaths<'a> {
 
 const SYNC_NOOP_PROOF_VERSION_V2: &str = "v2";
 const SYNC_NOOP_PROOF_VERSION_V3: &str = "v3";
-const SYNC_NOOP_PROOF_VERSION: &str = "v4";
+const SYNC_NOOP_PROOF_VERSION_V4: &str = "v4";
+const SYNC_NOOP_PROOF_VERSION: &str = "v5";
 const SYNC_NOOP_FLAG_ELIGIBLE: u8 = 1 << 0;
 const SYNC_NOOP_FLAG_HAS_NODE_ENGINES: u8 = 1 << 1;
 const SYNC_NOOP_FLAG_AUTO_INSTALL_PEERS: u8 = 1 << 2;
@@ -2357,7 +2358,7 @@ impl SyncNoopLockfileProof {
             let version_tag = parts.next()?;
             let (has_stamps, package_extensions_checked) = match version_tag {
                 SYNC_NOOP_PROOF_VERSION => (true, true),
-                SYNC_NOOP_PROOF_VERSION_V3 => (true, false),
+                SYNC_NOOP_PROOF_VERSION_V4 | SYNC_NOOP_PROOF_VERSION_V3 => (true, false),
                 SYNC_NOOP_PROOF_VERSION_V2 => (false, false),
                 _ => return None,
             };

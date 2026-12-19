@@ -2782,148 +2782,143 @@ fn bare_install_with_importer_snapshot_stays_fresh_without_binary_lockfile() {
 
 /// A project with `pnpm.overrides` but no LPM-readable equivalent
 /// must produce a stderr warning suggesting `lpm migrate`. Diff-aware:
-/// once `lpm.overrides` covers the same keys, the warning silences.
-#[test]
-fn install_warns_when_pnpm_overrides_dropped() {
+#[tokio::test]
+async fn install_honors_pnpm_overrides_directly_without_drift_warning() {
+    let mock = MockRegistry::start().await;
+    mock.with_full_package_metadata(
+        "leaf-pkg",
+        "1.1.0",
+        &[
+            (
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("leaf-pkg", "1.0.0")),
+            ),
+            (
+                "1.1.0",
+                serde_json::json!({}),
+                Some(make_tarball("leaf-pkg", "1.1.0")),
+            ),
+        ],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "parent-pkg",
+            "version": "1.0.0",
+            "dependencies": { "leaf-pkg": "1.0.0" }
+        }),
+        &[],
+    )
+    .await;
+
     let project = TempProject::empty(
         r#"{
-        "name": "drift",
+        "name": "pnpm-overrides-direct",
         "version": "1.0.0",
-        "dependencies": {},
+        "dependencies": {
+            "parent-pkg": "1.0.0"
+        },
         "pnpm": {
             "overrides": {
-                "lodash": "^4.17.21"
+                "leaf-pkg": "1.1.0"
             }
         }
     }"#,
     );
 
-    let output = lpm(&project)
+    let output = lpm_with_registry(&project, &mock.url())
         .args(["install"])
         .output()
         .expect("failed to run lpm install");
 
     assert!(
         output.status.success(),
-        "install with empty deps should succeed"
+        "install with pnpm.overrides should succeed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr
-            .lines()
-            .any(|line| line.starts_with("! ") && line.contains("`pnpm.overrides`")),
-        "manifest compatibility warning must use a slim warning line, got:\n{stderr}"
+        !stderr.contains("LPM doesn't honor") && !stderr.contains("`pnpm.overrides`"),
+        "pnpm.overrides is honored directly and must not emit drift warning:\n{stderr}"
     );
+    let lockfile = project.read_file("lpm.lock");
     assert!(
-        stderr
-            .lines()
-            .any(|line| line.contains("fix:") && line.contains("lpm migrate")),
-        "manifest compatibility warning must include a slim fix detail row, got:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("warning:"),
-        "manifest compatibility warning must not use the legacy warning label, got:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("`pnpm.overrides`") && stderr.contains("LPM doesn't honor"),
-        "expected stderr warning, got:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("lpm migrate"),
-        "warning should suggest lpm migrate, got:\n{stderr}"
+        lockfile.contains("version = \"1.1.0\"") && !lockfile.contains("name = \"leaf-pkg\"\nversion = \"1.0.0\""),
+        "expected leaf-pkg overridden to 1.1.0 via pnpm.overrides:\n{lockfile}"
     );
 }
 
-/// `--json` mode silences the warning to keep stdout JSON contract
-/// intact. Giving automation a structured
-/// surface for the same signal via `lpm doctor`.
-#[test]
-fn install_pnpm_overrides_warning_silenced_under_json() {
+#[tokio::test]
+async fn install_lpm_overrides_takes_precedence_over_pnpm_overrides() {
+    let mock = MockRegistry::start().await;
+    mock.with_full_package_metadata(
+        "leaf-pkg",
+        "1.2.0",
+        &[
+            (
+                "1.0.0",
+                serde_json::json!({}),
+                Some(make_tarball("leaf-pkg", "1.0.0")),
+            ),
+            (
+                "1.1.0",
+                serde_json::json!({}),
+                Some(make_tarball("leaf-pkg", "1.1.0")),
+            ),
+            (
+                "1.2.0",
+                serde_json::json!({}),
+                Some(make_tarball("leaf-pkg", "1.2.0")),
+            ),
+        ],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "parent-pkg",
+            "version": "1.0.0",
+            "dependencies": { "leaf-pkg": "1.0.0" }
+        }),
+        &[],
+    )
+    .await;
+
     let project = TempProject::empty(
         r#"{
-        "name": "drift",
+        "name": "pnpm-overrides-precedence",
         "version": "1.0.0",
-        "dependencies": {},
+        "dependencies": {
+            "parent-pkg": "1.0.0"
+        },
         "pnpm": {
-            "overrides": {
-                "lodash": "^4.17.21"
-            }
-        }
-    }"#,
-    );
-
-    let output = lpm(&project)
-        .args(["--json", "install"])
-        .output()
-        .expect("failed to run lpm install --json");
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !(stderr.contains("`pnpm.overrides`") && stderr.contains("LPM doesn't honor")),
-        "warning must be silenced under --json, but found in stderr:\n{stderr}"
-    );
-}
-
-/// Drift case: same raw key in both `pnpm.overrides` and
-/// `lpm.overrides` but DIFFERENT targets means LPM isn't honoring the
-/// pnpm intent. The warning must fire — silencing it would hide the
-/// exact divergence the feature is meant to surface.
-#[test]
-fn install_warns_when_pnpm_and_lpm_targets_diverge() {
-    let project = TempProject::empty(
-        r#"{
-        "name": "drift-target",
-        "version": "1.0.0",
-        "dependencies": {},
-        "pnpm": {
-            "overrides": { "lodash": "^4.17.21" }
+            "overrides": { "leaf-pkg": "1.1.0" }
         },
         "lpm": {
-            "overrides": { "lodash": "^4.18.0" }
+            "overrides": { "leaf-pkg": "1.2.0" }
         }
     }"#,
     );
 
-    let output = lpm(&project)
+    let output = lpm_with_registry(&project, &mock.url())
         .args(["install"])
         .output()
         .expect("failed to run lpm install");
 
+    assert!(
+        output.status.success(),
+        "install should succeed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("`pnpm.overrides`") && stderr.contains("LPM doesn't honor"),
-        "warning must fire when pnpm and lpm targets diverge for the same key, got:\n{stderr}"
+        !stderr.contains("LPM doesn't honor"),
+        "must not emit drift warning:\n{stderr}"
     );
-}
-
-/// Diff-aware: when `lpm.overrides` already covers all `pnpm.overrides`
-/// keys (the post-migrate steady state), the warning must silence.
-#[test]
-fn install_pnpm_overrides_warning_silent_when_lpm_side_covers_keys() {
-    let project = TempProject::empty(
-        r#"{
-        "name": "post-migrate-steady-state",
-        "version": "1.0.0",
-        "dependencies": {},
-        "pnpm": {
-            "overrides": { "lodash": "^4.17.21" }
-        },
-        "lpm": {
-            "overrides": { "lodash": "^4.17.21" }
-        }
-    }"#,
-    );
-
-    let output = lpm(&project)
-        .args(["install"])
-        .output()
-        .expect("failed to run lpm install");
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lockfile = project.read_file("lpm.lock");
     assert!(
-        !(stderr.contains("`pnpm.overrides`") && stderr.contains("LPM doesn't honor")),
-        "post-migrate steady state should be silent, but warning fired:\n{stderr}"
+        lockfile.contains("version = \"1.2.0\""),
+        "lpm.overrides must win over pnpm.overrides:\n{lockfile}"
     );
 }
 

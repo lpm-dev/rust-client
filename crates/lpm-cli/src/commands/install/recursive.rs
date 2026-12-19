@@ -2598,6 +2598,7 @@ fn target_lockfile_is_replay_ready(
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
+        &overrides.pnpm_overrides,
         overrides.override_catalogs,
         None,
         allow_unused_patches,
@@ -4855,6 +4856,7 @@ mod tests {
             lpm_common::PackageInstanceId::derive("lodash", "4.17.21", source, "root/lodash");
         let mut importer = validation::importer_snapshot_for_current_manifest(
             package,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
