@@ -20,6 +20,7 @@
 //! ```
 
 pub mod bin_path;
+pub mod broker_requests;
 pub mod broker_session;
 pub mod child_io;
 pub mod dag;

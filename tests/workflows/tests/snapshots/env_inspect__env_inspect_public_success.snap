@@ -43,6 +43,7 @@ expression: success_json
     "problems": []
   },
   "brokered": null,
+  "broker_request": null,
   "broker_suggestion": null,
   "vault_id": "<VAULT_ID>",
   "vault_url": "lpm-vault://open?vault=<VAULT_ID>&env=default&key=DB_POOL_MAX_CONNECTIONS"
