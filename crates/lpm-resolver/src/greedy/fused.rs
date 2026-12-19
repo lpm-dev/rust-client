@@ -5245,10 +5245,8 @@ pub(super) async fn resolve_fused_pass(
             .await
             .inspect_err(|_| memory.failed_at_fixed_point = true)?;
 
-            if synthesized.is_empty() {
+            if synthesized.is_empty() && state.peer_requirements.is_empty() {
                 metadata_jobs.abort_unpromoted_prefetches();
-                // Fixed point reached: no more edges, no more peer
-                // requirements that needed synthesis. Done.
                 break;
             }
 
@@ -5367,10 +5365,25 @@ pub(super) async fn resolve_fused_pass(
     peer_conflicts.sort_by(|a, b| a.canonical.cmp(&b.canonical));
     // Drain the override apply trace before `state` is moved by
     // `into_resolved_packages`. Same shape + order contract as the walker arm.
-    let applied_overrides = state.overrides.take_hits();
+    let mut applied_overrides = state.overrides.take_hits();
     let work_stats = state.work_stats;
     let peer_timing = state.peer_work_stats.snapshot();
     let packages = state.into_resolved_packages(&cache, &root_aliases);
+    if applied_overrides.iter().any(|hit| hit.to_version != "-") {
+        let installed_names: HashSet<String> = packages
+            .iter()
+            .map(|package| package.package.canonical_name())
+            .collect();
+        applied_overrides.retain(|hit| {
+            if hit.to_version == "-" {
+                true
+            } else if let Some(alias) = crate::ranges::parse_npm_alias(&hit.to_version) {
+                installed_names.contains(&alias.target)
+            } else {
+                installed_names.contains(&hit.package)
+            }
+        });
+    }
     let (
         selected_package_count,
         selected_unique_canonical_count,

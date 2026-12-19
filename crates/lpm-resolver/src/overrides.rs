@@ -188,6 +188,15 @@ pub enum OverrideTarget {
     },
     /// Remove a transitive dependency edge completely (`"-"`).
     Remove,
+    /// Redirect the dependency to a different registry package (`"npm:<pkg>[@<range>]"`).
+    Alias {
+        /// The original target string (e.g. `"npm:node-fetch-native@^1.6.0"`).
+        raw: String,
+        /// Target package name to resolve instead of the selector's package.
+        package: String,
+        /// Target version or range for `package` (always `PinnedVersion` or `Range`).
+        target: Box<OverrideTarget>,
+    },
 }
 
 impl OverrideTarget {
@@ -196,11 +205,25 @@ impl OverrideTarget {
             OverrideTarget::PinnedVersion { raw, .. } => raw,
             OverrideTarget::Range { raw, .. } => raw,
             OverrideTarget::Remove => "-",
+            OverrideTarget::Alias { raw, .. } => raw,
         }
     }
 
     pub fn is_remove(&self) -> bool {
         matches!(self, OverrideTarget::Remove)
+    }
+
+    pub fn is_alias(&self) -> bool {
+        matches!(self, OverrideTarget::Alias { .. })
+    }
+
+    pub fn as_alias(&self) -> Option<(&str, &OverrideTarget)> {
+        match self {
+            OverrideTarget::Alias {
+                package, target, ..
+            } => Some((package.as_str(), target.as_ref())),
+            _ => None,
+        }
     }
 
     pub(crate) fn semantically_eq(&self, other: &Self) -> bool {
@@ -211,6 +234,18 @@ impl OverrideTarget {
             ) => a == b,
             (OverrideTarget::Range { raw: a, .. }, OverrideTarget::Range { raw: b, .. }) => a == b,
             (OverrideTarget::Remove, OverrideTarget::Remove) => true,
+            (
+                OverrideTarget::Alias {
+                    package: pa,
+                    target: ta,
+                    ..
+                },
+                OverrideTarget::Alias {
+                    package: pb,
+                    target: tb,
+                    ..
+                },
+            ) => pa == pb && ta.semantically_eq(tb),
             _ => false,
         }
     }
@@ -230,6 +265,7 @@ pub struct NpmRangeMatcher {
 impl NpmRangeMatcher {
     pub fn parse(input: &str) -> Result<Self, OverrideError> {
         let inner = NpmRange::parse(input).map_err(|e| OverrideError::InvalidRange {
+            key: None,
             input: input.to_string(),
             detail: e,
         })?;
@@ -424,6 +460,23 @@ impl OverrideHit {
         }
     }
 
+    pub(crate) fn aliased(
+        entry: &OverrideEntry,
+        package: String,
+        natural: Option<&NpmVersion>,
+        parent: Option<&str>,
+    ) -> Self {
+        Self {
+            raw_key: entry.raw_key.clone(),
+            source: entry.source,
+            package,
+            from_version: natural.map(ToString::to_string),
+            to_version: entry.target.raw().to_string(),
+            via_parent: parent.map(str::to_string),
+            via_parent_versions: Vec::new(),
+        }
+    }
+
     pub(crate) fn with_parent_version(mut self, version: Option<&NpmVersion>) -> Self {
         if let Some(v) = version {
             self.via_parent_versions.push(v.to_string());
@@ -461,6 +514,8 @@ struct OverrideSetInner {
     split_targets: HashSet<String>,
     /// Precomputed flag: whether any entry removes a dependency (`"-"`).
     has_removals: bool,
+    /// Precomputed flag: whether any entry redirects to another package (`"npm:..."`).
+    has_aliases: bool,
     /// Precomputed flag: whether any path entry restricts its parent version.
     has_parent_ranges: bool,
     /// Pre-computed canonical fingerprint of the parsed set. Used to
@@ -489,6 +544,7 @@ impl OverrideSet {
                 entries_by_target: HashMap::new(),
                 split_targets: HashSet::new(),
                 has_removals: false,
+                has_aliases: false,
                 has_parent_ranges: false,
                 fingerprint: empty_fingerprint(),
             })
@@ -532,7 +588,18 @@ impl OverrideSet {
             let mut sorted_items: Vec<(&String, &String)> = map.iter().collect();
             sorted_items.sort_by_key(|(a, _)| *a);
             for (raw_key, raw_target) in sorted_items {
-                let entry = parse_one(source, raw_key, raw_target)?;
+                let entry = parse_one(source, raw_key, raw_target).map_err(|err| match err {
+                    OverrideError::InvalidRange {
+                        key: None,
+                        input,
+                        detail,
+                    } => OverrideError::InvalidRange {
+                        key: Some(raw_key.clone()),
+                        input,
+                        detail,
+                    },
+                    other => other,
+                })?;
                 let key = (
                     source.priority(),
                     source,
@@ -580,6 +647,7 @@ impl OverrideSet {
             HashMap::with_capacity(entries.len());
         let mut split_targets = HashSet::new();
         let mut has_removals = false;
+        let mut has_aliases = false;
         let mut has_parent_ranges = false;
         for (idx, e) in entries.iter().enumerate() {
             let target = e.selector.target_name();
@@ -594,9 +662,16 @@ impl OverrideSet {
             if e.target.is_remove() {
                 has_removals = true;
             }
+            if e.target.is_alias() {
+                has_aliases = true;
+            }
             if e.selector.has_parent_range() {
                 has_parent_ranges = true;
             }
+        }
+
+        if has_aliases {
+            detect_unconditional_alias_cycles(&entries)?;
         }
 
         let fingerprint = compute_fingerprint(&entries);
@@ -608,6 +683,7 @@ impl OverrideSet {
                 entries_by_target,
                 split_targets,
                 has_removals,
+                has_aliases,
                 has_parent_ranges,
                 fingerprint,
             }),
@@ -853,6 +929,84 @@ impl OverrideSet {
         Some(entry)
     }
 
+    pub fn has_aliases(&self) -> bool {
+        self.inner.has_aliases
+    }
+
+    pub fn find_unconditional_alias(
+        &self,
+        canonical_name: &str,
+        parent_canonical: Option<&str>,
+        parent_version: Option<&NpmVersion>,
+    ) -> Option<&OverrideEntry> {
+        if !self.inner.has_aliases {
+            return None;
+        }
+        let candidate_indices = self.inner.entries_by_target.get(canonical_name)?;
+
+        let mut best_unranged_path: Option<((u8, u8), &OverrideEntry)> = None;
+        let mut best_ranged_non_alias_path: Option<(u8, u8)> = None;
+        let mut best_unranged_name: Option<(u8, &OverrideEntry)> = None;
+        let mut best_ranged_non_alias_name_priority: Option<u8> = None;
+
+        for &idx in candidate_indices {
+            let entry = &self.inner.entries[idx];
+            match &entry.selector {
+                OverrideSelector::Path {
+                    parent: p,
+                    parent_range,
+                    name,
+                    range,
+                } if parent_canonical.is_some_and(|parent| p == parent)
+                    && name == canonical_name
+                    && parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv))) =>
+                {
+                    let key = (entry.source.priority(), u8::from(parent_range.is_some()));
+                    if range.is_some() {
+                        if best_ranged_non_alias_path.is_none_or(|best| key > best) {
+                            best_ranged_non_alias_path = Some(key);
+                        }
+                    } else if best_unranged_path.is_none_or(|(best_key, _)| key > best_key) {
+                        best_unranged_path = Some((key, entry));
+                    }
+                }
+                OverrideSelector::NameRange { name, .. } if name == canonical_name => {
+                    let prio = entry.source.priority();
+                    if best_ranged_non_alias_name_priority.is_none_or(|best| prio > best) {
+                        best_ranged_non_alias_name_priority = Some(prio);
+                    }
+                }
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let prio = entry.source.priority();
+                    if best_unranged_name.is_none_or(|(best_prio, _)| prio > best_prio) {
+                        best_unranged_name = Some((prio, entry));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((unranged_key, entry)) = best_unranged_path {
+            if best_ranged_non_alias_path.is_some_and(|ranged_key| ranged_key >= unranged_key) {
+                return None;
+            }
+            return entry.target.is_alias().then_some(entry);
+        }
+        if best_ranged_non_alias_path.is_some() {
+            return None;
+        }
+        let (name_prio, entry) = best_unranged_name?;
+        if !entry.target.is_alias() {
+            return None;
+        }
+        if best_ranged_non_alias_name_priority.is_some_and(|ranged_prio| ranged_prio >= name_prio) {
+            return None;
+        }
+        Some(entry)
+    }
+
     /// True if any declared `"-"` override rule could apply to `(canonical_name,
     /// parent_canonical, parent_version)` without being unconditionally shadowed
     /// by a higher-precedence non-removal rule, ignoring leaf version filters
@@ -997,7 +1151,9 @@ pub fn override_selector_target_name(raw_key: &str) -> Result<String, OverrideEr
     if raw_key.trim().is_empty() {
         return Err(OverrideError::EmptyKey);
     }
-    Ok(parse_selector(raw_key)?.target_name().to_string())
+    Ok(parse_selector(raw_key, OverrideSource::Resolutions)?
+        .target_name()
+        .to_string())
 }
 
 /// Errors emitted during override parsing. Every variant is a hard
@@ -1022,7 +1178,14 @@ pub enum OverrideError {
     InvalidTarget { key: String, detail: String },
 
     #[error("override range {input:?} is invalid: {detail}")]
-    InvalidRange { input: String, detail: String },
+    InvalidRange {
+        key: Option<String>,
+        input: String,
+        detail: String,
+    },
+
+    #[error("cyclic alias override detected involving {key:?}: {detail}")]
+    CyclicAlias { key: String, detail: String },
 
     #[error(
         "conflicting override selectors {first_key:?} and {second_key:?} in {origin} normalize to the same selector with different targets"
@@ -1032,6 +1195,21 @@ pub enum OverrideError {
         first_key: String,
         second_key: String,
     },
+}
+
+impl OverrideError {
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            OverrideError::EmptyKey => None,
+            OverrideError::EmptyTarget { key }
+            | OverrideError::InvalidKey { key, .. }
+            | OverrideError::MultiSegmentPath { key, .. }
+            | OverrideError::InvalidTarget { key, .. }
+            | OverrideError::CyclicAlias { key, .. } => Some(key.as_str()),
+            OverrideError::InvalidRange { key, .. } => key.as_deref(),
+            OverrideError::ConflictingSelectors { first_key, .. } => Some(first_key.as_str()),
+        }
+    }
 }
 
 // ── Internal parser helpers ──────────────────────────────────────────
@@ -1104,7 +1282,7 @@ fn parse_one(
         });
     }
 
-    let selector = parse_selector(raw_key)?;
+    let selector = parse_selector(raw_key, source)?;
     let target = parse_target(raw_key, raw_target)?;
 
     Ok(OverrideEntry {
@@ -1115,20 +1293,28 @@ fn parse_one(
     })
 }
 
+/// Strip Yarn Berry's `npm:` protocol prefix from a selector range (e.g. `@npm:^6.1.1` → `^6.1.1`).
+fn strip_selector_npm_protocol(raw_range: &str) -> &str {
+    raw_range.strip_prefix("npm:").unwrap_or(raw_range)
+}
+
 /// Parse the *key* half of an override entry into a selector.
 ///
 /// Grammar:
 /// ```text
 /// selector := name
-///           | name "@" range
-///           | parent [ "@" parent_range ] ">" name [ "@" range ]
+///           | name "@" [ "npm:" ] range
+///           | parent [ "@" [ "npm:" ] parent_range ] ">" name [ "@" [ "npm:" ] range ]
 /// ```
 ///
-/// Multi-segment paths (more than one path separator `>`) are rejected here.
-/// Semver comparators (`>=1.0.0`, `>1.0.0`) inside a segment's `@range` are not
-/// treated as path separators.
-fn parse_selector(key: &str) -> Result<OverrideSelector, OverrideError> {
-    let segments = lpm_common::split_override_selector_segments(key);
+/// For Yarn `resolutions`, leading `**/` globs and scope-aware `/` path
+/// separators are also accepted and normalized to the same selector IR.
+fn parse_selector(key: &str, source: OverrideSource) -> Result<OverrideSelector, OverrideError> {
+    let segments = if source == OverrideSource::Resolutions {
+        lpm_common::split_yarn_resolution_segments(key)
+    } else {
+        lpm_common::split_override_selector_segments(key)
+    };
     if segments.len() > 2 {
         return Err(OverrideError::MultiSegmentPath {
             key: key.to_string(),
@@ -1148,9 +1334,11 @@ fn parse_selector(key: &str) -> Result<OverrideSelector, OverrideError> {
         let (parent_name, parent_range_raw) = split_name_at_range(parent_raw)?;
         validate_package_name(&parent_name, key)?;
         let parent_range = if let Some(raw_range) = parent_range_raw {
-            let parsed = NpmRangeMatcher::parse(&raw_range)?;
+            let effective = strip_selector_npm_protocol(&raw_range);
+            let parsed = NpmRangeMatcher::parse(effective)?;
             if parsed.is_dist_tag() {
                 return Err(OverrideError::InvalidRange {
+                    key: Some(key.to_string()),
                     input: raw_range,
                     detail: "dist-tags are not supported in override parent version ranges; use a semver version or range".to_string(),
                 });
@@ -1161,7 +1349,7 @@ fn parse_selector(key: &str) -> Result<OverrideSelector, OverrideError> {
         };
         (Some((parent_name, parent_range)), leaf)
     } else {
-        (None, key.trim())
+        (None, segments[0].trim())
     };
 
     // Split leaf into (name, optional range).
@@ -1169,7 +1357,8 @@ fn parse_selector(key: &str) -> Result<OverrideSelector, OverrideError> {
     validate_package_name(&name, key)?;
 
     let range = if let Some(r) = range {
-        Some(NpmRangeMatcher::parse(&r)?)
+        let effective = strip_selector_npm_protocol(&r);
+        Some(NpmRangeMatcher::parse(effective)?)
     } else {
         None
     };
@@ -1285,9 +1474,60 @@ fn parse_target(raw_key: &str, raw_target: &str) -> Result<OverrideTarget, Overr
         return Ok(OverrideTarget::Remove);
     }
 
-    // Try parsing as a pinned exact version first. NpmVersion::parse
-    // accepts plain versions like "2.0.0" and pre-release tails like
-    // "2.0.0-beta.1". It rejects ranges (^, ~, etc.).
+    if let Some(npm_body) = trimmed.strip_prefix("npm:") {
+        let body = npm_body.trim();
+        if body.is_empty() {
+            return Err(OverrideError::InvalidTarget {
+                key: raw_key.to_string(),
+                detail: format!("{trimmed:?} is neither a valid version, range, nor \"-\""),
+            });
+        }
+        // Yarn Berry protocol-prefixed version/range (e.g. `npm:1.2.3`, `npm:^1.2.3`, `npm:v1.2.3`, `npm:x`, `npm:*`, `npm:latest`).
+        // Store the normalized version/range body (without `npm:`) so downstream
+        // `NpmRange::parse_registry_spec(target.raw())` callers parse it cleanly.
+        if let Ok(version) = NpmVersion::parse(body) {
+            return Ok(OverrideTarget::PinnedVersion {
+                raw: body.to_string(),
+                version,
+            });
+        }
+        let looks_like_protocol_range = body == "latest"
+            || body.eq_ignore_ascii_case("x")
+            || body.as_bytes().first().is_some_and(|b| {
+                matches!(b, b'^' | b'~' | b'>' | b'<' | b'=' | b'*' | b'0'..=b'9')
+            })
+            || (matches!(body.as_bytes().first(), Some(b'v' | b'V'))
+                && body.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+        if looks_like_protocol_range && let Ok(range) = NpmRangeMatcher::parse(body) {
+            return Ok(OverrideTarget::Range {
+                raw: body.to_string(),
+                range,
+            });
+        }
+        // npm alias replacement (e.g. `npm:node-fetch-native@^1.6.0` or `npm:react-is`).
+        if let Some(alias) = crate::ranges::parse_npm_alias(trimmed)
+            && validate_package_name(&alias.target, raw_key).is_ok()
+        {
+            let inner = parse_version_or_range_target(raw_key, &alias.range)?;
+            return Ok(OverrideTarget::Alias {
+                raw: trimmed.to_string(),
+                package: alias.target,
+                target: Box::new(inner),
+            });
+        }
+        return Err(OverrideError::InvalidTarget {
+            key: raw_key.to_string(),
+            detail: format!("{trimmed:?} is neither a valid version, range, npm: alias, nor \"-\""),
+        });
+    }
+
+    parse_version_or_range_target(raw_key, trimmed)
+}
+
+fn parse_version_or_range_target(
+    raw_key: &str,
+    trimmed: &str,
+) -> Result<OverrideTarget, OverrideError> {
     if let Ok(version) = NpmVersion::parse(trimmed) {
         return Ok(OverrideTarget::PinnedVersion {
             raw: trimmed.to_string(),
@@ -1295,7 +1535,6 @@ fn parse_target(raw_key: &str, raw_target: &str) -> Result<OverrideTarget, Overr
         });
     }
 
-    // Fall back to range. NpmRange accepts ^, ~, ||, hyphen ranges, *.
     match NpmRangeMatcher::parse(trimmed) {
         Ok(range) => Ok(OverrideTarget::Range {
             raw: trimmed.to_string(),
@@ -1336,6 +1575,58 @@ fn normalized_selector_key(selector: &OverrideSelector) -> String {
             key
         }
     }
+}
+
+fn detect_unconditional_alias_cycles(entries: &[OverrideEntry]) -> Result<(), OverrideError> {
+    let mut alias_edges: HashMap<&str, (&str, &str)> = HashMap::new();
+    for entry in entries {
+        if let OverrideSelector::Name { name } = &entry.selector
+            && let Some((alias_pkg, _)) = entry.target.as_alias()
+            && name.as_str() != alias_pkg
+        {
+            alias_edges
+                .entry(name.as_str())
+                .or_insert((alias_pkg, entry.raw_key.as_str()));
+        }
+    }
+    if alias_edges.is_empty() {
+        return Ok(());
+    }
+    // 3-color DFS (Visiting / Visited) detects cycles in O(N) instead of O(N^2).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VisitState {
+        Visiting,
+        Visited,
+    }
+    let mut state: HashMap<&str, VisitState> = HashMap::with_capacity(alias_edges.len());
+    let mut path: Vec<&str> = Vec::new();
+    for (&start, &(_, start_key)) in &alias_edges {
+        if state.contains_key(start) {
+            continue;
+        }
+        path.clear();
+        let mut cursor = start;
+        while let Some(&(next, _)) = alias_edges.get(cursor) {
+            match state.get(cursor).copied() {
+                Some(VisitState::Visiting) => {
+                    return Err(OverrideError::CyclicAlias {
+                        key: start_key.to_string(),
+                        detail: format!("'{cursor}' aliases to '{next}' forming a cycle"),
+                    });
+                }
+                Some(VisitState::Visited) => break,
+                None => {
+                    state.insert(cursor, VisitState::Visiting);
+                    path.push(cursor);
+                    cursor = next;
+                }
+            }
+        }
+        for node in path.drain(..) {
+            state.insert(node, VisitState::Visited);
+        }
+    }
+    Ok(())
 }
 
 /// SHA-256 fingerprint over the canonical representation of the parsed
@@ -2246,5 +2537,120 @@ mod tests {
                 .is_none(),
             "contradictory unspaced || branches must not match any version"
         );
+    }
+
+    #[test]
+    fn parse_accepts_npm_alias_override_target_and_versionless_npm_target() {
+        let set = OverrideSet::parse(
+            &map(&[]),
+            &map(&[
+                ("node-fetch", "npm:node-fetch-native@^1.6.0"),
+                ("react-is", "npm:react-is"),
+            ]),
+            &map(&[]),
+        )
+        .expect("npm: alias override targets must parse");
+        let fetch = set
+            .find_match("node-fetch", &v("2.7.0"), None)
+            .expect("node-fetch override");
+        assert_eq!(fetch.target.raw(), "npm:node-fetch-native@^1.6.0");
+        let react_is = set
+            .find_match("react-is", &v("18.2.0"), None)
+            .expect("react-is override");
+        assert_eq!(react_is.target.raw(), "npm:react-is");
+    }
+
+    #[test]
+    fn parse_accepts_yarn_resolutions_slash_paths_glob_prefix_and_npm_protocol_ranges() {
+        let set = OverrideSet::parse(
+            &map(&[]),
+            &map(&[]),
+            &map(&[
+                (
+                    "@testing-library/react-native/jest-matcher-utils",
+                    "^29.0.0",
+                ),
+                ("ansi-escapes/type-fest", "^2.0.0"),
+                ("**/isomorphic-fetch/node-fetch", "^2.6.7"),
+                ("@codspeed/core@npm:^6.1.1", "6.1.1"),
+                ("foo", "npm:^1.2.3"),
+            ]),
+        )
+        .expect("Yarn resolutions selectors and npm: range targets must parse");
+
+        assert!(
+            set.find_match(
+                "jest-matcher-utils",
+                &v("28.0.0"),
+                Some("@testing-library/react-native")
+            )
+            .is_some()
+        );
+        assert!(
+            set.find_match("type-fest", &v("1.0.0"), Some("ansi-escapes"))
+                .is_some()
+        );
+        assert!(
+            set.find_match("node-fetch", &v("2.0.0"), Some("isomorphic-fetch"))
+                .is_some()
+        );
+        assert!(
+            set.find_match("@codspeed/core", &v("6.2.0"), None)
+                .is_some()
+        );
+        assert!(set.find_match("foo", &v("1.0.0"), None).is_some());
+
+        // lpm.overrides must remain strict on slash paths.
+        assert!(
+            OverrideSet::parse(
+                &map(&[("ansi-escapes/type-fest", "^2.0.0")]),
+                &map(&[]),
+                &map(&[]),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_rejects_cyclic_unconditional_alias_overrides() {
+        let err = OverrideSet::parse(
+            &map(&[]),
+            &map(&[("a", "npm:b@^1.0.0"), ("b", "npm:a@^1.0.0")]),
+            &map(&[]),
+        )
+        .expect_err("mutual unconditional alias cycle must be rejected");
+        assert!(matches!(err, OverrideError::CyclicAlias { .. }));
+    }
+
+    #[test]
+    fn find_unconditional_alias_defers_to_more_specific_ranged_alias() {
+        let set = OverrideSet::parse(
+            &map(&[]),
+            &map(&[("foo@^1.0.0", "npm:bar@^2.0.0"), ("foo", "npm:baz@^3.0.0")]),
+            &map(&[]),
+        )
+        .expect("overrides must parse");
+        assert!(
+            set.find_unconditional_alias("foo", None, None).is_none(),
+            "ranged alias on foo must inhibit unconditional alias shortcut"
+        );
+    }
+
+    #[test]
+    fn parse_target_handles_yarn_npm_protocol_latest_v_prefix_and_x() {
+        let set = OverrideSet::parse(
+            &map(&[]),
+            &map(&[]),
+            &map(&[
+                ("a", "npm:latest"),
+                ("b", "npm:v1.2.3"),
+                ("c", "npm:x"),
+                ("d", "npm:^2.0.0"),
+            ]),
+        )
+        .expect("Yarn npm: protocol targets must parse as non-alias ranges/versions");
+        assert!(!set.has_aliases());
+        let d = set.find_match("d", &v("1.0.0"), None).unwrap();
+        assert_eq!(d.target.raw(), "^2.0.0");
     }
 }

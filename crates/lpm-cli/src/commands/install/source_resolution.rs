@@ -468,7 +468,9 @@ impl LinkFolder {
 /// file, a symlink loop).
 pub(crate) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
     match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => path.canonicalize().map(LinkFolder::Folder),
+        Ok(metadata) if metadata.is_dir() => {
+            crate::workspace_discovery_cache::canonicalize_cached(path).map(LinkFolder::Folder)
+        }
         Ok(metadata) if metadata.is_file() => Err(std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
             "a regular file; use `file:` for a tarball, or for a folder to copy",
@@ -482,6 +484,46 @@ pub(crate) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// Enforce that a `workspace:<relative-path>` target belongs to an active
+/// workspace and stays strictly inside its canonical workspace root.
+pub(super) fn validate_workspace_relative_target(
+    base_dir: &Path,
+    local_name: &str,
+    raw_spec: &str,
+    rel_path: &str,
+    resolved_target: &Path,
+) -> Result<(), LpmError> {
+    if rel_path.contains('\0')
+        || rel_path.contains('\\')
+        || Path::new(rel_path).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        })
+    {
+        return Err(LpmError::InstallPolicy(format!(
+            "dep '{local_name}' uses invalid workspace relative path '{raw_spec}'"
+        )));
+    }
+    let workspace = crate::workspace_discovery_cache::discover_workspace(base_dir)
+        .map_err(|e| LpmError::Workspace(e.to_string()))?
+        .ok_or_else(|| {
+            LpmError::Workspace(format!(
+                "dep '{local_name}' uses '{raw_spec}', which requires a workspace"
+            ))
+        })?;
+    let canonical_root = crate::workspace_discovery_cache::canonicalize_cached(&workspace.root)
+        .unwrap_or_else(|_| workspace.root.clone());
+    if !resolved_target.starts_with(&canonical_root) {
+        return Err(LpmError::InstallPolicy(format!(
+            "dep '{local_name}' uses '{raw_spec}' which resolves outside the workspace root ({})",
+            canonical_root.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The [`LinkFolder`] of a `link:` path the file system doesn't find, at
@@ -675,8 +717,31 @@ pub(super) fn prepare_install_routing_context(
     let setup_route_table_ms = setup_route_t.elapsed().as_millis();
 
     if !json_output {
-        for warning in route_table.npmrc_warnings() {
-            output::warn(&lpm_common::sanitize_terminal_inline(warning));
+        let warnings = route_table.npmrc_warnings();
+        if !warnings.is_empty() {
+            static EMITTED_NPMRC_WARNINGS: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::OnceLock::new();
+            let to_emit: Vec<&str> = {
+                let mut seen = EMITTED_NPMRC_WARNINGS
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                warnings
+                    .iter()
+                    .filter_map(|warning| {
+                        if seen.contains(warning.as_str()) {
+                            None
+                        } else {
+                            seen.insert(warning.clone());
+                            Some(warning.as_str())
+                        }
+                    })
+                    .collect()
+            };
+            for warning in to_emit {
+                output::warn(&lpm_common::sanitize_terminal_inline(warning));
+            }
         }
     }
     warn_about_npmrc_security_settings(&route_table);
@@ -687,13 +752,15 @@ pub(super) fn prepare_install_routing_context(
         client.base_url(),
         client.npm_registry_url(),
     );
-    maybe_emit_install_resolving_phase(
-        client,
-        pkg_name,
-        &eager_origins,
-        is_add_invocation,
-        json_output,
-    );
+    if !(deps.is_empty() && super::workspace::in_recursive_install()) {
+        maybe_emit_install_resolving_phase(
+            client,
+            pkg_name,
+            &eager_origins,
+            is_add_invocation,
+            json_output,
+        );
+    }
 
     Ok(InstallRoutingContext {
         route_table,
@@ -832,15 +899,19 @@ impl VisitedFolders {
 struct WorkspaceOverlapIndex<'a> {
     members: &'a [WorkspaceMemberLink],
     by_canonical_path: HashMap<CanonicalWorkspacePathKey, &'a WorkspaceMemberLink>,
-    by_name: HashMap<&'a str, &'a WorkspaceMemberLink>,
+    by_name: HashMap<&'a str, Option<&'a WorkspaceMemberLink>>,
 }
 
 impl<'a> WorkspaceOverlapIndex<'a> {
     fn new(members: &'a [WorkspaceMemberLink]) -> Self {
         let mut by_canonical_path = HashMap::with_capacity(members.len());
-        let mut by_name = HashMap::with_capacity(members.len());
+        let mut by_name: HashMap<&'a str, Option<&'a WorkspaceMemberLink>> =
+            HashMap::with_capacity(members.len());
         for member in members {
-            by_name.entry(member.name.as_str()).or_insert(member);
+            by_name
+                .entry(member.name.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(member));
             if let Ok(member_realpath) =
                 crate::workspace_discovery_cache::canonicalize_cached(member.resolution_dir())
             {
@@ -888,7 +959,7 @@ impl<'a> WorkspaceOverlapIndex<'a> {
 
     #[inline]
     fn get_by_name(&self, name: &str) -> Option<&'a WorkspaceMemberLink> {
-        self.by_name.get(name).copied()
+        self.by_name.get(name).copied().flatten()
     }
 
     fn is_workspace_member(&self, source_realpath: &Path) -> bool {
@@ -1310,6 +1381,7 @@ pub(super) fn copies_missing_member_edges(
                 .raw_spec
                 .strip_prefix("file:")
                 .or_else(|| spec.raw_spec.strip_prefix("link:"))
+                .or_else(|| lpm_workspace::workspace_relative_path(&spec.raw_spec))
                 .and_then(|path| folder.join(path).canonicalize().ok())
                 .is_some_and(|target| {
                     index
@@ -1750,6 +1822,59 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     return Err(LpmError::PackageJson(format!(
                         "dep '{local_name}' in package.json has an invalid version range: {detail}"
                     )));
+                }
+            }
+            Ok(lpm_resolver::Specifier::Workspace(path))
+                if lpm_workspace::workspace_relative_path(raw).is_some() =>
+            {
+                let abs_path = project_dir.join(&path);
+                let target_res = link_target(&abs_path);
+                let unavailable = match target_res {
+                    Ok(LinkFolder::Folder(ref resolved)) => {
+                        validate_workspace_relative_target(
+                            project_dir,
+                            local_name,
+                            raw,
+                            &path,
+                            resolved,
+                        )?;
+                        None
+                    }
+                    Ok(LinkFolder::Missing(ref resolved)) if store_v2.is_some() => {
+                        validate_workspace_relative_target(
+                            project_dir,
+                            local_name,
+                            raw,
+                            &path,
+                            resolved,
+                        )?;
+                        None
+                    }
+                    Ok(LinkFolder::Missing(folder)) => {
+                        validate_workspace_relative_target(
+                            project_dir,
+                            local_name,
+                            raw,
+                            &path,
+                            &folder,
+                        )?;
+                        Some(store_v1_missing_link_error(&[(local_name.clone(), folder)]))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                        return Err(link_target_error(local_name, &path, &abs_path, &error));
+                    }
+                    Err(error) => Some(LpmError::DependencySource(format!(
+                        "dep '{local_name}' uses workspace: path specifier '{path}' but the \
+                         resolved path ({}) is unreadable: {error}",
+                        abs_path.display()
+                    ))),
+                };
+                if let Some(err) = unavailable {
+                    if inherited_optional_registry_roots.contains(local_name) {
+                        unavailable_optional_sources.push(local_name.clone());
+                        continue;
+                    }
+                    return Err(err);
                 }
             }
             Err(_)
@@ -2863,6 +2988,12 @@ pub(super) fn partition_non_registry_dependency_specs(
                 specs.link_specs.push((local_name.clone(), path));
                 false
             }
+            Ok(lpm_resolver::Specifier::Workspace(path))
+                if lpm_workspace::workspace_relative_path(raw).is_some() =>
+            {
+                specs.link_specs.push((local_name.clone(), path));
+                false
+            }
             Ok(lpm_resolver::Specifier::Git { url, refspec }) => {
                 specs
                     .git_specs
@@ -3597,7 +3728,11 @@ pub(super) fn classify_source_dep(
     dep_name: &str,
 ) -> Result<DepKind, LpmError> {
     if raw.starts_with("workspace:") {
-        return Ok(DepKind::Workspace);
+        return if lpm_workspace::workspace_relative_path(raw).is_some() {
+            Ok(DepKind::Link)
+        } else {
+            Ok(DepKind::Workspace)
+        };
     }
 
     let unsupported_transitive = |kind: &str| -> LpmError {
@@ -3614,6 +3749,11 @@ pub(super) fn classify_source_dep(
     match lpm_resolver::Specifier::parse(raw) {
         Ok(lpm_resolver::Specifier::SemverRange(_))
         | Ok(lpm_resolver::Specifier::NpmAlias { .. }) => Ok(DepKind::Registry),
+        Ok(lpm_resolver::Specifier::Workspace(_))
+            if lpm_workspace::workspace_relative_path(raw).is_some() =>
+        {
+            Ok(DepKind::Link)
+        }
         Ok(lpm_resolver::Specifier::Workspace(_)) => Ok(DepKind::Workspace),
         Ok(lpm_resolver::Specifier::Link { .. }) => Ok(DepKind::Link),
         Ok(lpm_resolver::Specifier::File { path }) => {
@@ -4407,9 +4547,12 @@ fn recurse_local_source_deps_with_index(
             }
             DepKind::FileDir | DepKind::Link => {
                 let link = matches!(spec.kind, DepKind::Link);
+                let is_workspace_rel = lpm_workspace::workspace_relative_path(&spec.raw_spec);
                 let path_str = if let Some(p) = spec.raw_spec.strip_prefix("file:") {
                     p
                 } else if let Some(p) = spec.raw_spec.strip_prefix("link:") {
+                    p
+                } else if let Some(p) = is_workspace_rel {
                     p
                 } else {
                     continue;
@@ -4417,10 +4560,30 @@ fn recurse_local_source_deps_with_index(
                 let abs = source_dir.join(path_str);
                 let realpath = if link {
                     match link_target(&abs) {
-                        Ok(LinkFolder::Folder(realpath)) => realpath,
+                        Ok(LinkFolder::Folder(realpath)) => {
+                            if is_workspace_rel.is_some() {
+                                validate_workspace_relative_target(
+                                    source_dir,
+                                    &spec.local_name,
+                                    &spec.raw_spec,
+                                    path_str,
+                                    &realpath,
+                                )?;
+                            }
+                            realpath
+                        }
                         Ok(LinkFolder::Missing(path))
                             if workspace_transitives.links_missing_folders() =>
                         {
+                            if is_workspace_rel.is_some() {
+                                validate_workspace_relative_target(
+                                    source_dir,
+                                    &spec.local_name,
+                                    &spec.raw_spec,
+                                    path_str,
+                                    &path,
+                                )?;
+                            }
                             if let Some(existing_source) = visited.links.get(&path) {
                                 spec.target_source = Some(existing_source.clone());
                                 continue;

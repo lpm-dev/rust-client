@@ -846,7 +846,7 @@ impl CachedPackageInfo {
 
     #[inline]
     pub fn range_satisfies(&self, range: &NpmRange, version: &NpmVersion) -> bool {
-        range.satisfies_with_dist_tag(version, self.tagged_version_for_range(range))
+        range.satisfies_with_dist_tag_lookup(version, |tag| self.dist_tag_version(tag))
     }
 
     pub fn dist(&self, version: &str) -> Option<CachedDistInfo> {

@@ -2,6 +2,7 @@ use super::package_dir::{live_package_dir, live_package_dir_with_v2};
 use super::script_execution::{build_lifecycle_path, platform_shell_invocation};
 use super::trust::{classify_package_worst_tier, is_scope_trusted, name_matches_trusted_scope};
 use super::*;
+use lpm_security::SecurityPolicy;
 use lpm_security::script_hash::compute_script_hash;
 use lpm_security::triage::StaticTier;
 use lpm_store::PackageStore;
@@ -1490,6 +1491,7 @@ fn stale_detection_finds_packages_without_scripts() {
             "phantom".into(),
         ]),
         minimum_release_age_secs: 0,
+        denied_build_packages: std::collections::HashSet::new(),
     };
     let scriptable = [
         ScriptablePackage {
@@ -1576,6 +1578,7 @@ fn rich_policy_with(
     SecurityPolicy {
         trusted_dependencies: TrustedDependencies::Rich(map),
         minimum_release_age_secs: 0,
+        denied_build_packages: std::collections::HashSet::new(),
     }
 }
 
@@ -1615,6 +1618,7 @@ fn build_strict_gate_legacy_bare_name_runs_with_warning() {
     let policy = SecurityPolicy {
         trusted_dependencies: TrustedDependencies::Legacy(vec!["esbuild".to_string()]),
         minimum_release_age_secs: 0,
+        denied_build_packages: std::collections::HashSet::new(),
     };
     let trust =
         policy.can_run_scripts_strict("esbuild", "0.25.1", Some("sha512-x"), Some("sha256-y"));
@@ -1650,6 +1654,7 @@ fn build_strict_gate_legacy_upgraded_at_star_does_not_auto_trust() {
     let policy = SecurityPolicy {
         trusted_dependencies: td,
         minimum_release_age_secs: 0,
+        denied_build_packages: std::collections::HashSet::new(),
     };
     let trust =
         policy.can_run_scripts_strict("esbuild", "0.25.1", Some("sha512-x"), Some("sha256-y"));
@@ -5709,4 +5714,79 @@ fn a_direct_link_folder_without_a_manifest_offers_no_command() {
         "{:?}",
         tools.workspace_read_dirs
     );
+}
+
+#[test]
+fn build_denied_package_is_excluded_even_under_allow_script_policy_and_all() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pnpm-workspace.yaml"),
+        "ignoredBuiltDependencies:\n  - denied-pkg\n",
+    )
+    .unwrap();
+    let policy = SecurityPolicy::from_package_json(&dir.path().join("package.json"));
+    let scripts = HashMap::from([("postinstall".to_string(), "node install.js".to_string())]);
+    let reason = evaluate_trust(
+        dir.path(),
+        "denied-pkg",
+        "1.0.0",
+        None,
+        &scripts,
+        &policy,
+        dir.path(),
+        ScriptPolicy::Allow,
+        false,
+        &crate::capability::CapabilitySet::default(),
+        &crate::capability::UserBound::default(),
+        None,
+    );
+    assert_eq!(reason, TrustReason::BuildDenied);
+    assert!(!reason.is_trusted());
+
+    let denied = ScriptablePackage {
+        instance_id: None,
+        name: "denied-pkg".into(),
+        version: "1.0.0".into(),
+        integrity: None,
+        wrapper_id: None,
+        store_path: "denied-pkg".into(),
+        pristine_path: "pristine".into(),
+        source_integrity: "sha512-unused".into(),
+        graph_key_digest: None,
+        scripts: scripts.clone(),
+        is_built: false,
+        build_marker_key: None,
+        is_trusted: false,
+        trust_reason: reason,
+    };
+    let untrusted = ScriptablePackage {
+        instance_id: None,
+        name: "other-pkg".into(),
+        version: "1.0.0".into(),
+        integrity: None,
+        wrapper_id: None,
+        store_path: "other-pkg".into(),
+        pristine_path: "pristine".into(),
+        source_integrity: "sha512-unused".into(),
+        graph_key_digest: None,
+        scripts,
+        is_built: false,
+        build_marker_key: None,
+        is_trusted: false,
+        trust_reason: TrustReason::Untrusted,
+    };
+    let scriptable = vec![denied, untrusted];
+
+    let allow_selected = widen_to_build_by_policy(&scriptable, false, ScriptPolicy::Allow);
+    assert_eq!(allow_selected.len(), 1);
+    assert_eq!(allow_selected[0].name, "other-pkg");
+
+    let all_selected = widen_to_build_by_policy(&scriptable, true, ScriptPolicy::Deny);
+    assert_eq!(all_selected.len(), 1);
+    assert_eq!(all_selected[0].name, "other-pkg");
 }

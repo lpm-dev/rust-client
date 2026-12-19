@@ -364,10 +364,69 @@ async fn run_selected_workspace_install(
 
         let validation_started = Instant::now();
         validation::validate_project_layout(&workspace.root)?;
+        let preflight_packages: HashMap<&Path, &lpm_workspace::PackageJson> =
+            std::iter::once((workspace.root.as_path(), &workspace.root_package))
+                .chain(
+                    workspace
+                        .members
+                        .iter()
+                        .map(|m| (m.path.as_path(), &m.package)),
+                )
+                .collect();
+        let preflight_members = super::workspace::workspace_member_index(Some(&workspace))?;
         for target in &targets {
             crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(&target.path)?;
             if target.path != workspace.root {
                 validation::validate_project_layout(&target.path)?;
+            }
+            if let Some(pkg) = preflight_packages.get(target.path.as_path()).copied() {
+                let has_protocol_dep = pkg
+                    .dependencies
+                    .values()
+                    .chain(
+                        (!options.omit_policy.dev)
+                            .then_some(&pkg.dev_dependencies)
+                            .into_iter()
+                            .flat_map(HashMap::values),
+                    )
+                    .chain(
+                        (!options.omit_policy.optional)
+                            .then_some(&pkg.optional_dependencies)
+                            .into_iter()
+                            .flat_map(HashMap::values),
+                    )
+                    .chain(pkg.peer_dependencies.values())
+                    .any(|spec| spec.starts_with("workspace:") || spec.starts_with("catalog:"));
+                if !has_protocol_dep {
+                    continue;
+                }
+                let mut check_deps = pkg.dependencies.clone();
+                if !options.omit_policy.dev {
+                    for (name, range) in &pkg.dev_dependencies {
+                        check_deps.entry(name.clone()).or_insert_with(|| range.clone());
+                    }
+                }
+                if !options.omit_policy.optional {
+                    check_deps.extend(
+                        pkg.optional_dependencies
+                            .iter()
+                            .map(|(name, range)| (name.clone(), range.clone())),
+                    );
+                }
+                super::workspace::validate_workspace_self_dependencies(pkg, &mut check_deps)?;
+                if check_deps.values().any(|spec| spec.starts_with("catalog:")) {
+                    lpm_workspace::resolve_catalog_protocol(
+                        &mut check_deps,
+                        &workspace.root_package.catalogs,
+                    )
+                    .map_err(|error| {
+                        LpmError::Workspace(format!("catalog resolution failed: {error}"))
+                    })?;
+                }
+                let _ = super::workspace::extract_indexed_workspace_protocol_deps(
+                    &mut check_deps,
+                    &preflight_members,
+                )?;
             }
         }
         let validation_ms = duration_ms(validation_started.elapsed());
@@ -713,6 +772,8 @@ async fn run_selected_workspace_install(
             .then(|| client.clone_with_metadata_memory_cache());
         let client = workspace_client.as_ref().unwrap_or(client);
         let workspace_root = workspace.root.clone();
+        let shared_root_route_table =
+            super::source_resolution::load_install_route_table(&workspace_root, client).ok();
         let lpm_root = lpm_common::LpmRoot::from_env()?;
         let locked_integrities = &workspace_lockfile_coordinator.locked_integrities;
         let options = Arc::new(options);
@@ -918,6 +979,7 @@ async fn run_selected_workspace_install(
                             Arc::clone(&shared_managed_policy),
                             Arc::clone(&socket_scope),
                             Arc::clone(&firewall_live_verdicts),
+                            shared_root_route_table.clone(),
                             recursive_target,
                             &mut outcomes,
                         );
@@ -1025,7 +1087,6 @@ async fn run_selected_workspace_install(
                 }
             }
 
-            let mut frozen_commit_validated = false;
             if first_error.is_none()
                 && let (Some(root), Some(member_bins)) =
                     (root_deferring_member_bins, &deferred_root_member_bins)
@@ -1037,57 +1098,27 @@ async fn run_selected_workspace_install(
             {
                 first_error = Some(error);
             }
-            if first_error.is_none()
-                && !options.skip_root_lifecycle
-                && let Some((index, path, lifecycle)) = deferred_root_after_install
-            {
-                let required_importers = outcomes
-                    .iter()
-                    .flatten()
-                    .map(|outcome| outcome.importer.clone())
-                    .collect::<Vec<_>>();
-                if workspace_frozen
-                    && let Err(error) =
-                        workspace_lockfile_coordinator.validate_frozen_commit(&required_importers)
-                {
-                    first_error = Some(error);
-                } else {
-                    frozen_commit_validated = workspace_frozen;
-                    let hook_start = Instant::now();
-                    if let Err(error) =
-                        lifecycle.run_after_successful_install(&path, options.json_output)
-                    {
-                        first_error = Some(error);
-                    } else {
-                        workspace_freshness_cache.invalidate();
-                        if let Some(outcome) = outcomes[index].as_mut() {
-                            outcome.duration_ms = outcome
-                                .duration_ms
-                                .saturating_add(duration_ms(hook_start.elapsed()));
-                        }
-                    }
-                }
-            }
 
             match first_error {
                 Some(error) => Err(error),
                 None => Ok((
                     active_workspace,
                     outcomes.into_iter().flatten().collect::<Vec<_>>(),
-                    frozen_commit_validated,
+                    deferred_root_after_install,
                     completion,
                 )),
             }
         };
-        let (active_workspace, outcomes, frozen_commit_validated, completion) = match scheduler.await {
-            Ok(result) => result,
-            Err(error) => {
-                return Err(rollback_workspace_project_state(
-                    &workspace_project_state_coordinator,
-                    error,
-                ));
-            }
-        };
+        let (active_workspace, mut outcomes, deferred_root_after_install, completion) =
+            match scheduler.await {
+                Ok(result) => result,
+                Err(error) => {
+                    return Err(rollback_workspace_project_state(
+                        &workspace_project_state_coordinator,
+                        error,
+                    ));
+                }
+            };
         // The prefetch takes every package in the lockfile. When every
         // member ran, each of them was one a target waited for, so it only
         // has bookkeeping left; after a filtered run it can still be fetching
@@ -1125,7 +1156,7 @@ async fn run_selected_workspace_install(
         } else {
             workspace_lockfile::WorkspaceCommitMode::WriteOnly
         };
-        let commit_outcome = if frozen_commit_validated || !commits_lockfile {
+        let commit_outcome = if !commits_lockfile {
             workspace_lockfile::WorkspaceCommitOutcome {
                 committed: false,
                 wrote_lockfile: false,
@@ -1162,6 +1193,22 @@ async fn run_selected_workspace_install(
         workspace_project_state_coordinator.commit();
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
             workspace_lockfile::remove_member_lockfiles(&legacy_importers);
+        }
+        // Run deferred root lifecycle scripts (postinstall/prepare) after lockfile
+        // and node_modules commit, matching single-project install so a failing
+        // root prepare script never wipes all installed workspace node_modules.
+        if !options.skip_root_lifecycle
+            && let Some((_index, path, lifecycle)) = deferred_root_after_install
+        {
+            let hook_start = Instant::now();
+            let hook_result = lifecycle.run_after_successful_install(&path, options.json_output);
+            workspace_freshness_cache.invalidate();
+            hook_result?;
+            if let Some(outcome) = outcomes.iter_mut().find(|o| o.path == path) {
+                outcome.duration_ms = outcome
+                    .duration_ms
+                    .saturating_add(duration_ms(hook_start.elapsed()));
+            }
         }
         if dedupe_skip_workspace_mutation {
             if !dedupe_capture_only {
@@ -1407,6 +1454,7 @@ fn spawn_workspace_target_install(
     shared_managed_policy: Arc<crate::security_approval::ManagedPolicyCache>,
     socket_scope: Arc<super::socket_firewall::SocketScope>,
     firewall_live_verdicts: Arc<super::firewall::WorkspaceFirewallVerdictCache>,
+    shared_root_route_table: Option<lpm_registry::RouteTable>,
     recursive_target: super::workspace::RecursiveTarget,
     outcomes: &mut [Option<WorkspaceInstallOutcome>],
 ) {
@@ -1444,6 +1492,7 @@ fn spawn_workspace_target_install(
                 root_provider_fingerprint,
                 root_manifest_stamp,
                 any_script_ran,
+                shared_root_route_table,
             );
             let install = crate::trust_snapshot::with_spawned_scope(
                 trust_snapshot_scope,
@@ -1512,6 +1561,7 @@ async fn run_workspace_target_install(
     root_provider_fingerprint: Option<Arc<str>>,
     root_manifest_stamp: Option<RootManifestStamp>,
     any_script_ran: Arc<AtomicBool>,
+    shared_root_route_table: Option<lpm_registry::RouteTable>,
 ) -> Result<TargetTaskResult, LpmError> {
     crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(&plan.path)?;
     if !options.skip_root_lifecycle {
@@ -1553,7 +1603,11 @@ async fn run_workspace_target_install(
     let capture = options
         .json_output
         .then(|| report_capture::new_summary_capture(TARGET_REPORT_FIELDS));
-    let route_table = if locked_integrities.is_some() || options.firewall_bypass_report.is_some() {
+    let route_table = if !member_has_nested_npmrc(&plan.path, &scoped_workspace.root)
+        && let Some(root_table) = shared_root_route_table
+    {
+        Some(root_table)
+    } else if locked_integrities.is_some() || options.firewall_bypass_report.is_some() {
         Some(super::source_resolution::load_install_route_table(
             &plan.path, &client,
         )?)
@@ -2462,7 +2516,7 @@ struct ReplayReadinessContext<'a> {
 
 fn member_has_nested_npmrc(project_dir: &Path, workspace_root: &Path) -> bool {
     let mut current = project_dir;
-    while current != workspace_root {
+    while current != workspace_root && current.starts_with(workspace_root) {
         if current.join(".npmrc").is_file() {
             return true;
         }
@@ -2512,9 +2566,11 @@ fn target_lockfile_is_replay_ready(
 
     let mut deps = manifest_install_deps(package);
     if normalize_jsr_manifest_deps(&mut deps).is_err()
-        || deps
-            .values()
-            .any(|specifier| specifier.starts_with("file:") || specifier.starts_with("link:"))
+        || deps.values().any(|specifier| {
+            specifier.starts_with("file:")
+                || specifier.starts_with("link:")
+                || lpm_workspace::workspace_relative_path(specifier).is_some()
+        })
         || workspace::extract_indexed_workspace_protocol_deps(&mut deps, members).is_err()
     {
         return false;

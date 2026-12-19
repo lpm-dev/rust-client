@@ -4964,6 +4964,48 @@ async fn peer_drain_skips_optional_when_required_sibling_satisfied() {
 }
 
 #[tokio::test]
+async fn peer_drain_never_synthesizes_ambient_peer_for_root_package_itself() {
+    let root_deps = crate::resolve::RootDependencies::required(HashMap::from([(
+        "@hono/node-server".to_string(),
+        "^1.0.0".to_string(),
+    )]))
+    .with_root_package("hono", NpmVersion::parse("5.0.3").unwrap());
+    let mut state = ResolveState::new_with_root_dependencies_and_policy(
+        root_deps,
+        OverrideSet::empty(),
+        true,
+        ResolverPolicy::default(),
+    );
+    let _root = push_node(&mut state, CanonicalKey::Root, "0.0.0");
+    let consumer = push_node(&mut state, CanonicalKey::npm("@hono/node-server"), "1.14.0");
+    state.peer_requirements.push(mk_peer_req(
+        consumer,
+        "hono",
+        CanonicalKey::npm("hono"),
+        "^5.0.0",
+        false,
+    ));
+
+    let fetched = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetched_cb = fetched.clone();
+    let synth = drain_peer_requirements_one_pass(&mut state, true, move |_canonical| {
+        fetched_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { Ok(mk_info_arc(&["5.0.3"], &[])) }
+    })
+    .await
+    .unwrap();
+    assert!(
+        synth.is_empty(),
+        "root package hono@5.0.3 must satisfy peer hono without ambient synthesis: {synth:?}"
+    );
+    assert_eq!(
+        fetched.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "peer drain must not fetch registry packument for root self-peer"
+    );
+}
+
+#[tokio::test]
 async fn peer_drain_does_not_modify_consumer_children() {
     // The drain pass MUST NOT add the synthesized peer to the
     // consumer's `children` list. Children is dependency-only;

@@ -25,6 +25,10 @@ pub struct RootDependencies {
     pub(crate) promoted_non_direct_names: HashSet<String>,
     /// For a workspace union, which importer declared each synthetic root.
     pub(crate) union_declarations: Option<UnionDeclarations>,
+    /// The project's own `(name, version)` from `package.json`, when declared.
+    /// Prevents peer auto-install from fetching a second copy of the package
+    /// itself from the registry when a devDependency lists it in `peerDependencies`.
+    pub(crate) root_package: Option<(String, NpmVersion)>,
 }
 
 /// The importers behind a workspace union's synthetic roots.
@@ -43,6 +47,11 @@ impl RootDependencies {
             dependencies,
             ..Self::default()
         }
+    }
+
+    pub fn with_root_package(mut self, name: impl Into<String>, version: NpmVersion) -> Self {
+        self.root_package = Some((name.into(), version));
+        self
     }
 
     /// Builds resolver input with the named root edges treated as optional.

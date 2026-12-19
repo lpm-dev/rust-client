@@ -35,6 +35,7 @@ mod github_source;
 mod gitignore;
 mod lifecycle;
 mod linking;
+pub(crate) use linking::security_policy_with_workspace_denials;
 mod locked_integrity;
 mod lockfile;
 pub(crate) use lockfile::compile_package_extensions;
@@ -100,8 +101,8 @@ pub(crate) use github_source::github_archive_url;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
-pub(crate) use lockfile::expand_override_map_references;
 use lockfile::*;
+pub(crate) use lockfile::{expand_override_map_references, filter_unsupported_yarn_resolutions};
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
 pub(crate) use manifest::finalize_packages_in_manifest;
@@ -1607,14 +1608,61 @@ async fn run_install_pipeline(
             project_dir,
         ))
     };
-    let dependency_engine_policy =
-        Arc::new(crate::engine_check::prepare_dependency_policy_in_context(
+    let dependency_engine_policy = Arc::new(
+        match crate::engine_check::prepare_dependency_policy_in_context(
             project_dir,
             policy_project_dir,
             cli_no_engine_strict,
             json_output,
             node_versions,
-        )?);
+        ) {
+            Ok(policy) => policy,
+            Err(err @ LpmError::EngineMismatch(_))
+                if matches!(&err, LpmError::EngineMismatch(ctx) if ctx.engine == "node")
+                    && !offline
+                    && expectations
+                        .dedupe_options
+                        .as_ref()
+                        .is_none_or(|opts| opts.output_mode != InstallOutputMode::CaptureOnly)
+                    && crate::commands::run::has_explicit_node_runtime_selector(
+                        policy_project_dir,
+                    ) =>
+            {
+                let effective_frozen = match frozen_lockfile {
+                    FrozenLockfileMode::Always => true,
+                    FrozenLockfileMode::Never => false,
+                    FrozenLockfileMode::Auto => install_running_in_ci(),
+                };
+                match crate::commands::run::prepare_node_runtime_for_engine_fallback(
+                    policy_project_dir,
+                    effective_frozen,
+                )
+                .await
+                {
+                    Ok(lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins))
+                        if !bins.is_empty() =>
+                    {
+                        crate::engine_check::prepare_dependency_policy_in_context(
+                            project_dir,
+                            policy_project_dir,
+                            cli_no_engine_strict,
+                            json_output,
+                            crate::engine_check::NodeVersionReuse::refreshing(),
+                        )?
+                    }
+                    Ok(_) => return Err(err),
+                    Err(runtime_err @ (LpmError::Lockfile(_) | LpmError::InstallPolicy(_))) => {
+                        return Err(runtime_err);
+                    }
+                    Err(runtime_err) if lpm_common::platform::detect_libc() == Some("musl") => {
+                        return Err(runtime_err);
+                    }
+                    Err(_) => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        },
+    );
     // Round 2: hold a shared lock on the store for the
     // entire install pipeline. Multiple concurrent installs share it
     // freely; `lpm cache prune --apply` and `lpm store clean` (which take it
@@ -2255,6 +2303,11 @@ async fn run_with_options_under_store_lock(
             declared
                 .entry(name.clone())
                 .or_insert_with(|| range.clone());
+        }
+        if let Some(self_name) = pkg.name.as_ref() {
+            declared
+                .entry(self_name.clone())
+                .or_insert_with(|| pkg.version.clone().unwrap_or_else(|| "*".to_string()));
         }
         declared
     };
@@ -3519,6 +3572,7 @@ async fn run_with_options_under_store_lock(
         route_table: route_table.clone(),
         project_dir,
         policy_project_dir,
+        self_package_name: pkg.name.as_deref(),
         packages,
         packages_for_lockfile,
         store: store.clone(),
@@ -3844,8 +3898,21 @@ async fn run_with_options_under_store_lock(
 
         if !phantom_result.phantom_imports.is_empty() {
             eprintln!();
+            let member_label = if policy_project_dir != project_dir {
+                let rel_member = project_dir
+                    .strip_prefix(policy_project_dir)
+                    .unwrap_or(project_dir)
+                    .display()
+                    .to_string();
+                match pkg.name.as_deref() {
+                    Some(name) => format!(" in {name} ({rel_member})"),
+                    None => format!(" in {rel_member}"),
+                }
+            } else {
+                String::new()
+            };
             install_ui::warn_untrusted(&format!(
-                "{} phantom dependency import(s) detected:",
+                "{} phantom dependency import(s) detected{member_label}:",
                 phantom_result.phantom_imports.len()
             ));
             for phantom in phantom_result.phantom_imports.iter().take(5) {

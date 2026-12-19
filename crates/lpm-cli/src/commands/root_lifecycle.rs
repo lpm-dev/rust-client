@@ -234,10 +234,18 @@ impl RootProjectLifecycle {
         runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     ) -> Result<(), LpmError> {
         if !json_output {
-            install_ui::phase_line(crate::install_ui::terminal_line!(
-                "Running root lifecycle {}",
-                install_ui::yellow(script.phase)
-            ));
+            if let Some(pkg_name) = self.package_name.as_deref() {
+                install_ui::phase_line(crate::install_ui::terminal_line!(
+                    "Running lifecycle {} ({})",
+                    install_ui::yellow(script.phase),
+                    install_ui::dim(pkg_name)
+                ));
+            } else {
+                install_ui::phase_line(crate::install_ui::terminal_line!(
+                    "Running root lifecycle {}",
+                    install_ui::yellow(script.phase)
+                ));
+            }
         }
 
         let (command, node_gyp) = match &script.command {

@@ -82,7 +82,7 @@ fn collect_catalog_references_from_overrides(
 }
 
 fn override_selector_leaf_name(selector: &str) -> Option<&str> {
-    let segments = lpm_common::split_override_selector_segments(selector);
+    let segments = lpm_common::split_yarn_resolution_segments(selector);
     let leaf = segments.last()?.trim();
     if leaf.is_empty() {
         return None;
@@ -136,44 +136,74 @@ pub fn prune_unused_package_json_catalogs(
     Ok(true)
 }
 
-fn prune_json_catalogs(doc: &mut serde_json::Value, references: &CatalogReferences) -> bool {
-    let Some(root) = doc.as_object_mut() else {
-        return false;
-    };
-    let Some(catalogs) = root
-        .get_mut("catalogs")
-        .and_then(|value| value.as_object_mut())
-    else {
-        return false;
-    };
-
+fn prune_json_catalog_map(
+    container: &mut serde_json::Map<String, serde_json::Value>,
+    references: &CatalogReferences,
+) -> bool {
     let mut changed = false;
-    let catalog_names: Vec<String> = catalogs.keys().cloned().collect();
-    for catalog_name in catalog_names {
-        let Some(entries) = catalogs
-            .get_mut(&catalog_name)
-            .and_then(|value| value.as_object_mut())
-        else {
-            continue;
-        };
-        let package_names: Vec<String> = entries.keys().cloned().collect();
+
+    if let Some(default_entries) = container
+        .get_mut("catalog")
+        .and_then(|value| value.as_object_mut())
+    {
+        let package_names: Vec<String> = default_entries.keys().cloned().collect();
         for package_name in package_names {
-            if !catalog_reference_exists(references, &catalog_name, &package_name) {
-                entries.remove(&package_name);
+            if !catalog_reference_exists(references, "default", &package_name) {
+                default_entries.remove(&package_name);
                 changed = true;
             }
         }
-        if entries.is_empty() {
-            catalogs.remove(&catalog_name);
+        if default_entries.is_empty() {
+            container.remove("catalog");
             changed = true;
         }
     }
 
-    if catalogs.is_empty() {
-        root.remove("catalogs");
-        changed = true;
+    if let Some(catalogs) = container
+        .get_mut("catalogs")
+        .and_then(|value| value.as_object_mut())
+    {
+        let catalog_names: Vec<String> = catalogs.keys().cloned().collect();
+        for catalog_name in catalog_names {
+            let Some(entries) = catalogs
+                .get_mut(&catalog_name)
+                .and_then(|value| value.as_object_mut())
+            else {
+                continue;
+            };
+            let package_names: Vec<String> = entries.keys().cloned().collect();
+            for package_name in package_names {
+                if !catalog_reference_exists(references, &catalog_name, &package_name) {
+                    entries.remove(&package_name);
+                    changed = true;
+                }
+            }
+            if entries.is_empty() {
+                catalogs.remove(&catalog_name);
+                changed = true;
+            }
+        }
+
+        if catalogs.is_empty() {
+            container.remove("catalogs");
+            changed = true;
+        }
     }
 
+    changed
+}
+
+fn prune_json_catalogs(doc: &mut serde_json::Value, references: &CatalogReferences) -> bool {
+    let Some(root) = doc.as_object_mut() else {
+        return false;
+    };
+    let mut changed = prune_json_catalog_map(root, references);
+    if let Some(workspaces) = root
+        .get_mut("workspaces")
+        .and_then(|value| value.as_object_mut())
+    {
+        changed |= prune_json_catalog_map(workspaces, references);
+    }
     changed
 }
 
@@ -385,6 +415,50 @@ mod tests {
         assert_eq!(doc["catalogs"]["default"]["react"], "^18.0.0");
         assert!(doc["catalogs"]["default"].get("unused").is_none());
         assert!(doc["catalogs"].get("testing").is_none());
+    }
+
+    #[test]
+    fn prune_unused_package_json_catalogs_handles_bun_workspaces_and_top_level_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let package_json_path = dir.path().join("package.json");
+        fs::write(
+            &package_json_path,
+            r#"{
+                "name": "bun-monorepo",
+                "workspaces": {
+                    "packages": ["packages/*"],
+                    "catalog": {
+                        "react": "^19.0.0",
+                        "unused": "^1.0.0"
+                    },
+                    "catalogs": {
+                        "testing": {
+                            "unused-test": "^1.0.0"
+                        }
+                    }
+                },
+                "catalog": {
+                    "unused-top": "^2.0.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut references = CatalogReferences::new();
+        references
+            .entry("default".to_string())
+            .or_default()
+            .insert("react".to_string());
+
+        let changed = prune_unused_package_json_catalogs(&package_json_path, &references).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&package_json_path).unwrap()).unwrap();
+
+        assert!(changed);
+        assert_eq!(doc["workspaces"]["packages"][0], "packages/*");
+        assert_eq!(doc["workspaces"]["catalog"]["react"], "^19.0.0");
+        assert!(doc["workspaces"]["catalog"].get("unused").is_none());
+        assert!(doc["workspaces"].get("catalogs").is_none());
+        assert!(doc.get("catalog").is_none());
     }
 
     #[test]

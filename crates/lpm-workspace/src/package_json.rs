@@ -73,6 +73,10 @@ pub struct PackageJson {
     /// nested resolution objects, which we drop during normalization.
     pub resolutions: HashMap<String, String>,
 
+    /// Top-level `overrides` keys merged in from `pnpm-workspace.yaml` so
+    /// parse errors attribute them to `pnpm-workspace.yaml` rather than `package.json`.
+    pub workspace_yaml_override_keys: std::collections::HashSet<String>,
+
     /// Top-level `overrides` and `resolutions` entries whose values are
     /// not strings. The supported entries remain usable; compatibility
     /// checks surface these ignored entries without rejecting the manifest.
@@ -206,6 +210,7 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
         dependencies_meta: dependency_meta_map_from_value(obj.get("dependenciesMeta")),
         overrides,
         resolutions,
+        workspace_yaml_override_keys: std::collections::HashSet::new(),
         unsupported_override_values,
         workspaces: optional_typed_field(obj, "workspaces")?,
         publish_config: publish_config_from_value(obj.get("publishConfig")),
@@ -219,7 +224,7 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
         scripts: lossy_string_map_from_value(obj.get("scripts")),
         gypfile: obj.get("gypfile").and_then(serde_json::Value::as_bool),
         bin: obj.get("bin").and_then(bin_config_from_value),
-        catalogs: lossy_nested_string_map_from_value(obj.get("catalogs")),
+        catalogs: catalogs_from_package_json_object(obj),
         pnpm: optional_typed_field(obj, "pnpm")?,
     })
 }
@@ -480,6 +485,44 @@ fn json_value_kind(value: &serde_json::Value) -> &'static str {
         serde_json::Value::Array(_) => "array",
         serde_json::Value::Object(_) => "nested object",
     }
+}
+
+fn merge_named_catalogs(
+    into: &mut HashMap<String, HashMap<String, String>>,
+    value: Option<&serde_json::Value>,
+) {
+    for (catalog_name, entries) in lossy_nested_string_map_from_value(value) {
+        into.entry(catalog_name).or_default().extend(entries);
+    }
+}
+
+fn merge_default_catalog(
+    into: &mut HashMap<String, HashMap<String, String>>,
+    value: Option<&serde_json::Value>,
+) {
+    let Some(obj) = value.and_then(serde_json::Value::as_object) else {
+        return;
+    };
+    let entries: HashMap<String, String> = obj
+        .iter()
+        .filter_map(|(key, val)| val.as_str().map(|s| (key.clone(), s.to_string())))
+        .collect();
+    into.entry("default".to_string())
+        .or_default()
+        .extend(entries);
+}
+
+fn catalogs_from_package_json_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> HashMap<String, HashMap<String, String>> {
+    let mut catalogs = HashMap::new();
+    if let Some(workspaces) = obj.get("workspaces").and_then(serde_json::Value::as_object) {
+        merge_default_catalog(&mut catalogs, workspaces.get("catalog"));
+        merge_named_catalogs(&mut catalogs, workspaces.get("catalogs"));
+    }
+    merge_default_catalog(&mut catalogs, obj.get("catalog"));
+    merge_named_catalogs(&mut catalogs, obj.get("catalogs"));
+    catalogs
 }
 
 fn lossy_nested_string_map_from_value(
@@ -2538,6 +2581,54 @@ mod tests {
             .get("testing")
             .expect("empty named catalog must still exist");
         assert!(testing.is_empty());
+    }
+
+    #[test]
+    fn read_package_json_loads_bun_workspaces_catalog_and_top_level_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(
+            dir.path(),
+            r#"{
+                "name": "bun-monorepo",
+                "workspaces": {
+                    "packages": ["packages/*"],
+                    "catalog": {
+                        "effect": "^3.14.0",
+                        "typescript": "npm:@typescript/typescript6@6.0.2"
+                    },
+                    "catalogs": {
+                        "react19": {
+                            "react": "19.1.0"
+                        }
+                    }
+                },
+                "catalog": {
+                    "zod": "^4.0.0",
+                    "effect": "^3.15.0"
+                }
+            }"#,
+        );
+
+        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
+        let default = pkg
+            .catalogs
+            .get("default")
+            .expect("default catalog from workspaces.catalog and top-level catalog");
+        assert_eq!(default.get("zod").map(String::as_str), Some("^4.0.0"));
+        assert_eq!(
+            default.get("effect").map(String::as_str),
+            Some("^3.15.0"),
+            "top-level catalog should take precedence over workspaces.catalog"
+        );
+        assert_eq!(
+            default.get("typescript").map(String::as_str),
+            Some("npm:@typescript/typescript6@6.0.2")
+        );
+        let react19 = pkg
+            .catalogs
+            .get("react19")
+            .expect("named catalog from workspaces.catalogs");
+        assert_eq!(react19.get("react").map(String::as_str), Some("19.1.0"));
     }
 
     #[test]

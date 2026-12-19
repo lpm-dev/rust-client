@@ -287,11 +287,11 @@ pub async fn resolve_with_shared_cache_options_and_policy_roots(
             detail: "`packageExtensions` requires the default resolver and is not supported with `LPM_RESOLVER=pubgrub`".to_string(),
         });
     }
-    if overrides.has_removals() || overrides.has_parent_ranges() {
+    if overrides.has_removals() || overrides.has_aliases() || overrides.has_parent_ranges() {
         return Err(ResolveError::DependencyFetch {
             package: "<root>".to_string(),
             version: "*".to_string(),
-            detail: "overrides using `\"-\"` removals or parent version ranges require the default resolver and are not supported with `LPM_RESOLVER=pubgrub`".to_string(),
+            detail: "overrides using `\"-\"` removals, `npm:` aliases, or parent version ranges require the default resolver and are not supported with `LPM_RESOLVER=pubgrub`".to_string(),
         });
     }
 

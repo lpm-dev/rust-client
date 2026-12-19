@@ -326,27 +326,51 @@ pub(super) fn is_direct(target: &LinkTarget) -> bool {
 }
 
 /// `<project>/node_modules/<self_name>` → `<project_dir>` symlink.
-/// Skipped if the slot is already occupied (a direct dep with the
-/// same name took the spot).
-pub(super) fn create_self_ref(project_dir: &Path, self_name: &str) -> Result<bool, LpmError> {
+/// Skipped if `claimed_by_direct_dep` is true or a non-symlink entry occupies
+/// the slot. Replaces stale/dangling absolute self-ref symlinks with the
+/// portable relative target (`..` or `../..`).
+pub(super) fn create_self_ref(
+    project_dir: &Path,
+    self_name: &str,
+    claimed_by_direct_dep: bool,
+) -> Result<bool, LpmError> {
     if !is_safe_root_link_name(self_name) {
         tracing::warn!(
             "virtual-store linker: skipping self-reference for unsafe package name: {self_name:?}"
         );
         return Ok(false);
     }
+    if claimed_by_direct_dep {
+        return Ok(false);
+    }
 
     let nm = ensure_node_modules_dir(project_dir)?;
     let link_path = nm.join(self_name);
-    if link_path.symlink_metadata().is_ok() {
-        return Ok(false);
+    let relative_target = if self_name.contains('/') {
+        Path::new("../..")
+    } else {
+        Path::new("..")
+    };
+    if let Ok(meta) = link_path.symlink_metadata() {
+        if !meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        if std::fs::read_link(&link_path).ok().as_deref() == Some(relative_target) {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        if symlink_points_to(&link_path, project_dir) {
+            return Ok(false);
+        }
+        remove_node_modules_entry(&link_path, "stale self-reference")?;
     }
     ensure_link_parent_dir(&nm, &link_path, "self-reference")?;
-    create_dir_symlink_or_junction(project_dir, &link_path).map_err(|e| {
+    create_dir_symlink_or_junction(relative_target, &link_path).map_err(|e| {
         LpmError::Store(format!(
             "virtual-store linker: failed to create self-ref symlink {} → {}: {e}",
             link_path.display(),
-            project_dir.display()
+            relative_target.display()
         ))
     })?;
     Ok(true)

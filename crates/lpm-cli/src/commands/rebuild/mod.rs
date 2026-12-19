@@ -98,7 +98,7 @@ use crate::script_policy_config::ScriptPolicy;
 use lpm_common::LpmError;
 use lpm_common::color::Painted;
 use lpm_sandbox::SandboxMode;
-use lpm_security::{EXECUTED_INSTALL_PHASES, SecurityPolicy};
+use lpm_security::EXECUTED_INSTALL_PHASES;
 use lpm_store::{PackageBaselineLayout, V2BaselineIndex};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -430,7 +430,8 @@ async fn run_under_store_lock(
     // at the `pkg_json_path.exists()` check below — i.e., lifecycle
     // scripts never executed for virtual-store installs.
     let lpm_root = lpm_common::LpmRoot::from_env()?;
-    let policy = SecurityPolicy::from_package_json(&policy_project_dir.join("package.json"));
+    let policy =
+        crate::commands::install::security_policy_with_workspace_denials(policy_project_dir);
 
     // Load lockfile to get installed packages with their scripts
     let lockfile = crate::commands::install::workspace_lockfile::read_project(project_dir)

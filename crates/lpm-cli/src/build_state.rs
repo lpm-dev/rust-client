@@ -848,6 +848,9 @@ fn compute_blocked_packages_with_metadata_and_baseline(
             package_dir: pkg_dir,
             ..
         } = package;
+        if policy.is_build_denied(name, version) {
+            return Ok(None);
+        }
         if let Some(set) = extras.execution_exclusions
             && set.contains(&(
                 name.clone(),
@@ -2097,6 +2100,7 @@ mod tests {
         SecurityPolicy {
             trusted_dependencies: TrustedDependencies::Rich(map),
             minimum_release_age_secs: 0,
+            denied_build_packages: std::collections::HashSet::new(),
         }
     }
 
@@ -2487,6 +2491,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::Legacy(vec!["esbuild".to_string()]),
             minimum_release_age_secs: 0,
+            denied_build_packages: std::collections::HashSet::new(),
         };
 
         let capture = capture_blocked_set_after_install(

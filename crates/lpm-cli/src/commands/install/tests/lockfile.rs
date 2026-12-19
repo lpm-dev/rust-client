@@ -844,6 +844,52 @@ fn lockfile_catalog_replay_rejects_snapshot_version_drift() {
 }
 
 #[test]
+fn catalog_snapshot_skips_override_catalog_entry_when_package_not_installed() {
+    let override_resolution = lpm_workspace::CatalogProtocolResolution {
+        catalog_name: "dev".to_string(),
+        package_name: "typescript".to_string(),
+        specifier: "^5.8.0".to_string(),
+        reference: "catalog:dev".to_string(),
+    };
+    let applied_overrides = vec![lpm_resolver::OverrideHit {
+        package: "typescript".to_string(),
+        from_version: Some("^4.0.0".to_string()),
+        to_version: "^5.8.0".to_string(),
+        raw_key: "typescript".to_string(),
+        source: lpm_resolver::OverrideSource::Resolutions,
+        via_parent: None,
+        via_parent_versions: Vec::new(),
+    }];
+    let selected = super::catalog_resolutions_for_lockfile(
+        &[],
+        std::slice::from_ref(&override_resolution),
+        &applied_overrides,
+        &[],
+        &HashMap::new(),
+    );
+    let snapshot = super::catalog_snapshot_from_install_packages(&selected, &[], &HashMap::new());
+    assert!(
+        snapshot.is_ok(),
+        "override catalog entry not present in installed packages should not fail catalog snapshot: {snapshot:?}"
+    );
+    assert!(snapshot.unwrap().is_empty());
+
+    let direct_selected = super::catalog_resolutions_for_lockfile(
+        &[override_resolution],
+        &[],
+        &[],
+        &[],
+        &HashMap::new(),
+    );
+    let direct_err =
+        super::catalog_snapshot_from_install_packages(&direct_selected, &[], &HashMap::new());
+    assert!(
+        direct_err.is_err(),
+        "direct dependency catalog entry missing from installed packages must still fail closed"
+    );
+}
+
+#[test]
 fn resolved_to_install_packages_preserves_same_artifact_siblings_with_exact_targets() {
     let mut left_parent = fake_resolved_at(1, "left-parent", "1.0.0", None);
     left_parent

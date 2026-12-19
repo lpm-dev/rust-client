@@ -1173,6 +1173,8 @@ fn fresh_resolved_lockfile(
         &dependency_catalog_resolutions,
         input.override_catalog_resolutions,
         input.applied_overrides,
+        persisted_packages,
+        input.linked_member_versions,
     );
     lockfile.catalogs = catalog_snapshot_from_install_packages(
         &lockfile_catalog_resolutions,
@@ -2845,6 +2847,83 @@ pub(super) fn current_catalog_resolutions(
     })
 }
 
+pub(crate) fn is_unsupported_yarn_resolution_protocol(value: &str) -> bool {
+    let t = value.trim();
+    t.starts_with("patch:")
+        || t.starts_with("link:")
+        || t.starts_with("portal:")
+        || t.starts_with("workspace:")
+}
+
+/// Filter Yarn-only resolution protocols (`patch:`, `link:`, `portal:`,
+/// `workspace:`) out of a `resolutions` map so LPM can parse the remaining
+/// semver / `npm:` entries. Emits a sanitized user-visible warning once per
+/// skipped entry when `emit_warnings` is true.
+pub(crate) fn filter_unsupported_yarn_resolutions(
+    resolutions: &HashMap<String, String>,
+    emit_warnings: bool,
+) -> Option<HashMap<String, String>> {
+    if !resolutions
+        .values()
+        .any(|v| is_unsupported_yarn_resolution_protocol(v))
+    {
+        return None;
+    }
+    let mut kept = HashMap::with_capacity(resolutions.len());
+    let mut skipped: Vec<(&str, &str)> = Vec::new();
+    for (k, v) in resolutions {
+        let t = v.trim();
+        if is_unsupported_yarn_resolution_protocol(t) {
+            skipped.push((k.as_str(), t));
+        } else {
+            kept.insert(k.clone(), v.clone());
+        }
+    }
+    if emit_warnings {
+        skipped.sort_unstable();
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let to_warn: Vec<(String, &'static str)> = {
+            let mut seen = WARNED
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            skipped
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let proto = if v.starts_with("patch:") {
+                        "patch:"
+                    } else if v.starts_with("link:") {
+                        "link:"
+                    } else if v.starts_with("portal:") {
+                        "portal:"
+                    } else {
+                        "workspace:"
+                    };
+                    let dedup_key = format!("{k}\0{proto}");
+                    if seen.insert(dedup_key) {
+                        Some((lpm_common::sanitize_terminal_inline(k).into_owned(), proto))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for (safe_key, proto) in to_warn {
+            if proto == "patch:" {
+                output::warn(&format!(
+                    "ignoring unsupported Yarn `patch:` resolution for '{safe_key}'; migrate patches to `lpm.patchedDependencies` to apply them"
+                ));
+            } else {
+                output::warn(&format!(
+                    "ignoring unsupported Yarn `{proto}` resolution for '{safe_key}'"
+                ));
+            }
+        }
+    }
+    Some(kept)
+}
+
 pub(super) fn prepare_override_resolution_state<'a>(
     input: OverrideResolutionInput<'a>,
 ) -> Result<OverrideResolutionState<'a>, LpmError> {
@@ -2881,6 +2960,12 @@ pub(super) fn prepare_override_resolution_state<'a>(
         root_manifest,
         override_catalogs,
     )?;
+    let resolutions_map: Cow<'_, HashMap<String, String>> =
+        match filter_unsupported_yarn_resolutions(resolutions_map.as_ref(), true) {
+            Some(filtered) => Cow::Owned(filtered),
+            None => resolutions_map,
+        };
+    let effective_resolutions: &HashMap<String, String> = resolutions_map.as_ref();
     let mut override_catalog_resolutions = Vec::new();
     extend_catalog_resolutions(
         &mut override_catalog_resolutions,
@@ -2909,9 +2994,22 @@ pub(super) fn prepare_override_resolution_state<'a>(
     let override_set = OverrideSet::parse(
         lpm_overrides_map.as_ref(),
         overrides_map.as_ref(),
-        resolutions_map.as_ref(),
+        effective_resolutions,
     )
-    .map_err(|error| LpmError::PackageJson(format!("invalid override in package.json: {error}")))?;
+    .map_err(|error| {
+        let from_yaml = error.key().is_some_and(|key| {
+            input.package.workspace_yaml_override_keys.contains(key)
+                || input
+                    .workspace_root
+                    .is_some_and(|root| root.workspace_yaml_override_keys.contains(key))
+        });
+        let source_label = if from_yaml {
+            "pnpm-workspace.yaml"
+        } else {
+            "package.json"
+        };
+        LpmError::PackageJson(format!("invalid override in {source_label}: {error}"))
+    })?;
 
     if override_set.has_removals() {
         for (name, spec) in input
@@ -3202,7 +3300,6 @@ fn resolve_override_targets_in_map<'a>(
             }
             if lpm_resolver::exotic_subdep_kind(&expanded).is_some()
                 || expanded.starts_with("workspace:")
-                || expanded.starts_with("npm:")
                 || expanded.starts_with("jsr:")
             {
                 return Err(LpmError::PackageJson(format!(
@@ -3265,6 +3362,8 @@ pub(super) fn catalog_resolutions_for_lockfile(
     dependency_catalog_resolutions: &[lpm_workspace::CatalogProtocolResolution],
     override_catalog_resolutions: &[lpm_workspace::CatalogProtocolResolution],
     applied_overrides: &[OverrideHit],
+    packages: &[InstallPackage],
+    linked_member_versions: &HashMap<String, String>,
 ) -> Vec<lpm_workspace::CatalogProtocolResolution> {
     let mut catalog_resolutions = Vec::with_capacity(
         dependency_catalog_resolutions.len() + override_catalog_resolutions.len(),
@@ -3272,10 +3371,16 @@ pub(super) fn catalog_resolutions_for_lockfile(
     catalog_resolutions.extend_from_slice(dependency_catalog_resolutions);
 
     for resolution in override_catalog_resolutions {
-        if applied_overrides
+        let override_applied = applied_overrides
             .iter()
-            .any(|hit| hit.package == resolution.package_name && hit.to_version != "-")
-        {
+            .any(|hit| hit.package == resolution.package_name && hit.to_version != "-");
+        if !override_applied {
+            continue;
+        }
+        let installed = resolved_catalog_version_from_install_packages(resolution, packages)
+            .is_some()
+            || linked_member_versions.contains_key(&resolution.package_name);
+        if installed {
             push_catalog_resolution(&mut catalog_resolutions, resolution.clone());
         }
     }
@@ -3326,16 +3431,24 @@ pub(super) fn resolved_catalog_version_from_install_packages(
     resolution: &lpm_workspace::CatalogProtocolResolution,
     packages: &[InstallPackage],
 ) -> Option<String> {
-    let requested_range = lpm_resolver::NpmRange::parse(&resolution.specifier).ok();
+    let alias = lpm_resolver::ranges::parse_npm_alias(&resolution.specifier);
+    let target_name = alias
+        .as_ref()
+        .map_or(resolution.package_name.as_str(), |a| a.target.as_str());
+    let range_str = alias
+        .as_ref()
+        .map_or(resolution.specifier.as_str(), |a| a.range.as_str());
+    let requested_range = lpm_resolver::NpmRange::parse(range_str).ok();
     let mut direct_match: Option<&InstallPackage> = None;
     let mut first_match: Option<&InstallPackage> = None;
     let mut best_satisfying: Option<(lpm_resolver::NpmVersion, &InstallPackage)> = None;
     let mut best_any: Option<(lpm_resolver::NpmVersion, &InstallPackage)> = None;
 
-    for package in packages
-        .iter()
-        .filter(|package| package_matches_catalog_resolution(package, &resolution.package_name))
-    {
+    for package in packages.iter().filter(|package| {
+        package_matches_catalog_resolution(package, &resolution.package_name)
+            || (target_name != resolution.package_name
+                && package_matches_catalog_resolution(package, target_name))
+    }) {
         if package
             .root_link_names
             .as_ref()
@@ -3456,21 +3569,26 @@ fn lockfile_catalog_snapshots_match_rows(
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
     };
     // An override's snapshot can name a package only other packages depend
-    // on. Gather the rows of every such package in one pass.
-    let transitive_names: HashSet<&str> = lockfile
+    // on, or alias a package to a different target name via `npm:`. Gather
+    // the rows of every such package in one pass.
+    let transitive_names: HashSet<String> = lockfile
         .catalogs
         .values()
-        .flat_map(|entries| entries.keys())
-        .map(String::as_str)
-        .filter(|package_name| !looked_up_as_root(package_name))
+        .flat_map(|entries| entries.iter())
+        .filter(|(package_name, _)| !looked_up_as_root(package_name))
+        .flat_map(|(package_name, entry)| {
+            let alias_target =
+                lpm_resolver::ranges::parse_npm_alias(&entry.specifier).map(|alias| alias.target);
+            std::iter::once(package_name.clone()).chain(alias_target)
+        })
         .collect();
     let mut transitive_rows: HashMap<&str, Vec<&lpm_lockfile::LockedPackage>> =
         HashMap::with_capacity(transitive_names.len());
     if !transitive_names.is_empty() {
         for &package in rows.packages {
-            if let Some(&package_name) = transitive_names.get(package.name.as_str()) {
+            if let Some(package_name) = transitive_names.get(package.name.as_str()) {
                 transitive_rows
-                    .entry(package_name)
+                    .entry(package_name.as_str())
                     .or_default()
                     .push(package);
             }
@@ -3505,6 +3623,13 @@ fn lockfile_catalog_snapshots_match_rows(
                     requested_spec,
                 )
             } else {
+                let alias = lpm_resolver::ranges::parse_npm_alias(&resolution.specifier);
+                let target_name = alias
+                    .as_ref()
+                    .map_or(package_name.as_str(), |a| a.target.as_str());
+                let range_str = alias
+                    .as_ref()
+                    .map_or(resolution.specifier.as_str(), |a| a.range.as_str());
                 // Its writer picked the package's best locked version for
                 // the catalog range.
                 best_locked_candidate(
@@ -3512,10 +3637,15 @@ fn lockfile_catalog_snapshots_match_rows(
                         .get(package_name.as_str())
                         .into_iter()
                         .flatten()
+                        .chain(
+                            (target_name != package_name.as_str())
+                                .then(|| transitive_rows.get(target_name))
+                                .flatten()
+                                .into_iter()
+                                .flatten(),
+                        )
                         .copied(),
-                    lpm_resolver::NpmRange::parse(&resolution.specifier)
-                        .ok()
-                        .as_ref(),
+                    lpm_resolver::NpmRange::parse(range_str).ok().as_ref(),
                 )
             };
             if locked_package.is_none_or(|package| package.version != entry.version) {
@@ -3679,6 +3809,53 @@ impl<'rows, 'a> LockedRows<'rows, 'a> {
     }
 }
 
+fn override_alias_satisfies_root_selection(
+    lockfile: &lpm_lockfile::Lockfile,
+    local_name: &str,
+    target: &str,
+    locked_version: &str,
+) -> bool {
+    for imp in lockfile.importers.values() {
+        let mut current = local_name.to_owned();
+        let mut visited = HashSet::new();
+        for _ in 0..8 {
+            if !visited.insert(current.clone()) {
+                break;
+            }
+            let mut next_hop: Option<String> = None;
+            for (key, val) in imp
+                .lpm_overrides
+                .iter()
+                .chain(&imp.overrides)
+                .chain(&imp.resolutions)
+            {
+                if lpm_resolver::override_selector_target_name(key)
+                    .ok()
+                    .as_deref()
+                    != Some(current.as_str())
+                {
+                    continue;
+                }
+                let Some(alias) = lpm_resolver::ranges::parse_npm_alias(val) else {
+                    continue;
+                };
+                if alias.target == target {
+                    if locked_version_satisfies_requested_range(locked_version, &alias.range) {
+                        return true;
+                    }
+                } else if next_hop.is_none() {
+                    next_hop = Some(alias.target);
+                }
+            }
+            let Some(next) = next_hop else {
+                break;
+            };
+            current = next;
+        }
+    }
+    false
+}
+
 pub(super) fn select_locked_root_package_from_rows<'a>(
     lockfile: &lpm_lockfile::Lockfile,
     rows: &LockedRows<'_, 'a>,
@@ -3690,6 +3867,18 @@ pub(super) fn select_locked_root_package_from_rows<'a>(
         if selection.package != target {
             return None;
         }
+        // When an alias override redirected a root dependency to a different package
+        // (`target != local_name` with a non-alias manifest specifier), verify that an
+        // importer override actually redirects `local_name` to `target` and that the
+        // locked version satisfies that override's target range.
+        let override_aliased_root = target != local_name
+            && lpm_resolver::ranges::parse_npm_alias(requested_spec).is_none()
+            && override_alias_satisfies_root_selection(
+                lockfile,
+                local_name,
+                target,
+                &selection.version,
+            );
         if lockfile.metadata.lockfile_version
             >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         {
@@ -3699,7 +3888,11 @@ pub(super) fn select_locked_root_package_from_rows<'a>(
                     && package.version == selection.version
                     && package.source == selection.source
                     && locked_source_kind_matches_requested_spec(package, requested_spec)
-                    && locked_version_satisfies_requested_range(&package.version, requested_spec)
+                    && (override_aliased_root
+                        || locked_version_satisfies_requested_range(
+                            &package.version,
+                            requested_spec,
+                        ))
             });
         }
         return rows
@@ -3713,7 +3906,11 @@ pub(super) fn select_locked_root_package_from_rows<'a>(
             })
             .filter(|package| {
                 locked_source_kind_matches_requested_spec(package, requested_spec)
-                    && locked_version_satisfies_requested_range(&package.version, requested_spec)
+                    && (override_aliased_root
+                        || locked_version_satisfies_requested_range(
+                            &package.version,
+                            requested_spec,
+                        ))
             });
     }
     if lockfile.metadata.lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
@@ -3774,10 +3971,21 @@ fn locked_source_kind_matches_requested_spec(
                 Some(Ok(lpm_lockfile::Source::Registry { .. })) | None
             )
         }
-        lpm_resolver::Specifier::Workspace(_) => matches!(
-            package.source_kind(),
-            Some(Ok(lpm_lockfile::Source::Directory { .. }))
-        ),
+        lpm_resolver::Specifier::Workspace(_) => {
+            if lpm_workspace::workspace_relative_path(requested_spec).is_some() {
+                matches!(
+                    package.source_kind(),
+                    Some(Ok(
+                        lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. }
+                    ))
+                )
+            } else {
+                matches!(
+                    package.source_kind(),
+                    Some(Ok(lpm_lockfile::Source::Directory { .. }))
+                )
+            }
+        }
         lpm_resolver::Specifier::Tarball { url, .. } => matches!(
             package.source_kind(),
             Some(Ok(lpm_lockfile::Source::Tarball { url: locked_url })) if locked_url == url
@@ -3848,6 +4056,18 @@ fn locked_source_identity_matches_requested_spec(
             lpm_resolver::Specifier::Link { path },
             Some(Ok(lpm_lockfile::Source::Link { path: locked_path })),
         ) => link_folder_paths_match(lockfile_dir, &path, &locked_path),
+        (
+            lpm_resolver::Specifier::Workspace(path),
+            Some(Ok(lpm_lockfile::Source::Link { path: locked_path })),
+        ) if lpm_workspace::workspace_relative_path(requested_spec).is_some() => {
+            link_folder_paths_match(lockfile_dir, &path, &locked_path)
+        }
+        (
+            lpm_resolver::Specifier::Workspace(path),
+            Some(Ok(lpm_lockfile::Source::Directory { path: locked_path })),
+        ) if lpm_workspace::workspace_relative_path(requested_spec).is_some() => {
+            canonical_source_paths_match(lockfile_dir, &path, &locked_path)
+        }
         (
             lpm_resolver::Specifier::File { path },
             Some(Ok(lpm_lockfile::Source::Tarball { url })),
@@ -5543,6 +5763,38 @@ impl<'a> LocalSourceReplayIndex<'a> {
                 Some(Ok(lpm_lockfile::Source::Link { path: locked_path })),
             ) => link_folder_paths_match(self.lockfile_dir, &path, &locked_path),
             (
+                lpm_resolver::Specifier::Workspace(path),
+                Some(Ok(lpm_lockfile::Source::Link { path: locked_path })),
+            ) if lpm_workspace::workspace_relative_path(requested_spec).is_some() => {
+                link_folder_paths_match(self.lockfile_dir, &path, &locked_path)
+                    && link_target(&self.lockfile_dir.join(&path)).is_ok_and(|target| {
+                        super::source_resolution::validate_workspace_relative_target(
+                            self.lockfile_dir,
+                            &package.name,
+                            requested_spec,
+                            &path,
+                            target.path(),
+                        )
+                        .is_ok()
+                    })
+            }
+            (
+                lpm_resolver::Specifier::Workspace(path),
+                Some(Ok(lpm_lockfile::Source::Directory { path: locked_path })),
+            ) if lpm_workspace::workspace_relative_path(requested_spec).is_some() => {
+                self.canonical_source_paths_match(&path, &locked_path)
+                    && self.canonicalize_relative(&path).is_some_and(|canonical| {
+                        super::source_resolution::validate_workspace_relative_target(
+                            self.lockfile_dir,
+                            &package.name,
+                            requested_spec,
+                            &path,
+                            &canonical,
+                        )
+                        .is_ok()
+                    })
+            }
+            (
                 lpm_resolver::Specifier::File { path },
                 Some(Ok(lpm_lockfile::Source::Tarball { url })),
             ) => url
@@ -5599,13 +5851,25 @@ impl<'a> LocalSourceReplayIndex<'a> {
         if self.direct_local_sources.is_none() {
             let mut direct = LocalFolders::default();
             let deps = self.deps;
-            for specifier in deps.values() {
+            for (name, specifier) in deps {
                 if let Some(path) = specifier.strip_prefix("file:") {
                     if let Some(canonical) = self.canonicalize_relative(path) {
                         direct.copies.insert(canonical);
                     }
-                } else if let Some(path) = specifier.strip_prefix("link:")
+                } else if let Some(path) = specifier.strip_prefix("link:") {
+                    if let Ok(target) = link_target(&self.lockfile_dir.join(path)) {
+                        direct.links.insert(target.into_path());
+                    }
+                } else if let Some(path) = lpm_workspace::workspace_relative_path(specifier)
                     && let Ok(target) = link_target(&self.lockfile_dir.join(path))
+                    && super::source_resolution::validate_workspace_relative_target(
+                        self.lockfile_dir,
+                        name,
+                        specifier,
+                        path,
+                        target.path(),
+                    )
+                    .is_ok()
                 {
                     direct.links.insert(target.into_path());
                 }
@@ -5670,8 +5934,21 @@ impl<'a> LocalSourceReplayIndex<'a> {
                             }
                         }
                         DepKind::Link => {
-                            if let Some(path) = spec.raw_spec.strip_prefix("link:")
+                            if let Some(path) = spec.raw_spec.strip_prefix("link:") {
+                                if let Ok(target) = link_target(&source.join(path)) {
+                                    reachable.links.insert(target.into_path());
+                                }
+                            } else if let Some(path) =
+                                lpm_workspace::workspace_relative_path(&spec.raw_spec)
                                 && let Ok(target) = link_target(&source.join(path))
+                                && super::source_resolution::validate_workspace_relative_target(
+                                    &source,
+                                    &spec.local_name,
+                                    &spec.raw_spec,
+                                    path,
+                                    target.path(),
+                                )
+                                .is_ok()
                             {
                                 reachable.links.insert(target.into_path());
                             }

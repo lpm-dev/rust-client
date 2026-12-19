@@ -457,7 +457,41 @@ fn build_compat_island_at(
         };
         let mut compatibility_links = CompatibilityLinks::for_entries(entries);
         if entries.len() >= PARALLEL_COMPAT_THRESHOLD && max_workers > 1 {
-            let desired_helpers = max_workers.min(entries.len()).saturating_sub(1);
+            // Bound total helper threads globally across concurrent workspace member
+            // installs so 8 parallel members never spawn 56 concurrent copy threads.
+            static ACTIVE_COMPAT_HELPERS: AtomicUsize = AtomicUsize::new(0);
+            struct CompatHelperBudgetGuard(usize);
+            impl Drop for CompatHelperBudgetGuard {
+                fn drop(&mut self) {
+                    if self.0 > 0 {
+                        ACTIVE_COMPAT_HELPERS.fetch_sub(self.0, Ordering::Release);
+                    }
+                }
+            }
+            let global_cap = max_workers;
+            let requested = max_workers.min(entries.len()).saturating_sub(1);
+            let mut acquired = 0usize;
+            while acquired < requested {
+                let current = ACTIVE_COMPAT_HELPERS.load(Ordering::Acquire);
+                if current >= global_cap {
+                    break;
+                }
+                let grant = (global_cap - current).min(requested - acquired);
+                if ACTIVE_COMPAT_HELPERS
+                    .compare_exchange(
+                        current,
+                        current + grant,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    acquired += grant;
+                    break;
+                }
+            }
+            let _budget_guard = CompatHelperBudgetGuard(acquired);
+            let desired_helpers = acquired;
             let next_copy = AtomicUsize::new(0);
             let copy_failed = AtomicBool::new(false);
             let run_copy_worker = || -> Result<Vec<(&GraphKey, PathBuf)>, LpmError> {

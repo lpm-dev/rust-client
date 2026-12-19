@@ -405,6 +405,42 @@ where
             ));
             continue;
         }
+        if let Some((alias_pkg, alias_target)) = entry.target.as_alias()
+            && canonical_name.as_ref() != alias_pkg
+            && let Ok(redirect_range) = NpmRange::parse_registry_spec(alias_target.raw())
+        {
+            const MAX_ALIAS_REDIRECT_HOPS: u8 = 8;
+            let counts = state
+                .alias_redirect_counts
+                .get_or_insert_with(|| Box::new(AHashMap::new()));
+            let hops = counts
+                .entry((requirement.consumer, requirement.peer_name.clone()))
+                .or_insert(0);
+            *hops = hops.saturating_add(1);
+            if *hops > MAX_ALIAS_REDIRECT_HOPS {
+                return Err(ResolveError::VersionChoice {
+                    package: canonical_name.as_ref().to_owned(),
+                    detail: format!(
+                        "cyclic alias override detected while redirecting peer '{}' to '{alias_pkg}' (via {})",
+                        canonical_name.as_ref(),
+                        entry.raw_key
+                    ),
+                });
+            }
+            let hit = OverrideHit::aliased(
+                entry,
+                canonical_name.as_ref().to_owned(),
+                natural.as_ref(),
+                parent.as_deref(),
+            )
+            .with_parent_version(parent_version);
+            state.overrides.record_hit(hit);
+            requirement.canonical = CanonicalKey::from_dep_name(alias_pkg);
+            requirement.range = redirect_range;
+            requirement.range_overridden = true;
+            state.peer_requirements.push(requirement);
+            continue;
+        }
         let forced = match select_override_target(canonical, &info, &entry.target, &state.policy) {
             Ok(forced) => forced,
             Err(rejection) => {
@@ -722,6 +758,11 @@ where
             state.peer_work_stats.record_already_satisfied_group();
             continue;
         }
+        reqs.retain(|requirement| !root_self_provides_peer(state, requirement));
+        if reqs.is_empty() {
+            state.peer_work_stats.record_already_satisfied_group();
+            continue;
+        }
 
         // The project declares the peer's package itself, so its consumers use
         // that copy, as pnpm and Bun bind a peer to the provider in scope; one
@@ -986,6 +1027,17 @@ fn declared_provider(
 /// Whether the project's copy will provide `requirement`'s peer, so the drain
 /// needs no manifest for it. `declared` comes from [`declared_roots`] once
 /// the root dependencies are resolved; before that, the manifest decides.
+fn root_self_provides_peer(state: &ResolveState, requirement: &PeerRequirement) -> bool {
+    if requirement.range_overridden || state.union_declarations.is_some() {
+        return false;
+    }
+    state.root_package.as_ref().is_some_and(|(name, version)| {
+        requirement.peer_name == *name
+            && requirement.canonical.is_named(name)
+            && requirement.range.satisfies(version)
+    })
+}
+
 pub(super) fn root_provides_peer(
     state: &ResolveState,
     declared: Option<&AHashMap<String, DeclaredRoot>>,
@@ -993,6 +1045,9 @@ pub(super) fn root_provides_peer(
 ) -> bool {
     if overrides_may_match(state, &requirement.canonical) {
         return false;
+    }
+    if root_self_provides_peer(state, requirement) {
+        return true;
     }
     if let Some(declared) = declared {
         return declared_provider(state, declared, requirement).is_some();

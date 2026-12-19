@@ -49,7 +49,8 @@ fn matching_semver_workspace_dependency_is_extracted_for_local_linking() {
     let extracted = extract_matching_workspace_semver_deps(
         &mut deps,
         &super::super::workspace::WorkspaceMemberIndex::new(members),
-    );
+    )
+    .unwrap();
 
     assert!(deps.is_empty());
     assert_eq!(extracted.len(), 1);
@@ -72,10 +73,41 @@ fn incompatible_semver_workspace_dependency_remains_a_registry_dependency() {
     let extracted = extract_matching_workspace_semver_deps(
         &mut deps,
         &super::super::workspace::WorkspaceMemberIndex::new(vec![member]),
-    );
+    )
+    .unwrap();
 
     assert!(extracted.is_empty());
     assert_eq!(deps.get("app").map(String::as_str), Some("^2.0.0"));
+}
+
+#[test]
+fn ambiguous_duplicate_workspace_member_semver_dep_fails_closed() {
+    let first = WorkspaceMemberLink {
+        name: "internal-lib".to_string(),
+        link_name: "internal-lib".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: PathBuf::from("packages/a"),
+        source_dir: PathBuf::from("packages/a"),
+        optional: false,
+    };
+    let second = WorkspaceMemberLink {
+        name: "internal-lib".to_string(),
+        link_name: "internal-lib".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: PathBuf::from("packages/b"),
+        source_dir: PathBuf::from("packages/b"),
+        optional: false,
+    };
+    let index = super::super::workspace::WorkspaceMemberIndex::new(vec![first, second]);
+
+    let mut matching_deps = HashMap::from([("internal-lib".to_string(), "^1.0.0".to_string())]);
+    let err = extract_matching_workspace_semver_deps(&mut matching_deps, &index)
+        .expect_err("ambiguous duplicate workspace member must not silently fall back to registry");
+    assert!(err.to_string().contains("multiple workspace members"));
+
+    let mut non_matching_deps = HashMap::from([("internal-lib".to_string(), "^2.0.0".to_string())]);
+    let extracted = extract_matching_workspace_semver_deps(&mut non_matching_deps, &index).unwrap();
+    assert!(extracted.is_empty());
 }
 
 #[test]
@@ -526,6 +558,46 @@ fn extract_workspace_protocol_deps_errors_on_unknown_member() {
     );
 }
 
+#[test]
+fn extract_workspace_protocol_deps_leaves_relative_path_workspace_spec_for_path_linking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[
+            ("drizzle-kit", "drizzle-kit"),
+            ("drizzle-seed", "drizzle-seed"),
+        ],
+    );
+    std::fs::write(
+        root.join("drizzle-seed/package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "drizzle-seed",
+            "version": "1.0.0",
+            "dependencies": {
+                "drizzle-kit": "workspace:../drizzle-kit/dist"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let seed_dir = root.join("drizzle-seed");
+    let pkg = lpm_workspace::read_package_json(&seed_dir.join("package.json")).unwrap();
+    let mut deps = pkg.dependencies;
+    let workspace = lpm_workspace::discover_workspace(&seed_dir)
+        .unwrap()
+        .unwrap();
+
+    let extracted = extract_workspace_protocol_deps(&mut deps, &workspace)
+        .expect("workspace:<relative-path> must not fail semver range validation");
+    assert!(extracted.is_empty());
+    assert_eq!(
+        deps.get("drizzle-kit").map(String::as_str),
+        Some("workspace:../drizzle-kit/dist")
+    );
+}
+
 /// When all declared deps are workspace members, the install pipeline
 /// must still link them. The empty-deps short-circuit is gated on
 /// "deps empty AND workspace member list empty".
@@ -698,6 +770,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
     let all_members = super::super::workspace::all_workspace_members(Some(&workspace)).unwrap();
     let link_names = |omit_policy| {
         super::super::workspace::own_workspace_peer_links(
+            &root.join("packages/ui"),
             &pkg,
             &workspace,
             &super::super::workspace::WorkspaceMemberIndex::new(all_members.clone()),
@@ -736,6 +809,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
     );
     assert!(
         super::super::workspace::own_workspace_peer_links(
+            &root.join("packages/ui"),
             &pkg,
             &workspace,
             &super::super::workspace::WorkspaceMemberIndex::new(all_members.clone()),
@@ -788,6 +862,7 @@ fn own_workspace_peer_links_report_a_required_peer_in_a_workspace_without_member
     assert!(all_members.is_empty());
 
     let (links, warnings) = super::super::workspace::own_workspace_peer_links(
+        root,
         &pkg,
         &workspace,
         &super::super::workspace::WorkspaceMemberIndex::new(all_members),

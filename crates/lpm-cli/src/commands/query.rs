@@ -4935,7 +4935,11 @@ fn build_lpm_override_lookup<'a>(
             resolutions.insert(k.clone(), v.clone());
         }
     }
-    let Ok(parsed) = lpm_resolver::OverrideSet::parse(&lpm_overrides, &npm_overrides, &resolutions)
+    let filtered_resolutions =
+        crate::commands::install::filter_unsupported_yarn_resolutions(&resolutions, false);
+    let effective_resolutions = filtered_resolutions.as_ref().unwrap_or(&resolutions);
+    let Ok(parsed) =
+        lpm_resolver::OverrideSet::parse(&lpm_overrides, &npm_overrides, effective_resolutions)
     else {
         return LpmOverrideLookup {
             known: false,
@@ -4947,10 +4951,19 @@ fn build_lpm_override_lookup<'a>(
     let mut entries_by_target: HashMap<String, Vec<lpm_resolver::OverrideEntry>> = HashMap::new();
     let mut has_path_selectors = false;
     for entry in parsed.entries() {
+        let selector_target = entry.selector.target_name();
         entries_by_target
-            .entry(entry.selector.target_name().to_owned())
+            .entry(selector_target.to_owned())
             .or_default()
             .push(entry.clone());
+        if let Some((alias_pkg, _)) = entry.target.as_alias()
+            && alias_pkg != selector_target
+        {
+            entries_by_target
+                .entry(alias_pkg.to_owned())
+                .or_default()
+                .push(entry.clone());
+        }
         if matches!(entry.selector, lpm_resolver::OverrideSelector::Path { .. }) {
             has_path_selectors = true;
         }
@@ -4961,12 +4974,11 @@ fn build_lpm_override_lookup<'a>(
         HashMap<&str, Vec<Option<lpm_resolver::NpmVersion>>>,
     > = HashMap::new();
     if has_path_selectors {
-        let target_names = parsed.target_names();
         let target_indices: HashSet<usize> = lf
             .packages
             .iter()
             .enumerate()
-            .filter(|(_, pkg)| target_names.contains(&pkg.name))
+            .filter(|(_, pkg)| entries_by_target.contains_key(&pkg.name))
             .map(|(idx, _)| idx)
             .collect();
         if !target_indices.is_empty() {
@@ -5063,6 +5075,20 @@ impl LpmOverrideLookup<'_> {
                     parsed_version.as_ref().is_some_and(|v| range.satisfies(v))
                 }
                 lpm_resolver::OverrideTarget::Remove => false,
+                lpm_resolver::OverrideTarget::Alias {
+                    package, target, ..
+                } => {
+                    lp.name == *package
+                        && match target.as_ref() {
+                            lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
+                                parsed_version.as_ref() == Some(version)
+                            }
+                            lpm_resolver::OverrideTarget::Range { range, .. } => {
+                                parsed_version.as_ref().is_some_and(|v| range.satisfies(v))
+                            }
+                            _ => false,
+                        }
+                }
             };
             if !target_matches {
                 continue;

@@ -837,7 +837,10 @@ pub(super) fn widen_to_build_by_policy(
     effective_policy: ScriptPolicy,
 ) -> Vec<&ScriptablePackage> {
     if all || effective_policy == ScriptPolicy::Allow {
-        scriptable.iter().collect()
+        scriptable
+            .iter()
+            .filter(|p| p.trust_reason != TrustReason::BuildDenied)
+            .collect()
     } else {
         scriptable.iter().filter(|p| p.is_trusted).collect()
     }

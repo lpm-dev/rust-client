@@ -533,6 +533,168 @@ pub(super) fn relink_bins_after_lifecycle_build(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pnpm_hoist_glob_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let p = pattern.as_bytes();
+    let s = name.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_pnpm_public_hoist_patterns(positives: &[&str], negatives: &[&str], name: &str) -> bool {
+    if positives.is_empty() {
+        return false;
+    }
+    let positive_matched = positives
+        .iter()
+        .any(|pat| *pat == "*" || pnpm_hoist_glob_matches(pat, name));
+    if !positive_matched {
+        return false;
+    }
+    !negatives
+        .iter()
+        .any(|pat| *pat == "*" || pnpm_hoist_glob_matches(pat, name))
+}
+
+pub(crate) fn security_policy_with_workspace_denials(
+    policy_project_dir: &Path,
+) -> lpm_security::SecurityPolicy {
+    let mut policy =
+        lpm_security::SecurityPolicy::from_package_json(&policy_project_dir.join("package.json"));
+    if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_project_dir)
+        && ws.root != policy_project_dir
+    {
+        policy
+            .denied_build_packages
+            .extend(lpm_workspace::read_pnpm_workspace_denied_builds(&ws.root));
+    }
+    policy
+}
+
+pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
+    policy_dir: &Path,
+    link_targets: &mut [Arc<LinkTarget>],
+    package_name: Option<&str>,
+) {
+    let pnpm_dir = crate::workspace_discovery_cache::discover_workspace(policy_dir)
+        .ok()
+        .flatten()
+        .map_or_else(|| policy_dir.to_path_buf(), |ws| ws.root.clone());
+    let raw_patterns = lpm_workspace::read_pnpm_workspace_public_hoist_patterns(&pnpm_dir);
+    if raw_patterns.is_empty() {
+        return;
+    }
+    let mut positives: Vec<&str> = Vec::with_capacity(raw_patterns.len());
+    let mut negatives: Vec<&str> = Vec::new();
+    for raw in &raw_patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            let neg = neg.trim();
+            if !neg.is_empty() {
+                negatives.push(neg);
+            }
+        } else {
+            positives.push(trimmed);
+        }
+    }
+    if positives.is_empty() {
+        return;
+    }
+
+    let mut claimed: HashSet<&str> = HashSet::new();
+    if let Some(self_name) = package_name {
+        claimed.insert(self_name);
+    }
+    for lt in link_targets.iter() {
+        if let Some(names) = &lt.root_link_names {
+            for name in names {
+                claimed.insert(name.as_str());
+            }
+        } else if lt.is_direct {
+            claimed.insert(lt.name.as_str());
+        }
+    }
+
+    // Defer semver parsing until two candidates actually collide on the same name.
+    let mut best_by_name: HashMap<&str, (usize, Option<Option<lpm_semver::Version>>)> =
+        HashMap::new();
+    for (idx, lt) in link_targets.iter().enumerate() {
+        let name = lt.name.as_str();
+        if claimed.contains(name)
+            || !matches_pnpm_public_hoist_patterns(&positives, &negatives, name)
+        {
+            continue;
+        }
+        match best_by_name.entry(name) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((idx, None));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (best_idx, cached_best_ver) = slot.get_mut();
+                let best_ver = cached_best_ver.get_or_insert_with(|| {
+                    lpm_semver::Version::parse(&link_targets[*best_idx].version).ok()
+                });
+                let candidate_ver = lpm_semver::Version::parse(&lt.version).ok();
+                let replace = match (&candidate_ver, best_ver.as_ref()) {
+                    (Some(a), Some(b)) => a > b,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => lt.version > link_targets[*best_idx].version,
+                };
+                if replace {
+                    *best_idx = idx;
+                    *cached_best_ver = Some(candidate_ver);
+                }
+            }
+        }
+    }
+
+    let winners: Vec<(usize, String)> = best_by_name
+        .into_iter()
+        .map(|(name, (idx, _))| (idx, name.to_string()))
+        .collect();
+    for (idx, name) in winners {
+        let target = Arc::make_mut(&mut link_targets[idx]);
+        match &mut target.root_link_names {
+            Some(names) => {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            None => {
+                target.root_link_names = Some(vec![name]);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn link_v2_packages_with_patched_entries_sealed(
     project_dir: &Path,
     v2_targets: Vec<lpm_linker::v2::V2Target>,
@@ -1062,7 +1224,7 @@ pub(super) async fn run_link_and_finish(
     let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
     let virtual_store = store_version.uses_virtual_store();
     let mut graph_linked_members = Vec::new();
-    let link_targets: Vec<Arc<LinkTarget>> = packages
+    let mut link_targets: Vec<Arc<LinkTarget>> = packages
         .iter()
         .map(|p| -> Result<Arc<LinkTarget>, LpmError> {
             let linked_member_dir = p.linked_member_dir(project_dir, &linked_member_dirs);
@@ -1100,6 +1262,13 @@ pub(super) async fn run_link_and_finish(
         })
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
+    if store_version.uses_virtual_store() {
+        apply_pnpm_public_hoist_patterns_to_link_targets(
+            project_dir,
+            &mut link_targets,
+            pkg.name.as_deref(),
+        );
+    }
 
     let authoritative_peer_context = !used_lockfile || lockfile_peer_context_authoritative;
     let link_start = Instant::now();
@@ -1232,7 +1401,7 @@ pub(super) async fn run_link_and_finish(
         )
     });
 
-    let policy = lpm_security::SecurityPolicy::from_package_json(&project_dir.join("package.json"));
+    let policy = security_policy_with_workspace_denials(project_dir);
     let script_policy_cfg =
         crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(project_dir)?;
     let effective_policy = crate::script_policy_config::resolve_script_policy_with_security(

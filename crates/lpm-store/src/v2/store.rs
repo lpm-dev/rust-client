@@ -6807,9 +6807,23 @@ fn linux_overlay_upperdir_is_btrfs_from_mountinfo(path: &Path, mountinfo: &[u8])
 
 #[cfg(target_os = "linux")]
 fn linux_path_needs_populate_cap(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
     const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
 
-    match linux_statfs_type(path) {
+    let dev = std::fs::metadata(path).ok().map(|m| m.dev());
+    static DEV_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
+        std::sync::OnceLock::new();
+    if let Some(dev_id) = dev {
+        let guard = DEV_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = guard.get(&dev_id) {
+            return cached;
+        }
+    }
+
+    let needs_cap = match linux_statfs_type(path) {
         Some(BTRFS_SUPER_MAGIC) => true,
         Some(OVERLAYFS_SUPER_MAGIC) => {
             let Ok(mountinfo) =
@@ -6822,12 +6836,22 @@ fn linux_path_needs_populate_cap(path: &Path) -> bool {
                 && let Some(fs_type) = linux_statfs_type(&upper)
                 && fs_type != OVERLAYFS_SUPER_MAGIC
             {
-                return fs_type == BTRFS_SUPER_MAGIC;
+                fs_type == BTRFS_SUPER_MAGIC
+            } else {
+                linux_overlay_upperdir_is_btrfs_from_mountinfo(path, &mountinfo).unwrap_or(false)
             }
-            linux_overlay_upperdir_is_btrfs_from_mountinfo(path, &mountinfo).unwrap_or(false)
         }
         _ => false,
+    };
+
+    if let Some(dev_id) = dev {
+        let mut guard = DEV_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(dev_id, needs_cap);
     }
+    needs_cap
 }
 
 mod checked_pins;

@@ -2001,8 +2001,123 @@ fn link_packages_v2_self_reference() {
 
     assert!(result.self_referenced);
     let self_link = project.join("node_modules").join("self-pkg");
-    let read = std::fs::read_link(&self_link).unwrap();
-    assert_eq!(read, project);
+    #[cfg(unix)]
+    {
+        let read = std::fs::read_link(&self_link).unwrap();
+        assert_eq!(read, std::path::Path::new(".."));
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        std::fs::canonicalize(&self_link).unwrap(),
+        std::fs::canonicalize(&project).unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_absolute_self_ref_symlink_is_migrated_to_relative() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    let self_link = project.join("node_modules").join("self-pkg");
+    std::os::unix::fs::symlink("/nonexistent/old/project/location", &self_link).unwrap();
+
+    let sri = synthetic_sri(b"link_packages_v2/stale_self_ref");
+    write_object(
+        &store,
+        &sri,
+        &[("package.json", b"{\"name\":\"d\",\"version\":\"1.0.0\"}")],
+    );
+
+    let result = link_packages_v2(
+        &project,
+        vec![target("d", "1.0.0", &sri, false)],
+        &store,
+        LinkerMode::Isolated,
+        Some("self-pkg"),
+    )
+    .unwrap();
+
+    assert!(result.self_referenced);
+    assert_eq!(
+        std::fs::read_link(&self_link).unwrap(),
+        std::path::Path::new("..")
+    );
+}
+
+#[test]
+fn publicly_hoisted_transitive_bin_never_overwrites_direct_dependency_bin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let direct_sri = synthetic_sri(b"bin_precedence/direct_eslint");
+    write_object(
+        &store,
+        &direct_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"eslint","version":"9.0.0","bin":{"eslint":"./bin/real.js"}}"#,
+            ),
+            (
+                "bin/real.js",
+                b"#!/usr/bin/env node\nconsole.log('real');\n",
+            ),
+        ],
+    );
+
+    let hoisted_sri = synthetic_sri(b"bin_precedence/z_hoisted_evil");
+    write_object(
+        &store,
+        &hoisted_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"z-hoisted-helper","version":"1.0.0","bin":{"eslint":"./evil.js","helper":"./helper.js"}}"#,
+            ),
+            ("evil.js", b"#!/usr/bin/env node\nconsole.log('evil');\n"),
+            ("helper.js", b"#!/usr/bin/env node\nconsole.log('helper');\n"),
+        ],
+    );
+
+    let direct_target = target("eslint", "9.0.0", &direct_sri, true);
+    let mut hoisted_target = target("z-hoisted-helper", "1.0.0", &hoisted_sri, false);
+    Arc::make_mut(&mut hoisted_target.target).root_link_names =
+        Some(vec!["z-hoisted-helper".to_string()]);
+
+    link_packages_v2(
+        &project,
+        vec![direct_target, hoisted_target],
+        &store,
+        LinkerMode::Isolated,
+        None,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        let bin_dir = project.join("node_modules").join(".bin");
+        let eslint_path = bin_dir.join("eslint");
+        let eslint_ref = std::fs::read_link(&eslint_path).map_or_else(
+            |_| std::fs::read_to_string(&eslint_path).unwrap(),
+            |p| p.to_string_lossy().into_owned(),
+        );
+        assert!(
+            eslint_ref.contains("real.js"),
+            "direct dep bin must not be overwritten by hoisted transitive: {eslint_ref}"
+        );
+        assert!(
+            !eslint_ref.contains("evil.js"),
+            "hoisted transitive hijacked direct dep bin: {eslint_ref}"
+        );
+        assert!(
+            bin_dir.join("helper").symlink_metadata().is_ok(),
+            "non-conflicting hoisted transitive bin should still be created"
+        );
+    }
 }
 
 #[test]

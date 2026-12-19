@@ -1,7 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::discovery::Workspace;
+
+/// Returns the relative path portion of a `workspace:<relative-path>` specifier
+/// (e.g. `workspace:./pkg/dist`, `workspace:../core`, `workspace:.`, `workspace:..`).
+pub fn workspace_relative_path(raw_specifier: &str) -> Option<&str> {
+    let protocol = raw_specifier.strip_prefix("workspace:")?;
+    if matches!(protocol, "." | "..") || protocol.starts_with("./") || protocol.starts_with("../") {
+        Some(protocol)
+    } else {
+        None
+    }
+}
 
 pub fn validate_workspace_protocol_version(
     package_name: &str,
@@ -40,23 +51,46 @@ pub fn resolve_workspace_protocol(
 ) -> Result<Vec<(String, String, String)>, String> {
     let mut resolved = Vec::new();
 
-    // Build member name → version mapping
-    let member_versions: HashMap<&str, &str> = workspace
-        .members
-        .iter()
-        .filter_map(|m| {
-            let name = m.package.name.as_deref()?;
-            let version = m.package.version.as_deref().unwrap_or("0.0.0");
-            Some((name, version))
-        })
-        .collect();
+    // Build member name → version mapping (including workspace root), tracking ambiguous duplicates.
+    let mut member_versions: HashMap<&str, &str> = HashMap::new();
+    let mut duplicate_names: HashSet<&str> = HashSet::new();
+    if let Some(root_name) = workspace.root_package.name.as_deref() {
+        let root_version = workspace.root_package.version.as_deref().unwrap_or("0.0.0");
+        member_versions.insert(root_name, root_version);
+    }
+    for member in &workspace.members {
+        let Some(name) = member.package.name.as_deref() else {
+            continue;
+        };
+        let version = member.package.version.as_deref().unwrap_or("0.0.0");
+        if member_versions.insert(name, version).is_some() {
+            duplicate_names.insert(name);
+        }
+    }
 
     for (name, range) in deps.iter_mut() {
         if !range.starts_with("workspace:") {
             continue;
         }
+        if workspace_relative_path(range).is_some() {
+            continue;
+        }
 
         let protocol = &range["workspace:".len()..];
+
+        if duplicate_names.contains(name.as_str()) {
+            let mut paths: Vec<String> = workspace
+                .members
+                .iter()
+                .filter(|m| m.package.name.as_deref() == Some(name.as_str()))
+                .map(|m| m.path.display().to_string())
+                .collect();
+            paths.sort_unstable();
+            return Err(format!(
+                "workspace:{protocol} references ambiguous package '{name}' declared by multiple workspace members: {}",
+                paths.join(", ")
+            ));
+        }
 
         if let Some(&member_version) = member_versions.get(name.as_str()) {
             let original = range.clone();

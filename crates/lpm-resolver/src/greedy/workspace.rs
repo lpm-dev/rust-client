@@ -110,12 +110,15 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
         .iter()
         .any(|p| p.resolution_mode() != crate::policy::ResolutionMode::Highest);
     if overrides.has_removals()
+        || overrides.has_aliases()
         || overrides.has_parent_ranges()
         || has_promoted_path_overrides
         || has_non_highest_resolution_mode
     {
         let reason = if overrides.has_removals() {
             "override-removals"
+        } else if overrides.has_aliases() {
+            "override-aliases"
         } else if overrides.has_parent_ranges() {
             "override-parent-ranges"
         } else if has_non_highest_resolution_mode {
@@ -219,6 +222,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
             &indexes,
             &mut parsed_peers_cache,
             &slots,
+            &roots,
             &overrides,
             auto_install_peers,
             &policies,
@@ -240,6 +244,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
                     &indexes,
                     &mut parsed_peers_cache,
                     &slots,
+                    &roots,
                     &overrides,
                     auto_install_peers,
                     &policies,
@@ -270,6 +275,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
                     &indexes,
                     &mut parsed_peers_cache,
                     &slots,
+                    &roots,
                     &overrides,
                     auto_install_peers,
                     &policies,
@@ -318,6 +324,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
                 &indexes,
                 &mut parsed_peers_cache,
                 &slots,
+                &roots,
                 &overrides,
                 auto_install_peers,
                 &policies,
@@ -483,6 +490,7 @@ async fn project_hydrating_peer_histories(
     indexes: &UnionIndexes,
     parsed_peers_cache: &mut [Option<Vec<ParsedUnionPeer>>],
     slots: &[Option<Vec<RootSlot>>],
+    roots: &[RootDependencies],
     overrides: &OverrideSet,
     auto_install_peers: bool,
     policies: &[ResolverPolicy],
@@ -498,6 +506,7 @@ async fn project_hydrating_peer_histories(
             indexes,
             parsed_peers_cache,
             slots,
+            roots,
             overrides,
             auto_install_peers,
             policies,
@@ -901,6 +910,7 @@ struct ImporterProjectionContext<'a> {
     workspace_specs: Option<&'a WorkspaceSpecs>,
     histories: &'a PeerHistories,
     importer_index: usize,
+    root_package: Option<&'a (String, crate::NpmVersion)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -909,6 +919,7 @@ fn project_union_result(
     indexes: &UnionIndexes,
     parsed_peers_cache: &mut [Option<Vec<ParsedUnionPeer>>],
     slots: &[Option<Vec<RootSlot>>],
+    roots: &[RootDependencies],
     overrides: &OverrideSet,
     auto_install_peers: bool,
     policies: &[ResolverPolicy],
@@ -947,6 +958,9 @@ fn project_union_result(
             workspace_specs,
             histories,
             importer_index: root_index,
+            root_package: roots
+                .get(root_index)
+                .and_then(|root| root.root_package.as_ref()),
         };
         let result = project_importer(root_slots, &context, parsed_peers_cache)?;
         match result {
@@ -1233,25 +1247,45 @@ fn project_importer(
             .cmp_display(&right.package)
             .then_with(|| left.version.cmp(&right.version))
     });
+    let owned_hits = owned_overrides
+        .as_ref()
+        .map(OverrideSet::take_hits)
+        .unwrap_or_default();
+    let needs_package_names = union
+        .applied_overrides
+        .iter()
+        .chain(owned_hits.iter())
+        .any(|hit| hit.to_version != "-");
+    let package_names: HashSet<String> = if !needs_package_names {
+        HashSet::new()
+    } else {
+        packages
+            .iter()
+            .map(|package| package.package.canonical_name())
+            .collect()
+    };
+    let hit_applies = |hit: &OverrideHit| {
+        if hit.to_version == "-" {
+            true
+        } else if let Some(alias) = crate::ranges::parse_npm_alias(&hit.to_version) {
+            package_names.contains(&alias.target)
+        } else {
+            package_names.contains(&hit.package)
+        }
+    };
     let mut applied_overrides = if union.applied_overrides.is_empty() {
         Vec::new()
     } else {
-        let package_names = packages
-            .iter()
-            .map(|package| package.package.canonical_name())
-            .collect::<HashSet<_>>();
         union
             .applied_overrides
             .iter()
-            .filter(|hit| package_names.contains(&hit.package))
+            .filter(|hit| hit_applies(hit))
             .cloned()
             .collect::<Vec<_>>()
     };
-    if let Some(owned_overrides) = owned_overrides {
-        for hit in owned_overrides.take_hits() {
-            if !applied_overrides.contains(&hit) {
-                applied_overrides.push(hit);
-            }
+    for hit in owned_hits {
+        if hit_applies(&hit) && !applied_overrides.contains(&hit) {
+            applied_overrides.push(hit);
         }
     }
     crate::overrides::sort_override_hits(&mut applied_overrides);
@@ -1527,6 +1561,25 @@ fn project_peer_context(
                 continue;
             };
             let open = |edge: &EvaluatedPeerEdge| edge.bound_target.is_none() && !edge.settled;
+            if let Some((self_name, self_ver)) = context.root_package {
+                let mut settled_any = false;
+                for &edge_idx in edge_indices {
+                    let edge = &mut edges[edge_idx];
+                    if open(edge)
+                        && !edge.overridden
+                        && edge.peer_name == *self_name
+                        && edge.target == *self_name
+                        && edge.range.satisfies(self_ver)
+                    {
+                        edge.settled = true;
+                        settled_any = true;
+                    }
+                }
+                if settled_any && edge_indices.iter().all(|&edge_idx| !open(&edges[edge_idx])) {
+                    unbound_targets.remove(&canonical);
+                    continue;
+                }
+            }
             let declared_root = |edge: &EvaluatedPeerEdge| {
                 (!edge.overridden)
                     .then(|| importer_roots.get(edge.peer_name.as_str()))
@@ -2934,6 +2987,64 @@ mod tests {
                 vec![("host", false), ("runtime", true)]
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_omits_override_hits_for_uninstalled_optional_peers() {
+        let overrides = OverrideSet::parse(
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([("typescript".to_string(), "^5.0.0".to_string())]),
+        )
+        .unwrap();
+        let outcome = resolve_roots_with_policies_and_overrides(
+            vec![
+                RootDependencies::required(HashMap::from([(
+                    "consumer".to_string(),
+                    "1.0.0".to_string(),
+                )])),
+                RootDependencies::required(HashMap::from([(
+                    "typescript".to_string(),
+                    "^5.0.0".to_string(),
+                )])),
+            ],
+            vec![
+                (
+                    "consumer",
+                    package_with(&[("1.0.0", &[], &[("typescript", "^4.0.0")])], |manifest| {
+                        for peer in &mut manifest.peer_dependencies {
+                            peer.optional = true;
+                        }
+                    }),
+                ),
+                ("typescript", cached_package(&[("5.5.0", &[], &[])])),
+            ],
+            vec![ResolverPolicy::default(), ResolverPolicy::default()],
+            overrides,
+        )
+        .await;
+
+        let WorkspaceResolveOutcome::Projected { results, .. } = outcome else {
+            panic!("expected projected workspace outcome");
+        };
+        let consumer_result = results[0]
+            .as_ref()
+            .expect("consumer should project cleanly");
+        assert!(
+            consumer_result
+                .packages
+                .iter()
+                .all(|pkg| pkg.package.canonical_name() != "typescript"),
+            "consumer should not install optional peer typescript"
+        );
+        assert!(
+            consumer_result
+                .applied_overrides
+                .iter()
+                .all(|hit| hit.package != "typescript"),
+            "consumer applied_overrides must not report uninstalled optional peer typescript: {:?}",
+            consumer_result.applied_overrides
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

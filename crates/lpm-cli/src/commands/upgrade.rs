@@ -285,10 +285,17 @@ pub async fn run(
         root_manifest,
         override_catalogs,
     )?;
+    let filtered_resolutions = crate::commands::install::filter_unsupported_yarn_resolutions(
+        expanded_resolutions.as_ref(),
+        !json_output,
+    );
+    let effective_resolutions = filtered_resolutions
+        .as_ref()
+        .unwrap_or(expanded_resolutions.as_ref());
     let overrides = lpm_resolver::OverrideSet::parse(
         expanded_lpm_overrides.as_ref(),
         expanded_overrides.as_ref(),
-        expanded_resolutions.as_ref(),
+        effective_resolutions,
     )
     .map_err(|error| {
         LpmError::PackageJson(format!("failed to parse package overrides: {error}"))

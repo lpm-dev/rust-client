@@ -45,7 +45,7 @@ pub(super) fn enqueue_child_deps(
                 continue;
             }
 
-            let canonical = effective_dependency_canonical_key(&dependency);
+            let mut canonical = effective_dependency_canonical_key(&dependency);
             let optional = state.nodes[parent_id as usize].optional || dependency.optional;
             if optional && !state.include_optional_dependencies {
                 tracing::debug!(
@@ -82,6 +82,36 @@ pub(super) fn enqueue_child_deps(
                     }
                 }
             }
+
+            let range_str_owned: String;
+            let range_str = if state.overrides.has_aliases() {
+                let child_name = canonical.as_canonical_cow();
+                if state.overrides.may_match_package(&child_name)
+                    && let Some(entry) = state.overrides.find_unconditional_alias(
+                        &child_name,
+                        Some(parent_canonical.as_canonical_cow().as_ref()),
+                        Some(version),
+                    )
+                    && let Some((alias_pkg, alias_target)) = entry.target.as_alias()
+                {
+                    let parent_name = parent_canonical.as_canonical_cow();
+                    let hit = OverrideHit::aliased(
+                        entry,
+                        child_name.into_owned(),
+                        None,
+                        Some(&parent_name),
+                    )
+                    .with_parent_version(Some(version));
+                    state.overrides.record_hit(hit);
+                    canonical = CanonicalKey::from_dep_name(alias_pkg);
+                    range_str_owned = alias_target.raw().to_string();
+                    range_str_owned.as_str()
+                } else {
+                    range_str
+                }
+            } else {
+                range_str
+            };
 
             // Registry-published packages should
             // never declare `workspace:` deps (npm rejects at publish
@@ -294,7 +324,7 @@ pub(super) fn enqueue_child_deps(
             // loop: a `"peer-local": "npm:target@range"` declaration
             // (rare on peers, but legal) keys the requirement on
             // `target` so the resolver consults the correct manifest.
-            let canonical = effective_peer_canonical_key(&peer);
+            let mut canonical = effective_peer_canonical_key(&peer);
             if state.overrides.has_removals() {
                 let peer_canonical_name = canonical.as_canonical_cow();
                 if state.overrides.may_match_package(&peer_canonical_name) {
@@ -320,6 +350,36 @@ pub(super) fn enqueue_child_deps(
                     }
                 }
             }
+
+            let peer_range_owned: String;
+            let peer_range_str = if state.overrides.has_aliases() {
+                let peer_name_key = canonical.as_canonical_cow();
+                if state.overrides.may_match_package(&peer_name_key)
+                    && let Some(entry) = state.overrides.find_unconditional_alias(
+                        &peer_name_key,
+                        Some(parent_canonical.as_canonical_cow().as_ref()),
+                        Some(version),
+                    )
+                    && let Some((alias_pkg, alias_target)) = entry.target.as_alias()
+                {
+                    let parent_name = parent_canonical.as_canonical_cow();
+                    let hit = OverrideHit::aliased(
+                        entry,
+                        peer_name_key.into_owned(),
+                        None,
+                        Some(&parent_name),
+                    )
+                    .with_parent_version(Some(version));
+                    state.overrides.record_hit(hit);
+                    canonical = CanonicalKey::from_dep_name(alias_pkg);
+                    peer_range_owned = alias_target.raw().to_string();
+                    peer_range_owned.as_str()
+                } else {
+                    peer_range_str
+                }
+            } else {
+                peer_range_str
+            };
 
             // `workspace:` peers from a registry-published package
             // shouldn't exist (npm rejects them at publish time).

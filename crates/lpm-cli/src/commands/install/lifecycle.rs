@@ -352,8 +352,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
         lpm_root,
     } = input;
 
-    let policy =
-        lpm_security::SecurityPolicy::from_package_json(&policy_project_dir.join("package.json"));
+    let policy = super::linking::security_policy_with_workspace_denials(policy_project_dir);
     let installed_with_integrity = script_owner_coordinates(project_dir, packages);
     let registry_packages = registry_packages(packages);
 

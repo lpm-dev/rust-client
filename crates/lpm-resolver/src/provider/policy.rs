@@ -356,5 +356,8 @@ pub(crate) fn select_override_target_for_edge(
             Err(first_rejection.unwrap_or(unmatched))
         }
         OverrideTarget::Remove => Err(unmatched),
+        OverrideTarget::Alias { target, .. } => {
+            select_override_target_for_edge(package, info, target, policy, prefer_lowest)
+        }
     }
 }

@@ -159,7 +159,7 @@ fn materialize_dir_recursive(
 fn materialize_dir_recursive_inner(
     src: &Path,
     dst: &Path,
-    allow_hardlinks: bool,
+    mut allow_hardlinks: bool,
     warm_source: bool,
     allow_clonefile: bool,
     create_parents: bool,
@@ -212,10 +212,13 @@ fn materialize_dir_recursive_inner(
             if !allow_hardlinks {
                 copy_regular_file(&src_path, &dst_path, warm_source)?;
             } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
-                // Hardlink refusals fall into a few classes: cross-volume
-                // mounts, permissions, and Windows junctions inside the CAS
-                // store. Copy fallback is correct but can become a visible
-                // disk-cost cliff, so keep it observable under verbose logs.
+                // Short-circuit cross-device (`EXDEV`) failures for the rest of
+                // this directory tree so we don't pay a failed `link(2)` syscall
+                // on every file when store and workspace live on different mounts.
+                let is_cross_device = e.kind() == std::io::ErrorKind::CrossesDevices;
+                if is_cross_device {
+                    allow_hardlinks = false;
+                }
                 tracing::trace!(
                     src = %src_path.display(),
                     dst = %dst_path.display(),

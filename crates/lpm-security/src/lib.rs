@@ -117,6 +117,9 @@ pub struct SecurityPolicy {
     /// Set to 0 to disable. Protects against compromised publish tokens being used
     /// to push malicious versions that get installed before detection.
     pub minimum_release_age_secs: u64,
+    /// Packages explicitly opted out of lifecycle builds via `pnpm-workspace.yaml`
+    /// (`allowBuilds: { pkg: false }` or `ignoredBuiltDependencies`).
+    pub denied_build_packages: std::collections::HashSet<String>,
 }
 
 impl SecurityPolicy {
@@ -128,6 +131,7 @@ impl SecurityPolicy {
         SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: Self::DEFAULT_MIN_RELEASE_AGE,
+            denied_build_packages: std::collections::HashSet::new(),
         }
     }
 
@@ -136,14 +140,28 @@ impl SecurityPolicy {
     /// Reads `"lpm": { "trustedDependencies": ... }`. Accepts both the
     /// legacy array form and the rich-map form (per [`TrustedDependencies`]).
     pub fn from_package_json(pkg_json_path: &Path) -> Self {
+        let denied_build_packages = pkg_json_path
+            .parent()
+            .map(lpm_workspace::read_pnpm_workspace_denied_builds)
+            .unwrap_or_default();
         let pkg = match lpm_workspace::read_package_json(pkg_json_path) {
             Ok(p) => p,
-            Err(_) => return Self::default_policy(),
+            Err(_) => {
+                return SecurityPolicy {
+                    denied_build_packages,
+                    ..Self::default_policy()
+                };
+            }
         };
 
         let lpm_config = match pkg.lpm {
             Some(c) => c,
-            None => return Self::default_policy(),
+            None => {
+                return SecurityPolicy {
+                    denied_build_packages,
+                    ..Self::default_policy()
+                };
+            }
         };
 
         let min_age = lpm_config
@@ -153,6 +171,7 @@ impl SecurityPolicy {
         SecurityPolicy {
             trusted_dependencies: lpm_config.trusted_dependencies,
             minimum_release_age_secs: min_age,
+            denied_build_packages,
         }
     }
 
@@ -173,6 +192,10 @@ impl SecurityPolicy {
     /// constructor keeps lpm-security free of CLI/config-file knowledge
     /// while still owning `SecurityPolicy` construction.
     pub fn with_resolved_min_age(pkg_json_path: &Path, minimum_release_age_secs: u64) -> Self {
+        let denied_build_packages = pkg_json_path
+            .parent()
+            .map(lpm_workspace::read_pnpm_workspace_denied_builds)
+            .unwrap_or_default();
         let trusted_dependencies = lpm_workspace::read_package_json(pkg_json_path)
             .ok()
             .and_then(|p| p.lpm)
@@ -182,7 +205,31 @@ impl SecurityPolicy {
         SecurityPolicy {
             trusted_dependencies,
             minimum_release_age_secs,
+            denied_build_packages,
         }
+    }
+
+    /// True if `name@version` is explicitly opted out of lifecycle scripts
+    /// via `pnpm-workspace.yaml` (`allowBuilds: { pkg: false }` or
+    /// `ignoredBuiltDependencies`).
+    pub fn is_build_denied(&self, name: &str, version: &str) -> bool {
+        if self.denied_build_packages.is_empty() {
+            return false;
+        }
+        if self.denied_build_packages.contains(name) {
+            return true;
+        }
+        if self.denied_build_packages.len() <= 16 {
+            let expected_len = name.len() + 1 + version.len();
+            return self.denied_build_packages.iter().any(|entry| {
+                entry.len() == expected_len
+                    && entry.as_bytes()[name.len()] == b'@'
+                    && entry.starts_with(name)
+                    && entry.ends_with(version)
+            });
+        }
+        self.denied_build_packages
+            .contains(&format!("{name}@{version}"))
     }
 
     /// Lenient name-only check: returns true if the package name appears
@@ -195,6 +242,9 @@ impl SecurityPolicy {
     /// lenient check is kept only for backwards compatibility with manifests
     /// that still have the legacy `Vec<String>` form.
     pub fn can_run_scripts(&self, package_name: &str) -> bool {
+        if self.denied_build_packages.contains(package_name) {
+            return false;
+        }
         self.trusted_dependencies
             .contains_name_lenient(package_name)
     }
@@ -215,6 +265,9 @@ impl SecurityPolicy {
         integrity: Option<&str>,
         script_hash: Option<&str>,
     ) -> TrustMatch {
+        if self.is_build_denied(name, version) {
+            return TrustMatch::NotTrusted;
+        }
         self.trusted_dependencies
             .matches_strict(name, version, integrity, script_hash)
     }
@@ -434,6 +487,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: 86400, // 24h
+            denied_build_packages: std::collections::HashSet::new(),
         };
         // A date far in the past should pass (return None = no warning)
         assert!(
@@ -448,6 +502,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: 86400, // 24h
+            denied_build_packages: std::collections::HashSet::new(),
         };
         // Use current time as "just published" — must warn
         let now = OffsetDateTime::now_utc();
@@ -467,6 +522,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: 86400,
+            denied_build_packages: std::collections::HashSet::new(),
         };
         // Feb 29, 2024 is a valid leap year date — should parse correctly and not warn
         assert!(
@@ -481,6 +537,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: 86400,
+            denied_build_packages: std::collections::HashSet::new(),
         };
         // Garbage input — must fail closed (return Some = warning)
         assert!(
@@ -498,6 +555,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: 86400,
+            denied_build_packages: std::collections::HashSet::new(),
         };
         // No timestamp at all — can't check, return None
         assert!(policy.check_release_age(None).is_none());
@@ -508,6 +566,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: 0, // disabled
+            denied_build_packages: std::collections::HashSet::new(),
         };
         let now = OffsetDateTime::now_utc();
         let ts = now.format(&Iso8601::DEFAULT).unwrap();
@@ -550,6 +609,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: 3600, // 1 hour
+            denied_build_packages: std::collections::HashSet::new(),
         };
         let now = OffsetDateTime::now_utc();
         // Published exactly 1 hour ago
@@ -567,6 +627,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dependencies: TrustedDependencies::default(),
             minimum_release_age_secs: 3600,
+            denied_build_packages: std::collections::HashSet::new(),
         };
         let now = OffsetDateTime::now_utc();
         // Published 3599 seconds ago (1 second short of 1 hour)
@@ -590,5 +651,30 @@ mod tests {
 
         let policy = SecurityPolicy::from_package_json(&pkg_json);
         assert_eq!(policy.minimum_release_age_secs, 7200);
+    }
+
+    #[test]
+    fn pnpm_workspace_allow_builds_false_denies_without_auto_trusting_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_json = dir.path().join("package.json");
+        std::fs::write(&pkg_json, r#"{"name":"ws","version":"1.0.0"}"#).unwrap();
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nallowBuilds:\n  esbuild: false\n  evil: true\nignoredBuiltDependencies:\n  - sharp\n",
+        )
+        .unwrap();
+
+        let policy = SecurityPolicy::from_package_json(&pkg_json);
+        assert!(policy.is_build_denied("esbuild", "0.25.0"));
+        assert!(policy.is_build_denied("sharp", "0.34.0"));
+        assert!(!policy.is_build_denied("evil", "1.0.0"));
+        assert!(
+            !policy.can_run_scripts("evil"),
+            "allowBuilds: true must never auto-trust script execution"
+        );
+        assert_eq!(
+            policy.can_run_scripts_strict("evil", "1.0.0", None, None),
+            TrustMatch::NotTrusted
+        );
     }
 }

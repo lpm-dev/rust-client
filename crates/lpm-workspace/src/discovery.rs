@@ -128,7 +128,6 @@ pub fn discover_workspace(start_dir: &Path) -> Result<Option<Workspace>, Workspa
                         )?;
                     }
                     let members = discover_members(&current, &globs)?;
-                    validate_unique_package_names(&current, &root_package, &members)?;
                     warn_on_member_catalogs(&members);
                     let workspace = Workspace {
                         root: current.clone(),
@@ -181,6 +180,7 @@ pub fn discover_workspace_from_open_root(
         root_dir,
         start_dir,
         read_package_json_from_open_dir,
+        false,
     )
 }
 
@@ -195,6 +195,7 @@ pub fn discover_release_workspace_from_open_root(
         root_dir,
         start_dir,
         read_release_member_from_open_dir,
+        true,
     )
 }
 
@@ -203,6 +204,7 @@ fn discover_workspace_with_member_reader(
     root_dir: &cap_std::fs::Dir,
     start_dir: &Path,
     read_member: fn(&cap_std::fs::Dir, &Path, &Path) -> Result<PackageJson, WorkspaceError>,
+    require_unique_names: bool,
 ) -> Result<Option<Workspace>, WorkspaceError> {
     let (root_package, pnpm_workspace) = read_workspace_root_from_open_dir(root_path, root_dir)?;
     let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
@@ -210,7 +212,9 @@ fn discover_workspace_with_member_reader(
         return Ok(None);
     }
     let members = discover_members_from_open_root(root_path, root_dir, &globs, read_member)?;
-    validate_unique_package_names(root_path, &root_package, &members)?;
+    if require_unique_names {
+        validate_unique_package_names(root_path, &root_package, &members)?;
+    }
     warn_on_member_catalogs(&members);
     let workspace = Workspace {
         root: root_path.to_path_buf(),
@@ -1342,6 +1346,7 @@ fn read_release_member_from_open_dir(
                     | "devDependencies"
                     | "peerDependencies"
                     | "optionalDependencies"
+                    | "catalog"
                     | "catalogs"
                     | "publishConfig" => {
                         fields.insert(key, map.next_value()?);
@@ -1687,6 +1692,19 @@ struct PnpmWorkspaceManifest {
     allow_unused_patches: Option<bool>,
     #[serde(default, rename = "patchedDependencies")]
     patched_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "allowBuilds")]
+    allow_builds: HashMap<String, serde_yaml::Value>,
+    #[serde(default, rename = "ignoredBuiltDependencies")]
+    ignored_built_dependencies: Vec<String>,
+    #[serde(
+        default,
+        rename = "publicHoistPattern",
+        alias = "public-hoist-pattern",
+        deserialize_with = "deserialize_present_yaml_value"
+    )]
+    public_hoist_pattern: Option<serde_yaml::Value>,
+    #[serde(default, rename = "shamefullyHoist", alias = "shamefully-hoist")]
+    shamefully_hoist: Option<bool>,
 }
 
 fn deserialize_present_yaml_value<'de, D>(
@@ -1721,6 +1739,8 @@ struct PnpmWorkspaceConfig {
     package_extensions: Option<serde_yaml::Value>,
     allow_unused_patches: Option<bool>,
     patched_dependencies: HashMap<String, String>,
+    denied_build_packages: HashSet<String>,
+    public_hoist_pattern: Vec<String>,
 }
 
 impl PnpmWorkspaceManifest {
@@ -1751,6 +1771,32 @@ impl PnpmWorkspaceManifest {
             Some(value) => Some(value),
         };
 
+        let mut denied_build_packages = HashSet::new();
+        for (pkg, val) in self.allow_builds {
+            if val.as_bool() == Some(false) {
+                denied_build_packages.insert(pkg);
+            }
+        }
+        for pkg in self.ignored_built_dependencies {
+            if !pkg.trim().is_empty() {
+                denied_build_packages.insert(pkg);
+            }
+        }
+
+        let public_hoist_pattern = if self.shamefully_hoist == Some(true) {
+            vec!["*".to_string()]
+        } else {
+            match self.public_hoist_pattern {
+                Some(serde_yaml::Value::String(s)) if !s.trim().is_empty() => vec![s],
+                Some(serde_yaml::Value::Sequence(seq)) => seq
+                    .into_iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+
         PnpmWorkspaceConfig {
             packages: self.packages,
             catalogs,
@@ -1764,6 +1810,8 @@ impl PnpmWorkspaceManifest {
             package_extensions,
             allow_unused_patches: self.allow_unused_patches,
             patched_dependencies: self.patched_dependencies,
+            denied_build_packages,
+            public_hoist_pattern,
         }
     }
 }
@@ -1901,6 +1949,9 @@ fn merge_pnpm_workspace_config(
             root_package
                 .overrides
                 .insert(selector.clone(), target.clone());
+            root_package
+                .workspace_yaml_override_keys
+                .insert(selector.clone());
         }
     }
     for selector in &config.unsupported_override_values {
@@ -1922,7 +1973,119 @@ fn merge_pnpm_workspace_config(
             lpm.allow_unused_patches = Some(allow_unused_patches);
         }
     }
+    if !config.patched_dependencies.is_empty() {
+        let pnpm = root_package
+            .pnpm
+            .get_or_insert_with(crate::package_json::PnpmRaw::default);
+        if !pnpm.patched_dependencies.is_object() {
+            pnpm.patched_dependencies = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(map) = pnpm.patched_dependencies.as_object_mut() {
+            for (key, path) in &config.patched_dependencies {
+                map.entry(key.clone())
+                    .or_insert_with(|| serde_json::Value::String(path.clone()));
+            }
+        }
+    }
     Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PnpmWorkspaceStamp {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl PnpmWorkspaceStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime_nanos = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                mtime_nanos,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                mtime_nanos,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct CachedPnpmWorkspacePolicy {
+    denied_build_packages: HashSet<String>,
+    public_hoist_pattern: Vec<String>,
+}
+
+fn read_cached_pnpm_workspace_policy(dir: &Path) -> CachedPnpmWorkspacePolicy {
+    let yaml_path = dir.join("pnpm-workspace.yaml");
+    let Some(stamp) = PnpmWorkspaceStamp::of(&yaml_path) else {
+        return CachedPnpmWorkspacePolicy::default();
+    };
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, (PnpmWorkspaceStamp, CachedPnpmWorkspacePolicy)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_stamp, cached_policy)) = guard.get(&yaml_path)
+            && *cached_stamp == stamp
+        {
+            return cached_policy.clone();
+        }
+    }
+    let policy = match read_pnpm_workspace(&yaml_path) {
+        Ok(Some(config)) => CachedPnpmWorkspacePolicy {
+            denied_build_packages: config.denied_build_packages,
+            public_hoist_pattern: config.public_hoist_pattern,
+        },
+        _ => CachedPnpmWorkspacePolicy::default(),
+    };
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(yaml_path, (stamp, policy.clone()));
+    policy
+}
+
+/// Read explicitly denied build packages (`allowBuilds: { pkg: false }` and
+/// `ignoredBuiltDependencies`) from `<dir>/pnpm-workspace.yaml`.
+///
+/// Only deny entries are extracted; `allowBuilds: { pkg: true }` and
+/// `onlyBuiltDependencies` never auto-trust scripts.
+pub fn read_pnpm_workspace_denied_builds(dir: &Path) -> HashSet<String> {
+    read_cached_pnpm_workspace_policy(dir).denied_build_packages
+}
+
+/// Read `publicHoistPattern` (or `shamefullyHoist: true` → `["*"]`) from
+/// `<dir>/pnpm-workspace.yaml`, if present.
+pub fn read_pnpm_workspace_public_hoist_patterns(dir: &Path) -> Vec<String> {
+    read_cached_pnpm_workspace_policy(dir).public_hoist_pattern
 }
 
 /// Patch settings (`patchedDependencies` and `allowUnusedPatches`) read from
@@ -3480,27 +3643,32 @@ mod tests {
     }
 
     #[test]
-    fn discover_workspace_rejects_duplicate_member_package_names() {
+    fn discover_workspace_admits_duplicate_member_package_names_while_protocol_rejects_ambiguous_lookup()
+     {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(dir.path(), r#"{"name":"root","workspaces":["packages/*"]}"#);
         let first = dir.path().join("packages/first");
         let second = dir.path().join("packages/second");
         fs::create_dir_all(&first).unwrap();
         fs::create_dir_all(&second).unwrap();
-        create_package_json(&first, r#"{"name":"duplicate"}"#);
-        create_package_json(&second, r#"{"name":"duplicate"}"#);
+        create_package_json(&first, r#"{"name":"duplicate","version":"1.0.0"}"#);
+        create_package_json(&second, r#"{"name":"duplicate","version":"1.0.0"}"#);
 
-        let error = discover_workspace(dir.path())
-            .expect_err("duplicate workspace package names must be rejected");
-        let message = error.to_string();
+        let workspace = discover_workspace(dir.path())
+            .expect("duplicate workspace fixture names should be allowed during discovery")
+            .expect("workspace discovered");
+        assert_eq!(workspace.members.len(), 2);
 
-        assert!(message.contains("duplicate"), "{message}");
-        assert!(message.contains(&first.display().to_string()), "{message}");
-        assert!(message.contains(&second.display().to_string()), "{message}");
+        let mut deps = HashMap::from([("duplicate".to_string(), "workspace:*".to_string())]);
+        let error = crate::resolve_workspace_protocol(&mut deps, &workspace)
+            .expect_err("workspace:* targeting a duplicated member name must fail unambiguously");
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
     }
 
     #[test]
-    fn discover_workspace_rejects_root_and_member_package_name_collision() {
+    fn discover_workspace_admits_root_and_member_name_collision_while_release_discovery_rejects_it()
+    {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(
             dir.path(),
@@ -3510,15 +3678,17 @@ mod tests {
         fs::create_dir_all(&member).unwrap();
         create_package_json(&member, r#"{"name":"duplicate"}"#);
 
-        let error = discover_workspace(dir.path())
-            .expect_err("the workspace root and a member must not share a package name");
-        let message = error.to_string();
+        let workspace = discover_workspace(dir.path())
+            .expect("general workspace discovery should allow root/member name collision")
+            .expect("workspace discovered");
+        assert_eq!(workspace.members.len(), 1);
 
-        assert!(
-            message.contains(&dir.path().display().to_string()),
-            "{message}"
-        );
-        assert!(message.contains(&member.display().to_string()), "{message}");
+        let open_root =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        let error = discover_release_workspace_from_open_root(dir.path(), &open_root, dir.path())
+            .expect_err("release workspace discovery must still reject duplicate package names");
+        let message = error.to_string();
+        assert!(message.contains("duplicate"), "{message}");
     }
 
     #[test]

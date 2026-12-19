@@ -321,6 +321,47 @@ pub(super) fn process_edge_with_preferred(
             }
             return Ok(());
         }
+        if let Some((alias_pkg, alias_target)) = entry.target.as_alias()
+            && canonical.as_ref() != alias_pkg
+            && let Ok(redirect_range) = NpmRange::parse_registry_spec(alias_target.raw())
+        {
+            const MAX_ALIAS_REDIRECT_HOPS: u8 = 8;
+            let counts = state
+                .alias_redirect_counts
+                .get_or_insert_with(|| Box::new(AHashMap::new()));
+            let hops = counts
+                .entry((edge.parent, edge.local_name.clone()))
+                .or_insert(0);
+            *hops = hops.saturating_add(1);
+            if *hops > MAX_ALIAS_REDIRECT_HOPS {
+                return Err(ResolveError::VersionChoice {
+                    package: canonical.as_ref().to_owned(),
+                    detail: format!(
+                        "cyclic alias override detected while redirecting '{}' to '{alias_pkg}' (via {})",
+                        canonical.as_ref(),
+                        entry.raw_key
+                    ),
+                });
+            }
+            let hit =
+                OverrideHit::aliased(entry, canonical.as_ref().to_owned(), natural, hit_parent)
+                    .with_parent_version(parent_version);
+            state.overrides.record_hit(hit);
+            if edge.parent == 0 {
+                if alias_pkg != edge.local_name {
+                    state
+                        .root_aliases
+                        .insert(edge.local_name.clone(), alias_pkg.to_string());
+                } else {
+                    state.root_aliases.remove(&edge.local_name);
+                }
+            }
+            let mut redirected = edge.clone();
+            redirected.canonical = CanonicalKey::from_dep_name(alias_pkg);
+            redirected.range = redirect_range;
+            state.task_queue.push_back(redirected);
+            return Ok(());
+        }
         let prefer_lowest = edge_prefers_lowest(edge, state);
         match select_override_target_for_edge(
             &edge.canonical,

@@ -1489,28 +1489,59 @@ impl FileCas {
                             ))
                         })?;
                     }
-                    fs::hard_link(&blob, &path).map_err(|error| {
-                        LpmError::Store(format!(
-                            "failed to hardlink v3 CAS blob {} into materialized cache {}: {error}",
-                            blob.display(),
-                            path.display()
-                        ))
-                    })?;
-                    if hash_buffer.is_empty() {
-                        hash_buffer.resize(64 * 1024, 0);
-                    }
-                    match self.validate_blob(&path, key, &mut hash_buffer) {
-                        Ok(validated) => self.record_validated_blob(key, validated),
-                        Err(ValidateBlobError::Contended(error)) => return Err(*error),
-                        Err(ValidateBlobError::Corrupt {
-                            error,
-                            bad_identity,
-                        }) => {
-                            self.evict_validated_blob(key);
-                            if self.blob_matches_bad_identity(&blob, bad_identity) {
-                                self.quarantine_entry(&blob, "blobs")?;
+                    let mut copied_fallback = false;
+                    if let Err(error) = fs::hard_link(&blob, &path) {
+                        if is_hardlink_limit_or_unsupported(&error) {
+                            copied_fallback = true;
+                            if hash_buffer.is_empty() {
+                                hash_buffer.resize(64 * 1024, 0);
                             }
-                            return Err(*error);
+                            match self.validate_blob(&blob, key, &mut hash_buffer) {
+                                Ok(validated) => self.record_validated_blob(key, validated),
+                                Err(ValidateBlobError::Contended(err)) => return Err(*err),
+                                Err(ValidateBlobError::Corrupt {
+                                    error,
+                                    bad_identity,
+                                }) => {
+                                    self.evict_validated_blob(key);
+                                    if self.blob_matches_bad_identity(&blob, bad_identity) {
+                                        self.quarantine_entry(&blob, "blobs")?;
+                                    }
+                                    return Err(*error);
+                                }
+                            }
+                            fs::copy(&blob, &path).map_err(|copy_err| {
+                                LpmError::Store(format!(
+                                    "failed to copy v3 CAS blob {} into materialized cache {} after hardlink fallback ({error}): {copy_err}",
+                                    blob.display(),
+                                    path.display()
+                                ))
+                            })?;
+                        } else {
+                            return Err(LpmError::Store(format!(
+                                "failed to hardlink v3 CAS blob {} into materialized cache {}: {error}",
+                                blob.display(),
+                                path.display()
+                            )));
+                        }
+                    }
+                    if !copied_fallback {
+                        if hash_buffer.is_empty() {
+                            hash_buffer.resize(64 * 1024, 0);
+                        }
+                        match self.validate_blob(&path, key, &mut hash_buffer) {
+                            Ok(validated) => self.record_validated_blob(key, validated),
+                            Err(ValidateBlobError::Contended(error)) => return Err(*error),
+                            Err(ValidateBlobError::Corrupt {
+                                error,
+                                bad_identity,
+                            }) => {
+                                self.evict_validated_blob(key);
+                                if self.blob_matches_bad_identity(&blob, bad_identity) {
+                                    self.quarantine_entry(&blob, "blobs")?;
+                                }
+                                return Err(*error);
+                            }
                         }
                     }
                 }
@@ -1570,6 +1601,7 @@ impl FileCas {
                 package.display()
             )));
         }
+        let mut hash_buffer = Vec::new();
         for entry in &manifest.entries {
             let relative = decode_relative_path(&entry.path)?;
             let path = package.join(relative);
@@ -1598,14 +1630,22 @@ impl FileCas {
                             true
                         }
                     };
-                    if metadata.len() != key.size
-                        || normalized_mode(&metadata) != key.mode
-                        || !identity_matches
-                    {
+                    if metadata.len() != key.size || normalized_mode(&metadata) != key.mode {
                         return Err(LpmError::Store(format!(
                             "v3 CAS materialized file does not match blob at {}",
                             path.display()
                         )));
+                    }
+                    if !identity_matches {
+                        if hash_buffer.is_empty() {
+                            hash_buffer.resize(64 * 1024, 0);
+                        }
+                        if self.validate_blob(&path, key, &mut hash_buffer).is_err() {
+                            return Err(LpmError::Store(format!(
+                                "v3 CAS materialized file does not match blob at {}",
+                                path.display()
+                            )));
+                        }
                     }
                 }
                 CasEntryKind::Symlink if metadata.file_type().is_symlink() => {
@@ -3857,6 +3897,43 @@ fn publish_bytes_no_replace(path: &Path, bytes: &[u8], cap: u64) -> Result<(), L
                 )))
             }
         }
+        Err(error) if is_hardlink_limit_or_unsupported(&error) => {
+            let _ = fs::remove_file(&tmp);
+            let mut create_opts = fs::OpenOptions::new();
+            create_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                create_opts.mode(0o600);
+            }
+            match create_opts.open(path) {
+                Ok(mut dest) => {
+                    if let Err(write_err) = dest.write_all(bytes) {
+                        let _ = fs::remove_file(path);
+                        return Err(LpmError::Store(format!(
+                            "failed to write v3 CAS metadata at {} after hardlink fallback ({error}): {write_err}",
+                            path.display()
+                        )));
+                    }
+                    Ok(())
+                }
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = read_capped(path, cap)?;
+                    if existing == bytes {
+                        Ok(())
+                    } else {
+                        Err(LpmError::Store(format!(
+                            "v3 CAS metadata publication collision at {}",
+                            path.display()
+                        )))
+                    }
+                }
+                Err(create_err) => Err(LpmError::Store(format!(
+                    "failed to publish v3 CAS metadata at {} after hardlink fallback ({error}): {create_err}",
+                    path.display()
+                ))),
+            }
+        }
         Err(error) => {
             let _ = fs::remove_file(&tmp);
             Err(LpmError::Store(format!(
@@ -3865,6 +3942,27 @@ fn publish_bytes_no_replace(path: &Path, bytes: &[u8], cap: u64) -> Result<(), L
             )))
         }
     }
+}
+
+fn is_hardlink_limit_or_unsupported(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported | io::ErrorKind::TooManyLinks
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EMLINK | libc::EXDEV | libc::EPERM | libc::EOPNOTSUPP)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(1142) {
+        return true;
+    }
+    false
 }
 
 struct HardlinkReplaceGuard<'a> {
@@ -3888,6 +3986,22 @@ impl<'a> HardlinkReplaceGuard<'a> {
                 backup,
                 active: true,
             }),
+            Err(error) if is_hardlink_limit_or_unsupported(&error) => {
+                match fs::copy(source, destination) {
+                    Ok(_) => Ok(Self {
+                        destination,
+                        backup,
+                        active: true,
+                    }),
+                    Err(copy_err) => {
+                        let _ = fs::rename(&backup, destination);
+                        Err(LpmError::Store(format!(
+                            "failed to copy existing v3 CAS blob into {} after hardlink fallback ({error}): {copy_err}",
+                            destination.display()
+                        )))
+                    }
+                }
+            }
             Err(error) => {
                 let _ = fs::rename(&backup, destination);
                 Err(LpmError::Store(format!(
