@@ -1061,3 +1061,103 @@ async fn install_override_applies_to_required_peer_binding() {
     );
     assert_eq!(peer_consumer.peer_targets.len(), 1);
 }
+
+#[tokio::test]
+async fn workspace_override_targets_local_member_even_when_published_on_registry() {
+    let mock = MockRegistry::start().await;
+    // Publish a registry version of `vite-like` AND a plugin depending on `vite-like@^5.0.0`.
+    mock.with_full_package_metadata(
+        "vite-like",
+        "6.3.5",
+        &[
+            (
+                "5.4.0",
+                serde_json::json!({}),
+                Some(make_tarball("vite-like", "5.4.0")),
+            ),
+            (
+                "6.3.5",
+                serde_json::json!({}),
+                Some(make_tarball("vite-like", "6.3.5")),
+            ),
+        ],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "vite-plugin-consumer",
+            "version": "1.0.0",
+            "dependencies": {
+                "vite-like": "^5.0.0"
+            }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "vite-monorepo",
+            "private": true,
+            "dependencies": {
+                "vite-plugin-consumer": "1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "packages:\n  - 'packages/*'\noverrides:\n  vite-like: 'workspace:*'\n",
+    );
+    project.write_file(
+        "packages/vite-like/package.json",
+        r#"{
+            "name": "vite-like",
+            "version": "6.3.5"
+        }"#,
+    );
+    project.write_file("packages/vite-like/index.js", "module.exports = 'local';\n");
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("workspace override install");
+    assert!(
+        output.status.success(),
+        "workspace:* override install must succeed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        lockfile.contains("vite-like = \"workspace:6.3.5\""),
+        "lockfile importer snapshot must record expanded workspace:6.3.5 override:\n{lockfile}"
+    );
+    assert!(
+        lockfile.contains("source = \"directory+packages/vite-like\""),
+        "vite-like must resolve to the local workspace directory, not registry:\n{lockfile}"
+    );
+
+    // Bumping the workspace member version must fail --frozen-lockfile because the expanded
+    // override snapshot changes from workspace:6.3.5 -> workspace:6.3.6.
+    project.write_file(
+        "packages/vite-like/package.json",
+        r#"{
+            "name": "vite-like",
+            "version": "6.3.6"
+        }"#,
+    );
+    let frozen = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("frozen check after version bump");
+    assert!(
+        !frozen.status.success(),
+        "frozen install must reject stale workspace:* override after member version bump"
+    );
+}

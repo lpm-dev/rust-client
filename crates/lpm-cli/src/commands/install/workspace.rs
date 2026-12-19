@@ -1866,6 +1866,7 @@ fn workspace_member_cache_info(
 pub(super) fn seed_workspace_resolver_cache(
     shared_cache: &lpm_resolver::SharedCache,
     members: &[WorkspaceMemberLink],
+    override_set: &lpm_resolver::OverrideSet,
 ) {
     let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(members.len());
     for member in members {
@@ -1875,9 +1876,18 @@ pub(super) fn seed_workspace_resolver_cache(
         if name_counts.get(member.name.as_str()).copied().unwrap_or(0) > 1 {
             continue;
         }
-        let Some(info) = workspace_member_cache_info(member) else {
+        let Some(mut info) = workspace_member_cache_info(member) else {
             continue;
         };
+        if override_set
+            .unconditional_workspace_override(&member.name)
+            .is_some_and(|version| version.to_string() == member.version)
+        {
+            info.versions_complete = true;
+            info.preserve_workspace_versions = true;
+        } else if override_set.has_workspace_override_for(&member.name) {
+            info.preserve_workspace_versions = true;
+        }
         let key = lpm_resolver::CanonicalKey::from_dep_name(&member.name);
         shared_cache.insert(key, Arc::new(info));
     }

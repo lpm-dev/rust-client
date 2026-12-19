@@ -282,21 +282,25 @@ pub async fn run(
         &raw_lpm_overrides,
         root_manifest,
         override_catalogs,
+        discovered_workspace.as_deref(),
     )?;
     let expanded_overrides = crate::commands::install::expand_override_map_references(
         &raw_npm_overrides,
         root_manifest,
         override_catalogs,
+        discovered_workspace.as_deref(),
     )?;
     let expanded_resolutions = crate::commands::install::expand_override_map_references(
         &raw_resolutions,
         root_manifest,
         override_catalogs,
+        discovered_workspace.as_deref(),
     )?;
     let expanded_pnpm_overrides = crate::commands::install::expand_override_map_references(
         &raw_pnpm_overrides,
         root_manifest,
         override_catalogs,
+        discovered_workspace.as_deref(),
     )?;
     let filtered_resolutions = crate::commands::install::filter_unsupported_yarn_resolutions(
         expanded_resolutions.as_ref(),

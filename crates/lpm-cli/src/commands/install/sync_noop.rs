@@ -623,7 +623,7 @@ fn lockfile_roots_and_routes_match(
     }
     let mut manifest_deps = std::borrow::Cow::Owned(manifest_deps);
     let Some(catalog_resolutions) =
-        super::lockfile::current_catalog_resolutions(package, None, &mut manifest_deps)
+        super::lockfile::current_catalog_resolutions(package, None, None, &mut manifest_deps)
     else {
         return false;
     };

@@ -297,6 +297,7 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
         workspace_root: workspace.map(|workspace| &workspace.root_package),
+        workspace,
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let current = current_importer_state(
@@ -320,10 +321,12 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
     validate_frozen_importer_snapshot(lockfile_path, lockfile, &current.importer_snapshot)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_frozen_importer_manifest_preflight(
     importer: &str,
     package: &lpm_workspace::PackageJson,
     workspace_root: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
     locked: &lpm_lockfile::ImporterSnapshot,
     global_auto_install_peers: Option<bool>,
     resolution_mode: lpm_resolver::ResolutionMode,
@@ -332,6 +335,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
         workspace_root: Some(workspace_root),
+        workspace,
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let patches: HashMap<String, PatchedDependencyEntry> = package

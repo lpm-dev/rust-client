@@ -504,6 +504,7 @@ pub(crate) fn importer_matches_manifest_preflight(
     importer: &str,
     package: &lpm_workspace::PackageJson,
     workspace_root: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
     locked: &lpm_lockfile::ImporterSnapshot,
     global_auto_install_peers: Option<bool>,
     resolution_mode: lpm_resolver::ResolutionMode,
@@ -512,6 +513,7 @@ pub(crate) fn importer_matches_manifest_preflight(
         importer,
         package,
         workspace_root,
+        workspace,
         locked,
         global_auto_install_peers,
         resolution_mode,
@@ -2407,6 +2409,7 @@ async fn run_with_options_under_store_lock(
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
         workspace_root: workspace_root_for_overrides.as_deref(),
+        workspace: workspace.as_deref(),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
 
@@ -2972,6 +2975,7 @@ async fn run_with_options_under_store_lock(
         && package_extensions.is_empty()
         && !override_set.has_removals()
         && !override_set.has_parent_ranges()
+        && !override_set.has_workspace_targets()
         && !workspace_resolution::active()
         && !root_versions::active(project_dir)
         && experimental_resolver::should_run(

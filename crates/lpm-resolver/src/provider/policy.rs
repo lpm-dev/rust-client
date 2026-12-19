@@ -355,6 +355,19 @@ pub(crate) fn select_override_target_for_edge(
             }
             Err(first_rejection.unwrap_or(unmatched))
         }
+        OverrideTarget::WorkspaceVersion { version, .. } => {
+            if !info.contains_version(version) || !info.workspace_versions.contains(version) {
+                return Err(unmatched);
+            }
+            if info.has_platform_metadata()
+                && info
+                    .platform_is_compatible_for(version)
+                    .is_some_and(|compatible| !compatible)
+            {
+                return Err(OverrideTargetRejection::PlatformIncompatible);
+            }
+            Ok(version.clone())
+        }
         OverrideTarget::Remove => Err(unmatched),
         OverrideTarget::Alias { target, .. } => {
             select_override_target_for_edge(package, info, target, policy, prefer_lowest)

@@ -402,6 +402,7 @@ impl CachedPackageInfo {
             versions_complete: flags & VERSIONS_COMPLETE != 0,
             covered_ranges,
             workspace_versions,
+            preserve_workspace_versions: false,
             platform_metadata_complete: flags & PLATFORM_METADATA_COMPLETE != 0,
             platform_hydrated_versions,
             latest_version,

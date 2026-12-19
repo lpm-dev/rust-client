@@ -809,13 +809,14 @@ impl WorkspaceLockfileCoordinator {
     /// manifest importer snapshot before scheduling any member or root hooks.
     pub(super) fn validate_frozen_preflight_for_targets(
         &self,
-        workspace_root_dir: &Path,
-        workspace_root: &lpm_workspace::PackageJson,
+        workspace: &lpm_workspace::Workspace,
         targets: &[(&str, &lpm_workspace::PackageJson)],
         global_auto_install_peers: Option<bool>,
         resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
         global_config: Option<&crate::commands::config::GlobalConfig>,
     ) -> Result<(), LpmError> {
+        let workspace_root_dir = &workspace.root;
+        let workspace_root = &workspace.root_package;
         self.validate_frozen_preflight()?;
         let non_persisting = self
             .non_persisting_importers
@@ -861,6 +862,7 @@ impl WorkspaceLockfileCoordinator {
                 importer,
                 package,
                 workspace_root,
+                Some(workspace),
                 locked,
                 global_auto_install_peers,
                 resolution_mode,
@@ -1928,8 +1930,7 @@ pub(super) fn validate_frozen_preflight_for_projects(
         .as_ref()
         .and_then(|config| config.get_bool("auto-install-peers"));
     coordinator.validate_frozen_preflight_for_targets(
-        &workspace.root,
-        &workspace.root_package,
+        workspace,
         &importers,
         global_auto_install_peers,
         resolution_mode_override,

@@ -578,6 +578,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
         let state = super::prepare_override_resolution_state(super::OverrideResolutionInput {
             package: self.package(id),
             workspace_root: Some(&self.workspace.root_package),
+            workspace: Some(self.workspace),
             catalog_resolutions: &mut catalog_resolutions,
         })
         .ok()?;

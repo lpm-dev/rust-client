@@ -200,8 +200,17 @@ pub enum OverrideTarget {
         raw: String,
         /// Target package name to resolve instead of the selector's package.
         package: String,
-        /// Target version or range for `package` (always `PinnedVersion` or `Range`).
+        /// Target version or range for `package` (always `PinnedVersion`, `Range`, or `WorkspaceVersion`).
         target: Box<OverrideTarget>,
+    },
+    /// Force the local workspace member at this exact version (`"workspace:<semver>"`).
+    /// Expanded from `workspace:*` / `workspace:^` / `workspace:~` / `workspace:<range>` /
+    /// `workspace:<rel-path>` against the discovered workspace before parsing.
+    WorkspaceVersion {
+        /// Canonical expanded string (e.g. `"workspace:6.3.5"`).
+        raw: String,
+        /// Pre-parsed exact version of the local workspace member.
+        version: NpmVersion,
     },
 }
 
@@ -212,6 +221,7 @@ impl OverrideTarget {
             OverrideTarget::Range { raw, .. } => raw,
             OverrideTarget::Remove => "-",
             OverrideTarget::Alias { raw, .. } => raw,
+            OverrideTarget::WorkspaceVersion { raw, .. } => raw,
         }
     }
 
@@ -221,6 +231,21 @@ impl OverrideTarget {
 
     pub fn is_alias(&self) -> bool {
         matches!(self, OverrideTarget::Alias { .. })
+    }
+
+    pub fn is_workspace_version(&self) -> bool {
+        match self {
+            OverrideTarget::WorkspaceVersion { .. } => true,
+            OverrideTarget::Alias { target, .. } => target.is_workspace_version(),
+            _ => false,
+        }
+    }
+
+    pub fn as_workspace_version(&self) -> Option<&NpmVersion> {
+        match self {
+            OverrideTarget::WorkspaceVersion { version, .. } => Some(version),
+            _ => None,
+        }
     }
 
     pub fn as_alias(&self) -> Option<(&str, &OverrideTarget)> {
@@ -237,6 +262,10 @@ impl OverrideTarget {
             (
                 OverrideTarget::PinnedVersion { version: a, .. },
                 OverrideTarget::PinnedVersion { version: b, .. },
+            )
+            | (
+                OverrideTarget::WorkspaceVersion { version: a, .. },
+                OverrideTarget::WorkspaceVersion { version: b, .. },
             ) => a == b,
             (OverrideTarget::Range { raw: a, .. }, OverrideTarget::Range { raw: b, .. }) => a == b,
             (OverrideTarget::Remove, OverrideTarget::Remove) => true,
@@ -524,6 +553,8 @@ struct OverrideSetInner {
     has_aliases: bool,
     /// Precomputed flag: whether any path entry restricts its parent version.
     has_parent_ranges: bool,
+    /// Precomputed flag: whether any entry targets a local workspace member (`"workspace:<semver>"`).
+    has_workspace_targets: bool,
     /// Pre-computed canonical fingerprint of the parsed set. Used to
     /// invalidate the lockfile fast path when overrides change.
     fingerprint: String,
@@ -552,6 +583,7 @@ impl OverrideSet {
                 has_removals: false,
                 has_aliases: false,
                 has_parent_ranges: false,
+                has_workspace_targets: false,
                 fingerprint: empty_fingerprint(),
             })
         });
@@ -666,6 +698,7 @@ impl OverrideSet {
         let mut has_removals = false;
         let mut has_aliases = false;
         let mut has_parent_ranges = false;
+        let mut has_workspace_targets = false;
         for (idx, e) in entries.iter().enumerate() {
             let target = e.selector.target_name();
             target_names.insert(target.to_string());
@@ -685,6 +718,9 @@ impl OverrideSet {
             if e.selector.has_parent_range() {
                 has_parent_ranges = true;
             }
+            if e.target.is_workspace_version() {
+                has_workspace_targets = true;
+            }
         }
 
         if has_aliases {
@@ -702,6 +738,7 @@ impl OverrideSet {
                 has_removals,
                 has_aliases,
                 has_parent_ranges,
+                has_workspace_targets,
                 fingerprint,
             }),
             hits: Mutex::new(Vec::new()),
@@ -756,6 +793,54 @@ impl OverrideSet {
     #[inline]
     pub fn has_parent_ranges(&self) -> bool {
         self.inner.has_parent_ranges
+    }
+
+    /// True if any entry targets a local workspace member (`workspace:<semver>`).
+    #[inline]
+    pub fn has_workspace_targets(&self) -> bool {
+        self.inner.has_workspace_targets
+    }
+
+    /// True if any entry targets `canonical_name` with a `WorkspaceVersion` target
+    /// (directly or via an alias targeting `canonical_name`).
+    pub fn has_workspace_override_for(&self, canonical_name: &str) -> bool {
+        if !self.inner.has_workspace_targets {
+            return false;
+        }
+        self.inner.entries.iter().any(|entry| match &entry.target {
+            OverrideTarget::WorkspaceVersion { .. } => {
+                entry.selector.target_name() == canonical_name
+            }
+            OverrideTarget::Alias {
+                package, target, ..
+            } => package == canonical_name && target.is_workspace_version(),
+            _ => false,
+        })
+    }
+
+    /// Returns the workspace version when every override entry targeting `canonical_name`
+    /// is an unconditional bare-name selector and the winning entry is `WorkspaceVersion`.
+    /// When conditional (`Path`/`NameRange`) rules also exist for `canonical_name`, returns
+    /// `None` so registry metadata can still be fetched for non-matching edges.
+    pub fn unconditional_workspace_override(&self, canonical_name: &str) -> Option<&NpmVersion> {
+        if !self.inner.has_workspace_targets {
+            return None;
+        }
+        let indices = self.inner.entries_by_target.get(canonical_name)?;
+        let mut best: Option<(u8, &OverrideEntry)> = None;
+        for &idx in indices {
+            let entry = &self.inner.entries[idx];
+            match &entry.selector {
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let prio = entry.source.priority();
+                    if best.is_none_or(|(best_prio, _)| prio > best_prio) {
+                        best = Some((prio, entry));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        best.and_then(|(_, entry)| entry.target.as_workspace_version())
     }
 
     /// Look up overrides applicable to a given resolution context.
@@ -1545,6 +1630,20 @@ fn parse_version_or_range_target(
     raw_key: &str,
     trimmed: &str,
 ) -> Result<OverrideTarget, OverrideError> {
+    if let Some(ws_ver) = trimmed.strip_prefix("workspace:") {
+        let ws_ver = ws_ver.trim();
+        let version = NpmVersion::parse(ws_ver).map_err(|_| OverrideError::InvalidTarget {
+            key: raw_key.to_string(),
+            detail: format!(
+                "{trimmed:?} is not an expanded workspace:<semver> version target"
+            ),
+        })?;
+        return Ok(OverrideTarget::WorkspaceVersion {
+            raw: format!("workspace:{version}"),
+            version,
+        });
+    }
+
     if let Ok(version) = NpmVersion::parse(trimmed) {
         return Ok(OverrideTarget::PinnedVersion {
             raw: trimmed.to_string(),
@@ -2695,5 +2794,43 @@ mod tests {
         let d = set.find_match("d", &v("0.1.0"), None).unwrap();
         assert_eq!(d.source, OverrideSource::PnpmOverrides);
         assert_eq!(d.target.raw(), "1.5.0");
+    }
+
+    #[test]
+    fn parse_workspace_version_target_accepts_exact_semver_and_rejects_raw_wildcard() {
+        let set = OverrideSet::parse(
+            &map(&[
+                ("vite", "workspace:6.3.5"),
+                ("aliased-pkg", "npm:local-lib@workspace:1.2.3-beta.1"),
+            ]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .expect("expanded workspace:<semver> targets must parse");
+        assert!(set.has_workspace_targets());
+        assert!(set.has_workspace_override_for("vite"));
+        assert!(set.has_workspace_override_for("local-lib"));
+        assert!(!set.has_workspace_override_for("aliased-pkg"));
+        assert_eq!(
+            set.unconditional_workspace_override("vite"),
+            Some(&v("6.3.5"))
+        );
+        assert_eq!(set.unconditional_workspace_override("local-lib"), None);
+
+        let err = OverrideSet::parse(&map(&[("vite", "workspace:*")]), &map(&[]), &map(&[]))
+            .expect_err("unexpanded workspace:* must be rejected by OverrideSet::parse");
+        assert!(matches!(err, OverrideError::InvalidTarget { .. }));
+    }
+
+    #[test]
+    fn unconditional_workspace_override_returns_none_when_conditional_rule_coexists() {
+        let set = OverrideSet::parse(
+            &map(&[("vite", "workspace:6.3.5"), ("plugin>vite", "^5.0.0")]),
+            &map(&[]),
+            &map(&[]),
+        )
+        .expect("mixed workspace and path override must parse");
+        assert!(set.has_workspace_override_for("vite"));
+        assert_eq!(set.unconditional_workspace_override("vite"), None);
     }
 }

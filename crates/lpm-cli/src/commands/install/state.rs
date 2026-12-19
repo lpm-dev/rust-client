@@ -673,6 +673,7 @@ pub(super) async fn run_install_freshness_phase(
                         let catalog_resolutions = super::lockfile::current_catalog_resolutions(
                             input.package,
                             workspace_root,
+                            workspace.as_deref(),
                             &mut lockfile_deps,
                         )?;
                         try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {

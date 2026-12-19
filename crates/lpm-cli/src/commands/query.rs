@@ -5075,7 +5075,8 @@ impl LpmOverrideLookup<'_> {
 
         for entry in entries {
             let target_matches = match &entry.target {
-                lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
+                lpm_resolver::OverrideTarget::PinnedVersion { version, .. }
+                | lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
                     parsed_version.as_ref() == Some(version)
                 }
                 lpm_resolver::OverrideTarget::Range { range, .. } => {
@@ -5087,7 +5088,8 @@ impl LpmOverrideLookup<'_> {
                 } => {
                     lp.name == *package
                         && match target.as_ref() {
-                            lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
+                            lpm_resolver::OverrideTarget::PinnedVersion { version, .. }
+                            | lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
                                 parsed_version.as_ref() == Some(version)
                             }
                             lpm_resolver::OverrideTarget::Range { range, .. } => {

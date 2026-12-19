@@ -496,8 +496,7 @@ async fn run_selected_workspace_install(
                     .as_ref()
                     .and_then(|config| config.get_bool("auto-install-peers"));
                 workspace_lockfile_coordinator.validate_frozen_preflight_for_targets(
-                    &workspace.root,
-                    &workspace.root_package,
+                    &workspace,
                     &target_manifests,
                     global_auto_install_peers,
                     options.resolution_mode_override,
@@ -2583,6 +2582,7 @@ fn target_lockfile_is_replay_ready(
     let Ok(overrides) = prepare_override_resolution_state(OverrideResolutionInput {
         package,
         workspace_root: Some(&workspace.root_package),
+        workspace: Some(workspace),
         catalog_resolutions: &mut catalog_resolutions,
     }) else {
         return false;

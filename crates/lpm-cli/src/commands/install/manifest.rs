@@ -3352,7 +3352,8 @@ fn override_target_satisfies(
     version: &lpm_resolver::NpmVersion,
 ) -> bool {
     match target {
-        lpm_resolver::OverrideTarget::PinnedVersion { version: pin, .. } => version == pin,
+        lpm_resolver::OverrideTarget::PinnedVersion { version: pin, .. }
+        | lpm_resolver::OverrideTarget::WorkspaceVersion { version: pin, .. } => version == pin,
         lpm_resolver::OverrideTarget::Range { range, .. } => range.satisfies(version),
         lpm_resolver::OverrideTarget::Remove => false,
         lpm_resolver::OverrideTarget::Alias {
@@ -3664,6 +3665,7 @@ fn finalized_importer_snapshot(
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
         workspace_root: workspace_root_for_overrides.as_deref(),
+        workspace,
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let current_patches = package

@@ -286,7 +286,11 @@ async fn migrate_and_install(
         .as_ref()
         .map(|ws| &ws.root_package)
         .or(standalone_root_pkg.as_ref());
-    let overrides_plan = super::migrate_overrides::build_plan_with_root(&pkg, workspace_root_pkg)?;
+    let overrides_plan = super::migrate_overrides::build_plan_with_root(
+        &pkg,
+        workspace_root_pkg,
+        workspace.as_ref(),
+    )?;
     let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);

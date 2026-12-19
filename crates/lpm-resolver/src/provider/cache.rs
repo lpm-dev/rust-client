@@ -17,7 +17,10 @@ pub(crate) fn insert_or_merge_cached_package_info(
                 return existing;
             }
 
-            if incoming.workspace_versions.is_empty() && !existing.workspace_versions.is_empty() {
+            if incoming.workspace_versions.is_empty()
+                && !existing.workspace_versions.is_empty()
+                && !existing.preserve_workspace_versions
+            {
                 entry.insert(Arc::clone(&incoming));
                 return incoming;
             }
@@ -182,6 +185,8 @@ pub(crate) fn merge_cached_package_info(
             }
             merged.covered_ranges = covered_ranges;
             merged.workspace_versions = workspace_versions;
+            merged.preserve_workspace_versions =
+                existing.preserve_workspace_versions || incoming.preserve_workspace_versions;
             merged.versions_complete = versions_complete;
             merged.trust_metadata_complete = trust_metadata_complete;
             merged.platform_metadata_complete = platform_metadata_complete;
@@ -266,6 +271,8 @@ pub(crate) fn merge_cached_package_info(
         }
     }
     let mut merged = builder.finish();
+    merged.preserve_workspace_versions =
+        existing.preserve_workspace_versions || incoming.preserve_workspace_versions;
     merged.platform_hydrated_versions = platform_hydrated_versions;
     merged.release_metadata_complete |= release_metadata_complete;
     merged.release_times_predate_packument =
