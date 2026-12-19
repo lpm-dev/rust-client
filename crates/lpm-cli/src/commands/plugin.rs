@@ -192,10 +192,7 @@ async fn upstream_managed_tool_rows() -> Result<Vec<ManagedToolRow>, LpmError> {
     let plugin_latest = lpm_plugin::versions::get_all_latest_versions().await;
     let defs = sorted_plugin_defs();
     let (plugin_upstreams, rolldown_upstream) = futures::join!(
-        futures::future::join_all(
-            defs.iter()
-                .map(|def| lpm_plugin::versions::peek_latest_from_github(def))
-        ),
+        lpm_plugin::versions::peek_latest_from_github_batch(&defs),
         lpm_plugin::peek_latest_engine_version("rolldown"),
     );
     let mut rows = Vec::with_capacity(defs.len() + 1);
@@ -342,10 +339,12 @@ fn remove(name: &str, json_output: bool) -> Result<(), LpmError> {
         )));
     }
 
+    const RETIRED_PLUGINS: &[&str] = &["biome"];
+
     if plugin == "rolldown" {
         return remove_engine_plugin(plugin, version, json_output);
     }
-    if lpm_plugin::registry::get_plugin(plugin).is_none() {
+    if lpm_plugin::registry::get_plugin(plugin).is_none() && !RETIRED_PLUGINS.contains(&plugin) {
         return Err(LpmError::Plugin(format!(
             "unknown managed plugin: {plugin:?}"
         )));
@@ -468,18 +467,30 @@ async fn update(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmE
     } else {
         // Update all managed tools that are installed.
         let mut updated = Vec::new();
+        let mut installed_plugins = Vec::new();
         for def in lpm_plugin::registry::list_plugins() {
             let installed = lpm_plugin::store::list_installed_versions(def.name)?;
-            if installed.is_empty() {
-                continue; // Skip plugins that aren't installed
+            if !installed.is_empty() {
+                installed_plugins.push((def, installed));
             }
+        }
+        let installed_defs: Vec<_> = installed_plugins.iter().map(|(def, _)| *def).collect();
+        let prefetched_versions =
+            lpm_plugin::versions::peek_latest_from_github_batch(&installed_defs).await;
 
+        for ((def, installed), prefetched) in installed_plugins.into_iter().zip(prefetched_versions)
+        {
             let previous = installed.last().map(String::as_str);
             let version = if json_output {
-                lpm_plugin::update_plugin(def.name).await?
+                lpm_plugin::update_plugin_with_prefetched_latest(def.name, prefetched).await?
             } else {
                 let mut observer = render_plugin_update_event;
-                lpm_plugin::update_plugin_with_observer(def.name, &mut observer).await?
+                lpm_plugin::update_plugin_with_prefetched_latest_and_observer(
+                    def.name,
+                    prefetched,
+                    &mut observer,
+                )
+                .await?
             };
             if !json_output {
                 install_ui::done_line(format_update_message(def.name, previous, &version));

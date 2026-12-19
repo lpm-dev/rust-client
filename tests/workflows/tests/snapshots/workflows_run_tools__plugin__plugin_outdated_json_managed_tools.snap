@@ -6,7 +6,7 @@ expression: envelope
   "success": true,
   "plugins": [
     {
-      "name": "biome",
+      "name": "oxfmt",
       "kind": "plugin",
       "installed": [],
       "current": "[bundled_version]",

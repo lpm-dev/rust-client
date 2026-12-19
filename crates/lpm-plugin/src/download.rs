@@ -1,7 +1,6 @@
 //! Download plugin binaries from GitHub Releases.
 //!
-//! Supports both `.tar.gz` archives (oxlint) and `.zip` archives (oxlint on Windows),
-//! as well as direct binary downloads (biome).
+//! Supports `.tar.gz` archives, `.zip` archives, and direct binary downloads.
 //!
 //! ## Verification model
 //!
@@ -28,15 +27,11 @@ pub struct DownloadReport {
     pub verification_source: VerificationSource,
 }
 
-/// Maximum download size: 150 MB. 3x safety margin over largest known plugin (~50 MB biome).
+/// Maximum download size: 150 MB safety cap for plugin release archives.
 const MAX_PLUGIN_DOWNLOAD_SIZE: usize = 150 * 1024 * 1024;
 
-/// Max bytes for a single extracted plugin binary. Pre-fix the
-/// extractor `std::io::copy`-ed the named entry verbatim, so a
-/// malicious release could pack a 50 MB compressed archive whose
-/// internal entry expands to multi-GB. 200 MiB leaves several×
-/// headroom over the largest real plugin (~50 MB biome) while
-/// bounding the worst case at extraction time.
+/// Max bytes for a single extracted plugin binary. Prevents archive bombs
+/// where a small compressed payload expands into multi-GB output.
 const MAX_PLUGIN_EXTRACTED_BYTES: u64 = 200 * 1024 * 1024;
 
 /// Max entries scanned in a plugin archive. Real plugins ship one

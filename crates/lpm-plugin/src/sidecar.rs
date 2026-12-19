@@ -645,8 +645,8 @@ mod tests {
         let bin = dir.path().join("oxlint");
         let hash = write_binary(&bin, b"x");
         let sidecar = make_sidecar(
-            "biome",
-            "2.4.10",
+            "oxfmt",
+            "0.83.0",
             "darwin-arm64",
             &hash,
             VerificationSource::Bundled,
