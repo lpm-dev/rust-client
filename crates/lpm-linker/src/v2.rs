@@ -939,7 +939,12 @@ fn link_v2_finalize_inner(
     };
     let bin_shims_ms = stage_timer.elapsed().as_millis();
     let self_referenced = if let Some(self_name) = self_package_name {
-        create_self_ref(project_dir, self_name)?
+        let claimed = augmented_slice.iter().any(|v2t| {
+            reconcile::root_link_names(&v2t.target)
+                .iter()
+                .any(|name| name == self_name)
+        });
+        create_self_ref(project_dir, self_name, claimed)?
     } else {
         false
     };

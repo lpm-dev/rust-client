@@ -325,6 +325,24 @@ pub(super) fn process_edge_with_preferred(
             && canonical.as_ref() != alias_pkg
             && let Ok(redirect_range) = NpmRange::parse_registry_spec(alias_target.raw())
         {
+            const MAX_ALIAS_REDIRECT_HOPS: u8 = 8;
+            let counts = state
+                .alias_redirect_counts
+                .get_or_insert_with(|| Box::new(AHashMap::new()));
+            let hops = counts
+                .entry((edge.parent, edge.local_name.clone()))
+                .or_insert(0);
+            *hops = hops.saturating_add(1);
+            if *hops > MAX_ALIAS_REDIRECT_HOPS {
+                return Err(ResolveError::VersionChoice {
+                    package: canonical.as_ref().to_owned(),
+                    detail: format!(
+                        "cyclic alias override detected while redirecting '{}' to '{alias_pkg}' (via {})",
+                        canonical.as_ref(),
+                        entry.raw_key
+                    ),
+                });
+            }
             let hit =
                 OverrideHit::aliased(entry, canonical.as_ref().to_owned(), natural, hit_parent)
                     .with_parent_version(parent_version);

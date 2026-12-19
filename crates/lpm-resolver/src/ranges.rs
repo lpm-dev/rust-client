@@ -141,13 +141,9 @@ impl NpmRange {
             if self.satisfies(version) {
                 return true;
             }
-            return if spec.primary == "latest" {
-                tagged_version.is_some_and(|latest| version <= latest)
-            } else {
-                tagged_version == Some(version)
-            };
+            return tagged_version == Some(version);
         }
-        if spec.primary == "latest" {
+        if spec.extra.is_empty() && spec.primary == "latest" {
             self.satisfies(version) && tagged_version.is_none_or(|latest| version <= latest)
         } else {
             tagged_version == Some(version)
@@ -162,18 +158,15 @@ impl NpmRange {
         let Some(spec) = self.dist_tags.as_deref() else {
             return self.satisfies(version);
         };
+        if spec.union_with_semver && self.satisfies(version) {
+            return true;
+        }
         let primary = lookup(spec.primary.as_str());
         if self.satisfies_with_dist_tag(version, primary) {
             return true;
         }
         for tag in &spec.extra {
-            let target = lookup(tag.as_str());
-            let matched = if tag == "latest" {
-                target.is_some_and(|latest| version <= latest)
-            } else {
-                target == Some(version)
-            };
-            if matched {
+            if lookup(tag.as_str()) == Some(version) {
                 return true;
             }
         }
@@ -227,7 +220,7 @@ impl NpmRange {
     /// This is less precise but works when we don't know the full version list yet.
     /// Used as a fallback — the exact approach with `to_pubgrub_ranges` is preferred.
     pub fn to_pubgrub_ranges_heuristic(&self) -> Ranges<NpmVersion> {
-        if self.raw == "*" {
+        if self.raw == "*" || self.dist_tags.is_some() {
             return Ranges::full();
         }
 
@@ -259,6 +252,9 @@ impl NpmRange {
 
     #[inline]
     pub fn exact_version_ref(&self) -> Option<&NpmVersion> {
+        if self.dist_tags.is_some() {
+            return None;
+        }
         self.parsed.exact_version().map(NpmVersion::from_semver_ref)
     }
 
@@ -318,9 +314,9 @@ fn is_union_dist_tag_branch(branch: &str) -> bool {
         return false;
     }
     if matches!(first, b'v' | b'V' | b'x' | b'X')
-        && bytes
-            .get(1)
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'x' | b'X'))
     {
         return false;
     }
@@ -764,5 +760,30 @@ mod tests {
                 "malformed union {malformed:?} must still fail"
             );
         }
+    }
+
+    #[test]
+    fn union_with_dist_tag_never_returns_exact_version_and_matches_exact_latest() {
+        let exact_union = NpmRange::parse_registry_spec("1.0.0 || insiders").unwrap();
+        assert!(
+            exact_union.exact_version_ref().is_none(),
+            "exact version unioned with a dist-tag must not look like a pinned exact version"
+        );
+
+        let latest_union = NpmRange::parse_registry_spec("^19.0.0 || latest").unwrap();
+        let old = NpmVersion::parse("0.14.0").unwrap();
+        let latest = NpmVersion::parse("18.2.0").unwrap();
+        let next = NpmVersion::parse("19.1.0").unwrap();
+        assert!(
+            !latest_union.satisfies_with_dist_tag(&old, Some(&latest)),
+            "latest branch in a union must match latest exactly, not arbitrary older versions"
+        );
+        assert!(latest_union.satisfies_with_dist_tag(&latest, Some(&latest)));
+        assert!(latest_union.satisfies_with_dist_tag(&next, Some(&latest)));
+
+        let v_tag = NpmRange::parse_registry_spec("^3.0.0 || v2-next")
+            .expect("real-world dist-tags like v2-next must parse in unions");
+        let v2_next = NpmVersion::parse("2.0.0-next.1").unwrap();
+        assert!(v_tag.satisfies_with_dist_tag(&v2_next, Some(&v2_next)));
     }
 }

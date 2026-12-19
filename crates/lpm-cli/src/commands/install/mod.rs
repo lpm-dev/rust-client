@@ -100,7 +100,7 @@ pub(crate) use github_source::github_archive_url;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
-pub(crate) use lockfile::expand_override_map_references;
+pub(crate) use lockfile::{expand_override_map_references, filter_unsupported_yarn_resolutions};
 use lockfile::*;
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
@@ -1619,9 +1619,25 @@ async fn run_install_pipeline(
             Err(err @ LpmError::EngineMismatch(_))
                 if matches!(&err, LpmError::EngineMismatch(ctx) if ctx.engine == "node")
                     && !offline
-                    && crate::commands::run::has_explicit_runtime_selector(policy_project_dir) =>
+                    && expectations
+                        .dedupe_options
+                        .as_ref()
+                        .is_none_or(|opts| opts.output_mode != InstallOutputMode::CaptureOnly)
+                    && crate::commands::run::has_explicit_node_runtime_selector(
+                        policy_project_dir,
+                    ) =>
             {
-                match crate::commands::run::prepare_runtime(policy_project_dir, json_output).await {
+                let effective_frozen = match frozen_lockfile {
+                    FrozenLockfileMode::Always => true,
+                    FrozenLockfileMode::Never => false,
+                    FrozenLockfileMode::Auto => install_running_in_ci(),
+                };
+                match crate::commands::run::prepare_node_runtime_for_engine_fallback(
+                    policy_project_dir,
+                    effective_frozen,
+                )
+                .await
+                {
                     Ok(lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins))
                         if !bins.is_empty() =>
                     {
@@ -1633,7 +1649,16 @@ async fn run_install_pipeline(
                             crate::engine_check::NodeVersionReuse::refreshing(),
                         )?
                     }
-                    _ => return Err(err),
+                    Ok(_) => return Err(err),
+                    Err(runtime_err @ (LpmError::Lockfile(_) | LpmError::InstallPolicy(_))) => {
+                        return Err(runtime_err);
+                    }
+                    Err(runtime_err)
+                        if lpm_common::platform::detect_libc() == Some("musl") =>
+                    {
+                        return Err(runtime_err);
+                    }
+                    Err(_) => return Err(err),
                 }
             }
             Err(err) => return Err(err),
@@ -3548,6 +3573,7 @@ async fn run_with_options_under_store_lock(
         route_table: route_table.clone(),
         project_dir,
         policy_project_dir,
+        self_package_name: pkg.name.as_deref(),
         packages,
         packages_for_lockfile,
         store: store.clone(),

@@ -150,11 +150,16 @@ pub(super) fn create_bin_links_v2(
     let mut pkg_json_path = PathBuf::with_capacity(256);
     let mut bin_target = PathBuf::with_capacity(256);
     let mut specs = Vec::with_capacity(targets.len());
+    let mut claimed_direct_cmds: HashSet<String> = HashSet::new();
 
-    for v2t in targets {
-        if !is_direct(&v2t.target) {
-            continue;
-        }
+    // True direct dependencies (`target.is_direct`) claim `.bin/<cmd>` names first so
+    // publicly-hoisted transitives (`publicHoistPattern` / `shamefullyHoist`) can never
+    // overwrite or hijack a direct dependency's binary shim.
+    for direct_pass in [true, false] {
+        for v2t in targets {
+            if !is_direct(&v2t.target) || (v2t.target.is_direct != direct_pass) {
+                continue;
+            }
         let key = match key_map.get_for(v2t) {
             Some(k) => k,
             None => continue,
@@ -256,6 +261,12 @@ pub(super) fn create_bin_links_v2(
             };
             #[cfg(unix)]
             let target = bin_target.clone();
+            if !direct_pass && claimed_direct_cmds.contains(&cmd_name) {
+                continue;
+            }
+            if direct_pass {
+                claimed_direct_cmds.insert(cmd_name.clone());
+            }
             specs.push(BinLinkSpec {
                 cmd_name,
                 target,
@@ -263,6 +274,7 @@ pub(super) fn create_bin_links_v2(
                 #[cfg(unix)]
                 unix_invocation,
             });
+        }
         }
     }
 

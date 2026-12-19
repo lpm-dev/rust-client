@@ -744,9 +744,15 @@ fn enforce_root_with_policy(
             static EMITTED: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
             > = std::sync::OnceLock::new();
-            let key = (policy.script_cwd.clone(), msg.to_string());
-            let mut guard = EMITTED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-            if guard.insert(key) {
+            let should_emit = {
+                let mut guard = EMITTED
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let key = (policy.script_cwd.clone(), msg.to_string());
+                guard.insert(key)
+            };
+            if should_emit {
                 output::warn(&format!("{msg} (engine-strict disabled, ignoring)"));
             }
         };

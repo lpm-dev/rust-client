@@ -364,13 +364,42 @@ async fn run_selected_workspace_install(
 
         let validation_started = Instant::now();
         validation::validate_project_layout(&workspace.root)?;
+        let preflight_packages: HashMap<&Path, &lpm_workspace::PackageJson> =
+            std::iter::once((workspace.root.as_path(), &workspace.root_package))
+                .chain(
+                    workspace
+                        .members
+                        .iter()
+                        .map(|m| (m.path.as_path(), &m.package)),
+                )
+                .collect();
         let preflight_members = super::workspace::workspace_member_index(Some(&workspace))?;
         for target in &targets {
             crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(&target.path)?;
             if target.path != workspace.root {
                 validation::validate_project_layout(&target.path)?;
             }
-            if let Ok(pkg) = lpm_workspace::read_package_json(&target.path.join("package.json")) {
+            if let Some(pkg) = preflight_packages.get(target.path.as_path()).copied() {
+                let has_protocol_dep = pkg
+                    .dependencies
+                    .values()
+                    .chain(
+                        (!options.omit_policy.dev)
+                            .then_some(&pkg.dev_dependencies)
+                            .into_iter()
+                            .flat_map(HashMap::values),
+                    )
+                    .chain(
+                        (!options.omit_policy.optional)
+                            .then_some(&pkg.optional_dependencies)
+                            .into_iter()
+                            .flat_map(HashMap::values),
+                    )
+                    .chain(pkg.peer_dependencies.values())
+                    .any(|spec| spec.starts_with("workspace:") || spec.starts_with("catalog:"));
+                if !has_protocol_dep {
+                    continue;
+                }
                 let mut check_deps = pkg.dependencies.clone();
                 if !options.omit_policy.dev {
                     for (name, range) in &pkg.dev_dependencies {
@@ -384,7 +413,7 @@ async fn run_selected_workspace_install(
                             .map(|(name, range)| (name.clone(), range.clone())),
                     );
                 }
-                super::workspace::validate_workspace_self_dependencies(&pkg, &mut check_deps)?;
+                super::workspace::validate_workspace_self_dependencies(pkg, &mut check_deps)?;
                 if check_deps.values().any(|spec| spec.starts_with("catalog:")) {
                     lpm_workspace::resolve_catalog_protocol(
                         &mut check_deps,
@@ -1172,8 +1201,9 @@ async fn run_selected_workspace_install(
             && let Some((_index, path, lifecycle)) = deferred_root_after_install
         {
             let hook_start = Instant::now();
-            lifecycle.run_after_successful_install(&path, options.json_output)?;
+            let hook_result = lifecycle.run_after_successful_install(&path, options.json_output);
             workspace_freshness_cache.invalidate();
+            hook_result?;
             if let Some(outcome) = outcomes.iter_mut().find(|o| o.path == path) {
                 outcome.duration_ms = outcome
                     .duration_ms
@@ -2486,7 +2516,7 @@ struct ReplayReadinessContext<'a> {
 
 fn member_has_nested_npmrc(project_dir: &Path, workspace_root: &Path) -> bool {
     let mut current = project_dir;
-    while current != workspace_root {
+    while current != workspace_root && current.starts_with(workspace_root) {
         if current.join(".npmrc").is_file() {
             return true;
         }
@@ -2536,9 +2566,11 @@ fn target_lockfile_is_replay_ready(
 
     let mut deps = manifest_install_deps(package);
     if normalize_jsr_manifest_deps(&mut deps).is_err()
-        || deps
-            .values()
-            .any(|specifier| specifier.starts_with("file:") || specifier.starts_with("link:"))
+        || deps.values().any(|specifier| {
+            specifier.starts_with("file:")
+                || specifier.starts_with("link:")
+                || lpm_workspace::workspace_relative_path(specifier).is_some()
+        })
         || workspace::extract_indexed_workspace_protocol_deps(&mut deps, members).is_err()
     {
         return false;

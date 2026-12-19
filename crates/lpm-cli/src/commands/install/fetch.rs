@@ -737,6 +737,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) route_table: RouteTable,
     pub(super) project_dir: &'a Path,
     pub(super) policy_project_dir: &'a Path,
+    pub(super) self_package_name: Option<&'a str>,
     pub(super) packages: Vec<InstallPackage>,
     pub(super) packages_for_lockfile: Option<Vec<InstallPackage>>,
     pub(super) store: PackageStore,
@@ -1001,6 +1002,7 @@ pub(super) async fn run_online_fetch_phase(
         route_table,
         project_dir,
         policy_project_dir,
+        self_package_name,
         mut packages,
         mut packages_for_lockfile,
         store,
@@ -1207,7 +1209,7 @@ pub(super) async fn run_online_fetch_phase(
     let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
     let virtual_store = store_v2_handle.is_some();
     let mut graph_linked_members = Vec::new();
-    let link_targets: Vec<Arc<LinkTarget>> = packages
+    let mut link_targets: Vec<Arc<LinkTarget>> = packages
         .iter()
         .map(|p| -> Result<Arc<LinkTarget>, LpmError> {
             let linked_member_dir = p.linked_member_dir(project_dir, &linked_member_dirs);
@@ -1245,6 +1247,13 @@ pub(super) async fn run_online_fetch_phase(
         })
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
+    if store_v2_handle.is_some() {
+        super::linking::apply_pnpm_public_hoist_patterns_to_link_targets(
+            policy_project_dir,
+            &mut link_targets,
+            self_package_name,
+        );
+    }
 
     // Event-driven link mode runs per-package work inside the fetch pipeline,
     // parallel with sibling tarball downloads, then runs final project wiring

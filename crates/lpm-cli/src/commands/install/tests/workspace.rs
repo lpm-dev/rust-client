@@ -735,6 +735,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
     let all_members = super::super::workspace::all_workspace_members(Some(&workspace)).unwrap();
     let link_names = |omit_policy| {
         super::super::workspace::own_workspace_peer_links(
+            &root.join("packages/ui"),
             &pkg,
             &workspace,
             &super::super::workspace::WorkspaceMemberIndex::new(all_members.clone()),
@@ -773,6 +774,7 @@ fn own_workspace_peer_links_cover_required_workspace_peers_the_project_doesnt_li
     );
     assert!(
         super::super::workspace::own_workspace_peer_links(
+            &root.join("packages/ui"),
             &pkg,
             &workspace,
             &super::super::workspace::WorkspaceMemberIndex::new(all_members.clone()),
@@ -825,6 +827,7 @@ fn own_workspace_peer_links_report_a_required_peer_in_a_workspace_without_member
     assert!(all_members.is_empty());
 
     let (links, warnings) = super::super::workspace::own_workspace_peer_links(
+        root,
         &pkg,
         &workspace,
         &super::super::workspace::WorkspaceMemberIndex::new(all_members),

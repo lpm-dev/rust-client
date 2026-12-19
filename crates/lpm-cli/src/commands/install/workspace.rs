@@ -632,7 +632,7 @@ pub(super) fn extract_workspace_member_links(
             let (links, warnings) = if pkg.peer_dependencies.is_empty() {
                 (Vec::new(), Vec::new())
             } else {
-                own_workspace_peer_links(pkg, workspace, members, omit_policy)
+                own_workspace_peer_links(project_dir, pkg, workspace, members, omit_policy)
             };
             OwnWorkspacePeers {
                 links,
@@ -1018,6 +1018,7 @@ impl OwnWorkspacePeers {
 /// when it links. A peer under any other range is a registry peer, left to
 /// the resolver.
 pub(super) fn own_workspace_peer_links(
+    project_dir: &Path,
     pkg: &lpm_workspace::PackageJson,
     workspace: &lpm_workspace::Workspace,
     members: &WorkspaceMemberIndex,
@@ -1076,17 +1077,31 @@ pub(super) fn own_workspace_peer_links(
             }
         };
         let linked = if range.starts_with("workspace:") {
-            let Some(member) = member else {
-                leave_out(&format_args!("{range} names no workspace member"));
-                continue;
-            };
-            if let Err(reason) =
-                lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
-            {
-                leave_out(&reason);
-                continue;
+            if let Some(rel) = lpm_workspace::workspace_relative_path(range) {
+                let target_dir = super::package::link_folder_path(&project_dir.join(rel));
+                let Some(path_member) = members.at_canonical_dir(
+                    &target_dir,
+                    crate::workspace_discovery_cache::canonicalize_cached,
+                ) else {
+                    leave_out(&format_args!("{range} names no workspace member"));
+                    continue;
+                };
+                path_member
+            } else {
+                let Some(member) = member else {
+                    leave_out(&format_args!("{range} names no workspace member"));
+                    continue;
+                };
+                if let Err(reason) = lpm_workspace::validate_workspace_protocol_version(
+                    name,
+                    range,
+                    &member.version,
+                ) {
+                    leave_out(&reason);
+                    continue;
+                }
+                member
             }
-            member
         } else {
             match member {
                 Some(member) if member_satisfies_semver_range(member, range) => member,
@@ -1185,8 +1200,9 @@ impl WorkspaceMemberIndex {
                     .unwrap_or_else(|_| member.package_dir.clone());
                 by_dir.entry(canonical).or_insert(index);
                 if member.source_dir != member.package_dir {
-                    let source_canonical = canonicalize(&member.source_dir)
-                        .unwrap_or_else(|_| member.source_dir.clone());
+                    let source_canonical = canonicalize(&member.source_dir).unwrap_or_else(|_| {
+                        super::package::link_folder_path(&member.source_dir)
+                    });
                     by_dir.entry(source_canonical).or_insert(index);
                 }
             }
@@ -1778,7 +1794,9 @@ fn peer_selects_member(
     };
     let range = resolved.unwrap_or(raw_range);
     if range.starts_with("workspace:") {
-        lpm_workspace::validate_workspace_protocol_version(name, range, &member.version).is_ok()
+        lpm_workspace::workspace_relative_path(range).is_some()
+            || lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
+                .is_ok()
     } else {
         member_satisfies_semver_range(member, range)
     }
@@ -1855,8 +1873,9 @@ pub(super) fn validate_workspace_self_dependencies(
         }
         match lpm_workspace::workspace_relative_path(spec) {
             None => true,
-            Some(".") => true,
-            Some(_) => false,
+            Some(rel) => Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::CurDir)),
         }
     };
 

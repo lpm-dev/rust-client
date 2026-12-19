@@ -54,9 +54,13 @@ pub fn resolve_workspace_protocol(
 ) -> Result<Vec<(String, String, String)>, String> {
     let mut resolved = Vec::new();
 
-    // Build member name → version mapping, tracking ambiguous duplicates.
+    // Build member name → version mapping (including workspace root), tracking ambiguous duplicates.
     let mut member_versions: HashMap<&str, &str> = HashMap::new();
     let mut duplicate_names: HashSet<&str> = HashSet::new();
+    if let Some(root_name) = workspace.root_package.name.as_deref() {
+        let root_version = workspace.root_package.version.as_deref().unwrap_or("0.0.0");
+        member_versions.insert(root_name, root_version);
+    }
     for member in &workspace.members {
         let Some(name) = member.package.name.as_deref() else {
             continue;

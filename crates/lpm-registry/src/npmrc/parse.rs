@@ -407,7 +407,6 @@ const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
         "edit-dir",
         "editor",
         "enable-global-virtual-store",
-        "enable-pre-post-scripts",
         "engine-strict",
         "expect-result-count",
         "expect-results",
@@ -421,7 +420,6 @@ const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
         "force",
         "foreground-scripts",
         "format-package-lock",
-        "frozen-lockfile",
         "fund",
         "git",
         "git-checks",
@@ -509,7 +507,6 @@ const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
         "password",
         "patches-dir",
         "prefer-dedupe",
-        "prefer-frozen-lockfile",
         "prefer-offline",
         "prefer-online",
         "prefer-workspace-packages",
@@ -557,8 +554,6 @@ const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
         "store-dir",
         "strict-allow-scripts",
         "strict-npmrc",
-        "strict-peer-dependencies",
-        "strict-peer-deps",
         "strict-ssl",
         "symlink",
         "tag",
@@ -570,10 +565,8 @@ const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
         "unicode",
         "update-notifier",
         "usage",
-        "use-node-version",
         "user-agent",
         "userconfig",
-        "verify-store-integrity",
         "version",
         "versions",
         "viewer",
@@ -3345,13 +3338,11 @@ mod tests {
 
         let cfg = NpmrcConfig::parse(
             "auto-install-peers=true\n\
-             strict-peer-dependencies=false\n\
              shamefully-hoist=true\n\
              public-hoist-pattern=*eslint*\n\
              link-workspace-packages=true\n\
              prefer-workspace-packages=true\n\
              manage-package-manager-versions=false\n\
-             enable-pre-post-scripts=true\n\
              node-linker=isolated\n\
              resolve-peers-from-workspace-root=true\n",
             "test",
@@ -3359,9 +3350,22 @@ mod tests {
         );
         assert!(
             cfg.warnings.is_empty(),
-            "standard pnpm keys should not emit unknown-config warnings: {:?}",
+            "standard pnpm layout keys should not emit unknown-config warnings: {:?}",
             cfg.warnings
         );
-        assert!(!is_known_npm_config_key("always-auth"));
+        for unenforced_security_key in [
+            "always-auth",
+            "frozen-lockfile",
+            "prefer-frozen-lockfile",
+            "verify-store-integrity",
+            "strict-peer-dependencies",
+            "enable-pre-post-scripts",
+            "use-node-version",
+        ] {
+            assert!(
+                !is_known_npm_config_key(unenforced_security_key),
+                "unenforced security/runtime key {unenforced_security_key:?} must not be silently swallowed"
+            );
+        }
     }
 }

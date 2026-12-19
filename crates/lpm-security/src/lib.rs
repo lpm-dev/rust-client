@@ -216,10 +216,20 @@ impl SecurityPolicy {
         if self.denied_build_packages.is_empty() {
             return false;
         }
-        self.denied_build_packages.contains(name)
-            || self
-                .denied_build_packages
-                .contains(&format!("{name}@{version}"))
+        if self.denied_build_packages.contains(name) {
+            return true;
+        }
+        if self.denied_build_packages.len() <= 16 {
+            let expected_len = name.len() + 1 + version.len();
+            return self.denied_build_packages.iter().any(|entry| {
+                entry.len() == expected_len
+                    && entry.as_bytes()[name.len()] == b'@'
+                    && entry.starts_with(name)
+                    && entry.ends_with(version)
+            });
+        }
+        self.denied_build_packages
+            .contains(&format!("{name}@{version}"))
     }
 
     /// Lenient name-only check: returns true if the package name appears

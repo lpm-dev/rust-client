@@ -1489,13 +1489,23 @@ impl FileCas {
                             ))
                         })?;
                     }
-                    fs::hard_link(&blob, &path).map_err(|error| {
-                        LpmError::Store(format!(
-                            "failed to hardlink v3 CAS blob {} into materialized cache {}: {error}",
-                            blob.display(),
-                            path.display()
-                        ))
-                    })?;
+                    if let Err(error) = fs::hard_link(&blob, &path) {
+                        if is_hardlink_limit_or_unsupported(&error) {
+                            fs::copy(&blob, &path).map_err(|copy_err| {
+                                LpmError::Store(format!(
+                                    "failed to copy v3 CAS blob {} into materialized cache {} after hardlink fallback ({error}): {copy_err}",
+                                    blob.display(),
+                                    path.display()
+                                ))
+                            })?;
+                        } else {
+                            return Err(LpmError::Store(format!(
+                                "failed to hardlink v3 CAS blob {} into materialized cache {}: {error}",
+                                blob.display(),
+                                path.display()
+                            )));
+                        }
+                    }
                     if hash_buffer.is_empty() {
                         hash_buffer.resize(64 * 1024, 0);
                     }
@@ -3857,6 +3867,16 @@ fn publish_bytes_no_replace(path: &Path, bytes: &[u8], cap: u64) -> Result<(), L
                 )))
             }
         }
+        Err(error) if is_hardlink_limit_or_unsupported(&error) => {
+            fs::rename(&tmp, path).map_err(|rename_err| {
+                let _ = fs::remove_file(&tmp);
+                LpmError::Store(format!(
+                    "failed to publish v3 CAS metadata at {} after hardlink fallback ({error}): {rename_err}",
+                    path.display()
+                ))
+            })?;
+            Ok(())
+        }
         Err(error) => {
             let _ = fs::remove_file(&tmp);
             Err(LpmError::Store(format!(
@@ -3865,6 +3885,22 @@ fn publish_bytes_no_replace(path: &Path, bytes: &[u8], cap: u64) -> Result<(), L
             )))
         }
     }
+}
+
+fn is_hardlink_limit_or_unsupported(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::CrossesDevices
+        || error.kind() == io::ErrorKind::Unsupported
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EMLINK | libc::EXDEV | libc::EPERM | libc::EOPNOTSUPP)
+    ) {
+        return true;
+    }
+    false
 }
 
 struct HardlinkReplaceGuard<'a> {
@@ -3888,6 +3924,22 @@ impl<'a> HardlinkReplaceGuard<'a> {
                 backup,
                 active: true,
             }),
+            Err(error) if is_hardlink_limit_or_unsupported(&error) => {
+                match fs::copy(source, destination) {
+                    Ok(_) => Ok(Self {
+                        destination,
+                        backup,
+                        active: true,
+                    }),
+                    Err(copy_err) => {
+                        let _ = fs::rename(&backup, destination);
+                        Err(LpmError::Store(format!(
+                            "failed to copy existing v3 CAS blob into {} after hardlink fallback ({error}): {copy_err}",
+                            destination.display()
+                        )))
+                    }
+                }
+            }
             Err(error) => {
                 let _ = fs::rename(&backup, destination);
                 Err(LpmError::Store(format!(

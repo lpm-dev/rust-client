@@ -360,6 +360,10 @@ pub(super) fn evaluate_trust_unsuspended(
     >,
     script_hash: Option<&str>,
 ) -> TrustReason {
+    if policy.is_build_denied(name, version) {
+        return TrustReason::Untrusted;
+    }
+
     let strict = policy.can_run_scripts_strict(name, version, integrity, script_hash);
     match strict {
         TrustMatch::Strict => return TrustReason::StrictBinding,

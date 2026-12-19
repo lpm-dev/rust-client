@@ -262,13 +262,13 @@ pub(super) fn versions_by_npm_preference<'a>(
 ) -> impl Iterator<Item = &'a NpmVersion> {
     let tagged_version = range.dist_tag().and_then(|tag| info.dist_tag_version(tag));
     let preferred_version = if range.dist_tag().is_some() {
-        tagged_version
+        tagged_version.or(info.latest_version.as_ref())
     } else {
         info.latest_version.as_ref()
     }
-    .filter(|version| range.satisfies_with_dist_tag(version, tagged_version));
+    .filter(|version| info.range_satisfies(range, version));
     let mut tail = range.narrow_descending_with_dist_tag(&info.versions, tagged_version);
-    if range.dist_tag() == Some("latest")
+    if range.is_latest_tag()
         && let Some(latest) = tagged_version
     {
         let start = tail.partition_point(|version| version > latest);
@@ -277,8 +277,7 @@ pub(super) fn versions_by_npm_preference<'a>(
     preferred_version
         .into_iter()
         .chain(tail.iter().filter(move |version| {
-            preferred_version != Some(*version)
-                && range.satisfies_with_dist_tag(version, tagged_version)
+            preferred_version != Some(*version) && info.range_satisfies(range, version)
         }))
 }
 

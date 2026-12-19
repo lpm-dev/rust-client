@@ -1240,7 +1240,9 @@ pub(super) fn remove_workspace_sync_noop_state(workspace_root: &Path) {
 }
 
 fn manifest_has_local_file_or_link(pkg_content: &str) -> bool {
-    pkg_content.contains("\"file:") || pkg_content.contains("\"link:")
+    pkg_content.contains("\"file:")
+        || pkg_content.contains("\"link:")
+        || pkg_content.contains("\"workspace:.")
 }
 
 fn member_has_custom_lpm_install_policy(package: &lpm_workspace::PackageJson) -> bool {

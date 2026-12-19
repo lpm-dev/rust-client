@@ -3348,15 +3348,16 @@ fn reconcile_finalized_dependency_catalog_snapshots(
 
 fn override_target_satisfies(
     target: &lpm_resolver::OverrideTarget,
+    pkg_name: &str,
     version: &lpm_resolver::NpmVersion,
 ) -> bool {
     match target {
         lpm_resolver::OverrideTarget::PinnedVersion { version: pin, .. } => version == pin,
         lpm_resolver::OverrideTarget::Range { range, .. } => range.satisfies(version),
         lpm_resolver::OverrideTarget::Remove => false,
-        lpm_resolver::OverrideTarget::Alias { target, .. } => {
-            override_target_satisfies(target, version)
-        }
+        lpm_resolver::OverrideTarget::Alias {
+            package, target, ..
+        } => pkg_name == package && override_target_satisfies(target, pkg_name, version),
     }
 }
 
@@ -3577,22 +3578,26 @@ async fn validate_installed_packages_against_finalized_overrides(
                 {
                     continue;
                 }
-                if override_target_satisfies(&winning.target, &installed_ver) {
+                if override_target_satisfies(&winning.target, &pkg.name, &installed_ver) {
                     continue;
                 }
                 // When no published version satisfies the finalized target and the
                 // installed package is already at its natural version, a fresh install
                 // would fall back to the same version with a warning.
+                let query_pkg_name = winning
+                    .target
+                    .as_alias()
+                    .map_or(pkg.name.as_str(), |(alias_pkg, _)| alias_pkg);
                 if installed_ver == natural_ver
                     && !winning.target.is_remove()
                     && is_registry_pkg
-                    && !lpm_common::package_name::is_lpm_package(&pkg.name)
+                    && !lpm_common::package_name::is_lpm_package(query_pkg_name)
                 {
-                    if !metadata_cache.contains_key(&pkg.name) {
+                    if !metadata_cache.contains_key(query_pkg_name) {
                         let versions = client
                             .get_npm_metadata_routed(
-                                &pkg.name,
-                                route_table.route_for_package(&pkg.name),
+                                query_pkg_name,
+                                route_table.route_for_package(query_pkg_name),
                             )
                             .await
                             .ok()
@@ -3602,12 +3607,12 @@ async fn validate_installed_packages_against_finalized_overrides(
                                     .filter_map(|v| lpm_resolver::NpmVersion::parse(v).ok())
                                     .collect::<Vec<_>>()
                             });
-                        metadata_cache.insert(pkg.name.clone(), versions);
+                        metadata_cache.insert(query_pkg_name.to_string(), versions);
                     }
-                    if let Some(Some(available)) = metadata_cache.get(&pkg.name)
+                    if let Some(Some(available)) = metadata_cache.get(query_pkg_name)
                         && !available
                             .iter()
-                            .any(|v| override_target_satisfies(&winning.target, v))
+                            .any(|v| override_target_satisfies(&winning.target, query_pkg_name, v))
                     {
                         continue;
                     }

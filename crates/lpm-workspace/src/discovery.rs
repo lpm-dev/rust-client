@@ -1990,25 +1990,102 @@ fn merge_pnpm_workspace_config(
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct PnpmWorkspaceStamp {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl PnpmWorkspaceStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime_nanos = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                mtime_nanos,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                mtime_nanos,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct CachedPnpmWorkspacePolicy {
+    denied_build_packages: HashSet<String>,
+    public_hoist_pattern: Vec<String>,
+}
+
+fn read_cached_pnpm_workspace_policy(dir: &Path) -> CachedPnpmWorkspacePolicy {
+    let yaml_path = dir.join("pnpm-workspace.yaml");
+    let Some(stamp) = PnpmWorkspaceStamp::of(&yaml_path) else {
+        return CachedPnpmWorkspacePolicy::default();
+    };
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, (PnpmWorkspaceStamp, CachedPnpmWorkspacePolicy)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_stamp, cached_policy)) = guard.get(&yaml_path)
+            && *cached_stamp == stamp
+        {
+            return cached_policy.clone();
+        }
+    }
+    let policy = match read_pnpm_workspace(&yaml_path) {
+        Ok(Some(config)) => CachedPnpmWorkspacePolicy {
+            denied_build_packages: config.denied_build_packages,
+            public_hoist_pattern: config.public_hoist_pattern,
+        },
+        _ => CachedPnpmWorkspacePolicy::default(),
+    };
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(yaml_path, (stamp, policy.clone()));
+    policy
+}
+
 /// Read explicitly denied build packages (`allowBuilds: { pkg: false }` and
 /// `ignoredBuiltDependencies`) from `<dir>/pnpm-workspace.yaml`.
 ///
 /// Only deny entries are extracted; `allowBuilds: { pkg: true }` and
 /// `onlyBuiltDependencies` never auto-trust scripts.
 pub fn read_pnpm_workspace_denied_builds(dir: &Path) -> HashSet<String> {
-    match read_pnpm_workspace(&dir.join("pnpm-workspace.yaml")) {
-        Ok(Some(config)) => config.denied_build_packages,
-        _ => HashSet::new(),
-    }
+    read_cached_pnpm_workspace_policy(dir).denied_build_packages
 }
 
 /// Read `publicHoistPattern` (or `shamefullyHoist: true` → `["*"]`) from
 /// `<dir>/pnpm-workspace.yaml`, if present.
 pub fn read_pnpm_workspace_public_hoist_patterns(dir: &Path) -> Vec<String> {
-    match read_pnpm_workspace(&dir.join("pnpm-workspace.yaml")) {
-        Ok(Some(config)) => config.public_hoist_pattern,
-        _ => Vec::new(),
-    }
+    read_cached_pnpm_workspace_policy(dir).public_hoist_pattern
 }
 
 /// Patch settings (`patchedDependencies` and `allowUnusedPatches`) read from

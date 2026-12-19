@@ -595,12 +595,51 @@ pub(crate) fn verify_runtime_hint_against_locked(
 }
 
 /// Return whether the project (or its enclosing workspace root) declares an
-/// explicit runtime selector (`.nvmrc`, `.node-version`, `.tool-versions`,
+/// explicit Node.js runtime selector (`.nvmrc`, `.node-version`, `.tool-versions`,
 /// `volta`, `devEngines.runtime`, etc.) without probing `PATH` binaries.
-pub(crate) fn has_explicit_runtime_selector(project_dir: &Path) -> bool {
+pub(crate) fn has_explicit_node_runtime_selector(project_dir: &Path) -> bool {
     let ws_root = find_parent_workspace_root(project_dir);
-    detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())
-        .is_ok_and(|detected| detected.iter().any(|entry| entry.is_runtime_selector()))
+    detect_runtime_selectors_with_root(project_dir, ws_root.as_deref()).is_ok_and(|detected| {
+        detected.iter().any(|entry| {
+            entry.runtime == lpm_runtime::detect::RuntimeKind::Node && entry.is_runtime_selector()
+        })
+    })
+}
+
+/// Ensure only explicit Node.js runtime selectors on an `engines.node` mismatch
+/// during install. Under `frozen_lockfile`, refuses unpinned downloads unless
+/// `lpm.lock` pins a `[runtimes]` Node entry.
+pub(crate) async fn prepare_node_runtime_for_engine_fallback(
+    project_dir: &Path,
+    frozen_lockfile: bool,
+) -> Result<ManagedRuntimeHint, LpmError> {
+    let ws_root = find_parent_workspace_root(project_dir);
+    let constraints =
+        detect_dev_engine_runtime_constraints_with_root(project_dir, ws_root.as_deref())?;
+    let detected: Vec<_> = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())?
+        .into_iter()
+        .filter(|entry| {
+            entry.runtime == lpm_runtime::detect::RuntimeKind::Node && entry.is_runtime_selector()
+        })
+        .collect();
+    if detected.is_empty() {
+        return Ok(ManagedRuntimeHint::Absent);
+    }
+    let locked_runtimes = load_locked_runtimes(project_dir)?;
+    if frozen_lockfile && !locked_runtimes.contains_key(&lpm_runtime::detect::RuntimeKind::Node) {
+        return Ok(ManagedRuntimeHint::Absent);
+    }
+    let mut node_versions = crate::engine_check::path_node_versions();
+    let mut bun_versions = PathBunVersionCache::default();
+    ensure_detected_runtimes_with_locked(
+        project_dir,
+        detected,
+        &locked_runtimes,
+        Some(&constraints),
+        Some(&mut node_versions),
+        Some(&mut bun_versions),
+    )
+    .await
 }
 
 /// Apply managed runtime selectors, then validate the selected runtimes against

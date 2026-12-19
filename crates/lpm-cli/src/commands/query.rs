@@ -4935,7 +4935,11 @@ fn build_lpm_override_lookup<'a>(
             resolutions.insert(k.clone(), v.clone());
         }
     }
-    let Ok(parsed) = lpm_resolver::OverrideSet::parse(&lpm_overrides, &npm_overrides, &resolutions)
+    let filtered_resolutions =
+        crate::commands::install::filter_unsupported_yarn_resolutions(&resolutions, false);
+    let effective_resolutions = filtered_resolutions.as_ref().unwrap_or(&resolutions);
+    let Ok(parsed) =
+        lpm_resolver::OverrideSet::parse(&lpm_overrides, &npm_overrides, effective_resolutions)
     else {
         return LpmOverrideLookup {
             known: false,

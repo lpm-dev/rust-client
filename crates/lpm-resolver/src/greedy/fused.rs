@@ -5371,15 +5371,19 @@ pub(super) async fn resolve_fused_pass(
     let work_stats = state.work_stats;
     let peer_timing = state.peer_work_stats.snapshot();
     let packages = state.into_resolved_packages(&cache, &root_aliases);
-    if !applied_overrides.is_empty() {
+    if applied_overrides.iter().any(|hit| hit.to_version != "-") {
         let installed_names: HashSet<String> = packages
             .iter()
             .map(|package| package.package.canonical_name())
             .collect();
         applied_overrides.retain(|hit| {
-            hit.to_version == "-"
-                || hit.to_version.starts_with("npm:")
-                || installed_names.contains(&hit.package)
+            if hit.to_version == "-" {
+                true
+            } else if let Some(alias) = crate::ranges::parse_npm_alias(&hit.to_version) {
+                installed_names.contains(&alias.target)
+            } else {
+                installed_names.contains(&hit.package)
+            }
         });
     }
     let (

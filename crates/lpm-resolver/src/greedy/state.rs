@@ -395,6 +395,7 @@ pub(super) struct ResolveState {
     /// the end of each resolver arm so the install pipeline can build
     /// `node_modules/<local>/` symlinks pointing at the target's content.
     pub(super) root_aliases: HashMap<String, String>,
+    pub(super) alias_redirect_counts: Option<Box<AHashMap<(NodeId, String), u8>>>,
     /// Parsed override set. [`process_edge`] consults
     /// `overrides.find_match` against (canonical, natural_version,
     /// parent_ctx) for every edge with a natural selection; on hit,
@@ -546,6 +547,7 @@ impl ResolveState {
             children_enqueued: AHashSet::with_capacity(512),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
+            alias_redirect_counts: None,
             overrides,
             rescued_exotic_overrides: HashMap::new(),
             // Most installs declare zero peers at any given level. Even
@@ -745,6 +747,7 @@ impl ResolveState {
                     None => (name.clone(), range_str.clone()),
                 };
             if self.overrides.has_aliases()
+                && !self.promoted_source_parents.contains_key(name)
                 && let Some(entry) = self.overrides.find_unconditional_alias(
                     &canonical_name,
                     None,
@@ -939,17 +942,18 @@ impl ResolveState {
             self.root_deps,
             self.optional_root_names,
         );
+        let has_override_aliases = self.overrides.has_aliases();
         let peer_bindings = self.peer_bindings;
         let nodes = self.nodes;
-        // Build node-id → version-string lookup so child edges can
-        // be resolved to the child's selected version regardless of
-        // aliasing (alias rewriting already happened at edge-creation
-        // time, so children[i].1 is always the correct node id).
         let id_to_version: Vec<String> = nodes.iter().map(|n| n.version.to_string()).collect();
-        let id_to_canonical: Vec<String> = nodes
-            .iter()
-            .map(|n| n.canonical.as_canonical_cow().into_owned())
-            .collect();
+        let id_to_canonical: Vec<String> = if has_override_aliases || !peer_bindings.is_empty() {
+            nodes
+                .iter()
+                .map(|n| n.canonical.as_canonical_cow().into_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut out: Vec<ResolvedPackage> = nodes
             .into_iter()
@@ -1009,12 +1013,14 @@ impl ResolveState {
                         }
                     }
                 }
-                for (local_name, child_id) in &n.children {
-                    let child_canonical = &id_to_canonical[*child_id as usize];
-                    if child_canonical != local_name {
-                        aliases.insert(local_name.clone(), child_canonical.clone());
-                    } else {
-                        aliases.remove(local_name);
+                if has_override_aliases {
+                    for (local_name, child_id) in &n.children {
+                        let child_canonical = &id_to_canonical[*child_id as usize];
+                        if child_canonical != local_name {
+                            aliases.insert(local_name.clone(), child_canonical.clone());
+                        } else {
+                            aliases.remove(local_name);
+                        }
                     }
                 }
 
@@ -1039,17 +1045,10 @@ impl ResolveState {
                             .peer_dependencies()
                             .filter_map(|peer| {
                                 let peer_name = peer.name;
-                                let target_name = peer.alias.unwrap_or(peer_name);
                                 if let Some(&target_id) = selected_peer_bindings
                                     .and_then(|bindings| bindings.get(peer_name))
                                 {
-                                    let bound_canonical = &id_to_canonical[target_id as usize];
-                                    let effective_target = if bound_canonical.as_str() != peer_name
-                                    {
-                                        bound_canonical.as_str()
-                                    } else {
-                                        target_name
-                                    };
+                                    let effective_target = id_to_canonical[target_id as usize].as_str();
                                     let version = &id_to_version[target_id as usize];
                                     return Some(
                                         lpm_common::PeerEdge::registry(

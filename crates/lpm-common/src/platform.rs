@@ -587,15 +587,60 @@ fn glibc_loader_candidates() -> &'static [&'static str] {
     }
 }
 
+/// Whether `path` points to a real glibc shared library/loader rather than an
+/// Alpine compatibility shim (`libc6-compat` / `gcompat` symlinking `libc.so.6`
+/// or `ld-linux-*.so.*` to `ld-musl-*.so.1` or `libgcompat.so.*`).
+#[cfg(any(target_os = "linux", test))]
+fn is_genuine_glibc_loader_path(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let resolved = std::fs::canonicalize(path)
+        .or_else(|_| std::fs::read_link(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let lowered = resolved.to_string_lossy().to_ascii_lowercase();
+    !lowered.contains("musl") && !lowered.contains("gcompat")
+}
+
 #[cfg(target_os = "linux")]
 fn has_glibc_loader() -> bool {
     glibc_loader_candidates()
         .iter()
-        .any(|p| Path::new(p).exists())
+        .any(|p| is_genuine_glibc_loader_path(Path::new(p)))
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn glibc_loader_probe_rejects_alpine_musl_and_gcompat_compat_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let musl_loader = dir.path().join("ld-musl-x86_64.so.1");
+        let gcompat_lib = dir.path().join("libgcompat.so.0");
+        let real_glibc = dir.path().join("libc-2.39.so");
+        std::fs::write(&musl_loader, b"").unwrap();
+        std::fs::write(&gcompat_lib, b"").unwrap();
+        std::fs::write(&real_glibc, b"").unwrap();
+
+        let musl_compat_link = dir.path().join("libc.so.6");
+        std::os::unix::fs::symlink(&musl_loader, &musl_compat_link).unwrap();
+        assert!(
+            !super::is_genuine_glibc_loader_path(&musl_compat_link),
+            "Alpine libc6-compat symlink to ld-musl must not be misdetected as glibc"
+        );
+
+        let gcompat_link = dir.path().join("ld-linux-x86-64.so.2");
+        std::os::unix::fs::symlink(&gcompat_lib, &gcompat_link).unwrap();
+        assert!(
+            !super::is_genuine_glibc_loader_path(&gcompat_link),
+            "gcompat symlink must not be misdetected as glibc"
+        );
+
+        let real_link = dir.path().join("real-libc.so.6");
+        std::os::unix::fs::symlink(&real_glibc, &real_link).unwrap();
+        assert!(super::is_genuine_glibc_loader_path(&real_link));
+    }
 
     /// A copy of the user's `xcrun` cache is made only from a regular file
     /// the user owns, read without following a link, and into a name that

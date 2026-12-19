@@ -484,7 +484,10 @@ impl FileLinkManifestBytes {
 
 #[inline]
 fn may_contain_local_source_specifier(pkg_content: &str) -> bool {
-    pkg_content.contains("file:") || pkg_content.contains("link:") || pkg_content.contains("\\u")
+    pkg_content.contains("file:")
+        || pkg_content.contains("link:")
+        || pkg_content.contains("workspace:.")
+        || pkg_content.contains("\\u")
 }
 
 pub(crate) fn collect_file_link_manifest_bytes_shared(
@@ -1068,6 +1071,8 @@ fn walk_file_link_deps(
             let path_str = if let Some(p) = raw_str.strip_prefix("file:") {
                 p
             } else if let Some(p) = raw_str.strip_prefix("link:") {
+                p
+            } else if let Some(p) = lpm_workspace::workspace_relative_path(raw_str) {
                 p
             } else {
                 continue;
@@ -2789,6 +2794,7 @@ fn try_mtime_fast_path_with_options(
 pub(crate) fn package_json_needs_slow_freshness(pkg_content: &str) -> bool {
     pkg_content.contains("\"file:")
         || pkg_content.contains("\"link:")
+        || pkg_content.contains("\"workspace:.")
         || pkg_content.contains("\"workspaces\"")
         || pkg_content.contains("\"injected\"")
 }

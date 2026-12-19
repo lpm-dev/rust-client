@@ -1247,7 +1247,16 @@ fn project_importer(
             .cmp_display(&right.package)
             .then_with(|| left.version.cmp(&right.version))
     });
-    let package_names: HashSet<String> = if union.applied_overrides.is_empty() && owned_overrides.is_none() {
+    let owned_hits = owned_overrides
+        .as_ref()
+        .map(OverrideSet::take_hits)
+        .unwrap_or_default();
+    let needs_package_names = union
+        .applied_overrides
+        .iter()
+        .chain(owned_hits.iter())
+        .any(|hit| hit.to_version != "-");
+    let package_names: HashSet<String> = if !needs_package_names {
         HashSet::new()
     } else {
         packages
@@ -1255,29 +1264,28 @@ fn project_importer(
             .map(|package| package.package.canonical_name())
             .collect()
     };
+    let hit_applies = |hit: &OverrideHit| {
+        if hit.to_version == "-" {
+            true
+        } else if let Some(alias) = crate::ranges::parse_npm_alias(&hit.to_version) {
+            package_names.contains(&alias.target)
+        } else {
+            package_names.contains(&hit.package)
+        }
+    };
     let mut applied_overrides = if union.applied_overrides.is_empty() {
         Vec::new()
     } else {
         union
             .applied_overrides
             .iter()
-            .filter(|hit| {
-                hit.to_version == "-"
-                    || hit.to_version.starts_with("npm:")
-                    || package_names.contains(&hit.package)
-            })
+            .filter(|hit| hit_applies(hit))
             .cloned()
             .collect::<Vec<_>>()
     };
-    if let Some(owned_overrides) = owned_overrides {
-        for hit in owned_overrides.take_hits() {
-            if (hit.to_version == "-"
-                || hit.to_version.starts_with("npm:")
-                || package_names.contains(&hit.package))
-                && !applied_overrides.contains(&hit)
-            {
-                applied_overrides.push(hit);
-            }
+    for hit in owned_hits {
+        if hit_applies(&hit) && !applied_overrides.contains(&hit) {
+            applied_overrides.push(hit);
         }
     }
     crate::overrides::sort_override_hits(&mut applied_overrides);
