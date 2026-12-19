@@ -4924,6 +4924,7 @@ fn build_lpm_override_lookup<'a>(
     let mut lpm_overrides: HashMap<String, String> = HashMap::new();
     let mut npm_overrides: HashMap<String, String> = HashMap::new();
     let mut resolutions: HashMap<String, String> = HashMap::new();
+    let mut pnpm_overrides: HashMap<String, String> = HashMap::new();
     if let Some(root_importer) = lf.importers.get(".") {
         for (k, v) in &root_importer.lpm_overrides {
             lpm_overrides.insert(k.clone(), v.clone());
@@ -4934,13 +4935,26 @@ fn build_lpm_override_lookup<'a>(
         for (k, v) in &root_importer.resolutions {
             resolutions.insert(k.clone(), v.clone());
         }
+        for (k, v) in &root_importer.pnpm_overrides {
+            pnpm_overrides.insert(k.clone(), v.clone());
+        }
     }
     let filtered_resolutions =
         crate::commands::install::filter_unsupported_yarn_resolutions(&resolutions, false);
     let effective_resolutions = filtered_resolutions.as_ref().unwrap_or(&resolutions);
-    let Ok(parsed) =
-        lpm_resolver::OverrideSet::parse(&lpm_overrides, &npm_overrides, effective_resolutions)
-    else {
+    let filtered_pnpm_overrides =
+        crate::commands::install::filter_unsupported_pnpm_overrides_for_context(
+            &pnpm_overrides,
+            false,
+            true,
+        );
+    let effective_pnpm_overrides = filtered_pnpm_overrides.as_ref().unwrap_or(&pnpm_overrides);
+    let Ok(parsed) = lpm_resolver::OverrideSet::parse_with_pnpm_overrides(
+        &lpm_overrides,
+        &npm_overrides,
+        effective_resolutions,
+        effective_pnpm_overrides,
+    ) else {
         return LpmOverrideLookup {
             known: false,
             entries_by_target: HashMap::new(),
@@ -5066,10 +5080,19 @@ impl LpmOverrideLookup<'_> {
         let parents = self.parent_versions_by_index.get(&pkg_index);
         let mut saw_uncertain = false;
 
+        let is_workspace_source = matches!(
+            lp.source_kind(),
+            Some(Ok(
+                lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. }
+            ))
+        );
         for entry in entries {
             let target_matches = match &entry.target {
                 lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
                     parsed_version.as_ref() == Some(version)
+                }
+                lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
+                    is_workspace_source && parsed_version.as_ref() == Some(version)
                 }
                 lpm_resolver::OverrideTarget::Range { range, .. } => {
                     parsed_version.as_ref().is_some_and(|v| range.satisfies(v))
@@ -5082,6 +5105,9 @@ impl LpmOverrideLookup<'_> {
                         && match target.as_ref() {
                             lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
                                 parsed_version.as_ref() == Some(version)
+                            }
+                            lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
+                                is_workspace_source && parsed_version.as_ref() == Some(version)
                             }
                             lpm_resolver::OverrideTarget::Range { range, .. } => {
                                 parsed_version.as_ref().is_some_and(|v| range.satisfies(v))

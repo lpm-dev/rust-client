@@ -105,16 +105,6 @@ pub const UNSUPPORTED_OVERRIDE_VALUES_META: ManifestCompatCatalogEntry =
         possible_severities: &["warn"],
     };
 
-/// Catalog entry for `pnpm_overrides_drift`.
-pub const PNPM_OVERRIDES_DRIFT_META: ManifestCompatCatalogEntry = ManifestCompatCatalogEntry {
-    code: "pnpm_overrides_drift",
-    name: "Manifest compat: pnpm.overrides",
-    description: "Entries in `pnpm.overrides` that LPM is not honoring through `lpm.overrides`, top-level `overrides`, or `resolutions`.",
-    when_fires: "Any `pnpm.overrides` entry is missing from the LPM-readable mirrors, has a different target version, or uses a value shape LPM does not support (object form, etc.).",
-    remediation: "Run `lpm migrate` to translate, or mirror the entries verbatim in `lpm.overrides`.",
-    possible_severities: &["warn"],
-};
-
 /// Catalog entry for `pnpm_patches_drift`.
 pub const PNPM_PATCHES_DRIFT_META: ManifestCompatCatalogEntry = ManifestCompatCatalogEntry {
     code: "pnpm_patches_drift",
@@ -144,17 +134,6 @@ pub const PNPM_AUDIT_CONFIG_DRIFT_META: ManifestCompatCatalogEntry = ManifestCom
     remediation: "Run `lpm migrate` or add structured entries with `reason` and `expires` under `lpm.audit.ignore`.",
     possible_severities: &["warn"],
 };
-
-/// Catalog entry for `pnpm_package_extensions_drift`.
-pub const PNPM_PACKAGE_EXTENSIONS_DRIFT_META: ManifestCompatCatalogEntry =
-    ManifestCompatCatalogEntry {
-        code: "pnpm_package_extensions_drift",
-        name: "Manifest compat: pnpm.packageExtensions",
-        description: "Entries in `pnpm.packageExtensions` that LPM is not honoring via `lpm.packageExtensions`.",
-        when_fires: "Any `pnpm.packageExtensions` entry is missing from `lpm.packageExtensions` or declares different dependencies, peers, or peer metadata.",
-        remediation: "Run `lpm migrate` to translate them to `lpm.packageExtensions`, or copy entries under `lpm.packageExtensions`.",
-        possible_severities: &["warn"],
-    };
 
 /// Catalog entry for `engines_npm_ignored`.
 pub const ENGINES_NPM_IGNORED_META: ManifestCompatCatalogEntry = ManifestCompatCatalogEntry {
@@ -206,11 +185,9 @@ pub const ENGINES_BUN_IGNORED_META: ManifestCompatCatalogEntry = ManifestCompatC
 /// reviewable.
 pub static MANIFEST_COMPAT_CATALOG: &[ManifestCompatCatalogEntry] = &[
     UNSUPPORTED_OVERRIDE_VALUES_META,
-    PNPM_OVERRIDES_DRIFT_META,
     PNPM_PATCHES_DRIFT_META,
     PNPM_PEER_RULES_DRIFT_META,
     PNPM_AUDIT_CONFIG_DRIFT_META,
-    PNPM_PACKAGE_EXTENSIONS_DRIFT_META,
     ENGINES_NPM_IGNORED_META,
     ENGINES_PNPM_IGNORED_META,
     ENGINES_YARN_IGNORED_META,
@@ -245,9 +222,6 @@ impl PackageJson {
         if let Some(i) = detect_unsupported_override_values(self) {
             issues.push(i);
         }
-        if let Some(i) = detect_pnpm_overrides_drift(self) {
-            issues.push(i);
-        }
         if let Some(i) = detect_pnpm_patches_drift(self) {
             issues.push(i);
         }
@@ -255,9 +229,6 @@ impl PackageJson {
             issues.push(i);
         }
         if let Some(i) = detect_pnpm_audit_config_drift(self) {
-            issues.push(i);
-        }
-        if let Some(i) = detect_pnpm_package_extensions_drift(self) {
             issues.push(i);
         }
         issues.extend(detect_engines_other_pm_ignored(self));
@@ -297,60 +268,6 @@ fn detect_unsupported_override_values(pkg: &PackageJson) -> Option<ManifestCompa
 /// agree on the target — same key with a different target is
 /// exactly the "pnpm intent vs LPM behavior diverged" case the
 /// detector exists to surface.
-///
-/// Object-valued and other unsupported pnpm shapes can never be
-/// "covered" by an LPM-readable string source, so they always count
-/// as dropped. The migrate planner surfaces a structured error for
-/// the same shape; this detector is the install-side / doctor-side
-/// finger-pointer.
-fn detect_pnpm_overrides_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue> {
-    let pnpm = pkg.pnpm.as_ref()?;
-    let map = pnpm.overrides.as_object()?;
-    if map.is_empty() {
-        return None;
-    }
-
-    let lpm_overrides = pkg.lpm.as_ref().map(|l| &l.overrides);
-    let mut entries: Vec<String> = map
-        .iter()
-        .filter(|(k, v)| {
-            let Some(pnpm_target) = v.as_str() else {
-                // Non-string pnpm value can't be matched by any
-                // LPM-readable string source.
-                return true;
-            };
-            let covered = lpm_overrides
-                .and_then(|m| m.get(*k))
-                .is_some_and(|t| t == pnpm_target)
-                || pkg.overrides.get(*k).is_some_and(|t| t == pnpm_target)
-                || pkg.resolutions.get(*k).is_some_and(|t| t == pnpm_target);
-            !covered
-        })
-        .map(|(k, _)| k.clone())
-        .collect();
-    if entries.is_empty() {
-        return None;
-    }
-    entries.sort();
-
-    Some(ManifestCompatIssue {
-        code: "pnpm_overrides_drift",
-        severity: ManifestCompatSeverity::Warn,
-        detail: format!(
-            "package.json has {} `pnpm.overrides` entr{} that LPM doesn't honor: {}",
-            entries.len(),
-            if entries.len() == 1 { "y" } else { "ies" },
-            preview(&entries),
-        ),
-        remediation:
-            "run `lpm migrate` to translate them to `lpm.overrides`, or copy them across by hand. \
-             LPM reads `lpm.overrides`, top-level `overrides`, and `resolutions` — not the \
-             `pnpm.overrides` namespace."
-                .into(),
-        entries,
-    })
-}
-
 /// Detector: `pnpm.patchedDependencies` has entries whose patch
 /// integrity / path isn't mirrored by `lpm.patchedDependencies`.
 ///
@@ -572,85 +489,6 @@ fn detect_pnpm_audit_config_drift(pkg: &PackageJson) -> Option<ManifestCompatIss
     })
 }
 
-fn detect_pnpm_package_extensions_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue> {
-    let pnpm_ext = pkg.pnpm.as_ref().map(|p| &p.package_extensions)?;
-    if pnpm_ext.is_null() {
-        return None;
-    }
-    let Some(pnpm_map) = pnpm_ext.as_object() else {
-        return Some(ManifestCompatIssue {
-            code: "pnpm_package_extensions_drift",
-            severity: ManifestCompatSeverity::Warn,
-            detail: "package.json has `pnpm.packageExtensions` with an unsupported non-object shape that LPM does not honor".into(),
-            remediation: "replace `pnpm.packageExtensions` with an object mapping package selectors to extension specs under `lpm.packageExtensions`.".into(),
-            entries: vec!["<wrong-shape>".into()],
-        });
-    };
-    if pnpm_map.is_empty() {
-        return None;
-    }
-
-    let lpm_parsed = {
-        let yaml_parsed = pkg
-            .lpm
-            .as_ref()
-            .and_then(|lpm| lpm.workspace_yaml_package_extensions.as_ref())
-            .and_then(|val| crate::package_extensions::parse_package_extensions(Some(val)).ok())
-            .unwrap_or_default();
-        let json_parsed = pkg
-            .lpm
-            .as_ref()
-            .and_then(|lpm| lpm.package_extensions.as_ref())
-            .and_then(|val| crate::package_extensions::parse_package_extensions(Some(val)).ok())
-            .unwrap_or_default();
-        crate::package_extensions::merge_package_extensions(&yaml_parsed, &json_parsed)
-    };
-
-    let mut entries = Vec::new();
-    for (selector, raw_spec) in pnpm_map {
-        let single_map = serde_json::Value::Object(serde_json::Map::from_iter([(
-            selector.clone(),
-            raw_spec.clone(),
-        )]));
-        let Ok(parsed_single) =
-            crate::package_extensions::parse_package_extensions(Some(&single_map))
-        else {
-            entries.push(selector.clone());
-            continue;
-        };
-        let Some(pnpm_spec) = parsed_single.entries.get(selector) else {
-            continue;
-        };
-        let covered = lpm_parsed
-            .entries
-            .get(selector)
-            .is_some_and(|lpm_spec| lpm_spec == pnpm_spec);
-        if !covered {
-            entries.push(selector.clone());
-        }
-    }
-
-    if entries.is_empty() {
-        return None;
-    }
-    entries.sort();
-
-    Some(ManifestCompatIssue {
-        code: "pnpm_package_extensions_drift",
-        severity: ManifestCompatSeverity::Warn,
-        detail: format!(
-            "package.json has {} `pnpm.packageExtensions` entr{} that LPM doesn't honor: {}",
-            entries.len(),
-            if entries.len() == 1 { "y" } else { "ies" },
-            preview(&entries),
-        ),
-        remediation: "run `lpm migrate` to translate them to `lpm.packageExtensions`, or copy \
-                      entries under `package.json > lpm.packageExtensions`."
-            .into(),
-        entries,
-    })
-}
-
 /// Detector: `engines.npm` / `pnpm` / `yarn` / `bun` are present.
 ///
 /// LPM does not enforce these constraints. This was previously a
@@ -837,249 +675,28 @@ mod tests {
         );
     }
 
-    /// `pnpm.overrides` populated, no LPM-side equivalent → drift
-    /// issue fires with the divergent keys enumerated.
     #[test]
-    fn pnpm_overrides_drift_when_no_lpm_side_lists_uncovered_keys() {
+    fn pnpm_overrides_and_package_extensions_emit_no_compat_drift_warning() {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(
             dir.path(),
             r#"{
                 "name": "my-app",
                 "pnpm": {
-                    "overrides": { "lodash": "^4.17.21", "react": "^18.0.0" }
+                    "overrides": { "lodash": "^4.17.21" },
+                    "packageExtensions": {
+                        "foo": { "dependencies": { "bar": "^1.0.0" } }
+                    }
                 }
             }"#,
         );
         let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        let drift = issue_with_code(&issues, "pnpm_overrides_drift")
-            .expect("expected pnpm_overrides_drift when only pnpm.overrides is set");
-        assert_eq!(drift.severity, ManifestCompatSeverity::Warn);
-        // Entries enumerated, sorted, and complete.
-        assert_eq!(
-            drift.entries,
-            vec!["lodash".to_string(), "react".to_string()]
-        );
-        // Detail surfaces the actual keys so users see what's drifting.
-        assert!(drift.detail.contains("lodash"));
-        assert!(drift.detail.contains("react"));
-        // Remediation points at lpm migrate.
-        assert!(drift.remediation.contains("lpm migrate"));
-    }
-
-    /// Diff-aware semantics: same key in pnpm.overrides AND in any
-    /// LPM-readable source → NO drift issue (post-migrate steady state).
-    #[test]
-    fn pnpm_overrides_silent_when_lpm_side_covers_pnpm_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "pnpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                },
-                "lpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
         assert!(
-            issue_with_code(&issues, "pnpm_overrides_drift").is_none(),
-            "expected no drift issue when lpm.overrides covers the pnpm keys; got {issues:?}"
+            pkg.manifest_compat_issues().is_empty(),
+            "pnpm.overrides and pnpm.packageExtensions are honored directly and should not emit drift issues"
         );
     }
 
-    /// Partial coverage: pnpm has two keys, lpm covers only one →
-    /// drift issue lists ONLY the uncovered key (the new structured
-    /// shape lets us pin this — the old boolean couldn't).
-    #[test]
-    fn pnpm_overrides_drift_enumerates_only_partially_covered_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "pnpm": {
-                    "overrides": {
-                        "lodash": "^4.17.21",
-                        "react": "^18.0.0"
-                    }
-                },
-                "lpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        let drift = issue_with_code(&issues, "pnpm_overrides_drift")
-            .expect("react isn't in lpm.overrides — drift issue should fire");
-        assert_eq!(drift.entries, vec!["react".to_string()]);
-    }
-
-    /// Coverage check is by raw key string only — `lodash@>=1.0.0`
-    /// (NameRange selector) is a different raw key from `lodash` (Name
-    /// selector), so they don't satisfy each other. Predictable
-    /// semantics; the user reconciles manually. The legacy boolean
-    /// helper documented this; the new structured detector inherits it.
-    #[test]
-    fn pnpm_overrides_drift_uses_raw_key_equality_not_canonical_match() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "pnpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                },
-                "lpm": {
-                    "overrides": { "lodash@>=0.0.0": "^4.17.21" }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        let drift = issue_with_code(&issues, "pnpm_overrides_drift")
-            .expect("different raw keys must not silence each other even when targets match");
-        assert_eq!(drift.entries, vec!["lodash".to_string()]);
-    }
-
-    /// Divergent-target case via `lpm.overrides`: same raw key, different
-    /// targets → drift fires (silencing would hide real intent loss).
-    #[test]
-    fn pnpm_overrides_drift_when_lpm_target_differs() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "pnpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                },
-                "lpm": {
-                    "overrides": { "lodash": "^4.18.0" }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        let drift = issue_with_code(&issues, "pnpm_overrides_drift")
-            .expect("diverging targets must be flagged");
-        assert_eq!(drift.entries, vec!["lodash".to_string()]);
-    }
-
-    /// Divergent-target case via top-level `overrides` (npm-style).
-    #[test]
-    fn pnpm_overrides_drift_when_top_level_target_differs() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "overrides": { "lodash": "^4.18.0" },
-                "pnpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        assert!(issue_with_code(&issues, "pnpm_overrides_drift").is_some());
-    }
-
-    /// Divergent-target case via Yarn-style `resolutions`.
-    #[test]
-    fn pnpm_overrides_drift_when_resolutions_target_differs() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "resolutions": { "lodash": "^4.18.0" },
-                "pnpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        assert!(issue_with_code(&issues, "pnpm_overrides_drift").is_some());
-    }
-
-    /// Mixed coverage: one key fully covered, a second key has a
-    /// divergent target. Drift fires with only the divergent key.
-    #[test]
-    fn pnpm_overrides_drift_lists_only_diverging_key() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "pnpm": {
-                    "overrides": {
-                        "lodash": "^4.17.21",
-                        "react": "18.2.0"
-                    }
-                },
-                "lpm": {
-                    "overrides": {
-                        "lodash": "^4.17.21",
-                        "react": "18.3.0"
-                    }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        let drift = issue_with_code(&issues, "pnpm_overrides_drift")
-            .expect("react's divergent target must fire even though lodash is fully covered");
-        assert_eq!(drift.entries, vec!["react".to_string()]);
-    }
-
-    /// Top-level `overrides` (npm-style) coverage silences the issue.
-    #[test]
-    fn pnpm_overrides_silent_when_top_level_overrides_match() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "overrides": { "lodash": "^4.17.21" },
-                "pnpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        assert!(issue_with_code(&issues, "pnpm_overrides_drift").is_none());
-    }
-
-    /// Yarn-style `resolutions` coverage silences the issue.
-    #[test]
-    fn pnpm_overrides_silent_when_resolutions_match() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "resolutions": { "lodash": "^4.17.21" },
-                "pnpm": {
-                    "overrides": { "lodash": "^4.17.21" }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        assert!(issue_with_code(&issues, "pnpm_overrides_drift").is_none());
-    }
-
-    /// `pnpm.patchedDependencies` populated, no LPM-side equivalent →
-    /// patches drift fires with the entries enumerated.
     #[test]
     fn pnpm_patches_drift_when_no_lpm_side() {
         let dir = tempfile::tempdir().unwrap();
@@ -1101,10 +718,8 @@ mod tests {
         assert_eq!(drift.entries, vec!["react@18.0.0".to_string()]);
     }
 
-    /// Non-object pnpm.overrides shapes don't fire the drift issue —
-    /// the migrate planner is the right surface for shape errors.
     #[test]
-    fn pnpm_overrides_silent_for_non_object_shape() {
+    fn non_object_pnpm_overrides_surfaces_as_unsupported_override_value() {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(
             dir.path(),
@@ -1118,9 +733,8 @@ mod tests {
         let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
         let issues = pkg.manifest_compat_issues();
         assert!(
-            issue_with_code(&issues, "pnpm_overrides_drift").is_none(),
-            "non-object pnpm.overrides shape should not trigger the drift issue; \
-             the migrate planner is the right surface for that error"
+            issue_with_code(&issues, "unsupported_override_values").is_some(),
+            "non-object pnpm.overrides should surface via unsupported_override_values"
         );
     }
 
@@ -1226,7 +840,6 @@ mod tests {
         assert_eq!(
             codes,
             vec![
-                "pnpm_overrides_drift",
                 "pnpm_patches_drift",
                 "pnpm_peer_rules_drift",
                 "engines_npm_ignored",
@@ -1373,57 +986,5 @@ mod tests {
                 "GHSA-scoped-only-2222".to_string()
             ]
         );
-    }
-
-    #[test]
-    fn pnpm_package_extensions_drift_reports_uncovered_divergent_wrong_shape_and_unparseable() {
-        let dir = tempfile::tempdir().unwrap();
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "pnpm": {
-                    "packageExtensions": {
-                        "covered-pkg": { "dependencies": { "a": "^1.0.0" } },
-                        "missing-pkg": { "dependencies": { "b": "^1.0.0" } },
-                        "divergent-pkg": { "dependencies": { "c": "^1.0.0" } },
-                        "bad-pkg": { "dependencies": null }
-                    }
-                },
-                "lpm": {
-                    "packageExtensions": {
-                        "covered-pkg": { "dependencies": { "a": "^1.0.0" } },
-                        "divergent-pkg": { "dependencies": { "c": "^2.0.0" } }
-                    }
-                }
-            }"#,
-        );
-        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = pkg.manifest_compat_issues();
-        let drift = issue_with_code(&issues, "pnpm_package_extensions_drift")
-            .expect("uncovered, divergent, and invalid pnpm.packageExtensions must warn");
-        assert_eq!(
-            drift.entries,
-            vec![
-                "bad-pkg".to_string(),
-                "divergent-pkg".to_string(),
-                "missing-pkg".to_string(),
-            ]
-        );
-
-        create_package_json(
-            dir.path(),
-            r#"{
-                "name": "my-app",
-                "pnpm": {
-                    "packageExtensions": ["not-an-object"]
-                }
-            }"#,
-        );
-        let wrong_shape = read_package_json(&dir.path().join("package.json")).unwrap();
-        let issues = wrong_shape.manifest_compat_issues();
-        let drift = issue_with_code(&issues, "pnpm_package_extensions_drift")
-            .expect("non-object pnpm.packageExtensions must warn");
-        assert_eq!(drift.entries, vec!["<wrong-shape>".to_string()]);
     }
 }

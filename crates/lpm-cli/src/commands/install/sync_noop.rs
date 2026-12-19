@@ -549,6 +549,21 @@ fn raw_lockfile_mentions_lpm_scope(bytes: &[u8]) -> bool {
     bytes.windows(NEEDLE.len()).any(|window| window == NEEDLE)
 }
 
+fn lockfile_has_incompatible_required_platform_package(lockfile: &lpm_lockfile::Lockfile) -> bool {
+    lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .any(|pkg| {
+            !pkg.optional
+                && !lpm_resolver::is_platform_compatible_values(
+                    pkg.os.iter().map(String::as_str),
+                    pkg.cpu.iter().map(String::as_str),
+                    pkg.libc.iter().map(String::as_str),
+                )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_sync_noop_proof(
     project_dir: &Path,
@@ -575,6 +590,7 @@ pub(super) fn compute_sync_noop_proof(
         && standalone_ok
         && !requires_install_access(lockfile)
         && !raw_lockfile_mentions_lpm_scope(lock_raw_bytes)
+        && !lockfile_has_incompatible_required_platform_package(lockfile)
         && lockfile_roots_and_routes_match(project_dir, package, lockfile, routes, resolution_mode);
     let frozen_ok = lockfile_eligible
         && package
@@ -623,7 +639,7 @@ fn lockfile_roots_and_routes_match(
     }
     let mut manifest_deps = std::borrow::Cow::Owned(manifest_deps);
     let Some(catalog_resolutions) =
-        super::lockfile::current_catalog_resolutions(package, None, &mut manifest_deps)
+        super::lockfile::current_catalog_resolutions(package, None, None, &mut manifest_deps)
     else {
         return false;
     };
@@ -632,6 +648,15 @@ fn lockfile_roots_and_routes_match(
         .get(".")
         .and_then(|importer| importer.package_extensions_fingerprint.as_deref());
     if locked_ext != catalog_resolutions.package_extensions_fingerprint() {
+        return false;
+    }
+    let locked_pnpm_overrides = lockfile
+        .importers
+        .get(".")
+        .map(|importer| &importer.pnpm_overrides);
+    if locked_pnpm_overrides.map_or(!catalog_resolutions.pnpm_overrides().is_empty(), |locked| {
+        locked != catalog_resolutions.pnpm_overrides()
+    }) {
         return false;
     }
     let locked_mode = lockfile
@@ -684,7 +709,7 @@ fn requires_install_access(lockfile: &lpm_lockfile::Lockfile) -> bool {
 }
 
 const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
-const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 5;
+const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 6;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct FileStamp {
@@ -826,6 +851,8 @@ struct WorkspaceSyncNoopState {
     dependency_engine_key: String,
     lockfile_stamp: FileStamp,
     pnpm_workspace_yaml: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    yarnrc_yml: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_lpm_toml: Option<FileStamp>,
     glob_parent_dirs: Vec<DirStamp>,
@@ -1003,6 +1030,14 @@ pub(crate) fn check_workspace_fresh_fast(
         return WorkspaceFastFreshness::Stale;
     };
     if current_pnpm_yaml != state.pnpm_workspace_yaml {
+        return WorkspaceFastFreshness::Stale;
+    }
+    let Some(current_yarnrc_yml) =
+        FileStamp::from_optional_path(&workspace_root.join(".yarnrc.yml"))
+    else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    if current_yarnrc_yml != state.yarnrc_yml {
         return WorkspaceFastFreshness::Stale;
     }
     let Some(current_root_lpm_toml) =
@@ -1384,6 +1419,9 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         if !committed_lockfile.libc_verification_complete() {
             return Err("lockfile has Linux native rows without verified libc".into());
         }
+        if lockfile_has_incompatible_required_platform_package(&committed_lockfile) {
+            return Err("lockfile has incompatible required platform packages".into());
+        }
         let (mentions_lpm_scope, has_node_engines) =
             if let Some((mentions, has_engines)) = precomputed_lockfile_flags {
                 (mentions, has_engines)
@@ -1572,6 +1610,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
 
         let pnpm_workspace_yaml = FileStamp::from_optional_path(&root.join("pnpm-workspace.yaml"))
             .ok_or_else(|| "pnpm-workspace.yaml stamp error".to_string())?;
+        let yarnrc_yml = FileStamp::from_optional_path(&root.join(".yarnrc.yml"))
+            .ok_or_else(|| ".yarnrc.yml stamp error".to_string())?;
         let root_lpm_toml = FileStamp::from_optional_path(&root.join("lpm.toml"))
             .ok_or_else(|| "lpm.toml stamp error".to_string())?;
 
@@ -1598,6 +1638,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             dependency_engine_key,
             lockfile_stamp,
             pnpm_workspace_yaml,
+            yarnrc_yml,
             root_lpm_toml,
             glob_parent_dirs,
             targets,
@@ -1672,6 +1713,14 @@ pub(crate) fn try_workspace_up_to_date(
         return Ok(None);
     };
     if current_pnpm_yaml != state.pnpm_workspace_yaml {
+        return Ok(None);
+    }
+    let Some(current_yarnrc_yml) =
+        FileStamp::from_optional_path(&workspace_root.join(".yarnrc.yml"))
+    else {
+        return Ok(None);
+    };
+    if current_yarnrc_yml != state.yarnrc_yml {
         return Ok(None);
     }
     let Some(current_root_lpm_toml) =
@@ -3053,11 +3102,11 @@ mod tests {
 
         let after = std::fs::read_to_string(project.join(".lpm/install-hash")).unwrap();
         assert!(
-            after.lines().any(|line| line.starts_with("f:v4:")),
-            "slow-path verification should replace v2 proof with v4 stamps:\n{after}"
+            after.lines().any(|line| line.starts_with("f:v5:")),
+            "slow-path verification should replace v2 proof with v5 stamps:\n{after}"
         );
         let upgraded = crate::install_state::SyncNoopLockfileProof::parse_from_state(&after)
-            .expect("replaced v4 proof must parse");
+            .expect("replaced v5 proof must parse");
         assert!(upgraded.pkg_stamp.is_some());
         assert_eq!(upgraded.lock_stamp, lock_stamp);
 

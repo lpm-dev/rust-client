@@ -407,7 +407,7 @@ where
         }
         if let Some((alias_pkg, alias_target)) = entry.target.as_alias()
             && canonical_name.as_ref() != alias_pkg
-            && let Ok(redirect_range) = NpmRange::parse_registry_spec(alias_target.raw())
+            && let Ok(redirect_range) = alias_target.redirect_range()
         {
             const MAX_ALIAS_REDIRECT_HOPS: u8 = 8;
             let counts = state
@@ -444,6 +444,17 @@ where
         let forced = match select_override_target(canonical, &info, &entry.target, &state.policy) {
             Ok(forced) => forced,
             Err(rejection) => {
+                if entry.target.is_workspace_version() {
+                    return Err(ResolveError::VersionChoice {
+                        package: canonical_name.into_owned(),
+                        detail: format!(
+                            "workspace override `{}` -> `{}` for peer could not select workspace package: {}",
+                            entry.raw_key,
+                            entry.target.raw(),
+                            rejection,
+                        ),
+                    });
+                }
                 tracing::warn!(
                     "override {} could not select target {} for peer {}: {}",
                     entry.raw_key,

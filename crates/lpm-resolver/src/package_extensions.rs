@@ -20,6 +20,7 @@ pub struct PackageExtensionInput {
     pub optional_dependencies: BTreeMap<String, String>,
     pub peer_dependencies: BTreeMap<String, String>,
     pub peer_dependencies_meta_optional: BTreeMap<String, bool>,
+    pub keep_existing_on_conflict: bool,
 }
 
 impl PackageExtensionInput {
@@ -105,6 +106,7 @@ pub(crate) struct CompiledPackageExtensionRule {
     pub(crate) dependencies: Vec<CompiledPackageExtensionDep>,
     pub(crate) peer_dependencies: Vec<CompiledPackageExtensionPeer>,
     pub(crate) peer_dependencies_meta_optional: BTreeMap<String, bool>,
+    pub(crate) keep_existing_on_conflict: bool,
 }
 
 impl CompiledPackageExtensionRule {
@@ -257,6 +259,7 @@ impl PackageExtensionSet {
                     dependencies,
                     peer_dependencies,
                     peer_dependencies_meta_optional: input.peer_dependencies_meta_optional.clone(),
+                    keep_existing_on_conflict: input.keep_existing_on_conflict,
                 });
         }
 
@@ -599,6 +602,9 @@ fn update_rule_hash(hasher: &mut Sha256, selector: &str, input: &PackageExtensio
     for (peer, optional) in &input.peer_dependencies_meta_optional {
         hash_str(hasher, peer);
         hasher.update([u8::from(*optional)]);
+    }
+    if input.keep_existing_on_conflict {
+        hasher.update(b"\x01keep_existing");
     }
 }
 
@@ -997,6 +1003,121 @@ mod tests {
         assert!(
             Arc::ptr_eq(&first, &second),
             "repeated overlay hits on the same base Arc must reuse the cached result Arc"
+        );
+    }
+
+    #[test]
+    fn keep_existing_on_conflict_preserves_manifest_entries_and_adds_missing_ones() {
+        let base = sample_info();
+        let pkg = CanonicalKey::from_dep_name("foo");
+        let keep_rules = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([(
+                "foo".to_owned(),
+                PackageExtensionInput {
+                    dependencies: BTreeMap::from([
+                        ("existing".to_owned(), "^9.0.0".to_owned()),
+                        ("added".to_owned(), "^3.0.0".to_owned()),
+                    ]),
+                    peer_dependencies: BTreeMap::from([
+                        ("react".to_owned(), "^19.0.0".to_owned()),
+                        ("react-dom".to_owned(), "^18.0.0".to_owned()),
+                    ]),
+                    keep_existing_on_conflict: true,
+                    ..Default::default()
+                },
+            )]))
+            .unwrap(),
+        );
+        let strict_rules = PackageExtensionSet::compile(&BTreeMap::from([(
+            "foo".to_owned(),
+            PackageExtensionInput {
+                dependencies: BTreeMap::from([
+                    ("existing".to_owned(), "^9.0.0".to_owned()),
+                    ("added".to_owned(), "^3.0.0".to_owned()),
+                ]),
+                peer_dependencies: BTreeMap::from([
+                    ("react".to_owned(), "^19.0.0".to_owned()),
+                    ("react-dom".to_owned(), "^18.0.0".to_owned()),
+                ]),
+                keep_existing_on_conflict: false,
+                ..Default::default()
+            },
+        )]))
+        .unwrap();
+        assert_ne!(
+            keep_rules.fingerprint(),
+            strict_rules.fingerprint(),
+            "keep_existing_on_conflict must produce a distinct lockfile fingerprint"
+        );
+
+        let overlay = ExtendedManifestOverlay::new(Some(keep_rules));
+        let extended = overlay.apply(&pkg, Arc::clone(&base));
+        assert!(
+            extended
+                .package_extension_conflict(&NpmVersion::new(1, 0, 0))
+                .is_none(),
+            "v1 must not conflict under keep_existing_on_conflict"
+        );
+        assert!(
+            extended
+                .package_extension_conflict(&NpmVersion::new(2, 0, 0))
+                .is_none(),
+            "v2 must not conflict under keep_existing_on_conflict"
+        );
+
+        let v1_deps: Vec<_> = extended
+            .dependencies_of(&NpmVersion::new(1, 0, 0))
+            .expect("v1 deps must exist")
+            .collect();
+        assert_eq!(v1_deps.len(), 2);
+        assert_eq!(v1_deps[0].name, "added");
+        assert_eq!(v1_deps[0].range, "^3.0.0");
+        assert_eq!(v1_deps[1].name, "existing");
+        assert_eq!(v1_deps[1].range, "^1.0.0");
+
+        let v2_peers: Vec<_> = extended
+            .peer_dependencies_of(&NpmVersion::new(2, 0, 0))
+            .expect("v2 peers must exist")
+            .collect();
+        assert_eq!(v2_peers.len(), 2);
+        assert_eq!(v2_peers[0].name, "react");
+        assert_eq!(v2_peers[0].range, "^18.0.0");
+        assert_eq!(v2_peers[1].name, "react-dom");
+        assert_eq!(v2_peers[1].range, "^18.0.0");
+    }
+
+    #[test]
+    fn keep_existing_on_conflict_still_rejects_conflicting_sibling_extension_rules() {
+        let base = sample_info();
+        let pkg = CanonicalKey::from_dep_name("foo");
+        let rules = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([
+                (
+                    "foo".to_owned(),
+                    PackageExtensionInput {
+                        dependencies: BTreeMap::from([("added".to_owned(), "^1.0.0".to_owned())]),
+                        keep_existing_on_conflict: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "foo@^1.0.0".to_owned(),
+                    PackageExtensionInput {
+                        dependencies: BTreeMap::from([("added".to_owned(), "^2.0.0".to_owned())]),
+                        keep_existing_on_conflict: true,
+                        ..Default::default()
+                    },
+                ),
+            ]))
+            .unwrap(),
+        );
+        let overlay = ExtendedManifestOverlay::new(Some(rules));
+        let extended = overlay.apply(&pkg, Arc::clone(&base));
+        assert!(
+            extended
+                .package_extension_conflict(&NpmVersion::new(1, 0, 0))
+                .is_some(),
+            "two conflicting extension rules must still fail closed"
         );
     }
 }

@@ -148,7 +148,7 @@ fn no_version_error(
         (
             ResolutionFailureKind::PlatformIncompatible,
             format!(
-                "published versions matching {} are incompatible with this OS/CPU",
+                "published versions matching {} are incompatible with this OS/CPU (pass --force to skip incompatible required platform packages)",
                 edge.range
             ),
         )

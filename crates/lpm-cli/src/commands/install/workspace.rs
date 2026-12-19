@@ -968,6 +968,7 @@ fn version_satisfies(version: &str, raw_specifier: &str) -> bool {
         return false;
     };
     range.satisfies(&version)
+        || ((range.is_wildcard() || range.is_latest_tag()) && version.is_prerelease())
 }
 
 /// The project's own workspace peers, which every install of the project
@@ -1866,6 +1867,7 @@ fn workspace_member_cache_info(
 pub(super) fn seed_workspace_resolver_cache(
     shared_cache: &lpm_resolver::SharedCache,
     members: &[WorkspaceMemberLink],
+    override_set: &lpm_resolver::OverrideSet,
 ) {
     let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(members.len());
     for member in members {
@@ -1875,9 +1877,18 @@ pub(super) fn seed_workspace_resolver_cache(
         if name_counts.get(member.name.as_str()).copied().unwrap_or(0) > 1 {
             continue;
         }
-        let Some(info) = workspace_member_cache_info(member) else {
+        let Some(mut info) = workspace_member_cache_info(member) else {
             continue;
         };
+        if override_set
+            .unconditional_workspace_override(&member.name)
+            .is_some_and(|version| info.workspace_versions.contains(version))
+        {
+            info.versions_complete = true;
+            info.preserve_workspace_versions = true;
+        } else if override_set.has_workspace_override_for(&member.name) {
+            info.preserve_workspace_versions = true;
+        }
         let key = lpm_resolver::CanonicalKey::from_dep_name(&member.name);
         shared_cache.insert(key, Arc::new(info));
     }
@@ -1969,7 +1980,12 @@ pub(super) fn rewrite_workspace_resolved_sources(
         let selected_from_workspace = resolver_cache
             .get(&canonical)
             .is_some_and(|info| info.workspace_versions.contains(&version));
-        if !selected_from_workspace || package.version != member.version {
+        let member_version = lpm_resolver::NpmVersion::parse(&member.version).ok();
+        if !selected_from_workspace
+            || member_version
+                .as_ref()
+                .map_or(package.version != member.version, |mv| *mv != version)
+        {
             continue;
         }
         package.source = workspace_member_source(project_dir, member.resolution_dir());

@@ -402,6 +402,7 @@ fn prepare_override_resolution_state_resolves_catalog_backed_override_maps() {
     let state = prepare_override_resolution_state(OverrideResolutionInput {
         package: &package,
         workspace_root: None,
+        workspace: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("catalog-backed overrides should resolve");
@@ -463,6 +464,7 @@ fn prepare_override_resolution_state_inherits_root_maps_with_member_precedence()
     let state = prepare_override_resolution_state(OverrideResolutionInput {
         package: &member_package,
         workspace_root: Some(&workspace.root_package),
+        workspace: Some(&workspace),
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("workspace override maps should merge");
@@ -490,6 +492,92 @@ fn prepare_override_resolution_state_inherits_root_maps_with_member_precedence()
     assert_eq!(
         state.resolutions.get("shared-yarn").map(String::as_str),
         Some("2.0.0")
+    );
+}
+
+#[test]
+fn prepare_override_resolution_state_honors_pnpm_overrides_and_package_extensions_precedence() {
+    let mut root_package: lpm_workspace::PackageJson = serde_json::from_value(serde_json::json!({
+        "name": "root",
+        "version": "1.0.0",
+        "pnpm": {
+            "overrides": {
+                "only-pnpm": "1.0.0",
+                "shadowed-by-lpm": "1.0.0"
+            },
+            "packageExtensions": {
+                "ext-pnpm": { "peerDependencies": { "helper-a": "^1.0.0" } },
+                "ext-shadow": { "peerDependencies": { "helper-b": "^1.0.0" } }
+            }
+        }
+    }))
+    .expect("valid root package.json");
+    root_package.lpm = Some(lpm_workspace::LpmConfig {
+        overrides: HashMap::from([("shadowed-by-lpm".to_string(), "2.0.0".to_string())]),
+        workspace_yaml_package_extensions: Some(serde_json::json!({
+            "ext-shadow": { "peerDependencies": { "helper-b": "^2.0.0" } }
+        })),
+        ..Default::default()
+    });
+
+    // Installing at workspace root passes `package == workspace_root`; `pnpm.packageExtensions`
+    // must NOT be merged a second time and clobber `pnpm-workspace.yaml` or `lpm.packageExtensions`.
+    let mut catalog_resolutions = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_package,
+        workspace_root: Some(&root_package),
+        workspace: None,
+        catalog_resolutions: &mut catalog_resolutions,
+    })
+    .expect("pnpm.overrides and pnpm.packageExtensions should resolve");
+
+    assert_eq!(
+        state.pnpm_overrides.get("only-pnpm").map(String::as_str),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        state
+            .override_set
+            .entries()
+            .find(|e| e.raw_key == "only-pnpm")
+            .map(|e| e.source),
+        Some(lpm_resolver::OverrideSource::PnpmOverrides)
+    );
+    assert_eq!(
+        state
+            .override_set
+            .entries()
+            .find(|e| e.raw_key == "shadowed-by-lpm")
+            .map(|e| (e.source, e.target.raw())),
+        Some((lpm_resolver::OverrideSource::LpmOverrides, "2.0.0"))
+    );
+
+    let mut ext_shadow_peers = std::collections::BTreeMap::new();
+    let mut ext_shadow_meta = std::collections::BTreeMap::new();
+    state.package_extensions.apply_to_peer_manifest(
+        &lpm_resolver::CanonicalKey::npm("ext-shadow"),
+        &lpm_resolver::NpmVersion::parse("1.0.0").unwrap(),
+        &mut ext_shadow_peers,
+        &mut ext_shadow_meta,
+    );
+    assert_eq!(
+        ext_shadow_peers.get("helper-b").map(String::as_str),
+        Some("^2.0.0"),
+        "pnpm-workspace.yaml packageExtensions must win over root pnpm.packageExtensions"
+    );
+
+    let mut ext_pnpm_peers = std::collections::BTreeMap::new();
+    let mut ext_pnpm_meta = std::collections::BTreeMap::new();
+    state.package_extensions.apply_to_peer_manifest(
+        &lpm_resolver::CanonicalKey::npm("ext-pnpm"),
+        &lpm_resolver::NpmVersion::parse("1.0.0").unwrap(),
+        &mut ext_pnpm_peers,
+        &mut ext_pnpm_meta,
+    );
+    assert_eq!(
+        ext_pnpm_peers.get("helper-a").map(String::as_str),
+        Some("^1.0.0"),
+        "root pnpm.packageExtensions must apply when not shadowed"
     );
 }
 
@@ -525,6 +613,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
     let state = prepare_override_resolution_state(OverrideResolutionInput {
         package: &root_package,
         workspace_root: None,
+        workspace: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("$pkg override refs should expand");
@@ -569,6 +658,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
     let err = prepare_override_resolution_state(OverrideResolutionInput {
         package: &missing,
         workspace_root: None,
+        workspace: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -588,6 +678,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
         prepare_override_resolution_state(OverrideResolutionInput {
             package: &recursive,
             workspace_root: None,
+            workspace: None,
             catalog_resolutions: &mut empty_cats,
         })
         .is_err()
@@ -600,11 +691,154 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
     let ws_err = prepare_override_resolution_state(OverrideResolutionInput {
         package: &recursive,
         workspace_root: None,
+        workspace: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
     .expect("non-registry $ref must fail closed");
     assert!(ws_err.to_string().contains("non-registry"), "{ws_err}");
+}
+
+#[test]
+fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enforces_containment() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let vite_dir = root.join("packages/vite");
+    let alias_dir = root.join("packages/other");
+    std::fs::create_dir_all(&vite_dir).unwrap();
+    std::fs::create_dir_all(&alias_dir).unwrap();
+
+    let vite_pkg = lpm_workspace::PackageJson {
+        name: Some("vite".to_string()),
+        version: Some("6.3.5".to_string()),
+        ..Default::default()
+    };
+    let other_pkg = lpm_workspace::PackageJson {
+        name: Some("@acme/other".to_string()),
+        version: Some("2.0.0-beta.1".to_string()),
+        ..Default::default()
+    };
+    let root_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([
+            ("vite".to_string(), "workspace:*".to_string()),
+            (
+                "alias-target".to_string(),
+                "workspace:./packages/other".to_string(),
+            ),
+        ]),
+        resolutions: HashMap::from([("vite".to_string(), "workspace:^".to_string())]),
+        ..Default::default()
+    };
+    let workspace = lpm_workspace::Workspace {
+        root,
+        root_package: root_pkg.clone(),
+        members: vec![
+            lpm_workspace::WorkspaceMember {
+                path: vite_dir,
+                package: vite_pkg,
+            },
+            lpm_workspace::WorkspaceMember {
+                path: alias_dir,
+                package: other_pkg,
+            },
+        ],
+    };
+
+    let mut catalogs = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_pkg,
+        workspace_root: Some(&root_pkg),
+        workspace: Some(&workspace),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("workspace:* overrides must expand against workspace members");
+    assert_eq!(
+        state.overrides.get("vite").map(String::as_str),
+        Some("workspace:6.3.5")
+    );
+    assert_eq!(
+        state.overrides.get("alias-target").map(String::as_str),
+        Some("npm:@acme/other@workspace:2.0.0-beta.1")
+    );
+    assert_eq!(
+        state.resolutions.get("vite").map(String::as_str),
+        Some("workspace:6.3.5"),
+        "Yarn resolutions with workspace:^ must survive inside a workspace"
+    );
+    assert!(state.override_set.has_workspace_targets());
+    assert_eq!(
+        state
+            .override_set
+            .unconditional_workspace_override("vite")
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("6.3.5")
+    );
+
+    // Path traversal outside workspace root must fail closed.
+    let escape_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("vite".to_string(), "workspace:../outside".to_string())]),
+        ..Default::default()
+    };
+    let mut empty_cats = Vec::new();
+    let escape_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &escape_pkg,
+        workspace_root: Some(&escape_pkg),
+        workspace: Some(&workspace),
+        catalog_resolutions: &mut empty_cats,
+    })
+    .err()
+    .expect("escaping workspace: relative path must fail closed");
+    assert!(escape_err.to_string().contains("escapes"), "{escape_err}");
+
+    // Unknown workspace member must fail closed.
+    let unknown_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("ghost".to_string(), "workspace:*".to_string())]),
+        ..Default::default()
+    };
+    let unknown_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &unknown_pkg,
+        workspace_root: Some(&unknown_pkg),
+        workspace: Some(&workspace),
+        catalog_resolutions: &mut empty_cats,
+    })
+    .err()
+    .expect("unknown workspace:* override member must fail closed");
+    assert!(
+        unknown_err.to_string().contains("not found"),
+        "{unknown_err}"
+    );
+
+    // Raw user-supplied `npm:<pkg>@workspace:<ver>` spoofing must be rejected.
+    let spoof_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("foo".to_string(), "npm:vite@workspace:6.3.5".to_string())]),
+        ..Default::default()
+    };
+    let spoof_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &spoof_pkg,
+        workspace_root: None,
+        workspace: None,
+        catalog_resolutions: &mut empty_cats,
+    })
+    .err()
+    .expect("raw npm:<pkg>@workspace:<ver> override must be rejected");
+    assert!(spoof_err.to_string().contains("npm:"), "{spoof_err}");
+
+    // Standalone `resolutions` with `workspace:1.0.0` outside a workspace must be filtered out,
+    // never parsed into `OverrideTarget::WorkspaceVersion`.
+    let standalone_res_pkg = lpm_workspace::PackageJson {
+        resolutions: HashMap::from([("foo".to_string(), "workspace:1.0.0".to_string())]),
+        ..Default::default()
+    };
+    let standalone_state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &standalone_res_pkg,
+        workspace_root: None,
+        workspace: None,
+        catalog_resolutions: &mut empty_cats,
+    })
+    .expect("standalone Yarn resolutions with workspace: must filter cleanly");
+    assert!(!standalone_state.override_set.has_workspace_targets());
+    assert!(standalone_state.resolutions.is_empty());
 }
 
 fn catalog_resolution(

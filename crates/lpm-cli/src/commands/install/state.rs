@@ -658,7 +658,17 @@ pub(super) async fn run_install_freshness_phase(
                         // workspace, but a member or root still installs under
                         // its workspace's lockfile, whose root's catalogs,
                         // overrides and resolutions the cold install applies.
-                        let found_root = workspace
+                        let discovered_ws = workspace
+                            .is_none()
+                            .then(workspace_lockfile::active_workspace_root)
+                            .flatten()
+                            .and_then(|root| {
+                                crate::workspace_discovery_cache::discover_workspace(&root)
+                                    .ok()
+                                    .flatten()
+                            });
+                        let effective_workspace = workspace.as_deref().or(discovered_ws.as_deref());
+                        let found_root = effective_workspace
                             .is_none()
                             .then(workspace_lockfile::active_workspace_root)
                             .flatten()
@@ -666,13 +676,13 @@ pub(super) async fn run_install_freshness_phase(
                                 crate::workspace_discovery_cache::read_workspace_root_package(&root)
                                     .ok()
                             });
-                        let workspace_root = workspace
-                            .as_deref()
+                        let workspace_root = effective_workspace
                             .map(|workspace| &workspace.root_package)
                             .or(found_root.as_ref());
                         let catalog_resolutions = super::lockfile::current_catalog_resolutions(
                             input.package,
                             workspace_root,
+                            effective_workspace,
                             &mut lockfile_deps,
                         )?;
                         try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
@@ -707,9 +717,18 @@ pub(super) async fn run_install_freshness_phase(
                                 fast.lockfile.importers.get(".").and_then(|importer| {
                                     importer.package_extensions_fingerprint.as_deref()
                                 });
+                            let locked_pnpm_overrides_match =
+                                fast.lockfile.importers.get(".").map_or(
+                                    catalog_resolutions.pnpm_overrides().is_empty(),
+                                    |importer| {
+                                        &importer.pnpm_overrides
+                                            == catalog_resolutions.pnpm_overrides()
+                                    },
+                                );
                             if expected.as_deref().map(AsRef::as_ref) == locked
                                 && locked_ext
                                     == catalog_resolutions.package_extensions_fingerprint()
+                                && locked_pnpm_overrides_match
                                 && keeps_only_recordable_urls
                             {
                                 Some((fast.packages, Some(fast.lockfile)))

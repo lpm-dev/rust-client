@@ -945,6 +945,11 @@ fn collect_workspace_freshness_snapshot(
         &mut normalized_entries,
     );
     push_freshness_file(
+        workspace.root.join(".yarnrc.yml"),
+        &mut freshness_files,
+        &mut normalized_entries,
+    );
+    push_freshness_file(
         workspace.root.join("package.json"),
         &mut freshness_files,
         &mut normalized_entries,
@@ -1001,6 +1006,26 @@ pub fn has_pnpm_workspace_yaml(project_dir: &std::path::Path) -> bool {
     nearest_pnpm_workspace_yaml(project_dir).is_some()
 }
 
+fn has_ancestor_workspace_yaml_or_yarnrc(project_dir: &std::path::Path) -> bool {
+    let mut current = Some(project_dir);
+    while let Some(dir) = current {
+        if dir.join("pnpm-workspace.yaml").symlink_metadata().is_ok() {
+            return true;
+        }
+        // Only treat `.yarnrc.yml` as workspace-relevant when paired with a `package.json`
+        // AND it defines catalogs (or cannot be parsed), so a standalone `.yarnrc.yml`
+        // without catalogs keeps the mtime fast path.
+        if dir.join(".yarnrc.yml").symlink_metadata().is_ok()
+            && dir.join("package.json").symlink_metadata().is_ok()
+            && lpm_workspace::yarnrc_defines_catalogs(dir).unwrap_or(true)
+        {
+            return true;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
 /// Whether the nearest `pnpm-workspace.yaml` declares workspace
 /// `packages`. pnpm also accepts the file holding only settings
 /// (`allowBuilds`, catalogs, overrides), which declares no workspace. A
@@ -1029,8 +1054,10 @@ fn push_freshness_file(
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
     buf: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
 ) {
-    let Ok(content) = lpm_common::read_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    else {
+    let Ok((content, _)) = lpm_common::read_regular_file_capped_with_metadata(
+        &path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
         return;
     };
     let key = path.canonicalize().unwrap_or(path);
@@ -1910,7 +1937,8 @@ impl<'a> FreshnessPaths<'a> {
 
 const SYNC_NOOP_PROOF_VERSION_V2: &str = "v2";
 const SYNC_NOOP_PROOF_VERSION_V3: &str = "v3";
-const SYNC_NOOP_PROOF_VERSION: &str = "v4";
+const SYNC_NOOP_PROOF_VERSION_V4: &str = "v4";
+const SYNC_NOOP_PROOF_VERSION: &str = "v5";
 const SYNC_NOOP_FLAG_ELIGIBLE: u8 = 1 << 0;
 const SYNC_NOOP_FLAG_HAS_NODE_ENGINES: u8 = 1 << 1;
 const SYNC_NOOP_FLAG_AUTO_INSTALL_PEERS: u8 = 1 << 2;
@@ -2357,7 +2385,7 @@ impl SyncNoopLockfileProof {
             let version_tag = parts.next()?;
             let (has_stamps, package_extensions_checked) = match version_tag {
                 SYNC_NOOP_PROOF_VERSION => (true, true),
-                SYNC_NOOP_PROOF_VERSION_V3 => (true, false),
+                SYNC_NOOP_PROOF_VERSION_V4 | SYNC_NOOP_PROOF_VERSION_V3 => (true, false),
                 SYNC_NOOP_PROOF_VERSION_V2 => (false, false),
                 _ => return None,
             };
@@ -2564,7 +2592,9 @@ fn try_mtime_fast_path_with_options(
         return None;
     }
 
-    if package_json_needs_slow_freshness(pkg_content) || has_pnpm_workspace_yaml(project_dir) {
+    if package_json_needs_slow_freshness(pkg_content)
+        || has_ancestor_workspace_yaml_or_yarnrc(project_dir)
+    {
         return None;
     }
 
@@ -2796,6 +2826,7 @@ pub(crate) fn package_json_needs_slow_freshness(pkg_content: &str) -> bool {
         || pkg_content.contains("\"link:")
         || pkg_content.contains("\"workspace:.")
         || pkg_content.contains("\"workspaces\"")
+        || pkg_content.contains("\"catalog:")
         || pkg_content.contains("\"injected\"")
 }
 
@@ -3261,7 +3292,7 @@ fn write_install_hash_with_metadata(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .is_ok_and(|s| package_json_needs_slow_freshness(&s))
-        || has_pnpm_workspace_yaml(project_dir)
+        || has_ancestor_workspace_yaml_or_yarnrc(project_dir)
         || !crate::commands::install::member_copy_folders(project_dir).is_empty();
     if needs_slow_path {
         write_state_file_owner_only(&sentinel, b"")?;

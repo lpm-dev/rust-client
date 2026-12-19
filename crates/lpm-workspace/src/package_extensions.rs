@@ -26,6 +26,10 @@ pub struct PackageExtensionSpec {
     pub peer_dependencies: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_dependencies_meta: BTreeMap<String, PackageExtensionPeerMeta>,
+    // pnpm's `packageExtensions` is additive-only (`{ ...ext[field], ...manifest[field] }`):
+    // already-declared manifest keys win instead of aborting resolution.
+    #[serde(skip)]
+    pub keep_existing_on_conflict: bool,
 }
 
 impl PackageExtensionSpec {
@@ -34,6 +38,13 @@ impl PackageExtensionSpec {
             && self.optional_dependencies.is_empty()
             && self.peer_dependencies.is_empty()
             && self.peer_dependencies_meta.is_empty()
+    }
+
+    pub fn same_rules(&self, other: &Self) -> bool {
+        self.dependencies == other.dependencies
+            && self.optional_dependencies == other.optional_dependencies
+            && self.peer_dependencies == other.peer_dependencies
+            && self.peer_dependencies_meta == other.peer_dependencies_meta
     }
 }
 
@@ -46,6 +57,13 @@ pub struct PackageExtensionsConfig {
 impl PackageExtensionsConfig {
     pub fn is_empty(&self) -> bool {
         self.entries.values().all(PackageExtensionSpec::is_empty)
+    }
+
+    pub fn with_keep_existing_on_conflict(mut self) -> Self {
+        for spec in self.entries.values_mut() {
+            spec.keep_existing_on_conflict = true;
+        }
+        self
     }
 }
 
@@ -223,6 +241,7 @@ pub fn resolve_package_extensions_catalogs(
             optional_dependencies: BTreeMap::new(),
             peer_dependencies: BTreeMap::new(),
             peer_dependencies_meta: spec.peer_dependencies_meta.clone(),
+            keep_existing_on_conflict: spec.keep_existing_on_conflict,
         };
 
         for (dep_name, range) in &spec.dependencies {

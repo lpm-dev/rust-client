@@ -496,8 +496,7 @@ async fn run_selected_workspace_install(
                     .as_ref()
                     .and_then(|config| config.get_bool("auto-install-peers"));
                 workspace_lockfile_coordinator.validate_frozen_preflight_for_targets(
-                    &workspace.root,
-                    &workspace.root_package,
+                    &workspace,
                     &target_manifests,
                     global_auto_install_peers,
                     options.resolution_mode_override,
@@ -1366,39 +1365,51 @@ struct FileStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
     ctime: i64,
     #[cfg(unix)]
     ctime_nsec: i64,
+    is_symlink: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RootManifestStamp {
     package_json: Option<FileStamp>,
     pnpm_workspace_yaml: Option<FileStamp>,
+    yarnrc_yml: Option<FileStamp>,
 }
 
-fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::metadata(path).ok()?;
+fn stat_file_stamp(path: &Path, follow_symlinks: bool) -> Option<FileStamp> {
+    let metadata = if follow_symlinks {
+        std::fs::metadata(path).ok()?
+    } else {
+        std::fs::symlink_metadata(path).ok()?
+    };
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
     Some(FileStamp {
         len: metadata.len(),
         modified: metadata.modified().ok(),
         #[cfg(unix)]
+        dev: metadata.dev(),
+        #[cfg(unix)]
         inode: metadata.ino(),
         #[cfg(unix)]
         ctime: metadata.ctime(),
         #[cfg(unix)]
         ctime_nsec: metadata.ctime_nsec(),
+        is_symlink: metadata.file_type().is_symlink(),
     })
 }
 
 fn capture_root_manifest_stamp(root: &Path) -> RootManifestStamp {
     RootManifestStamp {
-        package_json: stat_file_stamp(&root.join("package.json")),
-        pnpm_workspace_yaml: stat_file_stamp(&root.join("pnpm-workspace.yaml")),
+        package_json: stat_file_stamp(&root.join("package.json"), true),
+        pnpm_workspace_yaml: stat_file_stamp(&root.join("pnpm-workspace.yaml"), true),
+        yarnrc_yml: stat_file_stamp(&root.join(".yarnrc.yml"), false),
     }
 }
 
@@ -2583,6 +2594,7 @@ fn target_lockfile_is_replay_ready(
     let Ok(overrides) = prepare_override_resolution_state(OverrideResolutionInput {
         package,
         workspace_root: Some(&workspace.root_package),
+        workspace: Some(workspace),
         catalog_resolutions: &mut catalog_resolutions,
     }) else {
         return false;
@@ -2598,6 +2610,7 @@ fn target_lockfile_is_replay_ready(
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
+        overrides.pnpm_overrides.as_ref(),
         overrides.override_catalogs,
         None,
         allow_unused_patches,
@@ -4855,6 +4868,7 @@ mod tests {
             lpm_common::PackageInstanceId::derive("lodash", "4.17.21", source, "root/lodash");
         let mut importer = validation::importer_snapshot_for_current_manifest(
             package,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),

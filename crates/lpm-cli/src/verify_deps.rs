@@ -138,10 +138,11 @@ fn scope_freshness_stamp(canonical_root: &Path) -> String {
     let env_mode =
         std::env::var(crate::resolution_mode_config::RESOLUTION_MODE_ENV).unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}",
         file_mtime_size_tag(&canonical_root.join("package.json")),
         file_mtime_size_tag(&canonical_root.join(lpm_lockfile::LOCKFILE_NAME)),
         file_mtime_size_tag(&canonical_root.join("pnpm-workspace.yaml")),
+        file_mtime_size_tag(&canonical_root.join(".yarnrc.yml")),
         file_mtime_size_tag(&canonical_root.join("lpm.toml")),
         file_mtime_size_tag(&canonical_root.join(".lpm").join("workspace-sync-noop.json")),
         nm_exists,

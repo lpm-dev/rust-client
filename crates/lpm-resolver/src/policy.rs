@@ -400,6 +400,7 @@ pub struct ResolverPolicy {
     trust_policy_ignore_after_secs: Option<u64>,
     trust_policy_ignore_after_cutoff_unix: Option<i64>,
     block_exotic_subdeps: bool,
+    skip_incompatible_platform: bool,
     /// Whether [`Self::cached_metadata_window`] may grant a window.
     cached_metadata_reuse: bool,
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
@@ -423,6 +424,7 @@ impl Default for ResolverPolicy {
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
+            skip_incompatible_platform: false,
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
@@ -597,6 +599,7 @@ impl ResolverPolicy {
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
+            skip_incompatible_platform: false,
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
@@ -651,6 +654,17 @@ impl ResolverPolicy {
     pub fn with_block_exotic_subdeps(mut self, block: bool) -> Self {
         self.block_exotic_subdeps = block;
         self
+    }
+
+    #[must_use]
+    pub fn with_skip_incompatible_platform(mut self, skip: bool) -> Self {
+        self.skip_incompatible_platform = skip;
+        self
+    }
+
+    #[inline]
+    pub fn skip_incompatible_platform(&self) -> bool {
+        self.skip_incompatible_platform
     }
 
     #[must_use]
@@ -726,6 +740,7 @@ impl ResolverPolicy {
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
+            skip_incompatible_platform: false,
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
@@ -754,6 +769,7 @@ impl ResolverPolicy {
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
+            skip_incompatible_platform: false,
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
@@ -782,6 +798,7 @@ impl ResolverPolicy {
             trust_policy_ignore_after_secs: None,
             trust_policy_ignore_after_cutoff_unix: None,
             block_exotic_subdeps: true,
+            skip_incompatible_platform: false,
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,

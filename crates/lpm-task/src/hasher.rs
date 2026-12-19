@@ -270,6 +270,13 @@ fn compute_cache_key_inner(
         "pnpm-workspace.yaml",
         &mut read_buf,
     )?;
+    hash_implicit_project_file(
+        &mut hasher,
+        &project,
+        "workspace-config",
+        ".yarnrc.yml",
+        &mut read_buf,
+    )?;
     hash_implicit_project_file(&mut hasher, &project, "lockfile", "lpm.lock", &mut read_buf)?;
     for name in ECOSYSTEM_LOCKFILES {
         hash_implicit_project_file(&mut hasher, &project, "lockfile", name, &mut read_buf)?;
@@ -352,7 +359,12 @@ fn compute_workspace_contract_fingerprint_inner(
     hash_record(&mut hasher, 0, &[b"workspace-contract-v1"]);
     let workspace = open_project_directory(workspace_root)?;
     let mut read_buf = Vec::new();
-    for name in ["package.json", "lpm.json", "pnpm-workspace.yaml"] {
+    for name in [
+        "package.json",
+        "lpm.json",
+        "pnpm-workspace.yaml",
+        ".yarnrc.yml",
+    ] {
         hash_implicit_project_file(
             &mut hasher,
             &workspace,
@@ -395,6 +407,7 @@ fn capture_cache_input_validation(
         "package.json".to_string(),
         "lpm.json".to_string(),
         "pnpm-workspace.yaml".to_string(),
+        ".yarnrc.yml".to_string(),
         "lpm.lock".to_string(),
     ]);
     fixed_names.extend(ECOSYSTEM_LOCKFILES.iter().map(|name| (*name).to_string()));
@@ -412,6 +425,7 @@ fn capture_workspace_contract_validation(
         "package.json".to_string(),
         "lpm.json".to_string(),
         "pnpm-workspace.yaml".to_string(),
+        ".yarnrc.yml".to_string(),
         "lpm.lock".to_string(),
     ]);
     fixed_names.extend(ECOSYSTEM_LOCKFILES.iter().map(|name| (*name).to_string()));
@@ -1290,7 +1304,7 @@ fn hash_implicit_project_file(
     read_buf: &mut Vec<u8>,
 ) -> Result<(), LpmError> {
     let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
     let file = match project.open_with(name, &options) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

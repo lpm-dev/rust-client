@@ -266,7 +266,8 @@ pub(crate) fn select_override_target_for_edge(
         {
             return Some(OverrideTargetRejection::TrustPolicy(reason));
         }
-        if info.has_platform_metadata()
+        if !policy.skip_incompatible_platform()
+            && info.has_platform_metadata()
             && info
                 .platform_is_compatible_for(version)
                 .is_some_and(|compatible| !compatible)
@@ -314,7 +315,11 @@ pub(crate) fn select_override_target_for_edge(
                     if !info.contains_version(version) {
                         continue;
                     }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                        && (!version.is_prerelease()
+                            || target_range.has_strict()
+                            || !info.range_satisfies(target_range.inner(), version))
+                    {
                         continue;
                     }
                     if let Some(rejection) = candidate_rejection(version) {
@@ -329,7 +334,11 @@ pub(crate) fn select_override_target_for_edge(
                     if preferred_locked.is_some_and(|list| list.contains(version)) {
                         continue;
                     }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                        && (!version.is_prerelease()
+                            || target_range.has_strict()
+                            || !info.range_satisfies(target_range.inner(), version))
+                    {
                         continue;
                     }
                     if let Some(rejection) = candidate_rejection(version) {
@@ -343,7 +352,11 @@ pub(crate) fn select_override_target_for_edge(
                     if preferred_locked.is_some_and(|list| list.contains(version)) {
                         continue;
                     }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                        && (!version.is_prerelease()
+                            || target_range.has_strict()
+                            || !info.range_satisfies(target_range.inner(), version))
+                    {
                         continue;
                     }
                     if let Some(rejection) = candidate_rejection(version) {
@@ -354,6 +367,20 @@ pub(crate) fn select_override_target_for_edge(
                 }
             }
             Err(first_rejection.unwrap_or(unmatched))
+        }
+        OverrideTarget::WorkspaceVersion { version, .. } => {
+            if !info.contains_version(version) || !info.workspace_versions.contains(version) {
+                return Err(unmatched);
+            }
+            if !policy.skip_incompatible_platform()
+                && info.has_platform_metadata()
+                && info
+                    .platform_is_compatible_for(version)
+                    .is_some_and(|compatible| !compatible)
+            {
+                return Err(OverrideTargetRejection::PlatformIncompatible);
+            }
+            Ok(version.clone())
         }
         OverrideTarget::Remove => Err(unmatched),
         OverrideTarget::Alias { target, .. } => {

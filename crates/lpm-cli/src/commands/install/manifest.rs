@@ -3350,14 +3350,21 @@ fn override_target_satisfies(
     target: &lpm_resolver::OverrideTarget,
     pkg_name: &str,
     version: &lpm_resolver::NpmVersion,
+    is_workspace_source: bool,
 ) -> bool {
     match target {
         lpm_resolver::OverrideTarget::PinnedVersion { version: pin, .. } => version == pin,
+        lpm_resolver::OverrideTarget::WorkspaceVersion { version: pin, .. } => {
+            is_workspace_source && version == pin
+        }
         lpm_resolver::OverrideTarget::Range { range, .. } => range.satisfies(version),
         lpm_resolver::OverrideTarget::Remove => false,
         lpm_resolver::OverrideTarget::Alias {
             package, target, ..
-        } => pkg_name == package && override_target_satisfies(target, pkg_name, version),
+        } => {
+            pkg_name == package
+                && override_target_satisfies(target, pkg_name, version, is_workspace_source)
+        }
     }
 }
 
@@ -3578,7 +3585,16 @@ async fn validate_installed_packages_against_finalized_overrides(
                 {
                     continue;
                 }
-                if override_target_satisfies(&winning.target, &pkg.name, &installed_ver) {
+                let is_workspace_source = matches!(
+                    pkg.source_kind(),
+                    Ok(lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. })
+                );
+                if override_target_satisfies(
+                    &winning.target,
+                    &pkg.name,
+                    &installed_ver,
+                    is_workspace_source,
+                ) {
                     continue;
                 }
                 // When no published version satisfies the finalized target and the
@@ -3590,6 +3606,7 @@ async fn validate_installed_packages_against_finalized_overrides(
                     .map_or(pkg.name.as_str(), |(alias_pkg, _)| alias_pkg);
                 if installed_ver == natural_ver
                     && !winning.target.is_remove()
+                    && !winning.target.is_workspace_version()
                     && is_registry_pkg
                     && !lpm_common::package_name::is_lpm_package(query_pkg_name)
                 {
@@ -3610,9 +3627,9 @@ async fn validate_installed_packages_against_finalized_overrides(
                         metadata_cache.insert(query_pkg_name.to_string(), versions);
                     }
                     if let Some(Some(available)) = metadata_cache.get(query_pkg_name)
-                        && !available
-                            .iter()
-                            .any(|v| override_target_satisfies(&winning.target, query_pkg_name, v))
+                        && !available.iter().any(|v| {
+                            override_target_satisfies(&winning.target, query_pkg_name, v, false)
+                        })
                     {
                         continue;
                     }
@@ -3664,6 +3681,7 @@ fn finalized_importer_snapshot(
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
         workspace_root: workspace_root_for_overrides.as_deref(),
+        workspace,
         catalog_resolutions: &mut catalog_resolutions,
     })?;
     let current_patches = package
@@ -3682,6 +3700,7 @@ fn finalized_importer_snapshot(
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
+        overrides.pnpm_overrides.as_ref(),
         catalogs,
         patch_fingerprint.as_deref(),
         allow_unused_patches,

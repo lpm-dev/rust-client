@@ -762,7 +762,10 @@ impl ResolveState {
                     self.root_aliases.remove(name);
                 }
                 canonical_name = alias_pkg.to_string();
-                effective_range = alias_target.raw().to_string();
+                effective_range = match alias_target.as_workspace_version() {
+                    Some(version) => version.to_string(),
+                    None => alias_target.raw().to_string(),
+                };
             }
             let canonical = CanonicalKey::from_dep_name(&canonical_name);
             // `workspace:<rest>` must be rewritten upstream by

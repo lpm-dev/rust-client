@@ -729,7 +729,10 @@ fn extract_kept_subgraph_spec_from_rows(
 
     let old_importer = lockfile.importers.get(".")?;
     if old_importer.auto_install_peers != Some(input.auto_install_peers)
+        || !old_importer.lpm_overrides.is_empty()
         || !old_importer.overrides.is_empty()
+        || !old_importer.resolutions.is_empty()
+        || !old_importer.pnpm_overrides.is_empty()
         || old_importer.patches_fingerprint != input.current_importer_snapshot.patches_fingerprint
         || old_importer.package_extensions_fingerprint
             != input
@@ -1266,7 +1269,10 @@ fn platform_slices_prove_optional_dep_unresolvable<'a>(
         let Ok(ver) = NpmVersion::parse(ver_str) else {
             continue;
         };
-        if !parsed_range.satisfies_with_dist_tag(&ver, tagged_version.as_ref()) {
+        if !parsed_range.satisfies_with_dist_tag(&ver, tagged_version.as_ref())
+            && !((parsed_range.is_wildcard() || parsed_range.is_latest_tag())
+                && ver.is_prerelease())
+        {
             continue;
         }
         let compatible = (os.is_empty() && cpu.is_empty() && libc.is_empty())

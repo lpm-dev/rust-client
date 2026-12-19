@@ -68,6 +68,8 @@ pub struct CachedPackageInfo {
     pub versions_complete: bool,
     pub covered_ranges: HashSet<String>,
     pub workspace_versions: HashSet<NpmVersion>,
+    pub preserve_workspace_versions: bool,
+    pub(crate) has_stable_version: bool,
     pub platform_metadata_complete: bool,
     pub(crate) platform_hydrated_versions: HashSet<String>,
     pub latest_version: Option<NpmVersion>,
@@ -536,6 +538,8 @@ impl CachedPackageInfo {
             versions_complete: true,
             covered_ranges: HashSet::new(),
             workspace_versions: HashSet::new(),
+            preserve_workspace_versions: false,
+            has_stable_version: false,
             platform_metadata_complete: false,
             platform_hydrated_versions: HashSet::new(),
             latest_version: None,
@@ -845,8 +849,31 @@ impl CachedPackageInfo {
     }
 
     #[inline]
+    pub fn has_stable_version(&self) -> bool {
+        self.has_stable_version
+    }
+
+    #[inline]
     pub fn range_satisfies(&self, range: &NpmRange, version: &NpmVersion) -> bool {
-        range.satisfies_with_dist_tag_lookup(version, |tag| self.dist_tag_version(tag))
+        if range.satisfies_with_dist_tag_lookup(version, |tag| self.dist_tag_version(tag)) {
+            return true;
+        }
+        if !version.is_prerelease() {
+            return false;
+        }
+        if !self.versions_complete || self.has_stable_version {
+            return false;
+        }
+        if range.is_wildcard() {
+            return true;
+        }
+        if range.is_latest_tag() {
+            return self
+                .latest_version
+                .as_ref()
+                .is_none_or(|latest| version <= latest);
+        }
+        false
     }
 
     pub fn dist(&self, version: &str) -> Option<CachedDistInfo> {
@@ -1169,6 +1196,12 @@ impl CachedPackageInfo {
             return false;
         }
         if !self.workspace_versions.is_empty() {
+            if self.preserve_workspace_versions
+                && let Some(exact) = range.exact_version_ref()
+                && self.workspace_versions.contains(exact)
+            {
+                return false;
+            }
             return true;
         }
         if let Some(exact) = range.exact_version_ref() {
@@ -1345,6 +1378,8 @@ impl CachedPackageInfo {
             versions_complete: self.versions_complete,
             covered_ranges: self.covered_ranges.clone(),
             workspace_versions: self.workspace_versions.clone(),
+            preserve_workspace_versions: self.preserve_workspace_versions,
+            has_stable_version: self.has_stable_version,
             platform_metadata_complete: self.platform_metadata_complete,
             platform_hydrated_versions: self.platform_hydrated_versions.clone(),
             latest_version: self.latest_version.clone(),
@@ -1443,6 +1478,7 @@ impl CachedPackageInfo {
             deps: Vec<PreInternedDep<'a>>,
             peers: Vec<PreInternedPeer<'a>>,
             meta: Vec<(&'a str, bool)>,
+            keep_existing_on_conflict: bool,
         }
 
         let pre_rules: Vec<PreInternedRule<'_>> = rules
@@ -1507,6 +1543,7 @@ impl CachedPackageInfo {
                     deps,
                     peers,
                     meta,
+                    keep_existing_on_conflict: rule.keep_existing_on_conflict,
                 }
             })
             .collect();
@@ -1596,6 +1633,16 @@ impl CachedPackageInfo {
                                     ext_dep.optional,
                                 ),
                             ));
+                        } else if rule.keep_existing_on_conflict {
+                            tracing::debug!(
+                                selector = rule.selector,
+                                package = %package,
+                                version = %version,
+                                dep = ext_dep.name,
+                                existing = existing_range,
+                                extension = ext_dep.range,
+                                "skipping pnpm packageExtensions entry for already-declared dependency",
+                            );
                         } else {
                             conflict = Some(format!(
                                 "packageExtensions rule `{}` cannot change existing dependency `{}` of `{package}@{version}` from `{}` to `{}`; use `lpm.overrides` to replace an existing dependency range",
@@ -1625,6 +1672,14 @@ impl CachedPackageInfo {
                                 "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a peerDependency and a dependency",
                                 rule.selector, ext_dep.name,
                             ));
+                        } else if rule.keep_existing_on_conflict {
+                            tracing::debug!(
+                                selector = rule.selector,
+                                package = %package,
+                                version = %version,
+                                dep = ext_dep.name,
+                                "skipping pnpm packageExtensions dependency for already-declared peerDependency",
+                            );
                         } else {
                             conflict = Some(format!(
                                 "packageExtensions rule `{}` cannot replace existing peerDependency `{}` (`{}`) of `{package}@{version}` with a dependency (`{}`); use `lpm.overrides` instead",
@@ -1667,6 +1722,14 @@ impl CachedPackageInfo {
                                 "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a dependency and a peerDependency",
                                 rule.selector, ext_peer.name,
                             ));
+                        } else if rule.keep_existing_on_conflict {
+                            tracing::debug!(
+                                selector = rule.selector,
+                                package = %package,
+                                version = %version,
+                                peer = ext_peer.name,
+                                "skipping pnpm packageExtensions peerDependency for already-declared dependency",
+                            );
                         } else {
                             conflict = Some(format!(
                                 "packageExtensions rule `{}` cannot add peerDependency `{}` (`{}`) to `{package}@{version}` because it already declares dependency `{}` (`{}`); use `lpm.overrides` instead",
@@ -1699,6 +1762,16 @@ impl CachedPackageInfo {
                                 format_extension_dep_spec(existing_range, existing_alias, false),
                                 format_extension_dep_spec(ext_peer.range, ext_peer.alias, false),
                             ));
+                        } else if rule.keep_existing_on_conflict {
+                            tracing::debug!(
+                                selector = rule.selector,
+                                package = %package,
+                                version = %version,
+                                peer = ext_peer.name,
+                                existing = existing_range,
+                                extension = ext_peer.range,
+                                "skipping pnpm packageExtensions entry for already-declared peerDependency",
+                            );
                         } else {
                             conflict = Some(format!(
                                 "packageExtensions rule `{}` cannot change existing peerDependency `{}` of `{package}@{version}` from `{}` to `{}`; use `lpm.overrides` or `lpm.peerDependencyRules.allowedVersions` instead",
@@ -2441,6 +2514,7 @@ impl ManifestCacheBuilder {
         let platform = Arc::new(build_platform_overlay(platform_inputs));
         let trust: Arc<[TrustRecord]> = Arc::from(trust);
         let trust_timeline = build_trust_timeline(&versions_arc, &release.records, &trust);
+        let has_stable_version = versions_arc.iter().any(|v| !v.is_prerelease());
         CachedPackageInfo {
             modified: self.modified,
             modified_unix,
@@ -2451,6 +2525,8 @@ impl ManifestCacheBuilder {
             versions_complete: self.versions_complete,
             covered_ranges: self.covered_ranges,
             workspace_versions: self.workspace_versions,
+            preserve_workspace_versions: false,
+            has_stable_version,
             platform_metadata_complete: self.platform_metadata_complete,
             platform_hydrated_versions: HashSet::new(),
             latest_version_hint: None,

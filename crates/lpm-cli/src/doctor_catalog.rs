@@ -2012,18 +2012,6 @@ pub static UNSUPPORTED_OVERRIDE_VALUES: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
-pub static PNPM_OVERRIDES_DRIFT: CheckEntry = CheckEntry {
-    code: lpm_workspace::PNPM_OVERRIDES_DRIFT_META.code,
-    name: lpm_workspace::PNPM_OVERRIDES_DRIFT_META.name,
-    category: Category::ManifestCompat,
-    tier: Tier::Extended,
-    description: lpm_workspace::PNPM_OVERRIDES_DRIFT_META.description,
-    when_fires: lpm_workspace::PNPM_OVERRIDES_DRIFT_META.when_fires,
-    remediation: lpm_workspace::PNPM_OVERRIDES_DRIFT_META.remediation,
-    possible_severities: &[Severity::Warn],
-    auto_fix: None,
-};
-
 pub static PNPM_PATCHES_DRIFT: CheckEntry = CheckEntry {
     code: lpm_workspace::PNPM_PATCHES_DRIFT_META.code,
     name: lpm_workspace::PNPM_PATCHES_DRIFT_META.name,
@@ -2056,18 +2044,6 @@ pub static PNPM_AUDIT_CONFIG_DRIFT: CheckEntry = CheckEntry {
     description: lpm_workspace::PNPM_AUDIT_CONFIG_DRIFT_META.description,
     when_fires: lpm_workspace::PNPM_AUDIT_CONFIG_DRIFT_META.when_fires,
     remediation: lpm_workspace::PNPM_AUDIT_CONFIG_DRIFT_META.remediation,
-    possible_severities: &[Severity::Warn],
-    auto_fix: None,
-};
-
-pub static PNPM_PACKAGE_EXTENSIONS_DRIFT: CheckEntry = CheckEntry {
-    code: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.code,
-    name: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.name,
-    category: Category::ManifestCompat,
-    tier: Tier::Extended,
-    description: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.description,
-    when_fires: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.when_fires,
-    remediation: lpm_workspace::PNPM_PACKAGE_EXTENSIONS_DRIFT_META.remediation,
     possible_severities: &[Severity::Warn],
     auto_fix: None,
 };
@@ -2221,11 +2197,9 @@ pub static CRON_REGISTRY_CORRUPT: CheckEntry = CheckEntry {
 /// adapter in `commands::doctor` to look up the typed entry by code.
 pub static MANIFEST_COMPAT_ENTRIES: &[&CheckEntry] = &[
     &UNSUPPORTED_OVERRIDE_VALUES,
-    &PNPM_OVERRIDES_DRIFT,
     &PNPM_PATCHES_DRIFT,
     &PNPM_PEER_RULES_DRIFT,
     &PNPM_AUDIT_CONFIG_DRIFT,
-    &PNPM_PACKAGE_EXTENSIONS_DRIFT,
     &ENGINES_NPM_IGNORED,
     &ENGINES_PNPM_IGNORED,
     &ENGINES_YARN_IGNORED,

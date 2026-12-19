@@ -159,17 +159,19 @@ impl OverridesState {
         let mut lpm = HashMap::new();
         let mut npm = HashMap::new();
         let mut yarn = HashMap::new();
+        let mut pnpm = HashMap::new();
 
         for entry in &self.parsed {
             let target_dst = match entry.source {
                 OverrideSource::LpmOverrides => &mut lpm,
                 OverrideSource::Overrides => &mut npm,
                 OverrideSource::Resolutions => &mut yarn,
+                OverrideSource::PnpmOverrides => &mut pnpm,
             };
             target_dst.insert(entry.raw_key.clone(), entry.target.clone());
         }
 
-        OverrideSet::parse(&lpm, &npm, &yarn).ok()
+        OverrideSet::parse_with_pnpm_overrides(&lpm, &npm, &yarn, &pnpm).ok()
     }
 }
 

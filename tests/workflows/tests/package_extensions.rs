@@ -921,21 +921,20 @@ fn package_extensions_json_contracts_for_migrate_and_doctor_drift() {
     assert_eq!(dry_json["pnpm_package_extensions_to_translate"], 1);
     insta::assert_json_snapshot!("migrate_dry_run_package_extensions", dry_json);
 
-    // 2. `lpm doctor --all --json` emits `pnpm_package_extensions_drift`.
+    // 2. `pnpm.packageExtensions` is honored directly without a doctor drift warning.
     let doctor = lpm(&project)
         .args(["doctor", "--all", "--json"])
         .output()
         .expect("doctor json");
     let doctor_json: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    let drift_check = doctor_json["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|check| check["code"] == "pnpm_package_extensions_drift")
-        .cloned()
-        .expect("doctor --all --json must report pnpm_package_extensions_drift");
-    assert_eq!(drift_check["severity"], "warn");
-    insta::assert_json_snapshot!("doctor_pnpm_package_extensions_drift", drift_check);
+    assert!(
+        !doctor_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["code"] == "pnpm_package_extensions_drift"),
+        "pnpm.packageExtensions is honored directly and must not emit drift:\n{doctor_json:#}"
+    );
 
     // 3. `lpm migrate --json` structured error envelope on conflict.
     project.write_file(
@@ -984,6 +983,55 @@ fn package_extensions_json_contracts_for_migrate_and_doctor_drift() {
             .as_str()
             .is_some_and(|msg| msg.contains("pnpm.packageExtensions")),
         "stdout JSON error envelope must explain the packageExtensions conflict: {err_stdout_json:#}"
+    );
+}
+
+#[tokio::test]
+async fn install_honors_pnpm_package_extensions_directly_without_drift_warning() {
+    let mock = MockRegistry::start().await;
+    for name in ["consumer-pkg", "helper-pkg"] {
+        mock.with_manifest_package(serde_json::json!({ "name": name, "version": "1.0.0" }), &[])
+            .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "direct-pnpm-ext",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            },
+            "pnpm": {
+                "packageExtensions": {
+                    "consumer-pkg": {
+                        "dependencies": {
+                            "helper-pkg": "^1.0.0"
+                        }
+                    }
+                }
+            }
+        }"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("direct pnpm.packageExtensions install");
+    assert!(
+        out.status.success(),
+        "install failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("pnpm.packageExtensions"),
+        "direct pnpm.packageExtensions must not emit drift warning:\n{stderr}"
+    );
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        lockfile.contains("name = \"helper-pkg\""),
+        "helper-pkg injected by pnpm.packageExtensions must be locked:\n{lockfile}"
     );
 }
 
@@ -1043,7 +1091,9 @@ async fn install_re_resolves_when_lockfile_lacks_package_extensions_fingerprint(
 
     let hash_path = project.path().join(".lpm/install-hash");
     if let Ok(hash_text) = std::fs::read_to_string(&hash_path) {
-        let downgraded = hash_text.replace("f:v4:", "f:v3:");
+        let downgraded = hash_text
+            .replace("f:v5:", "f:v3:")
+            .replace("f:v4:", "f:v3:");
         std::fs::write(&hash_path, downgraded).unwrap();
     }
 
@@ -1061,5 +1111,91 @@ async fn install_re_resolves_when_lockfile_lacks_package_extensions_fingerprint(
     assert!(
         restored_lock.contains("package-extensions-fingerprint ="),
         "re-install must re-resolve and restore package-extensions-fingerprint:\n{restored_lock}"
+    );
+}
+
+#[tokio::test]
+async fn pnpm_package_extensions_keeps_existing_manifest_dependency_and_adds_missing_ones() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "existing-dep",
+            "version": "1.0.0"
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "existing-dep",
+            "version": "2.0.0"
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "helper-pkg",
+            "version": "1.0.0"
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "consumer-pkg",
+            "version": "1.0.0",
+            "dependencies": {
+                "existing-dep": "1.0.0"
+            }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "pnpm-ext-keep-existing",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        concat!(
+            "packageExtensions:\n",
+            "  consumer-pkg:\n",
+            "    dependencies:\n",
+            "      existing-dep: '2.0.0'\n",
+            "      helper-pkg: '^1.0.0'\n",
+        ),
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("install with pnpm-workspace.yaml packageExtensions");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "pnpm-workspace.yaml packageExtensions must keep existing manifest dependency instead of failing:\n{stderr}"
+    );
+    let lock = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lock.contains("existing-dep@1.0.0")
+            || lock.contains("name = \"existing-dep\"\nversion = \"1.0.0\""),
+        "manifest's existing-dep@1.0.0 must be preserved:\n{lock}"
+    );
+    assert!(
+        !lock.contains("existing-dep@2.0.0")
+            && !lock.contains("name = \"existing-dep\"\nversion = \"2.0.0\""),
+        "pnpm packageExtensions must not overwrite existing manifest dependency to 2.0.0:\n{lock}"
+    );
+    assert!(
+        lock.contains("helper-pkg"),
+        "missing helper-pkg declared in pnpm packageExtensions must still be added:\n{lock}"
     );
 }

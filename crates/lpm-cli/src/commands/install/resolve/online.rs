@@ -899,7 +899,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
 
                             let shared_cache: lpm_resolver::SharedCache = reused_delta_cache
                                 .unwrap_or_else(|| Arc::new(dashmap::DashMap::new()));
-                            seed_workspace_resolver_cache(&shared_cache, all_workspace_members);
+                            seed_workspace_resolver_cache(
+                                &shared_cache,
+                                all_workspace_members,
+                                &override_set,
+                            );
                             let (spec_tx, spawned_speculation) = if speculation_enabled {
                                 let (spec_tx, spec_rx) = tokio::sync::mpsc::channel::<(
                                     String,
@@ -1209,7 +1213,11 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                 .collect();
                             use lpm_resolver::{BfsWalker, NotifyMap, SharedCache, WalkerDone};
                             let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
-                            seed_workspace_resolver_cache(&shared_cache, all_workspace_members);
+                            seed_workspace_resolver_cache(
+                                &shared_cache,
+                                all_workspace_members,
+                                &override_set,
+                            );
                             let notify_map: NotifyMap = Arc::new(dashmap::DashMap::new());
                             let walker_done: WalkerDone =
                                 Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1588,8 +1596,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     if strict_integrity {
         enforce_registry_integrity_policy(&packages, true, json_output)?;
     }
-    platform_skipped +=
-        filter_platform_packages_for_install(&mut packages, &ambient_peer_installs_for_lockfile)?;
+    platform_skipped += filter_platform_packages_for_install_with_force(
+        &mut packages,
+        &ambient_peer_installs_for_lockfile,
+        resolver_policy.skip_incompatible_platform(),
+        json_output,
+    )?;
     let engine_check_timing =
         dependency_engine_check_timing(&packages, &dependency_engine_policy, requested_v2_mode);
     if engine_check_timing == EngineCheckTiming::AfterNodeProbe

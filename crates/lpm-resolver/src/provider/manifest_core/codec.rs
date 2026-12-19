@@ -392,6 +392,7 @@ impl CachedPackageInfo {
 
         let modified_unix = modified.as_deref().and_then(parse_npm_time_unix);
         let versions_arc: Arc<[NpmVersion]> = Arc::from(versions);
+        let has_stable_version = versions_arc.iter().any(|v| !v.is_prerelease());
         let trust_timeline = build_trust_timeline(&versions_arc, &release_records, &trust);
         Some(Self {
             modified,
@@ -402,6 +403,8 @@ impl CachedPackageInfo {
             versions_complete: flags & VERSIONS_COMPLETE != 0,
             covered_ranges,
             workspace_versions,
+            preserve_workspace_versions: false,
+            has_stable_version,
             platform_metadata_complete: flags & PLATFORM_METADATA_COMPLETE != 0,
             platform_hydrated_versions,
             latest_version,

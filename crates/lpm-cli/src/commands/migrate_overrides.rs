@@ -126,21 +126,13 @@ impl PnpmOverridesPlan {
 
 #[cfg(test)]
 pub fn build_plan(pkg: &PackageJson) -> Result<PnpmOverridesPlan, LpmError> {
-    build_plan_with_root(pkg, None)
+    build_plan_with_root(pkg, None, None)
 }
 
-/// Build the override-translation plan from a parsed `PackageJson`.
-///
-/// Pure function: reads only the in-memory struct, never the
-/// filesystem. Returns an `LpmError` only when the top-level
-/// `pnpm.overrides` field has a fundamentally wrong shape (e.g. it's
-/// an array or string instead of an object). Per-entry shape problems
-/// are non-fatal at the plan-construction layer — they're surfaced as
-/// blocking errors via the plan's `unsupported_shapes` / `parse_errors`
-/// fields so the caller can render all problems together.
 pub fn build_plan_with_root(
     pkg: &PackageJson,
     workspace_root: Option<&PackageJson>,
+    workspace: Option<&lpm_workspace::Workspace>,
 ) -> Result<PnpmOverridesPlan, LpmError> {
     let pnpm = match pkg.pnpm.as_ref() {
         Some(p) => p,
@@ -189,6 +181,7 @@ pub fn build_plan_with_root(
             &single,
             root_manifest,
             catalogs,
+            workspace,
         ) {
             Ok(expanded) => expanded,
             Err(e) => {
@@ -239,6 +232,7 @@ pub fn build_plan_with_root(
             &lpm_overrides,
             root_manifest,
             catalogs,
+            workspace,
         ) {
             Ok(expanded_existing) => {
                 for (k, v) in expanded_existing.as_ref() {

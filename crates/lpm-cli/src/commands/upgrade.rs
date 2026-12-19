@@ -249,6 +249,10 @@ pub async fn run(
         &package_json.resolutions,
         workspace_root_pkg.map(|root| &root.resolutions),
     );
+    let pkg_pnpm_overrides = package_json.pnpm_overrides_map();
+    let root_pnpm_overrides =
+        workspace_root_pkg.map(lpm_workspace::PackageJson::pnpm_overrides_map);
+    let raw_pnpm_overrides = merge_override_source(pkg_pnpm_overrides, root_pnpm_overrides);
     let mut root_ref_overrides: HashMap<(lpm_resolver::OverrideSource, String), String> =
         HashMap::new();
     if is_root_manifest {
@@ -259,6 +263,10 @@ pub async fn run(
             ),
             (lpm_resolver::OverrideSource::Overrides, &raw_npm_overrides),
             (lpm_resolver::OverrideSource::Resolutions, &raw_resolutions),
+            (
+                lpm_resolver::OverrideSource::PnpmOverrides,
+                &raw_pnpm_overrides,
+            ),
         ] {
             for (raw_key, raw_target) in map {
                 if let Some(ref_name) = raw_target.trim().strip_prefix('$')
@@ -274,28 +282,49 @@ pub async fn run(
         &raw_lpm_overrides,
         root_manifest,
         override_catalogs,
+        discovered_workspace.as_deref(),
     )?;
     let expanded_overrides = crate::commands::install::expand_override_map_references(
         &raw_npm_overrides,
         root_manifest,
         override_catalogs,
+        discovered_workspace.as_deref(),
     )?;
-    let expanded_resolutions = crate::commands::install::expand_override_map_references(
+    let expanded_resolutions = crate::commands::install::expand_resolution_map_references(
         &raw_resolutions,
         root_manifest,
         override_catalogs,
+        discovered_workspace.as_deref(),
     )?;
-    let filtered_resolutions = crate::commands::install::filter_unsupported_yarn_resolutions(
-        expanded_resolutions.as_ref(),
-        !json_output,
-    );
+    let expanded_pnpm_overrides = crate::commands::install::expand_override_map_references(
+        &raw_pnpm_overrides,
+        root_manifest,
+        override_catalogs,
+        discovered_workspace.as_deref(),
+    )?;
+    let filtered_resolutions =
+        crate::commands::install::filter_unsupported_yarn_resolutions_for_context(
+            expanded_resolutions.as_ref(),
+            !json_output,
+            discovered_workspace.is_some(),
+        );
     let effective_resolutions = filtered_resolutions
         .as_ref()
         .unwrap_or(expanded_resolutions.as_ref());
-    let overrides = lpm_resolver::OverrideSet::parse(
+    let filtered_pnpm_overrides =
+        crate::commands::install::filter_unsupported_pnpm_overrides_for_context(
+            expanded_pnpm_overrides.as_ref(),
+            !json_output,
+            discovered_workspace.is_some(),
+        );
+    let effective_pnpm_overrides = filtered_pnpm_overrides
+        .as_ref()
+        .unwrap_or(expanded_pnpm_overrides.as_ref());
+    let overrides = lpm_resolver::OverrideSet::parse_with_pnpm_overrides(
         expanded_lpm_overrides.as_ref(),
         expanded_overrides.as_ref(),
         effective_resolutions,
+        effective_pnpm_overrides,
     )
     .map_err(|error| {
         LpmError::PackageJson(format!("failed to parse package overrides: {error}"))

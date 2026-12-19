@@ -32,8 +32,7 @@ pub use compat::{
     ENGINES_BUN_IGNORED_META, ENGINES_NPM_IGNORED_META, ENGINES_PNPM_IGNORED_META,
     ENGINES_YARN_IGNORED_META, MANIFEST_COMPAT_CATALOG, ManifestCompatCatalogEntry,
     ManifestCompatIssue, ManifestCompatSeverity, PNPM_AUDIT_CONFIG_DRIFT_META,
-    PNPM_OVERRIDES_DRIFT_META, PNPM_PACKAGE_EXTENSIONS_DRIFT_META, PNPM_PATCHES_DRIFT_META,
-    PNPM_PEER_RULES_DRIFT_META, UNSUPPORTED_OVERRIDE_VALUES_META,
+    PNPM_PATCHES_DRIFT_META, PNPM_PEER_RULES_DRIFT_META, UNSUPPORTED_OVERRIDE_VALUES_META,
 };
 pub use discovery::{
     DirectoryIdentity, LpmHomeAtProjectState, OpenWorkspaceRoot, PnpmWorkspacePatchSettings,
@@ -51,6 +50,7 @@ pub use discovery::{
     read_pnpm_workspace_resolution_mode, read_pnpm_workspace_verify_deps_before_run,
     read_publish_projection_from_open_root, read_workspace_root_package, workspace_declares_member,
     workspace_discovery_watch_dirs, workspace_manifest_paths_from_open_root,
+    yarnrc_defines_catalogs,
 };
 pub use error::WorkspaceError;
 pub use package_extensions::{

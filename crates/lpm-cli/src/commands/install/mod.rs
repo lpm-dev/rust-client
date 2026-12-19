@@ -102,7 +102,11 @@ use gitignore::*;
 use lifecycle::*;
 use linking::*;
 use lockfile::*;
-pub(crate) use lockfile::{expand_override_map_references, filter_unsupported_yarn_resolutions};
+pub(crate) use lockfile::{
+    expand_override_map_references, expand_resolution_map_references,
+    filter_unsupported_pnpm_overrides_for_context, filter_unsupported_yarn_resolutions,
+    filter_unsupported_yarn_resolutions_for_context,
+};
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
 pub(crate) use manifest::finalize_packages_in_manifest;
@@ -504,6 +508,7 @@ pub(crate) fn importer_matches_manifest_preflight(
     importer: &str,
     package: &lpm_workspace::PackageJson,
     workspace_root: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
     locked: &lpm_lockfile::ImporterSnapshot,
     global_auto_install_peers: Option<bool>,
     resolution_mode: lpm_resolver::ResolutionMode,
@@ -512,6 +517,7 @@ pub(crate) fn importer_matches_manifest_preflight(
         importer,
         package,
         workspace_root,
+        workspace,
         locked,
         global_auto_install_peers,
         resolution_mode,
@@ -2375,6 +2381,9 @@ async fn run_with_options_under_store_lock(
             .is_some_and(|lpm| lpm.overrides.values().any(|v| v.trim().starts_with('$')))
             || p.overrides.values().any(|v| v.trim().starts_with('$'))
             || p.resolutions.values().any(|v| v.trim().starts_with('$'))
+            || p.pnpm_overrides_map()
+                .values()
+                .any(|v| v.trim().starts_with('$'))
     };
     let workspace_root_for_overrides: Option<std::borrow::Cow<'_, lpm_workspace::PackageJson>> =
         workspace.as_deref().map(|ws| {
@@ -2395,6 +2404,7 @@ async fn run_with_options_under_store_lock(
         lpm_overrides,
         overrides,
         resolutions,
+        pnpm_overrides,
         override_catalogs,
         mut override_catalog_resolutions,
         mut dependency_catalog_resolution_count,
@@ -2403,6 +2413,7 @@ async fn run_with_options_under_store_lock(
     } = prepare_override_resolution_state(OverrideResolutionInput {
         package: &pkg,
         workspace_root: workspace_root_for_overrides.as_deref(),
+        workspace: workspace.as_deref(),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
 
@@ -2453,6 +2464,7 @@ async fn run_with_options_under_store_lock(
         lpm_overrides: &lpm_overrides,
         overrides: overrides.as_ref(),
         resolutions: resolutions.as_ref(),
+        pnpm_overrides: pnpm_overrides.as_ref(),
         catalogs: override_catalogs,
         package_extensions_fingerprint: package_extensions.fingerprint(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
@@ -2707,6 +2719,7 @@ async fn run_with_options_under_store_lock(
     .with_trust_policy_excludes(trust_policy_exclude)
     .with_trust_policy_ignore_after_secs(trust_policy_ignore_after_secs, release_age_reference_unix)
     .with_block_exotic_subdeps(block_exotic_subdeps)
+    .with_skip_incompatible_platform(force && !frozen_lockfile_active)
     .with_package_extensions(Arc::clone(&package_extensions))
     .with_resolution_mode(resolution_mode)
     .with_before_cutoff_nanos(before_cutoff_nanos);
@@ -2967,6 +2980,7 @@ async fn run_with_options_under_store_lock(
         && package_extensions.is_empty()
         && !override_set.has_removals()
         && !override_set.has_parent_ranges()
+        && !override_set.has_workspace_targets()
         && !workspace_resolution::active()
         && !root_versions::active(project_dir)
         && experimental_resolver::should_run(
