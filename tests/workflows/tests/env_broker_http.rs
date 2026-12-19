@@ -60,11 +60,9 @@ fn spawn_ws_upgrade_drain(req: hyper::Request<hyper::body::Incoming>, handles: &
         let mut upgraded = TokioIo::new(upgraded);
         // Hold the upgraded TLS stream open until the client tears it down so
         // the mock upstream never closes the socket before Node reads 101.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::io::copy(&mut upgraded, &mut tokio::io::sink()),
-        )
-        .await;
+        // Client teardown via `sock.destroy()` can surface as UnexpectedEof/Reset,
+        // which is expected once the upgrade succeeds.
+        let _ = tokio::io::copy(&mut upgraded, &mut tokio::io::sink()).await;
         Ok(())
     });
     handles.lock().unwrap().push(handle);
@@ -84,7 +82,7 @@ async fn assert_ws_upgrades_completed(handles: &UpgradeHandles, expected_count: 
     for handle in drained {
         let upgrade_result = tokio::time::timeout(Duration::from_secs(5), handle)
             .await
-            .expect("WebSocket upgrade drain task timed out")
+            .expect("WebSocket upgrade drain task timed out before peer closed stream")
             .expect("WebSocket upgrade drain task panicked");
         upgrade_result.expect("mock upstream HTTP/1.1 WebSocket upgrade must complete cleanly");
     }
