@@ -640,6 +640,7 @@ fn apply_pnpm_public_hoist_patterns(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn link_v2_packages_with_patched_entries_sealed(
     project_dir: &Path,
     mut v2_targets: Vec<lpm_linker::v2::V2Target>,

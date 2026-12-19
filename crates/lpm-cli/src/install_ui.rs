@@ -703,6 +703,25 @@ pub fn safe_url_origin(raw: &str) -> String {
         .unwrap_or_else(|| "remote-url".to_owned())
 }
 
+/// Format a URL for terminal diagnostics keeping `scheme://host[:port]/path`
+/// while stripping userinfo, query parameters, fragments, and control chars.
+pub fn safe_url_for_display(raw: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return "remote-url".to_owned();
+    };
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return "remote-url".to_owned();
+    }
+    let path = parsed.path();
+    let full = if path.is_empty() || path == "/" {
+        origin
+    } else {
+        format!("{origin}{path}")
+    };
+    mask_then_sanitize_inline(&full).into_owned()
+}
+
 pub fn safe_package_source_identity(raw: &str) -> String {
     lpm_lockfile::safe_source_identity(raw)
 }
@@ -1493,6 +1512,25 @@ mod tests {
             ),
             "https://example.test"
         );
+    }
+
+    #[test]
+    fn safe_url_for_display_keeps_path_and_strips_userinfo_query_fragment_and_controls() {
+        assert_eq!(
+            super::safe_url_for_display(
+                "https://user:secret@example.test/pkg/-/pkg-1.0.0.tgz?token=abc#frag"
+            ),
+            "https://example.test/pkg/-/pkg-1.0.0.tgz"
+        );
+        assert_eq!(
+            super::safe_url_for_display("https://example.test/"),
+            "https://example.test"
+        );
+        assert_eq!(
+            super::safe_url_for_display("file:///etc/passwd"),
+            "remote-url"
+        );
+        assert_eq!(super::safe_url_for_display("not a url"), "remote-url");
     }
 
     #[test]

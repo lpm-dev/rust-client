@@ -342,11 +342,16 @@ pub(super) fn create_self_ref(project_dir: &Path, self_name: &str) -> Result<boo
         return Ok(false);
     }
     ensure_link_parent_dir(&nm, &link_path, "self-reference")?;
-    create_dir_symlink_or_junction(project_dir, &link_path).map_err(|e| {
+    let relative_target = if self_name.contains('/') {
+        Path::new("../..")
+    } else {
+        Path::new("..")
+    };
+    create_dir_symlink_or_junction(relative_target, &link_path).map_err(|e| {
         LpmError::Store(format!(
             "virtual-store linker: failed to create self-ref symlink {} → {}: {e}",
             link_path.display(),
-            project_dir.display()
+            relative_target.display()
         ))
     })?;
     Ok(true)

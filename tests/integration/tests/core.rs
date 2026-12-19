@@ -600,6 +600,7 @@ fn security_policy_release_age_check() {
     let policy = lpm_security::SecurityPolicy {
         trusted_dependencies: lpm_security::TrustedDependencies::default(),
         minimum_release_age_secs: 86400, // 24 hours
+        denied_build_packages: Default::default(),
     };
 
     // Old timestamp (well in the past, guaranteed older than 24h)
@@ -819,6 +820,7 @@ fn release_age_blocks_recently_published() {
     let policy = lpm_security::SecurityPolicy {
         trusted_dependencies: lpm_security::TrustedDependencies::default(),
         minimum_release_age_secs: 86400,
+        denied_build_packages: Default::default(),
     };
 
     // Test 1: A timestamp from "right now" must block (within 24h window).
@@ -897,6 +899,7 @@ fn release_age_allows_old_packages() {
     let policy = lpm_security::SecurityPolicy {
         trusted_dependencies: lpm_security::TrustedDependencies::default(),
         minimum_release_age_secs: 86400,
+        denied_build_packages: Default::default(),
     };
     // A timestamp from 2020 is well past any release age window.
     assert!(

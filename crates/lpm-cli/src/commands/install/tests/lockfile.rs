@@ -862,7 +862,7 @@ fn catalog_snapshot_skips_override_catalog_entry_when_package_not_installed() {
     }];
     let selected = super::catalog_resolutions_for_lockfile(
         &[],
-        &[override_resolution.clone()],
+        std::slice::from_ref(&override_resolution),
         &applied_overrides,
         &[],
         &HashMap::new(),

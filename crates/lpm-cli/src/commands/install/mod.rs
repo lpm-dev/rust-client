@@ -1618,7 +1618,8 @@ async fn run_install_pipeline(
             Ok(policy) => policy,
             Err(err @ LpmError::EngineMismatch(_))
                 if matches!(&err, LpmError::EngineMismatch(ctx) if ctx.engine == "node")
-                    && !offline =>
+                    && !offline
+                    && crate::commands::run::has_explicit_runtime_selector(policy_project_dir) =>
             {
                 match crate::commands::run::prepare_runtime(policy_project_dir, json_output).await {
                     Ok(lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins))
@@ -2278,6 +2279,11 @@ async fn run_with_options_under_store_lock(
             declared
                 .entry(name.clone())
                 .or_insert_with(|| range.clone());
+        }
+        if let Some(self_name) = pkg.name.as_ref() {
+            declared
+                .entry(self_name.clone())
+                .or_insert_with(|| pkg.version.clone().unwrap_or_else(|| "*".to_string()));
         }
         declared
     };
@@ -3867,8 +3873,21 @@ async fn run_with_options_under_store_lock(
 
         if !phantom_result.phantom_imports.is_empty() {
             eprintln!();
+            let member_label = if policy_project_dir != project_dir {
+                let rel_member = project_dir
+                    .strip_prefix(policy_project_dir)
+                    .unwrap_or(project_dir)
+                    .display()
+                    .to_string();
+                match pkg.name.as_deref() {
+                    Some(name) => format!(" in {name} ({rel_member})"),
+                    None => format!(" in {rel_member}"),
+                }
+            } else {
+                String::new()
+            };
             install_ui::warn_untrusted(&format!(
-                "{} phantom dependency import(s) detected:",
+                "{} phantom dependency import(s) detected{member_label}:",
                 phantom_result.phantom_imports.len()
             ));
             for phantom in phantom_result.phantom_imports.iter().take(5) {

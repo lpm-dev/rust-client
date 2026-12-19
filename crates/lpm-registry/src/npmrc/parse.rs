@@ -355,8 +355,7 @@ fn is_unscoped_legacy_auth_key(key: &str) -> bool {
     )
 }
 
-fn is_known_npm_config_key(key: &str) -> bool {
-    const KNOWN: &[&str] = &[
+const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
         "_auth",
         "access",
         "all",
@@ -373,6 +372,7 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "audit",
         "audit-level",
         "auth-type",
+        "auto-install-peers",
         "before",
         "bin-links",
         "browser",
@@ -384,11 +384,14 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "cafile",
         "call",
         "cert",
+        "child-concurrency",
         "cidr",
         "color",
         "commit-hooks",
         "cpu",
         "dangerously-allow-all-scripts",
+        "dedupe-injected-deps",
+        "dedupe-peer-dependents",
         "depth",
         "description",
         "dev",
@@ -403,6 +406,8 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "dry-run",
         "edit-dir",
         "editor",
+        "enable-global-virtual-store",
+        "enable-pre-post-scripts",
         "engine-strict",
         "expect-result-count",
         "expect-results",
@@ -416,20 +421,27 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "force",
         "foreground-scripts",
         "format-package-lock",
+        "frozen-lockfile",
         "fund",
         "git",
+        "git-checks",
         "git-tag-version",
         "global",
         "global-ignore-file",
         "global-style",
         "globalconfig",
         "heading",
+        "hoist",
+        "hoist-pattern",
+        "hoist-workspace-packages",
         "https-proxy",
         "if-present",
         "ignore-existing",
         "ignore-extension",
         "ignore-patch-failures",
         "ignore-scripts",
+        "ignore-workspace-cycles",
+        "ignore-workspace-root-check",
         "include",
         "include-attestations",
         "include-staged",
@@ -457,6 +469,7 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "legacy-peer-deps",
         "libc",
         "link",
+        "link-workspace-packages",
         "local-address",
         "location",
         "lockfile-version",
@@ -464,12 +477,15 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "logs-dir",
         "logs-max",
         "long",
+        "manage-package-manager-versions",
         "maxsockets",
         "message",
         "min-release-age",
         "min-release-age-exclude",
         "name",
+        "network-concurrency",
         "node-gyp",
+        "node-linker",
         "node-options",
         "noproxy",
         "offline",
@@ -483,6 +499,7 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "otp",
         "pack-destination",
         "package",
+        "package-import-method",
         "package-lock",
         "package-lock-only",
         "packages",
@@ -492,8 +509,10 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "password",
         "patches-dir",
         "prefer-dedupe",
+        "prefer-frozen-lockfile",
         "prefer-offline",
         "prefer-online",
+        "prefer-workspace-packages",
         "prefix",
         "preid",
         "production",
@@ -501,10 +520,15 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "provenance",
         "provenance-file",
         "proxy",
+        "public-hoist-pattern",
+        "publish-branch",
         "read-only",
         "rebuild-bundle",
+        "recursive-install",
         "registry",
         "replace-registry-host",
+        "resolution-mode",
+        "resolve-peers-from-workspace-root",
         "save",
         "save-bundle",
         "save-dev",
@@ -513,6 +537,7 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "save-peer",
         "save-prefix",
         "save-prod",
+        "save-workspace-protocol",
         "sbom-format",
         "sbom-type",
         "scope",
@@ -522,13 +547,20 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "searchlimit",
         "searchopts",
         "searchstaleness",
+        "shamefully-hoist",
+        "shared-workspace-lockfile",
         "shell",
+        "shell-emulator",
+        "side-effects-cache",
         "sign-git-commit",
         "sign-git-tag",
+        "store-dir",
         "strict-allow-scripts",
         "strict-npmrc",
+        "strict-peer-dependencies",
         "strict-peer-deps",
         "strict-ssl",
+        "symlink",
         "tag",
         "tag-version-prefix",
         "timing",
@@ -538,19 +570,23 @@ fn is_known_npm_config_key(key: &str) -> bool {
         "unicode",
         "update-notifier",
         "usage",
+        "use-node-version",
         "user-agent",
         "userconfig",
+        "verify-store-integrity",
         "version",
         "versions",
         "viewer",
+        "virtual-store-dir",
         "which",
         "workspace",
         "workspaces",
         "workspaces-update",
         "yes",
-    ];
+];
 
-    KNOWN.binary_search(&key).is_ok()
+fn is_known_npm_config_key(key: &str) -> bool {
+    KNOWN_NPM_CONFIG_KEYS.binary_search(&key).is_ok()
 }
 
 /// Classify a key/value pair and apply it to the config-being-built.
@@ -3294,5 +3330,38 @@ mod tests {
                 "matches_destination must reject encoded traversal: {traversal}"
             );
         }
+    }
+
+    #[test]
+    fn known_npm_config_keys_table_is_strictly_sorted_and_covers_pnpm_keys() {
+        for pair in KNOWN_NPM_CONFIG_KEYS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "KNOWN_NPM_CONFIG_KEYS out of order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let cfg = NpmrcConfig::parse(
+            "auto-install-peers=true\n\
+             strict-peer-dependencies=false\n\
+             shamefully-hoist=true\n\
+             public-hoist-pattern=*eslint*\n\
+             link-workspace-packages=true\n\
+             prefer-workspace-packages=true\n\
+             manage-package-manager-versions=false\n\
+             enable-pre-post-scripts=true\n\
+             node-linker=isolated\n\
+             resolve-peers-from-workspace-root=true\n",
+            "test",
+            &no_env,
+        );
+        assert!(
+            cfg.warnings.is_empty(),
+            "standard pnpm keys should not emit unknown-config warnings: {:?}",
+            cfg.warnings
+        );
+        assert!(!is_known_npm_config_key("always-auth"));
     }
 }

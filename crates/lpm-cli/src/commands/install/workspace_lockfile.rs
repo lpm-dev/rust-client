@@ -869,23 +869,6 @@ impl WorkspaceLockfileCoordinator {
         Ok(())
     }
 
-    /// Verify that all required importers and staged lockfile projections satisfy
-    /// frozen-lockfile invariants without modifying `lpm.lock`.
-    pub(super) fn validate_frozen_commit(
-        &self,
-        required_importers: &[String],
-    ) -> Result<(), LpmError> {
-        let staged = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let non_persisting_importers = self
-            .non_persisting_importers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.validate_frozen_commit_locked(required_importers, &staged, &non_persisting_importers)
-    }
-
     fn validate_frozen_commit_locked(
         &self,
         required_importers: &[String],

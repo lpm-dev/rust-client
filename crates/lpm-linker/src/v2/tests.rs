@@ -2002,7 +2002,13 @@ fn link_packages_v2_self_reference() {
     assert!(result.self_referenced);
     let self_link = project.join("node_modules").join("self-pkg");
     let read = std::fs::read_link(&self_link).unwrap();
-    assert_eq!(read, project);
+    #[cfg(unix)]
+    assert_eq!(read, std::path::Path::new(".."));
+    #[cfg(windows)]
+    assert_eq!(
+        std::fs::canonicalize(&self_link).unwrap(),
+        std::fs::canonicalize(&project).unwrap()
+    );
 }
 
 #[test]

@@ -675,8 +675,18 @@ pub(super) fn prepare_install_routing_context(
     let setup_route_table_ms = setup_route_t.elapsed().as_millis();
 
     if !json_output {
+        static EMITTED_NPMRC_WARNINGS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<String>>,
+        > = std::sync::OnceLock::new();
+        let seen = EMITTED_NPMRC_WARNINGS.get_or_init(Default::default);
         for warning in route_table.npmrc_warnings() {
-            output::warn(&lpm_common::sanitize_terminal_inline(warning));
+            let should_emit = seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(warning.clone());
+            if should_emit {
+                output::warn(&lpm_common::sanitize_terminal_inline(warning));
+            }
         }
     }
     warn_about_npmrc_security_settings(&route_table);
@@ -687,13 +697,15 @@ pub(super) fn prepare_install_routing_context(
         client.base_url(),
         client.npm_registry_url(),
     );
-    maybe_emit_install_resolving_phase(
-        client,
-        pkg_name,
-        &eager_origins,
-        is_add_invocation,
-        json_output,
-    );
+    if !(deps.is_empty() && super::workspace::in_recursive_install()) {
+        maybe_emit_install_resolving_phase(
+            client,
+            pkg_name,
+            &eager_origins,
+            is_add_invocation,
+            json_output,
+        );
+    }
 
     Ok(InstallRoutingContext {
         route_table,
@@ -2179,7 +2191,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             HashMap::with_capacity(tarball_url_specs.len());
 
         for (local_name, url, declared_integrity) in tarball_url_specs {
-            let display_url = install_ui::safe_url_origin(&url);
+            let display_url = install_ui::safe_url_for_display(&url);
             let is_optional = inherited_optional_registry_roots.contains(&local_name);
             if strict_integrity && declared_integrity.is_none() {
                 return Err(LpmError::InstallPolicy(format!(

@@ -1802,7 +1802,7 @@ pub fn detect_phantom_deps_from_imports(
 ) -> PhantomDepResult {
     let mut package_imports: HashMap<&str, (&SourceImport, usize)> = HashMap::new();
     for import in imports {
-        if lpm_common::node_builtins::is_node_builtin(&import.specifier) {
+        if lpm_common::node_builtins::is_runtime_builtin(&import.specifier) {
             continue;
         }
         if let Some(pkg) = import.package_name.as_deref() {
@@ -1892,7 +1892,7 @@ pub fn verify_imports_from_imports(
             continue;
         };
 
-        if lpm_common::node_builtins::is_node_builtin(&import.specifier) {
+        if lpm_common::node_builtins::is_runtime_builtin(&import.specifier) {
             continue;
         }
 

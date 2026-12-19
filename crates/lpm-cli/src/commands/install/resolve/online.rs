@@ -835,6 +835,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             HashSet::new()
                         };
                         let root_package_identity = pkg.name.as_deref().and_then(|name| {
+                            let uniquely_seeded_workspace_member =
+                                all_workspace_members.iter().filter(|m| m.name == name).count()
+                                    == 1;
+                            if uniquely_seeded_workspace_member {
+                                return None;
+                            }
                             let ver = pkg.version.as_deref().unwrap_or("0.0.0");
                             lpm_resolver::NpmVersion::parse(ver)
                                 .ok()

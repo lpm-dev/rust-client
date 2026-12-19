@@ -323,27 +323,26 @@ pub(super) fn process_edge_with_preferred(
         }
         if let Some((alias_pkg, alias_target)) = entry.target.as_alias()
             && canonical.as_ref() != alias_pkg
+            && let Ok(redirect_range) = NpmRange::parse_registry_spec(alias_target.raw())
         {
-            if let Ok(redirect_range) = NpmRange::parse_registry_spec(alias_target.raw()) {
-                let hit =
-                    OverrideHit::aliased(entry, canonical.as_ref().to_owned(), natural, hit_parent)
-                        .with_parent_version(parent_version);
-                state.overrides.record_hit(hit);
-                if edge.parent == 0 {
-                    if alias_pkg != edge.local_name {
-                        state
-                            .root_aliases
-                            .insert(edge.local_name.clone(), alias_pkg.to_string());
-                    } else {
-                        state.root_aliases.remove(&edge.local_name);
-                    }
+            let hit =
+                OverrideHit::aliased(entry, canonical.as_ref().to_owned(), natural, hit_parent)
+                    .with_parent_version(parent_version);
+            state.overrides.record_hit(hit);
+            if edge.parent == 0 {
+                if alias_pkg != edge.local_name {
+                    state
+                        .root_aliases
+                        .insert(edge.local_name.clone(), alias_pkg.to_string());
+                } else {
+                    state.root_aliases.remove(&edge.local_name);
                 }
-                let mut redirected = edge.clone();
-                redirected.canonical = CanonicalKey::from_dep_name(alias_pkg);
-                redirected.range = redirect_range;
-                state.task_queue.push_back(redirected);
-                return Ok(());
             }
+            let mut redirected = edge.clone();
+            redirected.canonical = CanonicalKey::from_dep_name(alias_pkg);
+            redirected.range = redirect_range;
+            state.task_queue.push_back(redirected);
+            return Ok(());
         }
         let prefer_lowest = edge_prefers_lowest(edge, state);
         match select_override_target_for_edge(

@@ -45,7 +45,7 @@ pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), Lpm
     for import in &imports {
         if let Some(name) = import.package_name.as_deref()
             && !declared.contains(name)
-            && !lpm_common::node_builtins::is_node_builtin(&import.specifier)
+            && !lpm_common::node_builtins::is_runtime_builtin(&import.specifier)
         {
             missing.entry(name).or_insert(import);
         }

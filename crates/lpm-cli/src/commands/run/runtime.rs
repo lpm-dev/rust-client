@@ -594,6 +594,15 @@ pub(crate) fn verify_runtime_hint_against_locked(
     Ok(())
 }
 
+/// Return whether the project (or its enclosing workspace root) declares an
+/// explicit runtime selector (`.nvmrc`, `.node-version`, `.tool-versions`,
+/// `volta`, `devEngines.runtime`, etc.) without probing `PATH` binaries.
+pub(crate) fn has_explicit_runtime_selector(project_dir: &Path) -> bool {
+    let ws_root = find_parent_workspace_root(project_dir);
+    detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())
+        .is_ok_and(|detected| detected.iter().any(|entry| entry.is_runtime_selector()))
+}
+
 /// Apply managed runtime selectors, then validate the selected runtimes against
 /// `package.json > engines.node` and `package.json > devEngines.runtime`.
 pub async fn prepare_runtime(

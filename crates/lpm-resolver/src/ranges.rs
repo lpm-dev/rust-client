@@ -13,6 +13,13 @@ use crate::npm_version::NpmVersion;
 use std::fmt;
 use version_ranges::Ranges;
 
+#[derive(Clone, Debug)]
+struct DistTagSpec {
+    primary: String,
+    union_with_semver: bool,
+    extra: Box<[String]>,
+}
+
 /// An npm version range that can be used directly with known version lists.
 ///
 /// Since PubGrub's `VersionSet` requires interval-based operations (complement,
@@ -25,9 +32,7 @@ use version_ranges::Ranges;
 pub struct NpmRange {
     raw: String,
     parsed: lpm_semver::CompactRange,
-    dist_tag: Option<String>,
-    union_with_semver: bool,
-    extra_dist_tags: Option<Box<[String]>>,
+    dist_tags: Option<Box<DistTagSpec>>,
 }
 
 impl NpmRange {
@@ -37,9 +42,7 @@ impl NpmRange {
         Self {
             raw,
             parsed: lpm_semver::CompactRange::exact(version.into_semver()),
-            dist_tag: None,
-            union_with_semver: false,
-            extra_dist_tags: None,
+            dist_tags: None,
         }
     }
 
@@ -49,18 +52,18 @@ impl NpmRange {
             return Ok(NpmRange {
                 raw: "*".to_string(),
                 parsed: lpm_semver::CompactRange::any(),
-                dist_tag: None,
-                union_with_semver: false,
-                extra_dist_tags: None,
+                dist_tags: None,
             });
         }
         if trimmed == "latest" {
             return Ok(NpmRange {
                 raw: "latest".to_string(),
                 parsed: lpm_semver::CompactRange::any(),
-                dist_tag: Some("latest".to_string()),
-                union_with_semver: false,
-                extra_dist_tags: None,
+                dist_tags: Some(Box::new(DistTagSpec {
+                    primary: "latest".to_string(),
+                    union_with_semver: false,
+                    extra: Box::new([]),
+                })),
             });
         }
         let mut parsed = lpm_semver::CompactRange::parse(trimmed).map_err(|error| {
@@ -85,9 +88,7 @@ impl NpmRange {
         Ok(NpmRange {
             raw: trimmed.to_string(),
             parsed,
-            dist_tag: None,
-            union_with_semver: false,
-            extra_dist_tags: None,
+            dist_tags: None,
         })
     }
 
@@ -100,9 +101,11 @@ impl NpmRange {
                     return Ok(Self {
                         raw: trimmed.to_string(),
                         parsed: lpm_semver::CompactRange::any(),
-                        dist_tag: Some(trimmed.to_string()),
-                        union_with_semver: false,
-                        extra_dist_tags: None,
+                        dist_tags: Some(Box::new(DistTagSpec {
+                            primary: trimmed.to_string(),
+                            union_with_semver: false,
+                            extra: Box::new([]),
+                        })),
                     });
                 }
                 if let Some(union_range) = try_parse_semver_dist_tag_union(trimmed) {
@@ -131,22 +134,23 @@ impl NpmRange {
         version: &NpmVersion,
         tagged_version: Option<&NpmVersion>,
     ) -> bool {
-        if self.union_with_semver {
+        let Some(spec) = self.dist_tags.as_deref() else {
+            return self.satisfies(version);
+        };
+        if spec.union_with_semver {
             if self.satisfies(version) {
                 return true;
             }
-            return match self.dist_tag.as_deref() {
-                None => false,
-                Some("latest") => tagged_version.is_some_and(|latest| version <= latest),
-                Some(_) => tagged_version == Some(version),
+            return if spec.primary == "latest" {
+                tagged_version.is_some_and(|latest| version <= latest)
+            } else {
+                tagged_version == Some(version)
             };
         }
-        match self.dist_tag.as_deref() {
-            None => self.satisfies(version),
-            Some("latest") => {
-                self.satisfies(version) && tagged_version.is_none_or(|latest| version <= latest)
-            }
-            Some(_) => tagged_version == Some(version),
+        if spec.primary == "latest" {
+            self.satisfies(version) && tagged_version.is_none_or(|latest| version <= latest)
+        } else {
+            tagged_version == Some(version)
         }
     }
 
@@ -155,21 +159,22 @@ impl NpmRange {
         version: &NpmVersion,
         lookup: impl Fn(&str) -> Option<&'a NpmVersion>,
     ) -> bool {
-        let primary = self.dist_tag.as_deref().and_then(&lookup);
+        let Some(spec) = self.dist_tags.as_deref() else {
+            return self.satisfies(version);
+        };
+        let primary = lookup(spec.primary.as_str());
         if self.satisfies_with_dist_tag(version, primary) {
             return true;
         }
-        if let Some(extra) = self.extra_dist_tags.as_deref() {
-            for tag in extra {
-                let target = lookup(tag.as_str());
-                let matched = if tag == "latest" {
-                    target.is_some_and(|latest| version <= latest)
-                } else {
-                    target == Some(version)
-                };
-                if matched {
-                    return true;
-                }
+        for tag in &spec.extra {
+            let target = lookup(tag.as_str());
+            let matched = if tag == "latest" {
+                target.is_some_and(|latest| version <= latest)
+            } else {
+                target == Some(version)
+            };
+            if matched {
+                return true;
             }
         }
         false
@@ -238,11 +243,13 @@ impl NpmRange {
     }
 
     pub fn is_latest_tag(&self) -> bool {
-        self.dist_tag.as_deref() == Some("latest")
+        self.dist_tags
+            .as_deref()
+            .is_some_and(|spec| spec.primary == "latest" && !spec.union_with_semver && spec.extra.is_empty())
     }
 
     pub fn dist_tag(&self) -> Option<&str> {
-        self.dist_tag.as_deref()
+        self.dist_tags.as_deref().map(|spec| spec.primary.as_str())
     }
 
     #[inline]
@@ -259,13 +266,14 @@ impl NpmRange {
     /// every version that can satisfy this range.
     #[inline]
     pub fn narrow_descending<'a>(&self, descending: &'a [NpmVersion]) -> &'a [NpmVersion] {
-        if self.union_with_semver || self.extra_dist_tags.is_some() {
-            return descending;
-        }
-        match self.dist_tag.as_deref() {
-            None | Some("latest") => self
+        match self.dist_tags.as_deref() {
+            None => self
                 .parsed
                 .narrow_descending_by(descending, NpmVersion::as_semver),
+            Some(spec) if !spec.union_with_semver && spec.extra.is_empty() && spec.primary == "latest" => {
+                self.parsed
+                    .narrow_descending_by(descending, NpmVersion::as_semver)
+            }
             Some(_) => descending,
         }
     }
@@ -278,20 +286,25 @@ impl NpmRange {
         descending: &'a [NpmVersion],
         tagged_version: Option<&NpmVersion>,
     ) -> &'a [NpmVersion] {
-        if self.union_with_semver || self.extra_dist_tags.is_some() {
+        let Some(spec) = self.dist_tags.as_deref() else {
+            return self
+                .parsed
+                .narrow_descending_by(descending, NpmVersion::as_semver);
+        };
+        if spec.union_with_semver || !spec.extra.is_empty() {
             return descending;
         }
-        match self.dist_tag.as_deref() {
-            None | Some("latest") => self
-                .parsed
-                .narrow_descending_by(descending, NpmVersion::as_semver),
-            Some(_) => match tagged_version {
+        if spec.primary == "latest" {
+            self.parsed
+                .narrow_descending_by(descending, NpmVersion::as_semver)
+        } else {
+            match tagged_version {
                 Some(target) => match descending.binary_search_by(|v| target.cmp(v)) {
                     Ok(idx) => &descending[idx..=idx],
                     Err(_) => &[],
                 },
                 None => &[],
-            },
+            }
         }
     }
 }
@@ -345,19 +358,16 @@ fn try_parse_semver_dist_tag_union(trimmed: &str) -> Option<NpmRange> {
         (lpm_semver::CompactRange::parse(&joined).ok()?, true)
     };
     let mut tags = tag_branches.into_iter();
-    let dist_tag = tags.next();
-    let rest: Vec<String> = tags.collect();
-    let extra_dist_tags = if rest.is_empty() {
-        None
-    } else {
-        Some(rest.into_boxed_slice())
-    };
+    let primary = tags.next()?;
+    let extra: Box<[String]> = tags.collect::<Vec<_>>().into_boxed_slice();
     Some(NpmRange {
         raw: trimmed.to_string(),
         parsed,
-        dist_tag,
-        union_with_semver,
-        extra_dist_tags,
+        dist_tags: Some(Box::new(DistTagSpec {
+            primary,
+            union_with_semver,
+            extra,
+        })),
     })
 }
 

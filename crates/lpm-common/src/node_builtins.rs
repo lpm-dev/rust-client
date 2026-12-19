@@ -109,6 +109,14 @@ pub fn is_node_builtin(specifier: &str) -> bool {
     specifier.starts_with("node:") || node_builtins().contains(specifier)
 }
 
+/// Whether `specifier` loads a JS runtime built-in (`node:*`, Node built-ins, or
+/// Bun's bare `"bun"` / `"bun:*"` modules). Kept separate from [`is_node_builtin`]
+/// so Node-specific checks (such as `@types/node` usage in `lpm tidy`) stay exact.
+#[inline]
+pub fn is_runtime_builtin(specifier: &str) -> bool {
+    is_node_builtin(specifier) || specifier == "bun" || specifier.starts_with("bun:")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +129,8 @@ mod tests {
         for specifier in ["punycode/", "process/browser", "lodash", "fs-extra"] {
             assert!(!is_node_builtin(specifier), "{specifier}");
         }
+        assert!(is_runtime_builtin("bun"));
+        assert!(is_runtime_builtin("bun:sqlite"));
+        assert!(!is_node_builtin("bun"));
     }
 }
