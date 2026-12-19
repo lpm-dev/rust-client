@@ -73,6 +73,10 @@ pub struct PackageJson {
     /// nested resolution objects, which we drop during normalization.
     pub resolutions: HashMap<String, String>,
 
+    /// Top-level `overrides` keys merged in from `pnpm-workspace.yaml` so
+    /// parse errors attribute them to `pnpm-workspace.yaml` rather than `package.json`.
+    pub workspace_yaml_override_keys: std::collections::HashSet<String>,
+
     /// Top-level `overrides` and `resolutions` entries whose values are
     /// not strings. The supported entries remain usable; compatibility
     /// checks surface these ignored entries without rejecting the manifest.
@@ -206,6 +210,7 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
         dependencies_meta: dependency_meta_map_from_value(obj.get("dependenciesMeta")),
         overrides,
         resolutions,
+        workspace_yaml_override_keys: std::collections::HashSet::new(),
         unsupported_override_values,
         workspaces: optional_typed_field(obj, "workspaces")?,
         publish_config: publish_config_from_value(obj.get("publishConfig")),

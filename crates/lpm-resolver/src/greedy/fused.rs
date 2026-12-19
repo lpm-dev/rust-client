@@ -5376,8 +5376,11 @@ pub(super) async fn resolve_fused_pass(
             .iter()
             .map(|package| package.package.canonical_name())
             .collect();
-        applied_overrides
-            .retain(|hit| hit.to_version == "-" || installed_names.contains(&hit.package));
+        applied_overrides.retain(|hit| {
+            hit.to_version == "-"
+                || hit.to_version.starts_with("npm:")
+                || installed_names.contains(&hit.package)
+        });
     }
     let (
         selected_package_count,

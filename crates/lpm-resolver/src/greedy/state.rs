@@ -733,14 +733,33 @@ impl ResolveState {
             if optional && !self.include_optional_dependencies {
                 continue;
             }
-            let (canonical_name, effective_range) = match crate::ranges::parse_npm_alias(range_str)
+            let (mut canonical_name, mut effective_range) =
+                match crate::ranges::parse_npm_alias(range_str) {
+                    Some(alias) => {
+                        self.root_aliases.insert(name.clone(), alias.target.clone());
+                        (alias.target, alias.range)
+                    }
+                    None => (name.clone(), range_str.clone()),
+                };
+            if self.overrides.has_aliases()
+                && let Some(entry) = self.overrides.find_unconditional_alias(
+                    &canonical_name,
+                    None,
+                    None,
+                )
+                && let Some((alias_pkg, alias_target)) = entry.target.as_alias()
             {
-                Some(alias) => {
-                    self.root_aliases.insert(name.clone(), alias.target.clone());
-                    (alias.target, alias.range)
+                let hit = OverrideHit::aliased(entry, canonical_name.clone(), None, None);
+                self.overrides.record_hit(hit);
+                if alias_pkg != name {
+                    self.root_aliases
+                        .insert(name.clone(), alias_pkg.to_string());
+                } else {
+                    self.root_aliases.remove(name);
                 }
-                None => (name.clone(), range_str.clone()),
-            };
+                canonical_name = alias_pkg.to_string();
+                effective_range = alias_target.raw().to_string();
+            }
             let canonical = CanonicalKey::from_dep_name(&canonical_name);
             // `workspace:<rest>` must be rewritten upstream by
             // `lpm-workspace` before reaching the resolver.
@@ -924,6 +943,10 @@ impl ResolveState {
         // aliasing (alias rewriting already happened at edge-creation
         // time, so children[i].1 is always the correct node id).
         let id_to_version: Vec<String> = nodes.iter().map(|n| n.version.to_string()).collect();
+        let id_to_canonical: Vec<String> = nodes
+            .iter()
+            .map(|n| n.canonical.as_canonical_cow().into_owned())
+            .collect();
 
         let mut out: Vec<ResolvedPackage> = nodes
             .into_iter()
@@ -983,6 +1006,14 @@ impl ResolveState {
                         }
                     }
                 }
+                for (local_name, child_id) in &n.children {
+                    let child_canonical = &id_to_canonical[*child_id as usize];
+                    if child_canonical != local_name {
+                        aliases.insert(local_name.clone(), child_canonical.clone());
+                    } else {
+                        aliases.remove(local_name);
+                    }
+                }
 
                 let (tarball_url, integrity, platform, node_engine) = version_view.map_or_else(
                     || (None, None, None, None),
@@ -1009,11 +1040,18 @@ impl ResolveState {
                                 if let Some(&target_id) = selected_peer_bindings
                                     .and_then(|bindings| bindings.get(peer_name))
                                 {
+                                    let bound_canonical = &id_to_canonical[target_id as usize];
+                                    let effective_target = if bound_canonical.as_str() != peer_name
+                                    {
+                                        bound_canonical.as_str()
+                                    } else {
+                                        target_name
+                                    };
                                     let version = &id_to_version[target_id as usize];
                                     return Some(
                                         lpm_common::PeerEdge::registry(
                                             peer_name,
-                                            target_name,
+                                            effective_target,
                                             version,
                                         )
                                         .optional(peer.optional),

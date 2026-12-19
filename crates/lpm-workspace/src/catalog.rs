@@ -82,7 +82,7 @@ fn collect_catalog_references_from_overrides(
 }
 
 fn override_selector_leaf_name(selector: &str) -> Option<&str> {
-    let segments = lpm_common::split_override_selector_segments(selector);
+    let segments = lpm_common::split_yarn_resolution_segments(selector);
     let leaf = segments.last()?.trim();
     if leaf.is_empty() {
         return None;

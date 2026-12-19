@@ -3354,6 +3354,9 @@ fn override_target_satisfies(
         lpm_resolver::OverrideTarget::PinnedVersion { version: pin, .. } => version == pin,
         lpm_resolver::OverrideTarget::Range { range, .. } => range.satisfies(version),
         lpm_resolver::OverrideTarget::Remove => false,
+        lpm_resolver::OverrideTarget::Alias { target, .. } => {
+            override_target_satisfies(target, version)
+        }
     }
 }
 

@@ -5063,6 +5063,20 @@ impl LpmOverrideLookup<'_> {
                     parsed_version.as_ref().is_some_and(|v| range.satisfies(v))
                 }
                 lpm_resolver::OverrideTarget::Remove => false,
+                lpm_resolver::OverrideTarget::Alias {
+                    package, target, ..
+                } => {
+                    lp.name == *package
+                        && match target.as_ref() {
+                            lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
+                                parsed_version.as_ref() == Some(version)
+                            }
+                            lpm_resolver::OverrideTarget::Range { range, .. } => {
+                                parsed_version.as_ref().is_some_and(|v| range.satisfies(v))
+                            }
+                            _ => false,
+                        }
+                }
             };
             if !target_matches {
                 continue;

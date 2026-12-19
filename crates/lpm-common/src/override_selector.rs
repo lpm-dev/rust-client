@@ -30,6 +30,56 @@ pub fn split_override_selector_segments(key: &str) -> Vec<&str> {
     segments
 }
 
+/// Split a Yarn `resolutions` selector into path segments.
+///
+/// Supports `>` path syntax (via [`split_override_selector_segments`]), leading
+/// `**/` globs (stripped since LPM path selectors already match at any depth),
+/// and Yarn's scope-aware `/` parent/child syntax (e.g.
+/// `@testing-library/react-native/jest-matcher-utils` or `ansi-escapes/type-fest`).
+pub fn split_yarn_resolution_segments(key: &str) -> Vec<&str> {
+    let trimmed = key.trim();
+    let stripped = trimmed.strip_prefix("**/").unwrap_or(trimmed);
+    let gt_segments = split_override_selector_segments(stripped);
+    if gt_segments.len() > 1 {
+        return gt_segments;
+    }
+
+    let bytes = stripped.as_bytes();
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut cursor = i;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'@') {
+            // Skip `@scope/pkg` internal slash so scoped names stay intact.
+            if let Some(rel_slash) = stripped[cursor + 1..].find('/') {
+                let after_slash = cursor + 1 + rel_slash + 1;
+                if let Some(next_slash) = stripped[after_slash..].find('/') {
+                    let split_at = after_slash + next_slash;
+                    segments.push(&stripped[seg_start..split_at]);
+                    seg_start = split_at + 1;
+                    i = seg_start;
+                    continue;
+                }
+            }
+            break;
+        }
+        if let Some(rel_slash) = stripped[cursor..].find('/') {
+            let split_at = cursor + rel_slash;
+            segments.push(&stripped[seg_start..split_at]);
+            seg_start = split_at + 1;
+            i = seg_start;
+            continue;
+        }
+        break;
+    }
+    segments.push(&stripped[seg_start..]);
+    segments
+}
+
 fn is_range_gt_comparator(key: &str, seg_start: usize, gt_pos: usize) -> bool {
     let bytes = key.as_bytes();
     if bytes.get(gt_pos + 1) == Some(&b'=') {
@@ -40,7 +90,10 @@ fn is_range_gt_comparator(key: &str, seg_start: usize, gt_pos: usize) -> bool {
         return true;
     }
     let before_trimmed = before.trim_end();
-    if before_trimmed.ends_with('@') || before_trimmed.ends_with("||") {
+    if before_trimmed.ends_with('@')
+        || before_trimmed.ends_with("||")
+        || before_trimmed.ends_with("npm:")
+    {
         return true;
     }
     if before

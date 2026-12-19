@@ -1906,6 +1906,9 @@ fn merge_pnpm_workspace_config(
             root_package
                 .overrides
                 .insert(selector.clone(), target.clone());
+            root_package
+                .workspace_yaml_override_keys
+                .insert(selector.clone());
         }
     }
     for selector in &config.unsupported_override_values {

@@ -2883,6 +2883,44 @@ pub(super) fn prepare_override_resolution_state<'a>(
         root_manifest,
         override_catalogs,
     )?;
+    // Yarn `resolutions` often contain Yarn-only protocols (`patch:`, `link:`, `portal:`,
+    // `workspace:`) that LPM does not apply as overrides. Filter them out with a warning
+    // while keeping `lpm.overrides` and `overrides` strictly fail-closed.
+    let filtered_resolutions;
+    let effective_resolutions: &HashMap<String, String> = if resolutions_map.values().any(|v| {
+        let t = v.trim();
+        t.starts_with("patch:")
+            || t.starts_with("link:")
+            || t.starts_with("portal:")
+            || t.starts_with("workspace:")
+    }) {
+        let mut kept = HashMap::with_capacity(resolutions_map.len());
+        let mut skipped: Vec<(&str, &str)> = Vec::new();
+        for (k, v) in resolutions_map.iter() {
+            let t = v.trim();
+            if t.starts_with("patch:")
+                || t.starts_with("link:")
+                || t.starts_with("portal:")
+                || t.starts_with("workspace:")
+            {
+                skipped.push((k.as_str(), t));
+            } else {
+                kept.insert(k.clone(), v.clone());
+            }
+        }
+        skipped.sort_unstable();
+        for (k, v) in skipped {
+            tracing::warn!(
+                key = k,
+                value = v,
+                "ignoring unsupported Yarn resolution protocol in package.json"
+            );
+        }
+        filtered_resolutions = kept;
+        &filtered_resolutions
+    } else {
+        resolutions_map.as_ref()
+    };
     let mut override_catalog_resolutions = Vec::new();
     extend_catalog_resolutions(
         &mut override_catalog_resolutions,
@@ -2911,9 +2949,22 @@ pub(super) fn prepare_override_resolution_state<'a>(
     let override_set = OverrideSet::parse(
         lpm_overrides_map.as_ref(),
         overrides_map.as_ref(),
-        resolutions_map.as_ref(),
+        effective_resolutions,
     )
-    .map_err(|error| LpmError::PackageJson(format!("invalid override in package.json: {error}")))?;
+    .map_err(|error| {
+        let from_yaml = error.key().is_some_and(|key| {
+            input.package.workspace_yaml_override_keys.contains(key)
+                || input
+                    .workspace_root
+                    .is_some_and(|root| root.workspace_yaml_override_keys.contains(key))
+        });
+        let source_label = if from_yaml {
+            "pnpm-workspace.yaml"
+        } else {
+            "package.json"
+        };
+        LpmError::PackageJson(format!("invalid override in {source_label}: {error}"))
+    })?;
 
     if override_set.has_removals() {
         for (name, spec) in input
@@ -3204,7 +3255,6 @@ fn resolve_override_targets_in_map<'a>(
             }
             if lpm_resolver::exotic_subdep_kind(&expanded).is_some()
                 || expanded.starts_with("workspace:")
-                || expanded.starts_with("npm:")
                 || expanded.starts_with("jsr:")
             {
                 return Err(LpmError::PackageJson(format!(

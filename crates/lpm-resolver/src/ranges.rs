@@ -26,6 +26,8 @@ pub struct NpmRange {
     raw: String,
     parsed: lpm_semver::CompactRange,
     dist_tag: Option<String>,
+    union_with_semver: bool,
+    extra_dist_tags: Option<Box<[String]>>,
 }
 
 impl NpmRange {
@@ -36,6 +38,8 @@ impl NpmRange {
             raw,
             parsed: lpm_semver::CompactRange::exact(version.into_semver()),
             dist_tag: None,
+            union_with_semver: false,
+            extra_dist_tags: None,
         }
     }
 
@@ -46,6 +50,8 @@ impl NpmRange {
                 raw: "*".to_string(),
                 parsed: lpm_semver::CompactRange::any(),
                 dist_tag: None,
+                union_with_semver: false,
+                extra_dist_tags: None,
             });
         }
         if trimmed == "latest" {
@@ -53,6 +59,8 @@ impl NpmRange {
                 raw: "latest".to_string(),
                 parsed: lpm_semver::CompactRange::any(),
                 dist_tag: Some("latest".to_string()),
+                union_with_semver: false,
+                extra_dist_tags: None,
             });
         }
         let mut parsed = lpm_semver::CompactRange::parse(trimmed).map_err(|error| {
@@ -78,18 +86,30 @@ impl NpmRange {
             raw: trimmed.to_string(),
             parsed,
             dist_tag: None,
+            union_with_semver: false,
+            extra_dist_tags: None,
         })
     }
 
     pub fn parse_registry_spec(input: &str) -> Result<Self, String> {
         match Self::parse(input) {
             Ok(range) => Ok(range),
-            Err(_) if is_valid_dist_tag(input.trim()) => Ok(Self {
-                raw: input.trim().to_string(),
-                parsed: lpm_semver::CompactRange::any(),
-                dist_tag: Some(input.trim().to_string()),
-            }),
-            Err(error) => Err(error),
+            Err(error) => {
+                let trimmed = input.trim();
+                if is_valid_dist_tag(trimmed) {
+                    return Ok(Self {
+                        raw: trimmed.to_string(),
+                        parsed: lpm_semver::CompactRange::any(),
+                        dist_tag: Some(trimmed.to_string()),
+                        union_with_semver: false,
+                        extra_dist_tags: None,
+                    });
+                }
+                if let Some(union_range) = try_parse_semver_dist_tag_union(trimmed) {
+                    return Ok(union_range);
+                }
+                Err(error)
+            }
         }
     }
 
@@ -111,6 +131,16 @@ impl NpmRange {
         version: &NpmVersion,
         tagged_version: Option<&NpmVersion>,
     ) -> bool {
+        if self.union_with_semver {
+            if self.satisfies(version) {
+                return true;
+            }
+            return match self.dist_tag.as_deref() {
+                None => false,
+                Some("latest") => tagged_version.is_some_and(|latest| version <= latest),
+                Some(_) => tagged_version == Some(version),
+            };
+        }
         match self.dist_tag.as_deref() {
             None => self.satisfies(version),
             Some("latest") => {
@@ -118,6 +148,31 @@ impl NpmRange {
             }
             Some(_) => tagged_version == Some(version),
         }
+    }
+
+    pub fn satisfies_with_dist_tag_lookup<'a>(
+        &self,
+        version: &NpmVersion,
+        lookup: impl Fn(&str) -> Option<&'a NpmVersion>,
+    ) -> bool {
+        let primary = self.dist_tag.as_deref().and_then(&lookup);
+        if self.satisfies_with_dist_tag(version, primary) {
+            return true;
+        }
+        if let Some(extra) = self.extra_dist_tags.as_deref() {
+            for tag in extra {
+                let target = lookup(tag.as_str());
+                let matched = if tag == "latest" {
+                    target.is_some_and(|latest| version <= latest)
+                } else {
+                    target == Some(version)
+                };
+                if matched {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Given a list of all available versions, return a `Ranges<NpmVersion>`
@@ -204,6 +259,9 @@ impl NpmRange {
     /// every version that can satisfy this range.
     #[inline]
     pub fn narrow_descending<'a>(&self, descending: &'a [NpmVersion]) -> &'a [NpmVersion] {
+        if self.union_with_semver || self.extra_dist_tags.is_some() {
+            return descending;
+        }
         match self.dist_tag.as_deref() {
             None | Some("latest") => self
                 .parsed
@@ -220,6 +278,9 @@ impl NpmRange {
         descending: &'a [NpmVersion],
         tagged_version: Option<&NpmVersion>,
     ) -> &'a [NpmVersion] {
+        if self.union_with_semver || self.extra_dist_tags.is_some() {
+            return descending;
+        }
         match self.dist_tag.as_deref() {
             None | Some("latest") => self
                 .parsed
@@ -233,6 +294,71 @@ impl NpmRange {
             },
         }
     }
+}
+
+fn is_union_dist_tag_branch(branch: &str) -> bool {
+    let bytes = branch.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    if matches!(first, b'v' | b'V' | b'x' | b'X')
+        && bytes
+            .get(1)
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+    {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn try_parse_semver_dist_tag_union(trimmed: &str) -> Option<NpmRange> {
+    if !trimmed.contains("||") {
+        return None;
+    }
+    let mut semver_branches = Vec::new();
+    let mut tag_branches = Vec::new();
+    for raw_branch in trimmed.split("||") {
+        let branch = raw_branch.trim();
+        if branch.is_empty() {
+            return None;
+        }
+        if lpm_semver::CompactRange::parse(branch).is_ok() {
+            semver_branches.push(branch);
+        } else if is_union_dist_tag_branch(branch) {
+            tag_branches.push(branch.to_string());
+        } else {
+            return None;
+        }
+    }
+    if tag_branches.is_empty() {
+        return None;
+    }
+    let (parsed, union_with_semver) = if semver_branches.is_empty() {
+        (lpm_semver::CompactRange::any(), false)
+    } else {
+        let joined = semver_branches.join(" || ");
+        (lpm_semver::CompactRange::parse(&joined).ok()?, true)
+    };
+    let mut tags = tag_branches.into_iter();
+    let dist_tag = tags.next();
+    let rest: Vec<String> = tags.collect();
+    let extra_dist_tags = if rest.is_empty() {
+        None
+    } else {
+        Some(rest.into_boxed_slice())
+    };
+    Some(NpmRange {
+        raw: trimmed.to_string(),
+        parsed,
+        dist_tag,
+        union_with_semver,
+        extra_dist_tags,
+    })
 }
 
 fn is_valid_dist_tag(value: &str) -> bool {
@@ -600,5 +726,33 @@ mod tests {
                 .narrow_descending_with_dist_tag(&versions, None)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn parse_registry_spec_accepts_semver_union_with_dist_tag_branch() {
+        let range = NpmRange::parse_registry_spec(">=3.0.0 || >=4.0.0 || insiders")
+            .expect("peer union containing a dist-tag branch must parse");
+        let v2 = NpmVersion::parse("2.9.0").unwrap();
+        let v3 = NpmVersion::parse("3.4.0").unwrap();
+        let v4 = NpmVersion::parse("4.1.0").unwrap();
+        let insiders = NpmVersion::parse("0.0.0-insiders.123").unwrap();
+
+        assert!(!range.satisfies_with_dist_tag(&v2, None));
+        assert!(range.satisfies_with_dist_tag(&v3, None));
+        assert!(range.satisfies_with_dist_tag(&v4, None));
+        assert!(range.satisfies_with_dist_tag(&insiders, Some(&insiders)));
+        assert!(!range.satisfies_with_dist_tag(&insiders, None));
+
+        for malformed in [
+            "^1.0.0 || =*3",
+            ">= || 1",
+            "^1.0.0 || 1.2.3.4",
+            "^1.0.0 || ~X0^.00",
+        ] {
+            assert!(
+                NpmRange::parse_registry_spec(malformed).is_err(),
+                "malformed union {malformed:?} must still fail"
+            );
+        }
     }
 }

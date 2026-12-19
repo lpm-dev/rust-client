@@ -110,12 +110,15 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
         .iter()
         .any(|p| p.resolution_mode() != crate::policy::ResolutionMode::Highest);
     if overrides.has_removals()
+        || overrides.has_aliases()
         || overrides.has_parent_ranges()
         || has_promoted_path_overrides
         || has_non_highest_resolution_mode
     {
         let reason = if overrides.has_removals() {
             "override-removals"
+        } else if overrides.has_aliases() {
+            "override-aliases"
         } else if overrides.has_parent_ranges() {
             "override-parent-ranges"
         } else if has_non_highest_resolution_mode {
@@ -1247,13 +1250,19 @@ fn project_importer(
         union
             .applied_overrides
             .iter()
-            .filter(|hit| hit.to_version == "-" || package_names.contains(&hit.package))
+            .filter(|hit| {
+                hit.to_version == "-"
+                    || hit.to_version.starts_with("npm:")
+                    || package_names.contains(&hit.package)
+            })
             .cloned()
             .collect::<Vec<_>>()
     };
     if let Some(owned_overrides) = owned_overrides {
         for hit in owned_overrides.take_hits() {
-            if (hit.to_version == "-" || package_names.contains(&hit.package))
+            if (hit.to_version == "-"
+                || hit.to_version.starts_with("npm:")
+                || package_names.contains(&hit.package))
                 && !applied_overrides.contains(&hit)
             {
                 applied_overrides.push(hit);

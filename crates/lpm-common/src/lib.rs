@@ -134,7 +134,7 @@ pub use npmrc::{
     npm_home_dir, npm_user_config_path, npmrc_can_influence_config_discovery,
     parse_npmrc_ini_settings, push_npmrc_diagnostic,
 };
-pub use override_selector::split_override_selector_segments;
+pub use override_selector::{split_override_selector_segments, split_yarn_resolution_segments};
 pub use package_instance::{PackageInstanceId, ResolutionNodeId, artifact_binding_id};
 pub use package_name::PackageName;
 #[cfg(windows)]

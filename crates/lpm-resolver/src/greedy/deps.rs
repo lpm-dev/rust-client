@@ -83,6 +83,40 @@ pub(super) fn enqueue_child_deps(
                 }
             }
 
+            let (canonical, range_str_owned);
+            let range_str = if state.overrides.has_aliases() {
+                let child_name = effective_dependency_canonical_key(&dependency)
+                    .as_canonical_cow()
+                    .into_owned();
+                if state.overrides.may_match_package(&child_name)
+                    && let Some(entry) = state.overrides.find_unconditional_alias(
+                        &child_name,
+                        Some(parent_canonical.as_canonical_cow().as_ref()),
+                        Some(version),
+                    )
+                    && let Some((alias_pkg, alias_target)) = entry.target.as_alias()
+                {
+                    let parent_name = parent_canonical.as_canonical_cow();
+                    let hit = OverrideHit::aliased(
+                        entry,
+                        child_name,
+                        None,
+                        Some(&parent_name),
+                    )
+                    .with_parent_version(Some(version));
+                    state.overrides.record_hit(hit);
+                    canonical = CanonicalKey::from_dep_name(alias_pkg);
+                    range_str_owned = alias_target.raw().to_string();
+                    range_str_owned.as_str()
+                } else {
+                    canonical = effective_dependency_canonical_key(&dependency);
+                    range_str
+                }
+            } else {
+                canonical = effective_dependency_canonical_key(&dependency);
+                range_str
+            };
+
             // Registry-published packages should
             // never declare `workspace:` deps (npm rejects at publish
             // time), but a malformed cache entry or a future regression
@@ -320,6 +354,40 @@ pub(super) fn enqueue_child_deps(
                     }
                 }
             }
+
+            let (canonical, peer_range_owned);
+            let peer_range_str = if state.overrides.has_aliases() {
+                let peer_name_key = effective_peer_canonical_key(&peer)
+                    .as_canonical_cow()
+                    .into_owned();
+                if state.overrides.may_match_package(&peer_name_key)
+                    && let Some(entry) = state.overrides.find_unconditional_alias(
+                        &peer_name_key,
+                        Some(parent_canonical.as_canonical_cow().as_ref()),
+                        Some(version),
+                    )
+                    && let Some((alias_pkg, alias_target)) = entry.target.as_alias()
+                {
+                    let parent_name = parent_canonical.as_canonical_cow();
+                    let hit = OverrideHit::aliased(
+                        entry,
+                        peer_name_key,
+                        None,
+                        Some(&parent_name),
+                    )
+                    .with_parent_version(Some(version));
+                    state.overrides.record_hit(hit);
+                    canonical = CanonicalKey::from_dep_name(alias_pkg);
+                    peer_range_owned = alias_target.raw().to_string();
+                    peer_range_owned.as_str()
+                } else {
+                    canonical = effective_peer_canonical_key(&peer);
+                    peer_range_str
+                }
+            } else {
+                canonical = effective_peer_canonical_key(&peer);
+                peer_range_str
+            };
 
             // `workspace:` peers from a registry-published package
             // shouldn't exist (npm rejects them at publish time).
