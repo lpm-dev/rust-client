@@ -3340,7 +3340,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     "check",
                     &args,
                     false,
-                    Some(engine),
+                    engine,
                     &filter,
                     &filter_prod,
                     &changed_files_ignore_pattern,

@@ -39,7 +39,18 @@ expression: envelope
       "outdated": false,
       "update_supported": true,
       "error": null
+    },
+    {
+      "name": "tsgo",
+      "kind": "plugin",
+      "installed": [],
+      "current": "not installed",
+      "latest": "[bundled_version]",
+      "status": "not installed",
+      "outdated": false,
+      "update_supported": true,
+      "error": null
     }
   ],
-  "count": 3
+  "count": 4
 }

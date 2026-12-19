@@ -10,6 +10,8 @@ use crate::{CheckEngine, install_ui};
 use futures::stream::{FuturesUnordered, StreamExt};
 use lpm_common::LpmError;
 use lpm_runner::execution::ExecutionSignals;
+use lpm_runner::lpm_json::CheckEngineConfig;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -95,30 +97,272 @@ fn finish_check(
     Ok(())
 }
 
+fn ensure_real_subdir(
+    parent: &cap_std::fs::Dir,
+    name: &str,
+    display: &Path,
+) -> Result<cap_std::fs::Dir, LpmError> {
+    use cap_fs_ext::DirExt as _;
+
+    let refuse = |error: std::io::Error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "refusing non-directory or linked check cache path at {}: {error}",
+                display.display()
+            ),
+        ))
+    };
+    let dir = match parent.open_dir_nofollow(name) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match parent.create_dir(name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(LpmError::Io(error)),
+            }
+            parent.open_dir_nofollow(name).map_err(refuse)?
+        }
+        Err(error) => return Err(refuse(error)),
+    };
+    let meta = dir.dir_metadata().map_err(refuse)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(LpmError::Io(std::io::Error::other(format!(
+            "refusing non-directory or linked check cache path at {}",
+            display.display()
+        ))));
+    }
+    if let Ok(std_meta) = std::fs::symlink_metadata(display)
+        && (lpm_common::symlink::is_symlink_or_junction(&std_meta) || !std_meta.is_dir())
+    {
+        return Err(LpmError::Io(std::io::Error::other(format!(
+            "refusing linked check cache directory at {}",
+            display.display()
+        ))));
+    }
+    Ok(dir)
+}
+
+fn ensure_managed_check_cache_dir(arguments: &Arguments) -> Result<(), LpmError> {
+    let Some(cache) = &arguments.managed_cache else {
+        return Ok(());
+    };
+    let root_dir =
+        cap_std::fs::Dir::open_ambient_dir(&cache.project_root, cap_std::ambient_authority())
+            .map_err(LpmError::Io)?;
+    let state_dir = lpm_common::ensure_project_state_dir_in(&root_dir, &cache.project_root)?;
+    let state_path = lpm_common::project_state_dir(&cache.project_root);
+    let cache_path = state_path.join("cache");
+    let cache_dir = ensure_real_subdir(&state_dir, "cache", &cache_path)?;
+    let check_path = cache_path.join("check");
+    let check_dir = ensure_real_subdir(&cache_dir, "check", &check_path)?;
+
+    match check_dir.symlink_metadata(&cache.file_name) {
+        Ok(meta) => {
+            let leaf_path = check_path.join(&cache.file_name);
+            let std_linked = std::fs::symlink_metadata(&leaf_path)
+                .is_ok_and(|m| lpm_common::symlink::is_symlink_or_junction(&m));
+            if meta.file_type().is_symlink() || !meta.is_file() || std_linked {
+                return Err(LpmError::Io(std::io::Error::other(format!(
+                    "refusing non-regular or linked check cache file at {}",
+                    leaf_path.display()
+                ))));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(LpmError::Io(error)),
+    }
+    Ok(())
+}
+
+fn read_configured_check_engine(dir: &Path) -> Result<Option<CheckEngine>, LpmError> {
+    if !dir.join("lpm.json").exists() {
+        return Ok(None);
+    }
+    let Some(config) = lpm_runner::lpm_json::read_lpm_json(dir).map_err(LpmError::Config)? else {
+        return Ok(None);
+    };
+    Ok(config
+        .check
+        .and_then(|check| check.engine)
+        .map(|engine| match engine {
+            CheckEngineConfig::Tsc => CheckEngine::Tsc,
+            CheckEngineConfig::Tsgo => CheckEngine::Tsgo,
+        }))
+}
+
+fn effective_configured_check_engine(
+    dir: &Path,
+    boundary: &Path,
+) -> Result<Option<CheckEngine>, LpmError> {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(project_root) = lpm_workspace::find_project_root(dir)
+        && !dirs.iter().any(|existing| existing == &project_root)
+    {
+        dirs.push(project_root);
+    }
+    if !dirs.iter().any(|existing| existing == boundary) {
+        dirs.push(boundary.to_path_buf());
+    }
+    for candidate in dirs {
+        if let Some(engine) = read_configured_check_engine(&candidate)? {
+            return Ok(Some(engine));
+        }
+    }
+    Ok(None)
+}
+
+fn typescript_spec_requires_v7_or_newer(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    let range_str = trimmed.strip_prefix("npm:typescript@").unwrap_or(trimmed);
+    lpm_semver::CompactRange::parse(range_str)
+        .ok()
+        .and_then(|range| range.min_version())
+        .is_some_and(|min| min.major() >= 7)
+}
+
+fn detect_typescript_v7_in_manifests(dir: &Path, boundary: &Path) -> bool {
+    let stop = boundary
+        .canonicalize()
+        .unwrap_or_else(|_| boundary.to_path_buf());
+    let start = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let within_stop = start.starts_with(&stop);
+    let mut peer_spec: Option<String> = None;
+    for ancestor in start.ancestors() {
+        let pkg_path = ancestor.join("package.json");
+        if pkg_path.is_file()
+            && let Ok(parsed) = lpm_workspace::read_package_json(&pkg_path)
+        {
+            for section in [
+                &parsed.dev_dependencies,
+                &parsed.dependencies,
+                &parsed.optional_dependencies,
+            ] {
+                if let Some(spec) = section.get("typescript") {
+                    return typescript_spec_requires_v7_or_newer(spec);
+                }
+            }
+            if peer_spec.is_none()
+                && let Some(spec) = parsed.peer_dependencies.get("typescript")
+            {
+                peer_spec = Some(spec.clone());
+            }
+        }
+        if !within_stop || ancestor == stop {
+            break;
+        }
+    }
+    peer_spec
+        .as_deref()
+        .is_some_and(typescript_spec_requires_v7_or_newer)
+}
+
+fn installed_local_typescript_version(dir: &Path, boundary: &Path) -> Option<String> {
+    let stop = boundary
+        .canonicalize()
+        .unwrap_or_else(|_| boundary.to_path_buf());
+    let start = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let within_stop = start.starts_with(&stop);
+    for ancestor in start.ancestors() {
+        let ts_pkg = ancestor
+            .join("node_modules")
+            .join("typescript")
+            .join("package.json");
+        if ts_pkg.is_file()
+            && let Ok(parsed) = lpm_workspace::read_package_json(&ts_pkg)
+            && let Some(version) = parsed.version
+            && !version.is_empty()
+        {
+            return Some(version);
+        }
+        if !within_stop || ancestor == stop {
+            break;
+        }
+    }
+    None
+}
+
+fn should_auto_select_tsgo(dir: &Path, boundary: &Path) -> bool {
+    if !detect_typescript_v7_in_manifests(dir, boundary) {
+        return false;
+    }
+    // If the project already has a local `node_modules/.bin/tsc`, keep local `tsc`
+    // whenever its installed TypeScript version differs from LPM's managed `tsgo`
+    // so we never silently check a project with the wrong TypeScript version.
+    if lpm_runner::script::resolve_local_bin_path_bounded(dir, boundary, "tsc").is_ok()
+        && let Some(installed) = installed_local_typescript_version(dir, boundary)
+    {
+        let managed = lpm_plugin::resolve_engine_version_for_current_platform("tsgo", None).ok();
+        if managed.as_deref() != Some(installed.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_check_engine(
+    dir: &Path,
+    boundary: &Path,
+    cli_engine: Option<CheckEngine>,
+    root_configured: Option<CheckEngine>,
+) -> Result<CheckEngine, LpmError> {
+    if let Some(engine) = cli_engine {
+        return Ok(engine);
+    }
+    if let Some(engine) = read_configured_check_engine(dir)? {
+        return Ok(engine);
+    }
+    if let Some(engine) = root_configured {
+        return Ok(engine);
+    }
+    if should_auto_select_tsgo(dir, boundary) {
+        return Ok(CheckEngine::Tsgo);
+    }
+    Ok(CheckEngine::Tsc)
+}
+
+fn resolve_single_check_engine(
+    cwd: &Path,
+    boundary: &Path,
+    cli_engine: Option<CheckEngine>,
+) -> Result<CheckEngine, LpmError> {
+    if let Some(engine) = cli_engine {
+        return Ok(engine);
+    }
+    if let Some(engine) = effective_configured_check_engine(cwd, boundary)? {
+        return Ok(engine);
+    }
+    if should_auto_select_tsgo(cwd, boundary) {
+        return Ok(CheckEngine::Tsgo);
+    }
+    Ok(CheckEngine::Tsc)
+}
+
 /// Synchronous fast path for single-package `lpm check`. Runs directly on the
 /// main thread for `tsc` and for cached `tsgo` hits; returns `Ok(None)` only
 /// when `tsgo` must be downloaded asynchronously.
 pub fn try_check_sync(
     cwd: &Path,
     args: &[String],
-    engine: CheckEngine,
+    cli_engine: Option<CheckEngine>,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
     preflight(cwd, args)?;
+    let boundary = super::tool_runtime::boundary(cwd)?;
+    let engine = resolve_single_check_engine(cwd, &boundary, cli_engine)?;
     let arguments = Arguments::prepare(cwd, args, engine)?;
     validate_watch(arguments.watch, 1, json_output)?;
     let task = match engine {
-        CheckEngine::Tsc => {
-            let boundary = super::tool_runtime::boundary(cwd)?;
-            prepare_tsc(
-                cwd,
-                &boundary,
-                &InstalledRuntimes::new(&boundary)?,
-                arguments,
-            )?
-        }
+        CheckEngine::Tsc => prepare_tsc(
+            cwd,
+            &boundary,
+            &InstalledRuntimes::new(&boundary)?,
+            arguments,
+        )?,
         CheckEngine::Tsgo => {
-            let Some((_, entry)) = lpm_plugin::try_cached_engine_sync("tsgo", None)? else {
+            let pin = super::tools::effective_tool_version(cwd, "tsgo")?;
+            let Some((_, entry)) = lpm_plugin::try_cached_engine_sync("tsgo", pin.as_deref())?
+            else {
                 return Ok(None);
             };
             Prepared {
@@ -128,6 +372,7 @@ pub fn try_check_sync(
             }
         }
     };
+    ensure_managed_check_cache_dir(&task.arguments)?;
     if !json_output {
         super::tools_ui::using_check_engine(match engine {
             CheckEngine::Tsc => "tsc",
@@ -150,28 +395,31 @@ pub fn try_check_sync(
 pub async fn check(
     cwd: &Path,
     args: &[String],
-    engine: CheckEngine,
+    cli_engine: Option<CheckEngine>,
     json_output: bool,
 ) -> Result<(), LpmError> {
     preflight(cwd, args)?;
+    let boundary = super::tool_runtime::boundary(cwd)?;
+    let engine = resolve_single_check_engine(cwd, &boundary, cli_engine)?;
     let arguments = Arguments::prepare(cwd, args, engine)?;
     validate_watch(arguments.watch, 1, json_output)?;
     let task = match engine {
-        CheckEngine::Tsc => {
-            let boundary = super::tool_runtime::boundary(cwd)?;
-            prepare_tsc(
-                cwd,
-                &boundary,
-                &InstalledRuntimes::new(&boundary)?,
-                arguments,
-            )?
-        }
-        CheckEngine::Tsgo => Prepared {
-            entry: lpm_plugin::ensure_engine("tsgo", None, json_output).await?,
-            path: None,
+        CheckEngine::Tsc => prepare_tsc(
+            cwd,
+            &boundary,
+            &InstalledRuntimes::new(&boundary)?,
             arguments,
-        },
+        )?,
+        CheckEngine::Tsgo => {
+            let pin = super::tools::effective_tool_version(cwd, "tsgo")?;
+            Prepared {
+                entry: lpm_plugin::ensure_engine("tsgo", pin.as_deref(), json_output).await?,
+                path: None,
+                arguments,
+            }
+        }
     };
+    ensure_managed_check_cache_dir(&task.arguments)?;
     if !json_output {
         super::tools_ui::using_check_engine(match engine {
             CheckEngine::Tsc => "tsc",
@@ -208,7 +456,7 @@ fn validate_watch(watch: bool, selected: usize, json: bool) -> Result<(), LpmErr
 pub async fn workspace(
     cwd: &Path,
     args: &[String],
-    engine: CheckEngine,
+    cli_engine: Option<CheckEngine>,
     filters: &[String],
     filter_prod: &[String],
     changed_files_ignore_pattern: &[String],
@@ -235,8 +483,15 @@ pub async fn workspace(
         affected_base.is_some(),
         affected_base.unwrap_or("main"),
     )?;
+    let root_configured = if cli_engine.is_some() {
+        None
+    } else {
+        read_configured_check_engine(&workspace.root)?
+    };
     if targets.is_empty() {
-        let arguments = Arguments::prepare(cwd, args, engine)?;
+        let fallback_engine =
+            resolve_check_engine(cwd, &workspace.root, cli_engine, root_configured)?;
+        let arguments = Arguments::prepare(cwd, args, fallback_engine)?;
         validate_watch(arguments.watch, 0, json_output)?;
         if fail_if_no_match {
             return Err(LpmError::Workspace(
@@ -261,31 +516,77 @@ pub async fn workspace(
         return Ok(());
     }
     let (mut unmet, mut ready) = selected_schedule_state(&graph, &targets)?;
-    let mut arguments = Vec::with_capacity(graph.len());
+    let root_tsgo_pin = super::tools::read_tool_version(&workspace.root, "tsgo")?;
+    struct MemberCheckPlan {
+        engine: CheckEngine,
+        tsgo_pin: Option<String>,
+        arguments: Arguments,
+    }
+    let mut member_plans: Vec<Result<MemberCheckPlan, PreparationFailure>> =
+        Vec::with_capacity(graph.len());
+    let mut any_valid_tsc = false;
+    let mut tsgo_pins_needed: Vec<Option<String>> = Vec::new();
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
-            arguments.push(Err(PreparationFailure::from(LpmError::Internal(
+            member_plans.push(Err(PreparationFailure::from(LpmError::Internal(
                 "member not selected".into(),
             ))));
             continue;
         }
-        let value = Arguments::prepare(&member.path, args, engine);
+        let member_engine = match resolve_check_engine(
+            &member.path,
+            &workspace.root,
+            cli_engine,
+            root_configured,
+        ) {
+            Ok(engine) => engine,
+            Err(error) => {
+                member_plans.push(Err(PreparationFailure::from(error)));
+                continue;
+            }
+        };
+        let value = Arguments::prepare(&member.path, args, member_engine);
         if let Ok(value) = &value {
             validate_watch(value.watch, targets.len(), json_output)?;
         }
-        arguments.push(value.map_err(PreparationFailure::from));
+        match value {
+            Ok(prepared_args) => {
+                let pin = if matches!(member_engine, CheckEngine::Tsgo) {
+                    match super::tools::read_tool_version(&member.path, "tsgo") {
+                        Ok(member_pin) => {
+                            let resolved = member_pin.or_else(|| root_tsgo_pin.clone());
+                            if !tsgo_pins_needed.contains(&resolved) {
+                                tsgo_pins_needed.push(resolved.clone());
+                            }
+                            resolved
+                        }
+                        Err(error) => {
+                            member_plans.push(Err(PreparationFailure::from(error)));
+                            continue;
+                        }
+                    }
+                } else {
+                    any_valid_tsc = true;
+                    None
+                };
+                member_plans.push(Ok(MemberCheckPlan {
+                    engine: member_engine,
+                    tsgo_pin: pin,
+                    arguments: prepared_args,
+                }));
+            }
+            Err(error) => member_plans.push(Err(PreparationFailure::from(error))),
+        }
     }
-    let any_valid = arguments.iter().any(Result::is_ok);
-    let native = if any_valid && matches!(engine, CheckEngine::Tsgo) {
-        Some(
-            lpm_plugin::ensure_engine("tsgo", None, json_output)
-                .await
-                .map_err(PreparationFailure::from),
-        )
-    } else {
-        None
-    };
-    let runtimes = if any_valid && matches!(engine, CheckEngine::Tsc) {
+    let mut tsgo_entries: HashMap<Option<String>, Result<PathBuf, PreparationFailure>> =
+        HashMap::with_capacity(tsgo_pins_needed.len());
+    for pin in tsgo_pins_needed {
+        let entry = lpm_plugin::ensure_engine("tsgo", pin.as_deref(), json_output)
+            .await
+            .map_err(PreparationFailure::from);
+        tsgo_entries.insert(pin, entry);
+    }
+    let runtimes = if any_valid_tsc {
         Some(InstalledRuntimes::new(&workspace.root)?)
     } else {
         None
@@ -293,21 +594,39 @@ pub async fn workspace(
     let tasks = graph
         .members
         .iter()
-        .zip(arguments)
-        .map(|(member, arguments)| {
-            arguments.and_then(|arguments| match &native {
-                Some(entry) => entry.clone().map(|entry| Prepared {
-                    entry,
-                    path: None,
-                    arguments,
-                }),
-                None => runtimes
-                    .as_ref()
-                    .ok_or_else(|| LpmError::Internal("runtime selection is unavailable".into()))
-                    .and_then(|runtimes| {
-                        prepare_tsc(&member.path, &workspace.root, runtimes, arguments)
-                    })
-                    .map_err(PreparationFailure::from),
+        .zip(member_plans)
+        .map(|(member, plan)| {
+            plan.and_then(|plan| {
+                let prepared = match plan.engine {
+                    CheckEngine::Tsgo => {
+                        let entry =
+                            tsgo_entries
+                                .get(&plan.tsgo_pin)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    Err(PreparationFailure::from(LpmError::Internal(
+                                        "tsgo engine was not prepared".into(),
+                                    )))
+                                })?;
+                        Prepared {
+                            entry,
+                            path: None,
+                            arguments: plan.arguments,
+                        }
+                    }
+                    CheckEngine::Tsc => runtimes
+                        .as_ref()
+                        .ok_or_else(|| {
+                            LpmError::Internal("runtime selection is unavailable".into())
+                        })
+                        .and_then(|runtimes| {
+                            prepare_tsc(&member.path, &workspace.root, runtimes, plan.arguments)
+                        })
+                        .map_err(PreparationFailure::from)?,
+                };
+                ensure_managed_check_cache_dir(&prepared.arguments)
+                    .map_err(PreparationFailure::from)?;
+                Ok(prepared)
             })
         })
         .collect::<Vec<_>>();
@@ -396,4 +715,54 @@ pub async fn workspace(
         return Err(LpmError::ExitCode(1));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_typescript_v7_handles_bom_and_prefers_root_dev_over_member_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member = root.join("packages").join("lib");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            "\u{feff}{\"name\":\"root\",\"devDependencies\":{\"typescript\":\"^7.1.0\"}}",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"lib","peerDependencies":{"typescript":">=5.0.0"}}"#,
+        )
+        .unwrap();
+
+        assert!(detect_typescript_v7_in_manifests(&member, root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_managed_check_cache_refuses_symlinked_leaf_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("package.json"), r#"{"name":"t"}"#).unwrap();
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        let target = dir.path().join("outside.txt");
+        std::fs::write(&target, "secret").unwrap();
+
+        let arguments = Arguments::prepare(root, &["-i".into()], CheckEngine::Tsc).unwrap();
+        let cache = arguments.managed_cache.as_ref().unwrap();
+        let check_dir = root.join(".lpm").join("cache").join("check");
+        std::fs::create_dir_all(&check_dir).unwrap();
+        std::os::unix::fs::symlink(&target, check_dir.join(&cache.file_name)).unwrap();
+
+        let err = ensure_managed_check_cache_dir(&arguments).unwrap_err();
+        assert!(err.to_string().contains("refusing"));
+
+        std::fs::remove_dir_all(root.join(".lpm").join("cache")).unwrap();
+        std::os::unix::fs::symlink(&target, root.join(".lpm").join("cache")).unwrap();
+        let dir_err = ensure_managed_check_cache_dir(&arguments).unwrap_err();
+        assert!(dir_err.to_string().contains("refusing"));
+    }
 }

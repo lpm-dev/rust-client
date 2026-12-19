@@ -1,7 +1,7 @@
 //! Validate `lpm.json > tools` keys against the plugin-backed set.
 //!
 //! `lpm.json` accepts an arbitrary `tools` map by serde shape, but
-//! only `oxlint`, `oxfmt`, and `rolldown` are plugin-backed and respect the pin.
+//! only `oxlint`, `oxfmt`, `rolldown`, and `tsgo` are plugin-backed and respect the pin.
 //! A user-pinned `typescript` (or any other tool) is silently dropped
 //! today — this helper surfaces the gap once per process invocation
 //! so the warning fires once even when workspace mode runs the same
@@ -15,7 +15,7 @@ use crate::install_ui;
 use std::path::Path;
 use std::sync::OnceLock;
 
-const PLUGIN_BACKED_TOOLS: &[&str] = &["oxlint", "oxfmt", "rolldown"];
+const PLUGIN_BACKED_TOOLS: &[&str] = &["oxlint", "oxfmt", "rolldown", "tsgo"];
 
 static WARNED: OnceLock<()> = OnceLock::new();
 
@@ -115,6 +115,7 @@ mod tests {
         tools.insert("oxlint".to_string(), "1.58.0".to_string());
         tools.insert("oxfmt".to_string(), "0.83.0".to_string());
         tools.insert("rolldown".to_string(), "1.0.2".to_string());
+        tools.insert("tsgo".to_string(), "7.1.2".to_string());
         tools.insert("typescript".to_string(), "5.4.0".to_string());
         tools.insert("eslint".to_string(), "9.0.0".to_string());
 
@@ -128,6 +129,7 @@ mod tests {
         tools.insert("oxlint".to_string(), "1.58.0".to_string());
         tools.insert("oxfmt".to_string(), "0.83.0".to_string());
         tools.insert("rolldown".to_string(), "1.0.2".to_string());
+        tools.insert("tsgo".to_string(), "7.1.2".to_string());
 
         assert!(collect_unsupported(&tools).is_empty());
     }
@@ -158,7 +160,7 @@ mod tests {
 
         assert_eq!(
             warning,
-            "lpm.json: tools.typescript, tools.eslint ignored — only oxlint, oxfmt, and rolldown are plugin-backed today"
+            "lpm.json: tools.typescript, tools.eslint ignored — only oxlint, oxfmt, rolldown, and tsgo are plugin-backed today"
         );
     }
 

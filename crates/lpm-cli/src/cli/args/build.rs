@@ -120,9 +120,9 @@ pub(crate) struct CheckArgs {
     /// Exit non-zero if no workspace package matches the filter set.
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
-    /// Type-check engine to run.
-    #[arg(long, value_enum, default_value_t = CheckEngine::Tsc)]
-    pub(crate) engine: CheckEngine,
+    /// Type-check engine to run (overrides lpm.json check.engine and auto-detection).
+    #[arg(long, value_enum)]
+    pub(crate) engine: Option<CheckEngine>,
     /// Extra arguments passed to the selected engine.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,

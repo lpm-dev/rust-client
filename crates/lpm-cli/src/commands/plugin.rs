@@ -178,24 +178,27 @@ async fn local_managed_tool_rows() -> Result<Vec<ManagedToolRow>, LpmError> {
         let installed = lpm_plugin::store::list_installed_versions(def.name)?;
         rows.push(local_managed_tool_row(def.name, installed, selected));
     }
-    let selected_rolldown = lpm_plugin::get_latest_engine_version("rolldown")?;
-    let installed_rolldown = lpm_plugin::list_installed_engine_versions("rolldown")?;
-    rows.push(local_managed_tool_row(
-        "rolldown",
-        installed_rolldown,
-        selected_rolldown,
-    ));
+    for &engine_name in lpm_plugin::user_facing_engine_tool_names() {
+        let selected = lpm_plugin::get_latest_engine_version(engine_name)?;
+        let installed = lpm_plugin::list_installed_engine_versions(engine_name)?;
+        rows.push(local_managed_tool_row(engine_name, installed, selected));
+    }
     Ok(rows)
 }
 
 async fn upstream_managed_tool_rows() -> Result<Vec<ManagedToolRow>, LpmError> {
     let plugin_latest = lpm_plugin::versions::get_all_latest_versions().await;
     let defs = sorted_plugin_defs();
-    let (plugin_upstreams, rolldown_upstream) = futures::join!(
+    let engine_names = lpm_plugin::user_facing_engine_tool_names();
+    let (plugin_upstreams, engine_upstreams) = futures::join!(
         lpm_plugin::versions::peek_latest_from_github_batch(&defs),
-        lpm_plugin::peek_latest_engine_version("rolldown"),
+        futures::future::join_all(
+            engine_names
+                .iter()
+                .map(|name| lpm_plugin::peek_latest_engine_version(name))
+        ),
     );
-    let mut rows = Vec::with_capacity(defs.len() + 1);
+    let mut rows = Vec::with_capacity(defs.len() + engine_names.len());
     for (def, upstream) in defs.into_iter().zip(plugin_upstreams) {
         let current = plugin_latest
             .get(def.name)
@@ -207,15 +210,17 @@ async fn upstream_managed_tool_rows() -> Result<Vec<ManagedToolRow>, LpmError> {
         });
     }
 
-    let current = lpm_plugin::get_latest_engine_version("rolldown")?;
-    match rolldown_upstream {
-        Ok(latest) => rows.push(managed_engine_row("rolldown", current, latest, None)?),
-        Err(error) => rows.push(managed_engine_row(
-            "rolldown",
-            current.clone(),
-            current,
-            Some(error),
-        )?),
+    for (&engine_name, engine_upstream) in engine_names.iter().zip(engine_upstreams) {
+        let current = lpm_plugin::get_latest_engine_version(engine_name)?;
+        match engine_upstream {
+            Ok(latest) => rows.push(managed_engine_row(engine_name, current, latest, None)?),
+            Err(error) => rows.push(managed_engine_row(
+                engine_name,
+                current.clone(),
+                current,
+                Some(error),
+            )?),
+        }
     }
     Ok(rows)
 }
@@ -341,7 +346,7 @@ fn remove(name: &str, json_output: bool) -> Result<(), LpmError> {
 
     const RETIRED_PLUGINS: &[&str] = &["biome"];
 
-    if plugin == "rolldown" {
+    if lpm_plugin::user_facing_engine_tool_names().contains(&plugin) {
         return remove_engine_plugin(plugin, version, json_output);
     }
     if lpm_plugin::registry::get_plugin(plugin).is_none() && !RETIRED_PLUGINS.contains(&plugin) {
@@ -441,7 +446,7 @@ async fn update(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmE
 
         // Update specific plugin
         let previous = latest_installed_version(name)?;
-        let version = if name == "rolldown" {
+        let version = if lpm_plugin::user_facing_engine_tool_names().contains(&name) {
             if json_output {
                 lpm_plugin::update_engine(name).await?
             } else {
@@ -501,31 +506,71 @@ async fn update(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmE
             }));
         }
 
-        let installed_rolldown = lpm_plugin::list_installed_engine_versions("rolldown")?;
-        if !installed_rolldown.is_empty() {
-            let previous = installed_rolldown.last().map(String::as_str);
-            let version = if json_output {
-                lpm_plugin::update_engine("rolldown").await?
-            } else {
-                let mut observer = render_engine_update_event;
-                lpm_plugin::update_engine_with_observer("rolldown", &mut observer).await?
-            };
-            if !json_output {
-                install_ui::done_line(format_update_message("rolldown", previous, &version));
+        let mut engine_errors: Vec<(String, String)> = Vec::new();
+        for &engine_name in lpm_plugin::user_facing_engine_tool_names() {
+            let installed_engine = lpm_plugin::list_installed_engine_versions(engine_name)?;
+            if !installed_engine.is_empty() {
+                let previous = installed_engine.last().map(String::as_str);
+                let result = if json_output {
+                    lpm_plugin::update_engine(engine_name).await
+                } else {
+                    let mut observer = render_engine_update_event;
+                    lpm_plugin::update_engine_with_observer(engine_name, &mut observer).await
+                };
+                match result {
+                    Ok(version) => {
+                        if !json_output {
+                            install_ui::done_line(format_update_message(
+                                engine_name,
+                                previous,
+                                &version,
+                            ));
+                        }
+                        updated.push(serde_json::json!({
+                            "plugin": engine_name,
+                            "version": version,
+                        }));
+                    }
+                    Err(error) => {
+                        if !json_output {
+                            install_ui::warn_untrusted(&format!(
+                                "Failed to update {engine_name}: {error}"
+                            ));
+                        }
+                        engine_errors.push((engine_name.to_string(), error.to_string()));
+                    }
+                }
             }
-            updated.push(serde_json::json!({
-                "plugin": "rolldown",
-                "version": version,
-            }));
         }
 
         if json_output {
-            let json = serde_json::json!({
-                "success": true,
+            let mut json = serde_json::json!({
+                "success": engine_errors.is_empty(),
                 "updated": updated,
                 "count": updated.len(),
             });
+            if !engine_errors.is_empty() {
+                json["errors"] = serde_json::json!(
+                    engine_errors
+                        .iter()
+                        .map(|(plugin, message)| serde_json::json!({
+                            "plugin": plugin,
+                            "error": message,
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
+            if !engine_errors.is_empty() {
+                return Err(LpmError::ExitCode(1));
+            }
+        } else if !engine_errors.is_empty() {
+            let detail = engine_errors
+                .into_iter()
+                .map(|(plugin, msg)| format!("{plugin}: {msg}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(LpmError::Engine(detail));
         } else if updated.is_empty() {
             install_ui::warn("No managed plugins installed to update");
             eprintln!(
@@ -541,7 +586,7 @@ async fn update(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmE
 }
 
 fn latest_installed_version(plugin_name: &str) -> Result<Option<String>, LpmError> {
-    if plugin_name == "rolldown" {
+    if lpm_plugin::user_facing_engine_tool_names().contains(&plugin_name) {
         let installed = lpm_plugin::list_installed_engine_versions(plugin_name)?;
         return Ok(installed.last().cloned());
     }
