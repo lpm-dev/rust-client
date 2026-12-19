@@ -1092,11 +1092,9 @@ pub(super) fn own_workspace_peer_links(
                     leave_out(&format_args!("{range} names no workspace member"));
                     continue;
                 };
-                if let Err(reason) = lpm_workspace::validate_workspace_protocol_version(
-                    name,
-                    range,
-                    &member.version,
-                ) {
+                if let Err(reason) =
+                    lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
+                {
                     leave_out(&reason);
                     continue;
                 }
@@ -1208,9 +1206,8 @@ impl WorkspaceMemberIndex {
                     .unwrap_or_else(|_| member.package_dir.clone());
                 by_dir.entry(canonical).or_insert(index);
                 if member.source_dir != member.package_dir {
-                    let source_canonical = canonicalize(&member.source_dir).unwrap_or_else(|_| {
-                        super::package::link_folder_path(&member.source_dir)
-                    });
+                    let source_canonical = canonicalize(&member.source_dir)
+                        .unwrap_or_else(|_| super::package::link_folder_path(&member.source_dir));
                     by_dir.entry(source_canonical).or_insert(index);
                 }
             }
@@ -1628,7 +1625,8 @@ pub(super) fn extract_workspace_protocol_deps(
     let mut workspace_names: Vec<(String, String)> = deps
         .iter()
         .filter(|(_, range)| {
-            range.starts_with("workspace:") && lpm_workspace::workspace_relative_path(range).is_none()
+            range.starts_with("workspace:")
+                && lpm_workspace::workspace_relative_path(range).is_none()
         })
         .map(|(name, range)| (name.clone(), range.clone()))
         .collect();
@@ -1699,7 +1697,8 @@ pub(super) fn extract_indexed_workspace_protocol_deps(
     let mut workspace_names: Vec<(&String, &String)> = deps
         .iter()
         .filter(|(_, range)| {
-            range.starts_with("workspace:") && lpm_workspace::workspace_relative_path(range).is_none()
+            range.starts_with("workspace:")
+                && lpm_workspace::workspace_relative_path(range).is_none()
         })
         .collect();
     if workspace_names.is_empty() {

@@ -3377,9 +3377,9 @@ pub(super) fn catalog_resolutions_for_lockfile(
         if !override_applied {
             continue;
         }
-        let installed =
-            resolved_catalog_version_from_install_packages(resolution, packages).is_some()
-                || linked_member_versions.contains_key(&resolution.package_name);
+        let installed = resolved_catalog_version_from_install_packages(resolution, packages)
+            .is_some()
+            || linked_member_versions.contains_key(&resolution.package_name);
         if installed {
             push_catalog_resolution(&mut catalog_resolutions, resolution.clone());
         }
@@ -3577,8 +3577,8 @@ fn lockfile_catalog_snapshots_match_rows(
         .flat_map(|entries| entries.iter())
         .filter(|(package_name, _)| !looked_up_as_root(package_name))
         .flat_map(|(package_name, entry)| {
-            let alias_target = lpm_resolver::ranges::parse_npm_alias(&entry.specifier)
-                .map(|alias| alias.target);
+            let alias_target =
+                lpm_resolver::ranges::parse_npm_alias(&entry.specifier).map(|alias| alias.target);
             std::iter::once(package_name.clone()).chain(alias_target)
         })
         .collect();

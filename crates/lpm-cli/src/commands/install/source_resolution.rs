@@ -2273,7 +2273,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             HashMap::with_capacity(tarball_url_specs.len());
 
         for (local_name, url, declared_integrity) in tarball_url_specs {
-            let display_url = install_ui::safe_url_for_display(&url);
+            let display_url = install_ui::safe_url_origin(&url);
             let is_optional = inherited_optional_registry_roots.contains(&local_name);
             if strict_integrity && declared_integrity.is_none() {
                 return Err(LpmError::InstallPolicy(format!(

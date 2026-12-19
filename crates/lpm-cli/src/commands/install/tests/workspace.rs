@@ -106,8 +106,7 @@ fn ambiguous_duplicate_workspace_member_semver_dep_fails_closed() {
     assert!(err.to_string().contains("multiple workspace members"));
 
     let mut non_matching_deps = HashMap::from([("internal-lib".to_string(), "^2.0.0".to_string())]);
-    let extracted =
-        extract_matching_workspace_semver_deps(&mut non_matching_deps, &index).unwrap();
+    let extracted = extract_matching_workspace_semver_deps(&mut non_matching_deps, &index).unwrap();
     assert!(extracted.is_empty());
 }
 
@@ -565,7 +564,10 @@ fn extract_workspace_protocol_deps_leaves_relative_path_workspace_spec_for_path_
     let root = dir.path();
     write_workspace_for_install_tests(
         root,
-        &[("drizzle-kit", "drizzle-kit"), ("drizzle-seed", "drizzle-seed")],
+        &[
+            ("drizzle-kit", "drizzle-kit"),
+            ("drizzle-seed", "drizzle-seed"),
+        ],
     );
     std::fs::write(
         root.join("drizzle-seed/package.json"),

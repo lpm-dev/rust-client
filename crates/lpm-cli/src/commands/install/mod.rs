@@ -101,8 +101,8 @@ pub(crate) use github_source::github_archive_url;
 use gitignore::*;
 use lifecycle::*;
 use linking::*;
-pub(crate) use lockfile::{expand_override_map_references, filter_unsupported_yarn_resolutions};
 use lockfile::*;
+pub(crate) use lockfile::{expand_override_map_references, filter_unsupported_yarn_resolutions};
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
 pub(crate) use manifest::finalize_packages_in_manifest;
@@ -1654,9 +1654,7 @@ async fn run_install_pipeline(
                     Err(runtime_err @ (LpmError::Lockfile(_) | LpmError::InstallPolicy(_))) => {
                         return Err(runtime_err);
                     }
-                    Err(runtime_err)
-                        if lpm_common::platform::detect_libc() == Some("musl") =>
-                    {
+                    Err(runtime_err) if lpm_common::platform::detect_libc() == Some("musl") => {
                         return Err(runtime_err);
                     }
                     Err(_) => return Err(err),

@@ -236,9 +236,9 @@ impl NpmRange {
     }
 
     pub fn is_latest_tag(&self) -> bool {
-        self.dist_tags
-            .as_deref()
-            .is_some_and(|spec| spec.primary == "latest" && !spec.union_with_semver && spec.extra.is_empty())
+        self.dist_tags.as_deref().is_some_and(|spec| {
+            spec.primary == "latest" && !spec.union_with_semver && spec.extra.is_empty()
+        })
     }
 
     pub fn dist_tag(&self) -> Option<&str> {
@@ -272,7 +272,9 @@ impl NpmRange {
             None => self
                 .parsed
                 .narrow_descending_by(descending, NpmVersion::as_semver),
-            Some(spec) if !spec.union_with_semver && spec.extra.is_empty() && spec.primary == "latest" => {
+            Some(spec)
+                if !spec.union_with_semver && spec.extra.is_empty() && spec.primary == "latest" =>
+            {
                 self.parsed
                     .narrow_descending_by(descending, NpmVersion::as_semver)
             }

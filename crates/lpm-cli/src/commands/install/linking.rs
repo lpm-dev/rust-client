@@ -564,11 +564,7 @@ fn pnpm_hoist_glob_matches(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
-fn matches_pnpm_public_hoist_patterns(
-    positives: &[&str],
-    negatives: &[&str],
-    name: &str,
-) -> bool {
+fn matches_pnpm_public_hoist_patterns(positives: &[&str], negatives: &[&str], name: &str) -> bool {
     if positives.is_empty() {
         return false;
     }

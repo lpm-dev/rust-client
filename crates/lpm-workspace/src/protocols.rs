@@ -7,10 +7,7 @@ use crate::discovery::Workspace;
 /// (e.g. `workspace:./pkg/dist`, `workspace:../core`, `workspace:.`, `workspace:..`).
 pub fn workspace_relative_path(raw_specifier: &str) -> Option<&str> {
     let protocol = raw_specifier.strip_prefix("workspace:")?;
-    if matches!(protocol, "." | "..")
-        || protocol.starts_with("./")
-        || protocol.starts_with("../")
-    {
+    if matches!(protocol, "." | "..") || protocol.starts_with("./") || protocol.starts_with("../") {
         Some(protocol)
     } else {
         None

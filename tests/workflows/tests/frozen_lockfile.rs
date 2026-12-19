@@ -2151,11 +2151,8 @@ fn a_ci_install_of_a_package_in_a_member_of_a_broken_workspace_stops_before_its_
     let project = workspace_with_hooked_lib();
     write_app(&project, &[]);
     install_workspace_once(&project);
-    // The workspace now fails discovery: two members are named `lib`.
-    project.write_file(
-        "packages/lib-copy/package.json",
-        r#"{ "name": "lib", "version": "1.0.0" }"#,
-    );
+    // The workspace now fails discovery: a member manifest is malformed JSON.
+    project.write_file("packages/lib-copy/package.json", "{not valid json");
     let files = ["lpm.lock", "packages/app/package.json"];
     let before: Vec<_> = files
         .iter()
@@ -2204,7 +2201,7 @@ fn a_ci_install_of_a_package_in_a_member_of_a_broken_workspace_stops_before_its_
 #[test]
 fn a_ci_install_of_a_package_below_a_broken_inner_workspace_stops_before_its_script_policy() {
     // An unlocked outer workspace whose member `app` declares a workspace of
-    // its own, with two members of the same name. `app/dist` has a lockfile.
+    // its own, with a malformed member manifest. `app/dist` has a lockfile.
     let project = TempProject::empty(
         r#"{ "name": "outer", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] }"#,
     );
@@ -2212,14 +2209,7 @@ fn a_ci_install_of_a_package_below_a_broken_inner_workspace_stops_before_its_scr
         "packages/app/package.json",
         r#"{ "name": "app", "version": "1.0.0", "private": true, "workspaces": ["modules/*"] }"#,
     );
-    project.write_file(
-        "packages/app/modules/a/package.json",
-        r#"{ "name": "dup", "version": "1.0.0" }"#,
-    );
-    project.write_file(
-        "packages/app/modules/b/package.json",
-        r#"{ "name": "dup", "version": "1.0.0" }"#,
-    );
+    project.write_file("packages/app/modules/dup/package.json", "{not valid json");
     project.write_file(
         "packages/app/dist/package.json",
         r#"{ "name": "app-dist", "version": "1.0.0" }"#,

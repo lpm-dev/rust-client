@@ -798,10 +798,9 @@ fn resolve_peer_binding_ref<'a>(
                     newest_candidate = Some(candidate);
                 }
                 let satisfies = peer_range.is_none_or(|range| match peer_info {
-                    Some(info) => range
-                        .satisfies_with_dist_tag_lookup(&candidate.version, |tag| {
-                            info.dist_tag_version(tag)
-                        }),
+                    Some(info) => range.satisfies_with_dist_tag_lookup(&candidate.version, |tag| {
+                        info.dist_tag_version(tag)
+                    }),
                     None => range.satisfies(&candidate.version),
                 });
                 if satisfies
@@ -939,9 +938,8 @@ pub fn check_unmet_peers_with_removed_peers_and_root_package(
             });
             let range_matches_version = |version: &NpmVersion| {
                 parsed_range.is_none_or(|range| match peer_info {
-                    Some(info) => {
-                        range.satisfies_with_dist_tag_lookup(version, |tag| info.dist_tag_version(tag))
-                    }
+                    Some(info) => range
+                        .satisfies_with_dist_tag_lookup(version, |tag| info.dist_tag_version(tag)),
                     None => range.satisfies(version),
                 })
             };

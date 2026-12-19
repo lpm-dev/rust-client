@@ -1493,10 +1493,9 @@ fn parse_target(raw_key: &str, raw_target: &str) -> Result<OverrideTarget, Overr
         }
         let looks_like_protocol_range = body == "latest"
             || body.eq_ignore_ascii_case("x")
-            || body
-                .as_bytes()
-                .first()
-                .is_some_and(|b| matches!(b, b'^' | b'~' | b'>' | b'<' | b'=' | b'*' | b'0'..=b'9'))
+            || body.as_bytes().first().is_some_and(|b| {
+                matches!(b, b'^' | b'~' | b'>' | b'<' | b'=' | b'*' | b'0'..=b'9')
+            })
             || (matches!(body.as_bytes().first(), Some(b'v' | b'V'))
                 && body.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
         if looks_like_protocol_range && let Ok(range) = NpmRangeMatcher::parse(body) {
@@ -2627,10 +2626,7 @@ mod tests {
     fn find_unconditional_alias_defers_to_more_specific_ranged_alias() {
         let set = OverrideSet::parse(
             &map(&[]),
-            &map(&[
-                ("foo@^1.0.0", "npm:bar@^2.0.0"),
-                ("foo", "npm:baz@^3.0.0"),
-            ]),
+            &map(&[("foo@^1.0.0", "npm:bar@^2.0.0"), ("foo", "npm:baz@^3.0.0")]),
             &map(&[]),
         )
         .expect("overrides must parse");

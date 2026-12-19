@@ -160,125 +160,127 @@ pub(super) fn create_bin_links_v2(
             if !is_direct(&v2t.target) || (v2t.target.is_direct != direct_pass) {
                 continue;
             }
-        let key = match key_map.get_for(v2t) {
-            Some(k) => k,
-            None => continue,
-        };
-        let compatibility_pkg_dir = compatibility_links.package_dir_for_key(key);
-        let pkg_dir = compatibility_pkg_dir
-            .map_or_else(|| store.paths().link_package_dir(key), Path::to_path_buf);
-        pkg_json_path.clear();
-        pkg_json_path.push(&pkg_dir);
-        pkg_json_path.push("package.json");
+            let key = match key_map.get_for(v2t) {
+                Some(k) => k,
+                None => continue,
+            };
+            let compatibility_pkg_dir = compatibility_links.package_dir_for_key(key);
+            let pkg_dir = compatibility_pkg_dir
+                .map_or_else(|| store.paths().link_package_dir(key), Path::to_path_buf);
+            pkg_json_path.clear();
+            pkg_json_path.push(&pkg_dir);
+            pkg_json_path.push("package.json");
 
-        // Read once; treat I/O failure as "no bin" (equivalent to the old
-        // exists() check but saves one stat(2) syscall per direct dep).
-        let content = match lpm_common::read_file_capped(
-            &pkg_json_path,
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
+            // Read once; treat I/O failure as "no bin" (equivalent to the old
+            // exists() check but saves one stat(2) syscall per direct dep).
+            let content = match lpm_common::read_file_capped(
+                &pkg_json_path,
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            ) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
 
-        if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
-            continue;
-        }
-
-        let bin_config = match lpm_workspace::parse_bin_field(&content) {
-            Ok(Some(b)) => b,
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::debug!(
-                    "virtual-store linker: skipping bin links for {}: failed to parse package.json: {e}",
-                    v2t.target.name
-                );
-                continue;
-            }
-        };
-        let entries = bin_config.entries(&v2t.target.name);
-        if entries.is_empty() {
-            continue;
-        }
-        let needs_project_node_path =
-            compatibility_pkg_dir.is_none() && manifest_needs_bin_compatibility(&content);
-
-        for (cmd_name, bin_rel_path) in entries {
-            // Reject bin entries whose key would write outside `.bin/`
-            // or shadow path components — same bar as v1's hoisted
-            // emitter (lib.rs). Warn-and-skip rather than fail-install
-            // so one malformed entry doesn't abort the whole link.
-            if let Err(reason) = validate_bin_name(&cmd_name, &v2t.target.name) {
-                tracing::warn!(
-                    "virtual-store linker: rejecting bin \"{cmd_name}\" from {}: {reason}",
-                    v2t.target.name
-                );
+            if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
                 continue;
             }
 
-            // Use validate_bin_target as a *guard only* — the canonical
-            // return value is discarded. Downstream `pathdiff::diff_paths`
-            // expects bin_target and bin_dir in the same canonical
-            // (or same non-canonical) form, and v2's bin_dir is built
-            // from the raw project_dir. Mixing forms (canonical target,
-            // raw bin_dir) produces malformed symlinks on macOS, where
-            // `/var/folders/...` and `/private/var/folders/...` share no
-            // prefix until both are canonicalised.
-            //
-            // The guard call still enforces:
-            // - rejection of `..` components in script_path
-            // - rejection of bin_rel_path whose canonical resolve
-            //   escapes the package dir (e.g. via an in-package symlink
-            //   pointing outside)
-            // - rejection of missing files (canonicalize fails)
-            if let Err(reason) = validate_bin_target_confined(&pkg_dir, &bin_rel_path) {
-                tracing::warn!(
-                    "virtual-store linker: rejecting bin {cmd_name} from {}: {reason}",
-                    v2t.target.name
-                );
-                continue;
-            }
-            bin_target.clear();
-            bin_target.push(&pkg_dir);
-            bin_target.push(&bin_rel_path);
-            #[cfg(unix)]
-            let unix_invocation = match unix_bin_invocation(&bin_target) {
-                Ok(invocation) => invocation,
-                Err(error) => {
-                    tracing::warn!(
-                        "virtual-store linker: skipping bin {cmd_name} from {}: {error}",
+            let bin_config = match lpm_workspace::parse_bin_field(&content) {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::debug!(
+                        "virtual-store linker: skipping bin links for {}: failed to parse package.json: {e}",
                         v2t.target.name
                     );
                     continue;
                 }
             };
-            // The project's root link leads to the same package directory,
-            // except for a compatibility copy, which lives in the project.
-            #[cfg(windows)]
-            let target = match (compatibility_pkg_dir, root_link_names(&v2t.target).first()) {
-                (None, Some(root_name)) => project_node_modules.join(root_name).join(&bin_rel_path),
-                _ => bin_target.clone(),
-            };
-            #[cfg(unix)]
-            let target = bin_target.clone();
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let claim_key = cmd_name.to_ascii_lowercase();
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let claim_key = cmd_name.clone();
-            if !direct_pass && claimed_direct_cmds.contains(&claim_key) {
+            let entries = bin_config.entries(&v2t.target.name);
+            if entries.is_empty() {
                 continue;
             }
-            if direct_pass {
-                claimed_direct_cmds.insert(claim_key);
-            }
-            specs.push(BinLinkSpec {
-                cmd_name,
-                target,
-                needs_project_node_path,
+            let needs_project_node_path =
+                compatibility_pkg_dir.is_none() && manifest_needs_bin_compatibility(&content);
+
+            for (cmd_name, bin_rel_path) in entries {
+                // Reject bin entries whose key would write outside `.bin/`
+                // or shadow path components — same bar as v1's hoisted
+                // emitter (lib.rs). Warn-and-skip rather than fail-install
+                // so one malformed entry doesn't abort the whole link.
+                if let Err(reason) = validate_bin_name(&cmd_name, &v2t.target.name) {
+                    tracing::warn!(
+                        "virtual-store linker: rejecting bin \"{cmd_name}\" from {}: {reason}",
+                        v2t.target.name
+                    );
+                    continue;
+                }
+
+                // Use validate_bin_target as a *guard only* — the canonical
+                // return value is discarded. Downstream `pathdiff::diff_paths`
+                // expects bin_target and bin_dir in the same canonical
+                // (or same non-canonical) form, and v2's bin_dir is built
+                // from the raw project_dir. Mixing forms (canonical target,
+                // raw bin_dir) produces malformed symlinks on macOS, where
+                // `/var/folders/...` and `/private/var/folders/...` share no
+                // prefix until both are canonicalised.
+                //
+                // The guard call still enforces:
+                // - rejection of `..` components in script_path
+                // - rejection of bin_rel_path whose canonical resolve
+                //   escapes the package dir (e.g. via an in-package symlink
+                //   pointing outside)
+                // - rejection of missing files (canonicalize fails)
+                if let Err(reason) = validate_bin_target_confined(&pkg_dir, &bin_rel_path) {
+                    tracing::warn!(
+                        "virtual-store linker: rejecting bin {cmd_name} from {}: {reason}",
+                        v2t.target.name
+                    );
+                    continue;
+                }
+                bin_target.clear();
+                bin_target.push(&pkg_dir);
+                bin_target.push(&bin_rel_path);
                 #[cfg(unix)]
-                unix_invocation,
-            });
-        }
+                let unix_invocation = match unix_bin_invocation(&bin_target) {
+                    Ok(invocation) => invocation,
+                    Err(error) => {
+                        tracing::warn!(
+                            "virtual-store linker: skipping bin {cmd_name} from {}: {error}",
+                            v2t.target.name
+                        );
+                        continue;
+                    }
+                };
+                // The project's root link leads to the same package directory,
+                // except for a compatibility copy, which lives in the project.
+                #[cfg(windows)]
+                let target = match (compatibility_pkg_dir, root_link_names(&v2t.target).first()) {
+                    (None, Some(root_name)) => {
+                        project_node_modules.join(root_name).join(&bin_rel_path)
+                    }
+                    _ => bin_target.clone(),
+                };
+                #[cfg(unix)]
+                let target = bin_target.clone();
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                let claim_key = cmd_name.to_ascii_lowercase();
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let claim_key = cmd_name.clone();
+                if !direct_pass && claimed_direct_cmds.contains(&claim_key) {
+                    continue;
+                }
+                if direct_pass {
+                    claimed_direct_cmds.insert(claim_key);
+                }
+                specs.push(BinLinkSpec {
+                    cmd_name,
+                    target,
+                    needs_project_node_path,
+                    #[cfg(unix)]
+                    unix_invocation,
+                });
+            }
         }
     }
 

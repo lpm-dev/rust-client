@@ -703,32 +703,6 @@ pub fn safe_url_origin(raw: &str) -> String {
         .unwrap_or_else(|| "remote-url".to_owned())
 }
 
-/// Format a URL for terminal diagnostics keeping `scheme://host[:port]` plus
-/// an archive filename (`…/<file>.tgz`) when present, while stripping userinfo,
-/// intermediate path segments (which may hold registry tokens), query params,
-/// fragments, and control chars.
-pub fn safe_url_for_display(raw: &str) -> String {
-    let Ok(parsed) = reqwest::Url::parse(raw) else {
-        return "remote-url".to_owned();
-    };
-    let origin = parsed.origin().ascii_serialization();
-    if origin == "null" {
-        return "remote-url".to_owned();
-    }
-    let archive_name = parsed
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .filter(|seg| {
-            !seg.is_empty()
-                && (seg.ends_with(".tgz") || seg.ends_with(".tar.gz") || seg.ends_with(".tar"))
-        });
-    let full = match archive_name {
-        Some(file) => format!("{origin}/…/{file}"),
-        None => origin,
-    };
-    mask_then_sanitize_inline(&full).into_owned()
-}
-
 pub fn safe_package_source_identity(raw: &str) -> String {
     lpm_lockfile::safe_source_identity(raw)
 }
@@ -1519,29 +1493,6 @@ mod tests {
             ),
             "https://example.test"
         );
-    }
-
-    #[test]
-    fn safe_url_for_display_redacts_path_tokens_and_keeps_archive_basename() {
-        assert_eq!(
-            super::safe_url_for_display(
-                "https://user:secret@npm.fury.io/fury-secret-token/@org/pkg/-/pkg-1.0.0.tgz?token=abc#frag"
-            ),
-            "https://npm.fury.io/…/pkg-1.0.0.tgz"
-        );
-        assert_eq!(
-            super::safe_url_for_display("https://example.test/secret-path-token"),
-            "https://example.test"
-        );
-        assert_eq!(
-            super::safe_url_for_display("https://example.test/"),
-            "https://example.test"
-        );
-        assert_eq!(
-            super::safe_url_for_display("file:///etc/passwd"),
-            "remote-url"
-        );
-        assert_eq!(super::safe_url_for_display("not a url"), "remote-url");
     }
 
     #[test]

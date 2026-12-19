@@ -867,8 +867,7 @@ fn catalog_snapshot_skips_override_catalog_entry_when_package_not_installed() {
         &[],
         &HashMap::new(),
     );
-    let snapshot =
-        super::catalog_snapshot_from_install_packages(&selected, &[], &HashMap::new());
+    let snapshot = super::catalog_snapshot_from_install_packages(&selected, &[], &HashMap::new());
     assert!(
         snapshot.is_ok(),
         "override catalog entry not present in installed packages should not fail catalog snapshot: {snapshot:?}"

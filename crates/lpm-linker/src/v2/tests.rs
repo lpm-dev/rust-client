@@ -2062,7 +2062,10 @@ fn publicly_hoisted_transitive_bin_never_overwrites_direct_dependency_bin() {
                 "package.json",
                 br#"{"name":"eslint","version":"9.0.0","bin":{"eslint":"./bin/real.js"}}"#,
             ),
-            ("bin/real.js", b"#!/usr/bin/env node\nconsole.log('real');\n"),
+            (
+                "bin/real.js",
+                b"#!/usr/bin/env node\nconsole.log('real');\n",
+            ),
         ],
     );
 
@@ -2094,9 +2097,9 @@ fn publicly_hoisted_transitive_bin_never_overwrites_direct_dependency_bin() {
     )
     .unwrap();
 
-    let bin_dir = project.join("node_modules").join(".bin");
     #[cfg(unix)]
     {
+        let bin_dir = project.join("node_modules").join(".bin");
         let eslint_path = bin_dir.join("eslint");
         let eslint_ref = std::fs::read_link(&eslint_path).map_or_else(
             |_| std::fs::read_to_string(&eslint_path).unwrap(),

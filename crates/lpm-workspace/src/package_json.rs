@@ -507,7 +507,9 @@ fn merge_default_catalog(
         .iter()
         .filter_map(|(key, val)| val.as_str().map(|s| (key.clone(), s.to_string())))
         .collect();
-    into.entry("default".to_string()).or_default().extend(entries);
+    into.entry("default".to_string())
+        .or_default()
+        .extend(entries);
 }
 
 fn catalogs_from_package_json_object(

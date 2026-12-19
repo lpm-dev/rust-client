@@ -748,11 +748,9 @@ impl ResolveState {
                 };
             if self.overrides.has_aliases()
                 && !self.promoted_source_parents.contains_key(name)
-                && let Some(entry) = self.overrides.find_unconditional_alias(
-                    &canonical_name,
-                    None,
-                    None,
-                )
+                && let Some(entry) =
+                    self.overrides
+                        .find_unconditional_alias(&canonical_name, None, None)
                 && let Some((alias_pkg, alias_target)) = entry.target.as_alias()
             {
                 let hit = OverrideHit::aliased(entry, canonical_name.clone(), None, None);
@@ -1048,7 +1046,8 @@ impl ResolveState {
                                 if let Some(&target_id) = selected_peer_bindings
                                     .and_then(|bindings| bindings.get(peer_name))
                                 {
-                                    let effective_target = id_to_canonical[target_id as usize].as_str();
+                                    let effective_target =
+                                        id_to_canonical[target_id as usize].as_str();
                                     let version = &id_to_version[target_id as usize];
                                     return Some(
                                         lpm_common::PeerEdge::registry(

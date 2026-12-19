@@ -3644,7 +3644,7 @@ mod tests {
 
     #[test]
     fn discover_workspace_admits_duplicate_member_package_names_while_protocol_rejects_ambiguous_lookup()
-    {
+     {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(dir.path(), r#"{"name":"root","workspaces":["packages/*"]}"#);
         let first = dir.path().join("packages/first");
@@ -3667,7 +3667,8 @@ mod tests {
     }
 
     #[test]
-    fn discover_workspace_admits_root_and_member_name_collision_while_release_discovery_rejects_it() {
+    fn discover_workspace_admits_root_and_member_name_collision_while_release_discovery_rejects_it()
+    {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(
             dir.path(),
@@ -3682,8 +3683,8 @@ mod tests {
             .expect("workspace discovered");
         assert_eq!(workspace.members.len(), 1);
 
-        let open_root = cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority())
-            .unwrap();
+        let open_root =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
         let error = discover_release_workspace_from_open_root(dir.path(), &open_root, dir.path())
             .expect_err("release workspace discovery must still reject duplicate package names");
         let message = error.to_string();

@@ -3947,9 +3947,7 @@ fn publish_bytes_no_replace(path: &Path, bytes: &[u8], cap: u64) -> Result<(), L
 fn is_hardlink_limit_or_unsupported(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
-        io::ErrorKind::CrossesDevices
-            | io::ErrorKind::Unsupported
-            | io::ErrorKind::TooManyLinks
+        io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported | io::ErrorKind::TooManyLinks
     ) {
         return true;
     }
