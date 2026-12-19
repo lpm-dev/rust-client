@@ -112,7 +112,8 @@ pub fn run_stdio() -> Result<(), LpmError> {
 pub fn run_persistent_stdio() -> Result<(), LpmError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    run_persistent_stdio_with(stdin.lock(), stdout.lock())
+    let writer = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+    run_persistent_stdio_with(stdin.lock(), writer)
 }
 
 fn run_persistent_stdio_with<R, W>(mut reader: R, mut writer: W) -> Result<(), LpmError>
@@ -120,6 +121,7 @@ where
     R: std::io::BufRead,
     W: std::io::Write,
 {
+    let mut allocator = Allocator::default();
     let mut line = String::new();
     loop {
         line.clear();
@@ -136,14 +138,18 @@ where
         }
 
         let response = match serde_json::from_str::<TsTransformRequest>(request_json) {
-            Ok(request) => match transform_request(&request) {
-                Ok(response) => PersistentTsTransformResponse {
-                    schema_version: response.schema_version,
-                    code: Some(response.code),
-                    error: None,
-                },
-                Err(error) => persistent_error_response(error.to_string()),
-            },
+            Ok(request) => {
+                let result = transform_request_with_allocator(&request, &allocator);
+                allocator.reset();
+                match result {
+                    Ok(response) => PersistentTsTransformResponse {
+                        schema_version: response.schema_version,
+                        code: Some(response.code),
+                        error: None,
+                    },
+                    Err(error) => persistent_error_response(error.to_string()),
+                }
+            }
             Err(error) => persistent_error_response(format!(
                 "failed to decode LPM TS transform request: {error}"
             )),
@@ -175,6 +181,14 @@ fn persistent_error_response(message: String) -> PersistentTsTransformResponse {
 }
 
 pub fn transform_request(request: &TsTransformRequest) -> Result<TsTransformResponse, LpmError> {
+    let allocator = Allocator::default();
+    transform_request_with_allocator(request, &allocator)
+}
+
+fn transform_request_with_allocator(
+    request: &TsTransformRequest,
+    allocator: &Allocator,
+) -> Result<TsTransformResponse, LpmError> {
     if request.schema_version != TRANSFORM_PROTOCOL_VERSION {
         return Err(LpmError::Exec(format!(
             "unsupported LPM TS transform protocol {}",
@@ -182,17 +196,19 @@ pub fn transform_request(request: &TsTransformRequest) -> Result<TsTransformResp
         )));
     }
 
-    let code = transform_source(request)?;
+    let code = transform_source(request, allocator)?;
     Ok(TsTransformResponse {
         schema_version: TRANSFORM_PROTOCOL_VERSION,
         code,
     })
 }
 
-fn transform_source(request: &TsTransformRequest) -> Result<String, LpmError> {
-    let allocator = Allocator::default();
+fn transform_source(
+    request: &TsTransformRequest,
+    allocator: &Allocator,
+) -> Result<String, LpmError> {
     let source_type = source_type_for(&request.filename, request.format)?;
-    let parsed = Parser::new(&allocator, &request.source, source_type).parse();
+    let parsed = Parser::new(allocator, &request.source, source_type).parse();
     if parsed.diagnostics.has_errors() {
         return Err(transform_diagnostics_error(
             "parse",
@@ -214,7 +230,7 @@ fn transform_source(request: &TsTransformRequest) -> Result<String, LpmError> {
     }
 
     let transform_options = transform_options(request);
-    let transformed = Transformer::new(&allocator, &request.filename, &transform_options)
+    let transformed = Transformer::new(allocator, &request.filename, &transform_options)
         .build_with_scoping(semantic.semantic.into_scoping(), &mut program);
     if transformed.diagnostics.has_errors() {
         return Err(transform_diagnostics_error(
@@ -225,7 +241,7 @@ fn transform_source(request: &TsTransformRequest) -> Result<String, LpmError> {
 
     let mut code = codegen(&program, &request.filename, request.source_map);
     if request.format == TsModuleFormat::Commonjs {
-        code = strip_commonjs_empty_export_markers(&code);
+        code = strip_commonjs_empty_export_markers(code);
     }
     Ok(code)
 }
@@ -296,9 +312,9 @@ fn codegen(program: &oxc_ast::ast::Program<'_>, path: &Path, source_map: bool) -
     code
 }
 
-fn strip_commonjs_empty_export_markers(code: &str) -> String {
+fn strip_commonjs_empty_export_markers(code: String) -> String {
     if !code.contains("export {};") {
-        return code.to_string();
+        return code;
     }
 
     let mut stripped = String::with_capacity(code.len());

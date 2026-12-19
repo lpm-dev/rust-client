@@ -69,11 +69,53 @@ if (
 const tsconfig = loadTsconfig(PROJECT_DIR);
 const compilerOptions = tsconfig.compilerOptions || {};
 const tsconfigFingerprint = hashJson(compilerOptions);
+const BASE_URL_DIR =
+  typeof compilerOptions.baseUrl === "string" && compilerOptions.baseUrl.length > 0
+    ? path.resolve(PROJECT_DIR, compilerOptions.baseUrl)
+    : null;
+const PATHS_BASE_DIR = BASE_URL_DIR || PROJECT_DIR;
+const COMPILED_PATHS = compileTsconfigPaths(compilerOptions.paths);
+const PACKAGE_TYPE_CACHE = new Map();
+
+function compileTsconfigPaths(paths) {
+  if (!paths || typeof paths !== "object") {
+    return [];
+  }
+  const entries = [];
+  for (const [pattern, rawTargets] of Object.entries(paths)) {
+    const star = pattern.indexOf("*");
+    const targets = [];
+    const targetList = Array.isArray(rawTargets) ? rawTargets : [rawTargets];
+    for (const target of targetList) {
+      if (typeof target !== "string") continue;
+      const targetStar = target.indexOf("*");
+      if (targetStar !== -1 && target.indexOf("*", targetStar + 1) !== -1) continue;
+      targets.push({ target, star: targetStar });
+    }
+    if (targets.length === 0) continue;
+    entries.push({
+      pattern,
+      star,
+      prefix: star === -1 ? pattern : pattern.slice(0, star),
+      suffix: star === -1 ? "" : pattern.slice(star + 1),
+      targets,
+    });
+  }
+  return entries;
+}
 
 moduleApi.registerHooks({
   resolve(specifier, context, nextResolve) {
+    const parentURL = context.parentURL;
+    if (
+      !TRACE_ENABLED &&
+      parentURL &&
+      (parentURL.includes("/node_modules/") || parentURL.includes("%5Cnode_modules%5C"))
+    ) {
+      return nextResolve(specifier, context);
+    }
     const traceStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
-    const mapped = resolveSpecifier(specifier, context.parentURL);
+    const mapped = resolveSpecifier(specifier, parentURL);
     if (TRACE_ENABLED) {
       traceEvent("resolve", traceStart, {
         specifier,
@@ -340,8 +382,8 @@ function transformSourceWithPersistentHelper(request, filename) {
     return response.code;
   } finally {
     try {
-      fs.rmSync(requestTmpPath, { force: true });
       if (requestMode === MODE_FILE) {
+        fs.rmSync(requestTmpPath, { force: true });
         fs.rmSync(requestPath, { force: true });
       }
       if (responseMode === MODE_FILE) {
@@ -359,7 +401,7 @@ function transformSourceWithPersistentHelper(request, filename) {
 
 function readPersistentResponse(client, responsePath, responseMode, responseBytes) {
   if (responseMode === MODE_INLINE) {
-    return Buffer.from(client.responseBytes.subarray(0, responseBytes)).toString("utf8");
+    return Buffer.from(client.responseBuffer, 0, responseBytes).toString("utf8");
   }
   if (responseMode === MODE_FILE) {
     return fs.readFileSync(responsePath, "utf8");
@@ -623,20 +665,38 @@ function moduleFormat(filename, source) {
 }
 
 function nearestPackageType(filename) {
-  let current = path.dirname(filename);
+  const startDir = path.dirname(filename);
+  const cached = PACKAGE_TYPE_CACHE.get(startDir);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const visited = [];
+  let current = startDir;
+  let result = "commonjs";
   while (true) {
+    const hit = PACKAGE_TYPE_CACHE.get(current);
+    if (hit !== undefined) {
+      result = hit;
+      break;
+    }
+    visited.push(current);
     const packageJson = path.join(current, "package.json");
     try {
       const parsed = JSON.parse(fs.readFileSync(packageJson, "utf8"));
-      return parsed && parsed.type === "module" ? "module" : "commonjs";
+      result = parsed && parsed.type === "module" ? "module" : "commonjs";
+      break;
     } catch (_error) {
       const parent = path.dirname(current);
       if (parent === current) {
-        return "commonjs";
+        break;
       }
       current = parent;
     }
   }
+  for (const dir of visited) {
+    PACKAGE_TYPE_CACHE.set(dir, result);
+  }
+  return result;
 }
 
 function hasEsmSyntax(source) {
@@ -967,22 +1027,29 @@ function resolveSpecifier(specifier, parentURL) {
     return resolveCandidate(path.resolve(parentDir, specifier));
   }
 
-  const pathLookupStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
-  const pathMatch = resolveTsconfigPath(specifier);
-  if (TRACE_ENABLED) {
-    traceEvent("tsconfig_paths", pathLookupStart, {
+  if (COMPILED_PATHS.length > 0) {
+    const pathLookupStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
+    const pathMatch = resolveTsconfigPath(specifier);
+    if (TRACE_ENABLED) {
+      traceEvent("tsconfig_paths", pathLookupStart, {
+        specifier,
+        hit: pathMatch !== null,
+        result: pathMatch || "",
+      });
+    }
+    if (pathMatch) {
+      return pathMatch;
+    }
+  } else if (TRACE_ENABLED) {
+    traceEvent("tsconfig_paths", process.hrtime.bigint(), {
       specifier,
-      hit: pathMatch !== null,
-      result: pathMatch || "",
+      hit: false,
+      result: "",
     });
   }
-  if (pathMatch) {
-    return pathMatch;
-  }
 
-  const baseUrl = compilerOptions.baseUrl;
-  if (typeof baseUrl === "string" && baseUrl.length > 0) {
-    const baseMatch = resolveCandidate(path.resolve(PROJECT_DIR, baseUrl, specifier));
+  if (BASE_URL_DIR !== null) {
+    const baseMatch = resolveCandidate(path.resolve(BASE_URL_DIR, specifier));
     if (baseMatch) {
       return baseMatch;
     }
@@ -992,66 +1059,57 @@ function resolveSpecifier(specifier, parentURL) {
 }
 
 function resolveTsconfigPath(specifier) {
-  const paths = compilerOptions.paths || {};
-  const baseUrl = typeof compilerOptions.baseUrl === "string" ? compilerOptions.baseUrl : ".";
-  const baseDir = path.resolve(PROJECT_DIR, baseUrl);
-
-  let selected;
-  for (const [pattern, targets] of Object.entries(paths)) {
-    const match = matchPathPattern(pattern, specifier);
-    if (!match) continue;
-    const prefixLength = pattern.indexOf("*");
-    if (prefixLength === -1) {
-      selected = { targets, match, prefixLength };
-      break;
+  let selected = null;
+  let selectedStar = "";
+  for (const entry of COMPILED_PATHS) {
+    if (entry.star === -1) {
+      if (entry.pattern === specifier) {
+        selected = entry;
+        selectedStar = "";
+        break;
+      }
+      continue;
     }
-    if (!selected || prefixLength > selected.prefixLength) {
-      selected = { targets, match, prefixLength };
+    if (
+      specifier.length < entry.prefix.length + entry.suffix.length ||
+      !specifier.startsWith(entry.prefix) ||
+      !specifier.endsWith(entry.suffix)
+    ) {
+      continue;
+    }
+    if (!selected || entry.star > selected.star) {
+      selected = entry;
+      selectedStar = specifier.slice(entry.prefix.length, specifier.length - entry.suffix.length);
     }
   }
   if (!selected) return null;
-  const targetList = Array.isArray(selected.targets) ? selected.targets : [selected.targets];
-  for (const target of targetList) {
-    if (typeof target !== "string") continue;
-    const star = target.indexOf("*");
-    if (star !== -1 && target.indexOf("*", star + 1) !== -1) continue;
-    const substituted = star === -1
-      ? target
-      : target.slice(0, star) + (selected.match.star || "") + target.slice(star + 1);
-    const resolved = resolveCandidate(path.resolve(baseDir, substituted));
+  for (const { target, star } of selected.targets) {
+    const substituted =
+      star === -1 ? target : target.slice(0, star) + selectedStar + target.slice(star + 1);
+    const resolved = resolveCandidate(path.resolve(PATHS_BASE_DIR, substituted));
     if (resolved) return resolved;
   }
 
   return null;
 }
 
-function matchPathPattern(pattern, specifier) {
-  const star = pattern.indexOf("*");
-  if (star === -1) {
-    return pattern === specifier ? {} : null;
-  }
-  const prefix = pattern.slice(0, star);
-  const suffix = pattern.slice(star + 1);
-  if (specifier.length < prefix.length + suffix.length || !specifier.startsWith(prefix) || !specifier.endsWith(suffix)) {
-    return null;
-  }
-  return { star: specifier.slice(prefix.length, specifier.length - suffix.length) };
-}
-
 function resolveCandidate(candidate) {
-  if (isFile(candidate)) {
+  const direct = statNoThrow(candidate);
+  if (direct && direct.isFile()) {
     return candidate;
   }
   for (const ext of JS_EXTS) {
     const withExt = `${candidate}${ext}`;
-    if (isFile(withExt)) {
+    const st = statNoThrow(withExt);
+    if (st && st.isFile()) {
       return withExt;
     }
   }
-  if (isDirectory(candidate)) {
+  if (direct && direct.isDirectory()) {
     for (const ext of JS_EXTS) {
       const index = path.join(candidate, `index${ext}`);
-      if (isFile(index)) {
+      const st = statNoThrow(index);
+      if (st && st.isFile()) {
         return index;
       }
     }
@@ -1059,19 +1117,11 @@ function resolveCandidate(candidate) {
   return null;
 }
 
-function isFile(candidate) {
+function statNoThrow(candidate) {
   try {
-    return fs.statSync(candidate).isFile();
+    return fs.statSync(candidate, { throwIfNoEntry: false });
   } catch (_error) {
-    return false;
-  }
-}
-
-function isDirectory(candidate) {
-  try {
-    return fs.statSync(candidate).isDirectory();
-  } catch (_error) {
-    return false;
+    return undefined;
   }
 }
 

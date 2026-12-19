@@ -155,8 +155,8 @@ impl BinarySnapshot {
         }))
     }
 
-    fn matches_path(self, path: &Path) -> bool {
-        Self::from_path(path)
+    fn matches_metadata(self, metadata: &std::fs::Metadata, path: &Path) -> bool {
+        Self::from_metadata_and_path(metadata, Some(path))
             .ok()
             .flatten()
             .is_some_and(|current| current == self)
@@ -372,7 +372,7 @@ pub fn validate_for_reuse(
         return ReuseDecision::Miss(MissReason::UnverifiedOverrideRequired);
     }
 
-    match std::fs::metadata(binary_path) {
+    let metadata = match std::fs::metadata(binary_path) {
         Ok(metadata) if metadata.is_file() => {
             #[cfg(unix)]
             {
@@ -381,12 +381,13 @@ pub fn validate_for_reuse(
                     return ReuseDecision::Miss(MissReason::BinaryMissing);
                 }
             }
+            metadata
         }
         _ => return ReuseDecision::Miss(MissReason::BinaryMissing),
     };
 
     if let Some(snapshot) = sidecar.binary_snapshot
-        && snapshot.matches_path(binary_path)
+        && snapshot.matches_metadata(&metadata, binary_path)
     {
         warn_if_unverified_override(&sidecar, sidecar_path, unverified_override);
         return ReuseDecision::Hit;

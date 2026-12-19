@@ -40,7 +40,7 @@ fn prepare_tsc(
     runtimes: &InstalledRuntimes,
     arguments: Arguments,
 ) -> Result<Prepared, LpmError> {
-    let status = crate::tsc_status::TscStatus::probe_bounded(cwd, boundary);
+    let status = crate::tsc_status::TscStatus::probe_bounded_for_check(cwd, boundary);
     let entry = status.local_bin.or(status.system_bin).ok_or_else(|| {
         LpmError::NotFound(if status.in_deps {
             "typescript declared in package.json but not installed. Run: lpm install".into()
@@ -55,18 +55,96 @@ fn prepare_tsc(
     })
 }
 
+fn build_check_command(cwd: &Path, task: &Prepared) -> Command {
+    let mut command = Command::new(&task.entry);
+    command.args(&task.arguments.values).current_dir(cwd);
+    if let Some(path) = &task.path {
+        command.env("PATH", path);
+    }
+    command
+}
+
 async fn run(
     cwd: &Path,
     task: &Prepared,
     stdio: StdioMode,
     signals: Arc<ExecutionSignals>,
 ) -> ToolOutcome {
-    let mut command = Command::new(&task.entry);
-    command.args(&task.arguments.values).current_dir(cwd);
-    if let Some(path) = &task.path {
-        command.env("PATH", path);
-    }
+    let command = build_check_command(cwd, task);
     super::tool_execution::run(command, stdio, signals).await
+}
+
+fn finish_check(
+    cwd: &Path,
+    outcome: ToolOutcome,
+    elapsed: std::time::Duration,
+    signals: &ExecutionSignals,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    if json_output {
+        return finish_single_tool(cwd, outcome, elapsed, signals);
+    }
+    signals.check()?;
+    if let Some(code) = outcome.exit_code
+        && code != 0
+    {
+        super::tools_ui::failed("typecheck", code);
+    }
+    outcome.into_result()?;
+    super::tools_ui::done_typecheck(elapsed);
+    Ok(())
+}
+
+/// Synchronous fast path for single-package `lpm check`. Runs directly on the
+/// main thread for `tsc` and for cached `tsgo` hits; returns `Ok(None)` only
+/// when `tsgo` must be downloaded asynchronously.
+pub fn try_check_sync(
+    cwd: &Path,
+    args: &[String],
+    engine: CheckEngine,
+    json_output: bool,
+) -> Result<Option<()>, LpmError> {
+    preflight(cwd, args)?;
+    let arguments = Arguments::prepare(cwd, args, engine)?;
+    validate_watch(arguments.watch, 1, json_output)?;
+    let task = match engine {
+        CheckEngine::Tsc => {
+            let boundary = super::tool_runtime::boundary(cwd)?;
+            prepare_tsc(
+                cwd,
+                &boundary,
+                &InstalledRuntimes::new(&boundary)?,
+                arguments,
+            )?
+        }
+        CheckEngine::Tsgo => {
+            let Some((_, entry)) = lpm_plugin::try_cached_engine_sync("tsgo", None)? else {
+                return Ok(None);
+            };
+            Prepared {
+                entry,
+                path: None,
+                arguments,
+            }
+        }
+    };
+    if !json_output {
+        super::tools_ui::using_check_engine(match engine {
+            CheckEngine::Tsc => "tsc",
+            CheckEngine::Tsgo => "tsgo",
+        });
+    }
+    let signals = ExecutionSignals::new()?;
+    let start = std::time::Instant::now();
+    let stdio = if json_output {
+        StdioMode::Capture
+    } else {
+        StdioMode::Inherit
+    };
+    let command = build_check_command(cwd, &task);
+    let outcome = super::tool_execution::run_sync(command, stdio, &signals);
+    finish_check(cwd, outcome, start.elapsed(), &signals, json_output)?;
+    Ok(Some(()))
 }
 
 pub async fn check(
@@ -108,18 +186,7 @@ pub async fn check(
         StdioMode::Inherit
     };
     let outcome = run(cwd, &task, stdio, Arc::clone(&signals)).await;
-    if json_output {
-        return finish_single_tool(cwd, outcome, start.elapsed(), &signals);
-    }
-    signals.check()?;
-    if let Some(code) = outcome.exit_code
-        && code != 0
-    {
-        super::tools_ui::failed("typecheck", code);
-    }
-    outcome.into_result()?;
-    super::tools_ui::done_typecheck(start.elapsed());
-    Ok(())
+    finish_check(cwd, outcome, start.elapsed(), &signals, json_output)
 }
 
 fn validate_watch(watch: bool, selected: usize, json: bool) -> Result<(), LpmError> {

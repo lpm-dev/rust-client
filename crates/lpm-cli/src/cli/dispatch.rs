@@ -533,6 +533,35 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 && !args.affected
                 && args.workspace_concurrency.is_none()
         }
+        Commands::Lint(args) => {
+            !args.all && !args.affected && args.filter.is_empty() && args.filter_prod.is_empty()
+        }
+        Commands::Fmt(args) => {
+            !args.all && !args.affected && args.filter.is_empty() && args.filter_prod.is_empty()
+        }
+        Commands::Check(args) => {
+            !args.all && !args.affected && args.filter.is_empty() && args.filter_prod.is_empty()
+        }
+        Commands::Bundle(args) => {
+            !args.all && !args.affected && args.filter.is_empty() && args.filter_prod.is_empty()
+        }
+        Commands::Pack(args) => {
+            !args.all && !args.affected && args.filter.is_empty() && args.filter_prod.is_empty()
+        }
+        Commands::Test(args) => {
+            !args.all
+                && !args.affected
+                && args.filter.is_empty()
+                && args.filter_prod.is_empty()
+                && args.workspace_concurrency.is_none()
+        }
+        Commands::Bench(args) => {
+            !args.all
+                && !args.affected
+                && args.filter.is_empty()
+                && args.filter_prod.is_empty()
+                && args.workspace_concurrency.is_none()
+        }
         _ => false,
     };
     if !sync_eligible {
@@ -659,6 +688,132 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 }
             };
             match commands::run::try_run_external_shortcut_sync(&cwd, args, cli.json) {
+                Ok(Some(())) => Some(Ok(())),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+        Commands::Lint(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
+            match commands::tools::try_lint_sync(&cwd, &args.args, cli.json) {
+                Ok(Some(())) => Some(Ok(())),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+        Commands::Fmt(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
+            match commands::tools::try_fmt_sync(&cwd, &args.args, args.check, cli.json) {
+                Ok(Some(())) => Some(Ok(())),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+        Commands::Check(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
+            match commands::check::try_check_sync(&cwd, &args.args, args.engine, cli.json) {
+                Ok(Some(())) => Some(Ok(())),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+        Commands::Bundle(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
+            let options = commands::bundle::BundleOptions {
+                entry: args.entry.clone(),
+                out_dir: args.out_dir.clone(),
+                config: args.config.clone(),
+                format: args.format,
+                platform: args.platform,
+                minify: args.minify,
+                sourcemap: args.sourcemap,
+                args: args.args.clone(),
+            };
+            match commands::bundle::try_bundle_sync(&cwd, &options, cli.json) {
+                Ok(Some(())) => Some(Ok(())),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+        Commands::Pack(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            let options = commands::pack::PackOptions {
+                entry: args.entry.clone(),
+                out_dir: args.out_dir.clone(),
+                config: args.config.clone(),
+                tsconfig: args.tsconfig.clone(),
+                target: args.target.clone(),
+                format: args.format,
+                platform: args.platform,
+                dts: args.dts,
+                minify: args.minify,
+                sourcemap: args.sourcemap,
+                args: args.args.clone(),
+            };
+            Some(commands::pack::pack_sync(&cwd, &options, cli.json))
+        }
+        Commands::Test(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            match commands::tools::try_single_test_or_bench_sync(
+                &cwd,
+                "test",
+                &args.args,
+                args.no_verify_deps,
+                cli.json,
+            ) {
+                Ok(Some(())) => Some(Ok(())),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+        Commands::Bench(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            match commands::tools::try_single_test_or_bench_sync(
+                &cwd,
+                "bench",
+                &args.args,
+                args.no_verify_deps,
+                cli.json,
+            ) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),

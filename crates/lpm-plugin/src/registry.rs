@@ -113,7 +113,7 @@ static PLUGINS: &[PluginDef] = &[
     PluginDef {
         name: "oxlint",
         binary_name: "oxlint",
-        latest_version: "1.90.0",
+        latest_version: "1.98.0",
         url_template: "https://github.com/oxc-project/oxc/releases/download/{tag}/{platform}",
         release_tags: &[
             ReleaseTagScheme {
@@ -139,23 +139,23 @@ static PLUGINS: &[PluginDef] = &[
         checksums: &[
             (
                 "darwin-arm64",
-                "4654e2b8b450f25d3b3186b8e88ffbaf5c20b991a61243758a0944bc46726791",
+                "4502b0981bdcb2baf3742da4a360dd27698e203b71efc40356967bbb5e9297e4",
             ),
             (
                 "darwin-x64",
-                "c5a633a676cc1efd5ae60b5afc0e36c77fa86a52f0409050b5ec2920f5c1646e",
+                "43033b146465082790cefc6cd865242f4409e1b3bcd73fb72223fea3e91a7d4e",
             ),
             (
                 "linux-x64",
-                "dd5b0c99ca7917fd6d3caabae260acc5bf7d65ae094541971862602fe288dca4",
+                "d2164b6549c2caf308ea755ca5aeab486fe7a0132e1bdc7f29d5f9423d1c559f",
             ),
             (
                 "linux-arm64",
-                "dda6ccf8e94d4cddb82672c9d230ab04cc52e13a31075e88e53bb97b31311468",
+                "4698e95af76f890d10b1f0df689eec041071329cfc71520e9d4fb358ff9f88fc",
             ),
             (
                 "win-x64",
-                "678145d7dd816cc77500878477938d4a73756d75edd6ebed821de51885c39bb2",
+                "2b12e721566d7d92d8a89482f85fec7efb246b147a12274f46bed8079b67becf",
             ),
         ],
     },
@@ -165,7 +165,7 @@ static PLUGINS: &[PluginDef] = &[
     PluginDef {
         name: "biome",
         binary_name: "biome",
-        latest_version: "2.6.4",
+        latest_version: "2.6.11",
         url_template: "https://github.com/biomejs/biome/releases/download/{tag}/{platform}",
         release_tags: &[ReleaseTagScheme {
             since: "0.0.0",
@@ -185,23 +185,23 @@ static PLUGINS: &[PluginDef] = &[
         checksums: &[
             (
                 "darwin-arm64",
-                "1d1edbda5ee33475144c56ba452dbda28e1b061088fb875102a2df6cda84c9b4",
+                "d8242c51befc5685867cf6d103455e67a54a3de203f2287887806a95352f3f2b",
             ),
             (
                 "darwin-x64",
-                "eea768e85adf17a1680b0333c4305dd42df3f3bf73e1e1578eb04d4a365cb899",
+                "5f0719892639cbc60736db80f904a17dfbe678ac8828400c2aa6f568cae2f8ed",
             ),
             (
                 "linux-x64",
-                "eb9afd5af3c04bd242be6db39fb812a025b42469af8c6a621535036dbd9b0c63",
+                "c94c3ec02725db5bbeef2904990238f0321e8ba7c6a9f98b94f294719b0d3173",
             ),
             (
                 "linux-arm64",
-                "11a2e6770b3d7c8ce8cbec4652a516584b179dc30febecce0ca852d87074bee8",
+                "d79702c12ec362865d8865a0ab4932797bb337bf3ab71377180bd7a174a0057e",
             ),
             (
                 "win-x64",
-                "ed7aa62b0f22ac4258d3d8668e0af8d53085168d421a8d4ec708040c5e275c0c",
+                "e9d5bfdb7fbcad553b1b3633b2001c6bba7d0c231c59618aaca8e749d3b7eb07",
             ),
         ],
     },

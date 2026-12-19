@@ -50,12 +50,17 @@ struct VersionCache {
 /// Resolved version for a plugin, used by `ensure_plugin` on every
 /// invocation. Returns `max(hardcoded, approved-cache)`. Never touches
 /// the network. Never writes the cache.
-pub async fn get_latest_version(def: &PluginDef) -> String {
+pub fn get_latest_version_sync(def: &PluginDef) -> String {
     let hardcoded = def.latest_version.to_string();
     match read_cached_version(def.name) {
         Some(cached) if is_newer_semver(&cached, &hardcoded) => cached,
         _ => hardcoded,
     }
+}
+
+/// Async wrapper around [`get_latest_version_sync`] kept for existing callers.
+pub async fn get_latest_version(def: &PluginDef) -> String {
+    get_latest_version_sync(def)
 }
 
 /// Latest-known version per plugin, for `lpm plugin list`. Read-only —

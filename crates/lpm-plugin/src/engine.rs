@@ -13,16 +13,16 @@ const ENGINE_VERSION_CACHE_FILE_NAME: &str = ".version-cache.json";
 const MAX_ENGINE_DOWNLOAD_SIZE: usize = 150 * 1024 * 1024;
 const MANAGED_ENGINE_TOOL_NAMES: &[&str] = &["rolldown"];
 const MANAGED_TOOL_NPM_REGISTRY_ENV: &str = "LPM_MANAGED_TOOL_NPM_REGISTRY";
-const ROLLDOWN_VERSION: &str = "1.2.16";
-const ROLLDOWN_ROOT_TARBALL_URL: &str = "https://registry.npmjs.org/rolldown/-/rolldown-1.2.16.tgz";
-const ROLLDOWN_ROOT_TARBALL_INTEGRITY: &str = "sha512-bWvlMpFKiTfDKfnK7FC2MPgPeWCf/Kpwsq49ApdW+FQaBZb6O6dZ4MAPbPUjp7hYQrw/RobqCzn64BRrQecGHw==";
+const ROLLDOWN_VERSION: &str = "1.5.1";
+const ROLLDOWN_ROOT_TARBALL_URL: &str = "https://registry.npmjs.org/rolldown/-/rolldown-1.5.1.tgz";
+const ROLLDOWN_ROOT_TARBALL_INTEGRITY: &str = "sha512-KWyt0TfYKmhdnGQk1+fXT2KWrH6bwdBL3hbUk4or2hA5NO3pVaKSY4905CwzntZi1pXIp9tcKNazviqlm0JAwQ==";
 const ROLLDOWN_PLUGINUTILS_TARBALL_URL: &str =
     "https://registry.npmjs.org/@rolldown/pluginutils/-/pluginutils-1.0.1.tgz";
 const ROLLDOWN_PLUGINUTILS_TARBALL_INTEGRITY: &str = "sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==";
 const OXC_TYPES_TARBALL_URL: &str =
-    "https://registry.npmjs.org/@oxc-project/types/-/types-0.156.0.tgz";
-const OXC_TYPES_TARBALL_INTEGRITY: &str = "sha512-1Duyg48TdJNdyhEB8Xn1L36bT9Pv6GUtlKjHxOys8xkaF/rQq3XJE+bAurSK/AgIz5mGFsb77cn9Pb20+WCScw==";
-const TSGO_VERSION: &str = "7.0.0-dev.20260707.2";
+    "https://registry.npmjs.org/@oxc-project/types/-/types-0.163.0.tgz";
+const OXC_TYPES_TARBALL_INTEGRITY: &str = "sha512-qhrnX/CaAe5hmDfzReWpZifJ7hJ7hfR4ChsDF355GjyoQAJjB2wXy5aFvJqpNCu1sEevUO45REl7JgtF1X+y8w==";
+const TSGO_VERSION: &str = "7.1.2";
 
 #[derive(Debug, Clone, Copy)]
 struct EngineInstallAsset {
@@ -175,65 +175,65 @@ enum EngineMissReason {
 static TSGO_ASSETS: &[EnginePlatformAsset] = &[
     EnginePlatformAsset {
         platform: "darwin-arm64",
-        entry_rel_path: "lib/tsgo",
+        entry_rel_path: "lib/tsc",
         packages: &[EngineInstallAsset {
             install_subdir: "",
-            tarball_url: "https://registry.npmjs.org/@typescript/native-preview-darwin-arm64/-/native-preview-darwin-arm64-7.0.0-dev.20260707.2.tgz",
-            tarball_integrity: "sha512-wny2pgKjGbiZtnOIHVa3tXC1UfDqxNEFzyPGmiqybedG8hipG2Nfp0l5UxbaKCjkLacUpH/W5bP2hBOMVhCOzg==",
+            tarball_url: "https://registry.npmjs.org/@typescript/typescript-darwin-arm64/-/typescript-darwin-arm64-7.1.2.tgz",
+            tarball_integrity: "sha512-ROVgh8dtipoZEPF/9iT0KXjmSYYqEvJkE0lZ04hCOXuJM7aaZk/cqorkjTTxTg5flNNmgTkinIMKLso7xsqQAA==",
         }],
     },
     EnginePlatformAsset {
         platform: "darwin-x64",
-        entry_rel_path: "lib/tsgo",
+        entry_rel_path: "lib/tsc",
         packages: &[EngineInstallAsset {
             install_subdir: "",
-            tarball_url: "https://registry.npmjs.org/@typescript/native-preview-darwin-x64/-/native-preview-darwin-x64-7.0.0-dev.20260707.2.tgz",
-            tarball_integrity: "sha512-Afc7M5zOwo+GpfcYwz5Z8HMB2tPVsui7nNIqEuuFB73MPdVqNn/Wmpe4tP4MRri0AtJnJknoHBaTJ/VDAp/Jhw==",
+            tarball_url: "https://registry.npmjs.org/@typescript/typescript-darwin-x64/-/typescript-darwin-x64-7.1.2.tgz",
+            tarball_integrity: "sha512-M6lYqP/RRk/R7qhC1/1w529Ta9j+xPmPC07VVqJffPRDcSeV6gapFu3z6kpjv8pt5D3ukjjonG7OZ+6laa4A9Q==",
         }],
     },
     EnginePlatformAsset {
         platform: "linux-x64",
-        entry_rel_path: "lib/tsgo",
+        entry_rel_path: "lib/tsc",
         packages: &[EngineInstallAsset {
             install_subdir: "",
-            tarball_url: "https://registry.npmjs.org/@typescript/native-preview-linux-x64/-/native-preview-linux-x64-7.0.0-dev.20260707.2.tgz",
-            tarball_integrity: "sha512-du0dzi6y97Po5vDNdPJTyyijHCpaS22JLRnKZEJXBDaO9gCIymOv/5QQokFRuOlQm0bWl3i9PF4OVdGP6uAOQA==",
+            tarball_url: "https://registry.npmjs.org/@typescript/typescript-linux-x64/-/typescript-linux-x64-7.1.2.tgz",
+            tarball_integrity: "sha512-LSv/JtN5OWFCbptROBUlqgGaYF1f7oF8jDCvrZiGIUQJZZEfCWI6QPVzV3L/o8at0PavPSzrjVhfUPdpJvg0cg==",
         }],
     },
     EnginePlatformAsset {
         platform: "linux-arm",
-        entry_rel_path: "lib/tsgo",
+        entry_rel_path: "lib/tsc",
         packages: &[EngineInstallAsset {
             install_subdir: "",
-            tarball_url: "https://registry.npmjs.org/@typescript/native-preview-linux-arm/-/native-preview-linux-arm-7.0.0-dev.20260707.2.tgz",
-            tarball_integrity: "sha512-hJm/UOqZTr9FHmR7uNm8VGX4oKtfWk0Jem0zPeJFNC8ckGUfSBueyiEYMZB+XmRc1aG4x1E46y3CplP4CLHvGQ==",
+            tarball_url: "https://registry.npmjs.org/@typescript/typescript-linux-arm/-/typescript-linux-arm-7.1.2.tgz",
+            tarball_integrity: "sha512-FyanH4+/SarhqHEKDgTEObfKxoIWAlyMCwU37gAoZY9S3Fz6IOttqXQzL4QWac2hGZglbLw8RWyNiDcU9gGO0Q==",
         }],
     },
     EnginePlatformAsset {
         platform: "linux-arm64",
-        entry_rel_path: "lib/tsgo",
+        entry_rel_path: "lib/tsc",
         packages: &[EngineInstallAsset {
             install_subdir: "",
-            tarball_url: "https://registry.npmjs.org/@typescript/native-preview-linux-arm64/-/native-preview-linux-arm64-7.0.0-dev.20260707.2.tgz",
-            tarball_integrity: "sha512-iITBa2WjjTI5N9t5l7Z4KoOSI+2zBlhbvFzsD/f8qX8QoKjz/Y4DPyBDgezYi8nkqjjksbgSOJ3/ykzhwrB9cg==",
+            tarball_url: "https://registry.npmjs.org/@typescript/typescript-linux-arm64/-/typescript-linux-arm64-7.1.2.tgz",
+            tarball_integrity: "sha512-zq0kYEeJC23DfgGqh8muxOJEAhNxbWpsHpjz1iSex7sO7mX5tGZsLPmIGQO7IkJPQYNLxSQRX4FHpvH094uT1w==",
         }],
     },
     EnginePlatformAsset {
         platform: "win-x64",
-        entry_rel_path: "lib/tsgo.exe",
+        entry_rel_path: "lib/tsc.exe",
         packages: &[EngineInstallAsset {
             install_subdir: "",
-            tarball_url: "https://registry.npmjs.org/@typescript/native-preview-win32-x64/-/native-preview-win32-x64-7.0.0-dev.20260707.2.tgz",
-            tarball_integrity: "sha512-DL4u27stv0fo71sVhOzHSwE+YMZsbBijVI+kg5dLDLilSH79WFTJ8RSQ46vJrCMt+Gjlv/JOZP1PuLJDfioYeQ==",
+            tarball_url: "https://registry.npmjs.org/@typescript/typescript-win32-x64/-/typescript-win32-x64-7.1.2.tgz",
+            tarball_integrity: "sha512-SNVdGaIOq1Ju3DwgbFp6ZgO3mLjR2Glav8VZkTVcfl3yrVVnU5XXKHLHzSNuuQzh/eB72A/+ekqeJ3vr8ofvgQ==",
         }],
     },
     EnginePlatformAsset {
         platform: "win-arm64",
-        entry_rel_path: "lib/tsgo.exe",
+        entry_rel_path: "lib/tsc.exe",
         packages: &[EngineInstallAsset {
             install_subdir: "",
-            tarball_url: "https://registry.npmjs.org/@typescript/native-preview-win32-arm64/-/native-preview-win32-arm64-7.0.0-dev.20260707.2.tgz",
-            tarball_integrity: "sha512-SsAwfhyHJ1akgBc+99z4+hwdbHsdWaKB8EwCNIMA6JfSLMeUjffrYvxu+vfMyxVtOVOz7RrRXRoiDiu4a2sCtg==",
+            tarball_url: "https://registry.npmjs.org/@typescript/typescript-win32-arm64/-/typescript-win32-arm64-7.1.2.tgz",
+            tarball_integrity: "sha512-rX04yghyJ/j+MHeTZ4tF+UEGxJd5ou3vN8/MhEP1HyiGwxDx+di6AWv7jfQppBW5L31d9eIraIgkI64SDwYiFA==",
         }],
     },
 ];
@@ -260,8 +260,8 @@ static ROLLDOWN_ASSETS: &[EnginePlatformAsset] = &[
             },
             EngineInstallAsset {
                 install_subdir: "node_modules/@rolldown/binding-darwin-arm64",
-                tarball_url: "https://registry.npmjs.org/@rolldown/binding-darwin-arm64/-/binding-darwin-arm64-1.2.16.tgz",
-                tarball_integrity: "sha512-qslZrXnKJU4cUpjoAmtAo/KQM9e2IRMlmpig6Zpwj+8KWxW8v+nkAf9216Bsek9lOC1jvg2yCjygCFo2f83msQ==",
+                tarball_url: "https://registry.npmjs.org/@rolldown/binding-darwin-arm64/-/binding-darwin-arm64-1.5.1.tgz",
+                tarball_integrity: "sha512-rLXMSLD/YiQp+rvjB8lQZXILCLvt1fXTUkHF72tkCo0YaKA4zHD/L3KltDIWybiiFCixlfFeZxcC/wNnTNRzuA==",
             },
         ],
     },
@@ -286,8 +286,8 @@ static ROLLDOWN_ASSETS: &[EnginePlatformAsset] = &[
             },
             EngineInstallAsset {
                 install_subdir: "node_modules/@rolldown/binding-darwin-x64",
-                tarball_url: "https://registry.npmjs.org/@rolldown/binding-darwin-x64/-/binding-darwin-x64-1.2.16.tgz",
-                tarball_integrity: "sha512-FdF+y48ND13eAyM2mQn+85kvAqNlvRWROy2rhgA463X/0Gv4vGtazZtfaF1mRBLscYvtOlh4QnLjOWiFzX69OQ==",
+                tarball_url: "https://registry.npmjs.org/@rolldown/binding-darwin-x64/-/binding-darwin-x64-1.5.1.tgz",
+                tarball_integrity: "sha512-0jj1HVC0M+ofl/6/URm/LtD3YvOhyUsVjBtVvJyaNE4OAY8xLTz7M0+25YxHTPV/ryiAyEvGOSv1HTnUNd2DXQ==",
             },
         ],
     },
@@ -312,8 +312,8 @@ static ROLLDOWN_ASSETS: &[EnginePlatformAsset] = &[
             },
             EngineInstallAsset {
                 install_subdir: "node_modules/@rolldown/binding-linux-x64-gnu",
-                tarball_url: "https://registry.npmjs.org/@rolldown/binding-linux-x64-gnu/-/binding-linux-x64-gnu-1.2.16.tgz",
-                tarball_integrity: "sha512-TNKhgE3uJTsTzatUSSYt0Kgo+Oa2uSlSjz4r1aEIea7HX6ULBym4fAlYUhG1i6pjNf2njfCUAfKwr6C3E9Xg1w==",
+                tarball_url: "https://registry.npmjs.org/@rolldown/binding-linux-x64-gnu/-/binding-linux-x64-gnu-1.5.1.tgz",
+                tarball_integrity: "sha512-yzBS3zezW2JNz2r7yaMNafe5A6bJ+Tno/ZaKPsNDF6Kocor7Km+Hom+OBOw00FwtwfFT7d0uIlT+7S8yT+D45Q==",
             },
         ],
     },
@@ -338,8 +338,8 @@ static ROLLDOWN_ASSETS: &[EnginePlatformAsset] = &[
             },
             EngineInstallAsset {
                 install_subdir: "node_modules/@rolldown/binding-linux-arm64-gnu",
-                tarball_url: "https://registry.npmjs.org/@rolldown/binding-linux-arm64-gnu/-/binding-linux-arm64-gnu-1.2.16.tgz",
-                tarball_integrity: "sha512-FJiLGAblPBMlBEdbOqw6kW6QcXDWAf/oJu7gYs9ZJZwmg+K+/zjFLxPTIY9izJUzxzc24FHvmseyA0IvJSl17w==",
+                tarball_url: "https://registry.npmjs.org/@rolldown/binding-linux-arm64-gnu/-/binding-linux-arm64-gnu-1.5.1.tgz",
+                tarball_integrity: "sha512-vvm+sVfYdnlvOS4dnwQcbb073UofKXT/zKkexXfOpo1JvYfLjQZypfQoKNLCmuft1+T4uvcNvmJKVAPox2gXbQ==",
             },
         ],
     },
@@ -364,8 +364,8 @@ static ROLLDOWN_ASSETS: &[EnginePlatformAsset] = &[
             },
             EngineInstallAsset {
                 install_subdir: "node_modules/@rolldown/binding-win32-x64-msvc",
-                tarball_url: "https://registry.npmjs.org/@rolldown/binding-win32-x64-msvc/-/binding-win32-x64-msvc-1.2.16.tgz",
-                tarball_integrity: "sha512-1lv1KvX0Z871zfk7vw+dnXMMnHNyDwMzWG8Kv3HxDXMOhzCX4SHc7HK319fInP0i+0p9D8brkfzL7pJOaGl+tw==",
+                tarball_url: "https://registry.npmjs.org/@rolldown/binding-win32-x64-msvc/-/binding-win32-x64-msvc-1.5.1.tgz",
+                tarball_integrity: "sha512-I2xXFSIQL7tWyHfSSlDvzPH/wi9dF4vUNtMjKwQHQxCenDcRKeOjPNquunqPk6hbHDMkMp5nsz3laQ6WXU0Kig==",
             },
         ],
     },
@@ -390,8 +390,8 @@ static ROLLDOWN_ASSETS: &[EnginePlatformAsset] = &[
             },
             EngineInstallAsset {
                 install_subdir: "node_modules/@rolldown/binding-win32-arm64-msvc",
-                tarball_url: "https://registry.npmjs.org/@rolldown/binding-win32-arm64-msvc/-/binding-win32-arm64-msvc-1.2.16.tgz",
-                tarball_integrity: "sha512-/LH6WfjDRXXJz/p5xl4TmU+jpcnwcxbKEQBW/GZE0JHfN0lGIyTtsUEGaQ/q/GikkGJ2yLKe6pwm7AnEWO8pdw==",
+                tarball_url: "https://registry.npmjs.org/@rolldown/binding-win32-arm64-msvc/-/binding-win32-arm64-msvc-1.5.1.tgz",
+                tarball_integrity: "sha512-69FF2FOqQQRH/HOyqBmhYrjc9bm4nJC78xT4dd+CBtulJR7Srzo1wDAzonfR3aPR9F1BMINQPI4ktAZ9genu7A==",
             },
         ],
     },
@@ -414,6 +414,44 @@ fn current_engine_platform() -> Result<Platform, LpmError> {
     Platform::detect().map_err(|unsupported| LpmError::Engine(unsupported.to_string()))
 }
 
+/// Synchronously check whether an engine is already installed and valid for
+/// reuse on the current platform without booting an async runtime.
+///
+/// Returns `Ok(Some((resolved_version, entry_path)))` on a verified warm cache
+/// hit, or `Ok(None)` when the engine needs to be downloaded asynchronously.
+pub fn try_cached_engine_sync(
+    engine_name: &str,
+    pinned_version: Option<&str>,
+) -> Result<Option<(String, PathBuf)>, LpmError> {
+    let def = get_engine(engine_name)
+        .ok_or_else(|| LpmError::Engine(format!("unknown engine: '{engine_name}'")))?;
+    let platform = current_engine_platform()?;
+    let platform_str = platform.to_string();
+    let version = resolve_engine_version(def, pinned_version, &platform_str)?;
+    let asset = resolve_engine_asset(def, &version, &platform_str)?;
+    let platform_dir = engine_platform_dir(def.name, &version, &platform_str)?;
+    let entry_path = platform_dir.join(&asset.entry_rel_path);
+    let sidecar_path = platform_dir.join(ENGINE_SIDECAR_FILE_NAME);
+
+    let lock_path = engine_install_lock_path(def.name, &version)?;
+    let decision = lpm_common::with_shared_lock(&lock_path, || {
+        Ok(validate_for_reuse(
+            &sidecar_path,
+            &platform_dir,
+            def.name,
+            &version,
+            &platform_str,
+            &asset.entry_rel_path,
+            &asset.packages,
+        ))
+    })?;
+    if matches!(decision, EngineReuseDecision::Hit) {
+        Ok(Some((version, entry_path)))
+    } else {
+        Ok(None)
+    }
+}
+
 pub async fn ensure_engine(
     engine_name: &str,
     pinned_version: Option<&str>,
@@ -425,9 +463,9 @@ pub async fn ensure_engine(
     let platform_str = platform.to_string();
     let version = resolve_engine_version(def, pinned_version, &platform_str)?;
     let asset = resolve_engine_asset(def, &version, &platform_str)?;
-    let entry_path = engine_entry_path(def.name, &version, &platform_str, &asset.entry_rel_path)?;
-    let sidecar_path = engine_sidecar_path(def.name, &version, &platform_str)?;
     let platform_dir = engine_platform_dir(def.name, &version, &platform_str)?;
+    let entry_path = platform_dir.join(&asset.entry_rel_path);
+    let sidecar_path = platform_dir.join(ENGINE_SIDECAR_FILE_NAME);
 
     let lock_path = engine_install_lock_path(def.name, &version)?;
     let decision = lpm_common::with_shared_lock_async(lock_path.clone(), async {
@@ -622,6 +660,9 @@ fn compare_semver_like(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn get_latest_engine_version_for_platform(def: &EngineDef, platform: &str) -> String {
+    if !MANAGED_ENGINE_TOOL_NAMES.contains(&def.name) {
+        return def.latest_version.to_string();
+    }
     read_cached_engine_selected(def.name, platform)
         .filter(|cached| crate::versions::is_newer_semver(cached, def.latest_version))
         .unwrap_or_else(|| def.latest_version.to_string())
@@ -819,8 +860,9 @@ async fn install_under_lock_at(
         std::fs::set_permissions(&staged_entry, std::fs::Permissions::from_mode(0o755))?;
     }
 
+    let layout_snapshot = snapshot_directory_tree(&stage_dir);
     let layout_sha256 = hash_directory_tree(&stage_dir)?;
-    let sidecar = EngineSidecar::new(
+    let mut sidecar = EngineSidecar::new(
         engine_name,
         version,
         platform,
@@ -828,6 +870,7 @@ async fn install_under_lock_at(
         sidecar_packages,
         layout_sha256,
     );
+    sidecar.layout_snapshot = layout_snapshot;
     write_sidecar_atomic(&stage_dir.join(ENGINE_SIDECAR_FILE_NAME), &sidecar)?;
     crate::storage::publish(&stage_dir, &platform_dir)?;
 
@@ -1245,17 +1288,19 @@ fn validate_for_reuse(
     {
         return EngineReuseDecision::Miss(EngineMissReason::IdentityMismatch);
     }
-    if !install_dir.join(expected_entry_rel_path).is_file() {
-        return EngineReuseDecision::Miss(EngineMissReason::EntryMissing);
-    }
-    #[cfg(unix)]
-    if requested_engine == "tsgo" {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(install_dir.join(expected_entry_rel_path))
-            .map_or(true, |metadata| metadata.permissions().mode() & 0o111 == 0)
+    let entry_path = install_dir.join(expected_entry_rel_path);
+    match std::fs::metadata(&entry_path) {
+        Ok(metadata) if metadata.is_file() =>
         {
-            return EngineReuseDecision::Miss(EngineMissReason::EntryMissing);
+            #[cfg(unix)]
+            if requested_engine == "tsgo" {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    return EngineReuseDecision::Miss(EngineMissReason::EntryMissing);
+                }
+            }
         }
+        _ => return EngineReuseDecision::Miss(EngineMissReason::EntryMissing),
     }
     let snapshot = snapshot_directory_tree(install_dir);
     if snapshot.is_some() && sidecar.layout_snapshot == snapshot {
@@ -1523,15 +1568,6 @@ fn engine_platform_dir_at(
     Ok(directory)
 }
 
-fn engine_sidecar_path(
-    engine_name: &str,
-    version: &str,
-    platform: &str,
-) -> Result<PathBuf, LpmError> {
-    let engines_root = engines_dir()?;
-    engine_sidecar_path_at(&engines_root, engine_name, version, platform)
-}
-
 fn engine_sidecar_path_at(
     engines_root: &Path,
     engine_name: &str,
@@ -1541,22 +1577,6 @@ fn engine_sidecar_path_at(
     Ok(
         engine_platform_dir_at(engines_root, engine_name, version, platform)?
             .join(ENGINE_SIDECAR_FILE_NAME),
-    )
-}
-
-fn engine_entry_path(
-    engine_name: &str,
-    version: &str,
-    platform: &str,
-    entry_rel_path: &str,
-) -> Result<PathBuf, LpmError> {
-    let engines_root = engines_dir()?;
-    engine_entry_path_at(
-        &engines_root,
-        engine_name,
-        version,
-        platform,
-        entry_rel_path,
     )
 }
 
