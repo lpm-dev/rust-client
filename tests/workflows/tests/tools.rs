@@ -276,9 +276,6 @@ use support::{TempProject, lpm};
 const WORKSPACE_MEMBERS: [&str; 3] = ["packages/utils", "packages/core", "packages/app"];
 
 #[cfg(unix)]
-const TSGO_VERSION: &str = "7.1.2";
-
-#[cfg(unix)]
 fn current_plugin_platform() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "darwin-arm64",
@@ -374,158 +371,12 @@ fn seed_fake_root_tsc(project: &TempProject, marker_file: &str) {
 }
 
 #[cfg(unix)]
-fn current_engine_platform() -> (&'static str, &'static str) {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => ("darwin-arm64", "lib/tsc"),
-        ("macos", "x86_64") => ("darwin-x64", "lib/tsc"),
-        ("linux", "x86_64") => ("linux-x64", "lib/tsc"),
-        ("linux", "arm") => ("linux-arm", "lib/tsc"),
-        ("linux", "aarch64") => ("linux-arm64", "lib/tsc"),
-        ("windows", "x86_64") => ("win-x64", "lib/tsc.exe"),
-        ("windows", "aarch64") => ("win-arm64", "lib/tsc.exe"),
-        other => panic!("unsupported tsgo test platform: {other:?}"),
-    }
-}
-
-#[cfg(unix)]
-fn seeded_tsgo_sidecar_packages(platform: &str) -> Vec<serde_json::Value> {
-    let (tarball_url, tarball_integrity) = match platform {
-        "darwin-arm64" => (
-            "https://registry.npmjs.org/@typescript/typescript-darwin-arm64/-/typescript-darwin-arm64-7.1.2.tgz",
-            "sha512-ROVgh8dtipoZEPF/9iT0KXjmSYYqEvJkE0lZ04hCOXuJM7aaZk/cqorkjTTxTg5flNNmgTkinIMKLso7xsqQAA==",
-        ),
-        "darwin-x64" => (
-            "https://registry.npmjs.org/@typescript/typescript-darwin-x64/-/typescript-darwin-x64-7.1.2.tgz",
-            "sha512-M6lYqP/RRk/R7qhC1/1w529Ta9j+xPmPC07VVqJffPRDcSeV6gapFu3z6kpjv8pt5D3ukjjonG7OZ+6laa4A9Q==",
-        ),
-        "linux-x64" => (
-            "https://registry.npmjs.org/@typescript/typescript-linux-x64/-/typescript-linux-x64-7.1.2.tgz",
-            "sha512-LSv/JtN5OWFCbptROBUlqgGaYF1f7oF8jDCvrZiGIUQJZZEfCWI6QPVzV3L/o8at0PavPSzrjVhfUPdpJvg0cg==",
-        ),
-        "linux-arm" => (
-            "https://registry.npmjs.org/@typescript/typescript-linux-arm/-/typescript-linux-arm-7.1.2.tgz",
-            "sha512-FyanH4+/SarhqHEKDgTEObfKxoIWAlyMCwU37gAoZY9S3Fz6IOttqXQzL4QWac2hGZglbLw8RWyNiDcU9gGO0Q==",
-        ),
-        "linux-arm64" => (
-            "https://registry.npmjs.org/@typescript/typescript-linux-arm64/-/typescript-linux-arm64-7.1.2.tgz",
-            "sha512-zq0kYEeJC23DfgGqh8muxOJEAhNxbWpsHpjz1iSex7sO7mX5tGZsLPmIGQO7IkJPQYNLxSQRX4FHpvH094uT1w==",
-        ),
-        "win-x64" => (
-            "https://registry.npmjs.org/@typescript/typescript-win32-x64/-/typescript-win32-x64-7.1.2.tgz",
-            "sha512-SNVdGaIOq1Ju3DwgbFp6ZgO3mLjR2Glav8VZkTVcfl3yrVVnU5XXKHLHzSNuuQzh/eB72A/+ekqeJ3vr8ofvgQ==",
-        ),
-        "win-arm64" => (
-            "https://registry.npmjs.org/@typescript/typescript-win32-arm64/-/typescript-win32-arm64-7.1.2.tgz",
-            "sha512-rX04yghyJ/j+MHeTZ4tF+UEGxJd5ou3vN8/MhEP1HyiGwxDx+di6AWv7jfQppBW5L31d9eIraIgkI64SDwYiFA==",
-        ),
-        other => panic!("unsupported seeded tsgo platform: {other}"),
-    };
-
-    vec![serde_json::json!({
-        "install_subdir": "",
-        "tarball_url": tarball_url,
-        "tarball_integrity": tarball_integrity,
-        "tarball_sha256": "test-sha256",
-    })]
-}
-
-#[cfg(unix)]
-fn normalize_rel_path(path: &std::path::Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-#[cfg(unix)]
-fn hash_directory_tree_for_test(root: &std::path::Path) -> String {
-    use sha2::Digest;
-    use std::io::Read;
-
-    fn collect_files(
-        root: &std::path::Path,
-        current: &std::path::Path,
-        rel_files: &mut Vec<std::path::PathBuf>,
-    ) {
-        for entry in std::fs::read_dir(current).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let file_type = entry.file_type().unwrap();
-            if file_type.is_dir() {
-                collect_files(root, &path, rel_files);
-            } else {
-                let rel = path.strip_prefix(root).unwrap().to_path_buf();
-                if rel.as_path() == std::path::Path::new(".lpm-engine.json") {
-                    continue;
-                }
-                rel_files.push(rel);
-            }
-        }
-    }
-
-    let mut rel_files = Vec::new();
-    collect_files(root, root, &mut rel_files);
-    rel_files.sort();
-
-    let mut hasher = sha2::Sha256::new();
-    for rel in rel_files {
-        hasher.update(normalize_rel_path(&rel).as_bytes());
-        hasher.update([0]);
-        let mut file = std::fs::File::open(root.join(&rel)).unwrap();
-        let mut buf = [0_u8; 64 * 1024];
-        loop {
-            let read = file.read(&mut buf).unwrap();
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buf[..read]);
-        }
-        hasher.update([0]);
-    }
-
-    hex::encode(hasher.finalize())
-}
-
-#[cfg(unix)]
 fn seed_fake_tsgo_engine(project: &TempProject, marker_file: &str) {
-    let (platform, entry_rel_path) = current_engine_platform();
-    let engine_dir = project
-        .home()
-        .join(".lpm")
-        .join("engines")
-        .join("tsgo")
-        .join(TSGO_VERSION)
-        .join(platform);
-    let entry_path = engine_dir.join(entry_rel_path);
-    std::fs::create_dir_all(entry_path.parent().unwrap()).expect("failed to create tsgo parent");
-
     let script = format!(
         "#!/bin/sh\nprintf '%s\n' \"$PWD\" >> '{}'\nexit 0\n",
         marker_file
     );
-    write_unix_executable(&entry_path, &script);
-    std::fs::write(
-        engine_dir.join("lib/lib.d.ts"),
-        b"declare const x: string;\n",
-    )
-    .expect("failed to write tsgo lib.d.ts");
-
-    let layout_sha256 = hash_directory_tree_for_test(&engine_dir);
-    let sidecar = serde_json::json!({
-        "schema_version": 2,
-        "engine_name": "tsgo",
-        "version": TSGO_VERSION,
-        "platform": platform,
-        "entry_rel_path": entry_rel_path,
-        "packages": seeded_tsgo_sidecar_packages(platform),
-        "layout_sha256": layout_sha256,
-        "verified_at_unix": 0,
-    });
-    std::fs::write(
-        engine_dir.join(".lpm-engine.json"),
-        serde_json::to_vec_pretty(&sidecar).expect("failed to serialize tsgo sidecar"),
-    )
-    .expect("failed to write tsgo sidecar");
+    support::tool_fixtures::seed_fake_tsgo_engine(project, &script);
 }
 
 // ─── empty-match contract ───────────────────────────────────────
