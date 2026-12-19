@@ -3438,7 +3438,7 @@ async fn run_with_options_under_store_lock(
     if skip_node_modules_mutation {
         if let Some(check) = deferred_engine_check {
             for warning in check.verdict().await? {
-                dependency_engine_policy.warn(&warning);
+                dependency_engine_policy.warn_dependency_mismatch(&warning);
             }
         }
         let mut lockfile_pkgs = packages_for_lockfile.unwrap_or(packages);
@@ -3664,7 +3664,7 @@ async fn run_with_options_under_store_lock(
         Some(check) => {
             let (engine_warnings, fetched) = tokio::try_join!(check.verdict(), fetch_phase)?;
             for warning in &engine_warnings {
-                dependency_engine_policy.warn(warning);
+                dependency_engine_policy.warn_dependency_mismatch(warning);
             }
             fetched
         }

@@ -1007,15 +1007,20 @@ pub(super) fn parse_engine_strict_value(
         .as_bytes()
         .windows("engine-strict".len())
         .any(|window| window.eq_ignore_ascii_case(b"engine-strict"));
-    if !has_literal_key && !content.contains("${") {
+    if !has_literal_key && !content.contains("${") && !content.contains('\\') {
         return None;
     }
     let mut warnings = Vec::new();
+    let mut expanded_bytes = 0usize;
     let mut result = None;
     for setting in parse_npmrc_ini_settings(content, ".npmrc", &mut warnings) {
         let Ok(key) = interpolate_npmrc_env(&setting.key, env_lookup) else {
             continue;
         };
+        expanded_bytes = expanded_bytes.saturating_add(key.len());
+        if expanded_bytes > lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES {
+            return None;
+        }
         if key.as_ref() != "engine-strict" {
             continue;
         }
@@ -1023,6 +1028,10 @@ pub(super) fn parse_engine_strict_value(
             let Ok(value) = interpolate_npmrc_env(raw_value.value.as_ref(), env_lookup) else {
                 continue;
             };
+            expanded_bytes = expanded_bytes.saturating_add(value.len());
+            if expanded_bytes > lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES {
+                return None;
+            }
             if let Some(parsed) = parse_npmrc_bool_value(value.as_ref()) {
                 result = Some(parsed);
             }

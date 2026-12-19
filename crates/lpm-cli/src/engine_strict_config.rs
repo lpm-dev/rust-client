@@ -395,6 +395,37 @@ mod tests {
     }
 
     #[test]
+    fn global_npmrc_layer_matches_between_direct_and_route_table_resolvers() {
+        let project = tempdir().unwrap();
+        let home_dir = tempdir().unwrap();
+        let global_dir = tempdir().unwrap();
+        let global_npmrc = global_dir.path().join("etc-npmrc");
+        std::fs::write(&global_npmrc, "engine-strict=true\n").unwrap();
+        write_project_marker(project.path());
+        let pkg = pkg_without_lpm();
+        let home = std::ffi::OsString::from(home_dir.path().as_os_str());
+        let lpm_home = std::ffi::OsString::from(home_dir.path().join(".lpm").as_os_str());
+        let _env = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.clone())),
+            ("USERPROFILE", Some(home)),
+            ("LPM_HOME", Some(lpm_home)),
+            ("NPM_CONFIG_USERCONFIG", None),
+            ("npm_config_userconfig", None),
+            (
+                "NPM_CONFIG_GLOBALCONFIG",
+                Some(std::ffi::OsString::from(global_npmrc.as_os_str())),
+            ),
+            ("npm_config_globalconfig", None),
+        ]);
+        let direct = resolve_policy(false, Some(project.path()), &pkg);
+        let routes = lpm_registry::RouteTable::from_env_and_filesystem(project.path()).unwrap();
+        let global = GlobalConfig::load();
+        let via_routes = resolve_policy_with_global_and_routes(false, &pkg, &global, &routes);
+        assert_eq!(direct, via_routes);
+        assert_eq!(direct, ResolvedEngineStrict::default_split());
+    }
+
+    #[test]
     fn lpm_block_without_engine_strict_falls_through_to_default_split() {
         let pkg = pkg_with_lpm(None);
         isolate_home(|_| {

@@ -214,8 +214,14 @@ pub(super) fn authorize(
         "@lpm.dev/__dlx_cache_context",
         &lpm_registry::UpstreamRoute::LpmWorker,
     );
-    let root_pkg = lpm_workspace::find_project_root(project_dir)
-        .and_then(|root| lpm_workspace::read_package_json(&root.join("package.json")).ok())
+    let root_pkg = crate::workspace_discovery_cache::find_workspace_root_package(project_dir)
+        .ok()
+        .flatten()
+        .map(|(_, pkg)| pkg)
+        .or_else(|| {
+            lpm_workspace::find_project_root(project_dir)
+                .and_then(|root| lpm_workspace::read_package_json(&root.join("package.json")).ok())
+        })
         .unwrap_or_default();
     let engine_strict = crate::engine_strict_config::resolve_policy_with_global_and_routes(
         false, &root_pkg, &global, &routes,

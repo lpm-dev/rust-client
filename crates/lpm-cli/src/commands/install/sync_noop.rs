@@ -1033,6 +1033,13 @@ pub(crate) fn check_workspace_fresh_fast(
         ) else {
             return WorkspaceFastFreshness::Stale;
         };
+        if state.dependency_engine_key != "none"
+            && !state
+                .dependency_engine_key
+                .starts_with(engine_policy.freshness_prefix())
+        {
+            return WorkspaceFastFreshness::Stale;
+        }
         if engine_policy.freshness_key_from_flags(true, state.has_node_engines)
             != state.dependency_engine_key
         {
@@ -1470,6 +1477,11 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         if mentions_lpm_scope {
             return Err("lockfile references @lpm.dev/".into());
         }
+        let has_node_engines = has_node_engines
+            || workspace
+                .members
+                .iter()
+                .any(|member| member.package.engines.contains_key("node"));
 
         let (linker, _) = crate::linker_config::resolve_effective_linker_with_source_and_workspace(
             options.linker_override,
@@ -1536,9 +1548,10 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 crate::engine_check::NodeVersionReuse::recorded(None),
             )
             .map_err(|e| format!("engine policy: {e}"))?;
-        if initial_engine_strict
-            .is_some_and(|initial| initial != engine_policy.resolved_engine_strict())
-        {
+        if initial_engine_strict.is_some_and(|initial| {
+            let current = engine_policy.resolved_engine_strict();
+            (initial.root, initial.dependencies) != (current.root, current.dependencies)
+        }) {
             return Err("engine-strict policy changed during install".into());
         }
         let dependency_engine_key = engine_policy.freshness_key_from_flags(true, has_node_engines);
@@ -2033,6 +2046,13 @@ pub(crate) fn try_workspace_up_to_date(
             json_output,
             crate::engine_check::NodeVersionReuse::recorded(None),
         )?;
+    if state.dependency_engine_key != "none"
+        && !state
+            .dependency_engine_key
+            .starts_with(engine_policy.freshness_prefix())
+    {
+        return Ok(None);
+    }
     let current_engine_key = engine_policy.freshness_key_from_flags(true, state.has_node_engines);
     if current_engine_key != state.dependency_engine_key {
         return Ok(None);

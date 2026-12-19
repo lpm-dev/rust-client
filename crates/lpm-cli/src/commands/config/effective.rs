@@ -1206,8 +1206,8 @@ fn add_install_entries(
         ".npmrc".to_string()
     };
     let user_npmrc_source = std::env::var_os("NPM_CONFIG_USERCONFIG")
-        .or_else(|| std::env::var_os("npm_config_userconfig"))
         .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("npm_config_userconfig").filter(|value| !value.is_empty()))
         .map_or_else(
             || "~/.npmrc".to_string(),
             |value| std::path::PathBuf::from(value).display().to_string(),

@@ -10567,8 +10567,11 @@ async fn default_split_warm_install_reuses_sync_noop_and_invalidates_on_npmrc_st
         "default split must record e:w:<version> freshness key:\n{state}"
     );
 
-    let warm = dependency_engine_install_command(&project, &mock.url())
-        .arg("--json")
+    let mut warm_cmd = lpm(&project);
+    warm_cmd.env("LPM_REGISTRY_URL", mock.url());
+    configure_fake_node(&mut warm_cmd, &project, "20.0.0");
+    let warm = warm_cmd
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
         .output()
         .expect("run warm default-split install");
     assert!(
@@ -10580,7 +10583,11 @@ async fn default_split_warm_install_reuses_sync_noop_and_invalidates_on_npmrc_st
     assert_eq!(warm_json["up_to_date"], true, "{warm_json}");
 
     project.write_file(".npmrc", "engine-strict=true\n");
-    let flipped = dependency_engine_install_command(&project, &mock.url())
+    let mut flipped_cmd = lpm(&project);
+    flipped_cmd.env("LPM_REGISTRY_URL", mock.url());
+    configure_fake_node(&mut flipped_cmd, &project, "20.0.0");
+    let flipped = flipped_cmd
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
         .output()
         .expect("run install after enabling .npmrc engine-strict=true");
     assert!(
@@ -11437,6 +11444,7 @@ fn optional_dependency_overrides_duplicate_required_local_source_dependency() {
         r#"{
             "name":"optional-local-override",
             "version":"1.0.0",
+            "lpm":{"engineStrict":true},
             "dependencies":{"local-host":"file:./packages/local-host"}
         }"#,
     );
@@ -11472,6 +11480,7 @@ fn optional_dependency_overrides_duplicate_required_local_source_dependency() {
         String::from_utf8_lossy(&output.stderr),
     );
     assert!(project.path().join("node_modules/local-host").exists());
+    assert!(!project.path().join("node_modules/local-native").exists());
 }
 
 #[tokio::test]

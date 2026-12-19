@@ -7,6 +7,15 @@ pub(super) struct PostInstallSyncNoopProofContext<'a> {
     pub(super) parsed_lockfile: Option<(&'a lpm_lockfile::Lockfile, (u64, std::time::SystemTime))>,
 }
 
+fn workspace_has_member_node_engines(project_dir: &Path) -> bool {
+    crate::workspace_discovery_cache::active_workspace(project_dir).is_some_and(|workspace| {
+        workspace
+            .members
+            .iter()
+            .any(|member| member.package.engines.contains_key("node"))
+    })
+}
+
 pub(super) fn write_post_install_hash_with_proof(
     project_dir: &Path,
     linker_mode: lpm_linker::LinkerMode,
@@ -21,7 +30,10 @@ pub(super) fn write_post_install_hash_with_proof(
         return;
     }
     let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
-    let dependency_engine_key = dependency_engine_policy.freshness_key(&lock.content);
+    let dependency_engine_key = dependency_engine_policy.freshness_key_with_extra_constraints(
+        &lock.content,
+        workspace_has_member_node_engines(project_dir),
+    );
     let node_runtime_fingerprint = match dependency_engine_key.as_str() {
         "none" | "legacy" => None,
         _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
@@ -1200,14 +1212,20 @@ fn dependency_engine_freshness_key_for_state(
 
     if workspace_lockfile::active() {
         let lockfile = workspace_lockfile::active_lockfile_content(project_dir);
-        unchanged(policy.freshness_key(&lockfile))
+        unchanged(policy.freshness_key_with_extra_constraints(
+            &lockfile,
+            workspace_has_member_node_engines(project_dir),
+        ))
     } else {
         let lockfile = lpm_common::read_text_file_capped(
             lockfile_path,
             lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
         )
         .unwrap_or_default();
-        unchanged(policy.freshness_key(&lockfile))
+        unchanged(policy.freshness_key_with_extra_constraints(
+            &lockfile,
+            workspace_has_member_node_engines(project_dir),
+        ))
     }
 }
 

@@ -158,8 +158,9 @@ impl NpmrcConfig {
         project_layer_index: Option<usize>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        Self::load_from_paths_with_project_index_and_preloaded(
+        Self::load_from_paths_with_layer_indices_and_preloaded(
             paths,
+            None,
             project_layer_index,
             None,
             env_lookup,
@@ -172,8 +173,9 @@ impl NpmrcConfig {
         mut discovery: LayerDiscovery,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        let mut config = Self::load_from_paths_with_project_index_and_preloaded(
+        let mut config = Self::load_from_paths_with_layer_indices_and_preloaded(
             &discovery.paths,
+            discovery.user_layer_index,
             discovery.project_layer_index,
             discovery.preloaded_user.take(),
             env_lookup,
@@ -183,8 +185,9 @@ impl NpmrcConfig {
         config
     }
 
-    fn load_from_paths_with_project_index_and_preloaded(
+    fn load_from_paths_with_layer_indices_and_preloaded(
         paths: &[PathBuf],
+        user_layer_index: Option<usize>,
         project_layer_index: Option<usize>,
         mut preloaded: Option<PreloadedLayer>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
@@ -249,7 +252,7 @@ impl NpmrcConfig {
                     if let Some(tagged) = layer.engine_strict.clone() {
                         if is_project {
                             layer.project_engine_strict = Some(tagged);
-                        } else {
+                        } else if Some(idx) == user_layer_index {
                             layer.user_engine_strict = Some(tagged);
                         }
                     }
@@ -300,10 +303,14 @@ pub fn project_npmrc_dir(cwd: &Path, home: Option<&Path>) -> Option<std::path::P
     if home.is_some_and(|home| lpm_workspace::is_same_directory(&project, home)) {
         return None;
     }
-    Some(match lpm_workspace::find_workspace_root(&project) {
+    let selected = match lpm_workspace::find_workspace_root(&project) {
         Ok(Some(workspace)) => workspace,
         Ok(None) | Err(_) => project,
-    })
+    };
+    if home.is_some_and(|home| lpm_workspace::is_same_directory(&selected, home)) {
+        return None;
+    }
+    Some(selected)
 }
 
 fn npm_project_npmrc(cwd: &Path, home: Option<&Path>) -> ProjectNpmrcOutcome {

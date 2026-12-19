@@ -292,9 +292,13 @@ impl DependencyEnginePolicy {
         }
     }
 
-    /// Enforce `engines.node` for an installed `lpm dlx` package: the requested
-    /// direct tool follows root enforcement (strict by default), while transitive
-    /// dependencies follow dependency enforcement.
+    /// Enforce `engines.node` for an already-materialized `lpm dlx` package:
+    /// - The requested direct tool follows root enforcement (strict by default).
+    /// - An installed optional package must still satisfy the current Node
+    ///   whenever optional mismatch skipping is active (otherwise the cached
+    ///   install would execute with an optional package that a fresh install
+    ///   would have skipped).
+    /// - Transitive required packages follow dependency enforcement.
     pub(crate) fn enforce_dlx_package(
         &self,
         package_name: &str,
@@ -302,19 +306,36 @@ impl DependencyEnginePolicy {
         required: &str,
         is_direct: bool,
         optional: bool,
-    ) -> Result<bool, LpmError> {
-        if !is_direct {
-            return self.enforce_dependency(package_name, package_version, required, optional);
+    ) -> Result<(), LpmError> {
+        if !is_direct && !optional {
+            let _ = self.enforce_dependency(package_name, package_version, required, false)?;
+            return Ok(());
         }
         let source = format!("{package_name}@{package_version} > engines.node");
         let Err(mismatch) = self.check_node_requirement(required, source) else {
-            return Ok(true);
+            return Ok(());
         };
+        if optional {
+            if self.skips_optional_mismatches()
+                && (self.engine_strict.dependencies || self.effective_node_version().is_some())
+            {
+                return Err(mismatch.into_error("node"));
+            }
+            let suffix = if !self.engine_strict.root {
+                "engine-strict disabled, ignoring"
+            } else {
+                "set engine-strict = true to enforce dependency engines"
+            };
+            self.warn_dependency_mismatch(&format!(
+                "{package_name}@{package_version}: {mismatch} ({suffix})"
+            ));
+            return Ok(());
+        }
         if !self.engine_strict.root {
             self.warn_dependency_mismatch(&format!(
                 "{package_name}@{package_version}: {mismatch} (engine-strict disabled, ignoring)"
             ));
-            return Ok(true);
+            return Ok(());
         }
         Err(mismatch.into_error("node"))
     }
@@ -332,13 +353,20 @@ impl DependencyEnginePolicy {
             return Ok(DependencyEngineDecision::Keep);
         };
         if optional {
-            if self.skips_optional_mismatches() {
+            if self.skips_optional_mismatches()
+                && (self.engine_strict.dependencies || self.effective_node_version().is_some())
+            {
                 return Ok(DependencyEngineDecision::Skip(format!(
                     "skipping optional {package_name}@{package_version}: {mismatch}"
                 )));
             }
+            let suffix = if !self.engine_strict.root {
+                "engine-strict disabled, ignoring"
+            } else {
+                "set engine-strict = true to enforce dependency engines"
+            };
             return Ok(DependencyEngineDecision::KeepWithWarning(format!(
-                "{package_name}@{package_version}: {mismatch} (engine-strict disabled, ignoring)"
+                "{package_name}@{package_version}: {mismatch} ({suffix})"
             )));
         }
         if !self.engine_strict.dependencies {
@@ -359,7 +387,7 @@ impl DependencyEnginePolicy {
         self.engine_strict.root
     }
 
-    fn warn_dependency_mismatch(&self, warning: &str) {
+    pub(crate) fn warn_dependency_mismatch(&self, warning: &str) {
         if self.json_output {
             return;
         }
@@ -376,9 +404,14 @@ impl DependencyEnginePolicy {
         if prev < MAX_DEPENDENCY_ENGINE_WARNINGS {
             output::warn(warning);
         } else if prev == MAX_DEPENDENCY_ENGINE_WARNINGS {
-            output::warn(
-                "additional dependencies declare incompatible engines.node (set engine-strict = true to enforce)",
-            );
+            let suffix = if !self.engine_strict.root {
+                "engine-strict disabled, ignoring"
+            } else {
+                "set engine-strict = true to enforce"
+            };
+            output::warn(&format!(
+                "additional dependencies declare incompatible engines.node ({suffix})"
+            ));
         }
     }
 
@@ -422,10 +455,19 @@ impl DependencyEnginePolicy {
     }
 
     pub(crate) fn freshness_key(&self, lockfile_content: &str) -> String {
+        self.freshness_key_with_extra_constraints(lockfile_content, false)
+    }
+
+    pub(crate) fn freshness_key_with_extra_constraints(
+        &self,
+        lockfile_content: &str,
+        has_extra_node_engines: bool,
+    ) -> String {
         let version_ok = !lockfile_version(lockfile_content).is_some_and(|version| {
             version < lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES
         });
-        let has_node_engines = version_ok && lockfile_has_dependency_node_engines(lockfile_content);
+        let has_node_engines = version_ok
+            && (has_extra_node_engines || lockfile_has_dependency_node_engines(lockfile_content));
         self.freshness_key_from_flags(version_ok, has_node_engines)
     }
 
@@ -1511,6 +1553,55 @@ mod tests {
                 .decide_dependency("dep-opt", "1.0.0", ">=999.0.0", true)
                 .unwrap(),
             DependencyEngineDecision::Skip(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dlx_policy_enforces_direct_tool_and_installed_optional_while_warning_transitive() {
+        let bin = tempdir().unwrap();
+        let strict_policy = DependencyEnginePolicy::for_test_recorded_node(bin.path(), "20.11.0");
+        let default_split_policy = DependencyEnginePolicy::new(
+            strict_policy.script_cwd.clone(),
+            strict_policy.script_path.clone(),
+            ResolvedEngineStrict::default_split(),
+            true,
+        )
+        .with_node_versions(NodeVersionReuse::recorded(Some(ObservedNodeVersion::new(
+            probe_node_fingerprint_on_path(&strict_policy.script_cwd, &strict_policy.script_path)
+                .unwrap(),
+            "20.11.0",
+        ))));
+
+        assert!(matches!(
+            default_split_policy.enforce_dlx_package("tool", "2.0.0", ">=999.0.0", true, false),
+            Err(LpmError::EngineMismatch(_))
+        ));
+        assert!(
+            default_split_policy
+                .enforce_dlx_package("tool", "1.0.0", ">=999.0.0", false, false)
+                .is_ok()
+        );
+        assert!(matches!(
+            default_split_policy.enforce_dlx_package("opt-dep", "1.0.0", ">=999.0.0", false, true),
+            Err(LpmError::EngineMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn default_split_keeps_optional_dependency_when_node_is_missing_from_path() {
+        let empty = tempdir().unwrap();
+        let policy = DependencyEnginePolicy::new(
+            empty.path().to_path_buf(),
+            OsString::new(),
+            ResolvedEngineStrict::default_split(),
+            true,
+        );
+        assert!(matches!(
+            policy
+                .decide_dependency("opt-native", "1.0.0", ">=20.0.0", true)
+                .unwrap(),
+            DependencyEngineDecision::KeepWithWarning(_)
         ));
     }
 

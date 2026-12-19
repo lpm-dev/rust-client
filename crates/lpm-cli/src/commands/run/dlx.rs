@@ -395,6 +395,7 @@ fn check_dlx_execution_engines(
     cwd: &Path,
     policy_dir: &Path,
     install_dir: &Path,
+    identity: &DlxResolvedIdentity,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let lockfile =
@@ -409,10 +410,6 @@ fn check_dlx_execution_engines(
     }
     let installed =
         crate::commands::manifest_metadata::installed_lockfile_paths(install_dir, &lockfile)?;
-    let direct_names: std::collections::HashSet<String> =
-        lpm_workspace::read_package_json(&install_dir.join("package.json"))
-            .map(|manifest| manifest.dependencies.into_keys().collect())
-            .unwrap_or_default();
     let policy =
         crate::engine_check::dependency_policy_for_command(cwd, policy_dir, command, json_output)?;
     for package in &lockfile.packages {
@@ -439,11 +436,13 @@ fn check_dlx_execution_engines(
             )));
         }
         if let Some(required) = &package.node_engine {
+            let is_direct =
+                package.name == identity.package_name && package.version == identity.version;
             policy.enforce_dlx_package(
                 &package.name,
                 &package.version,
                 required,
-                direct_names.contains(&package.name),
+                is_direct,
                 package.optional,
             )?;
         }
@@ -548,7 +547,7 @@ async fn dlx_under_store_lock(
                     caller_policy.recheck(client, &caller_root)?;
                     let Some(identity) = cached_dlx_identity(&install, &target, receipt, prepared_generation.as_deref()) else { return Ok(false) };
                     let mut command = lpm_runner::dlx::build_dlx_command(project_dir, install.root(), &target.install_spec, options.extra_args)?;
-                    check_dlx_execution_engines(&command, project_dir, &caller_root, install.root(), options.reserve_stdout)?;
+                    check_dlx_execution_engines(&command, project_dir, &caller_root, install.root(), &identity, options.reserve_stdout)?;
                     if prepared_generation.is_none() {
                         install_ui::phase_line(crate::install_ui::terminal_line!("Reusing dlx cache entry ({})", install_ui::status_ok("fresh")));
                     }
@@ -576,7 +575,7 @@ async fn dlx_under_store_lock(
                 let fully_checked = !crate::commands::install::socket_firewall::SocketScope::take_left_unchecked();
                 let identity = installed_dlx_identity(&target, stage.path())?;
                 let command = lpm_runner::dlx::build_dlx_command(project_dir, stage.path(), &target.install_spec, options.extra_args)?;
-                check_dlx_execution_engines(&command, project_dir, &caller_root, stage.path(), options.reserve_stdout)?;
+                check_dlx_execution_engines(&command, project_dir, &caller_root, stage.path(), &identity, options.reserve_stdout)?;
                 // An install Socket.dev couldn't fully check runs once from its
                 // own staging and is never published, so it is checked again
                 // next time and no other run reuses or replaces it.
