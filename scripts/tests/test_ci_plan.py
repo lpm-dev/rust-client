@@ -56,10 +56,12 @@ class InventoryTests(unittest.TestCase):
             'pr-cli': tier - {'wiping-allocator-miri', 'engine-compatibility'},
             'pr-leaf': {'lint', 'workspace-tests', 'wiping-allocator-miri', 'engine-compatibility',
                         'macos-build-checks', 'windows-clippy'},
-            'pr-docs': {'lint'},
+            'pr-docs': set(),
             'queue': tier | platform,
+            'queue-docs': set(),
             'follow': set(),
             'mirror': {'audit-fixtures'},
+            'push-docs': set(),
             'full': tier | platform | {'audit-fixtures'},
             'frozen': set(),
         })
@@ -154,12 +156,16 @@ class ModeTests(unittest.TestCase):
         top = entry(3, 12, 'top', 'middle')
         self.assertEqual(ci_plan.mode_for('pull_request'), 'pr')
         self.assertEqual(ci_plan.mode_for('merge_group'), 'queue')
+        self.assertEqual(ci_plan.mode_for('merge_group', docs_only=True), 'queue-docs')
         self.assertEqual(ci_plan.mode_for('merge_group', queue_top=top), 'follow')
+        self.assertEqual(ci_plan.mode_for('merge_group', queue_top=top, docs_only=True), 'follow')
         self.assertEqual(ci_plan.mode_for('merge_group', freeze=True, queue_top=top), 'frozen')
+        self.assertEqual(ci_plan.mode_for('merge_group', freeze=True, docs_only=True), 'frozen')
+        self.assertEqual(ci_plan.mode_for('push', docs_only=True), 'push-docs')
         self.assertEqual(ci_plan.mode_for('push', passed_in_queue=True), 'mirror')
         self.assertEqual(ci_plan.mode_for('push'), 'full')
-        self.assertEqual(ci_plan.mode_for('schedule'), 'full')
-        self.assertEqual(ci_plan.mode_for('workflow_dispatch'), 'full')
+        self.assertEqual(ci_plan.mode_for('schedule', docs_only=True), 'full')
+        self.assertEqual(ci_plan.mode_for('workflow_dispatch', docs_only=True), 'full')
 
     def test_a_freeze_holds_only_the_merge_queue(self):
         self.assertEqual(ci_plan.mode_for('pull_request', freeze=True), 'pr')
@@ -167,9 +173,12 @@ class ModeTests(unittest.TestCase):
 
     def test_switches_follow_the_mode(self):
         self.assertEqual(ci_plan.switches('pr'), {'tier': True, 'platform': False, 'post_merge': False})
+        self.assertEqual(ci_plan.switches('pr-docs'), {'tier': False, 'platform': False, 'post_merge': False})
         self.assertEqual(ci_plan.switches('queue'), {'tier': True, 'platform': True, 'post_merge': False})
+        self.assertEqual(ci_plan.switches('queue-docs'), {'tier': False, 'platform': False, 'post_merge': False})
         self.assertEqual(ci_plan.switches('follow'), {'tier': False, 'platform': False, 'post_merge': False})
         self.assertEqual(ci_plan.switches('mirror'), {'tier': False, 'platform': False, 'post_merge': True})
+        self.assertEqual(ci_plan.switches('push-docs'), {'tier': False, 'platform': False, 'post_merge': False})
         self.assertEqual(ci_plan.switches('full'), {'tier': True, 'platform': True, 'post_merge': True})
         self.assertEqual(ci_plan.switches('frozen'), {'tier': False, 'platform': False, 'post_merge': False})
 
@@ -588,12 +597,36 @@ class ChangeSelectionTests(unittest.TestCase):
                                      'manifest_path': '/repo/crates/lpm-vault/Cargo.toml'})
         self.assertEqual(ci_plan.select_pr(['crates/lpm-vault/src/freed_memory_probe.rs'], metadata), ('pr', []))
 
-    def test_docs_only_keep_lint_and_unclassified_paths_restore_the_full_tier(self):
-        self.assertEqual(ci_plan.select_pr(['README.md', 'docs/guide.md'], self.metadata()), ('pr-docs', []))
-        for path in ('Cargo.lock', 'Cargo.toml', '.github/a.yml', 'scripts/ci/test.sh', 'crates/lpm-cli/build.rs',
-                     'crates/lpm-new/src/main.rs', 'crates/lpm-cli/Cargo.toml', 'tests/workflows/tests/fixtures/config.json'):
+    def test_docs_only_fast_path_accepts_repo_docs_and_rejects_package_or_unclassified_paths(self):
+        self.assertEqual(
+            ci_plan.select_pr(
+                ['README.md', 'SECURITY.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'AGENTS.md',
+                 'CLAUDE.md', 'RUST_CLIENT_DEFAULTS.md', 'AGENTS/security.md',
+                 'docs/guide.md', 'docs/nested/guide.md'],
+                self.metadata(),
+            ),
+            ('pr-docs', []),
+        )
+        for path in (
+            'Cargo.lock', 'Cargo.toml', '.github/a.yml', 'scripts/ci/test.sh', 'crates/lpm-cli/build.rs',
+            'crates/lpm-new/src/main.rs', 'crates/lpm-cli/Cargo.toml', 'tests/workflows/tests/fixtures/config.json',
+            'npm/cli/README.md', 'crates/lpm-env-ffi/include/WORDLIST_NOTICE.md',
+            'bench/fixtures/vitepress-docs/README.md', 'docs/../README.md', 'docs/.hidden.md', 'docs/guide.md\n',
+        ):
             self.assertEqual(ci_plan.select_pr(['README.md', path], self.metadata()), ('pr', []), path)
         self.assertEqual(ci_plan.select_pr([], self.metadata()), ('pr', []))
+
+    def test_docs_only_pull_request_skips_cargo_metadata(self):
+        answers = [SHA + '\n', 'README.md\0docs/guide.md\0']
+        with patch.object(ci_plan.subprocess, 'check_output', side_effect=answers) as read:
+            self.assertEqual(ci_plan.pull_request_plan(SHA), ('pr-docs', []))
+        self.assertEqual(read.call_count, 2)
+
+    def test_empty_pull_request_diff_restores_the_full_tier(self):
+        answers = [SHA + '\n', '']
+        with patch.object(ci_plan.subprocess, 'check_output', side_effect=answers) as read:
+            self.assertEqual(ci_plan.pull_request_plan(SHA), ('pr', []))
+        self.assertEqual(read.call_count, 2)
 
     def test_the_plan_diffs_the_merge_result_against_the_base_and_reads_offline_metadata(self):
         answers = [SHA + '\n', 'crates/lpm-base/src/lib.rs\0', ci_plan.json.dumps(self.metadata())]
@@ -609,6 +642,72 @@ class ChangeSelectionTests(unittest.TestCase):
     def test_only_the_pinned_merge_parent_can_narrow_a_pull_request(self):
         with patch.object(ci_plan.subprocess, 'check_output', return_value=TOP_SHA + '\n'):
             self.assertEqual(quietly(ci_plan.pull_request_plan, SHA), ('pr', []))
+
+
+class CompareDocsOnlyTests(unittest.TestCase):
+    BASE = '1' * 40
+    HEAD = '2' * 40
+
+    def response(self, files, *, status='ahead', behind_by=0, merge_base=None):
+        return {
+            'status': status,
+            'behind_by': behind_by,
+            'merge_base_commit': {'sha': self.BASE if merge_base is None else merge_base},
+            'files': files,
+        }
+
+    def test_strictly_ahead_docs_only_compare_passes(self):
+        calls = []
+
+        def api(method, path, body=None):
+            calls.append((method, path))
+            return self.response([
+                {'filename': 'README.md', 'status': 'modified'},
+                {'filename': 'docs/new.md', 'previous_filename': 'docs/old.md', 'status': 'renamed'},
+            ])
+
+        self.assertTrue(ci_plan.compare_docs_only(api, self.BASE, self.HEAD))
+        self.assertEqual(calls, [('GET', f'repos/{{repo}}/compare/{self.BASE}...{self.HEAD}?per_page=1')])
+
+    def test_invalid_zero_or_identical_shas_fail_closed_without_calling_api(self):
+        def refuse(*args):
+            self.fail('no API call expected')
+        for base, head in (
+            ('', self.HEAD),
+            (self.BASE, ''),
+            ('not-a-sha', self.HEAD),
+            (ci_plan.ZERO_SHA, self.HEAD),
+            (self.BASE, self.BASE),
+        ):
+            with self.subTest(base=base, head=head):
+                self.assertFalse(ci_plan.compare_docs_only(refuse, base, head))
+
+    def test_non_ahead_or_diverged_history_fails_closed(self):
+        cases = (
+            self.response([{'filename': 'README.md'}], status='diverged'),
+            self.response([{'filename': 'README.md'}], status='behind'),
+            self.response([{'filename': 'README.md'}], status='identical'),
+            self.response([{'filename': 'README.md'}], behind_by=1),
+            self.response([{'filename': 'README.md'}], merge_base='3' * 40),
+        )
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.assertFalse(ci_plan.compare_docs_only(lambda *a, **k: payload, self.BASE, self.HEAD))
+
+    def test_renames_involving_code_or_truncated_and_empty_file_lists_fail_closed(self):
+        cases = (
+            [],
+            [{'filename': 'README.md'}] * ci_plan.COMPARE_FILE_LIMIT,
+            [{'filename': 'README.md', 'previous_filename': 'crates/lpm-cli/src/main.rs', 'status': 'renamed'}],
+            [{'filename': 'crates/lpm-cli/src/main.rs', 'previous_filename': 'README.md', 'status': 'renamed'}],
+            [{'filename': 'README.md'}, {'filename': 'npm/cli/README.md'}],
+            [{'filename': ''}],
+            ['not-a-dict'],
+        )
+        for files in cases:
+            with self.subTest(count=len(files), first=files[0] if files else None):
+                payload = self.response(files)
+                self.assertFalse(ci_plan.compare_docs_only(lambda *a, **k: payload, self.BASE, self.HEAD))
 
 
 class PlanTests(unittest.TestCase):
@@ -772,6 +871,128 @@ class PlanTests(unittest.TestCase):
     def test_a_push_the_queue_never_tested_runs_everything(self):
         self.assertEqual(self.plan('push', lambda *a, **k: {'workflow_runs': []})['mode'], 'full')
 
+    def test_a_docs_only_merge_group_skips_builds(self):
+        base = '1' * 40
+
+        def api(method, path, body=None):
+            if path == 'graphql':
+                return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': []}}}}}
+            if f'/compare/{base}...{SHA}' in path:
+                return {
+                    'status': 'ahead', 'behind_by': 0,
+                    'merge_base_commit': {'sha': base},
+                    'files': [{'filename': 'README.md', 'status': 'modified'}],
+                }
+            self.fail(f'unexpected call {path}')
+
+        outputs = self.plan('merge_group', api,
+                            MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
+                            MERGE_GROUP_BASE_REF='refs/heads/main',
+                            MERGE_GROUP_BASE_SHA=base, MERGE_FREEZE='')
+        self.assertEqual(outputs, {
+            'mode': 'queue-docs', 'tier': 'false', 'platform': 'false', 'post_merge': 'false', 'jobs': '[]'})
+
+    def test_a_merge_group_batched_with_code_runs_the_full_queue_tier(self):
+        base = '1' * 40
+
+        def api(method, path, body=None):
+            if path == 'graphql':
+                return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': []}}}}}
+            if f'/compare/{base}...{SHA}' in path:
+                return {
+                    'status': 'ahead', 'behind_by': 0,
+                    'merge_base_commit': {'sha': base},
+                    'files': [{'filename': 'README.md'}, {'filename': 'crates/lpm-cli/src/main.rs'}],
+                }
+            self.fail(f'unexpected call {path}')
+
+        outputs = self.plan('merge_group', api,
+                            MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
+                            MERGE_GROUP_BASE_REF='refs/heads/main',
+                            MERGE_GROUP_BASE_SHA=base, MERGE_FREEZE='')
+        self.assertEqual(outputs['mode'], 'queue')
+
+    def test_a_merge_group_compare_error_falls_back_to_full_queue_tier(self):
+        base = '1' * 40
+
+        def api(method, path, body=None):
+            if path == 'graphql':
+                return {'data': {'repository': {'mergeQueue': {'entries': {'nodes': []}}}}}
+            raise SystemExit('GET compare failed: 503')
+
+        outputs = self.plan('merge_group', api,
+                            MERGE_GROUP_HEAD_REF=f'gh-readonly-queue/main/pr-10-{SHA}',
+                            MERGE_GROUP_BASE_REF='refs/heads/main',
+                            MERGE_GROUP_BASE_SHA=base, MERGE_FREEZE='')
+        self.assertEqual(outputs['mode'], 'queue')
+
+    def test_a_docs_only_push_on_green_main_gets_push_docs(self):
+        before = '1' * 40
+
+        def api(method, path, body=None):
+            if f'/compare/{before}...{SHA}' in path:
+                return {
+                    'status': 'ahead', 'behind_by': 0,
+                    'merge_base_commit': {'sha': before},
+                    'files': [{'filename': 'README.md', 'status': 'modified'}],
+                }
+            if '/actions/workflows/ci.yml/runs?' in path:
+                self.assertIn('event=push', path)
+                self.assertIn('branch=main', path)
+                self.assertIn(f'head_sha={before}', path)
+                return {'workflow_runs': [{'id': 91, 'event': 'push', 'head_branch': 'main',
+                                           'head_sha': before, 'run_attempt': 1}]}
+            if '/actions/runs/91/attempts/1/jobs?' in path:
+                return {'jobs': [{'name': 'CI gate', 'status': 'completed', 'conclusion': 'success',
+                                  'head_sha': before}]}
+            self.fail(f'unexpected call {path}')
+
+        outputs = self.plan('push', api, PUSH_BEFORE_SHA=before, GITHUB_REF_NAME='main')
+        self.assertEqual(outputs, {
+            'mode': 'push-docs', 'tier': 'false', 'platform': 'false', 'post_merge': 'false', 'jobs': '[]'})
+
+    def test_a_docs_only_push_never_masks_a_red_parent_commit_on_main(self):
+        before = '1' * 40
+
+        def api(method, path, body=None):
+            if f'/compare/{before}...{SHA}' in path:
+                return {
+                    'status': 'ahead', 'behind_by': 0,
+                    'merge_base_commit': {'sha': before},
+                    'files': [{'filename': 'README.md', 'status': 'modified'}],
+                }
+            if f'event=push' in path and f'head_sha={before}' in path:
+                return {'workflow_runs': [{'id': 91, 'event': 'push', 'head_branch': 'main',
+                                           'head_sha': before, 'run_attempt': 1}]}
+            if '/actions/runs/91/attempts/1/jobs?' in path:
+                return {'jobs': [{'name': 'CI gate', 'status': 'completed', 'conclusion': 'failure',
+                                  'head_sha': before}]}
+            if 'event=merge_group' in path:
+                return {'workflow_runs': []}
+            self.fail(f'unexpected call {path}')
+
+        outputs = self.plan('push', api, PUSH_BEFORE_SHA=before, GITHUB_REF_NAME='main')
+        self.assertEqual(outputs['mode'], 'full')
+
+    def test_a_code_push_skips_parent_gate_lookup_and_uses_mirror_when_built_in_queue(self):
+        before = '1' * 40
+
+        def api(method, path, body=None):
+            if f'/compare/{before}...{SHA}' in path:
+                return {
+                    'status': 'ahead', 'behind_by': 0,
+                    'merge_base_commit': {'sha': before},
+                    'files': [{'filename': 'crates/lpm-cli/src/main.rs'}],
+                }
+            if 'event=merge_group' in path:
+                return {'workflow_runs': [{'id': 77}]}
+            if '/actions/runs/77/jobs?' in path:
+                return {'jobs': self.BUILT}
+            self.fail(f'unexpected call {path}')
+
+        outputs = self.plan('push', api, PUSH_BEFORE_SHA=before, GITHUB_REF_NAME='main')
+        self.assertEqual(outputs['mode'], 'mirror')
+
 
 class WorkflowAgreementTests(unittest.TestCase):
     def test_the_jobs_mirror_evidence_reads_exist_in_the_workflow(self):
@@ -787,6 +1008,8 @@ class WorkflowAgreementTests(unittest.TestCase):
         self.assertIn('    name: Windows filesystem release gate\n', gate_workflow)
         self.assertEqual(set(ci_plan.BUILD_EVIDENCE),
                          {'Lint', 'windows-filesystem / Windows filesystem release gate'})
+        self.assertIn('MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}', plan)
+        self.assertIn('PUSH_BEFORE_SHA: ${{ github.event.before }}', plan)
 
     def test_the_gate_waits_for_every_job_the_modes_name(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
