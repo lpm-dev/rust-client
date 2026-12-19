@@ -1258,6 +1258,7 @@ function doWs(hostname) {
 async fn https_broker_node_preload_cancels_and_times_out_stalled_ws_tls_handshake() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
 
     let node_ver = std::process::Command::new("node").arg("-v").output();
     let Ok(node_out) = node_ver else {
@@ -1283,17 +1284,65 @@ async fn https_broker_node_preload_cancels_and_times_out_stalled_ws_tls_handshak
         return;
     }
 
-    // Stalled upstream: accepts TCP and holds the socket open without answering TLS ClientHello.
-    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stalled_addr = stalled_listener.local_addr().unwrap();
-    let stalled_task = tokio::spawn(async move {
+    // Build a root CA + leaf cert for `stalled-upgrade.example.test` so TLS
+    // completes cleanly and then stalls waiting for the HTTP 101 upgrade.
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "LPM Stalled Test Root CA");
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem();
+
+    let mut leaf_params =
+        rcgen::CertificateParams::new(vec!["stalled-upgrade.example.test".to_owned()]).unwrap();
+    leaf_params.is_ca = rcgen::IsCa::NoCa;
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf_cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+    // Upstream 1: accepts TCP and stalls during TLS negotiation.
+    let stalled_tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_tls_addr = stalled_tls_listener.local_addr().unwrap();
+    let stalled_tls_task = tokio::spawn(async move {
         let mut held = Vec::new();
-        while let Ok((stream, _)) = stalled_listener.accept().await {
+        while let Ok((stream, _)) = stalled_tls_listener.accept().await {
             held.push(stream);
         }
     });
 
-    // Blind CONNECT proxy forwarding to the stalled upstream.
+    // Upstream 2: completes TLS handshake and then stalls without replying HTTP 101.
+    let stalled_upgrade_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_upgrade_addr = stalled_upgrade_listener.local_addr().unwrap();
+    let stalled_upgrade_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stalled_upgrade_listener.accept().await {
+            if let Ok(mut tls_stream) = acceptor.accept(stream).await {
+                let mut buf = [0u8; 256];
+                let _ = tls_stream.read(&mut buf).await;
+                held.push(tls_stream);
+            }
+        }
+    });
+
+    // Routing CONNECT proxy:
+    // - `stalled-connect.example.test` -> stalls before sending 200 Connection Established
+    // - `stalled-upgrade.example.test` -> tunnels to Upstream 2 (TLS ok, HTTP 101 stalls)
+    // - anything else -> tunnels to Upstream 1 (TLS handshake stalls)
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
     let proxy_task = tokio::spawn(async move {
@@ -1313,7 +1362,18 @@ async fn https_broker_node_preload_cancels_and_times_out_stalled_ws_tls_handshak
                         break;
                     }
                 }
-                let Ok(mut upstream) = TcpStream::connect(stalled_addr).await else {
+                let head = String::from_utf8_lossy(&req_buf);
+                if head.contains("stalled-connect.example.test") {
+                    // Hold CONNECT open until the client tears down the socket.
+                    let _ = client.read(&mut chunk).await;
+                    return;
+                }
+                let target_addr = if head.contains("stalled-upgrade.example.test") {
+                    stalled_upgrade_addr
+                } else {
+                    stalled_tls_addr
+                };
+                let Ok(mut upstream) = TcpStream::connect(target_addr).await else {
                     return;
                 };
                 if client
@@ -1330,17 +1390,20 @@ async fn https_broker_node_preload_cancels_and_times_out_stalled_ws_tls_handshak
 
     let tmp = tempfile::tempdir().unwrap();
     let preload_path = tmp.path().join("lpm-proxy-preload.cjs");
+    let ca_path = tmp.path().join("stalled-ca.pem");
     fs::write(&preload_path, BROKER_PRELOAD_SCRIPT).unwrap();
+    fs::write(&ca_path, ca_pem).unwrap();
 
     let node_options = merge_trusted_node_options(None, &preload_path);
     let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
+    let ca_str = ca_path.to_string_lossy().into_owned();
 
     let js_script = r#"
 const https = require("node:https");
 
-function makeWsReq(extraOpts) {
+function makeWsReq(hostname, extraOpts) {
   return https.request(Object.assign({
-    hostname: "stalled.example.test",
+    hostname,
     port: 443,
     path: "/ws",
     createConnection() {
@@ -1355,10 +1418,10 @@ function makeWsReq(extraOpts) {
   }, extraOpts || {}));
 }
 
-function testDestroy() {
+function testDestroy(hostname) {
   return new Promise((resolve) => {
     const start = Date.now();
-    const req = makeWsReq();
+    const req = makeWsReq(hostname);
     let errCode = null;
     let errMsg = null;
     let closed = false;
@@ -1379,14 +1442,35 @@ function testDestroy() {
   });
 }
 
-function testTimeout() {
+function testAbortSignal() {
   return new Promise((resolve) => {
-    const start = Date.now();
-    const req = makeWsReq();
+    const ac = new AbortController();
+    const req = makeWsReq("stalled-tls.example.test", { signal: ac.signal });
+    let errCode = null;
+    let closed = false;
+    const watchdog = setTimeout(() => {
+      resolve({ watchdog: true, errCode, closed });
+    }, 2000);
+    req.on("error", (err) => {
+      errCode = err.code || "";
+    });
+    req.on("close", () => {
+      closed = true;
+      clearTimeout(watchdog);
+      resolve({ watchdog: false, errCode, closed });
+    });
+    req.end();
+    setTimeout(() => ac.abort(), 50);
+  });
+}
+
+function testSetTimeout() {
+  return new Promise((resolve) => {
+    const req = makeWsReq("stalled-tls.example.test");
     let timedOut = false;
     let closed = false;
     const watchdog = setTimeout(() => {
-      resolve({ watchdog: true, timedOut, closed, elapsed: Date.now() - start });
+      resolve({ watchdog: true, timedOut, closed });
     }, 2000);
     req.setTimeout(50, () => {
       timedOut = true;
@@ -1396,17 +1480,71 @@ function testTimeout() {
     req.on("close", () => {
       closed = true;
       clearTimeout(watchdog);
-      resolve({ watchdog: false, timedOut, closed, elapsed: Date.now() - start });
+      resolve({ watchdog: false, timedOut, closed });
+    });
+    req.end();
+  });
+}
+
+function testOversizedTimeoutClamped() {
+  return new Promise((resolve) => {
+    const req = makeWsReq("stalled-tls.example.test");
+    let timedOut = false;
+    let closed = false;
+    req.setTimeout(2147483648, () => {
+      timedOut = true;
+      req.destroy();
+    });
+    req.on("error", () => {});
+    req.on("close", () => {
+      closed = true;
+      resolve({ timedOut, closed });
+    });
+    req.end();
+    setTimeout(() => {
+      if (!closed) req.destroy();
+    }, 100);
+  });
+}
+
+function testOptsTimeoutPostTls() {
+  return new Promise((resolve) => {
+    const req = makeWsReq("stalled-upgrade.example.test", { timeout: 80 });
+    let timedOut = false;
+    let closed = false;
+    const watchdog = setTimeout(() => {
+      req.destroy();
+      resolve({ watchdog: true, timedOut, closed });
+    }, 2000);
+    req.on("timeout", () => {
+      timedOut = true;
+      req.destroy();
+    });
+    req.on("error", () => {});
+    req.on("close", () => {
+      closed = true;
+      clearTimeout(watchdog);
+      resolve({ watchdog: false, timedOut, closed });
     });
     req.end();
   });
 }
 
 (async () => {
-  const destroyRes = await testDestroy();
-  const timeoutRes = await testTimeout();
-  console.log(JSON.stringify({ destroyRes, timeoutRes }));
-  process.exit(0);
+  const destroyConnectRes = await testDestroy("stalled-connect.example.test");
+  const destroyTlsRes = await testDestroy("stalled-tls.example.test");
+  const abortRes = await testAbortSignal();
+  const setTimeoutRes = await testSetTimeout();
+  const oversizedRes = await testOversizedTimeoutClamped();
+  const postTlsTimeoutRes = await testOptsTimeoutPostTls();
+  console.log(JSON.stringify({
+    destroyConnectRes,
+    destroyTlsRes,
+    abortRes,
+    setTimeoutRes,
+    oversizedRes,
+    postTlsTimeoutRes,
+  }));
 })();
 "#;
 
@@ -1417,6 +1555,7 @@ function testTimeout() {
             .env("HTTPS_PROXY", &proxy_url)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("NODE_USE_ENV_PROXY", "1")
+            .env("NODE_EXTRA_CA_CERTS", &ca_str)
             .env("NODE_OPTIONS", &node_options)
             .output()
             .expect("spawn node for stalled TLS cancel/timeout check")
@@ -1425,7 +1564,8 @@ function testTimeout() {
     .unwrap();
 
     proxy_task.abort();
-    stalled_task.abort();
+    stalled_tls_task.abort();
+    stalled_upgrade_task.abort();
 
     let stderr_str = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1436,17 +1576,45 @@ function testTimeout() {
     let parsed: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("parse JSON output");
     assert_eq!(
-        parsed["destroyRes"]["watchdog"], false,
+        parsed["destroyConnectRes"]["watchdog"], false,
+        "req.destroy() must interrupt stalled CONNECT promptly: {parsed}"
+    );
+    assert_eq!(parsed["destroyConnectRes"]["closed"], true);
+    assert_eq!(parsed["destroyConnectRes"]["errMsg"], "caller-cancelled");
+
+    assert_eq!(
+        parsed["destroyTlsRes"]["watchdog"], false,
         "req.destroy() must interrupt stalled TLS handshake promptly: {parsed}"
     );
-    assert_eq!(parsed["destroyRes"]["closed"], true);
-    assert_eq!(parsed["destroyRes"]["errMsg"], "caller-cancelled");
+    assert_eq!(parsed["destroyTlsRes"]["closed"], true);
+    assert_eq!(parsed["destroyTlsRes"]["errMsg"], "caller-cancelled");
+
     assert_eq!(
-        parsed["timeoutRes"]["watchdog"], false,
+        parsed["abortRes"]["watchdog"], false,
+        "AbortSignal must interrupt stalled TLS handshake promptly: {parsed}"
+    );
+    assert_eq!(parsed["abortRes"]["errCode"], "ABORT_ERR");
+    assert_eq!(parsed["abortRes"]["closed"], true);
+
+    assert_eq!(
+        parsed["setTimeoutRes"]["watchdog"], false,
         "req.setTimeout() must interrupt stalled TLS handshake promptly: {parsed}"
     );
-    assert_eq!(parsed["timeoutRes"]["timedOut"], true);
-    assert_eq!(parsed["timeoutRes"]["closed"], true);
+    assert_eq!(parsed["setTimeoutRes"]["timedOut"], true);
+    assert_eq!(parsed["setTimeoutRes"]["closed"], true);
+
+    assert_eq!(
+        parsed["oversizedRes"]["timedOut"], false,
+        "oversized timeout 2147483648 must clamp instead of firing in 1ms: {parsed}"
+    );
+    assert_eq!(parsed["oversizedRes"]["closed"], true);
+
+    assert_eq!(
+        parsed["postTlsTimeoutRes"]["watchdog"], false,
+        "opts.timeout must continue working after TLS handoff while waiting for 101: {parsed}"
+    );
+    assert_eq!(parsed["postTlsTimeoutRes"]["timedOut"], true);
+    assert_eq!(parsed["postTlsTimeoutRes"]["closed"], true);
 }
 
 #[cfg(unix)]

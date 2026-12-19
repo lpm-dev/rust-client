@@ -233,34 +233,28 @@
     let settled = false;
     let tlsSettled = false;
     let tlsSocket = null;
-    let callerTimer = null;
     let buf = Buffer.alloc(0);
 
-    function clearCallerTimer() {
-      if (callerTimer !== null) {
-        clearTimeout(callerTimer);
-        callerTimer = null;
-      }
-    }
-
     function clearControlHooks() {
-      clearCallerTimer();
       control.cancel = null;
       control.updateTimeout = null;
     }
 
-    function armCallerTimer(ms) {
-      clearCallerTimer();
-      if (!(typeof ms === 'number' && ms > 0)) return;
-      callerTimer = setTimeout(() => {
-        callerTimer = null;
-        if (tlsSettled || control.cancelled) return;
-        if (control.req) {
-          control.req.emit('timeout');
-        }
-      }, ms);
-      if (typeof callerTimer.unref === 'function') {
-        callerTimer.unref();
+    function onCallerTimeout() {
+      if (tlsSettled || control.cancelled) return;
+      if (control.req) {
+        control.req.emit('timeout');
+      }
+    }
+
+    function applySocketTimeout(sock, fallbackCb) {
+      if (!sock || sock.destroyed) return;
+      sock.removeListener('timeout', onCallerTimeout);
+      sock.removeListener('timeout', fallbackCb);
+      if (control.timeoutMs > 0) {
+        sock.setTimeout(control.timeoutMs, onCallerTimeout);
+      } else {
+        sock.setTimeout(30_000, fallbackCb);
       }
     }
 
@@ -282,6 +276,7 @@
       rawSock.removeListener('end', onEarlyClose);
       rawSock.removeListener('close', onEarlyClose);
       rawSock.removeListener('timeout', onTimeout);
+      rawSock.removeListener('timeout', onCallerTimeout);
     }
 
     function cleanupTls(removeErrorListener) {
@@ -292,6 +287,7 @@
       }
       tlsSocket.removeListener('close', onTlsClose);
       tlsSocket.removeListener('timeout', onTlsTimeout);
+      tlsSocket.removeListener('timeout', onCallerTimeout);
     }
 
     function fail(err) {
@@ -360,21 +356,19 @@
       // `req.destroyed === true` and emits the caller's error (or ECONNRESET) + 'close'.
       if (control.req && typeof control.req.onSocket === 'function') {
         control.req.onSocket(null);
-      } else {
-        onSocket(null, tlsSocket || rawSock);
       }
     };
 
-    control.updateTimeout = function updateTunnelTimeout(ms) {
+    control.updateTimeout = function updateTunnelTimeout() {
       if (tlsSettled || control.cancelled) return;
-      armCallerTimer(ms);
+      if (tlsSocket) {
+        applySocketTimeout(tlsSocket, onTlsTimeout);
+      } else {
+        applySocketTimeout(rawSock, onTimeout);
+      }
     };
 
-    if (control.timeoutMs > 0) {
-      armCallerTimer(control.timeoutMs);
-    }
-
-    rawSock.setTimeout(30_000, onTimeout);
+    applySocketTimeout(rawSock, onTimeout);
     rawSock.on('error', fail);
     rawSock.once('end', onEarlyClose);
     rawSock.once('close', onEarlyClose);
@@ -405,11 +399,6 @@
       // installs TLSSocket's own error forwarder on rawSock.
       cleanupRaw(true);
       buf = Buffer.alloc(0);
-      if (control.cancelled) {
-        rawSock.on('error', () => {});
-        if (!rawSock.destroyed) rawSock.destroy();
-        return;
-      }
       if (leftover.length > 0) {
         rawSock.unshift(leftover);
       }
@@ -438,6 +427,9 @@
           tlsSettled = true;
           clearControlHooks();
           cleanupTls(true);
+          if (control.timeoutMs > 0) {
+            tlsSocket.setTimeout(control.timeoutMs);
+          }
           onSocket(null, tlsSocket);
         });
       } catch (err) {
@@ -447,7 +439,7 @@
         failRequest(err);
         return;
       }
-      tlsSocket.setTimeout(30_000, onTlsTimeout);
+      applySocketTimeout(tlsSocket, onTlsTimeout);
       tlsSocket.on('error', onTlsError);
       tlsSocket.once('close', onTlsClose);
     }
