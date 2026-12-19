@@ -233,7 +233,22 @@ pub fn remove_all(name: &str) -> Result<usize, LpmError> {
         if !directory.exists() {
             return Ok(0);
         }
-        let count = list_installed_versions(name)?.len();
+        let count = if crate::registry::get_plugin(name).is_some() {
+            list_installed_versions(name)?.len()
+        } else {
+            let mut version_dirs = 0usize;
+            for entry in std::fs::read_dir(&directory)? {
+                let entry = entry?;
+                let version = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type()?.is_dir()
+                    && validate_plugin_version(&version).is_ok()
+                    && !version.starts_with('.')
+                {
+                    version_dirs += 1;
+                }
+            }
+            version_dirs
+        };
         std::fs::remove_dir_all(directory)?;
         Ok(count)
     })
@@ -345,7 +360,7 @@ mod tests {
     #[test]
     fn update_lock_path_differs_per_name() {
         let a = plugin_update_lock_path("oxlint").unwrap();
-        let b = plugin_update_lock_path("biome").unwrap();
+        let b = plugin_update_lock_path("oxfmt").unwrap();
         assert_ne!(a, b);
     }
 

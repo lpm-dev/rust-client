@@ -10,10 +10,10 @@
 //!       darwin-arm64/
 //!         oxlint               ← downloaded binary
 //!         .lpm-plugin.json     ← sidecar (verification metadata)
-//!   biome/
-//!     2.5.9/
+//!   oxfmt/
+//!     0.83.0/
 //!       linux-x64/
-//!         biome
+//!         oxfmt
 //!         .lpm-plugin.json
 //!   .version-cache.json        ← approved-version cache (sticky)
 //! ```
@@ -366,32 +366,57 @@ fn emit_verified_checksum_event(
 /// available, otherwise upstream sidecar or exact release digest, otherwise refuse unless
 /// `LPM_ALLOW_UNVERIFIED_PLUGINS=1`.
 pub async fn update_plugin(plugin_name: &str) -> Result<String, LpmError> {
-    update_plugin_with_optional_observer(plugin_name, None).await
+    update_plugin_with_optional_observer(plugin_name, None, None).await
 }
 
 pub async fn update_plugin_with_observer(
     plugin_name: &str,
     observer: &mut (dyn FnMut(PluginInstallEvent) + Send),
 ) -> Result<String, LpmError> {
-    update_plugin_with_optional_observer(plugin_name, Some(observer)).await
+    update_plugin_with_optional_observer(plugin_name, None, Some(observer)).await
+}
+
+pub async fn update_plugin_with_prefetched_latest(
+    plugin_name: &str,
+    prefetched_latest: Result<String, String>,
+) -> Result<String, LpmError> {
+    update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), None).await
+}
+
+pub async fn update_plugin_with_prefetched_latest_and_observer(
+    plugin_name: &str,
+    prefetched_latest: Result<String, String>,
+    observer: &mut (dyn FnMut(PluginInstallEvent) + Send),
+) -> Result<String, LpmError> {
+    update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), Some(observer)).await
 }
 
 async fn update_plugin_with_optional_observer(
     plugin_name: &str,
+    prefetched_latest: Option<Result<String, String>>,
     observer: Option<&mut (dyn FnMut(PluginInstallEvent) + Send)>,
 ) -> Result<String, LpmError> {
     let def = registry::get_plugin(plugin_name)
         .ok_or_else(|| LpmError::Plugin(format!("unknown plugin: '{plugin_name}'")))?;
 
     let lock_path = store::plugin_update_lock_path(def.name)?;
-    lpm_common::with_exclusive_lock_async(lock_path, run_update_under_lock(def, observer)).await
+    lpm_common::with_exclusive_lock_async(
+        lock_path,
+        run_update_under_lock(def, prefetched_latest, observer),
+    )
+    .await
 }
 
 async fn run_update_under_lock(
     def: &registry::PluginDef,
+    prefetched_latest: Option<Result<String, String>>,
     observer: Option<&mut (dyn FnMut(PluginInstallEvent) + Send)>,
 ) -> Result<String, LpmError> {
-    let target = match versions::peek_latest_from_github(def).await {
+    let latest_res = match prefetched_latest {
+        Some(res) => res,
+        None => versions::peek_latest_from_github(def).await,
+    };
+    let target = match latest_res {
         Ok(v) => v,
         Err(e) => {
             eprintln!(

@@ -186,7 +186,6 @@ fn doctor_list_auto_fix_metadata_matches_every_supported_runtime_action() {
         ("bun_missing_pinned", "lpm use bun@<spec>"),
         ("bun_pinned_unmet", "lpm use bun@<spec>"),
         ("deps_sync_drift", "lpm install"),
-        ("fmt_other_issue", "lpm fmt"),
         ("fmt_unformatted", "lpm fmt"),
         ("lockfile_binary_obsolete", "remove lpm.lockb"),
         ("lockfile_missing", "lpm install"),

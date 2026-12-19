@@ -585,10 +585,10 @@ async fn doctor_fix_installs_the_pinned_bun_runtime_from_verified_release_metada
 async fn doctor_all_compares_the_current_platform_plugin_with_upstream() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/repos/biomejs/biome/releases"))
+        .and(path("/repos/oxc-project/oxc/releases"))
         .and(query_param("per_page", "100"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            { "tag_name": "@biomejs/biome@2.5.10" }
+            { "tag_name": "oxfmt_v0.83.1" }
         ])))
         .expect(1)
         .mount(&server)
@@ -597,11 +597,11 @@ async fn doctor_all_compares_the_current_platform_plugin_with_upstream() {
     let project = TempProject::empty(r#"{"name":"doctor-plugin","version":"1.0.0"}"#);
     seed_healthy_hoisted_install(&project);
     seed_minimal_lockfile(&project);
-    seed_verified_plugin(&project, "biome", "2.5.9");
+    seed_verified_plugin(&project, "oxfmt", "0.83.0");
     let cache_path = plugin_version_cache(&project);
     std::fs::create_dir_all(cache_path.parent().expect("plugin cache directory"))
         .expect("create plugin cache directory");
-    std::fs::write(&cache_path, r#"{"versions":{"biome":"9.9.9"}}"#)
+    std::fs::write(&cache_path, r#"{"versions":{"oxfmt":"9.9.9"}}"#)
         .expect("seed an approved cache value that must not stand in for upstream");
 
     let output = lpm_doctor_offline(&project)
@@ -620,7 +620,7 @@ async fn doctor_all_compares_the_current_platform_plugin_with_upstream() {
                 check["code"] == "plugin_update_available"
                     && check["detail"]
                         .as_str()
-                        .is_some_and(|detail| detail.contains("v2.5.9 → v2.5.10"))
+                        .is_some_and(|detail| detail.contains("v0.83.0 → v0.83.1"))
             })),
         "doctor must report the actual upstream version, not the approved cache: {envelope:#}"
     );
@@ -634,14 +634,14 @@ fn doctor_all_fix_keeps_formatter_output_out_of_the_json_document() {
     seed_minimal_lockfile(&project);
     let marker = project.path().join("format-applied");
     let formatter = format!(
-        "#!/bin/sh\nif [ \"$2\" = \"--check\" ]; then exit 2; fi\nif [ \"$3\" != \"--write\" ]; then\n  if [ -f \"{}\" ]; then exit 0; fi\n  echo 'Formatter would have printed fixture.js' >&2\n  exit 1\nfi\necho 'formatter stdout must stay captured'\nprintf 'applied' > \"{}\"\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--list-different\" ]; then\n  if [ -f \"{}\" ]; then exit 0; fi\n  echo 'fixture.js'\n  exit 1\nfi\necho 'formatter stdout must stay captured'\nprintf 'applied' > \"{}\"\n",
         marker.display(),
         marker.display()
     );
     seed_verified_plugin_with_binary(
         &project,
-        "biome",
-        support::tool_fixtures::bundled_plugin_version("biome"),
+        "oxfmt",
+        support::tool_fixtures::bundled_plugin_version("oxfmt"),
         formatter.as_bytes(),
     );
 
@@ -803,13 +803,13 @@ fn doctor_checks_pinned_tool_versions_including_workspace_root_pins() {
         );
         project.write_file(
             "lpm.json",
-            r#"{"tools":{"biome":"2.5.8","oxlint":"1.0.0"}}"#,
+            r#"{"tools":{"oxfmt":"0.80.0","oxlint":"1.0.0"}}"#,
         );
         project.write_file(
             "packages/app/package.json",
             r#"{"name":"app","version":"1.0.0"}"#,
         );
-        for (tool, pinned, newer) in [("biome", "2.5.8", "2.5.9"), ("oxlint", "1.0.0", "1.0.1")] {
+        for (tool, pinned, newer) in [("oxfmt", "0.80.0", "0.80.1"), ("oxlint", "1.0.0", "1.0.1")] {
             seed_verified_plugin_with_binary(&project, tool, pinned, b"#!/bin/sh\nexit 0\n");
             seed_verified_plugin_with_binary(
                 &project,
@@ -848,9 +848,9 @@ fn doctor_human_summary_reports_failed_repairs() {
     seed_minimal_lockfile(&project);
     seed_verified_plugin_with_binary(
         &project,
-        "biome",
-        support::tool_fixtures::bundled_plugin_version("biome"),
-        b"#!/bin/sh\nif [ \"$3\" = \"--write\" ]; then echo 'failed repair' >&2; exit 9; fi\necho 'Formatter would have printed fixture.js' >&2\nexit 1\n",
+        "oxfmt",
+        support::tool_fixtures::bundled_plugin_version("oxfmt"),
+        b"#!/bin/sh\nif [ \"$1\" = \"--list-different\" ]; then echo 'fixture.js'; exit 1; fi\necho 'failed repair' >&2\nexit 9\n",
     );
     let output = lpm_doctor_offline(&project)
         .env("LPM_PLUGIN_GITHUB_API_BASE", "http://127.0.0.1:1")
@@ -881,38 +881,42 @@ async fn doctor_failed_plugin_repairs_identify_each_target() {
     seed_healthy_hoisted_install(&project);
     seed_minimal_lockfile(&project);
     let server = MockServer::start().await;
-    for (name, version, route, tag) in [
+    let mut lock_paths = Vec::new();
+    for (name, version) in [
         (
-            "biome",
-            support::tool_fixtures::bundled_plugin_version("biome"),
-            "/repos/biomejs/biome/releases",
-            "@biomejs/biome@99.0.0",
+            "oxfmt",
+            support::tool_fixtures::bundled_plugin_version("oxfmt"),
         ),
         (
             "oxlint",
             support::tool_fixtures::bundled_plugin_version("oxlint"),
-            "/repos/oxc-project/oxc/releases",
-            "oxlint_v99.0.0",
         ),
     ] {
         seed_verified_plugin_with_binary(&project, name, version, b"#!/bin/sh\nexit 0\n");
-        let lock_path = project
-            .home()
-            .join(format!(".lpm/.locks/plugins/operations/{name}.lock"));
-        Mock::given(method("GET"))
-            .and(path(route))
-            .respond_with(move |_request: &wiremock::Request| {
-                // Discovery completed before the update lookup. Fail the repair's lock acquisition.
-                if lock_path.is_file() {
-                    std::fs::remove_file(&lock_path).unwrap();
-                }
-                std::fs::create_dir_all(&lock_path).unwrap();
-                ResponseTemplate::new(200).set_body_json(serde_json::json!([{"tag_name": tag}]))
-            })
-            .expect(1)
-            .mount(&server)
-            .await;
+        lock_paths.push(
+            project
+                .home()
+                .join(format!(".lpm/.locks/plugins/operations/{name}.lock")),
+        );
     }
+    Mock::given(method("GET"))
+        .and(path("/repos/oxc-project/oxc/releases"))
+        .respond_with(move |_request: &wiremock::Request| {
+            // Discovery completed before the update lookup. Fail each repair's lock acquisition.
+            for lock_path in &lock_paths {
+                if lock_path.is_file() {
+                    std::fs::remove_file(lock_path).unwrap();
+                }
+                std::fs::create_dir_all(lock_path).unwrap();
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"tag_name": "oxfmt_v99.0.0"},
+                {"tag_name": "oxlint_v99.0.0"}
+            ]))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
     let mut command = lpm_doctor_offline(&project);
     support::configure_fake_node(&mut command, &project, "22.0.0");
     let output = command
@@ -928,7 +932,7 @@ async fn doctor_failed_plugin_repairs_identify_each_target() {
         .iter()
         .map(|failure| failure["action"].as_str().unwrap())
         .collect();
-    assert!(actions.contains(&"lpm plugin update biome"), "{report:#}");
+    assert!(actions.contains(&"lpm plugin update oxfmt"), "{report:#}");
     assert!(actions.contains(&"lpm plugin update oxlint"), "{report:#}");
     assert!(
         !actions.iter().any(|action| action.contains("<name>")),
@@ -940,11 +944,11 @@ async fn doctor_failed_plugin_repairs_identify_each_target() {
 #[cfg(unix)]
 fn doctor_does_not_substitute_an_installed_tool_for_an_unavailable_pin() {
     let project = TempProject::empty(r#"{"name":"doctor-pins","version":"1.0.0"}"#);
-    project.write_file("lpm.json", r#"{"tools":{"biome":"2.5.8"}}"#);
+    project.write_file("lpm.json", r#"{"tools":{"oxfmt":"0.80.0"}}"#);
     seed_verified_plugin_with_binary(
         &project,
-        "biome",
-        support::tool_fixtures::bundled_plugin_version("biome"),
+        "oxfmt",
+        support::tool_fixtures::bundled_plugin_version("oxfmt"),
         b"#!/bin/sh\nexit 0\n",
     );
     let output = lpm_doctor_offline(&project)
@@ -979,13 +983,13 @@ fn doctor_report_after_manifest_repair(
     );
     project.write_file("packages/a/package.json", member_a);
     project.write_file("packages/b/package.json", member_b);
-    project.write_file("lpm.json", r#"{"tools":{"biome":"2.5.9"}}"#);
+    project.write_file("lpm.json", r#"{"tools":{"oxfmt":"0.83.0"}}"#);
     seed_healthy_hoisted_install(&project);
     seed_minimal_lockfile(&project);
     let formatter = format!(
-        "#!/bin/sh\nif [ \"$2\" = \"--check\" ]; then exit 2; fi\nif [ \"$3\" != \"--write\" ]; then\n  if [ -f format-applied ]; then exit 0; fi\n  exit 1\nfi\nprintf '%s\\n' '{replacement}' > '{changed_path}'\nprintf 'applied' > format-applied\nexit {formatter_exit}\n"
+        "#!/bin/sh\nif [ \"$1\" = \"--list-different\" ]; then\n  if [ -f format-applied ]; then exit 0; fi\n  echo 'fixture.js'\n  exit 1\nfi\nprintf '%s\\n' '{replacement}' > '{changed_path}'\nprintf 'applied' > format-applied\nexit {formatter_exit}\n"
     );
-    seed_verified_plugin_with_binary(&project, "biome", "2.5.9", formatter.as_bytes());
+    seed_verified_plugin_with_binary(&project, "oxfmt", "0.83.0", formatter.as_bytes());
     let mut command = lpm_doctor_offline(&project);
     support::configure_fake_node(&mut command, &project, "22.0.0");
     let output = command

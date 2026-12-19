@@ -526,7 +526,7 @@ pub(crate) enum Commands {
     /// Lint source files (powered by Oxlint, lazy-downloaded on first use).
     Lint(Box<build::LintArgs>),
 
-    /// Format source files (powered by Biome, lazy-downloaded on first use).
+    /// Format source files (powered by Oxfmt, lazy-downloaded on first use).
     Fmt(Box<build::FmtArgs>),
 
     /// Type-check the project (runs tsc --noEmit by default).

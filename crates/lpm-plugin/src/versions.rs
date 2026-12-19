@@ -23,8 +23,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const GITHUB_API_BASE_ENV: &str = "LPM_PLUGIN_GITHUB_API_BASE";
-/// A release list page of 100 is about 5 MB for repositories with long
-/// release notes and many assets, such as `biomejs/biome`.
+/// A release list page of 100 is several MB for monorepos with long
+/// release notes and many assets, such as `oxc-project/oxc`.
 const GITHUB_API_RESPONSE_CAP_BYTES: usize = 16 * 1024 * 1024;
 /// GitHub's largest page: unauthenticated callers get 60 requests an hour,
 /// so each page should carry as many releases as it can.
@@ -273,22 +273,39 @@ pub async fn peek_latest_from_github_with_client(
     peek_latest_from_github_at(def, client, &github_api_base()).await
 }
 
-async fn peek_latest_from_github_at(
-    def: &PluginDef,
+/// Probe latest GitHub releases for multiple plugins, fetching each unique
+/// `(owner, repo)` only once when plugins share a monorepo (such as `oxlint`
+/// and `oxfmt` in `oxc-project/oxc`).
+pub async fn peek_latest_from_github_batch_with_client(
+    defs: &[&PluginDef],
+    client: &reqwest::Client,
+) -> Vec<Result<String, String>> {
+    peek_latest_from_github_batch_at(defs, client, &github_api_base()).await
+}
+
+pub async fn peek_latest_from_github_batch(defs: &[&PluginDef]) -> Vec<Result<String, String>> {
+    match github_client() {
+        Ok(client) => peek_latest_from_github_batch_with_client(defs, &client).await,
+        Err(error) => defs.iter().map(|_| Err(error.clone())).collect(),
+    }
+}
+
+async fn stream_latest_releases_for_repo_at(
+    owner: &str,
+    repo: &str,
+    defs: &[&PluginDef],
     client: &reqwest::Client,
     api_base: &str,
-) -> Result<String, String> {
-    let (owner, repo) = parse_github_owner_repo(def)?;
-
-    let mut best: Option<lpm_semver::Version> = None;
+) -> Result<Vec<Result<String, String>>, String> {
+    let mut bests: Vec<Option<lpm_semver::Version>> = vec![None; defs.len()];
     let mut url = String::with_capacity(api_base.len() + owner.len() + repo.len() + 48);
     for page in 1..=100 {
         url.clear();
         url.push_str(api_base);
         url.push_str("/repos/");
-        url.push_str(&owner);
+        url.push_str(owner);
         url.push('/');
-        url.push_str(&repo);
+        url.push_str(repo);
         write!(url, "/releases?per_page={GITHUB_RELEASES_PER_PAGE}")
             .expect("writing to a String cannot fail");
         if page > 1 {
@@ -312,33 +329,141 @@ async fn peek_latest_from_github_at(
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.contains("rel=\"next\""));
         let releases = read_capped_github_json::<Vec<GithubRelease>>(response).await?;
-        for release in releases {
+        for release in &releases {
             if release.draft || release.prerelease {
                 continue;
             }
-            let Some(value) = def.version_from_release_tag(&release.tag_name) else {
-                continue;
-            };
-            if !is_semver_like(value) {
-                continue;
-            }
-            let Ok(version) = lpm_semver::Version::parse(value) else {
-                continue;
-            };
-            if !version.is_prerelease() && best.as_ref().is_none_or(|current| version > *current) {
-                best = Some(version);
+            for (def, best) in defs.iter().zip(bests.iter_mut()) {
+                let Some(value) = def.version_from_release_tag(&release.tag_name) else {
+                    continue;
+                };
+                if !is_semver_like(value) {
+                    continue;
+                }
+                let Ok(version) = lpm_semver::Version::parse(value) else {
+                    continue;
+                };
+                if !version.is_prerelease()
+                    && best.as_ref().is_none_or(|current| version > *current)
+                {
+                    *best = Some(version);
+                }
             }
         }
         if !more {
-            return best.map(|version| version.to_string()).ok_or_else(|| {
-                format!("no stable release found for {} in {owner}/{repo}", def.name)
-            });
+            return Ok(defs
+                .iter()
+                .zip(bests)
+                .map(|(def, best)| {
+                    best.map(|version| version.to_string()).ok_or_else(|| {
+                        format!("no stable release found for {} in {owner}/{repo}", def.name)
+                    })
+                })
+                .collect());
         }
     }
     Err(format!(
-        "release discovery for {} exceeded 100 pages; latest version is unknown",
-        def.name
+        "release discovery for {owner}/{repo} exceeded 100 pages; latest version is unknown"
     ))
+}
+
+async fn join_all_vec<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut slots: Vec<Option<std::pin::Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut outputs: Vec<Option<F::Output>> = (0..slots.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (slot, out) in slots.iter_mut().zip(outputs.iter_mut()) {
+            if let Some(fut) = slot.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(val) => {
+                        *out = Some(val);
+                        *slot = None;
+                    }
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    outputs
+        .into_iter()
+        .map(|o| o.expect("all futures completed"))
+        .collect()
+}
+
+async fn peek_latest_from_github_batch_at(
+    defs: &[&PluginDef],
+    client: &reqwest::Client,
+    api_base: &str,
+) -> Vec<Result<String, String>> {
+    if defs.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<Option<Result<String, String>>> = vec![None; defs.len()];
+    let mut repo_groups: HashMap<(String, String), Vec<(usize, &PluginDef)>> = HashMap::new();
+
+    for (idx, def) in defs.iter().enumerate() {
+        match parse_github_owner_repo(def) {
+            Ok(repo_key) => {
+                repo_groups.entry(repo_key).or_default().push((idx, *def));
+            }
+            Err(error) => results[idx] = Some(Err(error)),
+        }
+    }
+
+    let group_futures: Vec<_> = repo_groups
+        .into_iter()
+        .map(|((owner, repo), members)| async move {
+            let member_defs: Vec<&PluginDef> = members.iter().map(|(_, def)| *def).collect();
+            let outcome =
+                stream_latest_releases_for_repo_at(&owner, &repo, &member_defs, client, api_base)
+                    .await;
+            let indices: Vec<usize> = members.into_iter().map(|(idx, _)| idx).collect();
+            (indices, outcome)
+        })
+        .collect();
+
+    for (indices, outcome) in join_all_vec(group_futures).await {
+        match outcome {
+            Ok(per_member) => {
+                for (idx, res) in indices.into_iter().zip(per_member) {
+                    results[idx] = Some(res);
+                }
+            }
+            Err(error) => {
+                for idx in indices {
+                    results[idx] = Some(Err(error.clone()));
+                }
+            }
+        }
+    }
+
+    results
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err("missing release discovery result".into())))
+        .collect()
+}
+
+async fn peek_latest_from_github_at(
+    def: &PluginDef,
+    client: &reqwest::Client,
+    api_base: &str,
+) -> Result<String, String> {
+    let (owner, repo) = parse_github_owner_repo(def)?;
+    let mut per_member =
+        stream_latest_releases_for_repo_at(&owner, &repo, &[def], client, api_base).await?;
+    per_member.pop().unwrap_or_else(|| {
+        Err(format!(
+            "no stable release found for {} in {owner}/{repo}",
+            def.name
+        ))
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -535,11 +660,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_github_owner_repo_biome() {
-        let def = crate::registry::get_plugin("biome").unwrap();
+    fn oxfmt_url_template_resolves_oxc_github_repo() {
+        let def = crate::registry::get_plugin("oxfmt").unwrap();
         let (owner, repo) = parse_github_owner_repo(def).unwrap();
-        assert_eq!(owner, "biomejs");
-        assert_eq!(repo, "biome");
+        assert_eq!(owner, "oxc-project");
+        assert_eq!(repo, "oxc");
     }
 
     #[test]
@@ -666,10 +791,10 @@ mod tests {
         let path = dir.path().join(".version-cache.json");
 
         write_cached_version_at(&path, "oxlint", "1.58.0").unwrap();
-        write_cached_version_at(&path, "biome", "2.4.10").unwrap();
+        write_cached_version_at(&path, "oxfmt", "0.83.0").unwrap();
         let cache = read_cache_at(&path).unwrap();
         assert_eq!(cache.versions.get("oxlint"), Some(&"1.58.0".to_string()));
-        assert_eq!(cache.versions.get("biome"), Some(&"2.4.10".to_string()));
+        assert_eq!(cache.versions.get("oxfmt"), Some(&"0.83.0".to_string()));
     }
 
     #[test]
@@ -782,7 +907,7 @@ mod tests {
             Mock, MockServer, ResponseTemplate,
             matchers::{method, path},
         };
-        for plugin in ["oxlint", "biome"] {
+        for plugin in ["oxlint", "oxfmt"] {
             let def = crate::registry::get_plugin(plugin).unwrap();
             let version = "1.0.0";
             let platform = "darwin-arm64";
@@ -973,5 +1098,50 @@ mod tests {
                 Some("Bearer alias-token")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn github_batch_peek_deduplicates_shared_repo_and_preserves_order() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/oxc-project/oxc/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "tag_name": "oxlint_v1.99.0", "draft": false, "prerelease": false },
+                { "tag_name": "oxfmt_v0.84.0", "draft": false, "prerelease": false }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let bad_def = PluginDef {
+            name: "bad",
+            binary_name: "bad",
+            latest_version: "1.0.0",
+            url_template: "https://example.com/not-github/{tag}/{platform}",
+            release_tags: &[crate::registry::ReleaseTagScheme {
+                since: "0.0.0",
+                prefix: "v",
+            }],
+            platform_map: &[],
+            is_archive: true,
+            checksums: &[],
+        };
+        let oxlint = crate::registry::get_plugin("oxlint").unwrap();
+        let oxfmt = crate::registry::get_plugin("oxfmt").unwrap();
+
+        let client = reqwest::Client::new();
+        let empty = peek_latest_from_github_batch_at(&[], &client, &server.uri()).await;
+        assert!(empty.is_empty());
+
+        let results =
+            peek_latest_from_github_batch_at(&[oxfmt, &bad_def, oxlint], &client, &server.uri())
+                .await;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].as_deref(), Ok("0.84.0"));
+        assert!(results[1].is_err());
+        assert_eq!(results[2].as_deref(), Ok("1.99.0"));
     }
 }
