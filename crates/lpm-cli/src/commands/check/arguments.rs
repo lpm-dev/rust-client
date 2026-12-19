@@ -9,9 +9,15 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARGUMENTS: usize = 65_536;
 const MAX_DEPTH: usize = 16;
 
+pub(super) struct ManagedCheckCache {
+    pub(super) project_root: PathBuf,
+    pub(super) file_name: String,
+}
+
 pub(super) struct Arguments {
     pub(super) values: Vec<String>,
     pub(super) watch: bool,
+    pub(super) managed_cache: Option<ManagedCheckCache>,
     _snapshots: Option<tempfile::TempDir>,
 }
 
@@ -19,6 +25,10 @@ pub(super) struct Arguments {
 struct Audit {
     build: bool,
     watch: bool,
+    incremental: bool,
+    ts_build_info_file: bool,
+    has_positional_files: bool,
+    project: Option<String>,
     init: bool,
     clean: bool,
     help: bool,
@@ -67,12 +77,125 @@ impl Arguments {
         }
         // A dangling value option can consume one flag. The second always sets noEmit.
         values.extend(["--noEmit".into(), "--noEmit".into()]);
+        let managed_cache = if audit.incremental
+            && !audit.ts_build_info_file
+            && !audit.build
+            && !finite
+            && !(audit.has_positional_files && audit.project.is_none())
+        {
+            let user_home = dirs::home_dir();
+            let project_root = lpm_workspace::find_package_root(cwd, user_home.as_deref())
+                .unwrap_or_else(|| cwd.to_path_buf());
+            let active_home = lpm_common::LpmRoot::from_env().ok();
+            let collides_with_home = lpm_workspace::lpm_home_at_project_state(
+                &project_root,
+                active_home.as_ref(),
+                user_home.as_deref(),
+            )
+            .is_some();
+            if collides_with_home {
+                None
+            } else {
+                let config_target = resolve_tsconfig_target(cwd, audit.project.as_deref());
+                if tsconfig_sets_ts_build_info_file(&config_target) {
+                    None
+                } else {
+                    let (cache_file, file_name) =
+                        managed_tsbuildinfo_path(&project_root, cwd, engine, &config_target);
+                    let cache_file_str = cache_file.to_str().ok_or_else(|| {
+                        LpmError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "managed check cache path is not valid UTF-8: {}",
+                                cache_file.display()
+                            ),
+                        ))
+                    })?;
+                    values.extend(["--tsBuildInfoFile".into(), cache_file_str.to_owned()]);
+                    Some(ManagedCheckCache {
+                        project_root,
+                        file_name,
+                    })
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             values,
             watch: audit.watch && !finite,
+            managed_cache,
             _snapshots: audit.snapshots,
         })
     }
+}
+
+fn resolve_tsconfig_target(cwd: &Path, project_arg: Option<&str>) -> PathBuf {
+    let canonical_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    match project_arg {
+        Some(arg) => {
+            let joined = canonical_cwd.join(arg);
+            let resolved = joined.canonicalize().unwrap_or(joined);
+            if resolved.is_dir() {
+                resolved.join("tsconfig.json")
+            } else {
+                resolved
+            }
+        }
+        None => canonical_cwd
+            .ancestors()
+            .find_map(|dir| {
+                let candidate = dir.join("tsconfig.json");
+                candidate.is_file().then_some(candidate)
+            })
+            .unwrap_or_else(|| canonical_cwd.join("tsconfig.json")),
+    }
+}
+
+fn tsconfig_sets_ts_build_info_file(tsconfig_path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(tsconfig_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(tsconfig_path) else {
+        return false;
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    text.contains("\"tsBuildInfoFile\"")
+}
+
+fn managed_tsbuildinfo_path(
+    project_root: &Path,
+    cwd: &Path,
+    engine: CheckEngine,
+    config_target: &Path,
+) -> (PathBuf, String) {
+    use sha2::{Digest, Sha256};
+
+    let canonical_root = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    let canonical_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+
+    let mut hasher = Sha256::new();
+    hasher.update(match engine {
+        CheckEngine::Tsc => b"tsc\0" as &[u8],
+        CheckEngine::Tsgo => b"tsgo\0" as &[u8],
+    });
+    hasher.update(canonical_cwd.to_string_lossy().as_bytes());
+    hasher.update([0]);
+    hasher.update(config_target.to_string_lossy().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let file_name = format!("{}.tsbuildinfo", &digest[..16]);
+    let plain_root = lpm_common::symlink::windows_plain_path(&canonical_root);
+    let full_path = plain_root
+        .join(".lpm")
+        .join("cache")
+        .join("check")
+        .join(&file_name);
+    (full_path, file_name)
 }
 
 impl Audit {
@@ -96,6 +219,7 @@ impl Audit {
                 continue;
             }
             let Some(name) = option_name(&args[index]) else {
+                self.has_positional_files = true;
                 index += 1;
                 continue;
             };
@@ -108,6 +232,13 @@ impl Audit {
             let value = boolean.unwrap_or(true);
             match name.as_str() {
                 "watch" | "w" => self.watch = value,
+                "incremental" | "i" if !self.build => self.incremental = value,
+                "tsbuildinfofile" => self.ts_build_info_file = true,
+                "project" | "p" => {
+                    if let Some(target) = next {
+                        self.project = Some(target.to_owned());
+                    }
+                }
                 "init" => self.init = value,
                 "clean" => self.clean = value,
                 "help" | "h" | "?" => self.help = value,
@@ -370,4 +501,69 @@ fn unreadable_response_file(path: &Path, error: &std::io::Error) -> LpmError {
         error.kind(),
         format!("cannot read response file {}: {error}", path.display()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_tsbuildinfo_path_omits_windows_verbatim_prefix_and_normalizes_project_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("package.json"), r#"{"name":"t"}"#).unwrap();
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+
+        let implicit = Arguments::prepare(root, &["-i".into()], CheckEngine::Tsc).unwrap();
+        let explicit_dir = Arguments::prepare(
+            root,
+            &["-i".into(), "-p".into(), ".".into()],
+            CheckEngine::Tsc,
+        )
+        .unwrap();
+
+        let idx_implicit = implicit
+            .values
+            .iter()
+            .position(|a| a == "--tsBuildInfoFile")
+            .unwrap();
+        let idx_explicit = explicit_dir
+            .values
+            .iter()
+            .position(|a| a == "--tsBuildInfoFile")
+            .unwrap();
+        let implicit_path = &implicit.values[idx_implicit + 1];
+        let explicit_path = &explicit_dir.values[idx_explicit + 1];
+
+        assert!(!implicit_path.starts_with(r"\\?\"));
+        assert_eq!(implicit_path, explicit_path);
+    }
+
+    #[test]
+    fn managed_tsbuildinfo_skips_when_positional_files_or_tsconfig_override_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("package.json"), r#"{"name":"t"}"#).unwrap();
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+
+        let positional =
+            Arguments::prepare(root, &["-i".into(), "src/a.ts".into()], CheckEngine::Tsc).unwrap();
+        assert!(positional.managed_cache.is_none());
+        assert!(!positional.values.iter().any(|a| a == "--tsBuildInfoFile"));
+
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"tsBuildInfoFile":"./custom.tsbuildinfo"}}"#,
+        )
+        .unwrap();
+        let with_tsconfig_field =
+            Arguments::prepare(root, &["-i".into()], CheckEngine::Tsc).unwrap();
+        assert!(with_tsconfig_field.managed_cache.is_none());
+        assert!(
+            !with_tsconfig_field
+                .values
+                .iter()
+                .any(|a| a == "--tsBuildInfoFile")
+        );
+    }
 }

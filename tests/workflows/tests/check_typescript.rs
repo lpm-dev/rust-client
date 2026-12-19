@@ -952,3 +952,171 @@ fn check_does_not_prepare_tsgo_when_every_response_file_is_invalid() {
         "invalid arguments must not prepare or download tsgo"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn check_uses_lpm_json_default_engine_and_allows_cli_override() {
+    let project = TempProject::empty(r#"{"name":"check-engine-cfg","version":"1.0.0"}"#);
+    project.write_file("tsconfig.json", "{}");
+    project.write_file("lpm.json", r#"{"check":{"engine":"tsgo"}}"#);
+    make_local_tool(&project, "", "tsc", "#!/bin/sh\necho tsc > engine-used\n");
+    seed_fake_tsgo_engine(&project, "#!/bin/sh\necho tsgo > engine-used\n");
+
+    lpm(&project).args(["check"]).assert().success();
+    assert_eq!(project.read_file("engine-used").trim(), "tsgo");
+
+    lpm(&project)
+        .args(["check", "--engine", "tsc"])
+        .assert()
+        .success();
+    assert_eq!(project.read_file("engine-used").trim(), "tsc");
+}
+
+#[cfg(unix)]
+#[test]
+fn check_auto_detects_tsgo_for_typescript_v7_and_keeps_tsc_for_v5() {
+    let project_v7 = TempProject::empty(
+        r#"{"name":"ts7-auto","version":"1.0.0","devDependencies":{"typescript":"^7.1.0"}}"#,
+    );
+    project_v7.write_file("tsconfig.json", "{}");
+    make_local_tool(
+        &project_v7,
+        "",
+        "tsc",
+        "#!/bin/sh\necho tsc > engine-used\n",
+    );
+    seed_fake_tsgo_engine(&project_v7, "#!/bin/sh\necho tsgo > engine-used\n");
+
+    lpm(&project_v7).args(["check"]).assert().success();
+    assert_eq!(project_v7.read_file("engine-used").trim(), "tsgo");
+
+    project_v7.write_file(
+        "node_modules/typescript/package.json",
+        r#"{"name":"typescript","version":"7.99.0"}"#,
+    );
+    lpm(&project_v7).args(["check"]).assert().success();
+    assert_eq!(project_v7.read_file("engine-used").trim(), "tsc");
+
+    lpm(&project_v7)
+        .args(["check", "--engine", "tsc"])
+        .assert()
+        .success();
+    assert_eq!(project_v7.read_file("engine-used").trim(), "tsc");
+
+    let project_v5 = TempProject::empty(
+        r#"{"name":"ts5-auto","version":"1.0.0","devDependencies":{"typescript":"^5.9.0"}}"#,
+    );
+    project_v5.write_file("tsconfig.json", "{}");
+    make_local_tool(
+        &project_v5,
+        "",
+        "tsc",
+        "#!/bin/sh\necho tsc > engine-used\n",
+    );
+    seed_fake_tsgo_engine(&project_v5, "#!/bin/sh\necho tsgo > engine-used\n");
+
+    lpm(&project_v5).args(["check"]).assert().success();
+    assert_eq!(project_v5.read_file("engine-used").trim(), "tsc");
+}
+
+#[cfg(unix)]
+#[test]
+fn check_incremental_manages_tsbuildinfo_cache_and_respects_explicit_flags() {
+    let project = TempProject::empty(r#"{"name":"check-incr","version":"1.0.0"}"#);
+    project.write_file("tsconfig.json", "{}");
+    project.write_file("tsconfig.test.json", "{}");
+    let recorder = "#!/bin/sh\nprintf '%s\\n' \"$@\" > .recorded-args\n";
+    make_local_tool(&project, "", "tsc", recorder);
+    seed_fake_tsgo_engine(&project, recorder);
+
+    lpm(&project).args(["check", "-i"]).assert().success();
+    let args_tsc: Vec<String> = project
+        .read_file(".recorded-args")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let idx = args_tsc
+        .iter()
+        .position(|a| a == "--tsBuildInfoFile")
+        .expect("-i must inject --tsBuildInfoFile");
+    let tsc_cache_file = args_tsc[idx + 1].clone();
+    assert!(
+        tsc_cache_file.contains(".lpm/cache/check/") && tsc_cache_file.ends_with(".tsbuildinfo"),
+        "unexpected cache path: {tsc_cache_file}"
+    );
+    assert!(project.path().join(".lpm/cache/check").is_dir());
+    assert!(project.path().join(".lpm/.gitignore").is_file());
+
+    lpm(&project)
+        .args(["check", "-i", "-p", "tsconfig.test.json"])
+        .assert()
+        .success();
+    let args_test: Vec<String> = project
+        .read_file(".recorded-args")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let idx_test = args_test
+        .iter()
+        .position(|a| a == "--tsBuildInfoFile")
+        .unwrap();
+    assert_ne!(args_test[idx_test + 1], tsc_cache_file);
+
+    lpm(&project)
+        .args(["check", "--engine", "tsgo", "-i"])
+        .assert()
+        .success();
+    let args_tsgo: Vec<String> = project
+        .read_file(".recorded-args")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let idx_tsgo = args_tsgo
+        .iter()
+        .position(|a| a == "--tsBuildInfoFile")
+        .unwrap();
+    assert_ne!(args_tsgo[idx_tsgo + 1], tsc_cache_file);
+
+    lpm(&project)
+        .args(["check", "-i", "--tsBuildInfoFile", "custom.tsbuildinfo"])
+        .assert()
+        .success();
+    let args_custom: Vec<String> = project
+        .read_file(".recorded-args")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        args_custom
+            .iter()
+            .filter(|a| a.as_str() == "--tsBuildInfoFile")
+            .count(),
+        1
+    );
+    assert!(args_custom.iter().any(|a| a == "custom.tsbuildinfo"));
+
+    for extra in [vec!["--incremental", "false"], vec!["-i", "--help"]] {
+        lpm(&project).arg("check").args(&extra).assert().success();
+        let recorded = project.read_file(".recorded-args");
+        assert!(
+            !recorded.contains("--tsBuildInfoFile"),
+            "{extra:?} should not inject --tsBuildInfoFile:\n{recorded}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn check_rejects_unapproved_tsgo_pin_from_lpm_json() {
+    let project = TempProject::empty(r#"{"name":"tsgo-pin","version":"1.0.0"}"#);
+    project.write_file("tsconfig.json", "{}");
+    project.write_file("lpm.json", r#"{"tools":{"tsgo":"99.0.0"}}"#);
+
+    let output = lpm(&project)
+        .args(["check", "--engine", "tsgo", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(envelope["error_code"], "engine", "{envelope}");
+}

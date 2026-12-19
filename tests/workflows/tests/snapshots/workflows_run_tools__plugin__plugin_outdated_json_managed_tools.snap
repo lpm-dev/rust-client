@@ -37,6 +37,17 @@ expression: envelope
       "outdated": true,
       "update_supported": true,
       "error": null
+    },
+    {
+      "name": "tsgo",
+      "kind": "plugin",
+      "installed": [],
+      "current": "[bundled_version]",
+      "latest": "[upstream_version]",
+      "status": "update available",
+      "outdated": true,
+      "update_supported": true,
+      "error": null
     }
   ],
   "project_owned": [
@@ -47,6 +58,6 @@ expression: envelope
       "note": "project dependency; use lpm outdated or lpm upgrade"
     }
   ],
-  "outdated_count": 3,
-  "count": 3
+  "outdated_count": 4,
+  "count": 4
 }

@@ -111,6 +111,7 @@ fn doctor_reports_type_errors_for_schema_derived_fields() {
         ("proxy", r#"{"proxy": true}"#),
         ("envSchema", r#"{"envSchema": true}"#),
         ("environments", r#"{"environments": true}"#),
+        ("check", r#"{"check": true}"#),
         ("cert", r#"{"cert": true}"#),
     ];
 

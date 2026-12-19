@@ -11,7 +11,7 @@ const ENGINE_SCHEMA_VERSION: u32 = 2;
 const ENGINE_SIDECAR_FILE_NAME: &str = ".lpm-engine.json";
 const ENGINE_VERSION_CACHE_FILE_NAME: &str = ".version-cache.json";
 const MAX_ENGINE_DOWNLOAD_SIZE: usize = 150 * 1024 * 1024;
-const MANAGED_ENGINE_TOOL_NAMES: &[&str] = &["rolldown"];
+const MANAGED_ENGINE_TOOL_NAMES: &[&str] = &["rolldown", "tsgo"];
 const MANAGED_TOOL_NPM_REGISTRY_ENV: &str = "LPM_MANAGED_TOOL_NPM_REGISTRY";
 const ROLLDOWN_VERSION: &str = "1.5.1";
 const ROLLDOWN_ROOT_TARBALL_URL: &str = "https://registry.npmjs.org/rolldown/-/rolldown-1.5.1.tgz";
@@ -23,6 +23,7 @@ const OXC_TYPES_TARBALL_URL: &str =
     "https://registry.npmjs.org/@oxc-project/types/-/types-0.163.0.tgz";
 const OXC_TYPES_TARBALL_INTEGRITY: &str = "sha512-qhrnX/CaAe5hmDfzReWpZifJ7hJ7hfR4ChsDF355GjyoQAJjB2wXy5aFvJqpNCu1sEevUO45REl7JgtF1X+y8w==";
 const TSGO_VERSION: &str = "7.1.2";
+const TSGOLINT_VERSION: &str = "7.1.2000";
 
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,8 @@ struct EngineFileSnapshot {
 
 #[derive(Debug, Clone, Deserialize)]
 struct NpmVersionMetadata {
+    #[serde(default)]
+    name: Option<String>,
     version: String,
     dist: NpmDist,
     #[serde(default)]
@@ -399,11 +402,73 @@ static ROLLDOWN_ASSETS: &[EnginePlatformAsset] = &[
     },
 ];
 
+static TSGOLINT_ASSETS: &[EnginePlatformAsset] = &[
+    EnginePlatformAsset {
+        platform: "darwin-arm64",
+        entry_rel_path: "tsgolint",
+        packages: &[EngineInstallAsset {
+            install_subdir: "",
+            tarball_url: "https://registry.npmjs.org/@oxlint-tsgolint/darwin-arm64/-/darwin-arm64-7.1.2000.tgz",
+            tarball_integrity: "sha512-9HsBJhnfuM/om/Dv6Slh1YQI0zNQ5JWEMqyD3/FhhefyCJRgY6UM1mYy1yRU27nE14ZGtkEN3dA8aRSRjYcikw==",
+        }],
+    },
+    EnginePlatformAsset {
+        platform: "darwin-x64",
+        entry_rel_path: "tsgolint",
+        packages: &[EngineInstallAsset {
+            install_subdir: "",
+            tarball_url: "https://registry.npmjs.org/@oxlint-tsgolint/darwin-x64/-/darwin-x64-7.1.2000.tgz",
+            tarball_integrity: "sha512-58476Lr32QKcKsp1RfkpGaph+O0j71U6N4eyyzc+KaaZmIE5sXIoxbXvSPAACwzbGCiTop8BMWB0rLGUNruQZQ==",
+        }],
+    },
+    EnginePlatformAsset {
+        platform: "linux-x64",
+        entry_rel_path: "tsgolint",
+        packages: &[EngineInstallAsset {
+            install_subdir: "",
+            tarball_url: "https://registry.npmjs.org/@oxlint-tsgolint/linux-x64/-/linux-x64-7.1.2000.tgz",
+            tarball_integrity: "sha512-9UkgNpSSmm4QxRWagynzpqqpsECyG7o2JzyR6185rXmaOZgDIRr4/TIM9s2K1mcmWut4YWJso/fnQibK1XHQKw==",
+        }],
+    },
+    EnginePlatformAsset {
+        platform: "linux-arm64",
+        entry_rel_path: "tsgolint",
+        packages: &[EngineInstallAsset {
+            install_subdir: "",
+            tarball_url: "https://registry.npmjs.org/@oxlint-tsgolint/linux-arm64/-/linux-arm64-7.1.2000.tgz",
+            tarball_integrity: "sha512-JD1BQfmd3ENjR941i+C++xlpESnqh8XbIG1xODNrFapvuoH7ve4RR0xd07S5msWEiVZ9Y+mFtpGqxDhxWlky5A==",
+        }],
+    },
+    EnginePlatformAsset {
+        platform: "win-x64",
+        entry_rel_path: "tsgolint.exe",
+        packages: &[EngineInstallAsset {
+            install_subdir: "",
+            tarball_url: "https://registry.npmjs.org/@oxlint-tsgolint/win32-x64/-/win32-x64-7.1.2000.tgz",
+            tarball_integrity: "sha512-r2LT/VkIZfahOqWRxQUg1/Lfx0qtGDE4Ea05GaXSIcNuBOBgTVNeRd7c1agiUOLE5ej3sVMdL6jbbaIu503CLw==",
+        }],
+    },
+    EnginePlatformAsset {
+        platform: "win-arm64",
+        entry_rel_path: "tsgolint.exe",
+        packages: &[EngineInstallAsset {
+            install_subdir: "",
+            tarball_url: "https://registry.npmjs.org/@oxlint-tsgolint/win32-arm64/-/win32-arm64-7.1.2000.tgz",
+            tarball_integrity: "sha512-H/lFX0I2LQCD1iZpiaInQb6PYwKa/Lk3S5BooIsKXPoSPXKMrFR1C5skVmkuuM9IHRTpQQoFuYFaUzhW2a/2RQ==",
+        }],
+    },
+];
+
 static ENGINES: &[EngineDef] = &[
     EngineDef {
         name: "tsgo",
         latest_version: TSGO_VERSION,
         assets: TSGO_ASSETS,
+    },
+    EngineDef {
+        name: "tsgolint",
+        latest_version: TSGOLINT_VERSION,
+        assets: TSGOLINT_ASSETS,
     },
     EngineDef {
         name: "rolldown",
@@ -948,6 +1013,24 @@ pub async fn peek_latest_engine_version(engine_name: &str) -> Result<String, Str
                 .map_err(|e| e.to_string())?;
             Ok(metadata.version)
         }
+        "tsgo" => {
+            let client = npm_client().map_err(|e| e.to_string())?;
+            let base = managed_tool_npm_registry_base().map_err(|e| e.to_string())?;
+            let platform = current_engine_platform()
+                .map_err(|e| e.to_string())?
+                .to_string();
+            let (pkg_name, _) = tsgo_package_for_platform(&platform).map_err(|e| e.to_string())?;
+            let metadata = fetch_npm_version_metadata(&client, &base, "typescript", "latest")
+                .await
+                .map_err(|e| e.to_string())?;
+            if !metadata.optional_dependencies.contains_key(pkg_name) {
+                return Err(format!(
+                    "typescript@{} does not publish native binary package {pkg_name} for {platform}",
+                    metadata.version
+                ));
+            }
+            Ok(metadata.version)
+        }
         _ => Err(format!(
             "managed engine '{engine_name}' is not exposed through `lpm plugin update`"
         )),
@@ -998,6 +1081,7 @@ async fn run_engine_update_under_lock(
     let platform_str = platform.to_string();
     let (latest_version, fetched_asset) = match def.name {
         "rolldown" => fetch_latest_rolldown_asset_for_platform(&platform_str).await?,
+        "tsgo" => fetch_latest_tsgo_asset_for_platform(&platform_str).await?,
         _ => {
             return Err(LpmError::Engine(format!(
                 "managed engine '{}' is not user-updatable",
@@ -1049,6 +1133,44 @@ fn emit_engine_install_event(
     if let Some(observer) = observer.as_deref_mut() {
         observer(event);
     }
+}
+
+async fn fetch_latest_tsgo_asset_for_platform(
+    platform: &str,
+) -> Result<(String, ResolvedEngineAsset), LpmError> {
+    let client = npm_client()?;
+    let base = managed_tool_npm_registry_base()?;
+    let root = fetch_npm_version_metadata(&client, &base, "typescript", "latest").await?;
+    let (pkg_name, entry_rel_path) = tsgo_package_for_platform(platform)?;
+    let pkg_req = root.optional_dependencies.get(pkg_name).ok_or_else(|| {
+        LpmError::Engine(format!(
+            "typescript@{} metadata is missing {pkg_name} for {platform}",
+            root.version
+        ))
+    })?;
+    let pkg_meta = resolve_npm_dependency_metadata(&client, &base, pkg_name, pkg_req).await?;
+    if let Some(ref returned_name) = pkg_meta.name
+        && returned_name != pkg_name
+    {
+        return Err(LpmError::Engine(format!(
+            "npm metadata for {pkg_name} returned mismatched package name {returned_name:?}"
+        )));
+    }
+    let trimmed_req = pkg_req.trim();
+    let exact_req = trimmed_req.strip_prefix('=').unwrap_or(trimmed_req);
+    if Version::parse(exact_req).is_ok() && pkg_meta.version != exact_req {
+        return Err(LpmError::Engine(format!(
+            "npm metadata for {pkg_name}@{exact_req} returned mismatched version {:?}",
+            pkg_meta.version
+        )));
+    }
+    Ok((
+        root.version,
+        ResolvedEngineAsset {
+            entry_rel_path: entry_rel_path.to_string(),
+            packages: vec![npm_package_asset("", &pkg_meta)?],
+        },
+    ))
 }
 
 async fn fetch_latest_rolldown_asset_for_platform(
@@ -1110,6 +1232,18 @@ fn npm_package_asset(
         return Err(LpmError::Engine(format!(
             "npm metadata for version {} is missing dist.integrity",
             metadata.version
+        )));
+    }
+    let parsed_integrity = lpm_common::Integrity::parse(&metadata.dist.integrity).map_err(|e| {
+        LpmError::Engine(format!(
+            "npm metadata for version {} has invalid dist.integrity {:?}: {e}",
+            metadata.version, metadata.dist.integrity
+        ))
+    })?;
+    if parsed_integrity.algorithm != lpm_common::integrity::HashAlgorithm::Sha512 {
+        return Err(LpmError::Engine(format!(
+            "npm metadata for version {} must provide sha512 integrity, got {:?}",
+            metadata.version, parsed_integrity.algorithm
         )));
     }
     validate_fetch_url(&metadata.dist.tarball, "npm tarball")?;
@@ -1243,6 +1377,21 @@ fn encode_npm_package_path(name: &str) -> String {
     name.replace('@', "%40").replace('/', "%2f")
 }
 
+pub fn tsgo_package_for_platform(platform: &str) -> Result<(&'static str, &'static str), LpmError> {
+    match platform {
+        "darwin-arm64" => Ok(("@typescript/typescript-darwin-arm64", "lib/tsc")),
+        "darwin-x64" => Ok(("@typescript/typescript-darwin-x64", "lib/tsc")),
+        "linux-x64" => Ok(("@typescript/typescript-linux-x64", "lib/tsc")),
+        "linux-arm" => Ok(("@typescript/typescript-linux-arm", "lib/tsc")),
+        "linux-arm64" => Ok(("@typescript/typescript-linux-arm64", "lib/tsc")),
+        "win-x64" => Ok(("@typescript/typescript-win32-x64", "lib/tsc.exe")),
+        "win-arm64" => Ok(("@typescript/typescript-win32-arm64", "lib/tsc.exe")),
+        _ => Err(LpmError::Engine(format!(
+            "tsgo has no npm binary package for platform {platform}"
+        ))),
+    }
+}
+
 pub fn rolldown_binding_package_for_platform(platform: &str) -> Result<&'static str, LpmError> {
     match platform {
         "darwin-arm64" => Ok("@rolldown/binding-darwin-arm64"),
@@ -1316,7 +1465,7 @@ fn validate_for_reuse(
         Ok(metadata) if metadata.is_file() =>
         {
             #[cfg(unix)]
-            if requested_engine == "tsgo" {
+            if matches!(requested_engine, "tsgo" | "tsgolint") {
                 use std::os::unix::fs::PermissionsExt;
                 if metadata.permissions().mode() & 0o111 == 0 {
                     return EngineReuseDecision::Miss(EngineMissReason::EntryMissing);
