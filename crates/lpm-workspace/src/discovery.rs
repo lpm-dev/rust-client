@@ -2208,19 +2208,25 @@ impl PnpmWorkspaceStamp {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct CachedPnpmWorkspacePolicy {
     denied_build_packages: HashSet<String>,
     public_hoist_pattern: Vec<String>,
 }
 
-fn read_cached_pnpm_workspace_policy(dir: &Path) -> CachedPnpmWorkspacePolicy {
+fn read_cached_pnpm_workspace_policy(dir: &Path) -> std::sync::Arc<CachedPnpmWorkspacePolicy> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<CachedPnpmWorkspacePolicy>> =
+        std::sync::OnceLock::new();
     let yaml_path = dir.join("pnpm-workspace.yaml");
     let Some(stamp) = PnpmWorkspaceStamp::of(&yaml_path) else {
-        return CachedPnpmWorkspacePolicy::default();
+        return std::sync::Arc::clone(
+            EMPTY.get_or_init(|| std::sync::Arc::new(CachedPnpmWorkspacePolicy::default())),
+        );
     };
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<PathBuf, (PnpmWorkspaceStamp, CachedPnpmWorkspacePolicy)>>,
+        std::sync::Mutex<
+            HashMap<PathBuf, (PnpmWorkspaceStamp, std::sync::Arc<CachedPnpmWorkspacePolicy>)>,
+        >,
     > = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     {
@@ -2228,21 +2234,21 @@ fn read_cached_pnpm_workspace_policy(dir: &Path) -> CachedPnpmWorkspacePolicy {
         if let Some((cached_stamp, cached_policy)) = guard.get(&yaml_path)
             && *cached_stamp == stamp
         {
-            return cached_policy.clone();
+            return std::sync::Arc::clone(cached_policy);
         }
     }
-    let policy = match read_pnpm_workspace(&yaml_path) {
+    let policy = std::sync::Arc::new(match read_pnpm_workspace(&yaml_path) {
         Ok(Some(config)) => CachedPnpmWorkspacePolicy {
             denied_build_packages: config.denied_build_packages,
             public_hoist_pattern: config.public_hoist_pattern,
         },
         _ => CachedPnpmWorkspacePolicy::default(),
-    };
+    });
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 128 {
         guard.clear();
     }
-    guard.insert(yaml_path, (stamp, policy.clone()));
+    guard.insert(yaml_path, (stamp, std::sync::Arc::clone(&policy)));
     policy
 }
 
@@ -2252,13 +2258,17 @@ fn read_cached_pnpm_workspace_policy(dir: &Path) -> CachedPnpmWorkspacePolicy {
 /// Only deny entries are extracted; `allowBuilds: { pkg: true }` and
 /// `onlyBuiltDependencies` never auto-trust scripts.
 pub fn read_pnpm_workspace_denied_builds(dir: &Path) -> HashSet<String> {
-    read_cached_pnpm_workspace_policy(dir).denied_build_packages
+    read_cached_pnpm_workspace_policy(dir)
+        .denied_build_packages
+        .clone()
 }
 
 /// Read `publicHoistPattern` (or `shamefullyHoist: true` → `["*"]`) from
 /// `<dir>/pnpm-workspace.yaml`, if present.
 pub fn read_pnpm_workspace_public_hoist_patterns(dir: &Path) -> Vec<String> {
-    read_cached_pnpm_workspace_policy(dir).public_hoist_pattern
+    read_cached_pnpm_workspace_policy(dir)
+        .public_hoist_pattern
+        .clone()
 }
 
 /// Patch settings (`patchedDependencies` and `allowUnusedPatches`) read from

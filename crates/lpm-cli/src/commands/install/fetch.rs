@@ -1947,10 +1947,8 @@ pub(super) async fn run_online_fetch_phase(
         );
         verify_policy.skip = crate::provenance_fetch::SkipPolicy::None;
     }
-    let cooldown_policy = lpm_security::SecurityPolicy::with_resolved_min_age(
-        &policy_project_dir.join("package.json"),
-        effective_min_age_secs,
-    );
+    let mut cooldown_policy = (*super::linking::cached_security_policy(policy_project_dir)).clone();
+    cooldown_policy.minimum_release_age_secs = effective_min_age_secs;
 
     let publish_ages: HashMap<(String, String), u64> = if cooldown_policy.minimum_release_age_secs
         > 0
@@ -2134,17 +2132,14 @@ pub(super) async fn run_online_fetch_phase(
         || any_package_subject_to_trust_policy
         || availability_mode.is_strict()
     {
-        let trusted = lpm_security::SecurityPolicy::from_package_json(
-            &policy_project_dir.join("package.json"),
-        )
-        .trusted_dependencies;
+        let trusted = &super::linking::cached_security_policy(policy_project_dir).trusted_dependencies;
 
         // Short-circuit the whole gate when there's no rich-form
         // approval to compare against. Projects with only legacy approvals
         // (or no `trustedDependencies` at all) skip the gate entirely: zero
         // network cost.
         let has_rich_approvals = matches!(
-            &trusted,
+            trusted,
             lpm_workspace::TrustedDependencies::Rich(map) if !map.is_empty()
         );
 

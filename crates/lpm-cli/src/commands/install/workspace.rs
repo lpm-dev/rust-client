@@ -1132,12 +1132,19 @@ pub(super) fn workspace_member_index(
 static NO_WORKSPACE_MEMBERS: std::sync::LazyLock<Arc<WorkspaceMemberIndex>> =
     std::sync::LazyLock::new(|| Arc::new(WorkspaceMemberIndex::new(Vec::new())));
 
+type BaseWorkspaceCacheEntry = (
+    String,
+    lpm_resolver::CanonicalKey,
+    Arc<lpm_resolver::CachedPackageInfo>,
+);
+
 /// The workspace projects an install can link ([`all_workspace_members`]),
 /// indexed once for the extraction of many projects' links.
 pub(super) struct WorkspaceMemberIndex {
     members: Vec<WorkspaceMemberLink>,
     by_name: HashMap<String, Vec<usize>>,
     by_canonical_dir: std::sync::OnceLock<HashMap<PathBuf, usize>>,
+    base_cache_entries: std::sync::OnceLock<Vec<BaseWorkspaceCacheEntry>>,
 }
 
 impl WorkspaceMemberIndex {
@@ -1150,6 +1157,51 @@ impl WorkspaceMemberIndex {
             members,
             by_name,
             by_canonical_dir: std::sync::OnceLock::new(),
+            base_cache_entries: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn seed_resolver_cache(
+        &self,
+        shared_cache: &lpm_resolver::SharedCache,
+        override_set: &lpm_resolver::OverrideSet,
+    ) {
+        let entries = self.base_cache_entries.get_or_init(|| {
+            let mut entries = Vec::with_capacity(self.members.len());
+            for member in &self.members {
+                if self
+                    .by_name
+                    .get(member.name.as_str())
+                    .is_some_and(|indices| indices.len() > 1)
+                {
+                    continue;
+                }
+                let Some(info) = workspace_member_cache_info(member) else {
+                    continue;
+                };
+                let key = lpm_resolver::CanonicalKey::from_dep_name(&member.name);
+                entries.push((member.name.clone(), key, Arc::new(info)));
+            }
+            entries
+        });
+
+        for (name, key, base_info) in entries {
+            let entry = if override_set
+                .unconditional_workspace_override(name)
+                .is_some_and(|version| base_info.workspace_versions.contains(version))
+            {
+                let mut info = (**base_info).clone();
+                info.versions_complete = true;
+                info.preserve_workspace_versions = true;
+                Arc::new(info)
+            } else if override_set.has_workspace_override_for(name) {
+                let mut info = (**base_info).clone();
+                info.preserve_workspace_versions = true;
+                Arc::new(info)
+            } else {
+                Arc::clone(base_info)
+            };
+            shared_cache.insert(key.clone(), entry);
         }
     }
 

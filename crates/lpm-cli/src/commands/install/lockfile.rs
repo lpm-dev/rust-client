@@ -3034,7 +3034,171 @@ pub(crate) fn filter_unsupported_yarn_resolutions_for_context(
     Some(kept)
 }
 
+struct MemoizedRootOverrideState {
+    lpm_overrides: HashMap<String, String>,
+    overrides: HashMap<String, String>,
+    resolutions: HashMap<String, String>,
+    pnpm_overrides: HashMap<String, String>,
+    override_catalog_resolutions: Vec<lpm_workspace::CatalogProtocolResolution>,
+    override_set: OverrideSet,
+    package_extensions: Arc<lpm_resolver::PackageExtensionSet>,
+}
+
+struct WorkspaceOverridePackageIndex {
+    by_name: HashMap<String, Vec<usize>>,
+    by_canonical_dir: std::sync::OnceLock<HashMap<PathBuf, usize>>,
+}
+
+impl WorkspaceOverridePackageIndex {
+    fn new(workspace: &lpm_workspace::Workspace) -> Self {
+        let mut by_name: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(workspace.members.len() + 1);
+        if let Some(name) = workspace.root_package.name.as_deref() {
+            by_name.entry(name.to_owned()).or_default().push(0);
+        }
+        for (idx, member) in workspace.members.iter().enumerate() {
+            if let Some(name) = member.package.name.as_deref() {
+                by_name.entry(name.to_owned()).or_default().push(idx + 1);
+            }
+        }
+        Self {
+            by_name,
+            by_canonical_dir: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn package_at<'a>(
+        workspace: &'a lpm_workspace::Workspace,
+        idx: usize,
+    ) -> &'a lpm_workspace::PackageJson {
+        if idx == 0 {
+            &workspace.root_package
+        } else {
+            &workspace.members[idx - 1].package
+        }
+    }
+
+    fn at_canonical_dir<'a>(
+        &self,
+        workspace: &'a lpm_workspace::Workspace,
+        canonical_dir: &Path,
+    ) -> Option<&'a lpm_workspace::PackageJson> {
+        let map = self.by_canonical_dir.get_or_init(|| {
+            let mut by_dir = HashMap::with_capacity(workspace.members.len() + 1);
+            if let Ok(canon) = crate::workspace_discovery_cache::canonicalize_cached(&workspace.root)
+            {
+                by_dir.insert(canon, 0);
+            }
+            for (idx, member) in workspace.members.iter().enumerate() {
+                if let Ok(canon) =
+                    crate::workspace_discovery_cache::canonicalize_cached(&member.path)
+                {
+                    by_dir.entry(canon).or_insert(idx + 1);
+                }
+            }
+            by_dir
+        });
+        map.get(canonical_dir)
+            .map(|&idx| Self::package_at(workspace, idx))
+    }
+}
+
+fn package_inherits_root_overrides_and_extensions_only(
+    package: &lpm_workspace::PackageJson,
+    workspace_root: &lpm_workspace::PackageJson,
+) -> bool {
+    if std::ptr::eq(package, workspace_root) {
+        return true;
+    }
+    let has_local_lpm = package.lpm.as_ref().is_some_and(|lpm| {
+        !lpm.overrides.is_empty()
+            || lpm.package_extensions.is_some()
+            || lpm.workspace_yaml_package_extensions.is_some()
+    });
+    !has_local_lpm
+        && package.overrides.is_empty()
+        && package.resolutions.is_empty()
+        && package.pnpm_overrides_map().is_empty()
+        && package.pnpm_package_extensions_value().is_none()
+}
+
+fn validate_direct_dependency_removals(
+    package: &lpm_workspace::PackageJson,
+    override_set: &OverrideSet,
+) -> Result<(), LpmError> {
+    if !override_set.has_removals() {
+        return Ok(());
+    }
+    for (name, spec) in package
+        .dependencies
+        .iter()
+        .chain(package.dev_dependencies.iter())
+        .chain(package.optional_dependencies.iter())
+    {
+        let trimmed = spec.trim();
+        if (lpm_resolver::exotic_subdep_kind(trimmed).is_some()
+            || trimmed.starts_with("workspace:"))
+            && let Some(entry) = override_set.find_unconditional_removal(name, None, None)
+        {
+            return Err(LpmError::PackageJson(format!(
+                "cannot remove direct dependency `{name}` via override `{}` (`\"-\"`); remove it from package.json instead",
+                entry.raw_key,
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_override_resolution_state<'a>(
+    input: OverrideResolutionInput<'a>,
+) -> Result<OverrideResolutionState<'a>, LpmError> {
+    if let (Some(ws), Some(root)) = (input.workspace, input.workspace_root)
+        && package_inherits_root_overrides_and_extensions_only(input.package, root)
+        && let Some(active_ws) = crate::workspace_discovery_cache::active_workspace(&ws.root)
+        && std::ptr::eq(active_ws.as_ref(), ws)
+    {
+        let dependency_catalog_resolution_count = input.catalog_resolutions.len();
+        let memo = crate::workspace_discovery_cache::memoized(&active_ws, || {
+            let mut root_catalog_resolutions = Vec::new();
+            let state = prepare_override_resolution_state_uncached(OverrideResolutionInput {
+                package: &active_ws.root_package,
+                workspace_root: Some(&active_ws.root_package),
+                workspace: Some(active_ws.as_ref()),
+                catalog_resolutions: &mut root_catalog_resolutions,
+            })?;
+            Ok::<_, LpmError>(MemoizedRootOverrideState {
+                lpm_overrides: state.lpm_overrides,
+                overrides: state.overrides.into_owned(),
+                resolutions: state.resolutions.into_owned(),
+                pnpm_overrides: state.pnpm_overrides.into_owned(),
+                override_catalog_resolutions: state.override_catalog_resolutions,
+                override_set: state.override_set,
+                package_extensions: state.package_extensions,
+            })
+        })?;
+        validate_direct_dependency_removals(input.package, &memo.override_set)?;
+        if !memo.override_catalog_resolutions.is_empty() {
+            extend_catalog_resolutions(
+                input.catalog_resolutions,
+                memo.override_catalog_resolutions.clone(),
+            );
+        }
+        return Ok(OverrideResolutionState {
+            lpm_overrides: memo.lpm_overrides.clone(),
+            overrides: Cow::Owned(memo.overrides.clone()),
+            resolutions: Cow::Owned(memo.resolutions.clone()),
+            pnpm_overrides: Cow::Owned(memo.pnpm_overrides.clone()),
+            override_catalogs: &root.catalogs,
+            override_catalog_resolutions: memo.override_catalog_resolutions.clone(),
+            dependency_catalog_resolution_count,
+            override_set: memo.override_set.clone(),
+            package_extensions: Arc::clone(&memo.package_extensions),
+        });
+    }
+    prepare_override_resolution_state_uncached(input)
+}
+
+fn prepare_override_resolution_state_uncached<'a>(
     input: OverrideResolutionInput<'a>,
 ) -> Result<OverrideResolutionState<'a>, LpmError> {
     let empty_lpm_overrides = HashMap::new();
@@ -3157,26 +3321,7 @@ pub(super) fn prepare_override_resolution_state<'a>(
         LpmError::PackageJson(format!("invalid override in {source_label}: {error}"))
     })?;
 
-    if override_set.has_removals() {
-        for (name, spec) in input
-            .package
-            .dependencies
-            .iter()
-            .chain(input.package.dev_dependencies.iter())
-            .chain(input.package.optional_dependencies.iter())
-        {
-            let trimmed = spec.trim();
-            if (lpm_resolver::exotic_subdep_kind(trimmed).is_some()
-                || trimmed.starts_with("workspace:"))
-                && let Some(entry) = override_set.find_unconditional_removal(name, None, None)
-            {
-                return Err(LpmError::PackageJson(format!(
-                    "cannot remove direct dependency `{name}` via override `{}` (`\"-\"`); remove it from package.json instead",
-                    entry.raw_key,
-                )));
-            }
-        }
-    }
+    validate_direct_dependency_removals(input.package, &override_set)?;
 
     let package_extensions = if package_extensions_config.entries.is_empty() {
         lpm_resolver::PackageExtensionSet::empty_arc()
@@ -3399,7 +3544,7 @@ fn resolve_effective_override_map<'a>(
             allow_unexpanded_workspace,
         );
     }
-    if root_overrides == package_overrides {
+    if std::ptr::eq(root_overrides, package_overrides) || root_overrides == package_overrides {
         return resolve_override_targets_in_map(
             package_overrides,
             root_manifest,
@@ -3458,8 +3603,10 @@ pub(crate) fn expand_resolution_map_references<'a>(
 }
 
 fn is_raw_npm_workspace_alias(spec: &str) -> bool {
-    lpm_resolver::ranges::parse_npm_alias(spec)
-        .is_some_and(|alias| alias.range.trim().starts_with("workspace:"))
+    spec.starts_with("npm:")
+        && spec.contains("workspace:")
+        && lpm_resolver::ranges::parse_npm_alias(spec)
+            .is_some_and(|alias| alias.range.trim().starts_with("workspace:"))
 }
 
 fn lexical_contained_path(root: &Path, rel_path: &str) -> Option<PathBuf> {
@@ -3496,12 +3643,16 @@ fn expand_workspace_override_target(
     })?;
     let trimmed = workspace_spec.trim();
 
-    let all_packages = std::iter::once((workspace.root.as_path(), &workspace.root_package)).chain(
-        workspace
-            .members
-            .iter()
-            .map(|member| (member.path.as_path(), &member.package)),
-    );
+    let memo_index = crate::workspace_discovery_cache::active_workspace(&workspace.root)
+        .filter(|active_ws| std::ptr::eq(active_ws.as_ref(), workspace))
+        .and_then(|active_ws| {
+            crate::workspace_discovery_cache::memoized(&active_ws, || {
+                Ok::<_, std::convert::Infallible>(WorkspaceOverridePackageIndex::new(
+                    active_ws.as_ref(),
+                ))
+            })
+            .ok()
+        });
 
     if let Some(rel_path) = lpm_workspace::workspace_relative_path(trimmed) {
         let Some(candidate_lexical) = lexical_contained_path(&workspace.root, rel_path) else {
@@ -3509,32 +3660,48 @@ fn expand_workspace_override_target(
                 "invalid override `{raw_key}`: workspace path `{trimmed}` escapes workspace root"
             )));
         };
-        let root_canonical = std::fs::canonicalize(&workspace.root).map_err(|error| {
-            LpmError::PackageJson(format!(
-                "invalid override `{raw_key}`: failed to resolve workspace root: {error}"
-            ))
-        })?;
-        let candidate_canonical = std::fs::canonicalize(&candidate_lexical).map_err(|_| {
-            LpmError::PackageJson(format!(
-                "invalid override `{raw_key}`: workspace path `{trimmed}` does not exist inside workspace"
-            ))
-        })?;
+        let root_canonical =
+            crate::workspace_discovery_cache::canonicalize_cached(&workspace.root).map_err(
+                |error| {
+                    LpmError::PackageJson(format!(
+                        "invalid override `{raw_key}`: failed to resolve workspace root: {error}"
+                    ))
+                },
+            )?;
+        let candidate_canonical =
+            crate::workspace_discovery_cache::canonicalize_cached(&candidate_lexical).map_err(
+                |_| {
+                    LpmError::PackageJson(format!(
+                        "invalid override `{raw_key}`: workspace path `{trimmed}` does not exist inside workspace"
+                    ))
+                },
+            )?;
         if !candidate_canonical.starts_with(&root_canonical) {
             return Err(LpmError::PackageJson(format!(
                 "invalid override `{raw_key}`: workspace path `{trimmed}` escapes workspace root"
             )));
         }
-        let matched = all_packages
-            .filter_map(|(path, pkg)| {
-                let canon = std::fs::canonicalize(path).ok()?;
-                (canon == candidate_canonical).then_some(pkg)
-            })
-            .next()
-            .ok_or_else(|| {
-                LpmError::PackageJson(format!(
-                    "invalid override `{raw_key}`: workspace path `{trimmed}` does not match any workspace member"
-                ))
-            })?;
+        let matched = if let Some(index) = memo_index.as_ref() {
+            index.at_canonical_dir(workspace, &candidate_canonical)
+        } else {
+            std::iter::once((workspace.root.as_path(), &workspace.root_package))
+                .chain(
+                    workspace
+                        .members
+                        .iter()
+                        .map(|member| (member.path.as_path(), &member.package)),
+                )
+                .filter_map(|(path, pkg)| {
+                    let canon = crate::workspace_discovery_cache::canonicalize_cached(path).ok()?;
+                    (canon == candidate_canonical).then_some(pkg)
+                })
+                .next()
+        }
+        .ok_or_else(|| {
+            LpmError::PackageJson(format!(
+                "invalid override `{raw_key}`: workspace path `{trimmed}` does not match any workspace member"
+            ))
+        })?;
         let member_name = matched.name.as_deref().ok_or_else(|| {
             LpmError::PackageJson(format!(
                 "invalid override `{raw_key}`: workspace member at `{trimmed}` has no `name`"
@@ -3562,19 +3729,36 @@ fn expand_workspace_override_target(
         };
     }
 
-    let mut matches = all_packages
-        .filter(|(_, pkg)| pkg.name.as_deref() == Some(target_name.as_str()))
-        .map(|(_, pkg)| pkg);
-    let Some(first) = matches.next() else {
-        return Err(LpmError::PackageJson(format!(
-            "invalid override `{raw_key}`: workspace package `{target_name}` not found in workspace"
-        )));
+    let first = if let Some(index) = memo_index.as_ref() {
+        match index.by_name.get(target_name.as_str()).map(Vec::as_slice) {
+            None | Some([]) => {
+                return Err(LpmError::PackageJson(format!(
+                    "invalid override `{raw_key}`: workspace package `{target_name}` not found in workspace"
+                )));
+            }
+            Some([idx]) => WorkspaceOverridePackageIndex::package_at(workspace, *idx),
+            Some(_) => {
+                return Err(LpmError::PackageJson(format!(
+                    "invalid override `{raw_key}`: workspace package `{target_name}` is ambiguous across multiple workspace members"
+                )));
+            }
+        }
+    } else {
+        let mut matches = std::iter::once(&workspace.root_package)
+            .chain(workspace.members.iter().map(|member| &member.package))
+            .filter(|pkg| pkg.name.as_deref() == Some(target_name.as_str()));
+        let Some(first) = matches.next() else {
+            return Err(LpmError::PackageJson(format!(
+                "invalid override `{raw_key}`: workspace package `{target_name}` not found in workspace"
+            )));
+        };
+        if matches.next().is_some() {
+            return Err(LpmError::PackageJson(format!(
+                "invalid override `{raw_key}`: workspace package `{target_name}` is ambiguous across multiple workspace members"
+            )));
+        }
+        first
     };
-    if matches.next().is_some() {
-        return Err(LpmError::PackageJson(format!(
-            "invalid override `{raw_key}`: workspace package `{target_name}` is ambiguous across multiple workspace members"
-        )));
-    }
     let member_version_raw = first.version.as_deref().unwrap_or("0.0.0");
     let parsed_version = lpm_resolver::NpmVersion::parse(member_version_raw).map_err(|_| {
         LpmError::PackageJson(format!(

@@ -390,7 +390,8 @@ pub(super) struct WorkspaceUnionRequest {
     pub(super) overrides: lpm_resolver::OverrideSet,
     pub(super) route_table: lpm_registry::RouteTable,
     pub(super) npm_fanout: usize,
-    pub(super) shared_cache: lpm_resolver::SharedCache,
+    pub(super) shared_cache: Option<lpm_resolver::SharedCache>,
+    pub(super) workspace_members: Option<Arc<super::workspace::WorkspaceMemberIndex>>,
     pub(super) auto_install_peers: bool,
     pub(super) include_optional_dependencies: bool,
     pub(super) policy: lpm_resolver::ResolverPolicy,
@@ -1086,6 +1087,13 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                 .clone_with_config()
                 .without_metadata_memory_cache(),
         );
+        let union_shared_cache = first.shared_cache.take().unwrap_or_else(|| {
+            let cache = Arc::new(dashmap::DashMap::new());
+            if let Some(index) = first.workspace_members.as_ref() {
+                index.seed_resolver_cache(&cache, &first.overrides);
+            }
+            cache
+        });
         let resolved =
             lpm_resolver::resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events(
                 union_client,
@@ -1093,7 +1101,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                 first.overrides.clone(),
                 first.route_table.clone(),
                 first.npm_fanout,
-                Arc::clone(&first.shared_cache),
+                union_shared_cache,
                 first.auto_install_peers,
                 first.include_optional_dependencies,
                 policies,
@@ -2378,7 +2386,8 @@ mod tests {
             overrides: lpm_resolver::OverrideSet::empty(),
             route_table,
             npm_fanout: 8,
-            shared_cache: Arc::new(dashmap::DashMap::new()),
+            shared_cache: Some(Arc::new(dashmap::DashMap::new())),
+            workspace_members: None,
             auto_install_peers: true,
             include_optional_dependencies: true,
             policy: lpm_resolver::ResolverPolicy::default(),
