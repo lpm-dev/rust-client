@@ -128,7 +128,6 @@ pub fn discover_workspace(start_dir: &Path) -> Result<Option<Workspace>, Workspa
                         )?;
                     }
                     let members = discover_members(&current, &globs)?;
-                    validate_unique_package_names(&current, &root_package, &members)?;
                     warn_on_member_catalogs(&members);
                     let workspace = Workspace {
                         root: current.clone(),
@@ -181,6 +180,7 @@ pub fn discover_workspace_from_open_root(
         root_dir,
         start_dir,
         read_package_json_from_open_dir,
+        false,
     )
 }
 
@@ -195,6 +195,7 @@ pub fn discover_release_workspace_from_open_root(
         root_dir,
         start_dir,
         read_release_member_from_open_dir,
+        true,
     )
 }
 
@@ -203,6 +204,7 @@ fn discover_workspace_with_member_reader(
     root_dir: &cap_std::fs::Dir,
     start_dir: &Path,
     read_member: fn(&cap_std::fs::Dir, &Path, &Path) -> Result<PackageJson, WorkspaceError>,
+    require_unique_names: bool,
 ) -> Result<Option<Workspace>, WorkspaceError> {
     let (root_package, pnpm_workspace) = read_workspace_root_from_open_dir(root_path, root_dir)?;
     let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
@@ -210,7 +212,9 @@ fn discover_workspace_with_member_reader(
         return Ok(None);
     }
     let members = discover_members_from_open_root(root_path, root_dir, &globs, read_member)?;
-    validate_unique_package_names(root_path, &root_package, &members)?;
+    if require_unique_names {
+        validate_unique_package_names(root_path, &root_package, &members)?;
+    }
     warn_on_member_catalogs(&members);
     let workspace = Workspace {
         root: root_path.to_path_buf(),
@@ -1342,6 +1346,7 @@ fn read_release_member_from_open_dir(
                     | "devDependencies"
                     | "peerDependencies"
                     | "optionalDependencies"
+                    | "catalog"
                     | "catalogs"
                     | "publishConfig" => {
                         fields.insert(key, map.next_value()?);
@@ -3480,27 +3485,31 @@ mod tests {
     }
 
     #[test]
-    fn discover_workspace_rejects_duplicate_member_package_names() {
+    fn discover_workspace_admits_duplicate_member_package_names_while_protocol_rejects_ambiguous_lookup()
+    {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(dir.path(), r#"{"name":"root","workspaces":["packages/*"]}"#);
         let first = dir.path().join("packages/first");
         let second = dir.path().join("packages/second");
         fs::create_dir_all(&first).unwrap();
         fs::create_dir_all(&second).unwrap();
-        create_package_json(&first, r#"{"name":"duplicate"}"#);
-        create_package_json(&second, r#"{"name":"duplicate"}"#);
+        create_package_json(&first, r#"{"name":"duplicate","version":"1.0.0"}"#);
+        create_package_json(&second, r#"{"name":"duplicate","version":"1.0.0"}"#);
 
-        let error = discover_workspace(dir.path())
-            .expect_err("duplicate workspace package names must be rejected");
-        let message = error.to_string();
+        let workspace = discover_workspace(dir.path())
+            .expect("duplicate workspace fixture names should be allowed during discovery")
+            .expect("workspace discovered");
+        assert_eq!(workspace.members.len(), 2);
 
-        assert!(message.contains("duplicate"), "{message}");
-        assert!(message.contains(&first.display().to_string()), "{message}");
-        assert!(message.contains(&second.display().to_string()), "{message}");
+        let mut deps = HashMap::from([("duplicate".to_string(), "workspace:*".to_string())]);
+        let error = crate::resolve_workspace_protocol(&mut deps, &workspace)
+            .expect_err("workspace:* targeting a duplicated member name must fail unambiguously");
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
     }
 
     #[test]
-    fn discover_workspace_rejects_root_and_member_package_name_collision() {
+    fn discover_workspace_admits_root_and_member_name_collision_while_release_discovery_rejects_it() {
         let dir = tempfile::tempdir().unwrap();
         create_package_json(
             dir.path(),
@@ -3510,15 +3519,17 @@ mod tests {
         fs::create_dir_all(&member).unwrap();
         create_package_json(&member, r#"{"name":"duplicate"}"#);
 
-        let error = discover_workspace(dir.path())
-            .expect_err("the workspace root and a member must not share a package name");
-        let message = error.to_string();
+        let workspace = discover_workspace(dir.path())
+            .expect("general workspace discovery should allow root/member name collision")
+            .expect("workspace discovered");
+        assert_eq!(workspace.members.len(), 1);
 
-        assert!(
-            message.contains(&dir.path().display().to_string()),
-            "{message}"
-        );
-        assert!(message.contains(&member.display().to_string()), "{message}");
+        let open_root = cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority())
+            .unwrap();
+        let error = discover_release_workspace_from_open_root(dir.path(), &open_root, dir.path())
+            .expect_err("release workspace discovery must still reject duplicate package names");
+        let message = error.to_string();
+        assert!(message.contains("duplicate"), "{message}");
     }
 
     #[test]

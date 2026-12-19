@@ -69,6 +69,7 @@ pub use package_json::{
 pub use protocols::{
     CatalogProtocolError, CatalogProtocolResolution, resolve_catalog_protocol,
     resolve_catalog_reference, resolve_workspace_protocol, validate_workspace_protocol_version,
+    workspace_relative_path,
 };
 pub use trust::{
     ApprovalMetadata, ProvenanceSnapshot, ProvenanceStatus, TrustMatch, TrustedDependencies,

@@ -67,14 +67,20 @@ impl WorkspaceGraph {
         let mut members = Vec::new();
         let mut name_to_idx = HashMap::new();
 
-        // Collect all member names
+        // Collect all member names; track duplicates so name-only edge
+        // resolution skips ambiguous names instead of picking arbitrarily.
+        let mut duplicate_names = HashSet::new();
         for (idx, member) in workspace.members.iter().enumerate() {
             let name = member
                 .package
                 .name
                 .clone()
                 .unwrap_or_else(|| format!("unnamed-{idx}"));
-            name_to_idx.insert(name.clone(), idx);
+            if name_to_idx.contains_key(&name) {
+                duplicate_names.insert(name.clone());
+            } else {
+                name_to_idx.insert(name.clone(), idx);
+            }
             members.push(GraphNode {
                 name,
                 path: member.path.clone(),
@@ -82,7 +88,8 @@ impl WorkspaceGraph {
         }
 
         // Build edges: member i depends on member j if j's name appears in i's deps
-        let mut edge_builder = WorkspaceEdgeBuilder::new(members.len(), &name_to_idx);
+        let mut edge_builder =
+            WorkspaceEdgeBuilder::new(members.len(), &name_to_idx, &duplicate_names);
 
         for (idx, member) in workspace.members.iter().enumerate() {
             edge_builder.push_edges(
@@ -166,6 +173,15 @@ impl WorkspaceGraph {
     /// Get the index of a member by name.
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.name_to_idx.get(name).copied()
+    }
+
+    /// Get every member index whose package name equals `name`.
+    pub fn indices_of(&self, name: &str) -> Vec<usize> {
+        self.members
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, node)| (node.name == name).then_some(idx))
+            .collect()
     }
 
     /// Get all transitive dependents of a package (packages that depend on it, recursively).
@@ -296,6 +312,7 @@ impl WorkspaceGraph {
 
 struct WorkspaceEdgeBuilder<'a> {
     name_to_idx: &'a HashMap<String, usize>,
+    duplicate_names: &'a HashSet<String>,
     edges: Vec<Vec<usize>>,
     reverse_edges: Vec<Vec<usize>>,
     dependency_edges: Vec<Vec<DependencyEdge>>,
@@ -303,9 +320,14 @@ struct WorkspaceEdgeBuilder<'a> {
 }
 
 impl<'a> WorkspaceEdgeBuilder<'a> {
-    fn new(member_count: usize, name_to_idx: &'a HashMap<String, usize>) -> Self {
+    fn new(
+        member_count: usize,
+        name_to_idx: &'a HashMap<String, usize>,
+        duplicate_names: &'a HashSet<String>,
+    ) -> Self {
         WorkspaceEdgeBuilder {
             name_to_idx,
+            duplicate_names,
             edges: vec![vec![]; member_count],
             reverse_edges: vec![vec![]; member_count],
             dependency_edges: vec![vec![]; member_count],
@@ -320,7 +342,12 @@ impl<'a> WorkspaceEdgeBuilder<'a> {
         kind: DependencyKind,
     ) {
         for dep_name in dep_names {
-            if let Some(&dep_idx) = self.name_to_idx.get(dep_name) {
+            if self.duplicate_names.contains(dep_name) {
+                continue;
+            }
+            if let Some(&dep_idx) = self.name_to_idx.get(dep_name)
+                && dep_idx != from_idx
+            {
                 self.edges[from_idx].push(dep_idx);
                 self.reverse_edges[dep_idx].push(from_idx);
                 self.dependency_edges[from_idx].push(DependencyEdge {

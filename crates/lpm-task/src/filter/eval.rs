@@ -216,7 +216,7 @@ impl<'a> FilterEngine<'a> {
     /// named `foo`. Does NOT match `@scope/foo` or `foo-utils`.
     fn eval_exact_name(&self, name: &str) -> PackageBits {
         let mut bits = PackageBits::empty(self.graph.len());
-        if let Some(idx) = self.graph.index_of(name) {
+        for idx in self.graph.indices_of(name) {
             bits.set(idx);
         }
         bits

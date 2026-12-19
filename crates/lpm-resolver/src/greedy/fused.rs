@@ -5367,10 +5367,18 @@ pub(super) async fn resolve_fused_pass(
     peer_conflicts.sort_by(|a, b| a.canonical.cmp(&b.canonical));
     // Drain the override apply trace before `state` is moved by
     // `into_resolved_packages`. Same shape + order contract as the walker arm.
-    let applied_overrides = state.overrides.take_hits();
+    let mut applied_overrides = state.overrides.take_hits();
     let work_stats = state.work_stats;
     let peer_timing = state.peer_work_stats.snapshot();
     let packages = state.into_resolved_packages(&cache, &root_aliases);
+    if !applied_overrides.is_empty() {
+        let installed_names: HashSet<String> = packages
+            .iter()
+            .map(|package| package.package.canonical_name())
+            .collect();
+        applied_overrides
+            .retain(|hit| hit.to_version == "-" || installed_names.contains(&hit.package));
+    }
     let (
         selected_package_count,
         selected_unique_canonical_count,

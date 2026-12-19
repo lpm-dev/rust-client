@@ -832,15 +832,19 @@ impl VisitedFolders {
 struct WorkspaceOverlapIndex<'a> {
     members: &'a [WorkspaceMemberLink],
     by_canonical_path: HashMap<CanonicalWorkspacePathKey, &'a WorkspaceMemberLink>,
-    by_name: HashMap<&'a str, &'a WorkspaceMemberLink>,
+    by_name: HashMap<&'a str, Option<&'a WorkspaceMemberLink>>,
 }
 
 impl<'a> WorkspaceOverlapIndex<'a> {
     fn new(members: &'a [WorkspaceMemberLink]) -> Self {
         let mut by_canonical_path = HashMap::with_capacity(members.len());
-        let mut by_name = HashMap::with_capacity(members.len());
+        let mut by_name: HashMap<&'a str, Option<&'a WorkspaceMemberLink>> =
+            HashMap::with_capacity(members.len());
         for member in members {
-            by_name.entry(member.name.as_str()).or_insert(member);
+            by_name
+                .entry(member.name.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(member));
             if let Ok(member_realpath) =
                 crate::workspace_discovery_cache::canonicalize_cached(member.resolution_dir())
             {
@@ -888,7 +892,7 @@ impl<'a> WorkspaceOverlapIndex<'a> {
 
     #[inline]
     fn get_by_name(&self, name: &str) -> Option<&'a WorkspaceMemberLink> {
-        self.by_name.get(name).copied()
+        self.by_name.get(name).copied().flatten()
     }
 
     fn is_workspace_member(&self, source_realpath: &Path) -> bool {
@@ -1750,6 +1754,33 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     return Err(LpmError::PackageJson(format!(
                         "dep '{local_name}' in package.json has an invalid version range: {detail}"
                     )));
+                }
+            }
+            Ok(lpm_resolver::Specifier::Workspace(path))
+                if lpm_workspace::workspace_relative_path(raw).is_some() =>
+            {
+                let abs_path = project_dir.join(&path);
+                let unavailable = match link_target(&abs_path) {
+                    Ok(LinkFolder::Folder(_)) => None,
+                    Ok(LinkFolder::Missing(_)) if store_v2.is_some() => None,
+                    Ok(LinkFolder::Missing(folder)) => {
+                        Some(store_v1_missing_link_error(&[(local_name.clone(), folder)]))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                        return Err(link_target_error(local_name, &path, &abs_path, &error));
+                    }
+                    Err(error) => Some(LpmError::DependencySource(format!(
+                        "dep '{local_name}' uses workspace: path specifier '{path}' but the \
+                         resolved path ({}) is unreadable: {error}",
+                        abs_path.display()
+                    ))),
+                };
+                if let Some(err) = unavailable {
+                    if inherited_optional_registry_roots.contains(local_name) {
+                        unavailable_optional_sources.push(local_name.clone());
+                        continue;
+                    }
+                    return Err(err);
                 }
             }
             Err(_)
@@ -2863,6 +2894,12 @@ pub(super) fn partition_non_registry_dependency_specs(
                 specs.link_specs.push((local_name.clone(), path));
                 false
             }
+            Ok(lpm_resolver::Specifier::Workspace(path))
+                if lpm_workspace::workspace_relative_path(raw).is_some() =>
+            {
+                specs.link_specs.push((local_name.clone(), path));
+                false
+            }
             Ok(lpm_resolver::Specifier::Git { url, refspec }) => {
                 specs
                     .git_specs
@@ -3614,6 +3651,11 @@ pub(super) fn classify_source_dep(
     match lpm_resolver::Specifier::parse(raw) {
         Ok(lpm_resolver::Specifier::SemverRange(_))
         | Ok(lpm_resolver::Specifier::NpmAlias { .. }) => Ok(DepKind::Registry),
+        Ok(lpm_resolver::Specifier::Workspace(_))
+            if lpm_workspace::workspace_relative_path(raw).is_some() =>
+        {
+            Ok(DepKind::Link)
+        }
         Ok(lpm_resolver::Specifier::Workspace(_)) => Ok(DepKind::Workspace),
         Ok(lpm_resolver::Specifier::Link { .. }) => Ok(DepKind::Link),
         Ok(lpm_resolver::Specifier::File { path }) => {
@@ -4410,6 +4452,8 @@ fn recurse_local_source_deps_with_index(
                 let path_str = if let Some(p) = spec.raw_spec.strip_prefix("file:") {
                     p
                 } else if let Some(p) = spec.raw_spec.strip_prefix("link:") {
+                    p
+                } else if let Some(p) = lpm_workspace::workspace_relative_path(&spec.raw_spec) {
                     p
                 } else {
                     continue;

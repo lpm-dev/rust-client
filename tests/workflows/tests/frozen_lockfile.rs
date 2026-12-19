@@ -1269,11 +1269,8 @@ fn frozen_member_install_rejects_a_workspace_that_fails_discovery_before_any_hoo
     let project = workspace_with_hooked_lib();
     write_app(&project, &[]);
     install_workspace_once(&project);
-    // Two members with one name: the workspace no longer discovers.
-    project.write_file(
-        "packages/lib-copy/package.json",
-        r#"{ "name": "lib", "version": "1.0.0" }"#,
-    );
+    // Malformed member manifest: the workspace no longer discovers.
+    project.write_file("packages/lib-copy/package.json", "{ not valid json");
     remove_hook_markers(&project);
 
     let output = lpm(&project)
@@ -1290,8 +1287,8 @@ fn frozen_member_install_rejects_a_workspace_that_fails_discovery_before_any_hoo
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("duplicate workspace package names") && stderr.contains("lib"),
-        "refused for the duplicate name: {stderr}"
+        stderr.contains("lib-copy") || stderr.contains("package.json"),
+        "refused for the malformed workspace member manifest: {stderr}"
     );
     for marker in HOOK_MARKERS {
         assert!(

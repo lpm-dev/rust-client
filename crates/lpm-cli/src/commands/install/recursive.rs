@@ -364,10 +364,40 @@ async fn run_selected_workspace_install(
 
         let validation_started = Instant::now();
         validation::validate_project_layout(&workspace.root)?;
+        let preflight_members = super::workspace::workspace_member_index(Some(&workspace))?;
         for target in &targets {
             crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(&target.path)?;
             if target.path != workspace.root {
                 validation::validate_project_layout(&target.path)?;
+            }
+            if let Ok(pkg) = lpm_workspace::read_package_json(&target.path.join("package.json")) {
+                let mut check_deps = pkg.dependencies.clone();
+                if !options.omit_policy.dev {
+                    for (name, range) in &pkg.dev_dependencies {
+                        check_deps.entry(name.clone()).or_insert_with(|| range.clone());
+                    }
+                }
+                if !options.omit_policy.optional {
+                    check_deps.extend(
+                        pkg.optional_dependencies
+                            .iter()
+                            .map(|(name, range)| (name.clone(), range.clone())),
+                    );
+                }
+                super::workspace::validate_workspace_self_dependencies(&pkg, &mut check_deps)?;
+                if check_deps.values().any(|spec| spec.starts_with("catalog:")) {
+                    lpm_workspace::resolve_catalog_protocol(
+                        &mut check_deps,
+                        &workspace.root_package.catalogs,
+                    )
+                    .map_err(|error| {
+                        LpmError::Workspace(format!("catalog resolution failed: {error}"))
+                    })?;
+                }
+                let _ = super::workspace::extract_indexed_workspace_protocol_deps(
+                    &mut check_deps,
+                    &preflight_members,
+                )?;
             }
         }
         let validation_ms = duration_ms(validation_started.elapsed());

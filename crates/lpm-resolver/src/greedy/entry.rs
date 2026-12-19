@@ -383,10 +383,18 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
     // `into_resolved_packages`. `take_hits` sorts deterministically by
     // (package, raw_key), matching the pubgrub arm's contract for
     // `applied_overrides` ordering on `--json` output.
-    let applied_overrides = state.overrides.take_hits();
+    let mut applied_overrides = state.overrides.take_hits();
     let work_stats = state.work_stats;
     let peer_timing = state.peer_work_stats.snapshot();
     let packages = state.into_resolved_packages(&cache, &root_aliases);
+    if !applied_overrides.is_empty() {
+        let installed_names: HashSet<String> = packages
+            .iter()
+            .map(|package| package.package.canonical_name())
+            .collect();
+        applied_overrides
+            .retain(|hit| hit.to_version == "-" || installed_names.contains(&hit.package));
+    }
     let (
         selected_package_count,
         selected_unique_canonical_count,

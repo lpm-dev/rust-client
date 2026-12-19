@@ -1233,23 +1233,29 @@ fn project_importer(
             .cmp_display(&right.package)
             .then_with(|| left.version.cmp(&right.version))
     });
+    let package_names: HashSet<String> = if union.applied_overrides.is_empty() && owned_overrides.is_none() {
+        HashSet::new()
+    } else {
+        packages
+            .iter()
+            .map(|package| package.package.canonical_name())
+            .collect()
+    };
     let mut applied_overrides = if union.applied_overrides.is_empty() {
         Vec::new()
     } else {
-        let package_names = packages
-            .iter()
-            .map(|package| package.package.canonical_name())
-            .collect::<HashSet<_>>();
         union
             .applied_overrides
             .iter()
-            .filter(|hit| package_names.contains(&hit.package))
+            .filter(|hit| hit.to_version == "-" || package_names.contains(&hit.package))
             .cloned()
             .collect::<Vec<_>>()
     };
     if let Some(owned_overrides) = owned_overrides {
         for hit in owned_overrides.take_hits() {
-            if !applied_overrides.contains(&hit) {
+            if (hit.to_version == "-" || package_names.contains(&hit.package))
+                && !applied_overrides.contains(&hit)
+            {
                 applied_overrides.push(hit);
             }
         }
@@ -2934,6 +2940,64 @@ mod tests {
                 vec![("host", false), ("runtime", true)]
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn union_projection_omits_override_hits_for_uninstalled_optional_peers() {
+        let overrides = OverrideSet::parse(
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([("typescript".to_string(), "^5.0.0".to_string())]),
+        )
+        .unwrap();
+        let outcome = resolve_roots_with_policies_and_overrides(
+            vec![
+                RootDependencies::required(HashMap::from([(
+                    "consumer".to_string(),
+                    "1.0.0".to_string(),
+                )])),
+                RootDependencies::required(HashMap::from([(
+                    "typescript".to_string(),
+                    "^5.0.0".to_string(),
+                )])),
+            ],
+            vec![
+                (
+                    "consumer",
+                    package_with(&[("1.0.0", &[], &[("typescript", "^4.0.0")])], |manifest| {
+                        for peer in &mut manifest.peer_dependencies {
+                            peer.optional = true;
+                        }
+                    }),
+                ),
+                ("typescript", cached_package(&[("5.5.0", &[], &[])])),
+            ],
+            vec![ResolverPolicy::default(), ResolverPolicy::default()],
+            overrides,
+        )
+        .await;
+
+        let WorkspaceResolveOutcome::Projected { results, .. } = outcome else {
+            panic!("expected projected workspace outcome");
+        };
+        let consumer_result = results[0]
+            .as_ref()
+            .expect("consumer should project cleanly");
+        assert!(
+            consumer_result
+                .packages
+                .iter()
+                .all(|pkg| pkg.package.canonical_name() != "typescript"),
+            "consumer should not install optional peer typescript"
+        );
+        assert!(
+            consumer_result
+                .applied_overrides
+                .iter()
+                .all(|hit| hit.package != "typescript"),
+            "consumer applied_overrides must not report uninstalled optional peer typescript: {:?}",
+            consumer_result.applied_overrides
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

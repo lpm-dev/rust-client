@@ -731,7 +731,10 @@ pub(crate) fn declared_link_folders(project_dir: &Path) -> HashSet<PathBuf> {
                 .ok()
                 .flatten()
                 .unwrap_or(spec);
-            if let Some(path) = spec.strip_prefix("link:") {
+            if let Some(path) = spec
+                .strip_prefix("link:")
+                .or_else(|| lpm_workspace::workspace_relative_path(spec))
+            {
                 folders.insert(link_folder_path(&dir.join(path)));
             }
         }
@@ -902,6 +905,7 @@ impl DeclaredNames {
                 let local_dir = spec
                     .strip_prefix("file:")
                     .or_else(|| spec.strip_prefix("link:"))
+                    .or_else(|| lpm_workspace::workspace_relative_path(spec))
                     .map(|path| canonicalize(&project_dir.join(path)));
                 (
                     name.to_string(),
@@ -1117,17 +1121,16 @@ static NO_WORKSPACE_MEMBERS: std::sync::LazyLock<Arc<WorkspaceMemberIndex>> =
 /// indexed once for the extraction of many projects' links.
 pub(super) struct WorkspaceMemberIndex {
     members: Vec<WorkspaceMemberLink>,
-    by_name: HashMap<String, usize>,
+    by_name: HashMap<String, Vec<usize>>,
     by_canonical_dir: std::sync::OnceLock<HashMap<PathBuf, usize>>,
 }
 
 impl WorkspaceMemberIndex {
     pub(super) fn new(members: Vec<WorkspaceMemberLink>) -> Self {
-        let by_name = members
-            .iter()
-            .enumerate()
-            .map(|(index, member)| (member.name.clone(), index))
-            .collect();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(members.len());
+        for (index, member) in members.iter().enumerate() {
+            by_name.entry(member.name.clone()).or_default().push(index);
+        }
         Self {
             members,
             by_name,
@@ -1139,14 +1142,37 @@ impl WorkspaceMemberIndex {
         &self.members
     }
 
-    /// The member named `name`; discovery refuses two of one name.
+    /// The uniquely named member `name`, or `None` when absent or ambiguous.
     pub(super) fn named(&self, name: &str) -> Option<&WorkspaceMemberLink> {
-        self.by_name.get(name).map(|&index| &self.members[index])
+        let indices = self.by_name.get(name)?;
+        if indices.len() == 1 {
+            Some(&self.members[indices[0]])
+        } else {
+            None
+        }
     }
 
-    /// The member whose package directory is the canonical `dir`. The
-    /// members' directories are canonicalized with `canonicalize` once, on
-    /// first use; one that can't be keeps its own path.
+    /// Look up `name`, returning `Err(paths)` when multiple workspace members
+    /// share the same name so explicit `workspace:` references fail loudly.
+    pub(super) fn named_checked(
+        &self,
+        name: &str,
+    ) -> Result<Option<&WorkspaceMemberLink>, Vec<&Path>> {
+        let Some(indices) = self.by_name.get(name) else {
+            return Ok(None);
+        };
+        if indices.len() == 1 {
+            return Ok(Some(&self.members[indices[0]]));
+        }
+        let mut paths: Vec<&Path> = indices
+            .iter()
+            .map(|&index| self.members[index].package_dir.as_path())
+            .collect();
+        paths.sort_unstable();
+        Err(paths)
+    }
+
+    /// The member whose package or publish directory is the canonical `dir`.
     fn at_canonical_dir(
         &self,
         dir: &Path,
@@ -1158,6 +1184,11 @@ impl WorkspaceMemberIndex {
                 let canonical = canonicalize(&member.package_dir)
                     .unwrap_or_else(|_| member.package_dir.clone());
                 by_dir.entry(canonical).or_insert(index);
+                if member.source_dir != member.package_dir {
+                    let source_canonical = canonicalize(&member.source_dir)
+                        .unwrap_or_else(|_| member.source_dir.clone());
+                    by_dir.entry(source_canonical).or_insert(index);
+                }
             }
             by_dir
         });
@@ -1572,7 +1603,9 @@ pub(super) fn extract_workspace_protocol_deps(
     // protocol strings, then validate + remove in a second pass.
     let mut workspace_names: Vec<(String, String)> = deps
         .iter()
-        .filter(|(_, range)| range.starts_with("workspace:"))
+        .filter(|(_, range)| {
+            range.starts_with("workspace:") && lpm_workspace::workspace_relative_path(range).is_none()
+        })
         .map(|(name, range)| (name.clone(), range.clone()))
         .collect();
 
@@ -1586,16 +1619,28 @@ pub(super) fn extract_workspace_protocol_deps(
 
     let mut extracted = Vec::with_capacity(workspace_names.len());
     for (name, range) in &workspace_names {
-        let (package, package_dir) = linkable_workspace_packages(workspace)
-            .find(|(package, _)| package.name.as_deref() == Some(name.as_str()))
-            .ok_or_else(|| {
-                not_a_workspace_member(
-                    range,
-                    name,
-                    linkable_workspace_packages(workspace)
-                        .filter_map(|(package, _)| package.name.as_deref()),
-                )
-            })?;
+        let matches: Vec<_> = linkable_workspace_packages(workspace)
+            .filter(|(package, _)| package.name.as_deref() == Some(name.as_str()))
+            .collect();
+        if matches.len() > 1 {
+            let mut paths: Vec<String> = matches
+                .iter()
+                .map(|(_, dir)| dir.display().to_string())
+                .collect();
+            paths.sort_unstable();
+            return Err(LpmError::Workspace(format!(
+                "{range} references ambiguous package '{name}' declared by multiple workspace members: {}",
+                paths.join(", ")
+            )));
+        }
+        let (package, package_dir) = matches.into_iter().next().ok_or_else(|| {
+            not_a_workspace_member(
+                range,
+                name,
+                linkable_workspace_packages(workspace)
+                    .filter_map(|(package, _)| package.name.as_deref()),
+            )
+        })?;
 
         let version = package.version.as_deref().unwrap_or("0.0.0").to_string();
         validate_workspace_package_identity(name, &version)?;
@@ -1629,7 +1674,9 @@ pub(super) fn extract_indexed_workspace_protocol_deps(
 ) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
     let mut workspace_names: Vec<(&String, &String)> = deps
         .iter()
-        .filter(|(_, range)| range.starts_with("workspace:"))
+        .filter(|(_, range)| {
+            range.starts_with("workspace:") && lpm_workspace::workspace_relative_path(range).is_none()
+        })
         .collect();
     if workspace_names.is_empty() {
         return Ok(Vec::new());
@@ -1637,13 +1684,26 @@ pub(super) fn extract_indexed_workspace_protocol_deps(
     workspace_names.sort_unstable();
     let mut extracted = Vec::with_capacity(workspace_names.len());
     for (name, range) in workspace_names {
-        let member = members.named(name).ok_or_else(|| {
-            not_a_workspace_member(
-                range,
-                name,
-                members.members().iter().map(|member| member.name.as_str()),
-            )
-        })?;
+        let member = match members.named_checked(name) {
+            Ok(Some(member)) => member,
+            Ok(None) => {
+                return Err(not_a_workspace_member(
+                    range,
+                    name,
+                    members.members().iter().map(|member| member.name.as_str()),
+                ));
+            }
+            Err(paths) => {
+                let path_list = paths
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(LpmError::Workspace(format!(
+                    "{range} references ambiguous package '{name}' declared by multiple workspace members: {path_list}"
+                )));
+            }
+        };
         lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
             .map_err(LpmError::Workspace)?;
         extracted.push(WorkspaceMemberLink {
@@ -1765,7 +1825,14 @@ pub(super) fn seed_workspace_resolver_cache(
     shared_cache: &lpm_resolver::SharedCache,
     members: &[WorkspaceMemberLink],
 ) {
+    let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(members.len());
     for member in members {
+        *name_counts.entry(member.name.as_str()).or_insert(0) += 1;
+    }
+    for member in members {
+        if name_counts.get(member.name.as_str()).copied().unwrap_or(0) > 1 {
+            continue;
+        }
         let Some(info) = workspace_member_cache_info(member) else {
             continue;
         };
@@ -1782,6 +1849,17 @@ pub(super) fn validate_workspace_self_dependencies(
         return Ok(());
     };
 
+    let is_self_workspace_spec = |spec: &str| {
+        if !spec.starts_with("workspace:") {
+            return false;
+        }
+        match lpm_workspace::workspace_relative_path(spec) {
+            None => true,
+            Some(".") => true,
+            Some(_) => false,
+        }
+    };
+
     for (section, deps) in [
         ("dependencies", &pkg.dependencies),
         ("peerDependencies", &pkg.peer_dependencies),
@@ -1790,7 +1868,7 @@ pub(super) fn validate_workspace_self_dependencies(
         let Some(spec) = deps.get(package_name) else {
             continue;
         };
-        if spec.starts_with("workspace:") {
+        if is_self_workspace_spec(spec) {
             return Err(LpmError::Workspace(format!(
                 "workspace member `{package_name}` depends on itself via {section}.{package_name} = `{spec}`"
             )));
@@ -1801,7 +1879,7 @@ pub(super) fn validate_workspace_self_dependencies(
         && pkg
             .dev_dependencies
             .get(package_name)
-            .is_some_and(|spec| spec.starts_with("workspace:"))
+            .is_some_and(|spec| is_self_workspace_spec(spec))
     {
         install_deps.remove(package_name);
     }
@@ -1828,13 +1906,17 @@ pub(super) fn rewrite_workspace_resolved_sources(
     if workspace_members.is_empty() {
         return Ok(());
     }
-    let members_by_name: HashMap<&str, &WorkspaceMemberLink> = workspace_members
-        .iter()
-        .map(|member| (member.name.as_str(), member))
-        .collect();
+    let mut members_by_name: HashMap<&str, Option<&WorkspaceMemberLink>> =
+        HashMap::with_capacity(workspace_members.len());
+    for member in workspace_members {
+        members_by_name
+            .entry(member.name.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(member));
+    }
 
     for package in packages {
-        let Some(member) = members_by_name.get(package.name.as_str()) else {
+        let Some(Some(member)) = members_by_name.get(package.name.as_str()) else {
             continue;
         };
         let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version) else {
@@ -2116,7 +2198,8 @@ pub(super) fn pre_extract_file_link_workspace_members_with(
         .filter_map(|(local_name, raw)| {
             let path = raw
                 .strip_prefix("file:")
-                .or_else(|| raw.strip_prefix("link:"))?;
+                .or_else(|| raw.strip_prefix("link:"))
+                .or_else(|| lpm_workspace::workspace_relative_path(raw))?;
             Some((local_name, raw, path))
         })
         .peekable();

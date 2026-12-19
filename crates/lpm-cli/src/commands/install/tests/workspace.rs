@@ -526,6 +526,43 @@ fn extract_workspace_protocol_deps_errors_on_unknown_member() {
     );
 }
 
+#[test]
+fn extract_workspace_protocol_deps_leaves_relative_path_workspace_spec_for_path_linking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_workspace_for_install_tests(
+        root,
+        &[("drizzle-kit", "drizzle-kit"), ("drizzle-seed", "drizzle-seed")],
+    );
+    std::fs::write(
+        root.join("drizzle-seed/package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "drizzle-seed",
+            "version": "1.0.0",
+            "dependencies": {
+                "drizzle-kit": "workspace:../drizzle-kit/dist"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let seed_dir = root.join("drizzle-seed");
+    let pkg = lpm_workspace::read_package_json(&seed_dir.join("package.json")).unwrap();
+    let mut deps = pkg.dependencies;
+    let workspace = lpm_workspace::discover_workspace(&seed_dir)
+        .unwrap()
+        .unwrap();
+
+    let extracted = extract_workspace_protocol_deps(&mut deps, &workspace)
+        .expect("workspace:<relative-path> must not fail semver range validation");
+    assert!(extracted.is_empty());
+    assert_eq!(
+        deps.get("drizzle-kit").map(String::as_str),
+        Some("workspace:../drizzle-kit/dist")
+    );
+}
+
 /// When all declared deps are workspace members, the install pipeline
 /// must still link them. The empty-deps short-circuit is gated on
 /// "deps empty AND workspace member list empty".

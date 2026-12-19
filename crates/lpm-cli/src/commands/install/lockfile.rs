@@ -1173,6 +1173,8 @@ fn fresh_resolved_lockfile(
         &dependency_catalog_resolutions,
         input.override_catalog_resolutions,
         input.applied_overrides,
+        persisted_packages,
+        input.linked_member_versions,
     );
     lockfile.catalogs = catalog_snapshot_from_install_packages(
         &lockfile_catalog_resolutions,
@@ -3265,6 +3267,8 @@ pub(super) fn catalog_resolutions_for_lockfile(
     dependency_catalog_resolutions: &[lpm_workspace::CatalogProtocolResolution],
     override_catalog_resolutions: &[lpm_workspace::CatalogProtocolResolution],
     applied_overrides: &[OverrideHit],
+    packages: &[InstallPackage],
+    linked_member_versions: &HashMap<String, String>,
 ) -> Vec<lpm_workspace::CatalogProtocolResolution> {
     let mut catalog_resolutions = Vec::with_capacity(
         dependency_catalog_resolutions.len() + override_catalog_resolutions.len(),
@@ -3272,10 +3276,13 @@ pub(super) fn catalog_resolutions_for_lockfile(
     catalog_resolutions.extend_from_slice(dependency_catalog_resolutions);
 
     for resolution in override_catalog_resolutions {
-        if applied_overrides
+        let override_applied = applied_overrides
             .iter()
-            .any(|hit| hit.package == resolution.package_name && hit.to_version != "-")
-        {
+            .any(|hit| hit.package == resolution.package_name && hit.to_version != "-");
+        let installed =
+            resolved_catalog_version_from_install_packages(resolution, packages).is_some()
+                || linked_member_versions.contains_key(&resolution.package_name);
+        if override_applied && installed {
             push_catalog_resolution(&mut catalog_resolutions, resolution.clone());
         }
     }
@@ -5604,7 +5611,9 @@ impl<'a> LocalSourceReplayIndex<'a> {
                     if let Some(canonical) = self.canonicalize_relative(path) {
                         direct.copies.insert(canonical);
                     }
-                } else if let Some(path) = specifier.strip_prefix("link:")
+                } else if let Some(path) = specifier
+                    .strip_prefix("link:")
+                    .or_else(|| lpm_workspace::workspace_relative_path(specifier))
                     && let Ok(target) = link_target(&self.lockfile_dir.join(path))
                 {
                     direct.links.insert(target.into_path());
