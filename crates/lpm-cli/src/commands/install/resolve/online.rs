@@ -1628,9 +1628,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     if !requested_v2_mode {
         if retain_unfiltered_for_lockfile
             && packages_for_lockfile.is_none()
-            && packages
-                .iter()
-                .any(|p| p.optional && p.is_link_source())
+            && packages.iter().any(|p| p.optional && p.is_link_source())
         {
             packages_for_lockfile = Some(packages.clone());
         }

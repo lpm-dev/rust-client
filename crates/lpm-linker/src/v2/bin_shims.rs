@@ -281,9 +281,7 @@ pub(super) fn create_bin_links_v2(
                 };
                 #[cfg(unix)]
                 let target = bin_target.clone();
-                if direct_pass
-                    && let Some(key) = claim_key
-                {
+                if direct_pass && let Some(key) = claim_key {
                     claimed_direct_cmds.insert(key);
                 }
                 specs.push(BinLinkSpec {

@@ -3067,10 +3067,7 @@ impl WorkspaceOverridePackageIndex {
         }
     }
 
-    fn package_at(
-        workspace: &lpm_workspace::Workspace,
-        idx: usize,
-    ) -> &lpm_workspace::PackageJson {
+    fn package_at(workspace: &lpm_workspace::Workspace, idx: usize) -> &lpm_workspace::PackageJson {
         if idx == 0 {
             &workspace.root_package
         } else {
@@ -3085,7 +3082,8 @@ impl WorkspaceOverridePackageIndex {
     ) -> Option<&'a lpm_workspace::PackageJson> {
         let map = self.by_canonical_dir.get_or_init(|| {
             let mut by_dir = HashMap::with_capacity(workspace.members.len() + 1);
-            if let Ok(canon) = crate::workspace_discovery_cache::canonicalize_cached(&workspace.root)
+            if let Ok(canon) =
+                crate::workspace_discovery_cache::canonicalize_cached(&workspace.root)
             {
                 by_dir.insert(canon, 0);
             }
@@ -3688,14 +3686,12 @@ fn expand_workspace_override_target(
                 "invalid override `{raw_key}`: workspace path `{trimmed}` escapes workspace root"
             )));
         };
-        let root_canonical =
-            crate::workspace_discovery_cache::canonicalize_cached(&workspace.root).map_err(
-                |error| {
-                    LpmError::PackageJson(format!(
-                        "invalid override `{raw_key}`: failed to resolve workspace root: {error}"
-                    ))
-                },
-            )?;
+        let root_canonical = crate::workspace_discovery_cache::canonicalize_cached(&workspace.root)
+            .map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "invalid override `{raw_key}`: failed to resolve workspace root: {error}"
+                ))
+            })?;
         let candidate_canonical =
             crate::workspace_discovery_cache::canonicalize_cached(&candidate_lexical).map_err(
                 |_| {

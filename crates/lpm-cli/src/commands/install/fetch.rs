@@ -2132,7 +2132,8 @@ pub(super) async fn run_online_fetch_phase(
         || any_package_subject_to_trust_policy
         || availability_mode.is_strict()
     {
-        let trusted = &super::linking::cached_security_policy(policy_project_dir).trusted_dependencies;
+        let trusted =
+            &super::linking::cached_security_policy(policy_project_dir).trusted_dependencies;
 
         // Short-circuit the whole gate when there's no rich-form
         // approval to compare against. Projects with only legacy approvals

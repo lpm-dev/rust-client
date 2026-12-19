@@ -1564,16 +1564,18 @@ impl CachedPackageInfo {
         let mut meta_rule_source: ahash::AHashMap<&str, (bool, &str)> = ahash::AHashMap::new();
 
         for (version_id, version) in self.versions.iter().enumerate() {
-            let copy_unmodified_version = |dependencies: &mut Vec<DependencyRecord>,
-                                           peers: &mut Vec<PeerRecord>,
-                                           record: &mut VersionRecord| {
-                let dep_start = dependencies.len();
-                dependencies.extend_from_slice(self.core.dependency_records(version_id));
-                record.dependencies = RecordSpan::from_start_and_end(dep_start, dependencies.len());
-                let peer_start = peers.len();
-                peers.extend_from_slice(self.core.peer_records(version_id));
-                record.peers = RecordSpan::from_start_and_end(peer_start, peers.len());
-            };
+            let copy_unmodified_version =
+                |dependencies: &mut Vec<DependencyRecord>,
+                 peers: &mut Vec<PeerRecord>,
+                 record: &mut VersionRecord| {
+                    let dep_start = dependencies.len();
+                    dependencies.extend_from_slice(self.core.dependency_records(version_id));
+                    record.dependencies =
+                        RecordSpan::from_start_and_end(dep_start, dependencies.len());
+                    let peer_start = peers.len();
+                    peers.extend_from_slice(self.core.peer_records(version_id));
+                    record.peers = RecordSpan::from_start_and_end(peer_start, peers.len());
+                };
             if self.workspace_versions.contains(version) {
                 copy_unmodified_version(
                     &mut dependencies,

@@ -582,7 +582,9 @@ fn matches_pnpm_public_hoist_patterns(positives: &[&str], negatives: &[&str], na
 struct PublicHoistPatterns(Vec<String>);
 struct WorkspaceDeniedBuilds(HashSet<String>);
 
-fn cached_workspace_denied_builds(ws: &Arc<lpm_workspace::Workspace>) -> Arc<WorkspaceDeniedBuilds> {
+fn cached_workspace_denied_builds(
+    ws: &Arc<lpm_workspace::Workspace>,
+) -> Arc<WorkspaceDeniedBuilds> {
     crate::workspace_discovery_cache::memoized(ws, || {
         Ok::<_, std::convert::Infallible>(WorkspaceDeniedBuilds(
             lpm_workspace::read_pnpm_workspace_denied_builds(&ws.root),
@@ -601,11 +603,9 @@ pub(super) fn cached_security_policy(policy_dir: &Path) -> Arc<lpm_security::Sec
             && let Ok(policy) = crate::workspace_discovery_cache::memoized(&ws, || {
                 // Read from disk rather than `ws.root_package` so cache invalidation
                 // after a `pnpm:devPreinstall` hook picks up mutated approvals.
-                Ok::<_, std::convert::Infallible>(
-                    lpm_security::SecurityPolicy::from_package_json(
-                        &ws.root.join("package.json"),
-                    ),
-                )
+                Ok::<_, std::convert::Infallible>(lpm_security::SecurityPolicy::from_package_json(
+                    &ws.root.join("package.json"),
+                ))
             })
         {
             return policy;
@@ -614,7 +614,9 @@ pub(super) fn cached_security_policy(policy_dir: &Path) -> Arc<lpm_security::Sec
             lpm_security::SecurityPolicy::from_package_json(&policy_dir.join("package.json"));
         let denied = cached_workspace_denied_builds(&ws);
         if !denied.0.is_empty() {
-            policy.denied_build_packages.extend(denied.0.iter().cloned());
+            policy
+                .denied_build_packages
+                .extend(denied.0.iter().cloned());
         }
         return Arc::new(policy);
     }

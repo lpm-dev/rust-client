@@ -313,7 +313,8 @@ mod tests {
         std::fs::create_dir_all(&dst_file).unwrap();
         std::fs::write(dst_file.join("empty-sub"), b"not a directory").unwrap();
         assert!(
-            materialize_dir_recursive_inner(&src, &dst_file, &mut false, false, false, false).is_err(),
+            materialize_dir_recursive_inner(&src, &dst_file, &mut false, false, false, false)
+                .is_err(),
             "empty source directory must not materialize over an existing regular file"
         );
 
