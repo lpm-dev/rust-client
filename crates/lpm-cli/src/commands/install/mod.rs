@@ -3222,7 +3222,7 @@ async fn run_with_options_under_store_lock(
     workspace_resolution::finish_resolution();
     let OnlineResolutionPhaseResult {
         mut packages,
-        packages_for_lockfile,
+        mut packages_for_lockfile,
         resolve_ms,
         used_lockfile,
         platform_skipped,
@@ -3274,11 +3274,8 @@ async fn run_with_options_under_store_lock(
         .locked_integrities
         .as_ref()
         .map(|locked| {
-            debug_assert!(packages_for_lockfile.is_some());
-            locked.apply(
-                &mut packages,
-                packages_for_lockfile.as_deref().unwrap_or(&[]),
-            )
+            let lockfile_snapshot = packages_for_lockfile.get_or_insert_with(|| packages.clone());
+            locked.apply(&mut packages, lockfile_snapshot)
         })
         .transpose()?;
     if let Some(expected) = &expectations.root {
@@ -3579,6 +3576,15 @@ async fn run_with_options_under_store_lock(
     } else {
         0
     };
+    // Bound concurrent post-union fetch+link materializations after all
+    // cross-member resolution coordination (union barrier, root peer
+    // reconciliation, finish_resolution) has completed so 300+ members don't
+    // hold LinkPlanV2/LinkTarget allocations simultaneously.
+    let _post_union_materialization_permit = if workspace_fetch_is_shared {
+        workspace_resolution::acquire_post_union_materialization_permit().await
+    } else {
+        None
+    };
 
     let fetch_phase = Box::pin(run_online_fetch_phase(OnlineFetchPhaseInput {
         start,
@@ -3664,9 +3670,8 @@ async fn run_with_options_under_store_lock(
         }
         None => fetch_phase.await?,
     };
-    if let Some(published) = &published_integrities
-        && let Some(lockfile_packages) = packages_for_lockfile.as_deref_mut()
-    {
+    if let Some(published) = &published_integrities {
+        let lockfile_packages = packages_for_lockfile.get_or_insert_with(|| packages.clone());
         published.restore(lockfile_packages);
     }
 
@@ -4130,7 +4135,6 @@ async fn run_with_options_under_store_lock(
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    debug_assert!(used_lockfile || packages_for_lockfile.is_some());
     let linked_member_versions: HashMap<String, String> = workspace_member_deps
         .iter()
         .map(|member| (member.link_name.clone(), member.version.clone()))

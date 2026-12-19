@@ -1256,21 +1256,21 @@ fn project_importer(
         .iter()
         .chain(owned_hits.iter())
         .any(|hit| hit.to_version != "-");
-    let package_names: HashSet<String> = if !needs_package_names {
+    let package_names: HashSet<std::borrow::Cow<'_, str>> = if !needs_package_names {
         HashSet::new()
     } else {
         packages
             .iter()
-            .map(|package| package.package.canonical_name())
+            .map(|package| package.package.as_canonical_cow())
             .collect()
     };
     let hit_applies = |hit: &OverrideHit| {
         if hit.to_version == "-" {
             true
         } else if let Some(alias) = crate::ranges::parse_npm_alias(&hit.to_version) {
-            package_names.contains(&alias.target)
+            package_names.contains(alias.target.as_str())
         } else {
-            package_names.contains(&hit.package)
+            package_names.contains(hit.package.as_str())
         }
     };
     let mut applied_overrides = if union.applied_overrides.is_empty() {

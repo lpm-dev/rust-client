@@ -516,7 +516,11 @@ fn validated_lockfile_deps_for_freshness<'a>(
         .ok()
         .flatten()?;
     let mut lockfile_deps = manifest_deps.clone();
-    extract_workspace_protocol_deps(&mut lockfile_deps, &workspace).ok()?;
+    if let Ok(index) = workspace::workspace_member_index(Some(&workspace)) {
+        extract_indexed_workspace_protocol_deps(&mut lockfile_deps, &index).ok()?;
+    } else {
+        extract_workspace_protocol_deps(&mut lockfile_deps, &workspace).ok()?;
+    }
     Some((Cow::Owned(lockfile_deps), true))
 }
 
@@ -658,24 +662,48 @@ pub(super) async fn run_install_freshness_phase(
                         // workspace, but a member or root still installs under
                         // its workspace's lockfile, whose root's catalogs,
                         // overrides and resolutions the cold install applies.
-                        let discovered_ws = workspace
+                        // Read only the root `package.json` first; only walk the
+                        // whole workspace when an override/resolution target needs
+                        // workspace-member expansion (`workspace:` / `npm:...workspace:`).
+                        let active_ws_root = workspace
                             .is_none()
                             .then(workspace_lockfile::active_workspace_root)
-                            .flatten()
-                            .and_then(|root| {
-                                crate::workspace_discovery_cache::discover_workspace(&root)
+                            .flatten();
+                        let found_root = active_ws_root.as_deref().and_then(|root| {
+                            crate::workspace_discovery_cache::read_workspace_root_package(root).ok()
+                        });
+                        let needs_workspace_override_discovery = active_ws_root.is_some()
+                            && [Some(input.package), found_root.as_ref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|pkg| {
+                                    pkg.overrides
+                                        .values()
+                                        .chain(pkg.resolutions.values())
+                                        .chain(pkg.pnpm_overrides_map().values())
+                                        .chain(
+                                            pkg.lpm
+                                                .as_ref()
+                                                .into_iter()
+                                                .flat_map(|lpm| lpm.overrides.values()),
+                                        )
+                                        .any(|val| {
+                                            let t = val.trim();
+                                            t.starts_with("workspace:")
+                                                || (t.starts_with("npm:")
+                                                    && t.contains("workspace:"))
+                                        })
+                                });
+                        let discovered_ws = if needs_workspace_override_discovery {
+                            active_ws_root.as_deref().and_then(|root| {
+                                crate::workspace_discovery_cache::discover_workspace(root)
                                     .ok()
                                     .flatten()
-                            });
+                            })
+                        } else {
+                            None
+                        };
                         let effective_workspace = workspace.as_deref().or(discovered_ws.as_deref());
-                        let found_root = effective_workspace
-                            .is_none()
-                            .then(workspace_lockfile::active_workspace_root)
-                            .flatten()
-                            .and_then(|root| {
-                                crate::workspace_discovery_cache::read_workspace_root_package(&root)
-                                    .ok()
-                            });
                         let workspace_root = effective_workspace
                             .map(|workspace| &workspace.root_package)
                             .or(found_root.as_ref());

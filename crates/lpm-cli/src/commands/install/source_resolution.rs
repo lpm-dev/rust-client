@@ -1382,7 +1382,9 @@ pub(super) fn copies_missing_member_edges(
                 .strip_prefix("file:")
                 .or_else(|| spec.raw_spec.strip_prefix("link:"))
                 .or_else(|| lpm_workspace::workspace_relative_path(&spec.raw_spec))
-                .and_then(|path| folder.join(path).canonicalize().ok())
+                .and_then(|path| {
+                    crate::workspace_discovery_cache::canonicalize_cached(&folder.join(path)).ok()
+                })
                 .is_some_and(|target| {
                     index
                         .by_canonical_path

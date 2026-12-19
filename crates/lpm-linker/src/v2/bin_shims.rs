@@ -150,12 +150,20 @@ pub(super) fn create_bin_links_v2(
     let mut pkg_json_path = PathBuf::with_capacity(256);
     let mut bin_target = PathBuf::with_capacity(256);
     let mut specs = Vec::with_capacity(targets.len());
+    let has_hoisted_transitives = targets
+        .iter()
+        .any(|v2t| !v2t.target.is_direct && is_direct(&v2t.target));
     let mut claimed_direct_cmds: HashSet<String> = HashSet::new();
 
     // True direct dependencies (`target.is_direct`) claim `.bin/<cmd>` names first so
     // publicly-hoisted transitives (`publicHoistPattern` / `shamefullyHoist`) can never
     // overwrite or hijack a direct dependency's binary shim.
-    for direct_pass in [true, false] {
+    let passes: &[bool] = if has_hoisted_transitives {
+        &[true, false]
+    } else {
+        &[true]
+    };
+    for &direct_pass in passes {
         for v2t in targets {
             if !is_direct(&v2t.target) || (v2t.target.is_direct != direct_pass) {
                 continue;
@@ -215,6 +223,16 @@ pub(super) fn create_bin_links_v2(
                     );
                     continue;
                 }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                let claim_key = has_hoisted_transitives.then(|| cmd_name.to_ascii_lowercase());
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let claim_key = has_hoisted_transitives.then(|| cmd_name.clone());
+                if !direct_pass
+                    && let Some(ref key) = claim_key
+                    && claimed_direct_cmds.contains(key)
+                {
+                    continue;
+                }
 
                 // Use validate_bin_target as a *guard only* — the canonical
                 // return value is discarded. Downstream `pathdiff::diff_paths`
@@ -263,15 +281,10 @@ pub(super) fn create_bin_links_v2(
                 };
                 #[cfg(unix)]
                 let target = bin_target.clone();
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let claim_key = cmd_name.to_ascii_lowercase();
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                let claim_key = cmd_name.clone();
-                if !direct_pass && claimed_direct_cmds.contains(&claim_key) {
-                    continue;
-                }
-                if direct_pass {
-                    claimed_direct_cmds.insert(claim_key);
+                if direct_pass
+                    && let Some(key) = claim_key
+                {
+                    claimed_direct_cmds.insert(key);
                 }
                 specs.push(BinLinkSpec {
                     cmd_name,

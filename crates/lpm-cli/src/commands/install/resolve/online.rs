@@ -1175,6 +1175,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                                     release,
                                 } => {
                                     union_release = release;
+                                    let _isolated_permit = if workspace_resolution::union_active() {
+                                        workspace_resolution::acquire_isolated_resolution_permit()
+                                            .await
+                                    } else {
+                                        None
+                                    };
                                     let shared_cache = shared_cache.unwrap_or_else(|| {
                                         let cache = Arc::new(dashmap::DashMap::new());
                                         if let Some(index) = workspace_members_index.as_ref() {
@@ -1601,20 +1607,33 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
         &declared_dependencies,
         &member_links,
     )?;
-    // Only retain an unfiltered snapshot when a downstream stage needs rows
-    // that platform, optional, dev, or engine filtering may drop.
-    let packages_for_lockfile =
-        (!used_lockfile || needs_packages_for_lockfile).then(|| packages.clone());
-    filter_omitted_packages(
-        &mut packages,
-        omit_policy,
-        OmittedRoots {
-            production: production_dependency_names,
-            optional: root_optional_dependency_names,
-        },
-        &ambient_peer_installs_for_lockfile,
-    );
+    // Copy-on-filter: only clone `packages` for lockfile persistence right
+    // before a filter can actually drop a row.
+    let retain_unfiltered_for_lockfile = !used_lockfile || needs_packages_for_lockfile;
+    let mut packages_for_lockfile: Option<Vec<InstallPackage>> = None;
+    if !omit_policy.is_default() {
+        if retain_unfiltered_for_lockfile && packages_for_lockfile.is_none() {
+            packages_for_lockfile = Some(packages.clone());
+        }
+        filter_omitted_packages(
+            &mut packages,
+            omit_policy,
+            OmittedRoots {
+                production: production_dependency_names,
+                optional: root_optional_dependency_names,
+            },
+            &ambient_peer_installs_for_lockfile,
+        );
+    }
     if !requested_v2_mode {
+        if retain_unfiltered_for_lockfile
+            && packages_for_lockfile.is_none()
+            && packages.iter().any(|p| {
+                p.optional && (p.source.starts_with("link:") || p.source.starts_with("file:"))
+            })
+        {
+            packages_for_lockfile = Some(packages.clone());
+        }
         leave_out_missing_optional_link_folders(&mut packages, project_dir)?;
     }
     if used_lockfile && store_v2_handle.is_none() {
@@ -1636,6 +1655,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     }
     if strict_integrity {
         enforce_registry_integrity_policy(&packages, true, json_output)?;
+    }
+    if retain_unfiltered_for_lockfile
+        && packages_for_lockfile.is_none()
+        && has_incompatible_platform_package(&packages)
+    {
+        packages_for_lockfile = Some(packages.clone());
     }
     platform_skipped += filter_platform_packages_for_install_with_force(
         &mut packages,
@@ -1678,6 +1703,14 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
             streaming_fetch.then(|| v2_streaming_lane.clone()),
             Some(&packages),
         ));
+    }
+    if retain_unfiltered_for_lockfile
+        && packages_for_lockfile.is_none()
+        && packages
+            .iter()
+            .any(|p| p.optional && p.node_engine.is_some())
+    {
+        packages_for_lockfile = Some(packages.clone());
     }
     let deferred_engine_check = filter_or_defer_dependency_engine_packages_for_install(
         &mut packages,

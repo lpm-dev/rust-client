@@ -146,6 +146,8 @@ impl PartitionedWorkspaceCaches {
 
 pub(super) struct WorkspaceResolutionCoordinator {
     resolution_permits: Arc<Semaphore>,
+    isolated_resolution_permits: Arc<Semaphore>,
+    post_union_materialization_permits: Arc<Semaphore>,
     reserved_root_permit: std::sync::Mutex<Option<OwnedSemaphorePermit>>,
     release_age_reference_unix: i64,
     target_count: usize,
@@ -185,8 +187,13 @@ impl WorkspaceResolutionCoordinator {
         resolution_concurrency: usize,
         release_age_reference_unix: i64,
     ) -> Self {
+        let bounded_workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .clamp(4, 8);
         Self {
             resolution_permits: Arc::new(Semaphore::new(resolution_concurrency.max(1))),
+            isolated_resolution_permits: Arc::new(Semaphore::new(bounded_workers)),
+            post_union_materialization_permits: Arc::new(Semaphore::new(bounded_workers)),
             reserved_root_permit: std::sync::Mutex::new(None),
             release_age_reference_unix,
             target_count,
@@ -1061,16 +1068,21 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
         }
         let roots = indices
             .iter()
-            .map(|index| requests[*index].root_dependencies.clone())
+            .map(|index| {
+                std::mem::replace(
+                    &mut requests[*index].root_dependencies,
+                    lpm_resolver::RootDependencies::required(HashMap::new()),
+                )
+            })
             .collect::<Vec<_>>();
         let policies = indices
             .iter()
-            .map(|index| requests[*index].policy.clone())
+            .map(|index| std::mem::take(&mut requests[*index].policy))
             .collect::<Vec<_>>();
         let union_selected_tx = indices
             .iter()
             .all(|index| requests[*index].selected_package_tx.is_some())
-            .then(|| requests[indices[0]].selected_package_tx.clone())
+            .then(|| requests[indices[0]].selected_package_tx.take())
             .flatten();
         let first = &mut requests[indices[0]];
         let fact_cache = coordinator.caches.fact_cache_for(&route_key);
@@ -2337,6 +2349,30 @@ pub(super) async fn wait_for_materialization() -> u128 {
     } else {
         0
     }
+}
+
+pub(super) async fn acquire_isolated_resolution_permit() -> Option<OwnedSemaphorePermit> {
+    let coordinator = ACTIVE_TASK
+        .try_with(|task| Arc::clone(&task.coordinator))
+        .ok()?;
+    Some(
+        Arc::clone(&coordinator.isolated_resolution_permits)
+            .acquire_owned()
+            .await
+            .expect("isolated resolution semaphore must outlive target tasks"),
+    )
+}
+
+pub(super) async fn acquire_post_union_materialization_permit() -> Option<OwnedSemaphorePermit> {
+    let coordinator = ACTIVE_TASK
+        .try_with(|task| Arc::clone(&task.coordinator))
+        .ok()?;
+    Some(
+        Arc::clone(&coordinator.post_union_materialization_permits)
+            .acquire_owned()
+            .await
+            .expect("post-union materialization semaphore must outlive target tasks"),
+    )
 }
 
 pub(super) fn enter_commit() -> u128 {

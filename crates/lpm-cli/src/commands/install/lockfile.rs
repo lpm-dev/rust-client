@@ -3067,10 +3067,10 @@ impl WorkspaceOverridePackageIndex {
         }
     }
 
-    fn package_at<'a>(
-        workspace: &'a lpm_workspace::Workspace,
+    fn package_at(
+        workspace: &lpm_workspace::Workspace,
         idx: usize,
-    ) -> &'a lpm_workspace::PackageJson {
+    ) -> &lpm_workspace::PackageJson {
         if idx == 0 {
             &workspace.root_package
         } else {
@@ -5767,6 +5767,12 @@ pub(super) fn filter_platform_packages_for_install(
     ambient_peer_installs: &[String],
 ) -> Result<usize, LpmError> {
     filter_platform_packages_for_install_with_force(packages, ambient_peer_installs, false, true)
+}
+
+pub(super) fn has_incompatible_platform_package(packages: &[InstallPackage]) -> bool {
+    packages
+        .iter()
+        .any(|package| !package_platform_compatible(package))
 }
 
 pub(super) fn filter_platform_packages_for_install_with_force(

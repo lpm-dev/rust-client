@@ -400,18 +400,31 @@ async fn run_selected_workspace_install(
                 if !has_protocol_dep {
                     continue;
                 }
-                let mut check_deps = pkg.dependencies.clone();
+                let self_name = pkg.name.as_deref();
+                let keep_for_preflight = |name: &str, range: &str| {
+                    range.starts_with("catalog:")
+                        || range.starts_with("workspace:")
+                        || self_name == Some(name)
+                };
+                let mut check_deps: HashMap<String, String> = pkg
+                    .dependencies
+                    .iter()
+                    .filter(|(name, range)| keep_for_preflight(name, range))
+                    .map(|(name, range)| (name.clone(), range.clone()))
+                    .collect();
                 if !options.omit_policy.dev {
                     for (name, range) in &pkg.dev_dependencies {
-                        check_deps.entry(name.clone()).or_insert_with(|| range.clone());
+                        if keep_for_preflight(name, range) {
+                            check_deps.entry(name.clone()).or_insert_with(|| range.clone());
+                        }
                     }
                 }
                 if !options.omit_policy.optional {
-                    check_deps.extend(
-                        pkg.optional_dependencies
-                            .iter()
-                            .map(|(name, range)| (name.clone(), range.clone())),
-                    );
+                    for (name, range) in &pkg.optional_dependencies {
+                        if keep_for_preflight(name, range) {
+                            check_deps.insert(name.clone(), range.clone());
+                        }
+                    }
                 }
                 super::workspace::validate_workspace_self_dependencies(pkg, &mut check_deps)?;
                 if check_deps.values().any(|spec| spec.starts_with("catalog:")) {

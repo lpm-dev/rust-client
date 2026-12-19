@@ -2223,11 +2223,10 @@ fn read_cached_pnpm_workspace_policy(dir: &Path) -> std::sync::Arc<CachedPnpmWor
             EMPTY.get_or_init(|| std::sync::Arc::new(CachedPnpmWorkspacePolicy::default())),
         );
     };
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            HashMap<PathBuf, (PnpmWorkspaceStamp, std::sync::Arc<CachedPnpmWorkspacePolicy>)>,
-        >,
-    > = std::sync::OnceLock::new();
+    type PnpmPolicyCache =
+        HashMap<PathBuf, (PnpmWorkspaceStamp, std::sync::Arc<CachedPnpmWorkspacePolicy>)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PnpmPolicyCache>> =
+        std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());

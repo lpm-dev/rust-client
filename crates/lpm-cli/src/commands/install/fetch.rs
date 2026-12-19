@@ -3152,6 +3152,18 @@ pub(super) async fn run_online_fetch_phase(
             }
         }
     }
+    if packages_for_lockfile.is_none()
+        && (!stored_integrities.is_empty()
+            || packages.iter().any(|p| {
+                !p.registry_signatures.is_empty()
+                    && p.integrity
+                        .as_deref()
+                        .is_some_and(|pin| !names_stored_object(pin))
+                    && integrity_map.contains_key(&install_pkg_key(p))
+            }))
+    {
+        packages_for_lockfile = Some(packages.clone());
+    }
     apply_fetch_writebacks(&mut packages, false);
     if let Some(lockfile_packages) = packages_for_lockfile.as_deref_mut() {
         apply_fetch_writebacks(lockfile_packages, true);
