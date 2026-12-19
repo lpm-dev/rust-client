@@ -90,6 +90,10 @@ enum RunnerInvocation {
         name: &'static str,
         base_args: Vec<String>,
     },
+    RuntimeBin {
+        name: &'static str,
+        base_args: Vec<String>,
+    },
     PackageScript(String),
 }
 
@@ -576,8 +580,9 @@ pub fn try_single_test_or_bench_sync(
     }
     let package = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let boundary = runner_boundary(&project_dir)?;
     let runner = match tool {
-        RunnerTool::Test => detect_test_runner_from_package(&package),
+        RunnerTool::Test => detect_test_runner_for_project(&project_dir, &boundary, &package),
         RunnerTool::Bench => detect_bench_runner_from_package(&package),
     }?;
     if json_output && runner_implies_watch(&runner, args) {
@@ -595,7 +600,6 @@ pub fn try_single_test_or_bench_sync(
         });
     }
 
-    let boundary = runner_boundary(&project_dir)?;
     let start = std::time::Instant::now();
     let preparation = match super::run::try_prepare_runtime_sync(&project_dir, json_output) {
         Ok(Some(hint)) => Ok(hint),
@@ -690,8 +694,9 @@ async fn run_single_runner(
     }
     let package = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let boundary = runner_boundary(project_dir)?;
     let runner = match tool {
-        RunnerTool::Test => detect_test_runner_from_package(&package),
+        RunnerTool::Test => detect_test_runner_for_project(project_dir, &boundary, &package),
         RunnerTool::Bench => detect_bench_runner_from_package(&package),
     }?;
     // A watcher never finishes, and `--json` output only comes once the run
@@ -721,7 +726,6 @@ async fn run_single_runner(
         }
     }
 
-    let boundary = runner_boundary(project_dir)?;
     let project_dir = project_dir.to_path_buf();
     let member_name = package.name.unwrap_or_else(|| {
         project_dir.file_name().map_or_else(
@@ -833,8 +837,19 @@ pub(super) fn runner_boundary(project_dir: &Path) -> Result<PathBuf, LpmError> {
         .map_err(|error| LpmError::Workspace(error.to_string()))
 }
 
-fn detect_test_runner_from_package(
+fn detect_test_runner_for_project(
+    project_dir: &Path,
+    boundary: &Path,
     package: &lpm_workspace::PackageJson,
+) -> Result<DetectedRunner, LpmError> {
+    detect_test_runner_for_project_with_root_hint(project_dir, boundary, package, None)
+}
+
+fn detect_test_runner_for_project_with_root_hint(
+    project_dir: &Path,
+    boundary: &Path,
+    package: &lpm_workspace::PackageJson,
+    root_bun_hint: Option<bool>,
 ) -> Result<DetectedRunner, LpmError> {
     for (name, base_args) in [
         ("vitest", vec!["run".to_string()]),
@@ -854,10 +869,308 @@ fn detect_test_runner_from_package(
             invocation: RunnerInvocation::PackageScript("test".into()),
         });
     }
+    // Check explicit `bun:test` / `node:test` imports before ambient runtime hints so
+    // a `node:test` suite in a dual-runtime repo is never hijacked into `bun test`.
+    match scan_builtin_test_imports(project_dir) {
+        Some(BuiltinTestImport::Bun) => {
+            return Ok(DetectedRunner {
+                label: "bun",
+                invocation: RunnerInvocation::RuntimeBin {
+                    name: "bun",
+                    base_args: vec!["test".to_string()],
+                },
+            });
+        }
+        Some(BuiltinTestImport::Node) => {
+            return Ok(DetectedRunner {
+                label: "node",
+                invocation: RunnerInvocation::RuntimeBin {
+                    name: "node",
+                    base_args: vec!["--test".to_string()],
+                },
+            });
+        }
+        None => {}
+    }
+    if project_declares_bun_runtime(project_dir, boundary, package, root_bun_hint) {
+        return Ok(DetectedRunner {
+            label: "bun",
+            invocation: RunnerInvocation::RuntimeBin {
+                name: "bun",
+                base_args: vec!["test".to_string()],
+            },
+        });
+    }
     Err(LpmError::NotFound(
-        "no test runner found. Install vitest/jest/mocha or add a 'test' script to package.json"
+        "no test runner found. Install vitest/jest/mocha, configure Bun/node:test, or add a 'test' script to package.json"
             .into(),
     ))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuiltinTestImport {
+    Bun,
+    Node,
+}
+
+fn dir_declares_bun_runtime(dir: &Path) -> bool {
+    if dir.join("bunfig.toml").is_file() {
+        return true;
+    }
+    if dir.join("lpm.json").is_file()
+        && let Ok(Some(cfg)) = lpm_runner::lpm_json::read_lpm_json(dir)
+        && cfg.runtime.contains_key("bun")
+        && !cfg.runtime.contains_key("node")
+    {
+        return true;
+    }
+    false
+}
+
+fn project_declares_bun_runtime(
+    project_dir: &Path,
+    boundary: &Path,
+    package: &lpm_workspace::PackageJson,
+    root_bun_hint: Option<bool>,
+) -> bool {
+    if package.dependencies.contains_key("@types/bun")
+        || package.dev_dependencies.contains_key("@types/bun")
+        || package.dependencies.contains_key("bun-types")
+        || package.dev_dependencies.contains_key("bun-types")
+    {
+        return true;
+    }
+    if let Some(dev_engines) = package.dev_engines.as_deref()
+        && dev_engines.runtime.iter().any(|entry| {
+            entry.name.eq_ignore_ascii_case("bun")
+                && !matches!(entry.on_fail, lpm_workspace::DevEngineOnFail::Ignore)
+        })
+    {
+        return true;
+    }
+    if dir_declares_bun_runtime(project_dir) {
+        return true;
+    }
+    if boundary != project_dir {
+        return root_bun_hint.unwrap_or_else(|| dir_declares_bun_runtime(boundary));
+    }
+    false
+}
+
+/// Match Node's default `node --test` discovery patterns so we never select bare
+/// `node --test` for files (like `*.spec.*` or `tests/*.mjs`) that Node skips with exit 0.
+fn matches_node_default_test_pattern(name: &str, inside_node_test_dir: bool) -> bool {
+    const NODE_EXTS: &[&str] = &[".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"];
+    let Some(stem) = NODE_EXTS.iter().find_map(|ext| name.strip_suffix(ext)) else {
+        return false;
+    };
+    inside_node_test_dir
+        || stem == "test"
+        || stem.ends_with(".test")
+        || stem.ends_with("-test")
+        || stem.ends_with("_test")
+        || stem.starts_with("test-")
+}
+
+/// Match Bun's default `bun test` discovery patterns.
+fn matches_bun_default_test_pattern(name: &str) -> bool {
+    const BUN_EXTS: &[&str] = &[".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"];
+    let Some(stem) = BUN_EXTS.iter().find_map(|ext| name.strip_suffix(ext)) else {
+        return false;
+    };
+    stem.ends_with(".test")
+        || stem.ends_with("_test")
+        || stem.ends_with(".spec")
+        || stem.ends_with("_spec")
+}
+
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
+            let quote = bytes[i];
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                out.push(b as char);
+                i += 1;
+                if b == b'\\' && i < bytes.len() {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else if b == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn snippet_imports_specifier(code: &str, specifier: &str) -> bool {
+    for quote in ['\'', '"'] {
+        let quoted = format!("{quote}{specifier}{quote}");
+        for (idx, _) in code.match_indices(&quoted) {
+            let prefix = code[..idx].trim_end();
+            if prefix.ends_with("from")
+                && prefix.strip_suffix("from").is_some_and(|before| {
+                    before.is_empty()
+                        || before.ends_with(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                })
+            {
+                return true;
+            }
+            if let Some(before_paren) = prefix.strip_suffix('(') {
+                let ident = before_paren.trim_end();
+                if ident.ends_with("require")
+                    && ident.strip_suffix("require").is_some_and(|before| {
+                        before.is_empty()
+                            || before
+                                .ends_with(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                    })
+                {
+                    return true;
+                }
+                if ident.ends_with("import")
+                    && ident.strip_suffix("import").is_some_and(|before| {
+                        before.is_empty()
+                            || before
+                                .ends_with(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_builtin_import_in_snippet(
+    snippet: &str,
+    eligible_for_bun: bool,
+    eligible_for_node: bool,
+) -> Option<BuiltinTestImport> {
+    let code = strip_js_comments(snippet);
+    if eligible_for_bun && snippet_imports_specifier(&code, "bun:test") {
+        return Some(BuiltinTestImport::Bun);
+    }
+    if eligible_for_node && snippet_imports_specifier(&code, "node:test") {
+        return Some(BuiltinTestImport::Node);
+    }
+    None
+}
+
+fn scan_builtin_test_imports(project_dir: &Path) -> Option<BuiltinTestImport> {
+    use std::io::Read;
+
+    const MAX_FILES: usize = 32;
+    const MAX_DEPTH: usize = 3;
+    const MAX_DIRS: usize = 64;
+    const READ_CAP: usize = 16 * 1024;
+
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(project_dir.to_path_buf(), 0, false)];
+    let mut dirs_visited = 0usize;
+    let mut files_read = 0usize;
+    let mut saw_node_test = false;
+    let mut buf = vec![0_u8; READ_CAP];
+
+    while let Some((dir, depth, inside_node_test_dir)) = stack.pop() {
+        if dirs_visited >= MAX_DIRS {
+            break;
+        }
+        dirs_visited += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut priority_files: Vec<(String, PathBuf, bool, bool)> = Vec::new();
+        let mut dir_only_files: Vec<(String, PathBuf, bool, bool)> = Vec::new();
+
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth >= MAX_DEPTH
+                    || name.starts_with('.')
+                    || matches!(
+                        name,
+                        "node_modules" | "dist" | "build" | "target" | "coverage" | "vendor"
+                    )
+                {
+                    continue;
+                }
+                let next_node_test_dir = inside_node_test_dir || name == "test";
+                let is_known_root = matches!(name, "test" | "tests" | "__tests__" | "src");
+                if depth == 0 && !is_known_root {
+                    continue;
+                }
+                subdirs.push((name.to_owned(), entry.path(), next_node_test_dir));
+            } else if ft.is_file() {
+                let bun_ok = matches_bun_default_test_pattern(name);
+                let node_by_name = matches_node_default_test_pattern(name, false);
+                let node_ok =
+                    node_by_name || matches_node_default_test_pattern(name, inside_node_test_dir);
+                if bun_ok || node_by_name {
+                    priority_files.push((name.to_owned(), entry.path(), bun_ok, node_ok));
+                } else if node_ok {
+                    dir_only_files.push((name.to_owned(), entry.path(), bun_ok, node_ok));
+                }
+            }
+        }
+
+        priority_files.sort_by(|a, b| a.0.cmp(&b.0));
+        dir_only_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, path, bun_ok, node_ok) in priority_files.into_iter().chain(dir_only_files) {
+            if let Ok(mut file) = std::fs::File::open(&path)
+                && let Ok(n) = file.read(&mut buf)
+            {
+                files_read += 1;
+                let snippet = String::from_utf8_lossy(&buf[..n]);
+                match detect_builtin_import_in_snippet(&snippet, bun_ok, node_ok) {
+                    Some(BuiltinTestImport::Bun) => return Some(BuiltinTestImport::Bun),
+                    Some(BuiltinTestImport::Node) => saw_node_test = true,
+                    None => {}
+                }
+                if files_read >= MAX_FILES {
+                    return saw_node_test.then_some(BuiltinTestImport::Node);
+                }
+            }
+        }
+
+        subdirs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path, next_node_test_dir) in subdirs {
+            stack.push((path, depth + 1, next_node_test_dir));
+        }
+    }
+    saw_node_test.then_some(BuiltinTestImport::Node)
 }
 
 fn detect_bench_runner_from_package(
@@ -1022,6 +1335,17 @@ fn execute_runner(
             signals,
             stage,
         ),
+        RunnerInvocation::RuntimeBin { name, base_args } => execute_runtime_runner(
+            project_dir,
+            boundary,
+            name,
+            base_args,
+            forwarded_args,
+            stdio,
+            runtime_hint,
+            signals,
+            stage,
+        ),
         RunnerInvocation::PackageScript(script) => execute_package_script(
             project_dir,
             boundary,
@@ -1032,6 +1356,54 @@ fn execute_runner(
             signals,
         ),
     })
+}
+
+#[expect(clippy::too_many_arguments)]
+fn execute_runtime_runner(
+    project_dir: &Path,
+    boundary: &Path,
+    name: &str,
+    base_args: &[String],
+    forwarded_args: &[String],
+    stdio: StdioMode,
+    runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
+    signals: &lpm_runner::execution::ExecutionSignals,
+    stage: lpm_env::EnvStage,
+) -> Result<ToolOutcome, LpmError> {
+    let mut args = base_args.to_vec();
+    args.extend_from_slice(forwarded_args);
+
+    let mut command = lpm_runner::script::build_runtime_bin_command_bounded_for_script(
+        project_dir,
+        boundary,
+        name,
+        &args,
+        None,
+        false,
+        runtime_hint,
+        stage,
+        Some(if stage == lpm_env::EnvStage::Test {
+            "test"
+        } else {
+            "bench"
+        }),
+    )?;
+    let mut outcome = ToolOutcome::default();
+    match stdio {
+        StdioMode::Inherit => {
+            let status = signals.run(&mut command)?;
+            outcome.exit_code = Some(lpm_runner::shell::exit_code(&status));
+        }
+        StdioMode::Capture => {
+            let captured = signals.capture(&mut command)?;
+            outcome.exit_code = Some(lpm_runner::shell::exit_code(&captured.status));
+            outcome.captured = Captured {
+                stdout: captured.stdout,
+                stderr: captured.stderr,
+            };
+        }
+    }
+    Ok(outcome)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1253,17 +1625,29 @@ fn vitest_implies_watch(args: &[String]) -> bool {
             })
 }
 
+fn node_test_implies_watch(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            let key = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            // Node's `--watch` is a valueless flag (even `--watch=false` enters watch mode in Node 24).
+            matches!(key, "--watch" | "--watch-path")
+        })
+}
+
 fn runner_implies_watch(runner: &DetectedRunner, args: &[String]) -> bool {
     match &runner.invocation {
         RunnerInvocation::LocalBin { name: "vitest", .. } => vitest_implies_watch(args),
         RunnerInvocation::LocalBin { name: "jest", .. } => {
             enabled_watch_option(args, &["--watch", "--watchAll"])
         }
+        RunnerInvocation::RuntimeBin { name: "node", .. } => node_test_implies_watch(args),
+        RunnerInvocation::RuntimeBin { .. } => enabled_watch_option(args, &["--watch"]),
         _ => args_imply_watch(args),
     }
 }
 
-/// Auto-detect the test runner from package.json devDependencies.
+/// Auto-detect the test runner from package.json and project configuration.
 #[cfg(test)]
 fn detect_test_runner(project_dir: &Path) -> Result<DetectedRunner, LpmError> {
     let pkg_json_path = project_dir.join("package.json");
@@ -1274,7 +1658,7 @@ fn detect_test_runner(project_dir: &Path) -> Result<DetectedRunner, LpmError> {
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::Workspace(format!("{e}")))?;
 
-    detect_test_runner_from_package(&pkg)
+    detect_test_runner_for_project(project_dir, project_dir, &pkg)
 }
 
 // --- Workspace orchestration ---
@@ -1516,14 +1900,32 @@ async fn member_tool_workspace(
         let mut cached_root_selectors = None;
         let mut node_versions = crate::engine_check::path_node_versions();
         let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
+        let root_bun_hint =
+            (runner_tool == RunnerTool::Test).then(|| dir_declares_bun_runtime(&workspace.root));
         let mut tasks = Vec::with_capacity(workspace.members.len());
         for (index, member) in workspace.members.iter().enumerate() {
+            if !target_set.contains(&index) {
+                tasks.push((
+                    runner_tool.env_stage(),
+                    Arc::clone(&boundary),
+                    Err(PreparationFailure::from(LpmError::Internal(
+                        "unselected workspace member".into(),
+                    ))),
+                    Ok(lpm_runner::bin_path::ManagedRuntimeHint::Absent),
+                ));
+                continue;
+            }
             let runner = match runner_tool {
-                RunnerTool::Test => detect_test_runner_from_package(&member.package),
+                RunnerTool::Test => detect_test_runner_for_project_with_root_hint(
+                    &member.path,
+                    &workspace.root,
+                    &member.package,
+                    root_bun_hint,
+                ),
                 RunnerTool::Bench => detect_bench_runner_from_package(&member.package),
             }
             .map_err(PreparationFailure::from);
-            let runtime_hint = if target_set.contains(&index) && runner.is_ok() {
+            let runtime_hint = if runner.is_ok() {
                 prepare_runner_runtime(
                     &member.path,
                     &workspace.root,
@@ -2019,10 +2421,14 @@ pub async fn dispatch_test_or_bench(
         let watching = (target_set.is_empty()
             && enabled_watch_option(args, &["--watch", "--watchAll"]))
             || target_set.iter().any(|index| {
-                let package = &workspace.members[*index].package;
+                let member = &workspace.members[*index];
                 let runner = match tool {
-                    RunnerTool::Test => detect_test_runner_from_package(package),
-                    RunnerTool::Bench => detect_bench_runner_from_package(package),
+                    RunnerTool::Test => detect_test_runner_for_project(
+                        &member.path,
+                        &workspace.root,
+                        &member.package,
+                    ),
+                    RunnerTool::Bench => detect_bench_runner_from_package(&member.package),
                 };
                 runner.map_or_else(
                     |_| args_imply_watch(args),
@@ -2924,5 +3330,130 @@ mod tests {
             build_oxfmt_workspace_invocation(root, &member, &explicit_threads, false, Some(4));
         assert!(!args_user_threads.contains(&"--threads=4".to_string()));
         assert!(args_user_threads.contains(&"--threads=1".to_string()));
+    }
+
+    #[test]
+    fn detect_test_runner_never_hijacks_explicit_frameworks_or_scripts_with_bun_or_node() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bunfig.toml"), "[test]\n").unwrap();
+        std::fs::write(
+            dir.path().join("lpm.json"),
+            r#"{"runtime":{"bun":"1.5.0"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("test")).unwrap();
+        std::fs::write(
+            dir.path().join("test/a.test.ts"),
+            "import { test } from 'node:test';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"p","devDependencies":{"jest":"^29.0.0","@types/bun":"latest"},"scripts":{"test":"custom"}}"#,
+        )
+        .unwrap();
+        let runner = detect_test_runner(dir.path()).unwrap();
+        assert_eq!(runner.label, "jest");
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"p","devDependencies":{"@types/bun":"latest"},"scripts":{"test":"bun test"}}"#,
+        )
+        .unwrap();
+        let runner = detect_test_runner(dir.path()).unwrap();
+        assert_eq!(runner.label, "scripts.test");
+    }
+
+    #[test]
+    fn detect_test_runner_detects_bun_from_explicit_signals_and_node_test_from_imports() {
+        let bun_dir = tempfile::tempdir().unwrap();
+        std::fs::write(bun_dir.path().join("package.json"), r#"{"name":"b"}"#).unwrap();
+        std::fs::write(bun_dir.path().join("bunfig.toml"), "[test]\n").unwrap();
+        let bun_runner = detect_test_runner(bun_dir.path()).unwrap();
+        assert_eq!(
+            bun_runner.invocation,
+            RunnerInvocation::RuntimeBin {
+                name: "bun",
+                base_args: vec!["test".to_string()],
+            }
+        );
+
+        let node_dir = tempfile::tempdir().unwrap();
+        std::fs::write(node_dir.path().join("package.json"), r#"{"name":"n"}"#).unwrap();
+        std::fs::create_dir_all(node_dir.path().join("test")).unwrap();
+        std::fs::write(
+            node_dir.path().join("test/math.test.mjs"),
+            "import test from 'node:test';\n",
+        )
+        .unwrap();
+        let node_runner = detect_test_runner(node_dir.path()).unwrap();
+        assert_eq!(
+            node_runner.invocation,
+            RunnerInvocation::RuntimeBin {
+                name: "node",
+                base_args: vec!["--test".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn node_test_detection_matches_only_node_default_globs_and_ignores_comments() {
+        let skipped_spec = tempfile::tempdir().unwrap();
+        std::fs::write(skipped_spec.path().join("package.json"), r#"{"name":"s"}"#).unwrap();
+        std::fs::create_dir_all(skipped_spec.path().join("src")).unwrap();
+        std::fs::write(
+            skipped_spec.path().join("src/math.spec.mjs"),
+            "import test from 'node:test';\n",
+        )
+        .unwrap();
+        assert!(detect_test_runner(skipped_spec.path()).is_err());
+
+        let skipped_tests_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            skipped_tests_dir.path().join("package.json"),
+            r#"{"name":"t"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(skipped_tests_dir.path().join("tests")).unwrap();
+        std::fs::write(
+            skipped_tests_dir.path().join("tests/math.mjs"),
+            "import test from 'node:test';\n",
+        )
+        .unwrap();
+        assert!(detect_test_runner(skipped_tests_dir.path()).is_err());
+
+        let hyphen_test = tempfile::tempdir().unwrap();
+        std::fs::write(hyphen_test.path().join("package.json"), r#"{"name":"h"}"#).unwrap();
+        std::fs::write(
+            hyphen_test.path().join("math-test.mjs"),
+            "// import { test } from 'bun:test';\n/* require(\"bun:test\") */\nimport test from \"node:test\";\n",
+        )
+        .unwrap();
+        std::fs::write(hyphen_test.path().join("bunfig.toml"), "[install]\n").unwrap();
+        let runner = detect_test_runner(hyphen_test.path()).unwrap();
+        assert_eq!(runner.label, "node");
+    }
+
+    #[test]
+    fn node_test_watch_detection_treats_watch_false_and_watch_path_as_watch() {
+        let node_runner = DetectedRunner {
+            label: "node",
+            invocation: RunnerInvocation::RuntimeBin {
+                name: "node",
+                base_args: vec!["--test".to_string()],
+            },
+        };
+        assert!(runner_implies_watch(
+            &node_runner,
+            &["--watch=false".into()]
+        ));
+        assert!(runner_implies_watch(
+            &node_runner,
+            &["--watch-path=src".into()]
+        ));
+        assert!(!runner_implies_watch(
+            &node_runner,
+            &["--".into(), "--watch".into()]
+        ));
     }
 }
