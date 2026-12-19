@@ -1376,6 +1376,7 @@ struct FileStamp {
 struct RootManifestStamp {
     package_json: Option<FileStamp>,
     pnpm_workspace_yaml: Option<FileStamp>,
+    yarnrc_yml: Option<FileStamp>,
 }
 
 fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
@@ -1398,6 +1399,7 @@ fn capture_root_manifest_stamp(root: &Path) -> RootManifestStamp {
     RootManifestStamp {
         package_json: stat_file_stamp(&root.join("package.json")),
         pnpm_workspace_yaml: stat_file_stamp(&root.join("pnpm-workspace.yaml")),
+        yarnrc_yml: stat_file_stamp(&root.join(".yarnrc.yml")),
     }
 }
 

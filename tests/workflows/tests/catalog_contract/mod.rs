@@ -264,3 +264,47 @@ async fn workspace_ambient_peer_does_not_resolve_a_skipped_optional_catalog() {
         assert!(output.status.success(), "{}", output_text(&output));
     }
 }
+
+#[tokio::test]
+async fn yarnrc_catalogs_install_and_invalidate_freshness_on_edit() {
+    let mock = MockRegistry::start().await;
+    mount_is_positive_versions(&mock).await;
+
+    let project = TempProject::empty(
+        r#"{"name":"yarn4-root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        ".yarnrc.yml",
+        "nodeLinker: node-modules\ncatalog:\n  is-positive: '1.0.0'\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"is-positive":"catalog:"}}"#,
+    );
+
+    let first = run_install(&project, &mock, &[]);
+    assert!(first.status.success(), "{}", output_text(&first));
+    let first_lock = lpm_lockfile::Lockfile::read_for_project(&project.path().join("packages/app"))
+        .unwrap()
+        .lockfile;
+    assert_eq!(
+        first_lock.catalogs["default"]["is-positive"].version,
+        "1.0.0"
+    );
+
+    // Editing `.yarnrc.yml` must invalidate workspace sync-noop / install-hash freshness
+    // and re-resolve `is-positive` to 2.0.0.
+    project.write_file(
+        ".yarnrc.yml",
+        "nodeLinker: node-modules\ncatalog:\n  is-positive: '2.0.0'\n",
+    );
+    let second = run_install(&project, &mock, &[]);
+    assert!(second.status.success(), "{}", output_text(&second));
+    let second_lock = lpm_lockfile::Lockfile::read_for_project(&project.path().join("packages/app"))
+        .unwrap()
+        .lockfile;
+    assert_eq!(
+        second_lock.catalogs["default"]["is-positive"].version,
+        "2.0.0"
+    );
+}

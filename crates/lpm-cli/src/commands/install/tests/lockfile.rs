@@ -727,7 +727,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         ..Default::default()
     };
     let workspace = lpm_workspace::Workspace {
-        root: root.clone(),
+        root,
         root_package: root_pkg.clone(),
         members: vec![
             lpm_workspace::WorkspaceMember {

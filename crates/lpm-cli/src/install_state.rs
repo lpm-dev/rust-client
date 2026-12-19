@@ -932,6 +932,9 @@ fn collect_workspace_freshness_snapshot(
     if let Some(path) = nearest_pnpm_workspace_yaml(project_dir) {
         push_freshness_file(path, &mut freshness_files, &mut normalized_entries);
     }
+    if let Some(path) = nearest_yarnrc_yml(project_dir) {
+        push_freshness_file(path, &mut freshness_files, &mut normalized_entries);
+    }
 
     let Ok(Some(workspace)) = crate::workspace_discovery_cache::discover_workspace(project_dir)
     else {
@@ -941,6 +944,11 @@ fn collect_workspace_freshness_snapshot(
     };
     push_freshness_file(
         workspace.root.join("pnpm-workspace.yaml"),
+        &mut freshness_files,
+        &mut normalized_entries,
+    );
+    push_freshness_file(
+        workspace.root.join(".yarnrc.yml"),
         &mut freshness_files,
         &mut normalized_entries,
     );
@@ -999,6 +1007,22 @@ fn nearest_pnpm_workspace_yaml(project_dir: &std::path::Path) -> Option<std::pat
 
 pub fn has_pnpm_workspace_yaml(project_dir: &std::path::Path) -> bool {
     nearest_pnpm_workspace_yaml(project_dir).is_some()
+}
+
+fn nearest_yarnrc_yml(project_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut current = Some(project_dir);
+    while let Some(dir) = current {
+        let candidate = dir.join(".yarnrc.yml");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+pub fn has_yarnrc_yml(project_dir: &std::path::Path) -> bool {
+    nearest_yarnrc_yml(project_dir).is_some()
 }
 
 /// Whether the nearest `pnpm-workspace.yaml` declares workspace
@@ -2565,7 +2589,10 @@ fn try_mtime_fast_path_with_options(
         return None;
     }
 
-    if package_json_needs_slow_freshness(pkg_content) || has_pnpm_workspace_yaml(project_dir) {
+    if package_json_needs_slow_freshness(pkg_content)
+        || has_pnpm_workspace_yaml(project_dir)
+        || has_yarnrc_yml(project_dir)
+    {
         return None;
     }
 
@@ -2797,6 +2824,7 @@ pub(crate) fn package_json_needs_slow_freshness(pkg_content: &str) -> bool {
         || pkg_content.contains("\"link:")
         || pkg_content.contains("\"workspace:.")
         || pkg_content.contains("\"workspaces\"")
+        || pkg_content.contains("\"catalog:")
         || pkg_content.contains("\"injected\"")
 }
 
@@ -3263,6 +3291,7 @@ fn write_install_hash_with_metadata(
     )
     .is_ok_and(|s| package_json_needs_slow_freshness(&s))
         || has_pnpm_workspace_yaml(project_dir)
+        || has_yarnrc_yml(project_dir)
         || !crate::commands::install::member_copy_folders(project_dir).is_empty();
     if needs_slow_path {
         write_state_file_owner_only(&sentinel, b"")?;

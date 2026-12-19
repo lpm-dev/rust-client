@@ -1048,7 +1048,7 @@ pub enum LpmError {
     #[error("workspace error: {0}")]
     #[diagnostic(
         code(lpm::workspace),
-        help("Check your workspace configuration in package.json or pnpm-workspace.yaml")
+        help("Check your workspace configuration in package.json, pnpm-workspace.yaml, or .yarnrc.yml")
     )]
     Workspace(String),
 

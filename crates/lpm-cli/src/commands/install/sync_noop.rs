@@ -695,7 +695,7 @@ fn requires_install_access(lockfile: &lpm_lockfile::Lockfile) -> bool {
 }
 
 const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
-const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 5;
+const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 6;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct FileStamp {
@@ -837,6 +837,8 @@ struct WorkspaceSyncNoopState {
     dependency_engine_key: String,
     lockfile_stamp: FileStamp,
     pnpm_workspace_yaml: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    yarnrc_yml: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_lpm_toml: Option<FileStamp>,
     glob_parent_dirs: Vec<DirStamp>,
@@ -1014,6 +1016,14 @@ pub(crate) fn check_workspace_fresh_fast(
         return WorkspaceFastFreshness::Stale;
     };
     if current_pnpm_yaml != state.pnpm_workspace_yaml {
+        return WorkspaceFastFreshness::Stale;
+    }
+    let Some(current_yarnrc_yml) =
+        FileStamp::from_optional_path(&workspace_root.join(".yarnrc.yml"))
+    else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    if current_yarnrc_yml != state.yarnrc_yml {
         return WorkspaceFastFreshness::Stale;
     }
     let Some(current_root_lpm_toml) =
@@ -1583,6 +1593,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
 
         let pnpm_workspace_yaml = FileStamp::from_optional_path(&root.join("pnpm-workspace.yaml"))
             .ok_or_else(|| "pnpm-workspace.yaml stamp error".to_string())?;
+        let yarnrc_yml = FileStamp::from_optional_path(&root.join(".yarnrc.yml"))
+            .ok_or_else(|| ".yarnrc.yml stamp error".to_string())?;
         let root_lpm_toml = FileStamp::from_optional_path(&root.join("lpm.toml"))
             .ok_or_else(|| "lpm.toml stamp error".to_string())?;
 
@@ -1609,6 +1621,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             dependency_engine_key,
             lockfile_stamp,
             pnpm_workspace_yaml,
+            yarnrc_yml,
             root_lpm_toml,
             glob_parent_dirs,
             targets,
@@ -1683,6 +1696,14 @@ pub(crate) fn try_workspace_up_to_date(
         return Ok(None);
     };
     if current_pnpm_yaml != state.pnpm_workspace_yaml {
+        return Ok(None);
+    }
+    let Some(current_yarnrc_yml) =
+        FileStamp::from_optional_path(&workspace_root.join(".yarnrc.yml"))
+    else {
+        return Ok(None);
+    };
+    if current_yarnrc_yml != state.yarnrc_yml {
         return Ok(None);
     }
     let Some(current_root_lpm_toml) =

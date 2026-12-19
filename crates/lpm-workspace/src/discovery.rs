@@ -127,6 +127,11 @@ pub fn discover_workspace(start_dir: &Path) -> Result<Option<Workspace>, Workspa
                             &current.join("pnpm-workspace.yaml"),
                         )?;
                     }
+                    if let Some(yarnrc_catalogs) =
+                        read_yarnrc_catalogs(&current.join(".yarnrc.yml"))?
+                    {
+                        merge_yarnrc_catalogs(&mut root_package, &yarnrc_catalogs);
+                    }
                     let members = discover_members(&current, &globs)?;
                     warn_on_member_catalogs(&members);
                     let workspace = Workspace {
@@ -456,6 +461,13 @@ pub fn capture_publish_workspace_generation_from_open_root(
             false,
         )?);
     }
+    if root_dir.symlink_metadata(".yarnrc.yml").is_ok() {
+        entries.push(capture_workspace_generation_entry(
+            root_dir,
+            PathBuf::from(".yarnrc.yml"),
+            false,
+        )?);
+    }
     for relative_path in member_scan.member_paths {
         entries.push(capture_workspace_generation_entry(
             root_dir,
@@ -636,6 +648,11 @@ fn locate_workspace(
                             config,
                             &current.join("pnpm-workspace.yaml"),
                         )?;
+                    }
+                    if let Some(yarnrc_catalogs) =
+                        read_yarnrc_catalogs(&current.join(".yarnrc.yml"))?
+                    {
+                        merge_yarnrc_catalogs(&mut root_package, &yarnrc_catalogs);
                     }
                     return Ok(Some((location, root_package)));
                 }
@@ -1265,6 +1282,9 @@ fn read_workspace_root(
     if let Some(config) = pnpm_workspace.as_ref() {
         merge_pnpm_workspace_config(&mut root_package, config, &root.join("pnpm-workspace.yaml"))?;
     }
+    if let Some(yarnrc_catalogs) = read_yarnrc_catalogs(&root.join(".yarnrc.yml"))? {
+        merge_yarnrc_catalogs(&mut root_package, &yarnrc_catalogs);
+    }
     Ok((root_package, pnpm_workspace))
 }
 
@@ -1297,6 +1317,13 @@ fn read_workspace_root_from_open_dir(
             config,
             &root_path.join("pnpm-workspace.yaml"),
         )?;
+    }
+    if let Some(yarnrc_catalogs) = read_yarnrc_catalogs_from_open_dir(
+        root_dir,
+        Path::new(".yarnrc.yml"),
+        &root_path.join(".yarnrc.yml"),
+    )? {
+        merge_yarnrc_catalogs(&mut root_package, &yarnrc_catalogs);
     }
     Ok((root_package, pnpm_workspace))
 }
@@ -1852,6 +1879,135 @@ pub fn pnpm_workspace_defines_catalogs(root: &Path) -> Result<bool, WorkspaceErr
         return Ok(false);
     };
     Ok(config.catalogs.values().any(|entries| !entries.is_empty()))
+}
+
+/// Returns `true` when `<root>/.yarnrc.yml` exists and defines one or more
+/// `catalog` / `catalogs` entries.
+pub fn yarnrc_defines_catalogs(root: &Path) -> Result<bool, WorkspaceError> {
+    let Some(catalogs) = read_yarnrc_catalogs(&root.join(".yarnrc.yml"))? else {
+        return Ok(false);
+    };
+    Ok(catalogs.values().any(|entries| !entries.is_empty()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct YarnRcCatalogManifest {
+    #[serde(default)]
+    catalog: Option<HashMap<String, String>>,
+    #[serde(default)]
+    catalogs: Option<HashMap<String, Option<HashMap<String, String>>>>,
+}
+
+fn normalize_yarn_catalog_specifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(body) = trimmed.strip_prefix("npm:") {
+        let body = body.trim();
+        let looks_like_protocol_range = body == "latest"
+            || body.eq_ignore_ascii_case("x")
+            || body
+                .as_bytes()
+                .first()
+                .is_some_and(|b| matches!(b, b'^' | b'~' | b'>' | b'<' | b'=' | b'*' | b'0'..=b'9'))
+            || (matches!(body.as_bytes().first(), Some(b'v' | b'V'))
+                && body.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+        if looks_like_protocol_range {
+            return body.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+type CatalogMap = HashMap<String, HashMap<String, String>>;
+
+impl YarnRcCatalogManifest {
+    fn into_catalogs(self) -> CatalogMap {
+        let mut catalogs: CatalogMap = HashMap::new();
+        if let Some(default_entries) = self.catalog
+            && !default_entries.is_empty()
+        {
+            let target = catalogs.entry("default".to_string()).or_default();
+            for (pkg, spec) in default_entries {
+                target.insert(pkg, normalize_yarn_catalog_specifier(&spec));
+            }
+        }
+        if let Some(named_catalogs) = self.catalogs {
+            for (name, maybe_entries) in named_catalogs {
+                let Some(entries) = maybe_entries else {
+                    continue;
+                };
+                if entries.is_empty() {
+                    continue;
+                }
+                let target = catalogs.entry(name).or_default();
+                for (pkg, spec) in entries {
+                    // Yarn 4 precedence: `catalogs.default` wins over top-level `catalog`.
+                    target.insert(pkg, normalize_yarn_catalog_specifier(&spec));
+                }
+            }
+        }
+        catalogs
+    }
+}
+
+fn parse_yarnrc_catalogs(
+    content: &str,
+    display_path: &Path,
+) -> Result<Option<CatalogMap>, WorkspaceError> {
+    if content.trim().is_empty() {
+        return Ok(None);
+    }
+    let manifest: Option<YarnRcCatalogManifest> = serde_yaml::from_str(content).map_err(|e| {
+        WorkspaceError::Parse(format!(
+            "failed to parse Yarn config {}: {e}",
+            display_path.display()
+        ))
+    })?;
+    let catalogs = manifest.unwrap_or_default().into_catalogs();
+    Ok((!catalogs.is_empty()).then_some(catalogs))
+}
+
+fn read_yarnrc_catalogs(path: &Path) -> Result<Option<CatalogMap>, WorkspaceError> {
+    let content = match lpm_common::read_text_file_capped_nofollow(
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(content) => content,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(WorkspaceError::Io(error.to_string())),
+    };
+    parse_yarnrc_catalogs(&content, path)
+}
+
+fn read_yarnrc_catalogs_from_open_dir(
+    directory: &cap_std::fs::Dir,
+    relative: &Path,
+    display_path: &Path,
+) -> Result<Option<CatalogMap>, WorkspaceError> {
+    let Some(content) = read_text_from_open_dir(
+        directory,
+        relative,
+        display_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        true,
+    )?
+    else {
+        return Ok(None);
+    };
+    parse_yarnrc_catalogs(&content, display_path)
+}
+
+fn merge_yarnrc_catalogs(root_package: &mut PackageJson, yarnrc_catalogs: &CatalogMap) {
+    for (catalog_name, catalog) in yarnrc_catalogs {
+        let target = root_package
+            .catalogs
+            .entry(catalog_name.clone())
+            .or_insert_with(|| HashMap::with_capacity(catalog.len()));
+        for (package, range) in catalog {
+            if !target.contains_key(package) {
+                target.insert(package.clone(), range.clone());
+            }
+        }
+    }
 }
 
 /// Read pnpm-workspace.yaml and extract package globs plus root catalogs.
@@ -4859,5 +5015,120 @@ overrides:
             .expect("stray member YAML must not fail workspace discovery")
             .expect("must discover parent workspace");
         assert_eq!(found.0, ws.path());
+    }
+
+    #[test]
+    fn discover_workspace_merges_yarnrc_catalogs_with_npm_protocol_normalization_and_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages/app");
+        fs::create_dir_all(&member).unwrap();
+        create_package_json(
+            dir.path(),
+            r#"{
+                "name": "yarn-root",
+                "private": true,
+                "workspaces": ["packages/*"],
+                "catalog": { "from-pkg": "1.0.0" }
+            }"#,
+        );
+        create_package_json(&member, r#"{"name":"app","version":"1.0.0"}"#);
+        fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - 'packages/*'\ncatalog:\n  from-pnpm: '2.0.0'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".yarnrc.yml"),
+            r#"nodeLinker: node-modules
+yarnPath: .yarn/releases/yarn-4.9.1.cjs
+catalog:
+  from-pkg: "9.9.9"
+  from-pnpm: "9.9.9"
+  from-yarn: "npm:^3.1.0"
+  aliased-pkg: "npm:real-pkg@^1.2.0"
+  overridden-by-named-default: "1.0.0"
+catalogs:
+  default:
+    overridden-by-named-default: "4.0.0"
+  build:
+    esbuild: "0.25.0"
+  empty-group:
+"#,
+        )
+        .unwrap();
+
+        assert!(yarnrc_defines_catalogs(dir.path()).unwrap());
+
+        let ws = discover_workspace(&member)
+            .expect("discover_workspace with .yarnrc.yml must succeed")
+            .expect("workspace found");
+        let default_cat = ws
+            .root_package
+            .catalogs
+            .get("default")
+            .expect("default catalog present");
+        assert_eq!(default_cat.get("from-pkg").map(String::as_str), Some("1.0.0"));
+        assert_eq!(default_cat.get("from-pnpm").map(String::as_str), Some("2.0.0"));
+        assert_eq!(
+            default_cat.get("from-yarn").map(String::as_str),
+            Some("^3.1.0"),
+            "Yarn npm: protocol prefix on semver range must be normalized"
+        );
+        assert_eq!(
+            default_cat.get("aliased-pkg").map(String::as_str),
+            Some("npm:real-pkg@^1.2.0"),
+            "genuine npm: package alias must be preserved"
+        );
+        assert_eq!(
+            default_cat
+                .get("overridden-by-named-default")
+                .map(String::as_str),
+            Some("4.0.0"),
+            "catalogs.default must win over top-level catalog in .yarnrc.yml"
+        );
+        assert_eq!(
+            ws.root_package
+                .catalogs
+                .get("build")
+                .and_then(|c| c.get("esbuild"))
+                .map(String::as_str),
+            Some("0.25.0")
+        );
+
+        // Open-dir root discovery must also merge .yarnrc.yml catalogs identically.
+        let root_dir =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        let open_ws = discover_workspace_from_open_root(dir.path(), &root_dir, &member)
+            .expect("discover_workspace_from_open_root with .yarnrc.yml")
+            .expect("open workspace found");
+        assert_eq!(
+            open_ws
+                .root_package
+                .catalogs
+                .get("build")
+                .and_then(|c| c.get("esbuild"))
+                .map(String::as_str),
+            Some("0.25.0")
+        );
+
+        // Malformed .yarnrc.yml must fail closed.
+        fs::write(dir.path().join(".yarnrc.yml"), "catalog:\n  - not-a-map\n").unwrap();
+        assert!(
+            matches!(discover_workspace(&member), Err(WorkspaceError::Parse(_))),
+            "malformed .yarnrc.yml must return WorkspaceError::Parse"
+        );
+
+        // Symlink .yarnrc.yml must be rejected on Unix.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("elsewhere.yml");
+            fs::write(&target, "catalog:\n  x: '1.0.0'\n").unwrap();
+            fs::remove_file(dir.path().join(".yarnrc.yml")).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(".yarnrc.yml")).unwrap();
+            assert!(
+                matches!(discover_workspace(&member), Err(WorkspaceError::Io(_))),
+                "symlink .yarnrc.yml must be rejected"
+            );
+        }
     }
 }

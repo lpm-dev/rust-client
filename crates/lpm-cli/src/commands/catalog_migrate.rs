@@ -251,6 +251,13 @@ fn run_migrate_inner(
             "catalogs are currently defined in `pnpm-workspace.yaml`; LPM will not rewrite YAML files to avoid stripping comments. Re-run with `--to package.json` to write migrated catalog entries to the root `package.json` instead.".to_string(),
         ));
     }
+    let yarnrc_defines_catalogs = lpm_workspace::yarnrc_defines_catalogs(&workspace.root)
+        .map_err(|error| LpmError::Workspace(format!("failed to inspect .yarnrc.yml: {error}")))?;
+    if yarnrc_defines_catalogs && args.to != Some(CatalogWriteTarget::PackageJson) {
+        return Err(LpmError::Workspace(
+            "catalogs are currently defined in `.yarnrc.yml`; LPM will not rewrite YAML files to avoid stripping comments. Re-run with `--to package.json` to write migrated catalog entries to the root `package.json` instead.".to_string(),
+        ));
+    }
 
     let targets = collect_workspace_targets(&workspace)?;
     let mut workspace_member_names: BTreeSet<&str> = workspace
