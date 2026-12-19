@@ -99,6 +99,42 @@ struct DetectedRunner {
     invocation: RunnerInvocation,
 }
 
+/// Synchronous fast path for single-package `lpm lint` when Oxlint is
+/// already cached locally. Returns `Ok(None)` when async download is needed.
+pub fn try_lint_sync(
+    project_dir: &Path,
+    args: &[String],
+    json_output: bool,
+) -> Result<Option<()>, LpmError> {
+    let start = std::time::Instant::now();
+    let version = effective_tool_version(project_dir, "oxlint")?;
+    let Some(bin) = lpm_plugin::try_cached_plugin_sync("oxlint", version.as_deref())? else {
+        return Ok(None);
+    };
+
+    if !json_output {
+        let version_label = tools_ui::plugin_version_label(&bin, version.as_deref());
+        tools_ui::using_tool("Oxlint", &version_label);
+    }
+
+    let signals = lpm_runner::execution::ExecutionSignals::new()?;
+    let stdio = if json_output {
+        StdioMode::Capture
+    } else {
+        StdioMode::Inherit
+    };
+    let outcome = run_tool_binary_sync(&bin, args, project_dir, stdio, &signals);
+    if json_output {
+        finish_single_tool(project_dir, outcome, start.elapsed(), &signals)?;
+        return Ok(Some(()));
+    }
+    if outcome.success() {
+        tools_ui::done_lint(start.elapsed());
+    }
+    finish_tool_outcome("lint", outcome, json_output)?;
+    Ok(Some(()))
+}
+
 /// Run `lpm lint` — delegates to oxlint via plugin system.
 pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Result<(), LpmError> {
     let start = std::time::Instant::now();
@@ -124,6 +160,49 @@ pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Res
         tools_ui::done_lint(start.elapsed());
     }
     finish_tool_outcome("lint", outcome, json_output)
+}
+
+/// Synchronous fast path for single-package `lpm fmt` when Biome is already
+/// cached locally. Returns `Ok(None)` when async download is needed.
+pub fn try_fmt_sync(
+    project_dir: &Path,
+    args: &[String],
+    check: bool,
+    json_output: bool,
+) -> Result<Option<()>, LpmError> {
+    let watch = validate_fmt_args(args, check, json_output)?;
+    let start = std::time::Instant::now();
+    let version = effective_tool_version(project_dir, "biome")?;
+    let Some(bin) = lpm_plugin::try_cached_plugin_sync("biome", version.as_deref())? else {
+        return Ok(None);
+    };
+
+    if !json_output {
+        let version_label = tools_ui::plugin_version_label(&bin, version.as_deref());
+        tools_ui::using_tool("Biome", &version_label);
+    }
+
+    let biome_args = build_biome_args(args, check);
+    let signals = lpm_runner::execution::ExecutionSignals::new()?;
+    let stdio = if json_output {
+        StdioMode::Capture
+    } else {
+        StdioMode::Inherit
+    };
+    let outcome = run_tool_binary_sync(&bin, &biome_args, project_dir, stdio, &signals);
+    if json_output {
+        finish_single_tool(project_dir, outcome, start.elapsed(), &signals)?;
+        return Ok(Some(()));
+    }
+    if outcome.success() {
+        if check || watch {
+            tools_ui::done_fmt_check(start.elapsed());
+        } else {
+            tools_ui::done_fmt_write_elapsed(start.elapsed());
+        }
+    }
+    finish_tool_outcome("fmt", outcome, json_output)?;
+    Ok(Some(()))
 }
 
 /// Run `lpm fmt` — delegates to biome via plugin system.
@@ -258,6 +337,136 @@ fn detect_bench_runner(project_dir: &Path) -> Result<DetectedRunner, LpmError> {
         .map_err(|e| LpmError::Workspace(format!("{e}")))?;
 
     detect_bench_runner_from_package(&pkg)
+}
+
+/// Synchronous fast path for single-package `lpm test` / `lpm bench`.
+/// Returns `Ok(None)` when dependency install or runtime download requires the
+/// async path.
+pub fn try_single_test_or_bench_sync(
+    cwd: &Path,
+    tool_label: &str,
+    args: &[String],
+    no_verify_deps: bool,
+    json_output: bool,
+) -> Result<Option<()>, LpmError> {
+    let tool = RunnerTool::from_label(tool_label)?;
+    let verify_cmd = match tool {
+        RunnerTool::Test => crate::verify_deps_config::VerifyDepsCommand::Test,
+        RunnerTool::Bench => crate::verify_deps_config::VerifyDepsCommand::Bench,
+    };
+    if matches!(
+        crate::verify_deps::verify_deps_sync(verify_cmd, cwd, no_verify_deps, None)?,
+        crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
+    ) {
+        return Ok(None);
+    }
+    let project_dir = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    crate::tool_pin_validation::warn_unsupported_tool_pins_once(&project_dir);
+
+    let pkg_json_path = project_dir.join("package.json");
+    if !pkg_json_path.is_file() {
+        return Err(LpmError::ProjectFile("no package.json found".into()));
+    }
+    let package = lpm_workspace::read_package_json(&pkg_json_path)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let runner = match tool {
+        RunnerTool::Test => detect_test_runner_from_package(&package),
+        RunnerTool::Bench => detect_bench_runner_from_package(&package),
+    }?;
+    if json_output && runner_implies_watch(&runner, args) {
+        let message = format!(
+            "--watch cannot be combined with --json for lpm {}",
+            tool.label()
+        );
+        return Err(if enabled_watch_option(args, &["--watch"]) {
+            LpmError::Usage {
+                kind: UsageKind::ArgumentConflict,
+                message,
+            }
+        } else {
+            LpmError::Plugin(message)
+        });
+    }
+
+    let boundary = runner_boundary(&project_dir)?;
+    let start = std::time::Instant::now();
+    let preparation = match super::run::try_prepare_runtime_sync(&project_dir, json_output) {
+        Ok(Some(hint)) => Ok(hint),
+        Ok(None) => return Ok(None),
+        Err(error) => Err(error),
+    };
+
+    if !json_output {
+        match tool {
+            RunnerTool::Test => tools_ui::detected_test_runner(runner.label),
+            RunnerTool::Bench => tools_ui::detected_bench_runner(runner.label),
+        }
+    }
+
+    let member_name = package.name.unwrap_or_else(|| {
+        project_dir.file_name().map_or_else(
+            || "<project>".into(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    });
+    let stdio = if json_output {
+        StdioMode::Capture
+    } else {
+        StdioMode::Inherit
+    };
+    let signals = lpm_runner::execution::ExecutionSignals::new()?;
+    let outcome = match preparation {
+        Ok(runtime_hint) => execute_runner(
+            &project_dir,
+            &boundary,
+            &runner,
+            args,
+            stdio,
+            &runtime_hint,
+            &signals,
+            tool.env_stage(),
+        ),
+        Err(error) => Err(error),
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error @ (LpmError::ExitCode(_) | LpmError::ScriptPhase { .. })) => runner_error(error),
+        Err(error) if json_output => runner_error(error),
+        Err(error) => return Err(error),
+    };
+    let elapsed = start.elapsed();
+    let result = if json_output {
+        if outcome.success() {
+            Ok(())
+        } else {
+            Err(LpmError::ExitCode(outcome.exit_code.unwrap_or(1)))
+        }
+    } else {
+        outcome.as_result()
+    };
+
+    if json_output {
+        let success = outcome.success();
+        let member = member_result(member_name, outcome, elapsed);
+        emit_envelope(
+            std::slice::from_ref(&member),
+            1,
+            usize::from(success),
+            usize::from(!success),
+            elapsed,
+            &signals,
+        )?;
+    } else if outcome.success() {
+        match tool {
+            RunnerTool::Test => tools_ui::done_test(elapsed),
+            RunnerTool::Bench => tools_ui::done_bench(elapsed),
+        }
+    } else if let Some(code) = outcome.exit_code {
+        tools_ui::failed(tool.label(), code);
+    }
+
+    result?;
+    Ok(Some(()))
 }
 
 /// Run `lpm test` or `lpm bench` in one package: auto-detect its runner and
@@ -551,7 +760,11 @@ async fn prepare_runner_runtime(
     if requirements.is_empty() && active_constraints.is_empty() {
         return Ok(hint);
     }
-    let path = lpm_runner::bin_path::build_path_with_bins_bounded(project_dir, boundary, &hint)?;
+    let path = lpm_runner::bin_path::build_path_with_bins_bounded_without_node_gyp(
+        project_dir,
+        boundary,
+        &hint,
+    )?;
     let needs_node = !requirements.is_empty()
         || active_constraints
             .iter()
@@ -717,6 +930,12 @@ pub(super) fn effective_tool_version(
     project_dir: &Path,
     tool_name: &str,
 ) -> Result<Option<String>, LpmError> {
+    if !project_dir
+        .ancestors()
+        .any(|dir| dir.join("lpm.json").is_file())
+    {
+        return Ok(None);
+    }
     let local = read_tool_version(project_dir, tool_name)?;
     if local.is_some() {
         return Ok(local);
@@ -729,10 +948,37 @@ pub(super) fn effective_tool_version(
         }
     }
     let boundary = runner_boundary(project_dir)?;
-    if boundary != project_dir {
+    if boundary != project_dir && project_root.as_deref() != Some(boundary.as_path()) {
         return read_tool_version(&boundary, tool_name);
     }
     Ok(None)
+}
+
+fn build_tool_binary_command(bin: &Path, args: &[String], cwd: &Path) -> Command {
+    let mut command = Command::new(bin);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_remove(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV)
+        .env_remove(lpm_common::child_env::LPM_PM_SWITCHED_ENV);
+    if let Some(marker) = lpm_runner::script::verified_deps_marker() {
+        command.env(lpm_runner::script::LPM_DEPS_VERIFIED_ENV, marker);
+    }
+    if let Some(marker) = lpm_runner::script::pm_warned_marker() {
+        command.env(lpm_runner::script::LPM_PM_POLICY_WARNED_ENV, marker);
+    }
+    command
+}
+
+fn run_tool_binary_sync(
+    bin: &Path,
+    args: &[String],
+    cwd: &Path,
+    stdio: StdioMode,
+    signals: &lpm_runner::execution::ExecutionSignals,
+) -> ToolOutcome {
+    let command = build_tool_binary_command(bin, args, cwd);
+    process::run_sync(command, stdio, signals)
 }
 
 fn finish_tool_outcome(
@@ -756,18 +1002,7 @@ async fn run_tool_binary(
     stdio: StdioMode,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 ) -> Result<ToolOutcome, LpmError> {
-    let mut command = Command::new(bin);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env_remove(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV)
-        .env_remove(lpm_common::child_env::LPM_PM_SWITCHED_ENV);
-    if let Some(marker) = lpm_runner::script::verified_deps_marker() {
-        command.env(lpm_runner::script::LPM_DEPS_VERIFIED_ENV, marker);
-    }
-    if let Some(marker) = lpm_runner::script::pm_warned_marker() {
-        command.env(lpm_runner::script::LPM_PM_POLICY_WARNED_ENV, marker);
-    }
+    let command = build_tool_binary_command(bin, args, cwd);
     Ok(process::run(command, stdio, signals).await)
 }
 

@@ -4,32 +4,38 @@ use lpm_runner::execution::ExecutionSignals;
 use std::process::Command;
 use std::sync::Arc;
 
-pub(in crate::commands) async fn run(
+pub(in crate::commands) fn run_sync(
     mut command: Command,
+    stdio: StdioMode,
+    signals: &ExecutionSignals,
+) -> ToolOutcome {
+    apply_stdio(&mut command, stdio);
+    let result = match stdio {
+        StdioMode::Inherit => signals.run(&mut command).map(|status| ToolOutcome {
+            exit_code: Some(lpm_runner::shell::exit_code(&status)),
+            ..Default::default()
+        }),
+        StdioMode::Capture => signals.capture(&mut command).map(|output| ToolOutcome {
+            exit_code: Some(lpm_runner::shell::exit_code(&output.status)),
+            captured: Captured {
+                stdout: output.stdout,
+                stderr: output.stderr,
+            },
+            ..Default::default()
+        }),
+    };
+    result.unwrap_or_else(runner_error)
+}
+
+pub(in crate::commands) async fn run(
+    command: Command,
     stdio: StdioMode,
     signals: Arc<ExecutionSignals>,
 ) -> ToolOutcome {
     lpm_common::own_thread::run_on_own_thread(
         "lpm-tool",
         Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
-        move || {
-            apply_stdio(&mut command, stdio);
-            let result = match stdio {
-                StdioMode::Inherit => signals.run(&mut command).map(|status| ToolOutcome {
-                    exit_code: Some(lpm_runner::shell::exit_code(&status)),
-                    ..Default::default()
-                }),
-                StdioMode::Capture => signals.capture(&mut command).map(|output| ToolOutcome {
-                    exit_code: Some(lpm_runner::shell::exit_code(&output.status)),
-                    captured: Captured {
-                        stdout: output.stdout,
-                        stderr: output.stderr,
-                    },
-                    ..Default::default()
-                }),
-            };
-            result.unwrap_or_else(runner_error)
-        },
+        move || run_sync(command, stdio, &signals),
     )
     .await
     .unwrap_or_else(|error| runner_error(LpmError::Internal(format!("tool task: {error}"))))

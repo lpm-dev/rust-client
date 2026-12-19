@@ -1,6 +1,6 @@
 use super::tool_execution::{
     PreparationFailure, StdioMode, ToolOutcome, emit_envelope, finish_single_tool, member_result,
-    selected_schedule_state,
+    run_sync, selected_schedule_state,
 };
 use super::tool_runtime::InstalledRuntimes;
 use crate::{BundleFormat, BundlePlatform, install_ui};
@@ -143,6 +143,85 @@ pub async fn dispatch(
     }
 }
 
+fn build_pack_command(
+    project_dir: &Path,
+    entry: &Path,
+    path: &str,
+    options: &PackOptions,
+    force_finite: bool,
+) -> Command {
+    let mut command = Command::new(entry);
+    command
+        .args(options.tsdown_args(force_finite && !args_imply_watch(&options.args)))
+        .current_dir(project_dir)
+        .env("PATH", path);
+    command
+}
+
+fn enrich_pack_error(mut outcome: ToolOutcome) -> ToolOutcome {
+    if let Some(error) = &mut outcome.error {
+        error.push_str(". Install Node via `lpm use node@22` or ensure `node` is on PATH");
+    }
+    outcome
+}
+
+fn finish_pack(
+    project_dir: &Path,
+    outcome: ToolOutcome,
+    elapsed: std::time::Duration,
+    signals: &ExecutionSignals,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    if json_output {
+        return finish_single_tool(project_dir, outcome, elapsed, signals);
+    }
+    if outcome.success() {
+        let duration = install_ui::format_duration(elapsed);
+        install_ui::done_line(crate::install_ui::terminal_line!(
+            "Done · package build complete in {}",
+            install_ui::green(&duration)
+        ));
+    } else if let Some(code) = outcome.exit_code {
+        install_ui::failed_untrusted(&format!("pack failed · exit code {code}"));
+    }
+    signals.check()?;
+    outcome.into_result()
+}
+
+/// Synchronous fast path for single-package `lpm pack`.
+pub fn pack_sync(
+    project_dir: &Path,
+    options: &PackOptions,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    if args_imply_watch(&options.args) && json_output {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "--watch cannot be combined with --json for lpm pack".into(),
+        });
+    }
+    let boundary = super::tool_runtime::boundary(project_dir)?;
+    let runtimes = InstalledRuntimes::new(&boundary)?;
+    let path = runtimes.path_for(project_dir)?;
+    let entry = resolve_local_pack_binary(project_dir, &boundary)?;
+    if !json_output {
+        install_ui::phase_line(crate::install_ui::terminal_line!(
+            "Using local {}",
+            install_ui::yellow("tsdown")
+        ));
+    }
+    let start = std::time::Instant::now();
+    let signals = ExecutionSignals::new()?;
+    let stdio = if json_output {
+        StdioMode::Capture
+    } else {
+        StdioMode::Inherit
+    };
+    let command = build_pack_command(project_dir, &entry, &path, options, json_output);
+    let outcome = enrich_pack_error(run_sync(command, stdio, &signals));
+    finish_pack(project_dir, outcome, start.elapsed(), &signals, json_output)
+}
+
 pub async fn pack(
     project_dir: &Path,
     options: &PackOptions,
@@ -181,20 +260,7 @@ pub async fn pack(
         Arc::clone(&signals),
     )
     .await;
-    if json_output {
-        return finish_single_tool(project_dir, outcome, start.elapsed(), &signals);
-    }
-    if outcome.success() {
-        let duration = install_ui::format_duration(start.elapsed());
-        install_ui::done_line(crate::install_ui::terminal_line!(
-            "Done · package build complete in {}",
-            install_ui::green(&duration)
-        ));
-    } else if let Some(code) = outcome.exit_code {
-        install_ui::failed_untrusted(&format!("pack failed · exit code {code}"));
-    }
-    signals.check()?;
-    outcome.into_result()
+    finish_pack(project_dir, outcome, start.elapsed(), &signals, json_output)
 }
 
 async fn run_pack_process(
@@ -206,16 +272,8 @@ async fn run_pack_process(
     stdio: StdioMode,
     signals: Arc<ExecutionSignals>,
 ) -> ToolOutcome {
-    let mut command = Command::new(entry);
-    command
-        .args(options.tsdown_args(force_finite && !args_imply_watch(&options.args)))
-        .current_dir(project_dir)
-        .env("PATH", path);
-    let mut outcome = super::tool_execution::run(command, stdio, signals).await;
-    if let Some(error) = &mut outcome.error {
-        error.push_str(". Install Node via `lpm use node@22` or ensure `node` is on PATH");
-    }
-    outcome
+    let command = build_pack_command(project_dir, entry, path, options, force_finite);
+    enrich_pack_error(super::tool_execution::run(command, stdio, signals).await)
 }
 
 fn args_imply_watch(args: &[String]) -> bool {

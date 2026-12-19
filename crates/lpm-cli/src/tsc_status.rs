@@ -31,6 +31,7 @@ impl TscStatus {
         Self::probe_bounded(dir, &project_boundary(dir))
     }
 
+    #[cfg(test)]
     pub(crate) fn probe_bounded(dir: &Path, boundary: &Path) -> Self {
         let local_bin =
             lpm_runner::script::resolve_local_bin_path_bounded(dir, boundary, "tsc").ok();
@@ -43,6 +44,35 @@ impl TscStatus {
         Self {
             local_bin,
             system_bin,
+            in_deps,
+        }
+    }
+
+    /// Bounded probe for `lpm check`: skips reading `package.json` when a
+    /// `tsc` binary is already found, since `in_deps` only distinguishes the
+    /// missing-binary error message.
+    pub(crate) fn probe_bounded_for_check(dir: &Path, boundary: &Path) -> Self {
+        let local_bin =
+            lpm_runner::script::resolve_local_bin_path_bounded(dir, boundary, "tsc").ok();
+        if local_bin.is_some() {
+            return Self {
+                local_bin,
+                system_bin: None,
+                in_deps: false,
+            };
+        }
+        let system_bin = SystemTscResolver::new().find(dir);
+        if system_bin.is_some() {
+            return Self {
+                local_bin: None,
+                system_bin,
+                in_deps: false,
+            };
+        }
+        let in_deps = typescript_declared_in_reachable_manifest(dir, boundary);
+        Self {
+            local_bin: None,
+            system_bin: None,
             in_deps,
         }
     }

@@ -340,6 +340,19 @@ pub fn build_path_with_bins_bounded(
     build_path_from_bin_dirs(start_dir, &bin_dirs, hint).map_err(Into::into)
 }
 
+/// Build a bounded PATH without probing or materializing npm's `node-gyp`
+/// shim directory. Used by tool commands (`check`, `bundle`, `pack`) and
+/// runtime probes that never invoke `node-gyp`.
+pub fn build_path_with_bins_bounded_without_node_gyp(
+    start_dir: &Path,
+    boundary: &Path,
+    hint: &ManagedRuntimeHint,
+) -> Result<String, lpm_common::LpmError> {
+    let bin_dirs = find_bin_dirs_bounded(start_dir, boundary)?;
+    let host = host_path_entries(start_dir, hint)?;
+    Ok(join_script_path(&bin_dirs, host, |_| None))
+}
+
 /// The child's environment is UTF-8, as its schema checks need, so a PATH
 /// entry that isn't valid UTF-8 is left out on its own. The rest of the
 /// inherited PATH is kept, where reading it as one string would lose all of it.

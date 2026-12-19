@@ -72,7 +72,7 @@ function readRequestJson(requestPath) {
   const requestMode = Atomics.load(control, CONTROL_REQUEST_MODE);
   if (requestMode === MODE_INLINE) {
     const byteLength = Atomics.load(control, CONTROL_REQUEST_BYTES);
-    return Buffer.from(requestBytes.subarray(0, byteLength)).toString("utf8");
+    return Buffer.from(workerData.requestBuffer, 0, byteLength).toString("utf8");
   }
   return fs.readFileSync(requestPath, "utf8");
 }

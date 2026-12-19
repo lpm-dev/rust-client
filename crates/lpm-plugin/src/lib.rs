@@ -55,8 +55,8 @@ pub use engine::{
     EngineInstallEvent, ensure_engine, get_engine, get_latest_engine_version,
     list_installed_versions as list_installed_engine_versions, peek_latest_engine_version,
     remove_all as remove_all_engine_versions, remove_version as remove_engine_version,
-    resolve_engine_version_for_current_platform, update_engine, update_engine_with_observer,
-    user_facing_engine_tool_names,
+    resolve_engine_version_for_current_platform, try_cached_engine_sync, update_engine,
+    update_engine_with_observer, user_facing_engine_tool_names,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +95,55 @@ fn current_plugin_platform() -> Result<lpm_runtime::platform::Platform, LpmError
 ///
 /// Set `LPM_FORCE_TOOL_INSTALL=1` to force re-download even on a
 /// healthy cache hit (useful for recovering from corrupted installs).
+/// Synchronously check whether a plugin is already installed and valid for
+/// reuse on the current platform without booting an async runtime.
+///
+/// Returns `Ok(Some(bin_path))` on a verified warm cache hit, or `Ok(None)`
+/// when installation (or a forced reinstall via `LPM_FORCE_TOOL_INSTALL=1`)
+/// requires the async download path.
+pub fn try_cached_plugin_sync(
+    plugin_name: &str,
+    pinned_version: Option<&str>,
+) -> Result<Option<PathBuf>, LpmError> {
+    let def = registry::get_plugin(plugin_name)
+        .ok_or_else(|| LpmError::Plugin(format!("unknown plugin: '{plugin_name}'")))?;
+
+    let force = std::env::var("LPM_FORCE_TOOL_INSTALL").is_ok_and(|v| v == "true" || v == "1");
+    if force {
+        return Ok(None);
+    }
+
+    let version = match pinned_version {
+        Some(v) => v.to_string(),
+        None => versions::get_latest_version_sync(def),
+    };
+
+    let platform = current_plugin_platform()?;
+    let platform_str = platform.to_string();
+
+    let platform_dir = store::plugin_platform_dir(def.name, &version, &platform_str)?;
+    let bin_path = platform_dir.join(def.binary_name);
+    let sidecar_path = platform_dir.join(sidecar::SIDECAR_FILE_NAME);
+
+    let lock_path = store::plugin_install_lock_path(def.name, &version)?;
+    let decision = lpm_common::with_shared_lock(&lock_path, || {
+        Ok(sidecar::validate_for_reuse(
+            &sidecar_path,
+            &bin_path,
+            def.name,
+            &version,
+            &platform_str,
+            download::allow_unverified_override(),
+        ))
+    })?;
+
+    if matches!(decision, sidecar::ReuseDecision::Hit) {
+        Ok(Some(bin_path))
+    } else {
+        Ok(None)
+    }
+}
+
 pub async fn ensure_plugin(
     plugin_name: &str,
     pinned_version: Option<&str>,
@@ -105,7 +154,7 @@ pub async fn ensure_plugin(
 
     let version = match pinned_version {
         Some(v) => v.to_string(),
-        None => versions::get_latest_version(def).await,
+        None => versions::get_latest_version_sync(def),
     };
 
     let platform = current_plugin_platform()?;
@@ -113,8 +162,9 @@ pub async fn ensure_plugin(
 
     let force = std::env::var("LPM_FORCE_TOOL_INSTALL").is_ok_and(|v| v == "true" || v == "1");
 
-    let bin_path = store::plugin_binary_path(def.name, &version, &platform_str, def.binary_name)?;
-    let sidecar_path = store::plugin_sidecar_path(def.name, &version, &platform_str)?;
+    let platform_dir = store::plugin_platform_dir(def.name, &version, &platform_str)?;
+    let bin_path = platform_dir.join(def.binary_name);
+    let sidecar_path = platform_dir.join(sidecar::SIDECAR_FILE_NAME);
 
     // Validation can refresh the receipt, so it must not overlap publication.
     if !force {

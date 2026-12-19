@@ -27,20 +27,25 @@ impl InstalledRuntimes {
     }
 
     pub(super) fn path_for(&self, cwd: &Path) -> Result<String, LpmError> {
-        let project = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-        let hint = if project == self.root {
+        let hint = if cwd == self.root {
             self.root_hint.clone()
         } else {
-            let detected = detected_runtimes(&project)?;
-            let kinds = detected
-                .iter()
-                .map(|runtime| runtime.runtime)
-                .collect::<Vec<_>>();
-            self.inventory
-                .resolve_detected(&detected)?
-                .inherit_unselected_from(&self.root_hint, &kinds)
+            let project =
+                lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+            if project == self.root {
+                self.root_hint.clone()
+            } else {
+                let detected = detected_runtimes(&project)?;
+                let kinds = detected
+                    .iter()
+                    .map(|runtime| runtime.runtime)
+                    .collect::<Vec<_>>();
+                self.inventory
+                    .resolve_detected(&detected)?
+                    .inherit_unselected_from(&self.root_hint, &kinds)
+            }
         };
-        lpm_runner::bin_path::build_path_with_bins_bounded(cwd, &self.root, &hint)
+        lpm_runner::bin_path::build_path_with_bins_bounded_without_node_gyp(cwd, &self.root, &hint)
     }
 }
 
