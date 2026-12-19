@@ -4,11 +4,16 @@ use crate::support;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use std::io::Write;
+use support::tool_fixtures::{
+    bundled_engine_version, bundled_plugin_version, current_tool_platform, next_patch_version,
+};
 use support::{TempProject, lpm};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const ROLLDOWN_UPDATE_VERSION: &str = "1.5.2";
+fn rolldown_update_version() -> String {
+    next_patch_version(bundled_engine_version("rolldown"))
+}
 
 fn plugin_root(project: &TempProject) -> std::path::PathBuf {
     project.home().join(".lpm").join("plugins")
@@ -73,29 +78,12 @@ fn strip_ansi(s: &str) -> String {
 }
 
 fn current_engine_platform() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "darwin-arm64",
-        ("macos", "x86_64") => "darwin-x64",
-        ("linux", "x86_64") => "linux-x64",
-        ("linux", "arm") => "linux-arm",
-        ("linux", "aarch64") => "linux-arm64",
-        ("windows", "x86_64") => "win-x64",
-        ("windows", "aarch64") => "win-arm64",
-        other => panic!("unsupported rolldown test platform: {other:?}"),
-    }
+    current_tool_platform()
 }
 
 fn rolldown_binding_package_for_current_platform() -> &'static str {
-    match current_engine_platform() {
-        "darwin-arm64" => "@rolldown/binding-darwin-arm64",
-        "darwin-x64" => "@rolldown/binding-darwin-x64",
-        "linux-arm" => "@rolldown/binding-linux-arm-gnueabihf",
-        "linux-arm64" => "@rolldown/binding-linux-arm64-gnu",
-        "linux-x64" => "@rolldown/binding-linux-x64-gnu",
-        "win-arm64" => "@rolldown/binding-win32-arm64-msvc",
-        "win-x64" => "@rolldown/binding-win32-x64-msvc",
-        platform => panic!("unsupported rolldown test platform: {platform}"),
-    }
+    lpm_plugin::rolldown_binding_package_for_platform(current_engine_platform())
+        .unwrap_or_else(|e| panic!("unsupported rolldown test platform: {e}"))
 }
 
 fn encode_npm_path(package: &str) -> String {
@@ -147,32 +135,37 @@ fn npm_version_metadata(
 }
 
 async fn mount_github_latest(server: &MockServer) {
+    let oxlint = lpm_plugin::registry::get_plugin("oxlint").unwrap();
+    let oxlint_next = next_patch_version(oxlint.latest_version);
     Mock::given(method("GET"))
         .and(path("/repos/oxc-project/oxc/releases"))
         .and(query_param("per_page", "100"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            { "tag_name": "oxlint_v1.98.1" }
+            { "tag_name": oxlint.release_tag(&oxlint_next) }
         ])))
         .mount(server)
         .await;
 
+    let biome = lpm_plugin::registry::get_plugin("biome").unwrap();
+    let biome_next = next_patch_version(biome.latest_version);
     Mock::given(method("GET"))
         .and(path("/repos/biomejs/biome/releases"))
         .and(query_param("per_page", "100"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            { "tag_name": "@biomejs/biome@2.6.12" }
+            { "tag_name": biome.release_tag(&biome_next) }
         ])))
         .mount(server)
         .await;
 }
 
 async fn mount_rolldown_update_graph(server: &MockServer) {
+    let rolldown_next = rolldown_update_version();
+    let root_pkg_json = format!(
+        r#"{{"name":"rolldown","version":"{rolldown_next}","bin":{{"rolldown":"./bin/cli.mjs"}}}}"#
+    );
     let root_tarball = create_test_tarball(&[
         ("bin/cli.mjs", b"#!/usr/bin/env node\n"),
-        (
-            "package.json",
-            br#"{"name":"rolldown","version":"1.5.2","bin":{"rolldown":"./bin/cli.mjs"}}"#,
-        ),
+        ("package.json", root_pkg_json.as_bytes()),
     ]);
     let pluginutils_tarball = create_test_tarball(&[(
         "package.json",
@@ -184,25 +177,25 @@ async fn mount_rolldown_update_graph(server: &MockServer) {
     )]);
     let binding_package = rolldown_binding_package_for_current_platform();
     let binding_package_json =
-        format!(r#"{{"name":"{binding_package}","version":"{ROLLDOWN_UPDATE_VERSION}"}}"#);
+        format!(r#"{{"name":"{binding_package}","version":"{rolldown_next}"}}"#);
     let binding_tarball = create_test_tarball(&[
         ("package.json", binding_package_json.as_bytes()),
         ("binding.node", b"binding-bytes"),
     ]);
 
-    let root_path = "/rolldown/-/rolldown-1.5.2.tgz";
+    let root_path = format!("/rolldown/-/rolldown-{rolldown_next}.tgz");
     let pluginutils_path = "/@rolldown/pluginutils/-/pluginutils-1.1.0.tgz";
     let oxc_types_path = "/@oxc-project/types/-/types-0.146.0.tgz";
     let binding_path = format!(
-        "/{binding_package}/-/{}-{ROLLDOWN_UPDATE_VERSION}.tgz",
+        "/{binding_package}/-/{}-{rolldown_next}.tgz",
         binding_package.rsplit('/').next().unwrap()
     );
 
     let mut root = npm_version_metadata(
         "rolldown",
-        ROLLDOWN_UPDATE_VERSION,
+        &rolldown_next,
         server,
-        root_path,
+        &root_path,
         &root_tarball,
     );
     root["dependencies"] = serde_json::json!({
@@ -212,7 +205,7 @@ async fn mount_rolldown_update_graph(server: &MockServer) {
     let mut optional_dependencies = serde_json::Map::new();
     optional_dependencies.insert(
         binding_package.to_string(),
-        serde_json::json!(ROLLDOWN_UPDATE_VERSION),
+        serde_json::json!(rolldown_next),
     );
     root["optionalDependencies"] = serde_json::Value::Object(optional_dependencies);
 
@@ -232,7 +225,7 @@ async fn mount_rolldown_update_graph(server: &MockServer) {
     );
     let binding = npm_version_metadata(
         binding_package,
-        ROLLDOWN_UPDATE_VERSION,
+        &rolldown_next,
         server,
         &binding_path,
         &binding_tarball,
@@ -265,14 +258,14 @@ async fn mount_rolldown_update_graph(server: &MockServer) {
         .and(path(format!(
             "/{}/{}",
             encode_npm_path(binding_package),
-            ROLLDOWN_UPDATE_VERSION
+            rolldown_next
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(binding))
         .mount(server)
         .await;
 
     for (tarball_path, tarball) in [
-        (root_path.to_string(), root_tarball),
+        (root_path, root_tarball),
         (pluginutils_path.to_string(), pluginutils_tarball),
         (oxc_types_path.to_string(), oxc_types_tarball),
         (binding_path, binding_tarball),
@@ -312,29 +305,37 @@ fn plugin_list_json_reports_installed_versions_and_known_latest_versions() {
         .expect("plugins must be an array");
     assert_eq!(envelope["count"], serde_json::json!(plugins.len()));
 
+    let oxlint_latest = bundled_plugin_version("oxlint");
+    let biome_latest = bundled_plugin_version("biome");
+    let rolldown_latest = bundled_engine_version("rolldown");
+
     let oxlint = plugin_entry(plugins, "oxlint");
     assert_eq!(oxlint["installed"], serde_json::json!(["1.57.0"]));
     assert_eq!(oxlint["current"], serde_json::json!("1.57.0"));
-    assert_eq!(oxlint["latest"], serde_json::json!("1.98.0"));
+    assert_eq!(oxlint["latest"], serde_json::json!(oxlint_latest));
 
     let biome = plugin_entry(plugins, "biome");
     assert_eq!(biome["installed"], serde_json::json!([]));
     assert_eq!(biome["current"], serde_json::json!("not installed"));
-    assert_eq!(biome["latest"], serde_json::json!("2.6.11"));
+    assert_eq!(biome["latest"], serde_json::json!(biome_latest));
 
     let rolldown = plugin_entry(plugins, "rolldown");
     assert_eq!(rolldown["installed"], serde_json::json!([]));
     assert_eq!(rolldown["current"], serde_json::json!("not installed"));
-    assert_eq!(rolldown["latest"], serde_json::json!("1.5.1"));
+    assert_eq!(rolldown["latest"], serde_json::json!(rolldown_latest));
 
-    insta::assert_json_snapshot!("plugin_list_json_one_installed_plugin", envelope);
+    insta::assert_json_snapshot!("plugin_list_json_one_installed_plugin", envelope, {
+        ".plugins[].latest" => "[bundled_version]",
+    });
 }
 
 #[test]
 fn plugin_list_human_renders_table_and_slim_completion() {
     let project = TempProject::empty(r#"{"name":"plugin-test","version":"1.0.0"}"#);
+    let oxlint_latest = bundled_plugin_version("oxlint");
+    let biome_latest = bundled_plugin_version("biome");
     seed_installed_plugin(&project, "oxlint", "1.57.0");
-    seed_installed_plugin(&project, "biome", "2.6.11");
+    seed_installed_plugin(&project, "biome", biome_latest);
 
     let output = lpm(&project)
         .args(["--color=always", "plugin", "list"])
@@ -373,7 +374,7 @@ fn plugin_list_human_renders_table_and_slim_completion() {
     assert!(
         stdout_raw.contains("\u{1b}[2mPlugin")
             && stdout_raw.contains("\u{1b}[2m1.57.0")
-            && stdout_raw.contains("\u{1b}[33m1.98.0")
+            && stdout_raw.contains(&format!("\u{1b}[33m{oxlint_latest}"))
             && stdout_raw.contains("\u{1b}[33mupdate available")
             && stdout_raw.contains("\u{1b}[32mcurrent"),
         "plugin list must apply slim color roles, got:\n{stdout_raw:?}"
@@ -420,20 +421,33 @@ async fn plugin_outdated_json_reports_managed_tools_and_project_owned_tsdown() {
         .as_array()
         .expect("plugins must be an array");
 
+    let oxlint_current = bundled_plugin_version("oxlint");
+    let oxlint_next = next_patch_version(oxlint_current);
+    let biome_current = bundled_plugin_version("biome");
+    let biome_next = next_patch_version(biome_current);
+    let rolldown_current = bundled_engine_version("rolldown");
+    let rolldown_next = rolldown_update_version();
+
     assert_eq!(envelope["success"], serde_json::json!(true));
     assert_eq!(envelope["outdated_count"], serde_json::json!(3));
-    assert_eq!(plugin_entry(plugins, "oxlint")["latest"], "1.98.1");
-    assert_eq!(plugin_entry(plugins, "biome")["latest"], "2.6.12");
+    assert_eq!(plugin_entry(plugins, "oxlint")["current"], oxlint_current);
+    assert_eq!(plugin_entry(plugins, "oxlint")["latest"], oxlint_next);
+    assert_eq!(plugin_entry(plugins, "biome")["current"], biome_current);
+    assert_eq!(plugin_entry(plugins, "biome")["latest"], biome_next);
     assert_eq!(
-        plugin_entry(plugins, "rolldown")["latest"],
-        ROLLDOWN_UPDATE_VERSION
+        plugin_entry(plugins, "rolldown")["current"],
+        rolldown_current
     );
+    assert_eq!(plugin_entry(plugins, "rolldown")["latest"], rolldown_next);
     assert_eq!(
         envelope["project_owned"][0]["name"],
         serde_json::json!("tsdown")
     );
 
-    insta::assert_json_snapshot!("plugin_outdated_json_managed_tools", envelope);
+    insta::assert_json_snapshot!("plugin_outdated_json_managed_tools", envelope, {
+        ".plugins[].current" => "[bundled_version]",
+        ".plugins[].latest" => "[upstream_version]",
+    });
 }
 
 #[tokio::test]
@@ -464,11 +478,12 @@ async fn plugin_update_rolldown_downloads_verified_graph_and_approves_version() 
         "plugin update rolldown must render slim update phases, got:\n{stderr}"
     );
 
+    let rolldown_next = rolldown_update_version();
     let platform = current_engine_platform();
     assert!(
         engine_root(&project)
             .join("rolldown")
-            .join(ROLLDOWN_UPDATE_VERSION)
+            .join(&rolldown_next)
             .join(platform)
             .join(".lpm-engine.json")
             .exists(),
@@ -481,7 +496,7 @@ async fn plugin_update_rolldown_downloads_verified_graph_and_approves_version() 
         serde_json::from_str(&cache).expect("engine version cache should be JSON");
     assert_eq!(
         cache_json["engines"]["rolldown"]["selected"][platform],
-        serde_json::json!(ROLLDOWN_UPDATE_VERSION)
+        serde_json::json!(rolldown_next)
     );
 }
 
@@ -634,11 +649,11 @@ async fn plugin_outdated_selects_the_highest_stable_nondraft_release() {
     Mock::given(method("GET"))
         .and(path("/repos/oxc-project/oxc/releases"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            {"tag_name":"oxlint_v9.0.0", "draft":true, "prerelease":false},
-            {"tag_name":"oxlint_v8.0.0", "draft":false, "prerelease":true},
-            {"tag_name":"oxlint_v7.0.0-beta.1", "draft":false, "prerelease":false},
-            {"tag_name":"oxlint_v2.9.0", "draft":false, "prerelease":false},
-            {"tag_name":"oxlint_v2.10.0", "draft":false, "prerelease":false}
+            {"tag_name":"oxlint_v109.0.0", "draft":true, "prerelease":false},
+            {"tag_name":"oxlint_v108.0.0", "draft":false, "prerelease":true},
+            {"tag_name":"oxlint_v107.0.0-beta.1", "draft":false, "prerelease":false},
+            {"tag_name":"oxlint_v99.9.0", "draft":false, "prerelease":false},
+            {"tag_name":"oxlint_v99.10.0", "draft":false, "prerelease":false}
         ])))
         .mount(&server)
         .await;
@@ -651,7 +666,7 @@ async fn plugin_outdated_selects_the_highest_stable_nondraft_release() {
     let value = support::assertions::parse_json_output(&output.stdout);
     assert_eq!(
         plugin_entry(value["plugins"].as_array().unwrap(), "oxlint")["latest"],
-        "2.10.0",
+        "99.10.0",
         "{value}"
     );
 }
@@ -660,11 +675,10 @@ async fn plugin_outdated_selects_the_highest_stable_nondraft_release() {
 async fn plugin_failed_engine_download_removes_its_stage() {
     let project = TempProject::empty(r#"{"name":"plugin-stage"}"#);
     let server = MockServer::start().await;
+    let rolldown_next = rolldown_update_version();
     mount_rolldown_update_graph(&server).await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/rolldown/-/rolldown-{ROLLDOWN_UPDATE_VERSION}.tgz"
-        )))
+        .and(path(format!("/rolldown/-/rolldown-{rolldown_next}.tgz")))
         .respond_with(ResponseTemplate::new(500))
         .with_priority(1)
         .mount(&server)
@@ -675,9 +689,7 @@ async fn plugin_failed_engine_download_removes_its_stage() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    let version = engine_root(&project)
-        .join("rolldown")
-        .join(ROLLDOWN_UPDATE_VERSION);
+    let version = engine_root(&project).join("rolldown").join(&rolldown_next);
     if version.exists() {
         let stages: Vec<_> = std::fs::read_dir(version)
             .unwrap()
@@ -804,11 +816,12 @@ async fn plugin_rolldown_update_waits_for_an_active_installation() {
     command
         .env("LPM_MANAGED_TOOL_NPM_REGISTRY", server.uri())
         .args(["plugin", "update", "rolldown", "--json"]);
+    let rolldown_next = rolldown_update_version();
     assert!(command_waits_for_tool_installation(
         &project,
         "engines",
         "rolldown",
-        ROLLDOWN_UPDATE_VERSION,
+        &rolldown_next,
         &mut command
     ));
 }
@@ -862,7 +875,7 @@ async fn plugin_outdated_checks_later_release_pages_before_selecting_latest() {
         .and(path("/repos/oxc-project/oxc/releases"))
         .and(wiremock::matchers::query_param("page", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            {"tag_name":"oxlint_v3.0.0", "draft":false, "prerelease":false}
+            {"tag_name":"oxlint_v99.0.0", "draft":false, "prerelease":false}
         ])))
         .expect(1)
         .with_priority(1)
@@ -873,7 +886,7 @@ async fn plugin_outdated_checks_later_release_pages_before_selecting_latest() {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("link", "<https://untrusted.invalid/next>; rel=\"next\"")
-                .set_body_json(serde_json::json!([{ "tag_name":"oxlint_v2.0.0" }])),
+                .set_body_json(serde_json::json!([{ "tag_name":"oxlint_v98.0.0" }])),
         )
         .expect(1)
         .with_priority(2)
@@ -888,6 +901,6 @@ async fn plugin_outdated_checks_later_release_pages_before_selecting_latest() {
     let value = support::assertions::parse_json_output(&output.stdout);
     assert_eq!(
         plugin_entry(value["plugins"].as_array().unwrap(), "oxlint")["latest"],
-        "3.0.0"
+        "99.0.0"
     );
 }

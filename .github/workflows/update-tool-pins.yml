@@ -1,0 +1,155 @@
+name: Update bundled tool pins
+
+on:
+  schedule:
+    - cron: "0 10 * * 1"
+  workflow_dispatch:
+    inputs:
+      cooldown_hours:
+        description: "Minimum release age in hours before bumping (>= 48)"
+        required: false
+        default: "48"
+        type: string
+      tools:
+        description: "Optional comma-separated subset of tools"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Run verification, formatting, and tests without pushing or opening a PR"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: update-tool-pins
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Check and update bundled tool pins
+    if: github.repository == 'lpm-dev/rust-client' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      RUST_TOOLCHAIN: "1.99.1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      BRANCH_NAME: "chore/update-tool-pins"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check upstream releases and update pins
+        id: update
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COOLDOWN_HOURS: ${{ inputs.cooldown_hours || '48' }}
+          TOOLS_FILTER: ${{ inputs.tools || '' }}
+        run: |
+          report_path="$RUNNER_TEMP/tool-pins-report.md"
+          args=(--cooldown-hours "$COOLDOWN_HOURS" --report-markdown "$report_path")
+          if [ -n "$TOOLS_FILTER" ]; then
+            args+=(--tools "$TOOLS_FILTER")
+          fi
+          python3 scripts/ci/update-tool-pins.py "${args[@]}"
+          if git diff --quiet -- crates/lpm-plugin/src/registry.rs crates/lpm-plugin/src/engine.rs; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write job summary
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/tool-pins-report.md" ]; then
+            cat "$RUNNER_TEMP/tool-pins-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Install Rust
+        if: steps.update.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+
+      - name: Restore cargo cache
+        if: steps.update.outputs.changed == 'true'
+        uses: ./.github/actions/cargo-cache/restore
+        with:
+          name: registry
+
+      - name: Format and test lpm-plugin
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          cargo fmt -- crates/lpm-plugin/src/registry.rs crates/lpm-plugin/src/engine.rs
+          cargo fmt --check
+          cargo test -p lpm-plugin --locked
+
+      - name: Save cargo cache
+        if: steps.update.outputs.changed == 'true'
+        uses: ./.github/actions/cargo-cache/save
+
+      - name: Mint bot app token (when configured)
+        id: app-token
+        if: steps.update.outputs.changed == 'true' && inputs.dry_run != true && vars.TOOL_PINS_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.TOOL_PINS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TOOL_PINS_APP_PRIVATE_KEY }}
+          owner: lpm-dev
+          repositories: rust-client
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Push branch and create or update draft PR
+        if: steps.update.outputs.changed == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: |
+          set -euo pipefail
+          report_path="$RUNNER_TEMP/tool-pins-report.md"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          basic_auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git_auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic_auth}")
+
+          need_push="true"
+          remote_tip=""
+          if git "${git_auth[@]}" fetch --depth=1 origin "refs/heads/${BRANCH_NAME}" 2>/dev/null; then
+            remote_tip="$(git rev-parse FETCH_HEAD)"
+            remote_author="$(git log -1 --format='%ae' FETCH_HEAD)"
+            if [ "$remote_author" != "41898282+github-actions[bot]@users.noreply.github.com" ]; then
+              echo "::notice::Skipping push because $BRANCH_NAME tip has a non-bot commit ($remote_author)."
+              need_push="false"
+            elif git diff --quiet FETCH_HEAD -- crates/lpm-plugin/src/registry.rs crates/lpm-plugin/src/engine.rs; then
+              echo "Branch $BRANCH_NAME already matches updated pins; skipping push."
+              need_push="false"
+            fi
+          fi
+
+          if [ "$need_push" = "true" ]; then
+            git checkout -B "$BRANCH_NAME"
+            git add crates/lpm-plugin/src/registry.rs crates/lpm-plugin/src/engine.rs
+            git commit -m "chore(plugin): update bundled tool pins"
+            if [ -n "$remote_tip" ]; then
+              git "${git_auth[@]}" push --force-with-lease="refs/heads/${BRANCH_NAME}:${remote_tip}" origin "HEAD:refs/heads/${BRANCH_NAME}"
+            else
+              git "${git_auth[@]}" push origin "HEAD:refs/heads/${BRANCH_NAME}"
+            fi
+          fi
+
+          existing_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH_NAME" --base main --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --repo "$GITHUB_REPOSITORY" --title "chore(plugin): update bundled tool pins" --body-file "$report_path"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH_NAME" --draft --title "chore(plugin): update bundled tool pins" --body-file "$report_path"
+          fi

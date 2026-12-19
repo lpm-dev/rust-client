@@ -51,6 +51,7 @@ pub mod single_use_oidc;
 pub mod source_recovery;
 pub mod terminal;
 pub mod tls_front;
+pub mod tool_fixtures;
 pub mod verdaccio;
 pub mod verdaccio_proxy;
 

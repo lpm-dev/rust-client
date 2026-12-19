@@ -24,18 +24,20 @@ const OXC_TYPES_TARBALL_URL: &str =
 const OXC_TYPES_TARBALL_INTEGRITY: &str = "sha512-qhrnX/CaAe5hmDfzReWpZifJ7hJ7hfR4ChsDF355GjyoQAJjB2wXy5aFvJqpNCu1sEevUO45REl7JgtF1X+y8w==";
 const TSGO_VERSION: &str = "7.1.2";
 
-#[derive(Debug, Clone, Copy)]
-struct EngineInstallAsset {
-    install_subdir: &'static str,
-    tarball_url: &'static str,
-    tarball_integrity: &'static str,
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineInstallAsset {
+    pub install_subdir: &'static str,
+    pub tarball_url: &'static str,
+    pub tarball_integrity: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct EnginePlatformAsset {
-    platform: &'static str,
-    entry_rel_path: &'static str,
-    packages: &'static [EngineInstallAsset],
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnginePlatformAsset {
+    pub platform: &'static str,
+    pub entry_rel_path: &'static str,
+    pub packages: &'static [EngineInstallAsset],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -500,8 +502,29 @@ pub async fn ensure_engine(
     .await
 }
 
+impl EngineDef {
+    pub fn bundled_asset(&self, platform: &str) -> Option<&'static EnginePlatformAsset> {
+        self.assets.iter().find(|asset| asset.platform == platform)
+    }
+
+    pub fn bundled_assets(&self) -> &'static [EnginePlatformAsset] {
+        self.assets
+    }
+}
+
 pub fn get_engine(name: &str) -> Option<&'static EngineDef> {
     ENGINES.iter().find(|engine| engine.name == name)
+}
+
+pub fn list_engines() -> &'static [EngineDef] {
+    ENGINES
+}
+
+pub fn bundled_engine_asset(
+    engine_name: &str,
+    platform: &str,
+) -> Option<&'static EnginePlatformAsset> {
+    get_engine(engine_name)?.bundled_asset(platform)
 }
 
 pub fn user_facing_engine_tool_names() -> &'static [&'static str] {
@@ -1220,7 +1243,7 @@ fn encode_npm_package_path(name: &str) -> String {
     name.replace('@', "%40").replace('/', "%2f")
 }
 
-fn rolldown_binding_package_for_platform(platform: &str) -> Result<&'static str, LpmError> {
+pub fn rolldown_binding_package_for_platform(platform: &str) -> Result<&'static str, LpmError> {
     match platform {
         "darwin-arm64" => Ok("@rolldown/binding-darwin-arm64"),
         "darwin-x64" => Ok("@rolldown/binding-darwin-x64"),
@@ -2086,6 +2109,85 @@ mod tests {
             assert_eq!(entry.selected[platform], "2.0.0");
             for version in ["1.0.0", "2.0.0"] {
                 assert!(entry.assets[version].contains_key(platform));
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_engines_define_valid_https_tarballs_and_sha512_integrities() {
+        assert!(!list_engines().is_empty());
+        for engine in list_engines() {
+            assert!(
+                !engine.latest_version.is_empty(),
+                "engine {} missing latest_version",
+                engine.name
+            );
+            assert!(
+                !engine.bundled_assets().is_empty(),
+                "engine {} missing bundled_assets",
+                engine.name
+            );
+            for asset in engine.bundled_assets() {
+                assert!(
+                    !asset.entry_rel_path.is_empty(),
+                    "engine {} platform {} missing entry_rel_path",
+                    engine.name,
+                    asset.platform
+                );
+                assert!(
+                    !asset.packages.is_empty(),
+                    "engine {} platform {} missing packages",
+                    engine.name,
+                    asset.platform
+                );
+                assert_eq!(
+                    bundled_engine_asset(engine.name, asset.platform),
+                    Some(asset)
+                );
+                for pkg in asset.packages {
+                    assert!(
+                        pkg.tarball_url.starts_with("https://registry.npmjs.org/"),
+                        "engine {} platform {} has non-npm URL {}",
+                        engine.name,
+                        asset.platform,
+                        pkg.tarball_url
+                    );
+                    if !matches!(
+                        pkg.install_subdir,
+                        "node_modules/@rolldown/pluginutils" | "node_modules/@oxc-project/types"
+                    ) {
+                        let expected_suffix = format!("-{}.tgz", engine.latest_version);
+                        assert!(
+                            pkg.tarball_url.ends_with(&expected_suffix),
+                            "engine {} platform {} URL {} does not match latest_version {}",
+                            engine.name,
+                            asset.platform,
+                            pkg.tarball_url,
+                            engine.latest_version
+                        );
+                    }
+                    let parsed = lpm_common::Integrity::parse(pkg.tarball_integrity)
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "engine {} platform {} has invalid SRI {}: {err}",
+                                engine.name, asset.platform, pkg.tarball_integrity
+                            )
+                        });
+                    assert_eq!(
+                        parsed.algorithm,
+                        lpm_common::integrity::HashAlgorithm::Sha512,
+                        "engine {} platform {} must use sha512 integrity",
+                        engine.name,
+                        asset.platform
+                    );
+                    assert_eq!(
+                        parsed.hash.len(),
+                        64,
+                        "engine {} platform {} sha512 digest must decode to 64 bytes",
+                        engine.name,
+                        asset.platform
+                    );
+                }
             }
         }
     }
