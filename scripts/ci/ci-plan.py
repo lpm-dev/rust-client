@@ -10,18 +10,22 @@ give the one verdict branch protection requires.
            member first waits for the build it follows
 
 Modes:
-  pr      a pull request: full tier unless only docs or known crate sources changed
-  queue   a merge queue entry: the pull request tier and the platform tier
-  follow  a stack member with a higher member being built behind it: the
-          queue builds every entry, and the higher build holds this one's
-          commits, so the gate waits for its verdict instead of building, and
-          gives its own straight after the queue still shows that build
-  mirror  a push to main of a commit the merge queue built and passed: only
-          the post-merge jobs; the daily run refreshes main's caches
-  full    any other run on main: every tier
-  frozen  a merge queue entry queued while MERGE_FREEZE is set: fails.
-          GitHub reads repository variables when a run is queued, so entries
-          already building when it is set can still land
+  pr          a pull request: full tier unless only docs or known crate sources changed
+  pr-docs     a pull request that changes only documentation files
+  queue       a merge queue entry: the pull request tier and the platform tier
+  queue-docs  a merge queue entry whose diff against main changes only docs
+  follow      a stack member with a higher member being built behind it: the
+              queue builds every entry, and the higher build holds this one's
+              commits, so the gate waits for its verdict instead of building, and
+              gives its own straight after the queue still shows that build
+  mirror      a push to main of a commit the merge queue built and passed: only
+              the post-merge jobs; the daily run refreshes main's caches
+  push-docs   a push to main whose diff changes only docs on top of a commit
+              that already passed the CI gate on main
+  full        any other run on main: every tier
+  frozen      a merge queue entry queued while MERGE_FREEZE is set: fails.
+              GitHub reads repository variables when a run is queued, so entries
+              already building when it is set can still land
 """
 import argparse
 import json
@@ -63,10 +67,12 @@ EXPECTED = {
     'pr-cli': TIER - {'wiping-allocator-miri', 'engine-compatibility'},
     'pr-leaf': frozenset({'lint', 'workspace-tests', 'wiping-allocator-miri', 'engine-compatibility',
                           'macos-build-checks', 'windows-clippy'}),
-    'pr-docs': frozenset({'lint'}),
+    'pr-docs': frozenset(),
     'queue': TIER | PLATFORM,
+    'queue-docs': frozenset(),
     'follow': frozenset(),
     'mirror': POST_MERGE,
+    'push-docs': frozenset(),
     'full': TIER | PLATFORM | POST_MERGE,
     'frozen': frozenset(),
 }
@@ -76,6 +82,14 @@ EXPECTED = {
 # build slot would not report before the follower's own wait ran out.
 BUILDING = frozenset({'AWAITING_CHECKS', 'MERGEABLE', 'LOCKED'})
 
+SHA_PATTERN = re.compile(r'[0-9a-f]{40}')
+ZERO_SHA = '0' * 40
+# GitHub's compare endpoint caps `files` at 300 entries; fail closed at the limit.
+COMPARE_FILE_LIMIT = 300
+DOC_PATH = re.compile(
+    r'(?:README|SECURITY|CONTRIBUTING|CHANGELOG|AGENTS|CLAUDE|RUST_CLIENT_DEFAULTS)\.md'
+    r'|(?:docs|AGENTS)/(?:[^/.\r\n\0][^/\r\n\0]*/)*[^/.\r\n\0][^/\r\n\0]*\.md'
+)
 QUEUE_REF = re.compile(r'(?:^|/)gh-readonly-queue/[^/]+/pr-(\d+)-[0-9a-f]{40}$')
 
 PLAN_BUDGET_SECONDS = 180
@@ -130,16 +144,29 @@ def stack_top(entries, number, base_branch):
         followed = current
 
 
-def mode_for(event, freeze=False, queue_top=None, passed_in_queue=False):
+def is_doc_path(path):
+    return isinstance(path, str) and bool(DOC_PATH.fullmatch(path))
+
+
+def docs_only_paths(paths):
+    return bool(paths) and all(is_doc_path(path) for path in paths)
+
+
+def mode_for(event, freeze=False, queue_top=None, passed_in_queue=False, docs_only=False):
     """The run's mode, from facts the caller looked up."""
     if event == 'pull_request':
         return 'pr'
     if event == 'merge_group':
         if freeze:
             return 'frozen'
-        return 'follow' if queue_top is not None else 'queue'
-    if event == 'push' and passed_in_queue:
-        return 'mirror'
+        if queue_top is not None:
+            return 'follow'
+        return 'queue-docs' if docs_only else 'queue'
+    if event == 'push':
+        if docs_only:
+            return 'push-docs'
+        if passed_in_queue:
+            return 'mirror'
     return 'full'
 
 
@@ -147,7 +174,7 @@ def select_pr(paths, metadata):
     """Unknown inputs and changes to the graph itself keep the full PR tier."""
     if not paths:
         return 'pr', []
-    sources = [path for path in paths if not re.fullmatch(r'(?:README|SECURITY|CONTRIBUTING|docs/[^/]+)\.md', path)]
+    sources = [path for path in paths if not is_doc_path(path)]
     if not sources:
         return 'pr-docs', []
     root = Path(metadata['workspace_root'])
@@ -194,16 +221,21 @@ def select_pr(paths, metadata):
 
 
 def pull_request_plan(base):
-    if not re.fullmatch('[0-9a-f]{40}', base):
+    if not SHA_PATTERN.fullmatch(base):
         return 'pr', []
     try:
         def read(*args):
             return subprocess.check_output(args, text=True, timeout=45)
         if read('git', 'rev-parse', 'HEAD^1').strip() != base:
             return 'pr', []
-        paths = read('git', 'diff', '--name-only', '-z', '--no-renames', base, 'HEAD', '--')
+        raw_paths = read('git', 'diff', '--name-only', '-z', '--no-renames', base, 'HEAD', '--')
+        paths = raw_paths.rstrip('\0').split('\0') if raw_paths else []
+        if not paths:
+            return 'pr', []
+        if docs_only_paths(paths):
+            return 'pr-docs', []
         metadata = json.loads(read('cargo', 'metadata', '--locked', '--offline', '--no-deps', '--format-version=1'))
-        return select_pr(paths.rstrip('\0').split('\0'), metadata)
+        return select_pr(paths, metadata)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         print('::warning::Could not classify the pull request. Running the full PR tier.')
         return 'pr', []
@@ -353,6 +385,59 @@ def queue_entries(api, repository, branch, deadline=None):
     return (queue.get('entries') or {}).get('nodes') or []
 
 
+def compare_docs_only(api, base_sha, head_sha):
+    """Whether `head_sha` is strictly ahead of `base_sha` and changes only docs."""
+    if not (SHA_PATTERN.fullmatch(base_sha or '') and SHA_PATTERN.fullmatch(head_sha or '')):
+        return False
+    if base_sha == ZERO_SHA or base_sha == head_sha:
+        return False
+    data = api('GET', f'repos/{{repo}}/compare/{base_sha}...{head_sha}?per_page=1')
+    if (data.get('status') != 'ahead'
+            or data.get('behind_by') != 0
+            or (data.get('merge_base_commit') or {}).get('sha') != base_sha):
+        return False
+    files = data.get('files')
+    if not isinstance(files, list) or not files or len(files) >= COMPARE_FILE_LIMIT:
+        return False
+    paths = []
+    for item in files:
+        if not isinstance(item, dict):
+            return False
+        filename = item.get('filename')
+        if not isinstance(filename, str) or not filename:
+            return False
+        paths.append(filename)
+        previous = item.get('previous_filename')
+        if previous is not None:
+            if not isinstance(previous, str) or not previous:
+                return False
+            paths.append(previous)
+    return docs_only_paths(paths)
+
+
+def passed_on_main(api, sha, branch='main'):
+    """Whether a push run of ci.yml on `branch` passed the CI gate for `sha`."""
+    query = urllib.parse.urlencode({'event': 'push', 'branch': branch, 'head_sha': sha, 'per_page': 20})
+    for run in api('GET', f'repos/{{repo}}/actions/workflows/ci.yml/runs?{query}').get('workflow_runs', []):
+        if run.get('head_sha') != sha or run.get('head_branch') != branch or run.get('event') != 'push':
+            continue
+        attempt = run.get('run_attempt')
+        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt <= 0:
+            continue
+        jobs, page = [], 1
+        while True:
+            batch = api('GET', f'repos/{{repo}}/actions/runs/{run["id"]}/attempts/{attempt}/jobs?per_page=100&page={page}').get('jobs', [])
+            jobs += batch
+            if len(batch) < 100:
+                break
+            page += 1
+        gates = [job for job in jobs if job.get('name') == GATE]
+        if (len(gates) == 1 and gates[0].get('status') == 'completed'
+                and gates[0].get('conclusion') == 'success' and gates[0].get('head_sha') == sha):
+            return True
+    return False
+
+
 def passed_in_queue(api, sha):
     """Whether a merge queue run built this commit itself and passed. The run
     may still be finishing when main is pushed, so its gate job decides."""
@@ -410,6 +495,7 @@ def run_plan(arguments):
     freeze = bool(os.environ.get('MERGE_FREEZE', '').strip())
     queue_top = None
     passed = False
+    docs_only = False
     if event in ('merge_group', 'push'):
         repository = os.environ['GITHUB_REPOSITORY']
         # The plan job has five minutes; its lookups get three, so a slow API
@@ -427,12 +513,26 @@ def run_plan(arguments):
                 queue_top = stack_top(queue_entries(api, repository, branch, deadline), number, branch)
             except (SystemExit, ValueError) as error:
                 print(f'::warning::Could not read the merge queue, so this entry builds for itself: {error}')
+            if queue_top is None:
+                base_sha = os.environ.get('MERGE_GROUP_BASE_SHA', '')
+                try:
+                    docs_only = compare_docs_only(api, base_sha, os.environ['GITHUB_SHA'])
+                except SystemExit as error:
+                    print(f'::warning::Could not classify the merge group diff, so every tier runs: {error}')
         if event == 'push':
+            before = os.environ.get('PUSH_BEFORE_SHA', '')
+            sha = os.environ['GITHUB_SHA']
+            branch = os.environ.get('GITHUB_REF_NAME', 'main')
             try:
-                passed = passed_in_queue(api, os.environ['GITHUB_SHA'])
+                docs_only = compare_docs_only(api, before, sha) and passed_on_main(api, before, branch)
             except SystemExit as error:
-                print(f'::warning::Could not tell whether the merge queue passed this commit, so every tier runs: {error}')
-    mode = mode_for(event, freeze, queue_top, passed)
+                print(f'::warning::Could not classify the push diff, so every tier runs: {error}')
+            if not docs_only:
+                try:
+                    passed = passed_in_queue(api, sha)
+                except SystemExit as error:
+                    print(f'::warning::Could not tell whether the merge queue passed this commit, so every tier runs: {error}')
+    mode = mode_for(event, freeze, queue_top, passed, docs_only)
     packages = []
     if mode == 'pr':
         mode, packages = pull_request_plan(os.environ.get('PR_BASE_SHA', ''))
