@@ -840,7 +840,8 @@ impl OverrideSet {
     /// (directly or via an alias targeting `canonical_name`).
     #[inline]
     pub fn has_workspace_override_for(&self, canonical_name: &str) -> bool {
-        self.inner.has_workspace_targets && self.inner.workspace_target_names.contains(canonical_name)
+        self.inner.has_workspace_targets
+            && self.inner.workspace_target_names.contains(canonical_name)
     }
 
     /// Returns the workspace version when every override entry targeting `canonical_name`
@@ -1659,9 +1660,7 @@ fn parse_version_or_range_target(
         let ws_ver = ws_ver.trim();
         let version = NpmVersion::parse(ws_ver).map_err(|_| OverrideError::InvalidTarget {
             key: raw_key.to_string(),
-            detail: format!(
-                "{trimmed:?} is not an expanded workspace:<semver> version target"
-            ),
+            detail: format!("{trimmed:?} is not an expanded workspace:<semver> version target"),
         })?;
         return Ok(OverrideTarget::WorkspaceVersion {
             raw: format!("workspace:{version}"),
@@ -2801,7 +2800,12 @@ mod tests {
             &map(&[("a", "4.0.0")]),
             &map(&[("b", "3.0.0")]),
             &map(&[("c", "2.0.0")]),
-            &map(&[("a", "1.0.0"), ("b", "1.0.0"), ("c", "1.0.0"), ("d", "1.5.0")]),
+            &map(&[
+                ("a", "1.0.0"),
+                ("b", "1.0.0"),
+                ("c", "1.0.0"),
+                ("d", "1.5.0"),
+            ]),
         )
         .expect("pnpm.overrides must parse");
         assert_eq!(

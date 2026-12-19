@@ -359,7 +359,12 @@ fn compute_workspace_contract_fingerprint_inner(
     hash_record(&mut hasher, 0, &[b"workspace-contract-v1"]);
     let workspace = open_project_directory(workspace_root)?;
     let mut read_buf = Vec::new();
-    for name in ["package.json", "lpm.json", "pnpm-workspace.yaml", ".yarnrc.yml"] {
+    for name in [
+        "package.json",
+        "lpm.json",
+        "pnpm-workspace.yaml",
+        ".yarnrc.yml",
+    ] {
         hash_implicit_project_file(
             &mut hasher,
             &workspace,

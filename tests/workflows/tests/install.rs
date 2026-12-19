@@ -2844,7 +2844,8 @@ async fn install_honors_pnpm_overrides_directly_without_drift_warning() {
     );
     let lockfile = project.read_file("lpm.lock");
     assert!(
-        lockfile.contains("version = \"1.1.0\"") && !lockfile.contains("name = \"leaf-pkg\"\nversion = \"1.0.0\""),
+        lockfile.contains("version = \"1.1.0\"")
+            && !lockfile.contains("name = \"leaf-pkg\"\nversion = \"1.0.0\""),
         "expected leaf-pkg overridden to 1.1.0 via pnpm.overrides:\n{lockfile}"
     );
 }
@@ -22673,19 +22674,13 @@ async fn install_force_skips_incompatible_required_platform_package_while_defaul
     assert_eq!(json["error"]["kind"], "platform_incompatible", "{json}");
     assert_eq!(json["error"]["package"], "aix-only-bin", "{json}");
     assert_eq!(
-        json["error"]["required_by"],
-        "cross-platform-wrapper@1.0.0",
+        json["error"]["required_by"], "cross-platform-wrapper@1.0.0",
         "{json}"
     );
 
     // `--force` must skip the incompatible required platform package and complete install.
     let force_out = lpm_with_registry(&project, &mock.url())
-        .args([
-            "install",
-            "--force",
-            "--no-security-summary",
-            "--no-skills",
-        ])
+        .args(["install", "--force", "--no-security-summary", "--no-skills"])
         .output()
         .expect("force install skipping incompatible required dep");
     assert!(

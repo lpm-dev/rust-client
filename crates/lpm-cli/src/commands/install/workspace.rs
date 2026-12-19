@@ -1982,7 +1982,9 @@ pub(super) fn rewrite_workspace_resolved_sources(
             .is_some_and(|info| info.workspace_versions.contains(&version));
         let member_version = lpm_resolver::NpmVersion::parse(&member.version).ok();
         if !selected_from_workspace
-            || member_version.as_ref().map_or(package.version != member.version, |mv| *mv != version)
+            || member_version
+                .as_ref()
+                .map_or(package.version != member.version, |mv| *mv != version)
         {
             continue;
         }

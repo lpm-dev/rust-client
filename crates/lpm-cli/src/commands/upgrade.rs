@@ -250,7 +250,8 @@ pub async fn run(
         workspace_root_pkg.map(|root| &root.resolutions),
     );
     let pkg_pnpm_overrides = package_json.pnpm_overrides_map();
-    let root_pnpm_overrides = workspace_root_pkg.map(lpm_workspace::PackageJson::pnpm_overrides_map);
+    let root_pnpm_overrides =
+        workspace_root_pkg.map(lpm_workspace::PackageJson::pnpm_overrides_map);
     let raw_pnpm_overrides = merge_override_source(pkg_pnpm_overrides, root_pnpm_overrides);
     let mut root_ref_overrides: HashMap<(lpm_resolver::OverrideSource, String), String> =
         HashMap::new();

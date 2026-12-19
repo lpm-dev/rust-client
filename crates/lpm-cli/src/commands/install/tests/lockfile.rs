@@ -721,7 +721,10 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
     let root_pkg = lpm_workspace::PackageJson {
         overrides: HashMap::from([
             ("vite".to_string(), "workspace:*".to_string()),
-            ("alias-target".to_string(), "workspace:./packages/other".to_string()),
+            (
+                "alias-target".to_string(),
+                "workspace:./packages/other".to_string(),
+            ),
         ]),
         resolutions: HashMap::from([("vite".to_string(), "workspace:^".to_string())]),
         ..Default::default()
@@ -801,7 +804,10 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
     })
     .err()
     .expect("unknown workspace:* override member must fail closed");
-    assert!(unknown_err.to_string().contains("not found"), "{unknown_err}");
+    assert!(
+        unknown_err.to_string().contains("not found"),
+        "{unknown_err}"
+    );
 
     // Raw user-supplied `npm:<pkg>@workspace:<ver>` spoofing must be rejected.
     let spoof_pkg = lpm_workspace::PackageJson {

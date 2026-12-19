@@ -549,9 +549,7 @@ fn raw_lockfile_mentions_lpm_scope(bytes: &[u8]) -> bool {
     bytes.windows(NEEDLE.len()).any(|window| window == NEEDLE)
 }
 
-fn lockfile_has_incompatible_required_platform_package(
-    lockfile: &lpm_lockfile::Lockfile,
-) -> bool {
+fn lockfile_has_incompatible_required_platform_package(lockfile: &lpm_lockfile::Lockfile) -> bool {
     lockfile
         .packages
         .iter()
@@ -656,11 +654,9 @@ fn lockfile_roots_and_routes_match(
         .importers
         .get(".")
         .map(|importer| &importer.pnpm_overrides);
-    if locked_pnpm_overrides
-        .map_or(!catalog_resolutions.pnpm_overrides().is_empty(), |locked| {
-            locked != catalog_resolutions.pnpm_overrides()
-        })
-    {
+    if locked_pnpm_overrides.map_or(!catalog_resolutions.pnpm_overrides().is_empty(), |locked| {
+        locked != catalog_resolutions.pnpm_overrides()
+    }) {
         return false;
     }
     let locked_mode = lockfile
@@ -3106,11 +3102,11 @@ mod tests {
 
         let after = std::fs::read_to_string(project.join(".lpm/install-hash")).unwrap();
         assert!(
-            after.lines().any(|line| line.starts_with("f:v4:")),
-            "slow-path verification should replace v2 proof with v4 stamps:\n{after}"
+            after.lines().any(|line| line.starts_with("f:v5:")),
+            "slow-path verification should replace v2 proof with v5 stamps:\n{after}"
         );
         let upgraded = crate::install_state::SyncNoopLockfileProof::parse_from_state(&after)
-            .expect("replaced v4 proof must parse");
+            .expect("replaced v5 proof must parse");
         assert!(upgraded.pkg_stamp.is_some());
         assert_eq!(upgraded.lock_stamp, lock_stamp);
 

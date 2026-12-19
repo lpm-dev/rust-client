@@ -5087,8 +5087,14 @@ catalogs:
             .catalogs
             .get("default")
             .expect("default catalog present");
-        assert_eq!(default_cat.get("from-pkg").map(String::as_str), Some("1.0.0"));
-        assert_eq!(default_cat.get("from-pnpm").map(String::as_str), Some("2.0.0"));
+        assert_eq!(
+            default_cat.get("from-pkg").map(String::as_str),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            default_cat.get("from-pnpm").map(String::as_str),
+            Some("2.0.0")
+        );
         assert_eq!(
             default_cat.get("from-yarn").map(String::as_str),
             Some("^3.1.0"),
@@ -5177,7 +5183,11 @@ catalogs:
         .unwrap();
         let member = dir.path().join("packages/a");
         fs::create_dir_all(&member).unwrap();
-        fs::write(member.join("package.json"), r#"{"name":"a","version":"1.0.0"}"#).unwrap();
+        fs::write(
+            member.join("package.json"),
+            r#"{"name":"a","version":"1.0.0"}"#,
+        )
+        .unwrap();
         fs::write(
             dir.path().join(".yarnrc.yml"),
             "catalog:\n  typescript: 5.4\n  node-types: 20\ncatalogs:\n  tools:\n    eslint: 9.0\n",

@@ -2973,9 +2973,10 @@ pub(crate) fn filter_unsupported_yarn_resolutions_for_context(
     emit_warnings: bool,
     allow_expanded_workspace: bool,
 ) -> Option<HashMap<String, String>> {
-    if !resolutions.values().any(|v| {
-        is_unsupported_yarn_resolution_protocol_for_context(v, allow_expanded_workspace)
-    }) {
+    if !resolutions
+        .values()
+        .any(|v| is_unsupported_yarn_resolution_protocol_for_context(v, allow_expanded_workspace))
+    {
         return None;
     }
     let mut kept = HashMap::with_capacity(resolutions.len());
@@ -3680,8 +3681,7 @@ fn resolve_override_targets_in_map<'a>(
                     lpm_resolver::spec_without_url_secrets(&expanded)
                 )));
             }
-            if lpm_resolver::exotic_subdep_kind(&expanded).is_some()
-                || expanded.starts_with("jsr:")
+            if lpm_resolver::exotic_subdep_kind(&expanded).is_some() || expanded.starts_with("jsr:")
             {
                 return Err(LpmError::PackageJson(format!(
                     "invalid override `{raw_key}`: referenced `${ref_name}` resolves to non-registry specifier `{}` which cannot be used as an override target",
@@ -5543,7 +5543,10 @@ fn find_platform_package_requirer(
             continue;
         }
         if let Some(id) = target_instance
-            && candidate.dependency_targets.values().any(|dep_id| *dep_id == id)
+            && candidate
+                .dependency_targets
+                .values()
+                .any(|dep_id| *dep_id == id)
         {
             return Some(format!("{}@{}", candidate.name, candidate.version));
         }

@@ -270,9 +270,8 @@ async fn yarnrc_catalogs_install_and_invalidate_freshness_on_edit() {
     let mock = MockRegistry::start().await;
     mount_is_positive_versions(&mock).await;
 
-    let project = TempProject::empty(
-        r#"{"name":"yarn4-root","private":true,"workspaces":["packages/*"]}"#,
-    );
+    let project =
+        TempProject::empty(r#"{"name":"yarn4-root","private":true,"workspaces":["packages/*"]}"#);
     project.write_file(
         ".yarnrc.yml",
         "nodeLinker: node-modules\ncatalog:\n  is-positive: '1.0.0'\n",
@@ -300,9 +299,10 @@ async fn yarnrc_catalogs_install_and_invalidate_freshness_on_edit() {
     );
     let second = run_install(&project, &mock, &[]);
     assert!(second.status.success(), "{}", output_text(&second));
-    let second_lock = lpm_lockfile::Lockfile::read_for_project(&project.path().join("packages/app"))
-        .unwrap()
-        .lockfile;
+    let second_lock =
+        lpm_lockfile::Lockfile::read_for_project(&project.path().join("packages/app"))
+            .unwrap()
+            .lockfile;
     assert_eq!(
         second_lock.catalogs["default"]["is-positive"].version,
         "2.0.0"

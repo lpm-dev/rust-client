@@ -151,8 +151,7 @@ impl NpmRange {
             return tagged_version == Some(version);
         }
         if spec.extra.is_empty() && spec.primary == "latest" {
-            tagged_version == Some(version)
-                || (self.satisfies(version) && tagged_version.is_none_or(|latest| version <= latest))
+            self.satisfies(version) && tagged_version.is_none_or(|latest| version <= latest)
         } else {
             tagged_version == Some(version)
         }
@@ -827,10 +826,10 @@ mod tests {
         let alpha_older = NpmVersion::parse("11.37.2-alpha.0").unwrap();
         let stable = NpmVersion::parse("1.0.0").unwrap();
 
-        // Standard node-semver range semantics remain unchanged for `NpmRange::satisfies`.
+        // Standard node-semver range semantics remain unchanged for `NpmRange::satisfies`
+        // and `"latest"` on packages that have stable releases.
         assert!(!star.satisfies(&alpha));
-        // Explicit `dist-tags.latest` pointing at a prerelease satisfies `"latest"`.
-        assert!(latest.satisfies_with_dist_tag(&alpha, Some(&alpha)));
+        assert!(!latest.satisfies_with_dist_tag(&alpha, Some(&alpha)));
 
         // Prerelease-only package: `*` and `latest` match prereleases.
         let prerelease_only = crate::provider::CachedPackageInfo::from_manifest_versions(
@@ -932,8 +931,20 @@ mod tests {
         // PubGrub fallback must also match prerelease-only packages for `""`, `"x"`, and tagless `"latest"`.
         let x_range = NpmRange::parse("x").unwrap();
         let avail = vec![alpha.clone(), alpha_older];
-        assert!(empty.to_pubgrub_ranges_with_dist_tag(&avail, None).contains(&alpha));
-        assert!(x_range.to_pubgrub_ranges_with_dist_tag(&avail, None).contains(&alpha));
-        assert!(latest.to_pubgrub_ranges_with_dist_tag(&avail, None).contains(&alpha));
+        assert!(
+            empty
+                .to_pubgrub_ranges_with_dist_tag(&avail, None)
+                .contains(&alpha)
+        );
+        assert!(
+            x_range
+                .to_pubgrub_ranges_with_dist_tag(&avail, None)
+                .contains(&alpha)
+        );
+        assert!(
+            latest
+                .to_pubgrub_ranges_with_dist_tag(&avail, None)
+                .contains(&alpha)
+        );
     }
 }

@@ -1091,7 +1091,9 @@ async fn install_re_resolves_when_lockfile_lacks_package_extensions_fingerprint(
 
     let hash_path = project.path().join(".lpm/install-hash");
     if let Ok(hash_text) = std::fs::read_to_string(&hash_path) {
-        let downgraded = hash_text.replace("f:v4:", "f:v3:");
+        let downgraded = hash_text
+            .replace("f:v5:", "f:v3:")
+            .replace("f:v4:", "f:v3:");
         std::fs::write(&hash_path, downgraded).unwrap();
     }
 
@@ -1183,11 +1185,13 @@ async fn pnpm_package_extensions_keeps_existing_manifest_dependency_and_adds_mis
     );
     let lock = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
     assert!(
-        lock.contains("existing-dep@1.0.0") || lock.contains("name = \"existing-dep\"\nversion = \"1.0.0\""),
+        lock.contains("existing-dep@1.0.0")
+            || lock.contains("name = \"existing-dep\"\nversion = \"1.0.0\""),
         "manifest's existing-dep@1.0.0 must be preserved:\n{lock}"
     );
     assert!(
-        !lock.contains("existing-dep@2.0.0") && !lock.contains("name = \"existing-dep\"\nversion = \"2.0.0\""),
+        !lock.contains("existing-dep@2.0.0")
+            && !lock.contains("name = \"existing-dep\"\nversion = \"2.0.0\""),
         "pnpm packageExtensions must not overwrite existing manifest dependency to 2.0.0:\n{lock}"
     );
     assert!(
