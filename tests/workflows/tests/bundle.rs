@@ -8,45 +8,21 @@ use std::os::unix::fs::PermissionsExt;
 
 #[cfg(unix)]
 use support::assertions::parse_json_output;
+#[cfg(unix)]
+use support::tool_fixtures::{
+    bundled_engine_sidecar_packages, bundled_engine_version, current_tool_platform,
+    hash_directory_tree_for_test,
+};
 use support::{TempProject, lpm};
 
 #[cfg(unix)]
-const ROLLDOWN_VERSION: &str = "1.5.1";
-#[cfg(unix)]
-const ROLLDOWN_ROOT_TARBALL_URL: &str = "https://registry.npmjs.org/rolldown/-/rolldown-1.5.1.tgz";
-#[cfg(unix)]
-const ROLLDOWN_ROOT_TARBALL_INTEGRITY: &str = "sha512-KWyt0TfYKmhdnGQk1+fXT2KWrH6bwdBL3hbUk4or2hA5NO3pVaKSY4905CwzntZi1pXIp9tcKNazviqlm0JAwQ==";
-#[cfg(unix)]
-const ROLLDOWN_PLUGINUTILS_TARBALL_URL: &str =
-    "https://registry.npmjs.org/@rolldown/pluginutils/-/pluginutils-1.0.1.tgz";
-#[cfg(unix)]
-const ROLLDOWN_PLUGINUTILS_TARBALL_INTEGRITY: &str = "sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==";
-#[cfg(unix)]
-const OXC_TYPES_TARBALL_URL: &str =
-    "https://registry.npmjs.org/@oxc-project/types/-/types-0.163.0.tgz";
-#[cfg(unix)]
-const OXC_TYPES_TARBALL_INTEGRITY: &str = "sha512-qhrnX/CaAe5hmDfzReWpZifJ7hJ7hfR4ChsDF355GjyoQAJjB2wXy5aFvJqpNCu1sEevUO45REl7JgtF1X+y8w==";
-
-#[cfg(unix)]
-fn current_bundle_platform() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "darwin-arm64",
-        ("macos", "x86_64") => "darwin-x64",
-        ("linux", "x86_64") => "linux-x64",
-        ("linux", "arm") => "linux-arm",
-        ("linux", "aarch64") => "linux-arm64",
-        ("windows", "x86_64") => "win-x64",
-        ("windows", "aarch64") => "win-arm64",
-        other => panic!("unsupported rolldown test platform: {other:?}"),
-    }
+fn rolldown_version() -> &'static str {
+    bundled_engine_version("rolldown")
 }
 
 #[cfg(unix)]
-fn normalize_rel_path(path: &std::path::Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+fn current_bundle_platform() -> &'static str {
+    current_tool_platform()
 }
 
 #[cfg(unix)]
@@ -59,60 +35,11 @@ fn seeded_rolldown_sidecar_packages_for_version(
     version: &str,
     platform: &str,
 ) -> Vec<serde_json::Value> {
-    if version != ROLLDOWN_VERSION {
+    if version != rolldown_version() {
         return fake_rolldown_sidecar_packages_for_version(version, platform);
     }
 
-    let (binding_subdir, binding_url, binding_integrity) = match platform {
-        "darwin-arm64" => (
-            "node_modules/@rolldown/binding-darwin-arm64",
-            "https://registry.npmjs.org/@rolldown/binding-darwin-arm64/-/binding-darwin-arm64-1.5.1.tgz",
-            "sha512-rLXMSLD/YiQp+rvjB8lQZXILCLvt1fXTUkHF72tkCo0YaKA4zHD/L3KltDIWybiiFCixlfFeZxcC/wNnTNRzuA==",
-        ),
-        "darwin-x64" => (
-            "node_modules/@rolldown/binding-darwin-x64",
-            "https://registry.npmjs.org/@rolldown/binding-darwin-x64/-/binding-darwin-x64-1.5.1.tgz",
-            "sha512-0jj1HVC0M+ofl/6/URm/LtD3YvOhyUsVjBtVvJyaNE4OAY8xLTz7M0+25YxHTPV/ryiAyEvGOSv1HTnUNd2DXQ==",
-        ),
-        "linux-x64" => (
-            "node_modules/@rolldown/binding-linux-x64-gnu",
-            "https://registry.npmjs.org/@rolldown/binding-linux-x64-gnu/-/binding-linux-x64-gnu-1.5.1.tgz",
-            "sha512-yzBS3zezW2JNz2r7yaMNafe5A6bJ+Tno/ZaKPsNDF6Kocor7Km+Hom+OBOw00FwtwfFT7d0uIlT+7S8yT+D45Q==",
-        ),
-        "linux-arm64" => (
-            "node_modules/@rolldown/binding-linux-arm64-gnu",
-            "https://registry.npmjs.org/@rolldown/binding-linux-arm64-gnu/-/binding-linux-arm64-gnu-1.5.1.tgz",
-            "sha512-vvm+sVfYdnlvOS4dnwQcbb073UofKXT/zKkexXfOpo1JvYfLjQZypfQoKNLCmuft1+T4uvcNvmJKVAPox2gXbQ==",
-        ),
-        other => panic!("unsupported seeded rolldown platform: {other}"),
-    };
-
-    vec![
-        serde_json::json!({
-            "install_subdir": "",
-            "tarball_url": ROLLDOWN_ROOT_TARBALL_URL,
-            "tarball_integrity": ROLLDOWN_ROOT_TARBALL_INTEGRITY,
-            "tarball_sha256": "test-sha256-root",
-        }),
-        serde_json::json!({
-            "install_subdir": "node_modules/@rolldown/pluginutils",
-            "tarball_url": ROLLDOWN_PLUGINUTILS_TARBALL_URL,
-            "tarball_integrity": ROLLDOWN_PLUGINUTILS_TARBALL_INTEGRITY,
-            "tarball_sha256": "test-sha256-pluginutils",
-        }),
-        serde_json::json!({
-            "install_subdir": "node_modules/@oxc-project/types",
-            "tarball_url": OXC_TYPES_TARBALL_URL,
-            "tarball_integrity": OXC_TYPES_TARBALL_INTEGRITY,
-            "tarball_sha256": "test-sha256-oxc-types",
-        }),
-        serde_json::json!({
-            "install_subdir": binding_subdir,
-            "tarball_url": binding_url,
-            "tarball_integrity": binding_integrity,
-            "tarball_sha256": "test-sha256-binding",
-        }),
-    ]
+    bundled_engine_sidecar_packages("rolldown", platform)
 }
 
 #[cfg(unix)]
@@ -120,13 +47,9 @@ fn fake_rolldown_sidecar_packages_for_version(
     version: &str,
     platform: &str,
 ) -> Vec<serde_json::Value> {
-    let binding_subdir = match platform {
-        "darwin-arm64" => "node_modules/@rolldown/binding-darwin-arm64",
-        "darwin-x64" => "node_modules/@rolldown/binding-darwin-x64",
-        "linux-x64" => "node_modules/@rolldown/binding-linux-x64-gnu",
-        "linux-arm64" => "node_modules/@rolldown/binding-linux-arm64-gnu",
-        other => panic!("unsupported seeded rolldown platform: {other}"),
-    };
+    let binding_package = lpm_plugin::rolldown_binding_package_for_platform(platform)
+        .unwrap_or_else(|e| panic!("unsupported seeded rolldown platform {platform}: {e}"));
+    let binding_subdir = format!("node_modules/{binding_package}");
 
     vec![
         serde_json::json!({
@@ -157,55 +80,6 @@ fn fake_rolldown_sidecar_packages_for_version(
 }
 
 #[cfg(unix)]
-fn hash_directory_tree_for_test(root: &std::path::Path) -> String {
-    use sha2::Digest;
-    use std::io::Read;
-
-    fn collect_files(
-        root: &std::path::Path,
-        current: &std::path::Path,
-        rel_files: &mut Vec<std::path::PathBuf>,
-    ) {
-        for entry in std::fs::read_dir(current).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let file_type = entry.file_type().unwrap();
-            if file_type.is_dir() {
-                collect_files(root, &path, rel_files);
-            } else {
-                let rel = path.strip_prefix(root).unwrap().to_path_buf();
-                if rel.as_path() == std::path::Path::new(".lpm-engine.json") {
-                    continue;
-                }
-                rel_files.push(rel);
-            }
-        }
-    }
-
-    let mut rel_files = Vec::new();
-    collect_files(root, root, &mut rel_files);
-    rel_files.sort();
-
-    let mut hasher = sha2::Sha256::new();
-    for rel in rel_files {
-        hasher.update(normalize_rel_path(&rel).as_bytes());
-        hasher.update([0]);
-        let mut file = std::fs::File::open(root.join(&rel)).unwrap();
-        let mut buf = [0_u8; 64 * 1024];
-        loop {
-            let read = file.read(&mut buf).unwrap();
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buf[..read]);
-        }
-        hasher.update([0]);
-    }
-
-    hex::encode(hasher.finalize())
-}
-
-#[cfg(unix)]
 fn write_unix_executable(path: &std::path::Path, content: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("failed to create executable parent dir");
@@ -220,7 +94,7 @@ fn write_unix_executable(path: &std::path::Path, content: &str) {
 
 #[cfg(unix)]
 fn seed_fake_rolldown_engine(project: &TempProject, marker_file: &std::path::Path) {
-    seed_fake_rolldown_engine_version(project, marker_file, ROLLDOWN_VERSION, false);
+    seed_fake_rolldown_engine_version(project, marker_file, rolldown_version(), false);
 }
 
 #[cfg(unix)]
@@ -372,8 +246,9 @@ fn bundle_uses_seeded_managed_rolldown_engine_with_lpm_flags() {
         String::from_utf8_lossy(&output.stderr),
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_phase = format!("› Bundling with Rolldown {}", rolldown_version());
     assert!(
-        stderr.contains("› Bundling with Rolldown 1.5.1"),
+        stderr.contains(&expected_phase),
         "bundle must use a slim phase line, got:\n{stderr}"
     );
     assert!(
@@ -700,7 +575,7 @@ fn bundle_single_json_keeps_one_envelope_and_child_failure_code() {
     seed_fake_rolldown_engine(&project, &project.home().join("unused"));
     replace_seeded_rolldown_script(
         &project,
-        ROLLDOWN_VERSION,
+        rolldown_version(),
         "console.log('bundle output');console.error('bundle error');process.exit(7);",
     );
     let output = lpm(&project).args(["bundle", "--json"]).output().unwrap();
@@ -719,7 +594,7 @@ fn bundle_json_caps_multibyte_diagnostics_without_panicking() {
     seed_fake_rolldown_engine(&project, &project.home().join("unused"));
     replace_seeded_rolldown_script(
         &project,
-        ROLLDOWN_VERSION,
+        rolldown_version(),
         "import {writeSync} from 'node:fs';const chunk='€'.repeat(4096);for(let i=0;i<1024;i++)writeSync(1,chunk);process.exit(7);",
     );
     let output = lpm(&project)
@@ -738,15 +613,16 @@ fn bundle_json_caps_multibyte_diagnostics_without_panicking() {
 #[test]
 fn bundle_workspace_preserves_root_and_member_pins_from_each_cwd() {
     let project = TempProject::from_fixture("workspace-monorepo");
+    let rolldown_ver = rolldown_version();
     project.write_file(
         "lpm.json",
-        &serde_json::json!({"tools":{"rolldown":ROLLDOWN_VERSION}}).to_string(),
+        &serde_json::json!({"tools":{"rolldown":rolldown_ver}}).to_string(),
     );
     project.write_file(
         "packages/utils/lpm.json",
         r#"{"tools":{"rolldown":"1.1.2"}}"#,
     );
-    for (version, approve) in [(ROLLDOWN_VERSION, false), ("1.1.2", true)] {
+    for (version, approve) in [(rolldown_ver, false), ("1.1.2", true)] {
         seed_fake_rolldown_engine_version(
             &project,
             &project.home().join("unused"),
@@ -777,8 +653,8 @@ fn bundle_workspace_preserves_root_and_member_pins_from_each_cwd() {
         );
         for (member, expected) in [
             ("utils", "1.1.2"),
-            ("core", ROLLDOWN_VERSION),
-            ("app", ROLLDOWN_VERSION),
+            ("core", rolldown_ver),
+            ("app", rolldown_ver),
         ] {
             assert_eq!(
                 project.read_file(&format!("packages/{member}/selected-version")),
@@ -808,7 +684,7 @@ fn bundle_workspace_processes_can_reach_a_shared_barrier_concurrently() {
     let gate = serde_json::to_string(&project.path().join("gate")).unwrap();
     replace_seeded_rolldown_script(
         &project,
-        ROLLDOWN_VERSION,
+        rolldown_version(),
         &format!(
             "import fs from 'node:fs';fs.mkdirSync({gate},{{recursive:true}});fs.writeFileSync({gate}+'/'+process.pid,'');const started=Date.now();const timer=setInterval(()=>{{if(fs.readdirSync({gate}).length==={count}){{clearInterval(timer)}}else if(Date.now()-started>3000)process.exit(7)}},10);"
         ),
@@ -1001,7 +877,7 @@ fn assert_bundle_stop(args: &[&str], workspace: bool, json: bool) {
     seed_fake_rolldown_engine(&project, &project.home().join("unused"));
     replace_seeded_rolldown_script(
         &project,
-        ROLLDOWN_VERSION,
+        rolldown_version(),
         "import {writeFileSync} from 'node:fs';writeFileSync('started','yes');import {spawn} from 'node:child_process';spawn(process.execPath,['-e',\"setInterval(()=>require('fs').appendFileSync(process.env.BUNDLE_HEARTBEAT,'x'),20)\"],{stdio:'inherit'});setInterval(()=>{},1000);",
     );
     let mut command = support::lpm_spawnable(&project);
@@ -1139,9 +1015,10 @@ fn bundle_nested_invocation_keeps_project_pin_and_current_directory() {
 fn bundle_filtered_watch_validates_root_config_and_aggregates_child_failure() {
     let project = TempProject::empty(r#"{"name":"root","workspaces":["packages/*"]}"#);
     project.write_file("packages/a/package.json", r#"{"name":"a"}"#);
+    let rolldown_ver = rolldown_version();
     project.write_file(
         "packages/a/lpm.json",
-        &serde_json::json!({"tools":{"rolldown":ROLLDOWN_VERSION}}).to_string(),
+        &serde_json::json!({"tools":{"rolldown":rolldown_ver}}).to_string(),
     );
     let marker = project.home().join("calls");
     seed_fake_rolldown_engine(&project, &marker);
@@ -1153,7 +1030,7 @@ fn bundle_filtered_watch_validates_root_config_and_aggregates_child_failure() {
     assert!(!invalid.status.success());
     assert!(!marker.exists());
     project.write_file("lpm.json", "{}");
-    replace_seeded_rolldown_script(&project, ROLLDOWN_VERSION, "process.exit(7)");
+    replace_seeded_rolldown_script(&project, rolldown_ver, "process.exit(7)");
     let failed = lpm(&project)
         .args(["bundle", "--filter", "a", "--", "--watch"])
         .output()
