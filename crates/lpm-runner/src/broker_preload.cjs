@@ -194,9 +194,16 @@
     return { host: rawHost, port: 0 };
   }
 
-  function createProxyTunnelSocket(targetHost, targetPort, tlsOpts, onSocket) {
+  function createProxyTunnelSocket(
+    targetHost,
+    targetPort,
+    tlsOpts,
+    onSocket,
+    tunnelControl
+  ) {
     const net = require('node:net');
     const tls = require('node:tls');
+    const control = tunnelControl || {};
     let parsedProxy;
     try {
       parsedProxy = new URL(process.env.HTTPS_PROXY || process.env.https_proxy);
@@ -224,24 +231,77 @@
 
     const rawSock = net.connect(proxyPort, proxyHost);
     let settled = false;
+    let tlsSettled = false;
+    let tlsSocket = null;
     let buf = Buffer.alloc(0);
 
-    function cleanup() {
+    function clearControlHooks() {
+      control.cancel = null;
+      control.updateTimeout = null;
+    }
+
+    function onCallerTimeout() {
+      if (tlsSettled || control.cancelled) return;
+      if (control.req) {
+        control.req.emit('timeout');
+      }
+    }
+
+    function applySocketTimeout(sock, fallbackCb) {
+      if (!sock || sock.destroyed) return;
+      sock.removeListener('timeout', onCallerTimeout);
+      sock.removeListener('timeout', fallbackCb);
+      if (control.timeoutMs > 0) {
+        sock.setTimeout(control.timeoutMs, onCallerTimeout);
+      } else {
+        sock.setTimeout(30_000, fallbackCb);
+      }
+    }
+
+    function failRequest(err) {
+      clearControlHooks();
+      if (control.req && typeof control.req.onSocket === 'function') {
+        control.req.onSocket(null, err);
+      } else {
+        onSocket(err);
+      }
+    }
+
+    function cleanupRaw(removeErrorListener) {
       rawSock.setTimeout(0);
       rawSock.removeListener('data', onData);
-      rawSock.removeListener('error', fail);
+      if (removeErrorListener) {
+        rawSock.removeListener('error', fail);
+      }
       rawSock.removeListener('end', onEarlyClose);
       rawSock.removeListener('close', onEarlyClose);
       rawSock.removeListener('timeout', onTimeout);
+      rawSock.removeListener('timeout', onCallerTimeout);
+    }
+
+    function cleanupTls(removeErrorListener) {
+      if (!tlsSocket) return;
+      tlsSocket.setTimeout(0);
+      if (removeErrorListener) {
+        tlsSocket.removeListener('error', onTlsError);
+      }
+      tlsSocket.removeListener('close', onTlsClose);
+      tlsSocket.removeListener('timeout', onTlsTimeout);
+      tlsSocket.removeListener('timeout', onCallerTimeout);
     }
 
     function fail(err) {
       if (settled) return;
       settled = true;
-      cleanup();
+      tlsSettled = true;
+      // Keep `fail` attached as an error listener while rawSock tears down so
+      // any secondary/late socket error cannot surface as uncaughtException.
+      cleanupRaw(false);
       buf = Buffer.alloc(0);
-      rawSock.destroy();
-      onSocket(err);
+      if (!rawSock.destroyed) {
+        rawSock.destroy();
+      }
+      failRequest(err);
     }
 
     function onEarlyClose() {
@@ -252,11 +312,68 @@
       fail(new Error('HTTPS proxy CONNECT timed out'));
     }
 
-    rawSock.setTimeout(30_000, onTimeout);
-    rawSock.once('error', fail);
+    function onTlsError(err) {
+      if (tlsSettled) return;
+      tlsSettled = true;
+      // Keep `onTlsError` attached during teardown so any late error forwarded
+      // from rawSock cannot become an uncaughtException.
+      cleanupTls(false);
+      if (tlsSocket && !tlsSocket.destroyed) {
+        tlsSocket.destroy();
+      }
+      failRequest(err);
+    }
+
+    function onTlsClose() {
+      if (tlsSettled) return;
+      tlsSettled = true;
+      cleanupTls(false);
+      failRequest(new Error('TLS handshake closed before completing'));
+    }
+
+    function onTlsTimeout() {
+      onTlsError(new Error('HTTPS proxy TLS handshake timed out'));
+    }
+
+    control.cancel = function cancelTunnel() {
+      if (tlsSettled) return;
+      settled = true;
+      tlsSettled = true;
+      clearControlHooks();
+      buf = Buffer.alloc(0);
+      if (tlsSocket) {
+        cleanupTls(false);
+        if (!tlsSocket.destroyed) {
+          tlsSocket.destroy();
+        }
+      } else {
+        cleanupRaw(false);
+        if (!rawSock.destroyed) {
+          rawSock.destroy();
+        }
+      }
+      // Hand control back to ClientRequest.onSocket -> onSocketNT, which sees
+      // `req.destroyed === true` and emits the caller's error (or ECONNRESET) + 'close'.
+      if (control.req && typeof control.req.onSocket === 'function') {
+        control.req.onSocket(null);
+      }
+    };
+
+    control.updateTimeout = function updateTunnelTimeout() {
+      if (tlsSettled || control.cancelled) return;
+      if (tlsSocket) {
+        applySocketTimeout(tlsSocket, onTlsTimeout);
+      } else {
+        applySocketTimeout(rawSock, onTimeout);
+      }
+    };
+
+    applySocketTimeout(rawSock, onTimeout);
+    rawSock.on('error', fail);
     rawSock.once('end', onEarlyClose);
     rawSock.once('close', onEarlyClose);
     rawSock.once('connect', () => {
+      if (settled || control.cancelled) return;
       rawSock.write(connectHead);
     });
 
@@ -278,7 +395,9 @@
       }
       const leftover = buf.subarray(headerEnd + 4);
       settled = true;
-      cleanup();
+      // Remove `fail` only once rawSock is handed to tls.connect, which
+      // installs TLSSocket's own error forwarder on rawSock.
+      cleanupRaw(true);
       buf = Buffer.alloc(0);
       if (leftover.length > 0) {
         rawSock.unshift(leftover);
@@ -296,8 +415,33 @@
       } else {
         delete tlsOptsOut.servername;
       }
-      const tlsSocket = tls.connect(tlsOptsOut);
-      onSocket(null, tlsSocket);
+      // Wait for the TLS handshake to complete before handing the socket to
+      // http.ClientRequest. Passing an already-connected raw TCP socket into
+      // tls.connect() leaves `tlsSocket.connecting === false`; on Node 22.24+,
+      // onSocketNT checks `Agent.hasPendingRead(socket)` (`MSG_PEEK`) and
+      // aborts with ECONNRESET if ServerHello bytes arrive in the OS buffer
+      // before onSocketNT runs.
+      try {
+        tlsSocket = tls.connect(tlsOptsOut, () => {
+          if (tlsSettled) return;
+          tlsSettled = true;
+          clearControlHooks();
+          cleanupTls(true);
+          if (control.timeoutMs > 0) {
+            tlsSocket.setTimeout(control.timeoutMs);
+          }
+          onSocket(null, tlsSocket);
+        });
+      } catch (err) {
+        tlsSettled = true;
+        rawSock.on('error', () => {});
+        if (!rawSock.destroyed) rawSock.destroy();
+        failRequest(err);
+        return;
+      }
+      applySocketTimeout(tlsSocket, onTlsTimeout);
+      tlsSocket.on('error', onTlsError);
+      tlsSocket.once('close', onTlsClose);
     }
 
     rawSock.on('data', onData);
@@ -350,6 +494,14 @@
         return origHttpsRequest.apply(this, arguments);
       }
 
+      const tunnelControl = {
+        req: null,
+        cancelled: false,
+        cancel: null,
+        timeoutMs: typeof opts.timeout === 'number' && opts.timeout > 0 ? opts.timeout : 0,
+        updateTimeout: null,
+      };
+
       const patchedOpts = Object.assign({}, opts, {
         // Must be undefined (not false) so http.ClientRequest invokes createConnection,
         // and defaultPort/protocol/hostname/port must be pinned so Node does not
@@ -371,15 +523,49 @@
               ca: connOpts.ca,
               ALPNProtocols: ['http/1.1'],
             },
-            onCreate
+            onCreate,
+            tunnelControl
           );
         },
       });
 
-      if (targetUrl) {
-        return origHttpsRequest.call(this, targetUrl, patchedOpts, callback);
+      const req = targetUrl
+        ? origHttpsRequest.call(this, targetUrl, patchedOpts, callback)
+        : origHttpsRequest.call(this, patchedOpts, callback);
+      tunnelControl.req = req;
+
+      const origDestroy = req.destroy;
+      req.destroy = function lpmDestroy(err) {
+        const res = origDestroy.call(this, err);
+        if (!tunnelControl.cancelled) {
+          tunnelControl.cancelled = true;
+          if (typeof tunnelControl.cancel === 'function') {
+            tunnelControl.cancel();
+          }
+        }
+        return res;
+      };
+
+      const origSetTimeout = req.setTimeout;
+      req.setTimeout = function lpmSetTimeout(msecs, timeoutCb) {
+        const res = origSetTimeout.call(this, msecs, timeoutCb);
+        if (!this.socket && typeof msecs === 'number') {
+          tunnelControl.timeoutMs = msecs > 0 ? msecs : 0;
+          if (typeof tunnelControl.updateTimeout === 'function') {
+            tunnelControl.updateTimeout(tunnelControl.timeoutMs);
+          }
+        }
+        return res;
+      };
+
+      if (req.destroyed && !tunnelControl.cancelled) {
+        tunnelControl.cancelled = true;
+        if (typeof tunnelControl.cancel === 'function') {
+          tunnelControl.cancel();
+        }
       }
-      return origHttpsRequest.call(this, patchedOpts, callback);
+
+      return req;
     };
   }
 })();
