@@ -222,6 +222,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
             &indexes,
             &mut parsed_peers_cache,
             &slots,
+            &roots,
             &overrides,
             auto_install_peers,
             &policies,
@@ -243,6 +244,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
                     &indexes,
                     &mut parsed_peers_cache,
                     &slots,
+                    &roots,
                     &overrides,
                     auto_install_peers,
                     &policies,
@@ -273,6 +275,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
                     &indexes,
                     &mut parsed_peers_cache,
                     &slots,
+                    &roots,
                     &overrides,
                     auto_install_peers,
                     &policies,
@@ -321,6 +324,7 @@ pub async fn resolve_greedy_fused_workspace_with_cache_options_policy_and_select
                 &indexes,
                 &mut parsed_peers_cache,
                 &slots,
+                &roots,
                 &overrides,
                 auto_install_peers,
                 &policies,
@@ -486,6 +490,7 @@ async fn project_hydrating_peer_histories(
     indexes: &UnionIndexes,
     parsed_peers_cache: &mut [Option<Vec<ParsedUnionPeer>>],
     slots: &[Option<Vec<RootSlot>>],
+    roots: &[RootDependencies],
     overrides: &OverrideSet,
     auto_install_peers: bool,
     policies: &[ResolverPolicy],
@@ -501,6 +506,7 @@ async fn project_hydrating_peer_histories(
             indexes,
             parsed_peers_cache,
             slots,
+            roots,
             overrides,
             auto_install_peers,
             policies,
@@ -904,6 +910,7 @@ struct ImporterProjectionContext<'a> {
     workspace_specs: Option<&'a WorkspaceSpecs>,
     histories: &'a PeerHistories,
     importer_index: usize,
+    root_package: Option<&'a (String, crate::NpmVersion)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -912,6 +919,7 @@ fn project_union_result(
     indexes: &UnionIndexes,
     parsed_peers_cache: &mut [Option<Vec<ParsedUnionPeer>>],
     slots: &[Option<Vec<RootSlot>>],
+    roots: &[RootDependencies],
     overrides: &OverrideSet,
     auto_install_peers: bool,
     policies: &[ResolverPolicy],
@@ -950,6 +958,9 @@ fn project_union_result(
             workspace_specs,
             histories,
             importer_index: root_index,
+            root_package: roots
+                .get(root_index)
+                .and_then(|root| root.root_package.as_ref()),
         };
         let result = project_importer(root_slots, &context, parsed_peers_cache)?;
         match result {
@@ -1542,6 +1553,24 @@ fn project_peer_context(
                 continue;
             };
             let open = |edge: &EvaluatedPeerEdge| edge.bound_target.is_none() && !edge.settled;
+            if let Some((self_name, _)) = context.root_package {
+                let mut settled_any = false;
+                for &edge_idx in edge_indices {
+                    let edge = &mut edges[edge_idx];
+                    if open(edge)
+                        && !edge.overridden
+                        && edge.peer_name == *self_name
+                        && edge.target == *self_name
+                    {
+                        edge.settled = true;
+                        settled_any = true;
+                    }
+                }
+                if settled_any && edge_indices.iter().all(|&edge_idx| !open(&edges[edge_idx])) {
+                    unbound_targets.remove(&canonical);
+                    continue;
+                }
+            }
             let declared_root = |edge: &EvaluatedPeerEdge| {
                 (!edge.overridden)
                     .then(|| importer_roots.get(edge.peer_name.as_str()))

@@ -1490,6 +1490,7 @@ fn stale_detection_finds_packages_without_scripts() {
             "phantom".into(),
         ]),
         minimum_release_age_secs: 0,
+        denied_build_packages: std::collections::HashSet::new(),
     };
     let scriptable = [
         ScriptablePackage {
@@ -1576,6 +1577,7 @@ fn rich_policy_with(
     SecurityPolicy {
         trusted_dependencies: TrustedDependencies::Rich(map),
         minimum_release_age_secs: 0,
+        denied_build_packages: std::collections::HashSet::new(),
     }
 }
 
@@ -1615,6 +1617,7 @@ fn build_strict_gate_legacy_bare_name_runs_with_warning() {
     let policy = SecurityPolicy {
         trusted_dependencies: TrustedDependencies::Legacy(vec!["esbuild".to_string()]),
         minimum_release_age_secs: 0,
+        denied_build_packages: std::collections::HashSet::new(),
     };
     let trust =
         policy.can_run_scripts_strict("esbuild", "0.25.1", Some("sha512-x"), Some("sha256-y"));
@@ -1650,6 +1653,7 @@ fn build_strict_gate_legacy_upgraded_at_star_does_not_auto_trust() {
     let policy = SecurityPolicy {
         trusted_dependencies: td,
         minimum_release_age_secs: 0,
+        denied_build_packages: std::collections::HashSet::new(),
     };
     let trust =
         policy.can_run_scripts_strict("esbuild", "0.25.1", Some("sha512-x"), Some("sha256-y"));

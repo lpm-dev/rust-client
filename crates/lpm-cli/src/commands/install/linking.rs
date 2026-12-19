@@ -533,9 +533,116 @@ pub(super) fn relink_bins_after_lifecycle_build(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pnpm_hoist_glob_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let p = pattern.as_bytes();
+    let s = name.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_pnpm_public_hoist_patterns(patterns: &[String], name: &str) -> bool {
+    let mut positive_matched = false;
+    for raw in patterns {
+        let pattern = raw.trim();
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if pnpm_hoist_glob_matches(negated, name) {
+                return false;
+            }
+        } else if pnpm_hoist_glob_matches(pattern, name) {
+            positive_matched = true;
+        }
+    }
+    positive_matched
+}
+
+fn apply_pnpm_public_hoist_patterns(
+    project_dir: &Path,
+    v2_targets: &mut [lpm_linker::v2::V2Target],
+    package_name: Option<&str>,
+) {
+    let patterns = lpm_workspace::read_pnpm_workspace_public_hoist_patterns(project_dir);
+    if patterns.is_empty() {
+        return;
+    }
+
+    let mut claimed: HashSet<String> = HashSet::new();
+    if let Some(self_name) = package_name {
+        claimed.insert(self_name.to_string());
+    }
+    for v2t in v2_targets.iter() {
+        if let Some(names) = &v2t.target.root_link_names {
+            for name in names {
+                claimed.insert(name.clone());
+            }
+        } else if v2t.target.is_direct {
+            claimed.insert(v2t.target.name.clone());
+        }
+    }
+
+    // Pick one deterministic highest-semver candidate per unclaimed matching transitive name.
+    let mut best_by_name: HashMap<String, (usize, Option<lpm_semver::Version>)> = HashMap::new();
+    for (idx, v2t) in v2_targets.iter().enumerate() {
+        let name = &v2t.target.name;
+        if claimed.contains(name) || !matches_pnpm_public_hoist_patterns(&patterns, name) {
+            continue;
+        }
+        let parsed = lpm_semver::Version::parse(&v2t.target.version).ok();
+        let replace = match best_by_name.get(name) {
+            None => true,
+            Some((best_idx, best_ver)) => match (&parsed, best_ver) {
+                (Some(a), Some(b)) => a > b,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => v2t.target.version > v2_targets[*best_idx].target.version,
+            },
+        };
+        if replace {
+            best_by_name.insert(name.clone(), (idx, parsed));
+        }
+    }
+
+    for (name, (idx, _)) in best_by_name {
+        let target = Arc::make_mut(&mut v2_targets[idx].target);
+        match &mut target.root_link_names {
+            Some(names) => {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            None => {
+                target.root_link_names = Some(vec![name]);
+            }
+        }
+    }
+}
+
 pub(super) fn link_v2_packages_with_patched_entries_sealed(
     project_dir: &Path,
-    v2_targets: Vec<lpm_linker::v2::V2Target>,
+    mut v2_targets: Vec<lpm_linker::v2::V2Target>,
     store_v2: &lpm_store::v2::Store,
     lpm_root: &lpm_common::LpmRoot,
     linker_mode: lpm_linker::LinkerMode,
@@ -546,6 +653,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     require_locked_applied: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
+    apply_pnpm_public_hoist_patterns(project_dir, &mut v2_targets, package_name);
     if current_patches.is_empty()
         || !v2_targets
             .iter()

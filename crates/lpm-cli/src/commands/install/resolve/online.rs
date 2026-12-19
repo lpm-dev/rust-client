@@ -834,7 +834,13 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                         } else {
                             HashSet::new()
                         };
-                        let resolver_root_dependencies =
+                        let root_package_identity = pkg.name.as_deref().and_then(|name| {
+                            let ver = pkg.version.as_deref().unwrap_or("0.0.0");
+                            lpm_resolver::NpmVersion::parse(ver)
+                                .ok()
+                                .map(|parsed| (name.to_string(), parsed))
+                        });
+                        let mut resolver_root_dependencies =
                             lpm_resolver::RootDependencies::with_optional_names(
                                 constrained_deps,
                                 optional_registry_roots,
@@ -843,6 +849,10 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             .with_undeclared_names(promoted_workspace_registry_roots.clone())
                             .with_promoted_source_parents(promoted_source_parents)
                             .with_promoted_non_direct_names(promoted_non_direct_names);
+                        if let Some((ref name, ref version)) = root_package_identity {
+                            resolver_root_dependencies = resolver_root_dependencies
+                                .with_root_package(name.clone(), version.clone());
+                        }
 
                         let (resolve_res, initial_batch_ms_measured, union_release): (
                             Result<lpm_resolver::ResolveResult, LpmError>,
@@ -1334,12 +1344,16 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
                             })?,
                             None => CompiledPeerRules::default(),
                         };
-                        peer_warnings = lpm_resolver::check_unmet_peers_with_removed_peers(
-                            &resolve_result.packages,
-                            &resolve_result.cache,
-                            &compiled_peer_rules,
-                            &resolve_result.removed_peers,
-                        );
+                        peer_warnings =
+                            lpm_resolver::check_unmet_peers_with_removed_peers_and_root_package(
+                                &resolve_result.packages,
+                                &resolve_result.cache,
+                                &compiled_peer_rules,
+                                &resolve_result.removed_peers,
+                                root_package_identity
+                                    .as_ref()
+                                    .map(|(name, version)| (name.as_str(), version)),
+                            );
                         applied_overrides = resolve_result.applied_overrides.clone();
                         peer_conflicts = resolve_result.peer_conflicts.clone();
 

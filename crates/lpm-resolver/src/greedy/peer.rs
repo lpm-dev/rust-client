@@ -722,6 +722,11 @@ where
             state.peer_work_stats.record_already_satisfied_group();
             continue;
         }
+        reqs.retain(|requirement| !root_self_provides_peer(state, requirement));
+        if reqs.is_empty() {
+            state.peer_work_stats.record_already_satisfied_group();
+            continue;
+        }
 
         // The project declares the peer's package itself, so its consumers use
         // that copy, as pnpm and Bun bind a peer to the provider in scope; one
@@ -986,6 +991,16 @@ fn declared_provider(
 /// Whether the project's copy will provide `requirement`'s peer, so the drain
 /// needs no manifest for it. `declared` comes from [`declared_roots`] once
 /// the root dependencies are resolved; before that, the manifest decides.
+fn root_self_provides_peer(state: &ResolveState, requirement: &PeerRequirement) -> bool {
+    if requirement.range_overridden || state.union_declarations.is_some() {
+        return false;
+    }
+    state
+        .root_package
+        .as_ref()
+        .is_some_and(|(name, _)| requirement.peer_name == *name && requirement.canonical.is_named(name))
+}
+
 pub(super) fn root_provides_peer(
     state: &ResolveState,
     declared: Option<&AHashMap<String, DeclaredRoot>>,
@@ -993,6 +1008,9 @@ pub(super) fn root_provides_peer(
 ) -> bool {
     if overrides_may_match(state, &requirement.canonical) {
         return false;
+    }
+    if root_self_provides_peer(state, requirement) {
+        return true;
     }
     if let Some(declared) = declared {
         return declared_provider(state, declared, requirement).is_some();

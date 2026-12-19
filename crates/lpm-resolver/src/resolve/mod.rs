@@ -28,6 +28,7 @@ pub(crate) use format::mark_optional_reachability;
 #[allow(unused_imports)]
 pub use peers::{
     CompiledPeerRules, PeerWarning, check_unmet_peers, check_unmet_peers_with_removed_peers,
+    check_unmet_peers_with_removed_peers_and_root_package,
     validate_allowed_versions_range, validate_allowed_versions_selector,
 };
 pub(crate) use types::UnionDeclarations;

@@ -81,6 +81,9 @@ pub(crate) fn scriptable_package_rows_with_index(
 
     let per_pkg = |(name, version, integrity): &(String, String, Option<String>)|
      -> Option<ScriptableHintRow> {
+        if policy.is_build_denied(name, version) {
+            return None;
+        }
         let pkg_dir = package_baseline_dir_indexed(baseline_index, lpm_root, name, version)?;
         let pkg_json_path = pkg_dir.join("package.json");
 

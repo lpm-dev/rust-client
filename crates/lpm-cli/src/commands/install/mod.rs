@@ -1607,14 +1607,37 @@ async fn run_install_pipeline(
             project_dir,
         ))
     };
-    let dependency_engine_policy =
-        Arc::new(crate::engine_check::prepare_dependency_policy_in_context(
+    let dependency_engine_policy = Arc::new(
+        match crate::engine_check::prepare_dependency_policy_in_context(
             project_dir,
             policy_project_dir,
             cli_no_engine_strict,
             json_output,
             node_versions,
-        )?);
+        ) {
+            Ok(policy) => policy,
+            Err(err @ LpmError::EngineMismatch(_))
+                if matches!(&err, LpmError::EngineMismatch(ctx) if ctx.engine == "node")
+                    && !offline =>
+            {
+                match crate::commands::run::prepare_runtime(policy_project_dir, json_output).await {
+                    Ok(lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins))
+                        if !bins.is_empty() =>
+                    {
+                        crate::engine_check::prepare_dependency_policy_in_context(
+                            project_dir,
+                            policy_project_dir,
+                            cli_no_engine_strict,
+                            json_output,
+                            crate::engine_check::NodeVersionReuse::refreshing(),
+                        )?
+                    }
+                    _ => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        },
+    );
     // Round 2: hold a shared lock on the store for the
     // entire install pipeline. Multiple concurrent installs share it
     // freely; `lpm cache prune --apply` and `lpm store clean` (which take it

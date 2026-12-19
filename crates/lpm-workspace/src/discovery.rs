@@ -1692,6 +1692,19 @@ struct PnpmWorkspaceManifest {
     allow_unused_patches: Option<bool>,
     #[serde(default, rename = "patchedDependencies")]
     patched_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "allowBuilds")]
+    allow_builds: HashMap<String, serde_yaml::Value>,
+    #[serde(default, rename = "ignoredBuiltDependencies")]
+    ignored_built_dependencies: Vec<String>,
+    #[serde(
+        default,
+        rename = "publicHoistPattern",
+        alias = "public-hoist-pattern",
+        deserialize_with = "deserialize_present_yaml_value"
+    )]
+    public_hoist_pattern: Option<serde_yaml::Value>,
+    #[serde(default, rename = "shamefullyHoist", alias = "shamefully-hoist")]
+    shamefully_hoist: Option<bool>,
 }
 
 fn deserialize_present_yaml_value<'de, D>(
@@ -1726,6 +1739,8 @@ struct PnpmWorkspaceConfig {
     package_extensions: Option<serde_yaml::Value>,
     allow_unused_patches: Option<bool>,
     patched_dependencies: HashMap<String, String>,
+    denied_build_packages: HashSet<String>,
+    public_hoist_pattern: Vec<String>,
 }
 
 impl PnpmWorkspaceManifest {
@@ -1756,6 +1771,32 @@ impl PnpmWorkspaceManifest {
             Some(value) => Some(value),
         };
 
+        let mut denied_build_packages = HashSet::new();
+        for (pkg, val) in self.allow_builds {
+            if val.as_bool() == Some(false) {
+                denied_build_packages.insert(pkg);
+            }
+        }
+        for pkg in self.ignored_built_dependencies {
+            if !pkg.trim().is_empty() {
+                denied_build_packages.insert(pkg);
+            }
+        }
+
+        let public_hoist_pattern = if self.shamefully_hoist == Some(true) {
+            vec!["*".to_string()]
+        } else {
+            match self.public_hoist_pattern {
+                Some(serde_yaml::Value::String(s)) if !s.trim().is_empty() => vec![s],
+                Some(serde_yaml::Value::Sequence(seq)) => seq
+                    .into_iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+
         PnpmWorkspaceConfig {
             packages: self.packages,
             catalogs,
@@ -1769,6 +1810,8 @@ impl PnpmWorkspaceManifest {
             package_extensions,
             allow_unused_patches: self.allow_unused_patches,
             patched_dependencies: self.patched_dependencies,
+            denied_build_packages,
+            public_hoist_pattern,
         }
     }
 }
@@ -1930,7 +1973,42 @@ fn merge_pnpm_workspace_config(
             lpm.allow_unused_patches = Some(allow_unused_patches);
         }
     }
+    if !config.patched_dependencies.is_empty() {
+        let pnpm = root_package
+            .pnpm
+            .get_or_insert_with(crate::package_json::PnpmRaw::default);
+        if !pnpm.patched_dependencies.is_object() {
+            pnpm.patched_dependencies = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(map) = pnpm.patched_dependencies.as_object_mut() {
+            for (key, path) in &config.patched_dependencies {
+                map.entry(key.clone())
+                    .or_insert_with(|| serde_json::Value::String(path.clone()));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Read explicitly denied build packages (`allowBuilds: { pkg: false }` and
+/// `ignoredBuiltDependencies`) from `<dir>/pnpm-workspace.yaml`.
+///
+/// Only deny entries are extracted; `allowBuilds: { pkg: true }` and
+/// `onlyBuiltDependencies` never auto-trust scripts.
+pub fn read_pnpm_workspace_denied_builds(dir: &Path) -> HashSet<String> {
+    match read_pnpm_workspace(&dir.join("pnpm-workspace.yaml")) {
+        Ok(Some(config)) => config.denied_build_packages,
+        _ => HashSet::new(),
+    }
+}
+
+/// Read `publicHoistPattern` (or `shamefullyHoist: true` → `["*"]`) from
+/// `<dir>/pnpm-workspace.yaml`, if present.
+pub fn read_pnpm_workspace_public_hoist_patterns(dir: &Path) -> Vec<String> {
+    match read_pnpm_workspace(&dir.join("pnpm-workspace.yaml")) {
+        Ok(Some(config)) => config.public_hoist_pattern,
+        _ => Vec::new(),
+    }
 }
 
 /// Patch settings (`patchedDependencies` and `allowUnusedPatches`) read from

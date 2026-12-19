@@ -863,6 +863,22 @@ pub fn check_unmet_peers_with_removed_peers(
     peer_rules: &CompiledPeerRules,
     removed_peers: &HashSet<(lpm_common::ResolutionNodeId, String)>,
 ) -> Vec<PeerWarning> {
+    check_unmet_peers_with_removed_peers_and_root_package(
+        resolved,
+        cache,
+        peer_rules,
+        removed_peers,
+        None,
+    )
+}
+
+pub fn check_unmet_peers_with_removed_peers_and_root_package(
+    resolved: &[ResolvedPackage],
+    cache: &HashMap<CanonicalKey, std::sync::Arc<CachedPackageInfo>>,
+    peer_rules: &CompiledPeerRules,
+    removed_peers: &HashSet<(lpm_common::ResolutionNodeId, String)>,
+    root_package: Option<(&str, &NpmVersion)>,
+) -> Vec<PeerWarning> {
     use crate::ranges::NpmRange;
 
     let mut resolved_by_id: Option<HashMap<_, &ResolvedPackage>> = None;
@@ -972,6 +988,23 @@ pub fn check_unmet_peers_with_removed_peers(
                     Some((provider, false)) => ResolvedPeerCheck::Mismatch(&provider.version),
                     None => ResolvedPeerCheck::Missing,
                 }
+            };
+
+            let peer_check = match peer_check {
+                ResolvedPeerCheck::Missing
+                    if root_package.is_some_and(|(root_name, _)| root_name == target_name) =>
+                {
+                    let (_, root_ver) = root_package.expect("checked is_some_and");
+                    let satisfies = parsed_range.is_none_or(|range| {
+                        range.satisfies_with_dist_tag(root_ver, tagged_version)
+                    });
+                    if satisfies {
+                        ResolvedPeerCheck::Satisfied
+                    } else {
+                        ResolvedPeerCheck::Mismatch(root_ver)
+                    }
+                }
+                other => other,
             };
 
             match peer_check {

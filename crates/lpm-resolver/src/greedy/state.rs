@@ -359,6 +359,7 @@ pub(super) struct ResolveState {
     /// each root edge's range when seeding.
     pub(super) root_deps: HashMap<String, String>,
     pub(super) optional_root_names: HashSet<String>,
+    pub(super) root_package: Option<(String, NpmVersion)>,
     /// Edge work queue. Drained by the main loop.
     pub(super) task_queue: VecDeque<Edge>,
     /// Resolved nodes indexed by canonical → list of `(version,
@@ -531,10 +532,12 @@ impl ResolveState {
             promoted_source_parents,
             promoted_non_direct_names,
             union_declarations,
+            root_package,
         } = root_dependencies;
         ResolveState {
             root_deps,
             optional_root_names,
+            root_package,
             task_queue: VecDeque::with_capacity(256),
             resolved: AHashMap::with_capacity(512),
             declared_root_nodes: AHashMap::with_capacity(64),

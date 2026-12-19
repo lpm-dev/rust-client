@@ -739,16 +739,26 @@ fn enforce_root_with_policy(
     });
 
     if !policy.engine_strict {
-        // Soft mode: surface mismatches as warnings, never abort.
+        // Soft mode: surface mismatches as warnings once per workspace root, never abort.
+        let emit_once = |msg: &str| {
+            static EMITTED: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+            > = std::sync::OnceLock::new();
+            let key = (policy.script_cwd.clone(), msg.to_string());
+            let mut guard = EMITTED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+            if guard.insert(key) {
+                output::warn(&format!("{msg} (engine-strict disabled, ignoring)"));
+            }
+        };
         if let Err(msg) = &lpm_result
             && !policy.json_output
         {
-            output::warn(&format!("{msg} (engine-strict disabled, ignoring)"));
+            emit_once(&msg.to_string());
         }
         if let Err(msg) = &node_result
             && !policy.json_output
         {
-            output::warn(&format!("{msg} (engine-strict disabled, ignoring)"));
+            emit_once(&msg.to_string());
         }
         return Ok(());
     }
