@@ -404,13 +404,26 @@ pub(super) fn process_edge_with_preferred(
                 .map(|h| h.with_parent_version(parent_version));
                 return process_edge_inner(edge, info, Some((forced, true, hit)), state);
             }
-            Err(rejection) => tracing::warn!(
-                "override {} could not select target {} for {}: {}",
-                entry.raw_key,
-                entry.target.raw(),
-                canonical,
-                rejection,
-            ),
+            Err(rejection) => {
+                if entry.target.is_workspace_version() {
+                    return Err(ResolveError::VersionChoice {
+                        package: canonical.into_owned(),
+                        detail: format!(
+                            "workspace override `{}` -> `{}` could not select workspace package: {}",
+                            entry.raw_key,
+                            entry.target.raw(),
+                            rejection,
+                        ),
+                    });
+                }
+                tracing::warn!(
+                    "override {} could not select target {} for {}: {}",
+                    entry.raw_key,
+                    entry.target.raw(),
+                    canonical,
+                    rejection,
+                );
+            }
         }
     }
     match natural_pick {

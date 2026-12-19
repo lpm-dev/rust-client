@@ -266,7 +266,8 @@ pub(crate) fn select_override_target_for_edge(
         {
             return Some(OverrideTargetRejection::TrustPolicy(reason));
         }
-        if info.has_platform_metadata()
+        if !policy.skip_incompatible_platform()
+            && info.has_platform_metadata()
             && info
                 .platform_is_compatible_for(version)
                 .is_some_and(|compatible| !compatible)
@@ -371,7 +372,8 @@ pub(crate) fn select_override_target_for_edge(
             if !info.contains_version(version) || !info.workspace_versions.contains(version) {
                 return Err(unmatched);
             }
-            if info.has_platform_metadata()
+            if !policy.skip_incompatible_platform()
+                && info.has_platform_metadata()
                 && info
                     .platform_is_compatible_for(version)
                     .is_some_and(|compatible| !compatible)

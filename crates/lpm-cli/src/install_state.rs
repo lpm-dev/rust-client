@@ -1013,9 +1013,11 @@ fn has_ancestor_workspace_yaml_or_yarnrc(project_dir: &std::path::Path) -> bool 
             return true;
         }
         // Only treat `.yarnrc.yml` as workspace-relevant when paired with a `package.json`
-        // so a user's global `~/.yarnrc.yml` never disables fast-lane checks on standalone projects.
+        // AND it defines catalogs (or cannot be parsed), so a standalone `.yarnrc.yml`
+        // without catalogs keeps the mtime fast path.
         if dir.join(".yarnrc.yml").symlink_metadata().is_ok()
             && dir.join("package.json").symlink_metadata().is_ok()
+            && lpm_workspace::yarnrc_defines_catalogs(dir).unwrap_or(true)
         {
             return true;
         }

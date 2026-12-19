@@ -1196,6 +1196,11 @@ impl CachedPackageInfo {
             return false;
         }
         if !self.workspace_versions.is_empty() {
+            if let Some(exact) = range.exact_version_ref()
+                && self.workspace_versions.contains(exact)
+            {
+                return false;
+            }
             return true;
         }
         if let Some(exact) = range.exact_version_ref() {

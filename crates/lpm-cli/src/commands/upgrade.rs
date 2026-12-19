@@ -310,11 +310,20 @@ pub async fn run(
     let effective_resolutions = filtered_resolutions
         .as_ref()
         .unwrap_or(expanded_resolutions.as_ref());
+    let filtered_pnpm_overrides =
+        crate::commands::install::filter_unsupported_pnpm_overrides_for_context(
+            expanded_pnpm_overrides.as_ref(),
+            !json_output,
+            discovered_workspace.is_some(),
+        );
+    let effective_pnpm_overrides = filtered_pnpm_overrides
+        .as_ref()
+        .unwrap_or(expanded_pnpm_overrides.as_ref());
     let overrides = lpm_resolver::OverrideSet::parse_with_pnpm_overrides(
         expanded_lpm_overrides.as_ref(),
         expanded_overrides.as_ref(),
         effective_resolutions,
-        expanded_pnpm_overrides.as_ref(),
+        effective_pnpm_overrides,
     )
     .map_err(|error| {
         LpmError::PackageJson(format!("failed to parse package overrides: {error}"))

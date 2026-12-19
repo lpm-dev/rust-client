@@ -1382,8 +1382,12 @@ struct RootManifestStamp {
     yarnrc_yml: Option<FileStamp>,
 }
 
-fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+fn stat_file_stamp(path: &Path, follow_symlinks: bool) -> Option<FileStamp> {
+    let metadata = if follow_symlinks {
+        std::fs::metadata(path).ok()?
+    } else {
+        std::fs::symlink_metadata(path).ok()?
+    };
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
     Some(FileStamp {
@@ -1403,9 +1407,9 @@ fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
 
 fn capture_root_manifest_stamp(root: &Path) -> RootManifestStamp {
     RootManifestStamp {
-        package_json: stat_file_stamp(&root.join("package.json")),
-        pnpm_workspace_yaml: stat_file_stamp(&root.join("pnpm-workspace.yaml")),
-        yarnrc_yml: stat_file_stamp(&root.join(".yarnrc.yml")),
+        package_json: stat_file_stamp(&root.join("package.json"), true),
+        pnpm_workspace_yaml: stat_file_stamp(&root.join("pnpm-workspace.yaml"), true),
+        yarnrc_yml: stat_file_stamp(&root.join(".yarnrc.yml"), false),
     }
 }
 

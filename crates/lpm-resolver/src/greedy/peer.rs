@@ -444,6 +444,17 @@ where
         let forced = match select_override_target(canonical, &info, &entry.target, &state.policy) {
             Ok(forced) => forced,
             Err(rejection) => {
+                if entry.target.is_workspace_version() {
+                    return Err(ResolveError::VersionChoice {
+                        package: canonical_name.into_owned(),
+                        detail: format!(
+                            "workspace override `{}` -> `{}` for peer could not select workspace package: {}",
+                            entry.raw_key,
+                            entry.target.raw(),
+                            rejection,
+                        ),
+                    });
+                }
                 tracing::warn!(
                     "override {} could not select target {} for peer {}: {}",
                     entry.raw_key,

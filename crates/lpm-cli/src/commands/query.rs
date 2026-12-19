@@ -4942,11 +4942,18 @@ fn build_lpm_override_lookup<'a>(
     let filtered_resolutions =
         crate::commands::install::filter_unsupported_yarn_resolutions(&resolutions, false);
     let effective_resolutions = filtered_resolutions.as_ref().unwrap_or(&resolutions);
+    let filtered_pnpm_overrides =
+        crate::commands::install::filter_unsupported_pnpm_overrides_for_context(
+            &pnpm_overrides,
+            false,
+            true,
+        );
+    let effective_pnpm_overrides = filtered_pnpm_overrides.as_ref().unwrap_or(&pnpm_overrides);
     let Ok(parsed) = lpm_resolver::OverrideSet::parse_with_pnpm_overrides(
         &lpm_overrides,
         &npm_overrides,
         effective_resolutions,
-        &pnpm_overrides,
+        effective_pnpm_overrides,
     ) else {
         return LpmOverrideLookup {
             known: false,

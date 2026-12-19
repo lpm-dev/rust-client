@@ -1890,12 +1890,32 @@ pub fn yarnrc_defines_catalogs(root: &Path) -> Result<bool, WorkspaceError> {
     Ok(catalogs.values().any(|entries| !entries.is_empty()))
 }
 
+#[derive(Debug)]
+struct YarnRcCatalogScalar(String);
+
+impl<'de> serde::Deserialize<'de> for YarnRcCatalogScalar {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        match value {
+            serde_yaml::Value::String(s) => Ok(Self(s)),
+            serde_yaml::Value::Number(n) => Ok(Self(n.to_string())),
+            serde_yaml::Value::Bool(b) => Ok(Self(b.to_string())),
+            other => Err(serde::de::Error::custom(format!(
+                "expected scalar string, number, or boolean in .yarnrc.yml catalog entry, got {other:?}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct YarnRcCatalogManifest {
     #[serde(default)]
-    catalog: Option<HashMap<String, String>>,
+    catalog: Option<HashMap<String, YarnRcCatalogScalar>>,
     #[serde(default)]
-    catalogs: Option<HashMap<String, Option<HashMap<String, String>>>>,
+    catalogs: Option<HashMap<String, Option<HashMap<String, YarnRcCatalogScalar>>>>,
 }
 
 fn normalize_yarn_catalog_specifier(raw: &str) -> String {
@@ -1924,7 +1944,7 @@ impl YarnRcCatalogManifest {
         {
             let target = catalogs.entry("default".to_string()).or_default();
             for (pkg, spec) in default_entries {
-                target.insert(pkg, normalize_yarn_catalog_specifier(&spec));
+                target.insert(pkg, normalize_yarn_catalog_specifier(&spec.0));
             }
         }
         if let Some(named_catalogs) = self.catalogs {
@@ -1938,7 +1958,7 @@ impl YarnRcCatalogManifest {
                 let target = catalogs.entry(name).or_default();
                 for (pkg, spec) in entries {
                     // Yarn 4 precedence: `catalogs.default` wins over top-level `catalog`.
-                    target.insert(pkg, normalize_yarn_catalog_specifier(&spec));
+                    target.insert(pkg, normalize_yarn_catalog_specifier(&spec.0));
                 }
             }
         }
@@ -5145,5 +5165,59 @@ catalogs:
                 "symlink .yarnrc.yml must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn yarnrc_catalog_accepts_unquoted_numeric_scalars_and_rejects_nested_maps() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let member = dir.path().join("packages/a");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(member.join("package.json"), r#"{"name":"a","version":"1.0.0"}"#).unwrap();
+        fs::write(
+            dir.path().join(".yarnrc.yml"),
+            "catalog:\n  typescript: 5.4\n  node-types: 20\ncatalogs:\n  tools:\n    eslint: 9.0\n",
+        )
+        .unwrap();
+
+        let ws = discover_workspace(&member).unwrap().unwrap();
+        assert_eq!(
+            ws.root_package
+                .catalogs
+                .get("default")
+                .and_then(|c| c.get("typescript"))
+                .map(String::as_str),
+            Some("5.4")
+        );
+        assert_eq!(
+            ws.root_package
+                .catalogs
+                .get("default")
+                .and_then(|c| c.get("node-types"))
+                .map(String::as_str),
+            Some("20")
+        );
+        assert_eq!(
+            ws.root_package
+                .catalogs
+                .get("tools")
+                .and_then(|c| c.get("eslint"))
+                .map(String::as_str),
+            Some("9.0")
+        );
+
+        fs::write(
+            dir.path().join(".yarnrc.yml"),
+            "catalog:\n  bad:\n    nested: true\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            discover_workspace(&member),
+            Err(WorkspaceError::Parse(_))
+        ));
     }
 }

@@ -104,7 +104,8 @@ use linking::*;
 use lockfile::*;
 pub(crate) use lockfile::{
     expand_override_map_references, expand_resolution_map_references,
-    filter_unsupported_yarn_resolutions, filter_unsupported_yarn_resolutions_for_context,
+    filter_unsupported_pnpm_overrides_for_context, filter_unsupported_yarn_resolutions,
+    filter_unsupported_yarn_resolutions_for_context,
 };
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]

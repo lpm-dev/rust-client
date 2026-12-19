@@ -228,44 +228,91 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
                 {
                     continue;
                 }
-                let tagged_version = if let Some(tag) = range.as_ref().and_then(NpmRange::dist_tag)
-                {
-                    if !tag_metadata.contains_key(target_name) {
-                        let route = context.route_table.route_for_package(target_name);
-                        let metadata = if context.offline {
-                            context.client.cached_package_metadata(target_name, &route).await
-                                .ok_or_else(|| invalid(format!(
-                                    "strict-peer-dependencies cannot validate peer {local_name} tag `{tag}` offline: fresh registry metadata is unavailable"
-                                )))?
-                        } else if target_name.starts_with("@lpm.dev/") {
-                            let name = lpm_common::PackageName::parse(target_name)
-                                .map_err(|error| invalid(error.to_string()))?;
-                            Arc::new(context.client.get_package_metadata(&name).await?)
-                        } else {
-                            Arc::new(
+                let needs_prerelease_only_check = range.as_ref().is_some_and(|r| {
+                    (r.is_wildcard() || r.is_latest_tag())
+                        && version.as_ref().is_some_and(NpmVersion::is_prerelease)
+                });
+                let dist_tag = range.as_ref().and_then(NpmRange::dist_tag);
+                let (tagged_version, prerelease_only_latest) =
+                    if dist_tag.is_some() || needs_prerelease_only_check {
+                        if !tag_metadata.contains_key(target_name) {
+                            let route = context.route_table.route_for_package(target_name);
+                            let metadata = if context.offline {
+                                context
+                                    .client
+                                    .cached_package_metadata(target_name, &route)
+                                    .await
+                            } else if target_name.starts_with("@lpm.dev/") {
+                                match lpm_common::PackageName::parse(target_name) {
+                                    Ok(name) => {
+                                        context.client.get_package_metadata(&name).await.ok().map(Arc::new)
+                                    }
+                                    Err(error) => {
+                                        if dist_tag.is_some() {
+                                            return Err(invalid(error.to_string()));
+                                        }
+                                        None
+                                    }
+                                }
+                            } else {
                                 context
                                     .client
                                     .get_npm_metadata_routed(target_name, route)
-                                    .await?,
-                            )
-                        };
-                        tag_metadata.insert(target_name.to_owned(), metadata);
-                    }
-                    let metadata = &tag_metadata[target_name];
-                    let tagged = if tag == "latest" {
-                        metadata.latest_version_tag()
+                                    .await
+                                    .ok()
+                                    .map(Arc::new)
+                            };
+                            if let Some(metadata) = metadata {
+                                tag_metadata.insert(target_name.to_owned(), metadata);
+                            } else if let Some(tag) = dist_tag {
+                                return Err(invalid(format!(
+                                    "strict-peer-dependencies cannot validate peer {local_name} tag `{tag}` offline: fresh registry metadata is unavailable"
+                                )));
+                            }
+                        }
+                        if let Some(metadata) = tag_metadata.get(target_name) {
+                            let tagged = if let Some(tag) = dist_tag {
+                                let raw = if tag == "latest" {
+                                    metadata.latest_version_tag()
+                                } else {
+                                    metadata.dist_tags.get(tag).map(String::as_str)
+                                };
+                                raw.map(NpmVersion::parse).transpose().map_err(invalid)?
+                            } else {
+                                None
+                            };
+                            let prerelease_only = if needs_prerelease_only_check {
+                                let has_stable = metadata.versions.keys().any(|v| {
+                                    NpmVersion::parse(v)
+                                        .is_ok_and(|parsed| !parsed.is_prerelease())
+                                });
+                                if has_stable {
+                                    Some(Err(()))
+                                } else {
+                                    let latest = metadata
+                                        .latest_version_tag()
+                                        .and_then(|v| NpmVersion::parse(v).ok());
+                                    Some(Ok(latest))
+                                }
+                            } else {
+                                None
+                            };
+                            (tagged, prerelease_only)
+                        } else {
+                            (None, None)
+                        }
                     } else {
-                        metadata.dist_tags.get(tag).map(String::as_str)
+                        (None, None)
                     };
-                    tagged.map(NpmVersion::parse).transpose().map_err(invalid)?
-                } else {
-                    None
-                };
                 if range.as_ref().is_none_or(|range| {
                     version.as_ref().is_some_and(|version| {
                         range.satisfies_with_dist_tag(version, tagged_version.as_ref())
-                            || ((range.is_wildcard() || range.is_latest_tag())
-                                && version.is_prerelease())
+                            || (needs_prerelease_only_check
+                                && match &prerelease_only_latest {
+                                    Some(Ok(latest)) => latest.as_ref().is_none_or(|l| version <= l),
+                                    Some(Err(())) => false,
+                                    None => true,
+                                })
                     })
                 }) {
                     continue;

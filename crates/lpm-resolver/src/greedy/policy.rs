@@ -132,15 +132,6 @@ pub(super) fn handle_no_version(
         );
         return Ok(());
     }
-    if platform_filtered && state.policy.skip_incompatible_platform() {
-        state.platform_skipped += 1;
-        tracing::warn!(
-            "skipping incompatible required dependency {}@{} (--force)",
-            edge.canonical,
-            edge.range
-        );
-        return Ok(());
-    }
     Err(no_version_error(edge, info, platform_filtered, state))
 }
 
