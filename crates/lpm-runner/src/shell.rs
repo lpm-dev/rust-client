@@ -15,7 +15,7 @@
 
 use lpm_common::{LpmError, sanitize_terminal_inline};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use crate::dev_endpoint::DevEndpoint;
@@ -382,24 +382,25 @@ pub fn spawn_shell(cmd: &ShellCommand) -> Result<ExitStatus, LpmError> {
     spawn_shell_observed(cmd, None)
 }
 
+pub(crate) struct PreparedCommand {
+    pub(crate) command: Command,
+    pub(crate) arg0: Option<std::borrow::Cow<'static, std::ffi::OsStr>>,
+}
+
 pub(crate) fn spawn_shell_observed(
     cmd: &ShellCommand,
+    passive_session: Option<crate::passive_session::PassiveSessionConfig>,
+) -> Result<ExitStatus, LpmError> {
+    spawn_shell_observed_with_extra_args(cmd, cmd.command, &[], passive_session)
+}
+
+pub(crate) fn spawn_shell_observed_with_extra_args(
+    cmd: &ShellCommand,
+    raw_command: &str,
+    extra_args: &[String],
     mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
 ) -> Result<ExitStatus, LpmError> {
-    let mut command = shell_process(cmd.command)?;
-    command.current_dir(cmd.cwd);
-
-    // Scrub credential + runtime-hijack env hooks the parent process
-    // inherited. Runs BEFORE project envs so a legitimate
-    // project-level override in `.env` can still take effect.
-    strip_inherited_env_hooks(&mut command);
-    strip_command_env_keys(&mut command, cmd.remove_envs);
-
-    // Inject .env vars, then set PATH AFTER to prevent .env from overriding it
-    if !cmd.envs.is_empty() {
-        command.envs(cmd.envs);
-    }
-    command.env("PATH", cmd.path);
+    let mut prepared = prepare_shell_command_with_extra_args(cmd, raw_command, extra_args)?;
 
     // Forwarding stop signals matters most here: as a container's PID 1, or
     // under an IDE's stop button, LPM is the only process that receives them.
@@ -420,9 +421,13 @@ pub(crate) fn spawn_shell_observed(
                 };
             }
         };
-        signals.run_with_arg0_observed(&mut command, shell_arg0(), Some(&mut on_spawn))
+        signals.run_with_arg0_observed(
+            &mut prepared.command,
+            prepared.arg0.as_deref(),
+            Some(&mut on_spawn),
+        )
     } else {
-        signals.run_with_arg0(&mut command, shell_arg0())
+        signals.run_with_arg0(&mut prepared.command, prepared.arg0.as_deref())
     };
     drop(passive_guard);
     status.map_err(|error| match error {
@@ -435,18 +440,15 @@ pub(crate) fn spawn_shell_cancellable(
     cmd: &ShellCommand,
     stop_requested: &std::sync::atomic::AtomicBool,
 ) -> Result<ExitStatus, LpmError> {
-    let mut command = shell_process(cmd.command)?;
-    command.current_dir(cmd.cwd);
-    strip_inherited_env_hooks(&mut command);
-    strip_command_env_keys(&mut command, cmd.remove_envs);
-    command.envs(cmd.envs).env("PATH", cmd.path);
-    crate::child_io::run_cancellable(&mut command, stop_requested, shell_arg0()).map_err(|error| {
-        match error {
-            LpmError::Io(e) => {
-                LpmError::Script(format!("failed to execute '{}': {e}", cmd.command))
-            }
-            other => other,
-        }
+    let mut prepared = prepare_shell_command(cmd)?;
+    crate::child_io::run_cancellable(
+        &mut prepared.command,
+        stop_requested,
+        prepared.arg0.as_deref(),
+    )
+    .map_err(|error| match error {
+        LpmError::Io(e) => LpmError::Script(format!("failed to execute '{}': {e}", cmd.command)),
+        other => other,
     })
 }
 
@@ -528,20 +530,11 @@ where
 {
     #[cfg(any(unix, windows))]
     let _stop_signal_registrations = register_stop_signals(&stop_requested)?;
-    let mut command = shell_process(cmd.command)?;
+    let mut command = prepare_shell_command(cmd)?.command;
     // The server runs in its own process group, outside the terminal's
     // foreground group, where switching the terminal to raw mode for key
     // shortcuts would stop it with `SIGTTOU`. It gets no terminal input.
-    command
-        .current_dir(cmd.cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    strip_inherited_env_hooks(&mut command);
-    strip_command_env_keys(&mut command, cmd.remove_envs);
-    if !cmd.envs.is_empty() {
-        command.envs(cmd.envs);
-    }
-    command.env("PATH", cmd.path);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     command.env(crate::passive_session::LPM_NO_SESSION_ENV, "1");
 
     let _ = crate::child_io::configure_null_stdin_child_hardening(&mut command, true);
@@ -952,24 +945,9 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     reserve_stdout: bool,
     mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
 ) -> Result<CapturedOutput, LpmError> {
-    let mut command = shell_process(cmd.command)?;
-    command
-        .current_dir(cmd.cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut command = prepare_shell_command(cmd)?.command;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let detached = crate::child_io::configure_piped_child_hardening(&mut command);
-
-    // Scrub credential + runtime-hijack env hooks the parent process
-    // inherited. Runs BEFORE project envs so a legitimate
-    // project-level override in `.env` can still take effect.
-    strip_inherited_env_hooks(&mut command);
-    strip_command_env_keys(&mut command, cmd.remove_envs);
-
-    // Inject .env vars, then set PATH AFTER to prevent .env from overriding it
-    if !cmd.envs.is_empty() {
-        command.envs(cmd.envs);
-    }
-    command.env("PATH", cmd.path);
 
     let signals = crate::execution::ExecutionSignals::new_for_detached(detached)?;
     let wait = signals.prepare_wait_detached(detached)?;
@@ -1036,20 +1014,11 @@ pub(crate) fn spawn_shell_capture_observed(
     cmd: &ShellCommand,
     passive_session: Option<crate::passive_session::PassiveSessionConfig>,
 ) -> Result<CapturedOutput, LpmError> {
-    let mut command = shell_process(cmd.command)?;
+    let mut command = prepare_shell_command(cmd)?.command;
     command
-        .current_dir(cmd.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    strip_inherited_env_hooks(&mut command);
-    strip_command_env_keys(&mut command, cmd.remove_envs);
-
-    if !cmd.envs.is_empty() {
-        command.envs(cmd.envs);
-    }
-    command.env("PATH", cmd.path);
 
     spawn_command_capture(command, cmd.command, passive_session)
 }
@@ -1159,20 +1128,9 @@ pub fn spawn_shell_prefixed(
     color: &str,
     mut passive_session: Option<crate::passive_session::PassiveSessionConfig>,
 ) -> Result<CapturedOutput, LpmError> {
-    let mut command = shell_process(cmd.command)?;
-    command
-        .current_dir(cmd.cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut command = prepare_shell_command(cmd)?.command;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let detached = crate::child_io::configure_piped_child_hardening(&mut command);
-
-    strip_inherited_env_hooks(&mut command);
-    strip_command_env_keys(&mut command, cmd.remove_envs);
-
-    if !cmd.envs.is_empty() {
-        command.envs(cmd.envs);
-    }
-    command.env("PATH", cmd.path);
 
     let signals = crate::execution::ExecutionSignals::new_for_detached(detached)?;
     let wait = signals.prepare_wait_detached(detached)?;
@@ -1250,6 +1208,492 @@ pub(crate) fn shell_arg0() -> Option<&'static std::ffi::OsStr> {
     {
         None
     }
+}
+
+pub(crate) fn prepare_shell_command(cmd: &ShellCommand) -> Result<PreparedCommand, LpmError> {
+    prepare_shell_command_with_extra_args(cmd, cmd.command, &[])
+}
+
+pub(crate) fn prepare_shell_command_with_extra_args(
+    cmd: &ShellCommand,
+    raw_command: &str,
+    extra_args: &[String],
+) -> Result<PreparedCommand, LpmError> {
+    if let Some(prepared) = try_prepare_direct_command(
+        raw_command,
+        extra_args,
+        cmd.cwd,
+        cmd.path,
+        cmd.envs,
+        cmd.remove_envs,
+    ) {
+        return Ok(prepared);
+    }
+    let mut command = shell_process(cmd.command)?;
+    configure_command_env(
+        &mut command,
+        cmd.cwd,
+        cmd.path,
+        cmd.envs,
+        cmd.remove_envs,
+        false,
+    );
+    Ok(PreparedCommand {
+        command,
+        arg0: shell_arg0().map(std::borrow::Cow::Borrowed),
+    })
+}
+
+fn configure_command_env(
+    command: &mut Command,
+    cwd: &Path,
+    path: &str,
+    envs: &HashMap<String, String>,
+    remove_envs: &[String],
+    set_unix_pwd: bool,
+) {
+    command.current_dir(cwd);
+    // Strip inherited hook vars before applying project envs so a `.env` override still works,
+    // and set PATH last so `.env` cannot replace the bounded tool PATH.
+    strip_inherited_env_hooks(command);
+    strip_command_env_keys(command, remove_envs);
+    #[cfg(unix)]
+    if set_unix_pwd
+        && !envs.contains_key("PWD")
+        && !remove_envs.iter().any(|key| key == "PWD")
+        && let Ok(abs_cwd) = std::path::absolute(cwd)
+    {
+        command.env("PWD", abs_cwd);
+    }
+    #[cfg(not(unix))]
+    let _ = set_unix_pwd;
+    if !envs.is_empty() {
+        command.envs(envs);
+    }
+    command.env("PATH", path);
+}
+
+#[cfg(windows)]
+fn is_windows_network_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+fn try_prepare_direct_command(
+    raw_command: &str,
+    extra_args: &[String],
+    cwd: &Path,
+    path: &str,
+    envs: &HashMap<String, String>,
+    remove_envs: &[String],
+) -> Option<PreparedCommand> {
+    #[cfg(windows)]
+    if is_windows_network_path(cwd)
+        || extra_args
+            .iter()
+            .any(|arg| arg.contains('\0') || arg.contains('\r') || arg.contains('\n'))
+    {
+        return None;
+    }
+
+    let (program, args) = parse_simple_command(raw_command)?;
+    let resolved = resolve_direct_executable(program, cwd, path, envs, remove_envs)?;
+    let mut command = Command::new(resolved);
+    #[cfg(unix)]
+    let arg0 = {
+        use std::os::unix::process::CommandExt;
+        command.arg0(program);
+        Some(std::borrow::Cow::Owned(std::ffi::OsString::from(program)))
+    };
+    #[cfg(not(unix))]
+    let arg0 = None;
+    command.args(args);
+    command.args(extra_args);
+    configure_command_env(&mut command, cwd, path, envs, remove_envs, true);
+    Some(PreparedCommand { command, arg0 })
+}
+
+#[cfg(not(windows))]
+const UNIX_SHELL_BUILTINS_AND_SHELLS: &[&str] = &[
+    ":",
+    ".",
+    "[",
+    "[[",
+    "!",
+    "alias",
+    "bg",
+    "bind",
+    "break",
+    "builtin",
+    "case",
+    "cd",
+    "chdir",
+    "command",
+    "complete",
+    "continue",
+    "coproc",
+    "declare",
+    "dirs",
+    "disown",
+    "do",
+    "done",
+    "echo",
+    "elif",
+    "else",
+    "enable",
+    "esac",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "fc",
+    "fg",
+    "fi",
+    "for",
+    "function",
+    "getopts",
+    "hash",
+    "help",
+    "history",
+    "if",
+    "in",
+    "jobs",
+    "kill",
+    "let",
+    "local",
+    "logout",
+    "mapfile",
+    "popd",
+    "printf",
+    "pushd",
+    "pwd",
+    "read",
+    "readarray",
+    "readonly",
+    "return",
+    "select",
+    "set",
+    "shift",
+    "shopt",
+    "source",
+    "suspend",
+    "test",
+    "then",
+    "time",
+    "times",
+    "trap",
+    "true",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unset",
+    "until",
+    "wait",
+    "while",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+];
+
+#[cfg(windows)]
+const WINDOWS_SHELL_BUILTINS_AND_SHELLS: &[&str] = &[
+    "assoc", "break", "call", "cd", "chdir", "cls", "cmd", "cmd.exe", "color", "copy", "date",
+    "del", "dir", "dpath", "echo", "endlocal", "erase", "exit", "for", "ftype", "goto", "if",
+    "keys", "md", "mkdir", "mklink", "move", "path", "pause", "popd", "prompt", "pushd", "rd",
+    "rem", "ren", "rename", "rmdir", "set", "setlocal", "shift", "start", "time", "title", "type",
+    "ver", "verify", "vol",
+];
+
+fn has_shell_metachar(ch: char) -> bool {
+    if ch.is_control() || (ch.is_whitespace() && !matches!(ch, ' ' | '\t')) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(ch, '%' | '^' | '\u{180E}') {
+        return true;
+    }
+    matches!(
+        ch,
+        '|' | '&'
+            | ';'
+            | '<'
+            | '>'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '$'
+            | '`'
+            | '\\'
+            | '\''
+            | '"'
+            | '*'
+            | '?'
+            | '['
+            | ']'
+            | '~'
+            | '#'
+            | '!'
+    )
+}
+
+#[cfg(windows)]
+fn is_windows_builtin_invocation(program: &str) -> bool {
+    WINDOWS_SHELL_BUILTINS_AND_SHELLS.iter().any(|builtin| {
+        if builtin.eq_ignore_ascii_case(program) {
+            return true;
+        }
+        let Some(rest) = program
+            .get(..builtin.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(builtin))
+            .and_then(|_| program.get(builtin.len()..))
+        else {
+            return false;
+        };
+        rest.starts_with('.') || rest.starts_with('+')
+    })
+}
+
+fn parse_simple_command(command: &str) -> Option<(&str, Vec<&str>)> {
+    if command.is_empty() || command.chars().any(has_shell_metachar) {
+        return None;
+    }
+    let mut tokens = command.split([' ', '\t']).filter(|token| !token.is_empty());
+    let program = tokens.next()?;
+    if program.contains('=') {
+        return None;
+    }
+    #[cfg(windows)]
+    if program.starts_with('@')
+        || program
+            .chars()
+            .any(|ch| matches!(ch, '/' | ',' | ';' | '=' | ':'))
+    {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if UNIX_SHELL_BUILTINS_AND_SHELLS.contains(&program) {
+        return None;
+    }
+    #[cfg(windows)]
+    if is_windows_builtin_invocation(program) {
+        return None;
+    }
+    Some((program, tokens.collect()))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnixDirectProbe {
+    NotExecutable,
+    DirectExec,
+    ShellFallback,
+}
+
+#[cfg(unix)]
+fn unix_path_is_executable(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a NUL-terminated path passed to POSIX `access(2)`.
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(unix)]
+fn probe_unix_direct_executable(path: &Path) -> UnixDirectProbe {
+    use std::io::Read;
+
+    if !unix_path_is_executable(path) {
+        return UnixDirectProbe::NotExecutable;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return UnixDirectProbe::ShellFallback;
+    };
+    let mut header = [0_u8; 128];
+    let Ok(read) = file.read(&mut header) else {
+        return UnixDirectProbe::ShellFallback;
+    };
+    if read >= 2 && header[0] == b'#' && header[1] == b'!' {
+        let line_end = header[..read]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(read);
+        let first_line = &header[2..line_end];
+        if first_line.contains(&b'\r') || first_line.contains(&0) {
+            return UnixDirectProbe::ShellFallback;
+        }
+        let Ok(shebang_str) = std::str::from_utf8(first_line) else {
+            return UnixDirectProbe::ShellFallback;
+        };
+        let Some(interp) = shebang_str.split_ascii_whitespace().next() else {
+            return UnixDirectProbe::ShellFallback;
+        };
+        if unix_path_is_executable(Path::new(interp)) {
+            return UnixDirectProbe::DirectExec;
+        }
+        return UnixDirectProbe::ShellFallback;
+    }
+    if read < 4 {
+        return UnixDirectProbe::ShellFallback;
+    }
+    let magic = [header[0], header[1], header[2], header[3]];
+    #[cfg(target_os = "macos")]
+    let is_native_magic = matches!(
+        magic,
+        [0xfe, 0xed, 0xfa, 0xce]
+            | [0xfe, 0xed, 0xfa, 0xcf]
+            | [0xce, 0xfa, 0xed, 0xfe]
+            | [0xcf, 0xfa, 0xed, 0xfe]
+            | [0xca, 0xfe, 0xba, 0xbe]
+            | [0xbe, 0xba, 0xfe, 0xca]
+            | [0xca, 0xfe, 0xba, 0xbf]
+            | [0xbf, 0xba, 0xfe, 0xca]
+    );
+    #[cfg(not(target_os = "macos"))]
+    let is_native_magic = matches!(magic, [0x7f, b'E', b'L', b'F']);
+
+    if is_native_magic {
+        UnixDirectProbe::DirectExec
+    } else {
+        UnixDirectProbe::ShellFallback
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn resolve_direct_executable(
+    program: &str,
+    cwd: &Path,
+    path: &str,
+    _envs: &HashMap<String, String>,
+    _remove_envs: &[String],
+) -> Option<PathBuf> {
+    if program.contains('/') {
+        let candidate = Path::new(program);
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            cwd.join(candidate)
+        };
+        return match probe_unix_direct_executable(&joined) {
+            UnixDirectProbe::DirectExec => std::path::absolute(&joined).ok(),
+            UnixDirectProbe::NotExecutable | UnixDirectProbe::ShellFallback => None,
+        };
+    }
+    for segment in std::env::split_paths(path) {
+        let dir = if segment.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else if segment.is_relative() {
+            cwd.join(&segment)
+        } else {
+            segment
+        };
+        let candidate = dir.join(program);
+        match probe_unix_direct_executable(&candidate) {
+            UnixDirectProbe::NotExecutable => continue,
+            UnixDirectProbe::DirectExec => return std::path::absolute(&candidate).ok(),
+            UnixDirectProbe::ShellFallback => return None,
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_direct_executable(
+    program: &str,
+    cwd: &Path,
+    path: &str,
+    envs: &HashMap<String, String>,
+    remove_envs: &[String],
+) -> Option<PathBuf> {
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+    let is_removed = |name: &str| remove_envs.iter().any(|k| k.eq_ignore_ascii_case(name));
+    let no_cwd_lookup = envs
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath"))
+        || (!is_removed("NoDefaultCurrentDirectoryInExePath")
+            && std::env::vars_os().any(|(k, _)| {
+                k.to_string_lossy()
+                    .eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath")
+            }));
+    let pathext_raw = envs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
+        .map(|(_, v)| v.clone())
+        .or_else(|| {
+            (!is_removed("PATHEXT"))
+                .then(|| std::env::var("PATHEXT").ok())
+                .flatten()
+        })
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PATHEXT.into());
+    let pathext: Vec<String> = pathext_raw
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| ext.len() > 1 && ext.starts_with('.'))
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if !no_cwd_lookup {
+        search_dirs.push(cwd.to_path_buf());
+    }
+    for segment in std::env::split_paths(path) {
+        if segment.as_os_str().is_empty() {
+            continue;
+        }
+        let dir = if segment.is_relative() {
+            cwd.join(&segment)
+        } else {
+            segment
+        };
+        search_dirs.push(dir);
+    }
+
+    let has_ext = Path::new(program).extension().is_some();
+    for dir in search_dirs {
+        if has_ext {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                let is_native = candidate
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com")
+                    });
+                return if is_native {
+                    std::path::absolute(&candidate).ok()
+                } else {
+                    None
+                };
+            }
+        }
+        for ext in &pathext {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                let is_native =
+                    ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com");
+                return if is_native {
+                    std::path::absolute(&candidate).ok()
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    None
 }
 
 #[cfg(not(windows))]
@@ -2735,5 +3179,189 @@ mod tests {
             "project-supplied envs map must overwrite the scrub: {}",
             result.stdout
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_exec_bypasses_shell_preserves_argv0_and_stops_on_shebangless_shadow() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let fallback_bin_dir = dir.path().join("fallback-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&fallback_bin_dir).unwrap();
+
+        let shebang_tool = bin_dir.join("simple-tool");
+        std::fs::write(&shebang_tool, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&shebang_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shebangless_tool = bin_dir.join("shadowed-tool");
+        std::fs::write(&shebangless_tool, "printf 'ran-first-via-shell'\n").unwrap();
+        std::fs::set_permissions(&shebangless_tool, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let later_shebang_tool = fallback_bin_dir.join("shadowed-tool");
+        std::fs::write(
+            &later_shebang_tool,
+            "#!/bin/sh\nprintf 'ran-later-direct'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&later_shebang_tool, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let crlf_tool = bin_dir.join("crlf-tool");
+        std::fs::write(&crlf_tool, "#!/bin/sh\r\nprintf 'crlf'\n").unwrap();
+        std::fs::set_permissions(&crlf_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_interp_tool = bin_dir.join("bad-interp");
+        std::fs::write(&bad_interp_tool, "#!/nonexistent/lpm-interp-xyz\n").unwrap();
+        std::fs::set_permissions(&bad_interp_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!(
+            "{}:{}:{}",
+            bin_dir.display(),
+            fallback_bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let envs = HashMap::new();
+
+        let direct = prepare_shell_command(&ShellCommand {
+            command: "simple-tool alpha beta",
+            cwd: dir.path(),
+            path: &path,
+            envs: &envs,
+            remove_envs: &[],
+        })
+        .unwrap();
+        assert_eq!(
+            direct.command.get_program(),
+            std::path::absolute(&shebang_tool).unwrap().as_os_str()
+        );
+        assert_eq!(
+            direct.arg0.as_deref(),
+            Some(std::ffi::OsStr::new("simple-tool"))
+        );
+        let captured = spawn_shell_capture(&ShellCommand {
+            command: "simple-tool alpha beta",
+            cwd: dir.path(),
+            path: &path,
+            envs: &envs,
+            remove_envs: &[],
+        })
+        .unwrap();
+        assert!(captured.status.success());
+        assert_eq!(captured.stdout.trim(), "alpha|beta|");
+
+        let extra_args = vec!["a b".into(), "$HOME".into(), "it's".into()];
+        let mut with_extra = prepare_shell_command_with_extra_args(
+            &ShellCommand {
+                command: "simple-tool",
+                cwd: dir.path(),
+                path: &path,
+                envs: &envs,
+                remove_envs: &[],
+            },
+            "simple-tool",
+            &extra_args,
+        )
+        .unwrap();
+        assert_eq!(
+            with_extra.command.get_program(),
+            std::path::absolute(&shebang_tool).unwrap().as_os_str()
+        );
+        let extra_out = with_extra.command.output().unwrap();
+        assert!(extra_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&extra_out.stdout).trim(),
+            "a b|$HOME|it's|"
+        );
+
+        let shadowed = prepare_shell_command(&ShellCommand {
+            command: "shadowed-tool",
+            cwd: dir.path(),
+            path: &path,
+            envs: &envs,
+            remove_envs: &[],
+        })
+        .unwrap();
+        assert_ne!(
+            shadowed.command.get_program(),
+            std::path::absolute(&later_shebang_tool)
+                .unwrap()
+                .as_os_str()
+        );
+        let captured_shadowed = spawn_shell_capture(&ShellCommand {
+            command: "shadowed-tool",
+            cwd: dir.path(),
+            path: &path,
+            envs: &envs,
+            remove_envs: &[],
+        })
+        .unwrap();
+        assert!(captured_shadowed.status.success());
+        assert_eq!(captured_shadowed.stdout.trim(), "ran-first-via-shell");
+
+        for shell_only in [
+            "echo hi",
+            "pushd /tmp",
+            "FOO=bar simple-tool",
+            "simple-tool a && simple-tool b",
+            "simple-tool '$HOME'",
+            "crlf-tool",
+            "bad-interp",
+            "definitely-missing-binary-xyz",
+        ] {
+            assert!(
+                try_prepare_direct_command(shell_only, &[], dir.path(), &path, &envs, &[])
+                    .is_none(),
+                "{shell_only:?} should not bypass system shell"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_direct_exec_allows_exe_and_falls_back_for_cmd_builtins_and_crlf_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe_path = bin_dir.join("tool.exe");
+        let cmd_path = bin_dir.join("shim.cmd");
+        std::fs::write(&exe_path, b"MZ").unwrap();
+        std::fs::write(&cmd_path, b"@echo hi\r\n").unwrap();
+
+        let path = bin_dir.to_string_lossy().into_owned();
+        let envs = HashMap::new();
+
+        let direct = try_prepare_direct_command("tool arg1", &[], dir.path(), &path, &envs, &[])
+            .expect("native .exe should use direct exec");
+        assert!(
+            direct
+                .command
+                .get_program()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&std::path::absolute(&exe_path).unwrap().to_string_lossy()),
+            "unexpected resolved program: {:?}",
+            direct.command.get_program()
+        );
+
+        assert!(
+            try_prepare_direct_command("shim arg1", &[], dir.path(), &path, &envs, &[]).is_none()
+        );
+        assert!(
+            try_prepare_direct_command(
+                "tool",
+                &["line1\nline2".into()],
+                dir.path(),
+                &path,
+                &envs,
+                &[]
+            )
+            .is_none()
+        );
+        assert!(parse_simple_command("echo.exe hi").is_none());
+        assert!(parse_simple_command("cd..").is_none());
+        assert!(parse_simple_command("echo+hi").is_none());
     }
 }

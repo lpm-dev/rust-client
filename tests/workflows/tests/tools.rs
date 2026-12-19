@@ -3805,3 +3805,55 @@ fn lint_type_aware_provisions_managed_tsgolint_unless_overridden_locally() {
         .success();
     assert_eq!(project.read_file("src/.tsgolint-seen"), "unset");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_detects_bun_via_bunfig_and_node_test_via_imports_while_preserving_package_scripts() {
+    let script_project = TempProject::empty(
+        r#"{"name":"script-wins","version":"1.0.0","scripts":{"test":"echo ran-script > .ran"}}"#,
+    );
+    script_project.write_file("bunfig.toml", "[test]\n");
+    lpm(&script_project).args(["test"]).assert().success();
+    assert_eq!(script_project.read_file(".ran").trim(), "ran-script");
+
+    let bun_project = TempProject::empty(r#"{"name":"bun-test-detect","version":"1.0.0"}"#);
+    bun_project.write_file("bunfig.toml", "[test]\n");
+    let fake_bin = bun_project.home().join("fake-bin");
+    write_unix_executable(
+        &fake_bin.join("bun"),
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > .bun-args\n",
+    );
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = lpm(&bun_project)
+        .env("PATH", path)
+        .args(["test", "--", "--bail"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(bun_project.read_file(".bun-args"), "test\n--bail\n");
+
+    let node_project = TempProject::empty(r#"{"name":"node-test-detect","version":"1.0.0"}"#);
+    node_project.write_file(
+        "test/add.test.mjs",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('adds', () => assert.equal(1 + 1, 2));\n",
+    );
+    let output = lpm(&node_project).args(["test"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "node --test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Node.js test runner"),
+        "expected Node.js test runner banner, got:\n{stderr}"
+    );
+}

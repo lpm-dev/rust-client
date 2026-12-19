@@ -1152,7 +1152,7 @@ pub fn run_script_with_envs_config_and_package(
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );
-    let status = shell::spawn_shell_observed(
+    let status = shell::spawn_shell_observed_with_extra_args(
         &ShellCommand {
             command: &full_cmd,
             cwd: project_dir,
@@ -1160,6 +1160,8 @@ pub fn run_script_with_envs_config_and_package(
             envs: env_vars.vars(),
             remove_envs: env_vars.stripped_vault_keys(),
         },
+        &script_cmd,
+        extra_args,
         passive_session,
     )?;
 
@@ -1586,17 +1588,12 @@ pub fn run_package_script_bounded(
         &path,
         false,
         |spec, _| {
-            let mut command = shell::shell_process(spec.command)?;
-            shell::strip_inherited_env_hooks(&mut command);
-            shell::strip_command_env_keys(&mut command, spec.remove_envs);
-            command
-                .current_dir(spec.cwd)
-                .envs(spec.envs)
-                .env("PATH", spec.path);
+            let mut prepared = shell::prepare_shell_command(spec)?;
             if capture {
-                signals.capture_in_session(&mut command, &mut capture_session)
+                signals.capture_in_session(&mut prepared.command, &mut capture_session)
             } else {
-                let status = signals.run_with_arg0(&mut command, shell::shell_arg0())?;
+                let status =
+                    signals.run_with_arg0(&mut prepared.command, prepared.arg0.as_deref())?;
                 Ok(shell::CapturedOutput {
                     status,
                     stdout: String::new(),
@@ -2369,7 +2366,7 @@ fn run_command_named_with_envs_and_config(
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );
-    let status = shell::spawn_shell_observed(
+    let status = shell::spawn_shell_observed_with_extra_args(
         &ShellCommand {
             command: &full_cmd,
             cwd: project_dir,
@@ -2377,6 +2374,8 @@ fn run_command_named_with_envs_and_config(
             envs: env_vars.vars(),
             remove_envs: env_vars.stripped_vault_keys(),
         },
+        command,
+        extra_args,
         passive_session,
     )?;
 
@@ -2494,6 +2493,99 @@ pub fn build_local_bin_command_bounded_with_stage(
         stage,
         None,
     )
+}
+
+/// Build a bounded runtime runner (such as `bun` or `node`) resolved on the
+/// project's bounded `PATH` with full `lpm.json` environment selection.
+#[expect(clippy::too_many_arguments)]
+pub fn build_runtime_bin_command_bounded_for_script(
+    project_dir: &Path,
+    boundary: &Path,
+    command_name: &str,
+    extra_args: &[String],
+    env_mode: Option<&str>,
+    no_env_check: bool,
+    bin_hint: &ManagedRuntimeHint,
+    stage: lpm_env::EnvStage,
+    script_name: Option<&str>,
+) -> Result<BuiltLocalBinCommand, LpmError> {
+    require_local_bin_name(command_name)?;
+    let path =
+        bin_path::build_path_with_bins_bounded_without_node_gyp(project_dir, boundary, bin_hint)?;
+    let bin_path =
+        resolve_runtime_bin_on_path(command_name, project_dir, &path).ok_or_else(|| {
+            LpmError::NotFound(format!(
+                "runtime binary '{command_name}' was not found on PATH"
+            ))
+        })?;
+    build_configured_local_bin_command(
+        project_dir,
+        bin_path,
+        extra_args,
+        env_mode,
+        no_env_check,
+        path,
+        stage,
+        script_name,
+    )
+}
+
+#[cfg(not(windows))]
+fn resolve_runtime_bin_on_path(command_name: &str, cwd: &Path, path: &str) -> Option<PathBuf> {
+    for segment in std::env::split_paths(path) {
+        let dir = if segment.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else if segment.is_relative() {
+            cwd.join(&segment)
+        } else {
+            segment
+        };
+        let candidate = dir.join(command_name);
+        if is_executable_file(&candidate) {
+            return std::path::absolute(&candidate).ok();
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_runtime_bin_on_path(command_name: &str, cwd: &Path, path: &str) -> Option<PathBuf> {
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+    let pathext_raw = std::env::var("PATHEXT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PATHEXT.into());
+    let pathext: Vec<String> = pathext_raw
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| ext.len() > 1 && ext.starts_with('.'))
+        .map(str::to_owned)
+        .collect();
+    let has_ext = Path::new(command_name).extension().is_some();
+
+    for segment in std::env::split_paths(path) {
+        if segment.as_os_str().is_empty() {
+            continue;
+        }
+        let dir = if segment.is_relative() {
+            cwd.join(&segment)
+        } else {
+            segment
+        };
+        if has_ext {
+            let candidate = dir.join(command_name);
+            if candidate.is_file() {
+                return std::path::absolute(&candidate).ok();
+            }
+        }
+        for ext in &pathext {
+            let candidate = dir.join(format!("{command_name}{ext}"));
+            if candidate.is_file() {
+                return std::path::absolute(&candidate).ok();
+            }
+        }
+    }
+    None
 }
 
 /// Build a bounded local runner with the environment selected by its script name.

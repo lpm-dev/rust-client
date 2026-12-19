@@ -144,6 +144,8 @@ fn runner_display_name(runner_name: &str) -> String {
         "vitest" => "Vitest".to_owned(),
         "jest" => "Jest".to_owned(),
         "mocha" => "Mocha".to_owned(),
+        "bun" => "Bun test".to_owned(),
+        "node" => "Node.js test runner".to_owned(),
         other => other.to_owned(),
     }
 }
