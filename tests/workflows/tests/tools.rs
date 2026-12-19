@@ -3739,3 +3739,69 @@ fn test_in_a_terminal_reports_a_runtime_preparation_failure_with_its_own_code() 
         "the test script ran:\n{stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn lint_type_aware_provisions_managed_tsgolint_unless_overridden_locally() {
+    let project = TempProject::empty(r#"{"name":"lint-type-aware","version":"1.0.0"}"#);
+    project.write_file("lpm.json", r#"{"tools":{"oxlint":"1.0.0"}}"#);
+    project.write_file("src/index.ts", "export const x = 1;\n");
+    seed_fake_plugin_script(
+        &project,
+        "oxlint",
+        "1.0.0",
+        "#!/bin/sh\nprintf '%s' \"${OXLINT_TSGOLINT_PATH:-unset}\" > .tsgolint-seen\n",
+    );
+    let managed_tsgolint =
+        support::tool_fixtures::seed_fake_tsgolint_engine(&project, "#!/bin/sh\nexit 0\n");
+
+    lpm(&project)
+        .env_remove("OXLINT_TSGOLINT_PATH")
+        .args(["lint"])
+        .assert()
+        .success();
+    assert_eq!(project.read_file(".tsgolint-seen"), "unset");
+
+    lpm(&project)
+        .env_remove("OXLINT_TSGOLINT_PATH")
+        .args(["lint", "--type-aware"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file(".tsgolint-seen"),
+        managed_tsgolint.to_string_lossy()
+    );
+
+    lpm(&project)
+        .env_remove("OXLINT_TSGOLINT_PATH")
+        .args(["lint", "--type-aware", "--type-aware=false"])
+        .assert()
+        .success();
+    assert_eq!(project.read_file(".tsgolint-seen"), "unset");
+
+    lpm(&project)
+        .env("OXLINT_TSGOLINT_PATH", "/custom/tsgolint")
+        .args(["lint", "--type-aware"])
+        .assert()
+        .success();
+    assert_eq!(project.read_file(".tsgolint-seen"), "/custom/tsgolint");
+
+    write_unix_executable(
+        &project.path().join("node_modules/.bin/tsgolint"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    lpm(&project)
+        .env_remove("OXLINT_TSGOLINT_PATH")
+        .args(["lint", "--type-aware"])
+        .assert()
+        .success();
+    assert_eq!(project.read_file(".tsgolint-seen"), "unset");
+
+    lpm(&project)
+        .current_dir(project.path().join("src"))
+        .env_remove("OXLINT_TSGOLINT_PATH")
+        .args(["lint", "--type-aware"])
+        .assert()
+        .success();
+    assert_eq!(project.read_file("src/.tsgolint-seen"), "unset");
+}

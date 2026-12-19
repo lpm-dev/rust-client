@@ -99,6 +99,68 @@ struct DetectedRunner {
     invocation: RunnerInvocation,
 }
 
+const OXLINT_TSGOLINT_PATH_ENV: &str = "OXLINT_TSGOLINT_PATH";
+
+fn lint_args_need_tsgolint(args: &[String]) -> bool {
+    let mut type_aware = false;
+    let mut type_check = false;
+    let mut type_check_only = false;
+    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
+        if matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V") {
+            return false;
+        }
+        let (key, value) = arg.split_once('=').unwrap_or((arg.as_str(), "true"));
+        let enabled = value != "false";
+        match key {
+            "--type-aware" => type_aware = enabled,
+            "--type-check" => type_check = enabled,
+            "--type-check-only" => type_check_only = enabled,
+            _ => {}
+        }
+    }
+    type_aware || type_check || type_check_only
+}
+
+fn oxlint_config_enables_type_aware(dir: &Path) -> bool {
+    for name in [".oxlintrc.json", ".oxlintrc.jsonc"] {
+        let path = dir.join(name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 256 * 1024 {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains("\"typeAware\":true") || compact.contains("\"typeCheck\":true") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn tsgolint_env_is_set() -> bool {
+    std::env::var_os(OXLINT_TSGOLINT_PATH_ENV).is_some_and(|value| !value.is_empty())
+}
+
+fn has_local_tsgolint(dir: &Path, boundary: &Path) -> bool {
+    lpm_runner::script::resolve_local_bin_path_bounded(dir, boundary, "tsrs-lint").is_ok()
+        || lpm_runner::script::resolve_local_bin_path_bounded(dir, boundary, "tsgolint").is_ok()
+}
+
+fn current_platform_has_bundled_tsgolint() -> bool {
+    lpm_runtime::platform::Platform::detect()
+        .is_ok_and(|p| lpm_plugin::bundled_engine_asset("tsgolint", &p.to_string()).is_some())
+}
+
+fn needs_managed_tsgolint(dir: &Path, boundary: &Path, args: &[String]) -> bool {
+    (lint_args_need_tsgolint(args) || oxlint_config_enables_type_aware(dir))
+        && !tsgolint_env_is_set()
+        && current_platform_has_bundled_tsgolint()
+        && !has_local_tsgolint(dir, boundary)
+}
+
 /// Synchronous fast path for single-package `lpm lint` when Oxlint is
 /// already cached locally. Returns `Ok(None)` when async download is needed.
 pub fn try_lint_sync(
@@ -111,19 +173,41 @@ pub fn try_lint_sync(
     let Some(bin) = lpm_plugin::try_cached_plugin_sync("oxlint", version.as_deref())? else {
         return Ok(None);
     };
+    let tsgolint_bin = if (lint_args_need_tsgolint(args)
+        || oxlint_config_enables_type_aware(project_dir))
+        && !tsgolint_env_is_set()
+        && current_platform_has_bundled_tsgolint()
+    {
+        let boundary = super::tool_runtime::boundary(project_dir)?;
+        if !has_local_tsgolint(project_dir, &boundary) {
+            let Some((_, path)) = lpm_plugin::try_cached_engine_sync("tsgolint", None)? else {
+                return Ok(None);
+            };
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     if !json_output {
         let version_label = tools_ui::plugin_version_label(&bin, version.as_deref());
         tools_ui::using_tool("Oxlint", &version_label);
     }
 
+    let extra_env: Vec<(&str, &std::ffi::OsStr)> = tsgolint_bin
+        .as_deref()
+        .map(|path| (OXLINT_TSGOLINT_PATH_ENV, path.as_os_str()))
+        .into_iter()
+        .collect();
     let signals = lpm_runner::execution::ExecutionSignals::new()?;
     let stdio = if json_output {
         StdioMode::Capture
     } else {
         StdioMode::Inherit
     };
-    let outcome = run_tool_binary_sync(&bin, args, project_dir, stdio, &signals);
+    let outcome = run_tool_binary_sync(&bin, args, project_dir, &extra_env, stdio, &signals);
     if json_output {
         finish_single_tool(project_dir, outcome, start.elapsed(), &signals)?;
         return Ok(Some(()));
@@ -139,20 +223,47 @@ pub fn try_lint_sync(
 pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Result<(), LpmError> {
     let start = std::time::Instant::now();
     let version = effective_tool_version(project_dir, "oxlint")?;
+    let need_tsgolint = if (lint_args_need_tsgolint(args)
+        || oxlint_config_enables_type_aware(project_dir))
+        && !tsgolint_env_is_set()
+    {
+        let boundary = super::tool_runtime::boundary(project_dir)?;
+        needs_managed_tsgolint(project_dir, &boundary, args)
+    } else {
+        false
+    };
     let bin = lpm_plugin::ensure_plugin("oxlint", version.as_deref(), json_output).await?;
+    let tsgolint_bin = if need_tsgolint {
+        Some(lpm_plugin::ensure_engine("tsgolint", None, json_output).await?)
+    } else {
+        None
+    };
 
     if !json_output {
         let version_label = tools_ui::plugin_version_label(&bin, version.as_deref());
         tools_ui::using_tool("Oxlint", &version_label);
     }
 
+    let extra_env: Vec<(&str, &std::ffi::OsStr)> = tsgolint_bin
+        .as_deref()
+        .map(|path| (OXLINT_TSGOLINT_PATH_ENV, path.as_os_str()))
+        .into_iter()
+        .collect();
     let signals = Arc::new(lpm_runner::execution::ExecutionSignals::new()?);
     let stdio = if json_output {
         StdioMode::Capture
     } else {
         StdioMode::Inherit
     };
-    let outcome = run_tool_binary(&bin, args, project_dir, stdio, Arc::clone(&signals)).await?;
+    let outcome = run_tool_binary(
+        &bin,
+        args,
+        project_dir,
+        &extra_env,
+        stdio,
+        Arc::clone(&signals),
+    )
+    .await?;
     if json_output {
         return finish_single_tool(project_dir, outcome, start.elapsed(), &signals);
     }
@@ -193,7 +304,7 @@ pub fn try_fmt_sync(
     } else {
         StdioMode::Inherit
     };
-    let outcome = run_tool_binary_sync(&bin, &oxfmt_args, project_dir, stdio, &signals);
+    let outcome = run_tool_binary_sync(&bin, &oxfmt_args, project_dir, &[], stdio, &signals);
     if json_output {
         finish_single_tool(project_dir, outcome, start.elapsed(), &signals)?;
         return Ok(Some(()));
@@ -241,8 +352,15 @@ pub async fn fmt(
     } else {
         StdioMode::Inherit
     };
-    let outcome =
-        run_tool_binary(&bin, &oxfmt_args, project_dir, stdio, Arc::clone(&signals)).await?;
+    let outcome = run_tool_binary(
+        &bin,
+        &oxfmt_args,
+        project_dir,
+        &[],
+        stdio,
+        Arc::clone(&signals),
+    )
+    .await?;
     if json_output {
         return finish_single_tool(project_dir, outcome, start.elapsed(), &signals);
     }
@@ -1043,13 +1161,21 @@ pub(super) fn effective_tool_version(
     Ok(None)
 }
 
-fn build_tool_binary_command(bin: &Path, args: &[String], cwd: &Path) -> Command {
+fn build_tool_binary_command(
+    bin: &Path,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> Command {
     let mut command = Command::new(bin);
     command
         .args(args)
         .current_dir(cwd)
         .env_remove(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV)
         .env_remove(lpm_common::child_env::LPM_PM_SWITCHED_ENV);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     if let Some(marker) = lpm_runner::script::verified_deps_marker() {
         command.env(lpm_runner::script::LPM_DEPS_VERIFIED_ENV, marker);
     }
@@ -1063,10 +1189,11 @@ fn run_tool_binary_sync(
     bin: &Path,
     args: &[String],
     cwd: &Path,
+    extra_env: &[(&str, &std::ffi::OsStr)],
     stdio: StdioMode,
     signals: &lpm_runner::execution::ExecutionSignals,
 ) -> ToolOutcome {
-    let command = build_tool_binary_command(bin, args, cwd);
+    let command = build_tool_binary_command(bin, args, cwd, extra_env);
     process::run_sync(command, stdio, signals)
 }
 
@@ -1088,10 +1215,11 @@ async fn run_tool_binary(
     bin: &Path,
     args: &[String],
     cwd: &Path,
+    extra_env: &[(&str, &std::ffi::OsStr)],
     stdio: StdioMode,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 ) -> Result<ToolOutcome, LpmError> {
-    let command = build_tool_binary_command(bin, args, cwd);
+    let command = build_tool_binary_command(bin, args, cwd, extra_env);
     Ok(process::run(command, stdio, signals).await)
 }
 
@@ -1189,7 +1317,7 @@ pub async fn tool_workspace(
             return super::check::workspace(
                 project_dir,
                 args,
-                check_engine.unwrap_or(CheckEngine::Tsc),
+                check_engine,
                 filters,
                 filter_prod,
                 changed_files_ignore_pattern,
@@ -1325,6 +1453,7 @@ async fn member_tool_workspace(
                 &workspace.root,
                 &target_set,
                 "oxlint",
+                lint_args_need_tsgolint(args) && !tsgolint_env_is_set(),
                 json_output,
             )
             .await,
@@ -1335,6 +1464,7 @@ async fn member_tool_workspace(
                 &workspace.root,
                 &target_set,
                 "oxfmt",
+                false,
                 json_output,
             )
             .await,
@@ -1491,10 +1621,12 @@ async fn prepare_member_plugins(
     root: &Path,
     targets: &HashSet<usize>,
     plugin: &str,
+    needs_tsgolint: bool,
     quiet: bool,
 ) -> Result<Vec<Option<PreparedPlugin>>, LpmError> {
     let root_version = read_tool_version(root, plugin)?;
     let mut resolved = HashMap::new();
+    let mut managed_tsgolint: Option<Result<PathBuf, PreparationFailure>> = None;
     let mut members = Vec::with_capacity(graph.len());
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
@@ -1514,13 +1646,50 @@ async fn prepare_member_plugins(
                 .map_err(PreparationFailure::from);
             resolved.insert(version.clone(), result);
         }
-        members.push(Some(resolved[&version].clone()));
+        let prepared = match resolved[&version].clone() {
+            Ok(bin) => {
+                let member_needs_tsgolint = (needs_tsgolint
+                    || oxlint_config_enables_type_aware(&member.path))
+                    && !tsgolint_env_is_set()
+                    && current_platform_has_bundled_tsgolint()
+                    && !has_local_tsgolint(&member.path, root);
+                if member_needs_tsgolint {
+                    let tsgolint = match &managed_tsgolint {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            let res = lpm_plugin::ensure_engine("tsgolint", None, quiet)
+                                .await
+                                .map_err(PreparationFailure::from);
+                            managed_tsgolint = Some(res.clone());
+                            res
+                        }
+                    };
+                    tsgolint.map(|tsgolint_bin| PreparedTool {
+                        bin,
+                        tsgolint_bin: Some(tsgolint_bin),
+                    })
+                } else {
+                    Ok(PreparedTool {
+                        bin,
+                        tsgolint_bin: None,
+                    })
+                }
+            }
+            Err(failure) => Err(failure),
+        };
+        members.push(Some(prepared));
     }
     Ok(members)
 }
 
+#[derive(Clone)]
+struct PreparedTool {
+    bin: PathBuf,
+    tsgolint_bin: Option<PathBuf>,
+}
+
 /// A selected member's managed tool, or why it couldn't be prepared.
-type PreparedPlugin = Result<PathBuf, PreparationFailure>;
+type PreparedPlugin = Result<PreparedTool, PreparationFailure>;
 
 /// Build per-member failure entries for the case where the root plugin
 /// prewarm failed. Every member that would have been targeted gets a
@@ -1695,7 +1864,7 @@ async fn run_one_member(
             match prepared_plugin
                 .unwrap_or_else(|| Err(LpmError::Internal("tool was not prepared".into()).into()))
             {
-                Ok(bin) => {
+                Ok(prepared) => {
                     let (tool_cwd, tool_args) = if tool == MemberTool::Fmt {
                         build_oxfmt_workspace_invocation(
                             workspace_root,
@@ -1707,7 +1876,21 @@ async fn run_one_member(
                     } else {
                         (member_dir, args.to_vec())
                     };
-                    run_tool_binary(&bin, &tool_args, tool_cwd, stdio, signals).await
+                    let extra_env: Vec<(&str, &std::ffi::OsStr)> = prepared
+                        .tsgolint_bin
+                        .as_deref()
+                        .map(|path| (OXLINT_TSGOLINT_PATH_ENV, path.as_os_str()))
+                        .into_iter()
+                        .collect();
+                    run_tool_binary(
+                        &prepared.bin,
+                        &tool_args,
+                        tool_cwd,
+                        &extra_env,
+                        stdio,
+                        signals,
+                    )
+                    .await
                 }
                 Err(failure) => Ok(failure.outcome()),
             }
@@ -2070,6 +2253,7 @@ mod tests {
             Path::new("/usr/bin/false"),
             &[],
             Path::new("/tmp"),
+            &[],
             StdioMode::Inherit,
             Arc::new(lpm_runner::execution::ExecutionSignals::new().unwrap()),
         )
@@ -2086,6 +2270,7 @@ mod tests {
             Path::new("/bin/echo"),
             &["hello".to_string()],
             Path::new("/tmp"),
+            &[],
             StdioMode::Capture,
             Arc::new(lpm_runner::execution::ExecutionSignals::new().unwrap()),
         )
@@ -2094,6 +2279,23 @@ mod tests {
         assert_eq!(outcome.exit_code, Some(0));
         assert!(outcome.success());
         assert!(outcome.captured.stdout.contains("hello"));
+    }
+
+    #[test]
+    fn lint_args_need_tsgolint_detects_type_aware_flags_before_separator() {
+        assert!(lint_args_need_tsgolint(&["--type-aware".into()]));
+        assert!(lint_args_need_tsgolint(&["--type-check".into()]));
+        assert!(lint_args_need_tsgolint(&["--type-aware=true".into()]));
+        assert!(!lint_args_need_tsgolint(&["--type-aware=false".into()]));
+        assert!(!lint_args_need_tsgolint(&[
+            "--".into(),
+            "--type-aware".into()
+        ]));
+        assert!(!lint_args_need_tsgolint(&[
+            "--type-aware".into(),
+            "--help".into()
+        ]));
+        assert!(!lint_args_need_tsgolint(&["src/".into()]));
     }
 
     #[test]

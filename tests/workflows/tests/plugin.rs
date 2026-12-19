@@ -15,6 +15,10 @@ fn rolldown_update_version() -> String {
     next_patch_version(bundled_engine_version("rolldown"))
 }
 
+fn tsgo_update_version() -> String {
+    next_patch_version(bundled_engine_version("tsgo"))
+}
+
 fn plugin_root(project: &TempProject) -> std::path::PathBuf {
     project.home().join(".lpm").join("plugins")
 }
@@ -270,6 +274,54 @@ async fn mount_rolldown_update_graph(server: &MockServer) {
     }
 }
 
+async fn mount_tsgo_update_graph(server: &MockServer) {
+    let tsgo_next = tsgo_update_version();
+    let (pkg_name, entry_rel_path) =
+        lpm_plugin::tsgo_package_for_platform(current_engine_platform())
+            .unwrap_or_else(|e| panic!("unsupported tsgo test platform: {e}"));
+    let pkg_json = format!(r#"{{"name":"{pkg_name}","version":"{tsgo_next}"}}"#);
+    let pkg_tarball = create_test_tarball(&[
+        (entry_rel_path, b"#!/bin/sh\nexit 0\n"),
+        ("package.json", pkg_json.as_bytes()),
+    ]);
+    let pkg_path = format!(
+        "/{pkg_name}/-/{}-{tsgo_next}.tgz",
+        pkg_name.rsplit('/').next().unwrap()
+    );
+    let root = serde_json::json!({
+        "name": "typescript",
+        "version": tsgo_next,
+        "dist": {
+            "tarball": format!("{}/typescript/-/typescript-{tsgo_next}.tgz", server.uri()),
+            "integrity": integrity(&pkg_tarball),
+        },
+        "optionalDependencies": {
+            pkg_name: tsgo_next,
+        },
+    });
+    let pkg_meta = npm_version_metadata(pkg_name, &tsgo_next, server, &pkg_path, &pkg_tarball);
+
+    Mock::given(method("GET"))
+        .and(path("/typescript/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(root))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/{}/{}",
+            encode_npm_path(pkg_name),
+            tsgo_next
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pkg_meta))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(pkg_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(pkg_tarball))
+        .mount(server)
+        .await;
+}
+
 #[test]
 fn plugin_list_json_reports_installed_versions_and_known_latest_versions() {
     let project = TempProject::empty(r#"{"name":"plugin-test","version":"1.0.0"}"#);
@@ -300,6 +352,7 @@ fn plugin_list_json_reports_installed_versions_and_known_latest_versions() {
     let oxlint_latest = bundled_plugin_version("oxlint");
     let oxfmt_latest = bundled_plugin_version("oxfmt");
     let rolldown_latest = bundled_engine_version("rolldown");
+    let tsgo_latest = bundled_engine_version("tsgo");
 
     let oxlint = plugin_entry(plugins, "oxlint");
     assert_eq!(oxlint["installed"], serde_json::json!(["1.57.0"]));
@@ -315,6 +368,11 @@ fn plugin_list_json_reports_installed_versions_and_known_latest_versions() {
     assert_eq!(rolldown["installed"], serde_json::json!([]));
     assert_eq!(rolldown["current"], serde_json::json!("not installed"));
     assert_eq!(rolldown["latest"], serde_json::json!(rolldown_latest));
+
+    let tsgo = plugin_entry(plugins, "tsgo");
+    assert_eq!(tsgo["installed"], serde_json::json!([]));
+    assert_eq!(tsgo["current"], serde_json::json!("not installed"));
+    assert_eq!(tsgo["latest"], serde_json::json!(tsgo_latest));
 
     insta::assert_json_snapshot!("plugin_list_json_one_installed_plugin", envelope, {
         ".plugins[].latest" => "[bundled_version]",
@@ -375,7 +433,7 @@ fn plugin_list_human_renders_table_and_slim_completion() {
     let stderr_raw = String::from_utf8_lossy(&output.stderr);
     let stderr = strip_ansi(&stderr_raw);
     assert!(
-        stderr.contains("✓ 3 managed plugins"),
+        stderr.contains("✓ 4 managed plugins"),
         "plugin list must report a slim installed count, got:\n{stderr}"
     );
     assert!(
@@ -390,6 +448,7 @@ async fn plugin_outdated_json_reports_managed_tools_and_project_owned_tsdown() {
     let server = MockServer::start().await;
     mount_github_latest(&server).await;
     mount_rolldown_update_graph(&server).await;
+    mount_tsgo_update_graph(&server).await;
 
     let output = lpm(&project)
         .env("LPM_PLUGIN_GITHUB_API_BASE", server.uri())
@@ -419,9 +478,11 @@ async fn plugin_outdated_json_reports_managed_tools_and_project_owned_tsdown() {
     let oxfmt_next = next_patch_version(oxfmt_current);
     let rolldown_current = bundled_engine_version("rolldown");
     let rolldown_next = rolldown_update_version();
+    let tsgo_current = bundled_engine_version("tsgo");
+    let tsgo_next = tsgo_update_version();
 
     assert_eq!(envelope["success"], serde_json::json!(true));
-    assert_eq!(envelope["outdated_count"], serde_json::json!(3));
+    assert_eq!(envelope["outdated_count"], serde_json::json!(4));
     assert_eq!(plugin_entry(plugins, "oxlint")["current"], oxlint_current);
     assert_eq!(plugin_entry(plugins, "oxlint")["latest"], oxlint_next);
     assert_eq!(plugin_entry(plugins, "oxfmt")["current"], oxfmt_current);
@@ -431,6 +492,8 @@ async fn plugin_outdated_json_reports_managed_tools_and_project_owned_tsdown() {
         rolldown_current
     );
     assert_eq!(plugin_entry(plugins, "rolldown")["latest"], rolldown_next);
+    assert_eq!(plugin_entry(plugins, "tsgo")["current"], tsgo_current);
+    assert_eq!(plugin_entry(plugins, "tsgo")["latest"], tsgo_next);
     assert_eq!(
         envelope["project_owned"][0]["name"],
         serde_json::json!("tsdown")
@@ -489,6 +552,47 @@ async fn plugin_update_rolldown_downloads_verified_graph_and_approves_version() 
     assert_eq!(
         cache_json["engines"]["rolldown"]["selected"][platform],
         serde_json::json!(rolldown_next)
+    );
+}
+
+#[tokio::test]
+async fn plugin_update_tsgo_downloads_verified_binary_and_approves_version() {
+    let project = TempProject::empty(r#"{"name":"plugin-test","version":"1.0.0"}"#);
+    let server = MockServer::start().await;
+    mount_tsgo_update_graph(&server).await;
+
+    let output = lpm(&project)
+        .env("LPM_MANAGED_TOOL_NPM_REGISTRY", server.uri())
+        .args(["plugin", "update", "tsgo"])
+        .output()
+        .expect("failed to run lpm plugin update tsgo");
+
+    assert!(
+        output.status.success(),
+        "lpm plugin update tsgo failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let tsgo_next = tsgo_update_version();
+    let platform = current_engine_platform();
+    assert!(
+        engine_root(&project)
+            .join("tsgo")
+            .join(&tsgo_next)
+            .join(platform)
+            .join(".lpm-engine.json")
+            .exists(),
+        "tsgo sidecar should be installed for {platform}"
+    );
+
+    let cache = std::fs::read_to_string(engine_root(&project).join(".version-cache.json"))
+        .expect("engine version cache should be written");
+    let cache_json: serde_json::Value =
+        serde_json::from_str(&cache).expect("engine version cache should be JSON");
+    assert_eq!(
+        cache_json["engines"]["tsgo"]["selected"][platform],
+        serde_json::json!(tsgo_next)
     );
 }
 

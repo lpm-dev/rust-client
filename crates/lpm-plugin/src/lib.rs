@@ -57,7 +57,7 @@ pub use engine::{
     list_installed_versions as list_installed_engine_versions, peek_latest_engine_version,
     remove_all as remove_all_engine_versions, remove_version as remove_engine_version,
     resolve_engine_version_for_current_platform, rolldown_binding_package_for_platform,
-    try_cached_engine_sync, update_engine, update_engine_with_observer,
+    try_cached_engine_sync, tsgo_package_for_platform, update_engine, update_engine_with_observer,
     user_facing_engine_tool_names,
 };
 

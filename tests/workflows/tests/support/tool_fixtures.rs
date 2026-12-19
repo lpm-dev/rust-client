@@ -162,3 +162,47 @@ pub fn seed_fake_tsgo_engine(project: &TempProject, entry_script: &str) {
     )
     .unwrap();
 }
+
+pub fn seed_fake_tsgolint_engine(project: &TempProject, entry_script: &str) -> PathBuf {
+    let platform = current_tool_platform();
+    let version = bundled_engine_version("tsgolint");
+    let asset = lpm_plugin::bundled_engine_asset("tsgolint", platform)
+        .unwrap_or_else(|| panic!("unsupported tsgolint test platform: {platform}"));
+    let engine_dir = project
+        .home()
+        .join(".lpm")
+        .join("engines")
+        .join("tsgolint")
+        .join(version)
+        .join(platform);
+    let entry_path = engine_dir.join(asset.entry_rel_path);
+
+    std::fs::create_dir_all(entry_path.parent().unwrap()).unwrap();
+    std::fs::write(&entry_path, entry_script).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&entry_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&entry_path, perms).unwrap();
+    }
+
+    let layout_sha256 = hash_directory_tree_for_test(&engine_dir);
+    let sidecar = serde_json::json!({
+        "schema_version": 2,
+        "engine_name": "tsgolint",
+        "version": version,
+        "platform": platform,
+        "entry_rel_path": asset.entry_rel_path,
+        "packages": bundled_engine_sidecar_packages("tsgolint", platform),
+        "layout_sha256": layout_sha256,
+        "verified_at_unix": 0,
+    });
+    std::fs::write(
+        engine_dir.join(".lpm-engine.json"),
+        serde_json::to_vec_pretty(&sidecar).unwrap(),
+    )
+    .unwrap();
+    entry_path
+}

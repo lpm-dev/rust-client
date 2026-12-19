@@ -61,9 +61,14 @@ pub struct LpmJsonConfig {
     pub remote_cache: Option<RemoteCacheConfig>,
 
     /// Pinned managed tool versions.
-    /// e.g., `{"oxlint": "1.98.0", "oxfmt": "0.83.0", "rolldown": "1.5.1"}`
+    /// e.g., `{"oxlint": "1.98.0", "oxfmt": "0.83.0", "rolldown": "1.5.1", "tsgo": "7.1.2"}`
     #[serde(default)]
     pub tools: HashMap<String, String>,
+
+    /// Type-check configuration for `lpm check`.
+    /// e.g., `{"engine": "tsgo"}`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckConfig>,
 
     /// Dev services for multi-process orchestration.
     /// e.g., `{"web": {"command": "next dev", "port": 3000}}`
@@ -142,6 +147,24 @@ pub struct LpmJsonConfig {
     /// consumed by project-scoped certificate-chain generation.
     #[serde(default)]
     pub cert: Option<CertBlock>,
+}
+
+/// Configuration for `lpm check`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
+pub struct CheckConfig {
+    /// Default type-check engine (`"tsc"` or `"tsgo"`). Overridden by `--engine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<CheckEngineConfig>,
+}
+
+/// Type-check engine selectable in `lpm.json > check.engine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckEngineConfig {
+    Tsc,
+    Tsgo,
 }
 
 fn deserialize_unique_services<'de, D>(
