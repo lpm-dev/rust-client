@@ -4306,8 +4306,10 @@ fn locked_version_satisfies_requested_range(version: &str, requested_spec: &str)
     let Ok(requested_range) = lpm_resolver::NpmRange::parse(&requested_range) else {
         return false;
     };
-    lpm_resolver::NpmVersion::parse(version)
-        .is_ok_and(|version| requested_range.satisfies(&version))
+    lpm_resolver::NpmVersion::parse(version).is_ok_and(|version| {
+        requested_range.satisfies(&version)
+            || (requested_range.is_wildcard() && version.is_prerelease())
+    })
 }
 
 fn collect_locked_direct_versions_from_rows(
@@ -5208,17 +5210,52 @@ impl Reached<'_> {
 /// resolver reports one, so a `--json` consumer sees one failure whichever
 /// install path found it.
 pub(super) fn platform_incompatible_error(name: &str, version: &str) -> LpmError {
+    platform_incompatible_error_with_parent(name, version, None)
+}
+
+fn platform_incompatible_error_with_parent(
+    name: &str,
+    version: &str,
+    required_by: Option<String>,
+) -> LpmError {
     LpmError::Resolution(Box::new(lpm_common::ResolutionErrorContext {
         package: name.to_owned(),
         requested: version.to_owned(),
         dependency: name.to_owned(),
-        required_by: None,
+        required_by,
         kind: lpm_common::ResolutionFailureKind::PlatformIncompatible,
-        reason: format!("{name}@{version} is incompatible with this platform"),
+        reason: format!(
+            "{name}@{version} is incompatible with this platform (pass --force to skip incompatible required platform packages)"
+        ),
         available_versions: None,
         newest_version: None,
         derivation: None,
     }))
+}
+
+fn find_platform_package_requirer(
+    packages: &[InstallPackage],
+    target: &InstallPackage,
+) -> Option<String> {
+    if target.is_direct {
+        return Some("root package.json".to_string());
+    }
+    let target_instance = target.instance_id;
+    for candidate in packages {
+        if let Some(id) = target_instance
+            && candidate.dependency_targets.values().any(|dep_id| *dep_id == id)
+        {
+            return Some(format!("{}@{}", candidate.name, candidate.version));
+        }
+        if candidate
+            .dependencies
+            .iter()
+            .any(|(name, version)| name == &target.name && version == &target.version)
+        {
+            return Some(format!("{}@{}", candidate.name, candidate.version));
+        }
+    }
+    None
 }
 
 pub(super) fn filter_platform_packages(
@@ -5231,6 +5268,15 @@ pub(super) fn filter_platform_packages_for_install(
     packages: &mut Vec<InstallPackage>,
     ambient_peer_installs: &[String],
 ) -> Result<usize, LpmError> {
+    filter_platform_packages_for_install_with_force(packages, ambient_peer_installs, false, true)
+}
+
+pub(super) fn filter_platform_packages_for_install_with_force(
+    packages: &mut Vec<InstallPackage>,
+    ambient_peer_installs: &[String],
+    force: bool,
+    json_output: bool,
+) -> Result<usize, LpmError> {
     let mut skipped: Option<Vec<bool>> = None;
     let mut skipped_count = 0usize;
     for (index, package) in packages.iter().enumerate() {
@@ -5238,7 +5284,21 @@ pub(super) fn filter_platform_packages_for_install(
             continue;
         }
         if !package.optional {
-            return Err(platform_incompatible_error(&package.name, &package.version));
+            if !force {
+                let required_by = find_platform_package_requirer(packages, package);
+                return Err(platform_incompatible_error_with_parent(
+                    &package.name,
+                    &package.version,
+                    required_by,
+                ));
+            }
+            if !json_output {
+                let safe_name = lpm_common::sanitize_terminal_inline(&package.name);
+                let safe_version = lpm_common::sanitize_terminal_inline(&package.version);
+                output::warn(&format!(
+                    "skipping incompatible required platform package {safe_name}@{safe_version} (--force)"
+                ));
+            }
         }
         skipped.get_or_insert_with(|| vec![false; packages.len()])[index] = true;
         skipped_count += 1;

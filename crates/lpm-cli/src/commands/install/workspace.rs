@@ -967,7 +967,7 @@ fn version_satisfies(version: &str, raw_specifier: &str) -> bool {
     ) else {
         return false;
     };
-    range.satisfies(&version)
+    range.satisfies(&version) || (range.is_wildcard() && version.is_prerelease())
 }
 
 /// The project's own workspace peers, which every install of the project

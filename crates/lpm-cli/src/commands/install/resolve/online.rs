@@ -1596,8 +1596,12 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     if strict_integrity {
         enforce_registry_integrity_policy(&packages, true, json_output)?;
     }
-    platform_skipped +=
-        filter_platform_packages_for_install(&mut packages, &ambient_peer_installs_for_lockfile)?;
+    platform_skipped += filter_platform_packages_for_install_with_force(
+        &mut packages,
+        &ambient_peer_installs_for_lockfile,
+        force,
+        json_output,
+    )?;
     let engine_check_timing =
         dependency_engine_check_timing(&packages, &dependency_engine_policy, requested_v2_mode);
     if engine_check_timing == EngineCheckTiming::AfterNodeProbe

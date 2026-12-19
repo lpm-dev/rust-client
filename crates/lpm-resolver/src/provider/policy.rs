@@ -314,7 +314,10 @@ pub(crate) fn select_override_target_for_edge(
                     if !info.contains_version(version) {
                         continue;
                     }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                        && (target_range.has_strict()
+                            || !info.range_satisfies(target_range.inner(), version))
+                    {
                         continue;
                     }
                     if let Some(rejection) = candidate_rejection(version) {
@@ -329,7 +332,10 @@ pub(crate) fn select_override_target_for_edge(
                     if preferred_locked.is_some_and(|list| list.contains(version)) {
                         continue;
                     }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                        && (target_range.has_strict()
+                            || !info.range_satisfies(target_range.inner(), version))
+                    {
                         continue;
                     }
                     if let Some(rejection) = candidate_rejection(version) {
@@ -343,7 +349,10 @@ pub(crate) fn select_override_target_for_edge(
                     if preferred_locked.is_some_and(|list| list.contains(version)) {
                         continue;
                     }
-                    if !target_range.satisfies_with_dist_tag(version, tagged_version) {
+                    if !target_range.satisfies_with_dist_tag(version, tagged_version)
+                        && (target_range.has_strict()
+                            || !info.range_satisfies(target_range.inner(), version))
+                    {
                         continue;
                     }
                     if let Some(rejection) = candidate_rejection(version) {

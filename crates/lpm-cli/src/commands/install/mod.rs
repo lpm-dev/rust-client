@@ -2715,6 +2715,7 @@ async fn run_with_options_under_store_lock(
     .with_trust_policy_excludes(trust_policy_exclude)
     .with_trust_policy_ignore_after_secs(trust_policy_ignore_after_secs, release_age_reference_unix)
     .with_block_exotic_subdeps(block_exotic_subdeps)
+    .with_skip_incompatible_platform(force && !frozen_lockfile_active)
     .with_package_extensions(Arc::clone(&package_extensions))
     .with_resolution_mode(resolution_mode)
     .with_before_cutoff_nanos(before_cutoff_nanos);

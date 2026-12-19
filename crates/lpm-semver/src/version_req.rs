@@ -293,6 +293,12 @@ impl CompactRange {
         matches!(self.matcher, RangeMatcher::Fallback(_))
     }
 
+    /// Whether this range is a pure wildcard (`*`, `x`, `X`, or empty string).
+    #[inline]
+    pub fn is_any(&self) -> bool {
+        matches!(self.matcher, RangeMatcher::Single(SimpleComparator::Any))
+    }
+
     /// Check if `version` satisfies this range.
     #[inline]
     pub fn matches(&self, version: &Version) -> bool {

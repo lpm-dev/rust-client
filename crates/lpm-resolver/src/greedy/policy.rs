@@ -132,6 +132,15 @@ pub(super) fn handle_no_version(
         );
         return Ok(());
     }
+    if platform_filtered && state.policy.skip_incompatible_platform() {
+        state.platform_skipped += 1;
+        tracing::warn!(
+            "skipping incompatible required dependency {}@{} (--force)",
+            edge.canonical,
+            edge.range
+        );
+        return Ok(());
+    }
     Err(no_version_error(edge, info, platform_filtered, state))
 }
 
@@ -148,7 +157,7 @@ fn no_version_error(
         (
             ResolutionFailureKind::PlatformIncompatible,
             format!(
-                "published versions matching {} are incompatible with this OS/CPU",
+                "published versions matching {} are incompatible with this OS/CPU (pass --force to skip incompatible required platform packages)",
                 edge.range
             ),
         )

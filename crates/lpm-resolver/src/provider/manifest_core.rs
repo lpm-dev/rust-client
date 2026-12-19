@@ -847,8 +847,33 @@ impl CachedPackageInfo {
     }
 
     #[inline]
+    pub fn has_stable_version(&self) -> bool {
+        self.versions.iter().any(|v| !v.is_prerelease())
+    }
+
+    #[inline]
     pub fn range_satisfies(&self, range: &NpmRange, version: &NpmVersion) -> bool {
-        range.satisfies_with_dist_tag_lookup(version, |tag| self.dist_tag_version(tag))
+        if range.satisfies_with_dist_tag_lookup(version, |tag| self.dist_tag_version(tag)) {
+            return true;
+        }
+        if !version.is_prerelease() {
+            return false;
+        }
+        // npm/pnpm/yarn/bun allow `*` (and `latest`) to match prereleases when a
+        // package has only prerelease versions or explicitly tags a prerelease as `latest`.
+        if range.is_wildcard() {
+            return self.latest_version.as_ref() == Some(version)
+                || (self.versions_complete && !self.has_stable_version());
+        }
+        if range.is_latest_tag() {
+            return self.versions_complete
+                && !self.has_stable_version()
+                && self
+                    .latest_version
+                    .as_ref()
+                    .is_none_or(|latest| version <= latest);
+        }
+        false
     }
 
     pub fn dist(&self, version: &str) -> Option<CachedDistInfo> {

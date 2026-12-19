@@ -22575,6 +22575,140 @@ async fn json_lockfile_install_reports_a_required_package_for_another_platform_a
     assert_eq!(json["error_code"], "resolution_failed", "{json}");
     assert_eq!(json["error"]["kind"], "platform_incompatible", "{json}");
     assert_eq!(json["error"]["package"], "host-only-bin", "{json}");
+    assert_eq!(json["error"]["required_by"], "root package.json", "{json}");
+}
+
+#[tokio::test]
+async fn install_wildcard_matches_prerelease_only_registry_package_and_replays_frozen() {
+    let mock = MockRegistry::start().await;
+    mock.with_full_package_metadata(
+        "prerelease-only-pkg",
+        "1.0.0-alpha.2",
+        &[
+            (
+                "1.0.0-alpha.1",
+                serde_json::json!({}),
+                Some(make_tarball("prerelease-only-pkg", "1.0.0-alpha.1")),
+            ),
+            (
+                "1.0.0-alpha.2",
+                serde_json::json!({}),
+                Some(make_tarball("prerelease-only-pkg", "1.0.0-alpha.2")),
+            ),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"pre-star","version":"1.0.0","dependencies":{"prerelease-only-pkg":"*"}}"#,
+    );
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("install prerelease-only *");
+    assert!(
+        out.status.success(),
+        "wildcard install of prerelease-only package must succeed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        lockfile.contains("version = \"1.0.0-alpha.2\""),
+        "expected newest prerelease 1.0.0-alpha.2 locked:\n{lockfile}"
+    );
+
+    // Frozen replay after wiping node_modules must also accept the locked prerelease for `*`.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let frozen = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--frozen-lockfile",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("frozen replay of prerelease-only *");
+    assert!(
+        frozen.status.success(),
+        "frozen replay of prerelease-only * must succeed:\n{}",
+        String::from_utf8_lossy(&frozen.stderr)
+    );
+}
+
+#[tokio::test]
+async fn install_force_skips_incompatible_required_platform_package_while_default_fails() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "aix-only-bin",
+            "version": "1.0.0",
+            "os": ["aix"]
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "cross-platform-wrapper",
+            "version": "1.0.0",
+            "dependencies": {
+                "aix-only-bin": "1.0.0"
+            }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"force-platform","version":"1.0.0","dependencies":{"cross-platform-wrapper":"1.0.0"}}"#,
+    );
+
+    // Default install must hard-fail with platform_incompatible and mention --force.
+    let default_out = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("default install with incompatible required dep");
+    assert!(!default_out.status.success());
+    let json = assertions::parse_json_output(&default_out.stdout);
+    assert_eq!(json["error"]["kind"], "platform_incompatible", "{json}");
+    assert_eq!(json["error"]["package"], "aix-only-bin", "{json}");
+    assert_eq!(
+        json["error"]["required_by"],
+        "cross-platform-wrapper@1.0.0",
+        "{json}"
+    );
+
+    // `--force` must skip the incompatible required platform package and complete install.
+    let force_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--force",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("force install skipping incompatible required dep");
+    assert!(
+        force_out.status.success(),
+        "--force install should skip incompatible required platform package:\n{}",
+        String::from_utf8_lossy(&force_out.stderr)
+    );
+    let force_stderr = String::from_utf8_lossy(&force_out.stderr);
+    assert!(
+        force_stderr.contains("aix-only-bin@1.0.0"),
+        "expected --force warning naming skipped package:\n{force_stderr}"
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/cross-platform-wrapper/package.json")
+            .exists(),
+        "cross-platform-wrapper must be installed"
+    );
+    assert!(
+        !project.path().join("node_modules/aix-only-bin").exists(),
+        "incompatible aix-only-bin must not be materialized in node_modules"
+    );
 }
 
 #[tokio::test]

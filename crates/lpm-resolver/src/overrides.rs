@@ -330,6 +330,11 @@ impl NpmRangeMatcher {
         &self.raw
     }
 
+    #[inline]
+    pub(crate) fn has_strict(&self) -> bool {
+        self.strict.is_some()
+    }
+
     pub fn satisfies(&self, version: &NpmVersion) -> bool {
         if let Some(strict) = &self.strict {
             strict.matches(version.as_semver())
