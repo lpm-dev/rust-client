@@ -1902,15 +1902,12 @@ fn normalize_yarn_catalog_specifier(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(body) = trimmed.strip_prefix("npm:") {
         let body = body.trim();
-        let looks_like_protocol_range = body == "latest"
-            || body.eq_ignore_ascii_case("x")
-            || body
-                .as_bytes()
-                .first()
-                .is_some_and(|b| matches!(b, b'^' | b'~' | b'>' | b'<' | b'=' | b'*' | b'0'..=b'9'))
-            || (matches!(body.as_bytes().first(), Some(b'v' | b'V'))
-                && body.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
-        if looks_like_protocol_range {
+        let is_alias = if let Some(scoped) = body.strip_prefix('@') {
+            scoped.contains('@')
+        } else {
+            body.contains('@')
+        };
+        if !is_alias && !body.is_empty() {
             return body.to_string();
         }
     }
@@ -5045,7 +5042,10 @@ catalog:
   from-pkg: "9.9.9"
   from-pnpm: "9.9.9"
   from-yarn: "npm:^3.1.0"
+  from-yarn-tag: "npm:next"
   aliased-pkg: "npm:real-pkg@^1.2.0"
+  aliased-v-pkg: "npm:v8-to-istanbul@^9.0.0"
+  aliased-digit-pkg: "npm:7zip-bin@^5.2.0"
   overridden-by-named-default: "1.0.0"
 catalogs:
   default:
@@ -5075,9 +5075,24 @@ catalogs:
             "Yarn npm: protocol prefix on semver range must be normalized"
         );
         assert_eq!(
+            default_cat.get("from-yarn-tag").map(String::as_str),
+            Some("next"),
+            "Yarn npm: protocol prefix on dist-tag must be stripped"
+        );
+        assert_eq!(
             default_cat.get("aliased-pkg").map(String::as_str),
             Some("npm:real-pkg@^1.2.0"),
             "genuine npm: package alias must be preserved"
+        );
+        assert_eq!(
+            default_cat.get("aliased-v-pkg").map(String::as_str),
+            Some("npm:v8-to-istanbul@^9.0.0"),
+            "npm: alias starting with v<digit> must not be corrupted"
+        );
+        assert_eq!(
+            default_cat.get("aliased-digit-pkg").map(String::as_str),
+            Some("npm:7zip-bin@^5.2.0"),
+            "npm: alias starting with a digit must not be corrupted"
         );
         assert_eq!(
             default_cat

@@ -248,6 +248,18 @@ impl OverrideTarget {
         }
     }
 
+    /// Parse this target as a registry [`NpmRange`] when redirecting an alias edge.
+    /// Expanded `WorkspaceVersion` targets map to their exact semver range rather
+    /// than forwarding the `workspace:` prefix into registry range parsing.
+    pub fn redirect_range(&self) -> Result<NpmRange, String> {
+        match self {
+            OverrideTarget::WorkspaceVersion { version, .. } => {
+                NpmRange::parse(&version.to_string())
+            }
+            _ => NpmRange::parse_registry_spec(self.raw()),
+        }
+    }
+
     pub fn as_alias(&self) -> Option<(&str, &OverrideTarget)> {
         match self {
             OverrideTarget::Alias {
@@ -560,6 +572,9 @@ struct OverrideSetInner {
     has_parent_ranges: bool,
     /// Precomputed flag: whether any entry targets a local workspace member (`"workspace:<semver>"`).
     has_workspace_targets: bool,
+    /// Precomputed canonical package names targeted by any `WorkspaceVersion` override
+    /// (directly or via an alias) for O(1) lookups during workspace cache seeding.
+    workspace_target_names: HashSet<String>,
     /// Pre-computed canonical fingerprint of the parsed set. Used to
     /// invalidate the lockfile fast path when overrides change.
     fingerprint: String,
@@ -589,6 +604,7 @@ impl OverrideSet {
                 has_aliases: false,
                 has_parent_ranges: false,
                 has_workspace_targets: false,
+                workspace_target_names: HashSet::new(),
                 fingerprint: empty_fingerprint(),
             })
         });
@@ -704,6 +720,7 @@ impl OverrideSet {
         let mut has_aliases = false;
         let mut has_parent_ranges = false;
         let mut has_workspace_targets = false;
+        let mut workspace_target_names = HashSet::new();
         for (idx, e) in entries.iter().enumerate() {
             let target = e.selector.target_name();
             target_names.insert(target.to_string());
@@ -723,8 +740,20 @@ impl OverrideSet {
             if e.selector.has_parent_range() {
                 has_parent_ranges = true;
             }
-            if e.target.is_workspace_version() {
-                has_workspace_targets = true;
+            match &e.target {
+                OverrideTarget::WorkspaceVersion { .. } => {
+                    has_workspace_targets = true;
+                    workspace_target_names.insert(target.to_string());
+                }
+                OverrideTarget::Alias {
+                    package,
+                    target: inner,
+                    ..
+                } if inner.is_workspace_version() => {
+                    has_workspace_targets = true;
+                    workspace_target_names.insert(package.clone());
+                }
+                _ => {}
             }
         }
 
@@ -744,6 +773,7 @@ impl OverrideSet {
                 has_aliases,
                 has_parent_ranges,
                 has_workspace_targets,
+                workspace_target_names,
                 fingerprint,
             }),
             hits: Mutex::new(Vec::new()),
@@ -808,19 +838,9 @@ impl OverrideSet {
 
     /// True if any entry targets `canonical_name` with a `WorkspaceVersion` target
     /// (directly or via an alias targeting `canonical_name`).
+    #[inline]
     pub fn has_workspace_override_for(&self, canonical_name: &str) -> bool {
-        if !self.inner.has_workspace_targets {
-            return false;
-        }
-        self.inner.entries.iter().any(|entry| match &entry.target {
-            OverrideTarget::WorkspaceVersion { .. } => {
-                entry.selector.target_name() == canonical_name
-            }
-            OverrideTarget::Alias {
-                package, target, ..
-            } => package == canonical_name && target.is_workspace_version(),
-            _ => false,
-        })
+        self.inner.has_workspace_targets && self.inner.workspace_target_names.contains(canonical_name)
     }
 
     /// Returns the workspace version when every override entry targeting `canonical_name`

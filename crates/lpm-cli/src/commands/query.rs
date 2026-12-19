@@ -5073,11 +5073,19 @@ impl LpmOverrideLookup<'_> {
         let parents = self.parent_versions_by_index.get(&pkg_index);
         let mut saw_uncertain = false;
 
+        let is_workspace_source = matches!(
+            lp.source_kind(),
+            Some(Ok(
+                lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. }
+            ))
+        );
         for entry in entries {
             let target_matches = match &entry.target {
-                lpm_resolver::OverrideTarget::PinnedVersion { version, .. }
-                | lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
+                lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
                     parsed_version.as_ref() == Some(version)
+                }
+                lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
+                    is_workspace_source && parsed_version.as_ref() == Some(version)
                 }
                 lpm_resolver::OverrideTarget::Range { range, .. } => {
                     parsed_version.as_ref().is_some_and(|v| range.satisfies(v))
@@ -5088,9 +5096,11 @@ impl LpmOverrideLookup<'_> {
                 } => {
                     lp.name == *package
                         && match target.as_ref() {
-                            lpm_resolver::OverrideTarget::PinnedVersion { version, .. }
-                            | lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
+                            lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
                                 parsed_version.as_ref() == Some(version)
+                            }
+                            lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
+                                is_workspace_source && parsed_version.as_ref() == Some(version)
                             }
                             lpm_resolver::OverrideTarget::Range { range, .. } => {
                                 parsed_version.as_ref().is_some_and(|v| range.satisfies(v))

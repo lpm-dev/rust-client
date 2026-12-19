@@ -802,6 +802,37 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
     .err()
     .expect("unknown workspace:* override member must fail closed");
     assert!(unknown_err.to_string().contains("not found"), "{unknown_err}");
+
+    // Raw user-supplied `npm:<pkg>@workspace:<ver>` spoofing must be rejected.
+    let spoof_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("foo".to_string(), "npm:vite@workspace:6.3.5".to_string())]),
+        ..Default::default()
+    };
+    let spoof_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &spoof_pkg,
+        workspace_root: None,
+        workspace: None,
+        catalog_resolutions: &mut empty_cats,
+    })
+    .err()
+    .expect("raw npm:<pkg>@workspace:<ver> override must be rejected");
+    assert!(spoof_err.to_string().contains("npm:"), "{spoof_err}");
+
+    // Standalone `resolutions` with `workspace:1.0.0` outside a workspace must be filtered out,
+    // never parsed into `OverrideTarget::WorkspaceVersion`.
+    let standalone_res_pkg = lpm_workspace::PackageJson {
+        resolutions: HashMap::from([("foo".to_string(), "workspace:1.0.0".to_string())]),
+        ..Default::default()
+    };
+    let standalone_state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &standalone_res_pkg,
+        workspace_root: None,
+        workspace: None,
+        catalog_resolutions: &mut empty_cats,
+    })
+    .expect("standalone Yarn resolutions with workspace: must filter cleanly");
+    assert!(!standalone_state.override_set.has_workspace_targets());
+    assert!(standalone_state.resolutions.is_empty());
 }
 
 fn catalog_resolution(

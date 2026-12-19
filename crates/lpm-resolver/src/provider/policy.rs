@@ -315,7 +315,8 @@ pub(crate) fn select_override_target_for_edge(
                         continue;
                     }
                     if !target_range.satisfies_with_dist_tag(version, tagged_version)
-                        && (target_range.has_strict()
+                        && (!version.is_prerelease()
+                            || target_range.has_strict()
                             || !info.range_satisfies(target_range.inner(), version))
                     {
                         continue;
@@ -333,7 +334,8 @@ pub(crate) fn select_override_target_for_edge(
                         continue;
                     }
                     if !target_range.satisfies_with_dist_tag(version, tagged_version)
-                        && (target_range.has_strict()
+                        && (!version.is_prerelease()
+                            || target_range.has_strict()
                             || !info.range_satisfies(target_range.inner(), version))
                     {
                         continue;
@@ -350,7 +352,8 @@ pub(crate) fn select_override_target_for_edge(
                         continue;
                     }
                     if !target_range.satisfies_with_dist_tag(version, tagged_version)
-                        && (target_range.has_strict()
+                        && (!version.is_prerelease()
+                            || target_range.has_strict()
                             || !info.range_satisfies(target_range.inner(), version))
                     {
                         continue;

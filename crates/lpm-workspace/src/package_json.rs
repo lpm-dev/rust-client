@@ -73,6 +73,9 @@ pub struct PackageJson {
     /// nested resolution objects, which we drop during normalization.
     pub resolutions: HashMap<String, String>,
 
+    /// String-valued `package.json > pnpm.overrides` entries extracted during parsing.
+    pub pnpm_overrides: HashMap<String, String>,
+
     /// Top-level `overrides` keys merged in from `pnpm-workspace.yaml` so
     /// parse errors attribute them to `pnpm-workspace.yaml` rather than `package.json`.
     pub workspace_yaml_override_keys: std::collections::HashSet<String>,
@@ -198,16 +201,19 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
     let (resolutions, unsupported_resolutions) =
         override_map_from_value("resolutions", obj.get("resolutions"));
     unsupported_override_values.extend(unsupported_resolutions);
-    if let Some(pnpm_overrides_val) = obj
+    let pnpm_overrides = if let Some(pnpm_overrides_val) = obj
         .get("pnpm")
         .and_then(serde_json::Value::as_object)
         .and_then(|pnpm| pnpm.get("overrides"))
         .filter(|val| !val.is_null())
     {
-        let (_, unsupported_pnpm) =
+        let (parsed_pnpm, unsupported_pnpm) =
             override_map_from_value("pnpm.overrides", Some(pnpm_overrides_val));
         unsupported_override_values.extend(unsupported_pnpm);
-    }
+        parsed_pnpm
+    } else {
+        HashMap::new()
+    };
 
     Ok(PackageJson {
         name: string_field(obj, "name"),
@@ -220,6 +226,7 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
         dependencies_meta: dependency_meta_map_from_value(obj.get("dependenciesMeta")),
         overrides,
         resolutions,
+        pnpm_overrides,
         workspace_yaml_override_keys: std::collections::HashSet::new(),
         unsupported_override_values,
         workspaces: optional_typed_field(obj, "workspaces")?,
@@ -240,18 +247,9 @@ pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson,
 }
 
 impl PackageJson {
-    /// Extract string-valued `package.json > pnpm.overrides` entries, if present.
-    pub fn pnpm_overrides_map(&self) -> HashMap<String, String> {
-        let Some(obj) = self
-            .pnpm
-            .as_ref()
-            .and_then(|pnpm| pnpm.overrides.as_object())
-        else {
-            return HashMap::new();
-        };
-        obj.iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-            .collect()
+    /// Borrow string-valued `package.json > pnpm.overrides` entries, if present.
+    pub fn pnpm_overrides_map(&self) -> &HashMap<String, String> {
+        &self.pnpm_overrides
     }
 
     /// Return `package.json > pnpm.packageExtensions` when present and non-null.

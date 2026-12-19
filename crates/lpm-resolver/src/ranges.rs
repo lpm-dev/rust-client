@@ -215,10 +215,19 @@ impl NpmRange {
         // to ascending for sorted interval construction. `Ranges::from_iter`
         // with pre-sorted non-overlapping intervals is O(n).
         use std::ops::Bound::Included;
+        let prerelease_only = (self.is_wildcard() || self.is_latest_tag())
+            && !available_versions.is_empty()
+            && !available_versions.iter().any(|v| !v.is_prerelease());
         available_versions
             .iter()
             .rev()
-            .filter(|version| self.satisfies_with_dist_tag(version, tagged_version))
+            .filter(|version| {
+                self.satisfies_with_dist_tag(version, tagged_version)
+                    || (prerelease_only
+                        && version.is_prerelease()
+                        && (self.is_wildcard()
+                            || tagged_version.is_none_or(|latest| *version <= latest)))
+            })
             .map(|v| (Included(v.clone()), Included(v.clone())))
             .collect()
     }
@@ -887,5 +896,44 @@ mod tests {
         );
         assert!(mixed.range_satisfies(&star, &stable));
         assert!(!mixed.range_satisfies(&star, &alpha));
+
+        // Even if dist-tags.latest is moved to a prerelease on a package that has
+        // stable versions, `*` must NOT silently downgrade/select the prerelease.
+        let mixed_prerelease_latest = crate::provider::CachedPackageInfo::from_manifest_versions(
+            None,
+            true,
+            true,
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+            true,
+            Some(alpha.clone()),
+            vec![
+                crate::provider::ManifestVersion {
+                    version: alpha.clone(),
+                    dependencies: Vec::new(),
+                    peer_dependencies: Vec::new(),
+                    node_engine: None,
+                    platform: None,
+                    dist: crate::provider::CachedDistInfo::default(),
+                },
+                crate::provider::ManifestVersion {
+                    version: stable.clone(),
+                    dependencies: Vec::new(),
+                    peer_dependencies: Vec::new(),
+                    node_engine: None,
+                    platform: None,
+                    dist: crate::provider::CachedDistInfo::default(),
+                },
+            ],
+        );
+        assert!(mixed_prerelease_latest.range_satisfies(&star, &stable));
+        assert!(!mixed_prerelease_latest.range_satisfies(&star, &alpha));
+
+        // PubGrub fallback must also match prerelease-only packages for `""`, `"x"`, and tagless `"latest"`.
+        let x_range = NpmRange::parse("x").unwrap();
+        let avail = vec![alpha.clone(), alpha_older];
+        assert!(empty.to_pubgrub_ranges_with_dist_tag(&avail, None).contains(&alpha));
+        assert!(x_range.to_pubgrub_ranges_with_dist_tag(&avail, None).contains(&alpha));
+        assert!(latest.to_pubgrub_ranges_with_dist_tag(&avail, None).contains(&alpha));
     }
 }

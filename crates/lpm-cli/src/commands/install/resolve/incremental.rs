@@ -1269,7 +1269,10 @@ fn platform_slices_prove_optional_dep_unresolvable<'a>(
         let Ok(ver) = NpmVersion::parse(ver_str) else {
             continue;
         };
-        if !parsed_range.satisfies_with_dist_tag(&ver, tagged_version.as_ref()) {
+        if !parsed_range.satisfies_with_dist_tag(&ver, tagged_version.as_ref())
+            && !((parsed_range.is_wildcard() || parsed_range.is_latest_tag())
+                && ver.is_prerelease())
+        {
             continue;
         }
         let compatible = (os.is_empty() && cpu.is_empty() && libc.is_empty())

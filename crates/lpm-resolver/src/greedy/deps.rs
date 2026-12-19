@@ -104,7 +104,10 @@ pub(super) fn enqueue_child_deps(
                     .with_parent_version(Some(version));
                     state.overrides.record_hit(hit);
                     canonical = CanonicalKey::from_dep_name(alias_pkg);
-                    range_str_owned = alias_target.raw().to_string();
+                    range_str_owned = match alias_target.as_workspace_version() {
+                        Some(ver) => ver.to_string(),
+                        None => alias_target.raw().to_string(),
+                    };
                     range_str_owned.as_str()
                 } else {
                     range_str
@@ -372,7 +375,10 @@ pub(super) fn enqueue_child_deps(
                     .with_parent_version(Some(version));
                     state.overrides.record_hit(hit);
                     canonical = CanonicalKey::from_dep_name(alias_pkg);
-                    peer_range_owned = alias_target.raw().to_string();
+                    peer_range_owned = match alias_target.as_workspace_version() {
+                        Some(ver) => ver.to_string(),
+                        None => alias_target.raw().to_string(),
+                    };
                     peer_range_owned.as_str()
                 } else {
                     peer_range_str

@@ -797,11 +797,11 @@ fn resolve_peer_binding_ref<'a>(
                 if newest_candidate.is_none_or(|newest| candidate.version > newest.version) {
                     newest_candidate = Some(candidate);
                 }
-                let satisfies = peer_range.is_none_or(|range| match peer_info {
-                    Some(info) => range.satisfies_with_dist_tag_lookup(&candidate.version, |tag| {
-                        info.dist_tag_version(tag)
-                    }),
-                    None => range.satisfies(&candidate.version),
+                let satisfies = peer_range.is_none_or(|range| {
+                    peer_info.map_or_else(
+                        || range.satisfies(&candidate.version),
+                        |info| info.range_satisfies(range, &candidate.version),
+                    )
                 });
                 if satisfies
                     && newest_satisfying.is_none_or(|newest| candidate.version > newest.version)
@@ -933,14 +933,18 @@ pub fn check_unmet_peers_with_removed_peers_and_root_package(
                 .or_insert_with(|| NpmRange::parse_registry_spec(peer_range_str).ok())
                 .as_ref();
             let peer_info = parsed_range.and_then(|range| {
-                range.dist_tag()?;
-                cache.get(&crate::effective_deps::effective_peer_canonical_key(&peer))
+                if range.dist_tag().is_some() || range.is_wildcard() {
+                    cache.get(&crate::effective_deps::effective_peer_canonical_key(&peer))
+                } else {
+                    None
+                }
             });
             let range_matches_version = |version: &NpmVersion| {
-                parsed_range.is_none_or(|range| match peer_info {
-                    Some(info) => range
-                        .satisfies_with_dist_tag_lookup(version, |tag| info.dist_tag_version(tag)),
-                    None => range.satisfies(version),
+                parsed_range.is_none_or(|range| {
+                    peer_info.map_or_else(
+                        || range.satisfies(version),
+                        |info| info.range_satisfies(range, version),
+                    )
                 })
             };
             enum ResolvedPeerCheck<'a> {

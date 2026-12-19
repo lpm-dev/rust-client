@@ -967,7 +967,8 @@ fn version_satisfies(version: &str, raw_specifier: &str) -> bool {
     ) else {
         return false;
     };
-    range.satisfies(&version) || (range.is_wildcard() && version.is_prerelease())
+    range.satisfies(&version)
+        || ((range.is_wildcard() || range.is_latest_tag()) && version.is_prerelease())
 }
 
 /// The project's own workspace peers, which every install of the project
@@ -1881,7 +1882,7 @@ pub(super) fn seed_workspace_resolver_cache(
         };
         if override_set
             .unconditional_workspace_override(&member.name)
-            .is_some_and(|version| version.to_string() == member.version)
+            .is_some_and(|version| info.workspace_versions.contains(version))
         {
             info.versions_complete = true;
             info.preserve_workspace_versions = true;
@@ -1979,7 +1980,10 @@ pub(super) fn rewrite_workspace_resolved_sources(
         let selected_from_workspace = resolver_cache
             .get(&canonical)
             .is_some_and(|info| info.workspace_versions.contains(&version));
-        if !selected_from_workspace || package.version != member.version {
+        let member_version = lpm_resolver::NpmVersion::parse(&member.version).ok();
+        if !selected_from_workspace
+            || member_version.as_ref().map_or(package.version != member.version, |mv| *mv != version)
+        {
             continue;
         }
         package.source = workspace_member_source(project_dir, member.resolution_dir());

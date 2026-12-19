@@ -102,7 +102,10 @@ use gitignore::*;
 use lifecycle::*;
 use linking::*;
 use lockfile::*;
-pub(crate) use lockfile::{expand_override_map_references, filter_unsupported_yarn_resolutions};
+pub(crate) use lockfile::{
+    expand_override_map_references, expand_resolution_map_references,
+    filter_unsupported_yarn_resolutions, filter_unsupported_yarn_resolutions_for_context,
+};
 pub(crate) use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
 pub(crate) use manifest::finalize_packages_in_manifest;
@@ -2460,7 +2463,7 @@ async fn run_with_options_under_store_lock(
         lpm_overrides: &lpm_overrides,
         overrides: overrides.as_ref(),
         resolutions: resolutions.as_ref(),
-        pnpm_overrides: &pnpm_overrides,
+        pnpm_overrides: pnpm_overrides.as_ref(),
         catalogs: override_catalogs,
         package_extensions_fingerprint: package_extensions.fingerprint(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),

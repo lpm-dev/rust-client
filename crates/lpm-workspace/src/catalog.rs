@@ -18,7 +18,7 @@ pub fn collect_catalog_references(package_json: &PackageJson, references: &mut C
     collect_catalog_references_from_overrides(&package_json.resolutions, references);
     let pnpm_overrides = package_json.pnpm_overrides_map();
     if !pnpm_overrides.is_empty() {
-        collect_catalog_references_from_overrides(&pnpm_overrides, references);
+        collect_catalog_references_from_overrides(pnpm_overrides, references);
     }
     let mut raw_extensions_list: Vec<&serde_json::Value> = Vec::new();
     if let Some(pnpm_ext) = package_json.pnpm_package_extensions_value() {

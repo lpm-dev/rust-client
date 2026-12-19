@@ -1299,7 +1299,7 @@ fn hash_implicit_project_file(
     read_buf: &mut Vec<u8>,
 ) -> Result<(), LpmError> {
     let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
     let file = match project.open_with(name, &options) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

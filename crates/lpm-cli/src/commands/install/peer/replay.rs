@@ -264,6 +264,8 @@ pub(in crate::commands::install) async fn enforce_replayed_peer_dependencies(
                 if range.as_ref().is_none_or(|range| {
                     version.as_ref().is_some_and(|version| {
                         range.satisfies_with_dist_tag(version, tagged_version.as_ref())
+                            || ((range.is_wildcard() || range.is_latest_tag())
+                                && version.is_prerelease())
                     })
                 }) {
                     continue;

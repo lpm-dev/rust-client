@@ -579,7 +579,7 @@ pub(in crate::commands::install) async fn run(
     let mut platform_skipped = filter_platform_packages_for_install_with_force(
         &mut install_packages,
         &ambient_peer_installs,
-        force,
+        resolver_policy.skip_incompatible_platform(),
         json_output,
     )?;
     if graph_source == ExperimentalResolverGraphSource::Lockfile {

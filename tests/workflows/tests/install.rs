@@ -22709,6 +22709,34 @@ async fn install_force_skips_incompatible_required_platform_package_while_defaul
         !project.path().join("node_modules/aix-only-bin").exists(),
         "incompatible aix-only-bin must not be materialized in node_modules"
     );
+
+    // Subsequent plain `lpm install` (without --force) must NOT falsely short-circuit
+    // via sync-noop; it must still fail with platform_incompatible.
+    let followup_default = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("follow-up non-force install");
+    assert!(
+        !followup_default.status.success(),
+        "non-force install after --force must not short-circuit as up-to-date"
+    );
+
+    // `--offline --force` must also succeed against the lockfile.
+    let offline_force = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--offline",
+            "--force",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("offline --force install");
+    assert!(
+        offline_force.status.success(),
+        "--offline --force install should skip incompatible required platform package:\n{}",
+        String::from_utf8_lossy(&offline_force.stderr)
+    );
 }
 
 #[tokio::test]

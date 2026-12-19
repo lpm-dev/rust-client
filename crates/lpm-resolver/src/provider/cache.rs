@@ -187,6 +187,7 @@ pub(crate) fn merge_cached_package_info(
             merged.workspace_versions = workspace_versions;
             merged.preserve_workspace_versions =
                 existing.preserve_workspace_versions || incoming.preserve_workspace_versions;
+            merged.has_stable_version = existing.has_stable_version || incoming.has_stable_version;
             merged.versions_complete = versions_complete;
             merged.trust_metadata_complete = trust_metadata_complete;
             merged.platform_metadata_complete = platform_metadata_complete;

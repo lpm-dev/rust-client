@@ -549,6 +549,23 @@ fn raw_lockfile_mentions_lpm_scope(bytes: &[u8]) -> bool {
     bytes.windows(NEEDLE.len()).any(|window| window == NEEDLE)
 }
 
+fn lockfile_has_incompatible_required_platform_package(
+    lockfile: &lpm_lockfile::Lockfile,
+) -> bool {
+    lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .any(|pkg| {
+            !pkg.optional
+                && !lpm_resolver::is_platform_compatible_values(
+                    pkg.os.iter().map(String::as_str),
+                    pkg.cpu.iter().map(String::as_str),
+                    pkg.libc.iter().map(String::as_str),
+                )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_sync_noop_proof(
     project_dir: &Path,
@@ -575,6 +592,7 @@ pub(super) fn compute_sync_noop_proof(
         && standalone_ok
         && !requires_install_access(lockfile)
         && !raw_lockfile_mentions_lpm_scope(lock_raw_bytes)
+        && !lockfile_has_incompatible_required_platform_package(lockfile)
         && lockfile_roots_and_routes_match(project_dir, package, lockfile, routes, resolution_mode);
     let frozen_ok = lockfile_eligible
         && package
@@ -1404,6 +1422,9 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             .map_err(|e| format!("read committed lockfile: {e}"))?;
         if !committed_lockfile.libc_verification_complete() {
             return Err("lockfile has Linux native rows without verified libc".into());
+        }
+        if lockfile_has_incompatible_required_platform_package(&committed_lockfile) {
+            return Err("lockfile has incompatible required platform packages".into());
         }
         let (mentions_lpm_scope, has_node_engines) =
             if let Some((mentions, has_engines)) = precomputed_lockfile_flags {

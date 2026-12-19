@@ -586,7 +586,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             lpm_overrides: state.lpm_overrides,
             overrides: state.overrides.into_owned(),
             resolutions: state.resolutions.into_owned(),
-            pnpm_overrides: state.pnpm_overrides,
+            pnpm_overrides: state.pnpm_overrides.into_owned(),
             package_extensions_fingerprint: state
                 .package_extensions
                 .fingerprint()

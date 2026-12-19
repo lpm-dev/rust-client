@@ -658,7 +658,17 @@ pub(super) async fn run_install_freshness_phase(
                         // workspace, but a member or root still installs under
                         // its workspace's lockfile, whose root's catalogs,
                         // overrides and resolutions the cold install applies.
-                        let found_root = workspace
+                        let discovered_ws = workspace
+                            .is_none()
+                            .then(workspace_lockfile::active_workspace_root)
+                            .flatten()
+                            .and_then(|root| {
+                                crate::workspace_discovery_cache::discover_workspace(&root)
+                                    .ok()
+                                    .flatten()
+                            });
+                        let effective_workspace = workspace.as_deref().or(discovered_ws.as_deref());
+                        let found_root = effective_workspace
                             .is_none()
                             .then(workspace_lockfile::active_workspace_root)
                             .flatten()
@@ -666,14 +676,13 @@ pub(super) async fn run_install_freshness_phase(
                                 crate::workspace_discovery_cache::read_workspace_root_package(&root)
                                     .ok()
                             });
-                        let workspace_root = workspace
-                            .as_deref()
+                        let workspace_root = effective_workspace
                             .map(|workspace| &workspace.root_package)
                             .or(found_root.as_ref());
                         let catalog_resolutions = super::lockfile::current_catalog_resolutions(
                             input.package,
                             workspace_root,
-                            workspace.as_deref(),
+                            effective_workspace,
                             &mut lockfile_deps,
                         )?;
                         try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {

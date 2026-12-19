@@ -1599,7 +1599,7 @@ pub(in crate::commands::install) async fn run_online_resolution_phase(
     platform_skipped += filter_platform_packages_for_install_with_force(
         &mut packages,
         &ambient_peer_installs_for_lockfile,
-        force,
+        resolver_policy.skip_incompatible_platform(),
         json_output,
     )?;
     let engine_check_timing =

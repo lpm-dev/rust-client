@@ -932,9 +932,6 @@ fn collect_workspace_freshness_snapshot(
     if let Some(path) = nearest_pnpm_workspace_yaml(project_dir) {
         push_freshness_file(path, &mut freshness_files, &mut normalized_entries);
     }
-    if let Some(path) = nearest_yarnrc_yml(project_dir) {
-        push_freshness_file(path, &mut freshness_files, &mut normalized_entries);
-    }
 
     let Ok(Some(workspace)) = crate::workspace_discovery_cache::discover_workspace(project_dir)
     else {
@@ -1009,20 +1006,22 @@ pub fn has_pnpm_workspace_yaml(project_dir: &std::path::Path) -> bool {
     nearest_pnpm_workspace_yaml(project_dir).is_some()
 }
 
-fn nearest_yarnrc_yml(project_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+fn has_ancestor_workspace_yaml_or_yarnrc(project_dir: &std::path::Path) -> bool {
     let mut current = Some(project_dir);
     while let Some(dir) = current {
-        let candidate = dir.join(".yarnrc.yml");
-        if candidate.exists() {
-            return Some(candidate);
+        if dir.join("pnpm-workspace.yaml").symlink_metadata().is_ok() {
+            return true;
+        }
+        // Only treat `.yarnrc.yml` as workspace-relevant when paired with a `package.json`
+        // so a user's global `~/.yarnrc.yml` never disables fast-lane checks on standalone projects.
+        if dir.join(".yarnrc.yml").symlink_metadata().is_ok()
+            && dir.join("package.json").symlink_metadata().is_ok()
+        {
+            return true;
         }
         current = dir.parent();
     }
-    None
-}
-
-pub fn has_yarnrc_yml(project_dir: &std::path::Path) -> bool {
-    nearest_yarnrc_yml(project_dir).is_some()
+    false
 }
 
 /// Whether the nearest `pnpm-workspace.yaml` declares workspace
@@ -1053,8 +1052,10 @@ fn push_freshness_file(
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
     buf: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
 ) {
-    let Ok(content) = lpm_common::read_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    else {
+    let Ok((content, _)) = lpm_common::read_regular_file_capped_with_metadata(
+        &path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
         return;
     };
     let key = path.canonicalize().unwrap_or(path);
@@ -2590,8 +2591,7 @@ fn try_mtime_fast_path_with_options(
     }
 
     if package_json_needs_slow_freshness(pkg_content)
-        || has_pnpm_workspace_yaml(project_dir)
-        || has_yarnrc_yml(project_dir)
+        || has_ancestor_workspace_yaml_or_yarnrc(project_dir)
     {
         return None;
     }
@@ -3290,8 +3290,7 @@ fn write_install_hash_with_metadata(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .is_ok_and(|s| package_json_needs_slow_freshness(&s))
-        || has_pnpm_workspace_yaml(project_dir)
-        || has_yarnrc_yml(project_dir)
+        || has_ancestor_workspace_yaml_or_yarnrc(project_dir)
         || !crate::commands::install::member_copy_folders(project_dir).is_empty();
     if needs_slow_path {
         write_state_file_owner_only(&sentinel, b"")?;

@@ -407,7 +407,7 @@ where
         }
         if let Some((alias_pkg, alias_target)) = entry.target.as_alias()
             && canonical_name.as_ref() != alias_pkg
-            && let Ok(redirect_range) = NpmRange::parse_registry_spec(alias_target.raw())
+            && let Ok(redirect_range) = alias_target.redirect_range()
         {
             const MAX_ALIAS_REDIRECT_HOPS: u8 = 8;
             let counts = state

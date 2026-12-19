@@ -69,6 +69,7 @@ pub struct CachedPackageInfo {
     pub covered_ranges: HashSet<String>,
     pub workspace_versions: HashSet<NpmVersion>,
     pub preserve_workspace_versions: bool,
+    pub(crate) has_stable_version: bool,
     pub platform_metadata_complete: bool,
     pub(crate) platform_hydrated_versions: HashSet<String>,
     pub latest_version: Option<NpmVersion>,
@@ -538,6 +539,7 @@ impl CachedPackageInfo {
             covered_ranges: HashSet::new(),
             workspace_versions: HashSet::new(),
             preserve_workspace_versions: false,
+            has_stable_version: false,
             platform_metadata_complete: false,
             platform_hydrated_versions: HashSet::new(),
             latest_version: None,
@@ -848,7 +850,7 @@ impl CachedPackageInfo {
 
     #[inline]
     pub fn has_stable_version(&self) -> bool {
-        self.versions.iter().any(|v| !v.is_prerelease())
+        self.has_stable_version
     }
 
     #[inline]
@@ -859,19 +861,17 @@ impl CachedPackageInfo {
         if !version.is_prerelease() {
             return false;
         }
-        // npm/pnpm/yarn/bun allow `*` (and `latest`) to match prereleases when a
-        // package has only prerelease versions or explicitly tags a prerelease as `latest`.
+        if !self.versions_complete || self.has_stable_version {
+            return false;
+        }
         if range.is_wildcard() {
-            return self.latest_version.as_ref() == Some(version)
-                || (self.versions_complete && !self.has_stable_version());
+            return true;
         }
         if range.is_latest_tag() {
-            return self.versions_complete
-                && !self.has_stable_version()
-                && self
-                    .latest_version
-                    .as_ref()
-                    .is_none_or(|latest| version <= latest);
+            return self
+                .latest_version
+                .as_ref()
+                .is_none_or(|latest| version <= latest);
         }
         false
     }
@@ -1373,6 +1373,7 @@ impl CachedPackageInfo {
             covered_ranges: self.covered_ranges.clone(),
             workspace_versions: self.workspace_versions.clone(),
             preserve_workspace_versions: self.preserve_workspace_versions,
+            has_stable_version: self.has_stable_version,
             platform_metadata_complete: self.platform_metadata_complete,
             platform_hydrated_versions: self.platform_hydrated_versions.clone(),
             latest_version: self.latest_version.clone(),
@@ -2469,6 +2470,7 @@ impl ManifestCacheBuilder {
         let platform = Arc::new(build_platform_overlay(platform_inputs));
         let trust: Arc<[TrustRecord]> = Arc::from(trust);
         let trust_timeline = build_trust_timeline(&versions_arc, &release.records, &trust);
+        let has_stable_version = versions_arc.iter().any(|v| !v.is_prerelease());
         CachedPackageInfo {
             modified: self.modified,
             modified_unix,
@@ -2480,6 +2482,7 @@ impl ManifestCacheBuilder {
             covered_ranges: self.covered_ranges,
             workspace_versions: self.workspace_versions,
             preserve_workspace_versions: false,
+            has_stable_version,
             platform_metadata_complete: self.platform_metadata_complete,
             platform_hydrated_versions: HashSet::new(),
             latest_version_hint: None,
