@@ -1561,7 +1561,7 @@ fn project_peer_context(
                 continue;
             };
             let open = |edge: &EvaluatedPeerEdge| edge.bound_target.is_none() && !edge.settled;
-            if let Some((self_name, _)) = context.root_package {
+            if let Some((self_name, self_ver)) = context.root_package {
                 let mut settled_any = false;
                 for &edge_idx in edge_indices {
                     let edge = &mut edges[edge_idx];
@@ -1569,6 +1569,7 @@ fn project_peer_context(
                         && !edge.overridden
                         && edge.peer_name == *self_name
                         && edge.target == *self_name
+                        && edge.range.satisfies(self_ver)
                     {
                         edge.settled = true;
                         settled_any = true;

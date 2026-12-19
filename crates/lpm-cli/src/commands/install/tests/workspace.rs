@@ -49,7 +49,8 @@ fn matching_semver_workspace_dependency_is_extracted_for_local_linking() {
     let extracted = extract_matching_workspace_semver_deps(
         &mut deps,
         &super::super::workspace::WorkspaceMemberIndex::new(members),
-    );
+    )
+    .unwrap();
 
     assert!(deps.is_empty());
     assert_eq!(extracted.len(), 1);
@@ -72,10 +73,42 @@ fn incompatible_semver_workspace_dependency_remains_a_registry_dependency() {
     let extracted = extract_matching_workspace_semver_deps(
         &mut deps,
         &super::super::workspace::WorkspaceMemberIndex::new(vec![member]),
-    );
+    )
+    .unwrap();
 
     assert!(extracted.is_empty());
     assert_eq!(deps.get("app").map(String::as_str), Some("^2.0.0"));
+}
+
+#[test]
+fn ambiguous_duplicate_workspace_member_semver_dep_fails_closed() {
+    let first = WorkspaceMemberLink {
+        name: "internal-lib".to_string(),
+        link_name: "internal-lib".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: PathBuf::from("packages/a"),
+        source_dir: PathBuf::from("packages/a"),
+        optional: false,
+    };
+    let second = WorkspaceMemberLink {
+        name: "internal-lib".to_string(),
+        link_name: "internal-lib".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: PathBuf::from("packages/b"),
+        source_dir: PathBuf::from("packages/b"),
+        optional: false,
+    };
+    let index = super::super::workspace::WorkspaceMemberIndex::new(vec![first, second]);
+
+    let mut matching_deps = HashMap::from([("internal-lib".to_string(), "^1.0.0".to_string())]);
+    let err = extract_matching_workspace_semver_deps(&mut matching_deps, &index)
+        .expect_err("ambiguous duplicate workspace member must not silently fall back to registry");
+    assert!(err.to_string().contains("multiple workspace members"));
+
+    let mut non_matching_deps = HashMap::from([("internal-lib".to_string(), "^2.0.0".to_string())]);
+    let extracted =
+        extract_matching_workspace_semver_deps(&mut non_matching_deps, &index).unwrap();
+    assert!(extracted.is_empty());
 }
 
 #[test]

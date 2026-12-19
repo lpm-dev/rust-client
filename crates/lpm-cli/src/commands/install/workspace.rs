@@ -582,7 +582,7 @@ pub(super) fn extract_workspace_member_links(
         (Vec::new(), catalog_resolutions)
     };
 
-    let semver_workspace_members = extract_matching_workspace_semver_deps(deps, members);
+    let semver_workspace_members = extract_matching_workspace_semver_deps(deps, members)?;
     if !semver_workspace_members.is_empty() && !json_output {
         for member in &semver_workspace_members {
             tracing::debug!(
@@ -1109,6 +1109,7 @@ pub(super) fn own_workspace_peer_links(
             }
         };
         links.push(WorkspaceMemberLink {
+            link_name: name.to_owned(),
             optional,
             ..linked.clone()
         });
@@ -1165,6 +1166,13 @@ impl WorkspaceMemberIndex {
         } else {
             None
         }
+    }
+
+    pub(super) fn all_named(&self, name: &str) -> Vec<&WorkspaceMemberLink> {
+        let Some(indices) = self.by_name.get(name) else {
+            return Vec::new();
+        };
+        indices.iter().map(|&index| &self.members[index]).collect()
     }
 
     /// Look up `name`, returning `Err(paths)` when multiple workspace members
@@ -1755,25 +1763,42 @@ fn not_a_workspace_member<'a>(
 pub(super) fn extract_matching_workspace_semver_deps(
     deps: &mut HashMap<String, String>,
     members: &WorkspaceMemberIndex,
-) -> Vec<WorkspaceMemberLink> {
+) -> Result<Vec<WorkspaceMemberLink>, LpmError> {
     if deps.is_empty() || members.members().is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut matching: Vec<&WorkspaceMemberLink> = deps
-        .iter()
-        .filter_map(|(name, raw_specifier)| {
-            members
-                .named(name)
-                .filter(|member| member_satisfies_semver_range(member, raw_specifier))
-        })
-        .collect();
+    let mut matching: Vec<&WorkspaceMemberLink> = Vec::new();
+    for (name, raw_specifier) in deps.iter() {
+        match members.named_checked(name) {
+            Ok(Some(member)) if member_satisfies_semver_range(member, raw_specifier) => {
+                matching.push(member);
+            }
+            Ok(_) => {}
+            Err(paths) => {
+                if members
+                    .all_named(name)
+                    .into_iter()
+                    .any(|member| member_satisfies_semver_range(member, raw_specifier))
+                {
+                    let path_list = paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(LpmError::Workspace(format!(
+                        "{raw_specifier} references ambiguous package '{name}' declared by multiple workspace members: {path_list}"
+                    )));
+                }
+            }
+        }
+    }
     matching.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     let mut extracted = Vec::with_capacity(matching.len());
     for member in matching {
         deps.remove(&member.name);
         extracted.push(member.clone());
     }
-    extracted
+    Ok(extracted)
 }
 
 /// Whether the peer on `name` with range `raw_range` selects `member`, as

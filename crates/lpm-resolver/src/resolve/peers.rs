@@ -779,7 +779,7 @@ fn resolve_peer_binding_ref<'a>(
     peer_name: &str,
     peer_range: Option<&NpmRange>,
     resolved_by_name: &'a HashMap<String, Vec<&'a ResolvedPackage>>,
-    tagged_version: Option<&NpmVersion>,
+    peer_info: Option<&CachedPackageInfo>,
 ) -> Option<(&'a ResolvedPackage, bool)> {
     let candidates = resolved_by_name.get(peer_name)?;
 
@@ -797,8 +797,12 @@ fn resolve_peer_binding_ref<'a>(
                 if newest_candidate.is_none_or(|newest| candidate.version > newest.version) {
                     newest_candidate = Some(candidate);
                 }
-                let satisfies = peer_range.is_none_or(|range| {
-                    range.satisfies_with_dist_tag(&candidate.version, tagged_version)
+                let satisfies = peer_range.is_none_or(|range| match peer_info {
+                    Some(info) => range
+                        .satisfies_with_dist_tag_lookup(&candidate.version, |tag| {
+                            info.dist_tag_version(tag)
+                        }),
+                    None => range.satisfies(&candidate.version),
                 });
                 if satisfies
                     && newest_satisfying.is_none_or(|newest| candidate.version > newest.version)
@@ -929,12 +933,18 @@ pub fn check_unmet_peers_with_removed_peers_and_root_package(
                 .entry(peer_range_str)
                 .or_insert_with(|| NpmRange::parse_registry_spec(peer_range_str).ok())
                 .as_ref();
-            let tagged_version = parsed_range.and_then(|range| {
+            let peer_info = parsed_range.and_then(|range| {
                 range.dist_tag()?;
-                cache
-                    .get(&crate::effective_deps::effective_peer_canonical_key(&peer))
-                    .and_then(|info| info.tagged_version_for_range(range))
+                cache.get(&crate::effective_deps::effective_peer_canonical_key(&peer))
             });
+            let range_matches_version = |version: &NpmVersion| {
+                parsed_range.is_none_or(|range| match peer_info {
+                    Some(info) => {
+                        range.satisfies_with_dist_tag_lookup(version, |tag| info.dist_tag_version(tag))
+                    }
+                    None => range.satisfies(version),
+                })
+            };
             enum ResolvedPeerCheck<'a> {
                 Satisfied,
                 Mismatch(&'a NpmVersion),
@@ -953,10 +963,7 @@ pub fn check_unmet_peers_with_removed_peers_and_root_package(
                     .filter(|provider| provider.package.is_named(target_name))
                 {
                     Some(provider) => {
-                        let satisfies = parsed_range.is_none_or(|range| {
-                            range.satisfies_with_dist_tag(&provider.version, tagged_version)
-                        });
-                        if satisfies {
+                        if range_matches_version(&provider.version) {
                             ResolvedPeerCheck::Satisfied
                         } else {
                             ResolvedPeerCheck::Mismatch(&provider.version)
@@ -982,7 +989,7 @@ pub fn check_unmet_peers_with_removed_peers_and_root_package(
                     target_name,
                     parsed_range,
                     by_name,
-                    tagged_version,
+                    peer_info.map(std::sync::Arc::as_ref),
                 ) {
                     Some((_, true)) => ResolvedPeerCheck::Satisfied,
                     Some((provider, false)) => ResolvedPeerCheck::Mismatch(&provider.version),
@@ -995,9 +1002,7 @@ pub fn check_unmet_peers_with_removed_peers_and_root_package(
                     if root_package.is_some_and(|(root_name, _)| root_name == target_name) =>
                 {
                     let (_, root_ver) = root_package.expect("checked is_some_and");
-                    let satisfies = parsed_range.is_none_or(|range| {
-                        range.satisfies_with_dist_tag(root_ver, tagged_version)
-                    });
+                    let satisfies = range_matches_version(root_ver);
                     if satisfies {
                         ResolvedPeerCheck::Satisfied
                     } else {

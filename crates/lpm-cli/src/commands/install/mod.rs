@@ -35,6 +35,7 @@ mod github_source;
 mod gitignore;
 mod lifecycle;
 mod linking;
+pub(crate) use linking::security_policy_with_workspace_denials;
 mod locked_integrity;
 mod lockfile;
 pub(crate) use lockfile::compile_package_extensions;

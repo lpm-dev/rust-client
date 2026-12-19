@@ -583,12 +583,31 @@ fn matches_pnpm_public_hoist_patterns(
         .any(|pat| *pat == "*" || pnpm_hoist_glob_matches(pat, name))
 }
 
+pub(crate) fn security_policy_with_workspace_denials(
+    policy_project_dir: &Path,
+) -> lpm_security::SecurityPolicy {
+    let mut policy =
+        lpm_security::SecurityPolicy::from_package_json(&policy_project_dir.join("package.json"));
+    if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_project_dir)
+        && ws.root != policy_project_dir
+    {
+        policy
+            .denied_build_packages
+            .extend(lpm_workspace::read_pnpm_workspace_denied_builds(&ws.root));
+    }
+    policy
+}
+
 pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
     policy_dir: &Path,
     link_targets: &mut [Arc<LinkTarget>],
     package_name: Option<&str>,
 ) {
-    let raw_patterns = lpm_workspace::read_pnpm_workspace_public_hoist_patterns(policy_dir);
+    let pnpm_dir = crate::workspace_discovery_cache::discover_workspace(policy_dir)
+        .ok()
+        .flatten()
+        .map_or_else(|| policy_dir.to_path_buf(), |ws| ws.root.clone());
+    let raw_patterns = lpm_workspace::read_pnpm_workspace_public_hoist_patterns(&pnpm_dir);
     if raw_patterns.is_empty() {
         return;
     }
@@ -1247,13 +1266,9 @@ pub(super) async fn run_link_and_finish(
         })
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
-    let policy_project_dir = crate::workspace_discovery_cache::discover_workspace(project_dir)
-        .ok()
-        .flatten()
-        .map_or_else(|| project_dir.to_path_buf(), |ws| ws.root.clone());
     if store_version.uses_virtual_store() {
         apply_pnpm_public_hoist_patterns_to_link_targets(
-            &policy_project_dir,
+            project_dir,
             &mut link_targets,
             pkg.name.as_deref(),
         );
@@ -1390,8 +1405,7 @@ pub(super) async fn run_link_and_finish(
         )
     });
 
-    let policy =
-        lpm_security::SecurityPolicy::from_package_json(&policy_project_dir.join("package.json"));
+    let policy = security_policy_with_workspace_denials(project_dir);
     let script_policy_cfg =
         crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(project_dir)?;
     let effective_policy = crate::script_policy_config::resolve_script_policy_with_security(

@@ -146,6 +146,9 @@ pub(crate) enum TrustReason {
     /// `SuspendedByForceFloor` via the approve-scripts delta
     /// display, but at the enforcement layer this is just "no."
     CapabilityNotApproved,
+    /// Explicitly excluded from lifecycle builds via `pnpm-workspace.yaml`
+    /// (`allowBuilds: { pkg: false }` or `ignoredBuiltDependencies`).
+    BuildDenied,
     /// No trust basis found.
     Untrusted,
 }
@@ -361,7 +364,7 @@ pub(super) fn evaluate_trust_unsuspended(
     script_hash: Option<&str>,
 ) -> TrustReason {
     if policy.is_build_denied(name, version) {
-        return TrustReason::Untrusted;
+        return TrustReason::BuildDenied;
     }
 
     let strict = policy.can_run_scripts_strict(name, version, integrity, script_hash);

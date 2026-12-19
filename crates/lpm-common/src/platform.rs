@@ -12,7 +12,7 @@
 //! libc (a glibc-built lpm running on Alpine would otherwise mis-detect).
 //! The probe result is cached in a process-local `OnceLock`.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::OnceLock;
@@ -590,7 +590,7 @@ fn glibc_loader_candidates() -> &'static [&'static str] {
 /// Whether `path` points to a real glibc shared library/loader rather than an
 /// Alpine compatibility shim (`libc6-compat` / `gcompat` symlinking `libc.so.6`
 /// or `ld-linux-*.so.*` to `ld-musl-*.so.1` or `libgcompat.so.*`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn is_genuine_glibc_loader_path(path: &Path) -> bool {
     if !path.exists() {
         return false;

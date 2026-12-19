@@ -245,6 +245,12 @@ impl NpmRange {
         self.dist_tags.as_deref().map(|spec| spec.primary.as_str())
     }
 
+    pub fn is_dist_tag_union_with_semver(&self) -> bool {
+        self.dist_tags
+            .as_deref()
+            .is_some_and(|spec| spec.union_with_semver)
+    }
+
     #[inline]
     pub fn exact_version(&self) -> Option<NpmVersion> {
         self.exact_version_ref().cloned()

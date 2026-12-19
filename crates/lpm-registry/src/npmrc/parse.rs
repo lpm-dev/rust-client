@@ -554,6 +554,7 @@ const KNOWN_NPM_CONFIG_KEYS: &[&str] = &[
         "store-dir",
         "strict-allow-scripts",
         "strict-npmrc",
+        "strict-peer-deps",
         "strict-ssl",
         "symlink",
         "tag",

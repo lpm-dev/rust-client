@@ -4951,10 +4951,19 @@ fn build_lpm_override_lookup<'a>(
     let mut entries_by_target: HashMap<String, Vec<lpm_resolver::OverrideEntry>> = HashMap::new();
     let mut has_path_selectors = false;
     for entry in parsed.entries() {
+        let selector_target = entry.selector.target_name();
         entries_by_target
-            .entry(entry.selector.target_name().to_owned())
+            .entry(selector_target.to_owned())
             .or_default()
             .push(entry.clone());
+        if let Some((alias_pkg, _)) = entry.target.as_alias()
+            && alias_pkg != selector_target
+        {
+            entries_by_target
+                .entry(alias_pkg.to_owned())
+                .or_default()
+                .push(entry.clone());
+        }
         if matches!(entry.selector, lpm_resolver::OverrideSelector::Path { .. }) {
             has_path_selectors = true;
         }
@@ -4965,12 +4974,11 @@ fn build_lpm_override_lookup<'a>(
         HashMap<&str, Vec<Option<lpm_resolver::NpmVersion>>>,
     > = HashMap::new();
     if has_path_selectors {
-        let target_names = parsed.target_names();
         let target_indices: HashSet<usize> = lf
             .packages
             .iter()
             .enumerate()
-            .filter(|(_, pkg)| target_names.contains(&pkg.name))
+            .filter(|(_, pkg)| entries_by_target.contains_key(&pkg.name))
             .map(|(idx, _)| idx)
             .collect();
         if !target_indices.is_empty() {

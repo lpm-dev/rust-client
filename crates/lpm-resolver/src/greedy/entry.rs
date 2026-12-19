@@ -327,9 +327,8 @@ pub async fn resolve_greedy_with_root_dependencies_options_and_policy(
         )
         .await?;
 
-        if synthesized.is_empty() {
-            // No new ambient installs and the task_queue is empty —
-            // nothing more to drain. Exit the fixed point.
+        if synthesized.is_empty() && state.peer_requirements.is_empty() {
+            // No new ambient installs, no requeued peers, and task_queue is empty.
             break;
         }
 

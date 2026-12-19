@@ -5245,10 +5245,8 @@ pub(super) async fn resolve_fused_pass(
             .await
             .inspect_err(|_| memory.failed_at_fixed_point = true)?;
 
-            if synthesized.is_empty() {
+            if synthesized.is_empty() && state.peer_requirements.is_empty() {
                 metadata_jobs.abort_unpromoted_prefetches();
-                // Fixed point reached: no more edges, no more peer
-                // requirements that needed synthesis. Done.
                 break;
             }
 

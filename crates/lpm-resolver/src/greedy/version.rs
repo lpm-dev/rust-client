@@ -261,7 +261,10 @@ pub(super) fn versions_by_npm_preference<'a>(
     range: &'a NpmRange,
 ) -> impl Iterator<Item = &'a NpmVersion> {
     let tagged_version = range.dist_tag().and_then(|tag| info.dist_tag_version(tag));
-    let preferred_version = if range.dist_tag().is_some() {
+    // For semver-or-tag unions (e.g. `>=3.0.0 || >=4.0.0 || insiders`), prefer
+    // the latest stable semver match over the dist-tag build.
+    let preferred_version = if range.dist_tag().is_some() && !range.is_dist_tag_union_with_semver()
+    {
         tagged_version.or(info.latest_version.as_ref())
     } else {
         info.latest_version.as_ref()

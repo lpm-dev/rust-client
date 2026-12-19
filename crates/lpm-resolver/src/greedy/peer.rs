@@ -1031,10 +1031,11 @@ fn root_self_provides_peer(state: &ResolveState, requirement: &PeerRequirement) 
     if requirement.range_overridden || state.union_declarations.is_some() {
         return false;
     }
-    state
-        .root_package
-        .as_ref()
-        .is_some_and(|(name, _)| requirement.peer_name == *name && requirement.canonical.is_named(name))
+    state.root_package.as_ref().is_some_and(|(name, version)| {
+        requirement.peer_name == *name
+            && requirement.canonical.is_named(name)
+            && requirement.range.satisfies(version)
+    })
 }
 
 pub(super) fn root_provides_peer(

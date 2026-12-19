@@ -1593,17 +1593,38 @@ fn detect_unconditional_alias_cycles(entries: &[OverrideEntry]) -> Result<(), Ov
     if alias_edges.is_empty() {
         return Ok(());
     }
+    // 3-color DFS (Visiting / Visited) detects cycles in O(N) instead of O(N^2).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VisitState {
+        Visiting,
+        Visited,
+    }
+    let mut state: HashMap<&str, VisitState> = HashMap::with_capacity(alias_edges.len());
+    let mut path: Vec<&str> = Vec::new();
     for (&start, &(_, start_key)) in &alias_edges {
-        let mut seen: HashSet<&str> = HashSet::new();
+        if state.contains_key(start) {
+            continue;
+        }
+        path.clear();
         let mut cursor = start;
         while let Some(&(next, _)) = alias_edges.get(cursor) {
-            if !seen.insert(cursor) {
-                return Err(OverrideError::CyclicAlias {
-                    key: start_key.to_string(),
-                    detail: format!("'{cursor}' aliases to '{next}' forming a cycle"),
-                });
+            match state.get(cursor).copied() {
+                Some(VisitState::Visiting) => {
+                    return Err(OverrideError::CyclicAlias {
+                        key: start_key.to_string(),
+                        detail: format!("'{cursor}' aliases to '{next}' forming a cycle"),
+                    });
+                }
+                Some(VisitState::Visited) => break,
+                None => {
+                    state.insert(cursor, VisitState::Visiting);
+                    path.push(cursor);
+                    cursor = next;
+                }
             }
-            cursor = next;
+        }
+        for node in path.drain(..) {
+            state.insert(node, VisitState::Visited);
         }
     }
     Ok(())

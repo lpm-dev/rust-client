@@ -261,11 +261,15 @@ pub(super) fn create_bin_links_v2(
             };
             #[cfg(unix)]
             let target = bin_target.clone();
-            if !direct_pass && claimed_direct_cmds.contains(&cmd_name) {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let claim_key = cmd_name.to_ascii_lowercase();
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let claim_key = cmd_name.clone();
+            if !direct_pass && claimed_direct_cmds.contains(&claim_key) {
                 continue;
             }
             if direct_pass {
-                claimed_direct_cmds.insert(cmd_name.clone());
+                claimed_direct_cmds.insert(claim_key);
             }
             specs.push(BinLinkSpec {
                 cmd_name,

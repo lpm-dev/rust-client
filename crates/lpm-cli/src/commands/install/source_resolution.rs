@@ -488,7 +488,7 @@ pub(crate) fn link_target(path: &Path) -> std::io::Result<LinkFolder> {
 
 /// Enforce that a `workspace:<relative-path>` target belongs to an active
 /// workspace and stays strictly inside its canonical workspace root.
-fn validate_workspace_relative_target(
+pub(super) fn validate_workspace_relative_target(
     base_dir: &Path,
     local_name: &str,
     raw_spec: &str,
@@ -3728,7 +3728,11 @@ pub(super) fn classify_source_dep(
     dep_name: &str,
 ) -> Result<DepKind, LpmError> {
     if raw.starts_with("workspace:") {
-        return Ok(DepKind::Workspace);
+        return if lpm_workspace::workspace_relative_path(raw).is_some() {
+            Ok(DepKind::Link)
+        } else {
+            Ok(DepKind::Workspace)
+        };
     }
 
     let unsupported_transitive = |kind: &str| -> LpmError {
