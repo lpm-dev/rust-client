@@ -967,10 +967,44 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
         }
         return;
     }
+    if key == "engine-strict" {
+        match value {
+            "true" | "false" => {
+                cfg.engine_strict = Some(TaggedBool {
+                    value: value == "true",
+                    source: source_label.to_string(),
+                    line: lineno,
+                });
+            }
+            _ => cfg.push_warning(source_label, || {
+                format!("{source_label}:{lineno}: engine-strict expects true or false; skipped")
+            }),
+        }
+        return;
+    }
 
     if !is_known_npm_config_key(key) {
         cfg.push_unknown_config(shown().as_deref(), source_label, lineno);
     }
+}
+
+pub(super) fn parse_engine_strict_value(content: &str) -> Option<bool> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut warnings = Vec::new();
+    let mut result = None;
+    for setting in parse_npmrc_ini_settings(content, ".npmrc", &mut warnings) {
+        if setting.key.as_ref() != "engine-strict" {
+            continue;
+        }
+        for raw_value in setting.values {
+            match raw_value.value.as_ref() {
+                "true" => result = Some(true),
+                "false" => result = Some(false),
+                _ => {}
+            }
+        }
+    }
+    result
 }
 
 /// Whether an unknown key reads as a config key name, as a misspelled one
@@ -1422,6 +1456,7 @@ mod tests {
         );
         let cfg = NpmrcConfig::parse(content, "test", &no_env);
         assert!(cfg.default_registry.is_some());
+        assert_eq!(cfg.engine_strict.as_ref().map(|b| b.value), Some(true));
         assert_eq!(cfg.warnings.len(), 1, "warnings: {:?}", cfg.warnings);
         assert!(cfg.warnings[0].contains("registri"));
         assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);

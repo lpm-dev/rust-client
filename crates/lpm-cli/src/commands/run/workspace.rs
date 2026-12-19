@@ -473,8 +473,11 @@ pub async fn run_workspace(
         return Ok(());
     }
 
-    let engine_strict =
-        crate::engine_strict_config::resolve_for_root(false, &workspace.root_package);
+    let engine_strict = crate::engine_strict_config::resolve_for_root_in_dir(
+        false,
+        &workspace.root,
+        &workspace.root_package,
+    );
     let member_engine_requirements: Vec<_> = workspace
         .members
         .iter()

@@ -1185,19 +1185,28 @@ fn add_install_entries(
     user_source: &str,
     workspace_detected: bool,
 ) -> Result<(), LpmError> {
-    let root_lpm = root_package.lpm.as_ref();
-    let global_engine_strict = read_optional_bool(global, "engine-strict", global_path)?;
-    let engine_strict =
-        crate::engine_strict_config::resolve_for_root_with_global(false, root_package, global);
+    let root_dir = if workspace_detected {
+        workspace_toml_path.parent()
+    } else {
+        project_toml_path.parent()
+    };
+    let _ = read_optional_bool(global, "engine-strict", global_path)?;
+    let resolved_engine_strict = crate::engine_strict_config::resolve_policy_with_global(
+        false,
+        root_dir,
+        root_package,
+        global,
+    );
     entries.push(EffectiveConfigEntry::new(
         "engine-strict",
-        engine_strict,
-        if root_lpm.and_then(|lpm| lpm.engine_strict).is_some() {
-            PACKAGE_JSON_SOURCE
-        } else if global_engine_strict.is_some() {
-            user_source
-        } else {
-            DEFAULT_SOURCE
+        resolved_engine_strict.root,
+        match resolved_engine_strict.source {
+            crate::engine_strict_config::EngineStrictSource::PackageJson => PACKAGE_JSON_SOURCE,
+            crate::engine_strict_config::EngineStrictSource::ProjectNpmrc => ".npmrc",
+            crate::engine_strict_config::EngineStrictSource::GlobalConfig => user_source,
+            crate::engine_strict_config::EngineStrictSource::UserNpmrc => "~/.npmrc",
+            crate::engine_strict_config::EngineStrictSource::CliFlag
+            | crate::engine_strict_config::EngineStrictSource::Default => DEFAULT_SOURCE,
         },
         GROUP_INSTALL,
     ));

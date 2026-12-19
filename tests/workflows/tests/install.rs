@@ -10504,11 +10504,78 @@ fn dependency_engine_install_command(
 }
 
 #[tokio::test]
+async fn default_install_warns_on_incompatible_dependency_node_engine_while_enforcing_root() {
+    let mock = MockRegistry::start().await;
+    mount_required_incompatible_engine(&mock).await;
+    let project = TempProject::empty(
+        r#"{"name":"engine-default-split","version":"1.0.0","dependencies":{"incompatible-engine":"1.0.0"}}"#,
+    );
+
+    let output = dependency_engine_install_command(&project, &mock.url())
+        .output()
+        .expect("run default dependency-engine install");
+
+    assert!(
+        output.status.success(),
+        "default install must warn rather than fail on dependency engines.node mismatch\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("incompatible-engine@1.0.0") && stderr.contains("engine-strict = true"),
+        "default install must warn about dependency engine mismatch; got:\n{stderr}"
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/incompatible-engine")
+            .exists()
+    );
+
+    // Project root engines.node must still abort by default.
+    let bad_root = TempProject::empty(
+        r#"{"name":"engine-root-strict","version":"1.0.0","engines":{"node":">=999.0.0"}}"#,
+    );
+    let root_output = dependency_engine_install_command(&bad_root, &mock.url())
+        .output()
+        .expect("run default root-engine install");
+    assert!(
+        !root_output.status.success(),
+        "default install must still reject root engines.node mismatch"
+    );
+}
+
+#[tokio::test]
+async fn npmrc_engine_strict_true_rejects_incompatible_dependency_node_engine() {
+    let mock = MockRegistry::start().await;
+    mount_required_incompatible_engine(&mock).await;
+    let project = TempProject::empty(
+        r#"{"name":"engine-npmrc-strict","version":"1.0.0","dependencies":{"incompatible-engine":"1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", "engine-strict=true\n");
+
+    let output = dependency_engine_install_command(&project, &mock.url())
+        .output()
+        .expect("run .npmrc engine-strict=true install");
+
+    assert!(
+        !output.status.success(),
+        ".npmrc engine-strict=true must reject incompatible dependency"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("incompatible-engine@1.0.0") && stderr.contains(">=999.0.0"),
+        "engine mismatch must identify the dependency and required range; got:\n{stderr}"
+    );
+}
+
+#[tokio::test]
 async fn fresh_strict_install_rejects_required_dependency_with_incompatible_node_engine() {
     let mock = MockRegistry::start().await;
     mount_required_incompatible_engine(&mock).await;
     let project = TempProject::empty(
-        r#"{"name":"engine-strict","version":"1.0.0","dependencies":{"incompatible-engine":"1.0.0"}}"#,
+        r#"{"name":"engine-strict","version":"1.0.0","lpm":{"engineStrict":true},"dependencies":{"incompatible-engine":"1.0.0"}}"#,
     );
 
     let output = dependency_engine_install_command(&project, &mock.url())
@@ -10610,7 +10677,7 @@ async fn warm_install_revalidates_dependency_engine_when_effective_node_changes(
     )
     .await;
     let project = TempProject::empty(
-        r#"{"name":"engine-warm","version":"1.0.0","dependencies":{"node-20-only":"1.0.0"}}"#,
+        r#"{"name":"engine-warm","version":"1.0.0","lpm":{"engineStrict":true},"dependencies":{"node-20-only":"1.0.0"}}"#,
     );
 
     let mut first = dependency_engine_install_command(&project, &mock.url());
@@ -10657,7 +10724,7 @@ async fn strict_install_skips_incompatible_required_descendant_below_optional_pa
     .await;
     mount_required_incompatible_engine(&mock).await;
     let project = TempProject::empty(
-        r#"{"name":"engine-optional","version":"1.0.0","dependencies":{"engine-host":"1.0.0"}}"#,
+        r#"{"name":"engine-optional","version":"1.0.0","lpm":{"engineStrict":true},"dependencies":{"engine-host":"1.0.0"}}"#,
     );
 
     let output = dependency_engine_install_command(&project, &mock.url())
@@ -10685,6 +10752,7 @@ fn strict_install_skips_incompatible_optional_file_dependency_from_local_source(
         r#"{
             "name":"local-engine-optional",
             "version":"1.0.0",
+            "lpm":{"engineStrict":true},
             "dependencies":{"local-host":"file:./packages/local-host"}
         }"#,
     );
@@ -10837,6 +10905,7 @@ async fn optional_local_engine_skip_preserves_required_registry_package_with_sam
         r#"{
             "name":"source-aware-engine-skip",
             "version":"1.0.0",
+            "lpm":{"engineStrict":true},
             "dependencies":{
                 "local-host":"file:./packages/local-host",
                 "registry-host":"1.0.0"
@@ -10898,6 +10967,7 @@ async fn run_optional_registry_dependency_from_local_source_case(resolver: Optio
         r#"{
             "name":"optional-registry-from-local-source",
             "version":"1.0.0",
+            "lpm":{"engineStrict":true},
             "dependencies":{"local-host":"file:./packages/local-host"}
         }"#,
     );
@@ -11038,6 +11108,7 @@ fn strict_install_skips_incompatible_optional_workspace_dependency_from_local_so
             "name":"optional-workspace-from-local-source",
             "version":"1.0.0",
             "private":true,
+            "lpm":{"engineStrict":true},
             "workspaces":["packages/*"],
             "dependencies":{"local-host":"file:./vendor/local-host"}
         }"#,
@@ -11089,6 +11160,7 @@ fn optional_local_parent_engine_skip_prunes_required_workspace_descendant_link()
             "name":"optional-local-workspace-descendant",
             "version":"1.0.0",
             "private":true,
+            "lpm":{"engineStrict":true},
             "workspaces":["packages/*"],
             "dependencies":{"local-host":"file:./vendor/local-host"}
         }"#,
@@ -11143,6 +11215,7 @@ fn v1_store_rejects_required_workspace_member_with_incompatible_node_engine() {
             "name":"v1-workspace-engine-strict",
             "version":"1.0.0",
             "private":true,
+            "lpm":{"engineStrict":true},
             "workspaces":["packages/*"],
             "dependencies":{"workspace-native":"workspace:*"}
         }"#,
@@ -11181,6 +11254,7 @@ fn v1_store_skips_optional_workspace_member_with_incompatible_node_engine() {
             "name":"v1-workspace-engine-optional",
             "version":"1.0.0",
             "private":true,
+            "lpm":{"engineStrict":true},
             "workspaces":["packages/*"],
             "optionalDependencies":{"workspace-native":"workspace:*"}
         }"#,

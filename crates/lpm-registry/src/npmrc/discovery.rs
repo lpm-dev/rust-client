@@ -15,6 +15,27 @@ struct PreloadedLayer {
 }
 
 impl NpmrcConfig {
+    /// Read `engine-strict=true|false` from a single `.npmrc` regular file,
+    /// returning `None` when the file is missing, non-regular, unreadable, or
+    /// does not set a boolean `engine-strict` value.
+    fn read_engine_strict_file(path: &Path) -> Option<bool> {
+        let (content, _) =
+            read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES).ok()?;
+        super::parse::parse_engine_strict_value(&content)
+    }
+
+    /// Read `engine-strict=true|false` from `<project_or_root_dir>/.npmrc`.
+    pub fn read_project_engine_strict(project_or_root_dir: &Path) -> Option<bool> {
+        Self::read_engine_strict_file(&project_or_root_dir.join(".npmrc"))
+    }
+
+    /// Read `engine-strict=true|false` from the user `.npmrc` layer
+    /// (`NPM_CONFIG_USERCONFIG` / `<home>/.npmrc`).
+    pub fn read_user_engine_strict(home: Option<&Path>) -> Option<bool> {
+        let user_path = lpm_common::npm_user_config_path(home)?;
+        Self::read_engine_strict_file(&user_path)
+    }
+
     /// Compute the four `.npmrc` paths in **lowest-to-highest precedence
     /// order**, plus any warnings raised during discovery (e.g., a project
     /// `.npmrc` that turned out to be a directory). The user layer is opened
