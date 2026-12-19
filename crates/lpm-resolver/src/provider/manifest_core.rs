@@ -1472,6 +1472,7 @@ impl CachedPackageInfo {
             deps: Vec<PreInternedDep<'a>>,
             peers: Vec<PreInternedPeer<'a>>,
             meta: Vec<(&'a str, bool)>,
+            keep_existing_on_conflict: bool,
         }
 
         let pre_rules: Vec<PreInternedRule<'_>> = rules
@@ -1536,6 +1537,7 @@ impl CachedPackageInfo {
                     deps,
                     peers,
                     meta,
+                    keep_existing_on_conflict: rule.keep_existing_on_conflict,
                 }
             })
             .collect();
@@ -1625,6 +1627,16 @@ impl CachedPackageInfo {
                                     ext_dep.optional,
                                 ),
                             ));
+                        } else if rule.keep_existing_on_conflict {
+                            tracing::debug!(
+                                selector = rule.selector,
+                                package = %package,
+                                version = %version,
+                                dep = ext_dep.name,
+                                existing = existing_range,
+                                extension = ext_dep.range,
+                                "skipping pnpm packageExtensions entry for already-declared dependency",
+                            );
                         } else {
                             conflict = Some(format!(
                                 "packageExtensions rule `{}` cannot change existing dependency `{}` of `{package}@{version}` from `{}` to `{}`; use `lpm.overrides` to replace an existing dependency range",
@@ -1654,6 +1666,14 @@ impl CachedPackageInfo {
                                 "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a peerDependency and a dependency",
                                 rule.selector, ext_dep.name,
                             ));
+                        } else if rule.keep_existing_on_conflict {
+                            tracing::debug!(
+                                selector = rule.selector,
+                                package = %package,
+                                version = %version,
+                                dep = ext_dep.name,
+                                "skipping pnpm packageExtensions dependency for already-declared peerDependency",
+                            );
                         } else {
                             conflict = Some(format!(
                                 "packageExtensions rule `{}` cannot replace existing peerDependency `{}` (`{}`) of `{package}@{version}` with a dependency (`{}`); use `lpm.overrides` instead",
@@ -1696,6 +1716,14 @@ impl CachedPackageInfo {
                                 "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a dependency and a peerDependency",
                                 rule.selector, ext_peer.name,
                             ));
+                        } else if rule.keep_existing_on_conflict {
+                            tracing::debug!(
+                                selector = rule.selector,
+                                package = %package,
+                                version = %version,
+                                peer = ext_peer.name,
+                                "skipping pnpm packageExtensions peerDependency for already-declared dependency",
+                            );
                         } else {
                             conflict = Some(format!(
                                 "packageExtensions rule `{}` cannot add peerDependency `{}` (`{}`) to `{package}@{version}` because it already declares dependency `{}` (`{}`); use `lpm.overrides` instead",
@@ -1728,6 +1756,16 @@ impl CachedPackageInfo {
                                 format_extension_dep_spec(existing_range, existing_alias, false),
                                 format_extension_dep_spec(ext_peer.range, ext_peer.alias, false),
                             ));
+                        } else if rule.keep_existing_on_conflict {
+                            tracing::debug!(
+                                selector = rule.selector,
+                                package = %package,
+                                version = %version,
+                                peer = ext_peer.name,
+                                existing = existing_range,
+                                extension = ext_peer.range,
+                                "skipping pnpm packageExtensions entry for already-declared peerDependency",
+                            );
                         } else {
                             conflict = Some(format!(
                                 "packageExtensions rule `{}` cannot change existing peerDependency `{}` of `{package}@{version}` from `{}` to `{}`; use `lpm.overrides` or `lpm.peerDependencyRules.allowedVersions` instead",

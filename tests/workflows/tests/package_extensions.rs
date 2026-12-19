@@ -1111,3 +1111,87 @@ async fn install_re_resolves_when_lockfile_lacks_package_extensions_fingerprint(
         "re-install must re-resolve and restore package-extensions-fingerprint:\n{restored_lock}"
     );
 }
+
+#[tokio::test]
+async fn pnpm_package_extensions_keeps_existing_manifest_dependency_and_adds_missing_ones() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "existing-dep",
+            "version": "1.0.0"
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "existing-dep",
+            "version": "2.0.0"
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "helper-pkg",
+            "version": "1.0.0"
+        }),
+        &[],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "consumer-pkg",
+            "version": "1.0.0",
+            "dependencies": {
+                "existing-dep": "1.0.0"
+            }
+        }),
+        &[],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "pnpm-ext-keep-existing",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "pnpm-workspace.yaml",
+        concat!(
+            "packageExtensions:\n",
+            "  consumer-pkg:\n",
+            "    dependencies:\n",
+            "      existing-dep: '2.0.0'\n",
+            "      helper-pkg: '^1.0.0'\n",
+        ),
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--linker", "isolated"])
+        .output()
+        .expect("install with pnpm-workspace.yaml packageExtensions");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "pnpm-workspace.yaml packageExtensions must keep existing manifest dependency instead of failing:\n{stderr}"
+    );
+    let lock = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lock.contains("existing-dep@1.0.0") || lock.contains("name = \"existing-dep\"\nversion = \"1.0.0\""),
+        "manifest's existing-dep@1.0.0 must be preserved:\n{lock}"
+    );
+    assert!(
+        !lock.contains("existing-dep@2.0.0") && !lock.contains("name = \"existing-dep\"\nversion = \"2.0.0\""),
+        "pnpm packageExtensions must not overwrite existing manifest dependency to 2.0.0:\n{lock}"
+    );
+    assert!(
+        lock.contains("helper-pkg"),
+        "missing helper-pkg declared in pnpm packageExtensions must still be added:\n{lock}"
+    );
+}

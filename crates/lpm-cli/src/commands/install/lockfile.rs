@@ -3161,19 +3161,23 @@ fn resolve_effective_package_extensions(
 
     let mut merged = lpm_workspace::PackageExtensionsConfig::default();
     if let Some(raw) = root_pnpm_raw {
-        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
-            LpmError::PackageJson(format!(
-                "invalid pnpm.packageExtensions in workspace root package.json: {error}"
-            ))
-        })?;
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw))
+            .map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "invalid pnpm.packageExtensions in workspace root package.json: {error}"
+                ))
+            })?
+            .with_keep_existing_on_conflict();
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = root_yaml_raw {
-        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
-            LpmError::PackageJson(format!(
-                "invalid packageExtensions in pnpm-workspace.yaml: {error}"
-            ))
-        })?;
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw))
+            .map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "invalid packageExtensions in pnpm-workspace.yaml: {error}"
+                ))
+            })?
+            .with_keep_existing_on_conflict();
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = root_json_raw {
@@ -3187,7 +3191,7 @@ fn resolve_effective_package_extensions(
                 if merged
                     .entries
                     .get(selector)
-                    .is_some_and(|prev| prev != spec)
+                    .is_some_and(|prev| !prev.same_rules(spec))
                 {
                     tracing::warn!(
                         selector = %selector,
@@ -3199,19 +3203,23 @@ fn resolve_effective_package_extensions(
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = pkg_pnpm_raw {
-        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
-            LpmError::PackageJson(format!(
-                "invalid pnpm.packageExtensions in package.json: {error}"
-            ))
-        })?;
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw))
+            .map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "invalid pnpm.packageExtensions in package.json: {error}"
+                ))
+            })?
+            .with_keep_existing_on_conflict();
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = pkg_yaml_raw {
-        let cfg = lpm_workspace::parse_package_extensions(Some(raw)).map_err(|error| {
-            LpmError::PackageJson(format!(
-                "invalid packageExtensions in pnpm-workspace.yaml: {error}"
-            ))
-        })?;
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw))
+            .map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "invalid packageExtensions in pnpm-workspace.yaml: {error}"
+                ))
+            })?
+            .with_keep_existing_on_conflict();
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = pkg_json_raw {
@@ -3225,7 +3233,7 @@ fn resolve_effective_package_extensions(
                 if merged
                     .entries
                     .get(selector)
-                    .is_some_and(|prev| prev != spec)
+                    .is_some_and(|prev| !prev.same_rules(spec))
                 {
                     tracing::warn!(
                         selector = %selector,
@@ -3269,6 +3277,7 @@ pub(crate) fn compile_package_extensions(
                     optional_dependencies: spec.optional_dependencies.clone(),
                     peer_dependencies: spec.peer_dependencies.clone(),
                     peer_dependencies_meta_optional: meta_optional,
+                    keep_existing_on_conflict: spec.keep_existing_on_conflict,
                 },
             )
         })
