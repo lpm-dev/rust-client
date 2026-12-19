@@ -296,8 +296,52 @@
       } else {
         delete tlsOptsOut.servername;
       }
-      const tlsSocket = tls.connect(tlsOptsOut);
-      onSocket(null, tlsSocket);
+      // Wait for the TLS handshake to complete before handing the socket to
+      // http.ClientRequest. Returning a wrapped already-connected TCP socket
+      // immediately lets Node >= 22.24's Agent.hasPendingRead() see ServerHello
+      // bytes in the OS buffer during onSocketNT and abort with ECONNRESET.
+      let tlsSettled = false;
+      let tlsSocket;
+      function cleanupTls() {
+        if (!tlsSocket) return;
+        tlsSocket.setTimeout(0);
+        tlsSocket.removeListener('error', onTlsError);
+        tlsSocket.removeListener('close', onTlsClose);
+        tlsSocket.removeListener('timeout', onTlsTimeout);
+      }
+      function onTlsError(err) {
+        if (tlsSettled) return;
+        tlsSettled = true;
+        cleanupTls();
+        if (tlsSocket && !tlsSocket.destroyed) {
+          tlsSocket.destroy();
+        }
+        onSocket(err);
+      }
+      function onTlsClose() {
+        if (tlsSettled) return;
+        tlsSettled = true;
+        cleanupTls();
+        onSocket(new Error('TLS handshake closed before completing'));
+      }
+      function onTlsTimeout() {
+        onTlsError(new Error('HTTPS proxy TLS handshake timed out'));
+      }
+      try {
+        tlsSocket = tls.connect(tlsOptsOut, () => {
+          if (tlsSettled) return;
+          tlsSettled = true;
+          cleanupTls();
+          onSocket(null, tlsSocket);
+        });
+      } catch (err) {
+        rawSock.destroy();
+        onSocket(err);
+        return;
+      }
+      tlsSocket.setTimeout(30_000, onTlsTimeout);
+      tlsSocket.once('error', onTlsError);
+      tlsSocket.once('close', onTlsClose);
     }
 
     rawSock.on('data', onData);
