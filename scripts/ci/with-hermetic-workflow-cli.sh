@@ -2,10 +2,11 @@
 set -euo pipefail
 
 # --prebuilt stages the lpm-rs already in the target directory instead of
-# building one. The caller must have built it with the
-# internal-test-sigstore-mock and acceptance-test-hooks features, as
-# `cargo nextest run --no-run --features lpm-cli/internal-test-sigstore-mock,lpm-cli/acceptance-test-hooks`
-# does (or via workspace dev-dep feature unification for acceptance-test-hooks).
+# building one. The binary needs `internal-test-sigstore-mock` plus the
+# vault/broker acceptance hooks, which come from either a workspace test build
+# (`cargo nextest run --no-run --workspace --features lpm-cli/internal-test-sigstore-mock`,
+# where dev-dependencies unify `lpm-vault/acceptance-test-hooks`) or an explicit
+# `lpm-cli` build with `internal-test-sigstore-mock,acceptance-test-hooks`.
 prebuilt=false
 if [ "${1:-}" = "--prebuilt" ]; then
 	prebuilt=true
