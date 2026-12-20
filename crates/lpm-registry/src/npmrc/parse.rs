@@ -967,10 +967,77 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
         }
         return;
     }
+    if key == "engine-strict" {
+        match parse_npmrc_bool_value(value) {
+            Some(parsed) => {
+                cfg.engine_strict = Some(TaggedBool {
+                    value: parsed,
+                    source: source_label.to_string(),
+                    line: lineno,
+                });
+            }
+            None => cfg.push_warning(source_label, || {
+                format!("{source_label}:{lineno}: engine-strict expects true or false; skipped")
+            }),
+        }
+        return;
+    }
 
     if !is_known_npm_config_key(key) {
         cfg.push_unknown_config(shown().as_deref(), source_label, lineno);
     }
+}
+
+fn parse_npmrc_bool_value(raw: &str) -> Option<bool> {
+    if raw.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(super) fn parse_engine_strict_value(
+    content: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<bool> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let has_literal_key = content
+        .as_bytes()
+        .windows("engine-strict".len())
+        .any(|window| window.eq_ignore_ascii_case(b"engine-strict"));
+    if !has_literal_key && !content.contains("${") && !content.contains('\\') {
+        return None;
+    }
+    let mut warnings = Vec::new();
+    let mut expanded_bytes = 0usize;
+    let mut result = None;
+    for setting in parse_npmrc_ini_settings(content, ".npmrc", &mut warnings) {
+        let Ok(key) = interpolate_npmrc_env(&setting.key, env_lookup) else {
+            continue;
+        };
+        expanded_bytes = expanded_bytes.saturating_add(key.len());
+        if expanded_bytes > lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES {
+            return None;
+        }
+        if key.as_ref() != "engine-strict" {
+            continue;
+        }
+        for raw_value in setting.values {
+            let Ok(value) = interpolate_npmrc_env(raw_value.value.as_ref(), env_lookup) else {
+                continue;
+            };
+            expanded_bytes = expanded_bytes.saturating_add(value.len());
+            if expanded_bytes > lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES {
+                return None;
+            }
+            if let Some(parsed) = parse_npmrc_bool_value(value.as_ref()) {
+                result = Some(parsed);
+            }
+        }
+    }
+    result
 }
 
 /// Whether an unknown key reads as a config key name, as a misspelled one
@@ -1422,6 +1489,7 @@ mod tests {
         );
         let cfg = NpmrcConfig::parse(content, "test", &no_env);
         assert!(cfg.default_registry.is_some());
+        assert_eq!(cfg.engine_strict.as_ref().map(|b| b.value), Some(true));
         assert_eq!(cfg.warnings.len(), 1, "warnings: {:?}", cfg.warnings);
         assert!(cfg.warnings[0].contains("registri"));
         assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);

@@ -21,10 +21,7 @@ pub(crate) fn is_up_to_date(
         return Ok(false);
     };
     if cached_engine.key != "none"
-        && cached_engine
-            .key
-            .strip_prefix("1:")
-            .is_none_or(|version| lpm_semver::Version::parse(version).is_err())
+        && crate::engine_check::constrained_freshness_key_version(cached_engine.key).is_none()
     {
         return Ok(false);
     }
@@ -351,14 +348,23 @@ pub(crate) fn is_up_to_date(
     if !extensions.is_empty() || !skills_ready {
         return Ok(false);
     }
-    let engine_policy = crate::engine_check::prepare_dependency_policy_for_standalone_root(
-        project_dir,
-        &package,
-        &global,
-        mode.no_engine_strict,
-        json_output,
-        crate::engine_check::NodeVersionReuse::recorded(cached_engine.observed_node()),
-    )?;
+    let engine_policy =
+        crate::engine_check::prepare_dependency_policy_for_standalone_root_with_routes(
+            project_dir,
+            &package,
+            &global,
+            &routes,
+            mode.no_engine_strict,
+            json_output,
+            crate::engine_check::NodeVersionReuse::recorded(cached_engine.observed_node()),
+        )?;
+    if cached_engine.key != "none"
+        && !cached_engine
+            .key
+            .starts_with(engine_policy.freshness_prefix())
+    {
+        return Ok(false);
+    }
     // The saved key only admits a candidate. Node launchers still run before
     // success; a changed version re-enters optional filtering.
     let current_engine_key = match fast_has_node_engines {
@@ -1015,6 +1021,31 @@ pub(crate) fn check_workspace_fresh_fast(
     if routes.routing_fingerprint() != state.routes_fingerprint {
         return WorkspaceFastFreshness::Stale;
     }
+    if state.has_node_engines || state.dependency_engine_key != "none" {
+        let Ok(engine_policy) = crate::engine_check::dependency_policy_for_freshness_with_routes(
+            workspace_root,
+            root_package,
+            global,
+            &routes,
+            false,
+            true,
+            crate::engine_check::NodeVersionReuse::recorded(None),
+        ) else {
+            return WorkspaceFastFreshness::Stale;
+        };
+        if state.dependency_engine_key != "none"
+            && !state
+                .dependency_engine_key
+                .starts_with(engine_policy.freshness_prefix())
+        {
+            return WorkspaceFastFreshness::Stale;
+        }
+        if engine_policy.freshness_key_from_flags(true, state.has_node_engines)
+            != state.dependency_engine_key
+        {
+            return WorkspaceFastFreshness::Stale;
+        }
+    }
 
     if crate::install_recovery::pending(workspace_root)
         || workspace_root
@@ -1308,6 +1339,7 @@ pub(super) fn write_workspace_sync_noop_state(
         options,
         filters_empty,
         None,
+        None,
     );
 }
 
@@ -1317,6 +1349,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
     options: &super::recursive::RecursiveInstallOptions,
     filters_empty: bool,
     precomputed_lockfile_flags: Option<(bool, bool)>,
+    initial_engine_strict: Option<crate::engine_strict_config::ResolvedEngineStrict>,
 ) {
     let root = &workspace.root;
     let eligible = filters_empty
@@ -1444,6 +1477,11 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         if mentions_lpm_scope {
             return Err("lockfile references @lpm.dev/".into());
         }
+        let has_node_engines = has_node_engines
+            || workspace
+                .members
+                .iter()
+                .any(|member| member.package.engines.contains_key("node"));
 
         let (linker, _) = crate::linker_config::resolve_effective_linker_with_source_and_workspace(
             options.linker_override,
@@ -1499,15 +1537,23 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             resolution_mode,
             before_cutoff_nanos,
         );
-        let engine_policy = crate::engine_check::prepare_dependency_policy_for_standalone_root(
-            root,
-            &workspace.root_package,
-            &global,
-            options.no_engine_strict,
-            options.json_output,
-            crate::engine_check::NodeVersionReuse::recorded(None),
-        )
-        .map_err(|e| format!("engine policy: {e}"))?;
+        let engine_policy =
+            crate::engine_check::prepare_dependency_policy_for_standalone_root_with_routes(
+                root,
+                &workspace.root_package,
+                &global,
+                &routes,
+                options.no_engine_strict,
+                options.json_output,
+                crate::engine_check::NodeVersionReuse::recorded(None),
+            )
+            .map_err(|e| format!("engine policy: {e}"))?;
+        if initial_engine_strict.is_some_and(|initial| {
+            let current = engine_policy.resolved_engine_strict();
+            (initial.root, initial.dependencies) != (current.root, current.dependencies)
+        }) {
+            return Err("engine-strict policy changed during install".into());
+        }
         let dependency_engine_key = engine_policy.freshness_key_from_flags(true, has_node_engines);
 
         let state_path = workspace_sync_noop_state_path(root);
@@ -1990,14 +2036,23 @@ pub(crate) fn try_workspace_up_to_date(
         return Ok(None);
     }
 
-    let engine_policy = crate::engine_check::prepare_dependency_policy_for_standalone_root(
-        workspace_root,
-        &package,
-        &global,
-        mode.no_engine_strict,
-        json_output,
-        crate::engine_check::NodeVersionReuse::recorded(None),
-    )?;
+    let engine_policy =
+        crate::engine_check::prepare_dependency_policy_for_standalone_root_with_routes(
+            workspace_root,
+            &package,
+            &global,
+            &routes,
+            mode.no_engine_strict,
+            json_output,
+            crate::engine_check::NodeVersionReuse::recorded(None),
+        )?;
+    if state.dependency_engine_key != "none"
+        && !state
+            .dependency_engine_key
+            .starts_with(engine_policy.freshness_prefix())
+    {
+        return Ok(None);
+    }
     let current_engine_key = engine_policy.freshness_key_from_flags(true, state.has_node_engines);
     if current_engine_key != state.dependency_engine_key {
         return Ok(None);
@@ -2007,6 +2062,7 @@ pub(crate) fn try_workspace_up_to_date(
         let Some(runtime_hint) = crate::commands::run::try_prepare_root_lifecycle_runtime_sync(
             workspace_root,
             json_output,
+            mode.no_engine_strict,
         )?
         else {
             return Ok(None);

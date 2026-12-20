@@ -1185,20 +1185,53 @@ fn add_install_entries(
     user_source: &str,
     workspace_detected: bool,
 ) -> Result<(), LpmError> {
-    let root_lpm = root_package.lpm.as_ref();
-    let global_engine_strict = read_optional_bool(global, "engine-strict", global_path)?;
-    let engine_strict =
-        crate::engine_strict_config::resolve_for_root_with_global(false, root_package, global);
+    let root_dir = if workspace_detected {
+        workspace_toml_path.parent()
+    } else {
+        project_toml_path.parent()
+    };
+    let _ = read_optional_bool(global, "engine-strict", global_path)?;
+    let resolved_engine_strict = crate::engine_strict_config::resolve_policy_with_global(
+        false,
+        root_dir,
+        root_package,
+        global,
+    );
+    let project_npmrc_source = if workspace_detected {
+        root_dir.map_or_else(
+            || ".npmrc".to_string(),
+            |dir| dir.join(".npmrc").display().to_string(),
+        )
+    } else {
+        ".npmrc".to_string()
+    };
+    let user_npmrc_source = std::env::var_os("NPM_CONFIG_USERCONFIG")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("npm_config_userconfig").filter(|value| !value.is_empty()))
+        .map_or_else(
+            || "~/.npmrc".to_string(),
+            |value| std::path::PathBuf::from(value).display().to_string(),
+        );
+    let engine_strict_source = match resolved_engine_strict.source {
+        crate::engine_strict_config::EngineStrictSource::PackageJson => PACKAGE_JSON_SOURCE,
+        crate::engine_strict_config::EngineStrictSource::ProjectNpmrc => {
+            project_npmrc_source.as_str()
+        }
+        crate::engine_strict_config::EngineStrictSource::GlobalConfig => user_source,
+        crate::engine_strict_config::EngineStrictSource::UserNpmrc => user_npmrc_source.as_str(),
+        crate::engine_strict_config::EngineStrictSource::CliFlag
+        | crate::engine_strict_config::EngineStrictSource::Default => DEFAULT_SOURCE,
+    };
     entries.push(EffectiveConfigEntry::new(
         "engine-strict",
-        engine_strict,
-        if root_lpm.and_then(|lpm| lpm.engine_strict).is_some() {
-            PACKAGE_JSON_SOURCE
-        } else if global_engine_strict.is_some() {
-            user_source
-        } else {
-            DEFAULT_SOURCE
-        },
+        resolved_engine_strict.root,
+        engine_strict_source,
+        GROUP_INSTALL,
+    ));
+    entries.push(EffectiveConfigEntry::new(
+        "engine-strict-dependencies",
+        resolved_engine_strict.dependencies,
+        engine_strict_source,
         GROUP_INSTALL,
     ));
 

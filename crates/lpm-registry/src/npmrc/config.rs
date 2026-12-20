@@ -58,6 +58,12 @@ pub struct NpmrcConfig {
     /// TLS overrides — `cafile=` / `ca=` extra roots and `strict-ssl=false`.
     /// Wired by `RegistryClient::with_tls_overrides` at install start.
     pub tls: TlsOverrides,
+    /// `engine-strict=true|false` parsed across merged `.npmrc` layers.
+    pub engine_strict: Option<TaggedBool>,
+    /// `engine-strict=true|false` parsed specifically from the project `.npmrc` layer.
+    pub project_engine_strict: Option<TaggedBool>,
+    /// `engine-strict=true|false` parsed from non-project `.npmrc` layers (user / global).
+    pub user_engine_strict: Option<TaggedBool>,
 
     /// Raw auth state across all merged layers, indexed by origin. Each
     /// `AuthBuffer` holds tagged subkeys (value + source label + line)
@@ -276,6 +282,15 @@ impl NpmrcConfig {
         }
         if other.strict_npmrc.is_some() {
             self.strict_npmrc = other.strict_npmrc;
+        }
+        if other.engine_strict.is_some() {
+            self.engine_strict = other.engine_strict;
+        }
+        if other.project_engine_strict.is_some() {
+            self.project_engine_strict = other.project_engine_strict;
+        }
+        if other.user_engine_strict.is_some() {
+            self.user_engine_strict = other.user_engine_strict;
         }
         let unknown_capacity =
             lpm_common::NPMRC_DIAGNOSTIC_LIMIT.saturating_sub(self.unknown_configs.len());

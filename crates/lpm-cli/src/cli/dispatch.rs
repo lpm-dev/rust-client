@@ -1709,7 +1709,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                         // A frozen install that can't keep lpm.lock fails
                         // before pnpm:devPreinstall, as a recursive one does.
                         let root_lifecycle =
-                            commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
+                            commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
+                                .with_no_engine_strict(no_engine_strict);
                         commands::install::validate_frozen_member_install(
                             &cwd,
                             commands::install::FrozenPreflight {
@@ -1765,6 +1766,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         .await?;
 
                         commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
+                            .with_no_engine_strict(no_engine_strict)
                             .run_after_successful_install(&cwd, cli.json)?;
                         Ok(completion)
                         }).await
@@ -3751,7 +3753,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 // `lpm ci` never updates lpm.lock: a member it can't keep
                 // fails before pnpm:devPreinstall, as the root's run does.
-                let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?;
+                let root_lifecycle = commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
+                    .with_no_engine_strict(no_engine_strict);
                 commands::install::validate_frozen_member_install(
                     &cwd,
                     commands::install::FrozenPreflight {
@@ -3807,6 +3810,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     .await?;
 
                     commands::root_lifecycle::RootProjectLifecycle::load(&cwd)?
+                        .with_no_engine_strict(no_engine_strict)
                         .run_after_successful_install(&cwd, cli.json)?;
                     Ok(completion)
                 })

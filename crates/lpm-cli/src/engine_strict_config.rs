@@ -1,71 +1,175 @@
 //! `engine-strict` config loader.
 //!
-//! Reads the workspace-root `package.json > lpm > engineStrict` value
-//! and folds it into a precedence chain with the CLI override and the
-//! per-user `~/.lpm/config.toml > engine-strict` setting.
+//! Splits default enforcement between the project's own root manifest and
+//! installed dependencies:
+//! - Root `engines.lpm` and `engines.node` stay **strict by default**.
+//! - Installed dependency `engines.node` **warns by default**, and becomes
+//!   strict when `engine-strict = true` is explicitly configured.
 //!
 //! ## Precedence (highest wins)
 //!
-//! 1. `--no-engine-strict` CLI flag (when set, disables enforcement).
-//! 2. `package.json > lpm > engineStrict` (per-project, team-shared).
-//!    The **workspace root** manifest is the authoritative source —
-//!    [`crate::engine_check::enforce`] discovers the root before
-//!    calling this resolver, so a member-dir invocation honors the
-//!    root's value.
-//! 3. `~/.lpm/config.toml` key `engine-strict` (per-user, this machine).
-//! 4. Default: `true` — engines are enforced.
-//!
-//! `engine-strict` is a stricter-by-default knob: matches LPM's
-//! "stricter rails than npm" stance. Other PMs default to false; LPM
-//! defaults to true and provides an explicit opt-out for projects /
-//! environments that need it.
+//! 1. `--no-engine-strict` CLI flag (disables both root and dependency enforcement).
+//! 2. `package.json > lpm > engineStrict` on the workspace root (explicit `true`
+//!    enforces both root and dependencies; explicit `false` disables both).
+//! 3. Project `<root>/.npmrc` `engine-strict=true|false`.
+//! 4. `~/.lpm/config.toml` key `engine-strict` (per-user, this machine).
+//! 5. User `~/.npmrc` `engine-strict=true|false`.
+//! 6. Default: root strict (`true`), dependency engines warn-only (`false`).
 
 use crate::commands::config::GlobalConfig;
+use lpm_registry::npmrc::NpmrcConfig;
 use lpm_workspace::PackageJson;
+use std::path::Path;
 
-/// Resolved value of the `engine-strict` knob.
-///
-/// `true` means engine constraints are enforced — mismatched versions
-/// abort install / rebuild / add. `false` means constraints are read
-/// but not enforced (npm's default behavior).
+/// Resolved value of root `engine-strict` enforcement.
 pub type EngineStrict = bool;
 
-/// Default value when no source sets `engine-strict`.
+/// Default root value when no source sets `engine-strict`.
 pub const DEFAULT_ENGINE_STRICT: EngineStrict = true;
 
-/// Resolve `engine-strict` against the **workspace root** manifest.
-///
-/// Callers are expected to discover the root via
-/// `lpm_workspace::discover_workspace` first and pass the root's
-/// already-parsed `PackageJson`. This avoids both a duplicate disk
-/// read AND the bug where reading the member's manifest would shadow
-/// the root's opt-out.
-///
-/// `cli_no_engine_strict` is `true` when the user passed
-/// `--no-engine-strict` on this invocation. The flag is opt-out only —
-/// there is no `--engine-strict` to force-on at the CLI layer (the
-/// default already enforces).
-pub fn resolve_for_root(cli_no_engine_strict: bool, root_pkg: &PackageJson) -> EngineStrict {
-    let global = GlobalConfig::load();
-    resolve_for_root_with_global(cli_no_engine_strict, root_pkg, &global)
+/// Where the effective `engine-strict` policy came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineStrictSource {
+    CliFlag,
+    PackageJson,
+    ProjectNpmrc,
+    GlobalConfig,
+    UserNpmrc,
+    Default,
 }
 
-pub(crate) fn resolve_for_root_with_global(
+/// Split engine-strict decision for root manifests vs installed dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedEngineStrict {
+    /// Enforce workspace-root / project `engines.lpm` and `engines.node`.
+    pub root: bool,
+    /// Enforce dependency `engines.node` for required dependencies.
+    /// Optional dependency mismatches are skipped whenever `root` enforcement is active.
+    pub dependencies: bool,
+    /// Highest-precedence source that decided this policy.
+    pub source: EngineStrictSource,
+}
+
+impl ResolvedEngineStrict {
+    pub const fn default_split() -> Self {
+        Self {
+            root: DEFAULT_ENGINE_STRICT,
+            dependencies: false,
+            source: EngineStrictSource::Default,
+        }
+    }
+
+    pub const fn explicit(strict: bool, source: EngineStrictSource) -> Self {
+        Self {
+            root: strict,
+            dependencies: strict,
+            source,
+        }
+    }
+}
+
+/// Resolve the split `engine-strict` policy against the workspace root manifest,
+/// optional project `.npmrc`, `~/.lpm/config.toml`, and user `.npmrc`.
+pub fn resolve_policy(
+    cli_no_engine_strict: bool,
+    root_dir: Option<&Path>,
+    root_pkg: &PackageJson,
+) -> ResolvedEngineStrict {
+    let global = GlobalConfig::load();
+    resolve_policy_with_global(cli_no_engine_strict, root_dir, root_pkg, &global)
+}
+
+pub(crate) fn resolve_policy_with_global(
+    cli_no_engine_strict: bool,
+    root_dir: Option<&Path>,
+    root_pkg: &PackageJson,
+    global: &GlobalConfig,
+) -> ResolvedEngineStrict {
+    let home = lpm_common::npm_home_dir();
+    resolve_policy_with_global_and_home(
+        cli_no_engine_strict,
+        root_dir,
+        root_pkg,
+        global,
+        home.as_deref(),
+    )
+}
+
+pub(crate) fn resolve_policy_with_global_and_routes(
     cli_no_engine_strict: bool,
     root_pkg: &PackageJson,
     global: &GlobalConfig,
-) -> EngineStrict {
+    routes: &lpm_registry::RouteTable,
+) -> ResolvedEngineStrict {
+    resolve_policy_from_layers(
+        cli_no_engine_strict,
+        root_pkg,
+        global,
+        || routes.project_engine_strict(),
+        || routes.user_engine_strict(),
+    )
+}
+
+fn resolve_policy_with_global_and_home(
+    cli_no_engine_strict: bool,
+    root_dir: Option<&Path>,
+    root_pkg: &PackageJson,
+    global: &GlobalConfig,
+    home: Option<&Path>,
+) -> ResolvedEngineStrict {
+    resolve_policy_from_layers(
+        cli_no_engine_strict,
+        root_pkg,
+        global,
+        || root_dir.and_then(|dir| NpmrcConfig::read_project_engine_strict(dir, home)),
+        || NpmrcConfig::read_user_engine_strict(home),
+    )
+}
+
+fn resolve_policy_from_layers(
+    cli_no_engine_strict: bool,
+    root_pkg: &PackageJson,
+    global: &GlobalConfig,
+    read_project_npmrc: impl FnOnce() -> Option<bool>,
+    read_user_npmrc: impl FnOnce() -> Option<bool>,
+) -> ResolvedEngineStrict {
     if cli_no_engine_strict {
-        return false;
+        return ResolvedEngineStrict::explicit(false, EngineStrictSource::CliFlag);
     }
     if let Some(lpm) = root_pkg.lpm.as_ref()
         && let Some(value) = lpm.engine_strict
     {
-        return value;
+        return ResolvedEngineStrict::explicit(value, EngineStrictSource::PackageJson);
     }
-    global
-        .get_bool("engine-strict")
-        .unwrap_or(DEFAULT_ENGINE_STRICT)
+    if let Some(value) = read_project_npmrc() {
+        return ResolvedEngineStrict::explicit(value, EngineStrictSource::ProjectNpmrc);
+    }
+    if let Some(value) = global.get_bool("engine-strict") {
+        return ResolvedEngineStrict::explicit(value, EngineStrictSource::GlobalConfig);
+    }
+    if let Some(value) = read_user_npmrc() {
+        return ResolvedEngineStrict::explicit(value, EngineStrictSource::UserNpmrc);
+    }
+    ResolvedEngineStrict::default_split()
+}
+
+/// Resolve root `engine-strict` against the workspace root manifest and directory
+/// (honoring project `.npmrc` when `root_dir` has a project marker).
+pub fn resolve_for_root_in_dir(
+    cli_no_engine_strict: bool,
+    root_dir: &Path,
+    root_pkg: &PackageJson,
+) -> EngineStrict {
+    resolve_policy(cli_no_engine_strict, Some(root_dir), root_pkg).root
+}
+
+pub(crate) fn resolve_for_root_in_dir_with_global(
+    cli_no_engine_strict: bool,
+    root_dir: &Path,
+    root_pkg: &PackageJson,
+    global: &GlobalConfig,
+) -> EngineStrict {
+    resolve_policy_with_global(cli_no_engine_strict, Some(root_dir), root_pkg, global).root
 }
 
 #[cfg(test)]
@@ -89,66 +193,247 @@ mod tests {
         PackageJson::default()
     }
 
-    fn isolate_home<F: FnOnce()>(f: F) {
+    fn isolate_home<F: FnOnce(&Path)>(f: F) {
         let dir = tempdir().unwrap();
-        let _env = crate::test_env::ScopedEnv::set([(
-            "HOME",
-            std::ffi::OsString::from(dir.path().to_str().unwrap()),
-        )]);
-        f();
+        let home = std::ffi::OsString::from(dir.path().as_os_str());
+        let lpm_home = std::ffi::OsString::from(dir.path().join(".lpm").as_os_str());
+        let _env = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.clone())),
+            ("USERPROFILE", Some(home)),
+            ("LPM_HOME", Some(lpm_home)),
+            ("NPM_CONFIG_USERCONFIG", None),
+            ("npm_config_userconfig", None),
+        ]);
+        f(dir.path());
+    }
+
+    fn write_project_marker(dir: &Path) {
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
     }
 
     #[test]
-    fn default_is_true() {
+    fn default_is_true_for_root_and_false_for_dependencies() {
         const { assert!(DEFAULT_ENGINE_STRICT) };
+        let pkg = pkg_without_lpm();
+        isolate_home(|_| {
+            let resolved = resolve_policy(false, None, &pkg);
+            assert!(resolved.root);
+            assert!(!resolved.dependencies);
+            assert_eq!(resolved.source, EngineStrictSource::Default);
+        });
     }
 
     #[test]
     fn cli_no_engine_strict_wins_over_project_true() {
         let pkg = pkg_with_lpm(Some(true));
-        isolate_home(|| {
-            assert!(!resolve_for_root(true, &pkg));
+        isolate_home(|_| {
+            let resolved = resolve_policy(true, None, &pkg);
+            assert!(!resolved.root);
+            assert!(!resolved.dependencies);
+            assert_eq!(resolved.source, EngineStrictSource::CliFlag);
         });
     }
 
     #[test]
-    fn project_true_wins_over_global() {
+    fn project_true_enables_both_root_and_dependency_enforcement() {
         let pkg = pkg_with_lpm(Some(true));
-        isolate_home(|| {
-            assert!(resolve_for_root(false, &pkg));
+        isolate_home(|_| {
+            let resolved = resolve_policy(false, None, &pkg);
+            assert!(resolved.root);
+            assert!(resolved.dependencies);
+            assert_eq!(resolved.source, EngineStrictSource::PackageJson);
         });
     }
 
     #[test]
-    fn project_false_wins_over_global_default_true() {
+    fn project_false_disables_both_root_and_dependency_enforcement() {
         let pkg = pkg_with_lpm(Some(false));
-        isolate_home(|| {
-            assert!(!resolve_for_root(false, &pkg));
+        isolate_home(|_| {
+            let resolved = resolve_policy(false, None, &pkg);
+            assert!(!resolved.root);
+            assert!(!resolved.dependencies);
+            assert_eq!(resolved.source, EngineStrictSource::PackageJson);
         });
     }
 
     #[test]
-    fn default_when_nothing_set() {
+    fn project_npmrc_enables_and_disables_both_layers() {
+        let project = tempdir().unwrap();
+        write_project_marker(project.path());
         let pkg = pkg_without_lpm();
-        isolate_home(|| {
-            assert_eq!(resolve_for_root(false, &pkg), DEFAULT_ENGINE_STRICT);
+        isolate_home(|_| {
+            std::fs::write(project.path().join(".npmrc"), "engine-strict=true\n").unwrap();
+            let on = resolve_policy(false, Some(project.path()), &pkg);
+            assert!(on.root);
+            assert!(on.dependencies);
+            assert_eq!(on.source, EngineStrictSource::ProjectNpmrc);
+
+            std::fs::write(project.path().join(".npmrc"), "engine-strict=false\n").unwrap();
+            let off = resolve_policy(false, Some(project.path()), &pkg);
+            assert!(!off.root);
+            assert!(!off.dependencies);
+            assert_eq!(off.source, EngineStrictSource::ProjectNpmrc);
         });
     }
 
     #[test]
-    fn lpm_block_without_engine_strict_falls_through() {
-        // Project has an `lpm` block but no `engineStrict` key →
-        // resolution falls through to global / default.
-        let pkg = pkg_with_lpm(None);
-        isolate_home(|| {
-            assert_eq!(resolve_for_root(false, &pkg), DEFAULT_ENGINE_STRICT);
+    fn package_json_engine_strict_beats_project_npmrc() {
+        let project = tempdir().unwrap();
+        write_project_marker(project.path());
+        isolate_home(|_| {
+            std::fs::write(project.path().join(".npmrc"), "engine-strict=false\n").unwrap();
+            let pkg_override = pkg_with_lpm(Some(true));
+            let overridden = resolve_policy(false, Some(project.path()), &pkg_override);
+            assert!(overridden.root);
+            assert!(overridden.dependencies);
+            assert_eq!(overridden.source, EngineStrictSource::PackageJson);
         });
     }
 
-    /// Smoke test: deserialization wires up correctly so the
-    /// loader sees `engineStrict` from a real `package.json` blob.
-    /// This guards against a `#[serde(rename = "engineStrict")]`
-    /// regression in lpm-workspace.
+    #[test]
+    fn global_config_beats_user_npmrc_and_project_npmrc_beats_global_config() {
+        let project = tempdir().unwrap();
+        write_project_marker(project.path());
+        let pkg = pkg_without_lpm();
+        isolate_home(|home| {
+            std::fs::write(home.join(".npmrc"), "engine-strict=true\n").unwrap();
+            let from_user_npmrc = resolve_policy(false, Some(project.path()), &pkg);
+            assert!(from_user_npmrc.root);
+            assert!(from_user_npmrc.dependencies);
+            assert_eq!(from_user_npmrc.source, EngineStrictSource::UserNpmrc);
+
+            std::fs::create_dir_all(home.join(".lpm")).unwrap();
+            std::fs::write(home.join(".lpm/config.toml"), "engine-strict = false\n").unwrap();
+            let from_global = resolve_policy(false, Some(project.path()), &pkg);
+            assert!(!from_global.root);
+            assert!(!from_global.dependencies);
+            assert_eq!(from_global.source, EngineStrictSource::GlobalConfig);
+
+            std::fs::write(project.path().join(".npmrc"), "engine-strict=true\n").unwrap();
+            let from_project_npmrc = resolve_policy(false, Some(project.path()), &pkg);
+            assert!(from_project_npmrc.root);
+            assert!(from_project_npmrc.dependencies);
+            assert_eq!(from_project_npmrc.source, EngineStrictSource::ProjectNpmrc);
+        });
+    }
+
+    #[test]
+    fn home_directory_npmrc_never_outranks_global_config() {
+        let pkg = pkg_without_lpm();
+        isolate_home(|home| {
+            write_project_marker(home);
+            std::fs::write(home.join(".npmrc"), "engine-strict=false\n").unwrap();
+            std::fs::create_dir_all(home.join(".lpm")).unwrap();
+            std::fs::write(home.join(".lpm/config.toml"), "engine-strict = true\n").unwrap();
+            let resolved = resolve_policy(false, Some(home), &pkg);
+            assert!(resolved.root);
+            assert!(resolved.dependencies);
+            assert_eq!(resolved.source, EngineStrictSource::GlobalConfig);
+        });
+    }
+
+    #[test]
+    fn manifestless_directory_npmrc_is_ignored() {
+        let stray = tempdir().unwrap();
+        let pkg = pkg_without_lpm();
+        isolate_home(|_| {
+            std::fs::write(stray.path().join(".npmrc"), "engine-strict=false\n").unwrap();
+            let resolved = resolve_policy(false, Some(stray.path()), &pkg);
+            assert_eq!(resolved, ResolvedEngineStrict::default_split());
+        });
+    }
+
+    #[test]
+    fn project_npmrc_interpolates_env_and_accepts_uppercase_booleans() {
+        let project = tempdir().unwrap();
+        let home_dir = tempdir().unwrap();
+        write_project_marker(project.path());
+        let pkg = pkg_without_lpm();
+        let home = std::ffi::OsString::from(home_dir.path().as_os_str());
+        let lpm_home = std::ffi::OsString::from(home_dir.path().join(".lpm").as_os_str());
+        let _env = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.clone())),
+            ("USERPROFILE", Some(home)),
+            ("LPM_HOME", Some(lpm_home)),
+            ("NPM_CONFIG_USERCONFIG", None),
+            ("npm_config_userconfig", None),
+            (
+                "LPM_TEST_ENGINE_STRICT",
+                Some(std::ffi::OsString::from("TRUE")),
+            ),
+        ]);
+        std::fs::write(
+            project.path().join(".npmrc"),
+            "engine-strict=${LPM_TEST_ENGINE_STRICT}\n",
+        )
+        .unwrap();
+        let resolved = resolve_policy(false, Some(project.path()), &pkg);
+        assert!(resolved.root);
+        assert!(resolved.dependencies);
+        assert_eq!(resolved.source, EngineStrictSource::ProjectNpmrc);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_or_world_writable_project_npmrc_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = tempdir().unwrap();
+        write_project_marker(project.path());
+        let npmrc_path = project.path().join(".npmrc");
+        let pkg = pkg_without_lpm();
+        isolate_home(|_| {
+            std::fs::write(&npmrc_path, "engine-strict=false\n").unwrap();
+            std::fs::set_permissions(&npmrc_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let resolved = resolve_policy(false, Some(project.path()), &pkg);
+            assert_eq!(resolved, ResolvedEngineStrict::default_split());
+        });
+    }
+
+    #[test]
+    fn global_npmrc_layer_matches_between_direct_and_route_table_resolvers() {
+        let project = tempdir().unwrap();
+        let home_dir = tempdir().unwrap();
+        let global_dir = tempdir().unwrap();
+        let global_npmrc = global_dir.path().join("etc-npmrc");
+        std::fs::write(&global_npmrc, "engine-strict=true\n").unwrap();
+        write_project_marker(project.path());
+        let pkg = pkg_without_lpm();
+        let home = std::ffi::OsString::from(home_dir.path().as_os_str());
+        let lpm_home = std::ffi::OsString::from(home_dir.path().join(".lpm").as_os_str());
+        let _env = crate::test_env::ScopedEnv::update([
+            ("HOME", Some(home.clone())),
+            ("USERPROFILE", Some(home)),
+            ("LPM_HOME", Some(lpm_home)),
+            ("NPM_CONFIG_USERCONFIG", None),
+            ("npm_config_userconfig", None),
+            (
+                "NPM_CONFIG_GLOBALCONFIG",
+                Some(std::ffi::OsString::from(global_npmrc.as_os_str())),
+            ),
+            ("npm_config_globalconfig", None),
+        ]);
+        let direct = resolve_policy(false, Some(project.path()), &pkg);
+        let routes = lpm_registry::RouteTable::from_env_and_filesystem(project.path()).unwrap();
+        let global = GlobalConfig::load();
+        let via_routes = resolve_policy_with_global_and_routes(false, &pkg, &global, &routes);
+        assert_eq!(direct, via_routes);
+        assert_eq!(direct, ResolvedEngineStrict::default_split());
+    }
+
+    #[test]
+    fn lpm_block_without_engine_strict_falls_through_to_default_split() {
+        let pkg = pkg_with_lpm(None);
+        isolate_home(|_| {
+            let resolved = resolve_policy(false, None, &pkg);
+            assert_eq!(resolved, ResolvedEngineStrict::default_split());
+        });
+    }
+
     #[test]
     fn deserializes_engine_strict_from_package_json_lpm_block() {
         let dir = tempdir().unwrap();
@@ -164,6 +449,5 @@ mod tests {
             Some(false),
             "engineStrict must deserialize via serde"
         );
-        let _path: &Path = dir.path();
     }
 }

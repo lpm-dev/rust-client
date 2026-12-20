@@ -280,12 +280,15 @@ pub(crate) struct InstallArgs {
 
     /// Use warning-only root and dependency engine checks for this invocation.
     ///
-    /// LPM enforces `engines.lpm` and `engines.node` from the workspace
-    /// root plus `engines.node` from selected dependencies. Required
-    /// mismatches abort by default. Pass this flag to install with warnings.
+    /// By default, LPM enforces `engines.lpm` and `engines.node` from the
+    /// workspace root while warning on dependency `engines.node` mismatches.
+    /// Setting `engine-strict = true` explicitly (in `package.json > lpm >
+    /// engineStrict`, `.npmrc`, or `~/.lpm/config.toml`) enforces dependency
+    /// `engines.node` strictly as well. Pass this flag to install with warnings.
     ///
     /// Precedence: this flag > `package.json > lpm > engineStrict`
-    /// > `~/.lpm/config.toml > engine-strict` > default (true).
+    /// > project `.npmrc` > `~/.lpm/config.toml > engine-strict` > user `.npmrc`
+    /// > default (root strict, dependencies warn-only).
     #[arg(long)]
     pub(crate) no_engine_strict: bool,
 

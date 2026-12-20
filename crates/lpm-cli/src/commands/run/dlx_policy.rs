@@ -214,6 +214,18 @@ pub(super) fn authorize(
         "@lpm.dev/__dlx_cache_context",
         &lpm_registry::UpstreamRoute::LpmWorker,
     );
+    let root_pkg = crate::workspace_discovery_cache::find_workspace_root_package(project_dir)
+        .ok()
+        .flatten()
+        .map(|(_, pkg)| pkg)
+        .or_else(|| {
+            lpm_workspace::find_project_root(project_dir)
+                .and_then(|root| lpm_workspace::read_package_json(&root.join("package.json")).ok())
+        })
+        .unwrap_or_default();
+    let engine_strict = crate::engine_strict_config::resolve_policy_with_global_and_routes(
+        false, &root_pkg, &global, &routes,
+    );
     let receipt = routes
         .workspace_resolution_key()
         .filter(|_| reusable && worker_principal.is_some())
@@ -239,6 +251,8 @@ pub(super) fn authorize(
                 "release_policy": release.minimum_release_age_policy.as_str(),
                 "exclusions": release.minimum_release_age_exclude,
                 "socket_firewall": socket_firewall.receipt_identity(),
+                "engine_strict_root": engine_strict.root,
+                "engine_strict_dependencies": engine_strict.dependencies,
             });
             if !environment_bytes.is_empty() {
                 inputs["environment_bytes"] = serde_json::json!(environment_bytes);

@@ -31,6 +31,7 @@ pub struct RootProjectLifecycle {
     package_version: Option<String>,
     dev_preinstall: Option<RootLifecycleScript>,
     after_install: Vec<RootLifecycleScript>,
+    no_engine_strict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -162,7 +163,13 @@ impl RootProjectLifecycle {
             package_version: pkg.version.clone(),
             dev_preinstall,
             after_install,
+            no_engine_strict: false,
         }
+    }
+
+    pub fn with_no_engine_strict(mut self, no_engine_strict: bool) -> Self {
+        self.no_engine_strict = no_engine_strict;
+        self
     }
 
     pub fn has_dev_preinstall(&self) -> bool {
@@ -194,6 +201,7 @@ impl RootProjectLifecycle {
                 let runtime_hint = crate::commands::run::prepare_root_lifecycle_runtime_sync(
                     project_dir,
                     json_output,
+                    self.no_engine_strict,
                 )?;
                 self.run_script(project_dir, script, json_output, &runtime_hint)
             }
@@ -209,8 +217,11 @@ impl RootProjectLifecycle {
         if self.after_install.is_empty() {
             return Ok(());
         }
-        let runtime_hint =
-            crate::commands::run::prepare_root_lifecycle_runtime_sync(project_dir, json_output)?;
+        let runtime_hint = crate::commands::run::prepare_root_lifecycle_runtime_sync(
+            project_dir,
+            json_output,
+            self.no_engine_strict,
+        )?;
         self.run_after_successful_install_with_runtime(project_dir, json_output, &runtime_hint)
     }
 

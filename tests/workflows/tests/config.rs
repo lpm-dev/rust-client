@@ -1796,6 +1796,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "socket.firewall",
             "fetch-lpm-security-insights",
             "engine-strict",
+            "engine-strict-dependencies",
             "runtime-auto-download",
             "pm-on-fail",
             "strict-peer-dependencies",
@@ -1823,6 +1824,8 @@ fn config_list_json_reports_every_known_effective_key() {
         ("install-time-source-analysis", serde_json::json!(false)),
         ("socket.firewall", serde_json::json!(false)),
         ("block-exotic-subdeps", serde_json::json!(true)),
+        ("engine-strict", serde_json::json!(true)),
+        ("engine-strict-dependencies", serde_json::json!(false)),
         ("prefer-offline", serde_json::json!(false)),
     ] {
         let entry = entries.iter().find(|entry| entry["key"] == key).unwrap();

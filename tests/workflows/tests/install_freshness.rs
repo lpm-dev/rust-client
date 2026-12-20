@@ -401,8 +401,9 @@ async fn bare_unchanged_install_probes_dependency_node_once() {
         &[],
     )
     .await;
-    let project =
-        TempProject::empty(r#"{"name":"consumer","dependencies":{"engine-dep":"1.0.0"}}"#);
+    let project = TempProject::empty(
+        r#"{"name":"consumer","lpm":{"engineStrict":true},"dependencies":{"engine-dep":"1.0.0"}}"#,
+    );
     write_node_shim(&project);
     install(&project, &mock.url()).assert().success();
     assert_eq!(probe_count(&project), 1);
@@ -439,7 +440,7 @@ async fn unchanged_install_probes_once_and_rejects_changed_shim_output() {
     .await;
     for root_engine in [false, true] {
         let mut manifest = serde_json::json!({
-            "name": "consumer", "version": "1.0.0", "dependencies": {"engine-dep": "1.0.0"}
+            "name": "consumer", "version": "1.0.0", "lpm": {"engineStrict": true}, "dependencies": {"engine-dep": "1.0.0"}
         });
         if root_engine {
             manifest["engines"] = serde_json::json!({"node": ">=20 <21"});
@@ -529,8 +530,9 @@ async fn unchanged_installs_reuse_the_recorded_version_of_an_unchanged_node_bina
         &[],
     )
     .await;
-    let project =
-        TempProject::empty(r#"{"name":"consumer","dependencies":{"engine-dep":"1.0.0"}}"#);
+    let project = TempProject::empty(
+        r#"{"name":"consumer","lpm":{"engineStrict":true},"dependencies":{"engine-dep":"1.0.0"}}"#,
+    );
     write_node_shim(&project);
     as_node_binary(&project, install(&project, &mock.url()))
         .assert()
@@ -583,8 +585,9 @@ async fn new_checkouts_reuse_the_version_recorded_for_an_unchanged_node_binary()
         &[],
     )
     .await;
-    let project =
-        TempProject::empty(r#"{"name":"consumer","dependencies":{"engine-dep":"1.0.0"}}"#);
+    let project = TempProject::empty(
+        r#"{"name":"consumer","lpm":{"engineStrict":true},"dependencies":{"engine-dep":"1.0.0"}}"#,
+    );
     let check_out_again = || {
         for state in [
             project.path().join("node_modules"),
@@ -972,8 +975,9 @@ async fn bare_unchanged_install_validates_current_npmrc() {
         &[],
     )
     .await;
-    let project =
-        TempProject::empty(r#"{"name":"consumer","dependencies":{"engine-dep":"1.0.0"}}"#);
+    let project = TempProject::empty(
+        r#"{"name":"consumer","lpm":{"engineStrict":true},"dependencies":{"engine-dep":"1.0.0"}}"#,
+    );
     write_node_shim(&project);
     install(&project, &mock.url()).assert().success();
     bare_install(&project).assert().success();
@@ -995,8 +999,9 @@ async fn bare_unchanged_install_rechecks_changed_registry_route() {
         &[],
     )
     .await;
-    let project =
-        TempProject::empty(r#"{"name":"consumer","dependencies":{"engine-dep":"1.0.0"}}"#);
+    let project = TempProject::empty(
+        r#"{"name":"consumer","lpm":{"engineStrict":true},"dependencies":{"engine-dep":"1.0.0"}}"#,
+    );
     write_node_shim(&project);
     install(&project, &mock.url()).assert().success();
     bare_install(&project).assert().success();
@@ -1128,8 +1133,9 @@ async fn lockfile_install_downloads_while_node_is_probed() {
         .with_priority(1)
         .mount(mock.server())
         .await;
-    let project =
-        TempProject::empty(r#"{"name":"consumer","dependencies":{"engine-dep":"1.0.0"}}"#);
+    let project = TempProject::empty(
+        r#"{"name":"consumer","lpm":{"engineStrict":true},"dependencies":{"engine-dep":"1.0.0"}}"#,
+    );
     write_node_shim(&project);
     install(&project, &mock.url()).assert().success();
 
@@ -1256,8 +1262,9 @@ async fn strict_engine_mismatch_fails_without_waiting_for_downloads() {
         "name": "engine-dep", "version": "1.0.0", "engines": {"node": ">=20 <21"}
     });
     mock.with_manifest_package(manifest.clone(), &[]).await;
-    let project =
-        TempProject::empty(r#"{"name":"consumer","dependencies":{"engine-dep":"1.0.0"}}"#);
+    let project = TempProject::empty(
+        r#"{"name":"consumer","lpm":{"engineStrict":true},"dependencies":{"engine-dep":"1.0.0"}}"#,
+    );
     write_node_shim(&project);
     install(&project, &mock.url()).assert().success();
 
@@ -1327,7 +1334,7 @@ async fn strict_engine_mismatch_on_the_legacy_store_fails_before_linking() {
     )
     .await;
     let project = TempProject::empty(
-        r#"{"name":"consumer","dependencies":{"engine-dep":"1.0.0","plain-dep":"1.0.0"}}"#,
+        r#"{"name":"consumer","lpm":{"engineStrict":true},"dependencies":{"engine-dep":"1.0.0","plain-dep":"1.0.0"}}"#,
     );
     write_node_shim(&project);
     install(&project, &mock.url())

@@ -1339,8 +1339,8 @@ pub enum LpmError {
         code(lpm::engine_mismatch),
         help(
             "Either install a matching version, relax the constraint in package.json > engines, \
-             or pass --no-engine-strict / set engine-strict = false in ~/.lpm/config.toml to skip \
-             the check."
+             or pass --no-engine-strict / set engine-strict = false in .npmrc or ~/.lpm/config.toml \
+             to skip the check."
         )
     )]
     EngineMismatch(Box<EngineMismatchErrorContext>),
@@ -1351,7 +1351,7 @@ pub enum LpmError {
         help(
             "Either select a matching runtime, relax the constraint in package.json > engines, \
              set package.json > lpm > engineStrict = false, or set engine-strict = false in \
-             ~/.lpm/config.toml to skip the check."
+             .npmrc or ~/.lpm/config.toml to skip the check."
         )
     )]
     RunEngineMismatch(Box<EngineMismatchErrorContext>),

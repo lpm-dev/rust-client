@@ -15,6 +15,32 @@ struct PreloadedLayer {
 }
 
 impl NpmrcConfig {
+    /// Read `engine-strict=true|false` from a single `.npmrc` regular file,
+    /// returning `None` when the file is missing, non-regular, group/world-writable,
+    /// unreadable, or does not set a boolean `engine-strict` value.
+    fn read_engine_strict_file(path: &Path) -> Option<bool> {
+        let (content, file_metadata) =
+            read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES).ok()?;
+        if !lpm_common::npmrc_can_influence_config_discovery(&file_metadata) {
+            return None;
+        }
+        super::parse::parse_engine_strict_value(&content, &|name| std::env::var(name).ok())
+    }
+
+    /// Read `engine-strict=true|false` from the project `.npmrc` layer for `cwd`,
+    /// obeying the same project-root and non-home boundaries as [`project_npmrc_dir`].
+    pub fn read_project_engine_strict(cwd: &Path, home: Option<&Path>) -> Option<bool> {
+        let selected = project_npmrc_dir(cwd, home)?;
+        Self::read_engine_strict_file(&selected.join(".npmrc"))
+    }
+
+    /// Read `engine-strict=true|false` from the user `.npmrc` layer
+    /// (`NPM_CONFIG_USERCONFIG` / `<home>/.npmrc`).
+    pub fn read_user_engine_strict(home: Option<&Path>) -> Option<bool> {
+        let user_path = lpm_common::npm_user_config_path(home)?;
+        Self::read_engine_strict_file(&user_path)
+    }
+
     /// Compute the four `.npmrc` paths in **lowest-to-highest precedence
     /// order**, plus any warnings raised during discovery (e.g., a project
     /// `.npmrc` that turned out to be a directory). The user layer is opened
@@ -132,8 +158,9 @@ impl NpmrcConfig {
         project_layer_index: Option<usize>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        Self::load_from_paths_with_project_index_and_preloaded(
+        Self::load_from_paths_with_layer_indices_and_preloaded(
             paths,
+            None,
             project_layer_index,
             None,
             env_lookup,
@@ -146,8 +173,9 @@ impl NpmrcConfig {
         mut discovery: LayerDiscovery,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        let mut config = Self::load_from_paths_with_project_index_and_preloaded(
+        let mut config = Self::load_from_paths_with_layer_indices_and_preloaded(
             &discovery.paths,
+            discovery.user_layer_index,
             discovery.project_layer_index,
             discovery.preloaded_user.take(),
             env_lookup,
@@ -157,8 +185,9 @@ impl NpmrcConfig {
         config
     }
 
-    fn load_from_paths_with_project_index_and_preloaded(
+    fn load_from_paths_with_layer_indices_and_preloaded(
         paths: &[PathBuf],
+        user_layer_index: Option<usize>,
         project_layer_index: Option<usize>,
         mut preloaded: Option<PreloadedLayer>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
@@ -212,7 +241,7 @@ impl NpmrcConfig {
                         Some(warning) => CredentialPolicy::Refuse { warning },
                         None => CredentialPolicy::Accept,
                     };
-                    let layer = NpmrcConfig::parse_layer_with_credential_policy(
+                    let mut layer = NpmrcConfig::parse_layer_with_credential_policy(
                         &content,
                         &label,
                         source_dir,
@@ -220,6 +249,13 @@ impl NpmrcConfig {
                         credential_policy,
                         env_lookup,
                     );
+                    if let Some(tagged) = layer.engine_strict.clone() {
+                        if is_project {
+                            layer.project_engine_strict = Some(tagged);
+                        } else if Some(idx) == user_layer_index {
+                            layer.user_engine_strict = Some(tagged);
+                        }
+                    }
                     acc.merge_over(layer);
                 }
                 Err(BoundedReadError::NotFound { .. }) => {
@@ -267,10 +303,14 @@ pub fn project_npmrc_dir(cwd: &Path, home: Option<&Path>) -> Option<std::path::P
     if home.is_some_and(|home| lpm_workspace::is_same_directory(&project, home)) {
         return None;
     }
-    Some(match lpm_workspace::find_workspace_root(&project) {
+    let selected = match lpm_workspace::find_workspace_root(&project) {
         Ok(Some(workspace)) => workspace,
         Ok(None) | Err(_) => project,
-    })
+    };
+    if home.is_some_and(|home| lpm_workspace::is_same_directory(&selected, home)) {
+        return None;
+    }
+    Some(selected)
 }
 
 fn npm_project_npmrc(cwd: &Path, home: Option<&Path>) -> ProjectNpmrcOutcome {
