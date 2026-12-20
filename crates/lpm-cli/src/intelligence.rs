@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -121,6 +121,7 @@ struct SourceFileStamp {
 }
 
 impl SourceFileStamp {
+    #[cfg(not(windows))]
     fn from_cap_metadata(meta: &cap_std::fs::Metadata) -> Option<Self> {
         let modified = meta.modified().ok()?.into_std();
         let (mtime_secs, mtime_nanos) = system_time_parts(modified)?;
@@ -134,17 +135,7 @@ impl SourceFileStamp {
                 meta.ino(),
             )
         };
-        #[cfg(windows)]
-        let (ctime_secs, ctime_nanos, dev, ino) = {
-            use cap_std::fs::MetadataExt as _;
-            let (c_secs, c_nanos) = meta
-                .created()
-                .ok()
-                .and_then(|t| system_time_parts(t.into_std()))
-                .unwrap_or((0, 0));
-            (c_secs, c_nanos, u64::from(meta.file_attributes()), 0)
-        };
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(unix))]
         let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0);
         Some(Self {
             size: meta.len(),
@@ -155,6 +146,42 @@ impl SourceFileStamp {
             dev,
             ino,
         })
+    }
+
+    #[cfg(windows)]
+    fn from_windows_stamp(stamp: lpm_common::WindowsFileStamp) -> Option<Self> {
+        let mtime_secs = i64::try_from(stamp.mtime_ns / 1_000_000_000).ok()?;
+        let mtime_nanos = (stamp.mtime_ns % 1_000_000_000) as u32;
+        let ctime_secs = i64::try_from(stamp.ctime_ns / 1_000_000_000).ok()?;
+        let ctime_nanos = (stamp.ctime_ns % 1_000_000_000) as u32;
+        let ino = (stamp.identity.file_id as u64) ^ ((stamp.identity.file_id >> 64) as u64);
+        Some(Self {
+            size: stamp.len,
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            dev: stamp.identity.volume,
+            ino,
+        })
+    }
+
+    fn from_dir_entry(
+        directory: &Dir,
+        file_name: &OsStr,
+        meta: &cap_std::fs::Metadata,
+    ) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let _ = meta;
+            lpm_common::windows_regular_file_stamp_from_cap_dir(directory, file_name)
+                .and_then(Self::from_windows_stamp)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (directory, file_name);
+            Self::from_cap_metadata(meta)
+        }
     }
 
     fn is_racily_clean_safe(&self, now_nanos: i128) -> bool {
@@ -262,6 +289,7 @@ impl SourceImportCache {
     }
 }
 
+#[cfg(not(windows))]
 fn system_time_parts(time: SystemTime) -> Option<(i64, u32)> {
     match time.duration_since(UNIX_EPOCH) {
         Ok(dur) => Some((i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos())),
@@ -1026,12 +1054,13 @@ fn queue_source_file(
     }
 
     if let Some(cache) = state.cache.as_deref()
-        && let Some(stamp) = SourceFileStamp::from_cap_metadata(metadata)
-        && stamp.is_racily_clean_safe(state.now_nanos)
         && let Some(rel_key) = relative_path.to_str()
         && let Some(entry) = cache.entries.get(rel_key)
-        && entry.stamp == stamp
+        && entry.stamp.size == expected_bytes
         && (entry.includes_declarations || !state.options.include_declarations)
+        && let Some(stamp) = SourceFileStamp::from_dir_entry(directory, &file_name, metadata)
+        && stamp.is_racily_clean_safe(state.now_nanos)
+        && entry.stamp == stamp
     {
         let opened_bytes = entry.opened_bytes;
         let content_bytes = entry.content_bytes;
@@ -1407,7 +1436,6 @@ fn parse_pending_file(
             ),
         ));
     }
-    let stamp = SourceFileStamp::from_cap_metadata(&metadata);
     let opened_bytes = metadata.len();
     if opened_bytes > limits.max_file_bytes {
         return Err(scan_limit_error(
@@ -1416,8 +1444,14 @@ fn parse_pending_file(
             &display_path,
         ));
     }
+    let std_file = opened.into_std();
+    #[cfg(windows)]
+    let stamp = lpm_common::windows_regular_file_stamp_from_open_file(&std_file)
+        .and_then(SourceFileStamp::from_windows_stamp);
+    #[cfg(not(windows))]
+    let stamp = SourceFileStamp::from_cap_metadata(&metadata);
     let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
-        opened.into_std(),
+        std_file,
         &display_path,
         limits.max_file_bytes,
         opened_bytes,
@@ -4168,5 +4202,105 @@ mod tests {
         );
         let expected_key = Path::new("src").join("a.ts");
         assert!(after.entries.contains_key(expected_key.to_str().unwrap()));
+    }
+
+    #[test]
+    fn source_import_cache_invalidates_on_same_size_rewrite_and_fast_recreate_with_restored_mtime()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let target = project.join("src/a.ts");
+        let original = "import a from 'pkg-aaaa';\n";
+        let rewritten = "import b from 'pkg-bbbb';\n";
+        let recreated = "import c from 'pkg-cccc';\n";
+        assert_eq!(original.len(), rewritten.len());
+        assert_eq!(original.len(), recreated.len());
+
+        std::fs::write(&target, original).unwrap();
+        let original_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let cache_path = dir.path().join("cache.bin");
+        let future_now = now_unix_nanos() + 10_000_000_000;
+
+        let (imports1, _, parsed1) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(parsed1, 1);
+        assert_eq!(
+            imports1
+                .iter()
+                .map(|i| i.specifier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pkg-aaaa"]
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&target)
+                .unwrap();
+            file.write_all(rewritten.as_bytes()).unwrap();
+            file.set_modified(original_mtime).unwrap();
+        }
+
+        let (imports2, _, parsed2) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now + 10_000_000_000,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            parsed2, 1,
+            "same-size in-place rewrite with restored mtime must miss cache"
+        );
+        assert_eq!(
+            imports2
+                .iter()
+                .map(|i| i.specifier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pkg-bbbb"]
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_file(&target).unwrap();
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&target).unwrap();
+            file.write_all(recreated.as_bytes()).unwrap();
+            file.set_modified(original_mtime).unwrap();
+        }
+
+        let (imports3, _, parsed3) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path)),
+            future_now + 20_000_000_000,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            parsed3, 1,
+            "fast delete+recreate with restored mtime must miss cache even under NTFS creation-time tunneling"
+        );
+        assert_eq!(
+            imports3
+                .iter()
+                .map(|i| i.specifier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pkg-cccc"]
+        );
     }
 }

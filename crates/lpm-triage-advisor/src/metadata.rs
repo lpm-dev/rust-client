@@ -64,6 +64,7 @@ struct BinaryStamp {
 }
 
 impl BinaryStamp {
+    #[cfg(not(windows))]
     fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         let modified = meta.modified().ok()?;
         let (mtime_secs, mtime_nanos) = system_time_parts(modified)?;
@@ -77,17 +78,7 @@ impl BinaryStamp {
                 meta.ino(),
             )
         };
-        #[cfg(windows)]
-        let (ctime_secs, ctime_nanos, dev, ino) = {
-            use std::os::windows::fs::MetadataExt;
-            let (c_secs, c_nanos) = meta
-                .created()
-                .ok()
-                .and_then(system_time_parts)
-                .unwrap_or((0, 0));
-            (c_secs, c_nanos, u64::from(meta.file_attributes()), 0)
-        };
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(unix))]
         let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0);
         Some(Self {
             size: meta.len(),
@@ -98,6 +89,38 @@ impl BinaryStamp {
             dev,
             ino,
         })
+    }
+
+    #[cfg(windows)]
+    fn from_windows_stamp(stamp: lpm_common::WindowsFileStamp) -> Option<Self> {
+        let mtime_secs = i64::try_from(stamp.mtime_ns / 1_000_000_000).ok()?;
+        let mtime_nanos = (stamp.mtime_ns % 1_000_000_000) as u32;
+        let ctime_secs = i64::try_from(stamp.ctime_ns / 1_000_000_000).ok()?;
+        let ctime_nanos = (stamp.ctime_ns % 1_000_000_000) as u32;
+        let ino = (stamp.identity.file_id as u64) ^ ((stamp.identity.file_id >> 64) as u64);
+        Some(Self {
+            size: stamp.len,
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            dev: stamp.identity.volume,
+            ino,
+        })
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            lpm_common::windows_regular_file_stamp_from_path(path)
+                .and_then(Self::from_windows_stamp)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| Self::from_metadata(&meta))
+        }
     }
 
     fn is_racily_clean_safe(&self, now_nanos: i128) -> bool {
@@ -136,6 +159,7 @@ impl Default for ProviderVersionCache {
     }
 }
 
+#[cfg(not(windows))]
 fn system_time_parts(time: SystemTime) -> Option<(i64, u32)> {
     match time.duration_since(UNIX_EPOCH) {
         Ok(dur) => Some((i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos())),
@@ -266,9 +290,7 @@ async fn provider_version_for_binary(
         binary.to_string_lossy(),
         canonical.to_string_lossy()
     );
-    let stamp = std::fs::metadata(&canonical)
-        .ok()
-        .and_then(|meta| BinaryStamp::from_metadata(&meta));
+    let stamp = BinaryStamp::from_path(&canonical);
     let now_secs = i64::try_from(now_nanos / 1_000_000_000).unwrap_or(0);
 
     if let (Some(cache_path), Some(stamp)) = (cache_path, stamp.as_ref())

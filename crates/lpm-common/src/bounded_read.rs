@@ -541,6 +541,26 @@ pub fn windows_regular_file_stamp_from_path(path: &Path) -> Option<WindowsFileSt
     windows_regular_file_stamp_from_open_file(&file)
 }
 
+#[cfg(windows)]
+pub fn windows_regular_file_stamp_from_cap_dir(
+    directory: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+) -> Option<WindowsFileStamp> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+    use cap_std::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .follow(FollowSymlinks::No);
+    let file = directory.open_with(name, &options).ok()?.into_std();
+    windows_regular_file_stamp_from_open_file(&file)
+}
+
 /// How many names the open file has, as hard links, on Unix and on Windows,
 /// where the standard library doesn't say.
 pub fn link_count(file: &std::fs::File) -> io::Result<u64> {
