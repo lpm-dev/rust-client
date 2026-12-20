@@ -243,9 +243,11 @@ MACOS_CODESIGN_TOOL="/usr/bin/codesign"
 MACOS_DITTO_TOOL="/usr/bin/ditto"
 MACOS_OPENSSL_TOOL="/usr/bin/openssl"
 MACOS_PLISTBUDDY_TOOL="/usr/libexec/PlistBuddy"
+MACOS_SW_VERS_TOOL="/usr/bin/sw_vers"
 MACOS_UNZIP_TOOL="/usr/bin/unzip"
+MIN_MACOS_MAJOR=15
 
-if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}" ]; then
+if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}${LPM_INSTALL_TEST_MACOS_VERSION:-}" ]; then
   if [ "$OS" != "Darwin" ] || \
      [ -z "${LPM_INSTALL_TEST_API_URL:-}" ] || \
      [ -z "${LPM_INSTALL_TEST_DOWNLOAD_BASE:-}" ]; then
@@ -254,6 +256,28 @@ if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}" ]; then
   fi
   MACOS_CODESIGN_TOOL="${LPM_INSTALL_TEST_CODESIGN:-$MACOS_CODESIGN_TOOL}"
   MACOS_OPENSSL_TOOL="${LPM_INSTALL_TEST_OPENSSL:-$MACOS_OPENSSL_TOOL}"
+fi
+
+if [ "$OS" = "Darwin" ]; then
+  if [ -n "${LPM_INSTALL_TEST_MACOS_VERSION:-}" ]; then
+    MACOS_PRODUCT_VERSION="$LPM_INSTALL_TEST_MACOS_VERSION"
+  elif [ -x "$MACOS_SW_VERS_TOOL" ]; then
+    MACOS_PRODUCT_VERSION="$("$MACOS_SW_VERS_TOOL" -productVersion 2>/dev/null || true)"
+  else
+    MACOS_PRODUCT_VERSION=""
+  fi
+  MACOS_MAJOR="${MACOS_PRODUCT_VERSION%%.*}"
+  case "$MACOS_MAJOR" in
+    ''|*[!0-9]*)
+      echo "ERROR: could not determine macOS version (got '${MACOS_PRODUCT_VERSION:-unknown}')." >&2
+      echo "LPM CLI requires macOS $MIN_MACOS_MAJOR (Sequoia) or newer." >&2
+      exit 1
+      ;;
+  esac
+  if [ "$MACOS_MAJOR" -lt "$MIN_MACOS_MAJOR" ]; then
+    echo "ERROR: LPM CLI requires macOS $MIN_MACOS_MAJOR (Sequoia) or newer (detected macOS $MACOS_PRODUCT_VERSION)." >&2
+    exit 1
+  fi
 fi
 
 REQUESTED_VERSION="${LPM_INSTALL_VERSION:-}"

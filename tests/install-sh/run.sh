@@ -306,6 +306,7 @@ run_install_sh() {
     LPM_INSTALL_TEST_DOWNLOAD_BASE="http://127.0.0.1:$SERVER_PORT" \
     LPM_INSTALL_TEST_CODESIGN="$test_codesign" \
     LPM_INSTALL_TEST_OPENSSL="$test_openssl" \
+    LPM_INSTALL_TEST_MACOS_VERSION="${LPM_INSTALL_TEST_MACOS_VERSION:-}" \
     LPM_INSTALL_TEST_INTERRUPT_AFTER="${LPM_INSTALL_TEST_INTERRUPT_AFTER:-}" \
     LPM_MV_FAILURE_COUNT_FILE="${LPM_MV_FAILURE_COUNT_FILE:-}" \
     LPM_TEST_TOOL_STATE="${LPM_TEST_TOOL_STATE:-}" \
@@ -540,7 +541,7 @@ do
     echo "$out" | grep -q "must point at 127.0.0.1" || fail "$override accepted $spoofed_url: $out"
   done
 done
-for override in LPM_INSTALL_TEST_CODESIGN LPM_INSTALL_TEST_OPENSSL; do
+for override in LPM_INSTALL_TEST_CODESIGN LPM_INSTALL_TEST_OPENSSL LPM_INSTALL_TEST_MACOS_VERSION; do
   actual_exit=0
   out="$(env "$override=/tmp/fake-tool" sh "$INSTALL_SH" 2>&1)" || actual_exit=$?
   [ "$actual_exit" -ne 0 ] || fail "$override should require loopback endpoints"
@@ -548,6 +549,21 @@ for override in LPM_INSTALL_TEST_CODESIGN LPM_INSTALL_TEST_OPENSSL; do
     || fail "$override failure did not explain the loopback requirement: $out"
 done
 pass "test-override env vars are loopback-gated"
+
+# ── Case 4b: macOS minimum version gate ────────────────────────
+if [ "$(uname -s)" = "Darwin" ]; then
+  make_happy_fixture
+  trap 'stop_server' EXIT
+  start_server "$FIXTURE_DIR"
+  LPM_INSTALL_TEST_MACOS_VERSION="14.7.1" run_install_sh
+  stop_server
+  trap - EXIT
+  [ "$RUN_RC" -ne 0 ] || fail "install.sh must refuse macOS 14.7.1"
+  echo "$RUN_OUT" | grep -q "requires macOS 15 (Sequoia) or newer (detected macOS 14.7.1)" \
+    || fail "macOS version refusal did not explain macOS 15 requirement: $RUN_OUT"
+  [ ! -e "$RUN_INSTALL_DIR/lpm" ] || fail "macOS version refusal left an executable behind"
+  pass "macOS <15 is refused cleanly before downloading"
+fi
 
 # ── Case 5: happy path ─────────────────────────────────────────
 make_happy_fixture

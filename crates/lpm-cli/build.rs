@@ -27,6 +27,15 @@ fn compress_embedded_asset(relative_src: &str, output_name: &str) {
         .unwrap_or_else(|error| panic!("failed to write compressed asset {output_name}: {error}"));
 }
 
+fn macos_deployment_target_major() -> Option<u32> {
+    std::env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     compress_embedded_asset(
@@ -55,11 +64,29 @@ fn main() {
         }
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
         // Drop unused system dylib load commands (such as libiconv.2.dylib);
         // `native_auth::ensure_local_authentication_framework_linked` holds a
         // direct `LAErrorDomain` symbol reference so LocalAuthentication stays
         // linked across all Apple ld64 / ld_prime versions.
         println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+        if std::env::var("PROFILE").as_deref() == Ok("release")
+            && macos_deployment_target_major().is_some_and(|major| major >= 15)
+        {
+            // Defer Apple frameworks that trigger ~380 dyld initializers (including
+            // CoreFoundation/Network) until a command actually calls into Keychain,
+            // TLS trust, FSEvents, or Touch ID. Gated on release builds because
+            // debug lpm-rs `__TEXT,__text` exceeds ARM64's ±128 MiB BL range for
+            // ld_prime's rewritten GOT-load delay helpers (`_LAErrorDomain`).
+            for framework in [
+                "CoreFoundation",
+                "Security",
+                "CoreServices",
+                "LocalAuthentication",
+            ] {
+                println!("cargo:rustc-link-arg-bins=-Wl,-delay_framework,{framework}");
+            }
+        }
     }
     // Rust's arm64 macOS deployment target (11.0) leaves ld64 writing classic
     // rebase opcodes, which dyld applies to ~72k pointers at every launch.
