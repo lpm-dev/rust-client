@@ -92,8 +92,8 @@ pub use bounded_read::{
 };
 #[cfg(windows)]
 pub use bounded_read::{
-    WindowsFileStamp, windows_regular_file_stamp_from_open_file,
-    windows_regular_file_stamp_from_path,
+    WindowsFileStamp, windows_regular_file_stamp_from_cap_dir,
+    windows_regular_file_stamp_from_open_file, windows_regular_file_stamp_from_path,
 };
 pub use command_name::{PortableCommandNameError, validate_portable_command_name};
 pub use error::{

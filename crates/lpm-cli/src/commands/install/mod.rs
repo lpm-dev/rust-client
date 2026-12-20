@@ -2117,6 +2117,7 @@ async fn run_with_options_under_store_lock(
         manifest_deps,
         mut root_optional_dependency_names,
         production_dependency_names,
+        strict_deps_imports,
     } = prepare_install_setup_context(InstallSetupInput {
         project_dir,
         policy_project_dir,
@@ -3586,6 +3587,38 @@ async fn run_with_options_under_store_lock(
         None
     };
 
+    struct BackgroundSourceScanGuard {
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<tokio::task::JoinHandle<Vec<crate::intelligence::SourceImport>>>,
+    }
+    impl Drop for BackgroundSourceScanGuard {
+        fn drop(&mut self) {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let mut background_source_scan = {
+        let strict_deps_mode = pkg
+            .lpm
+            .as_ref()
+            .and_then(|l| l.strict_deps.as_deref())
+            .unwrap_or("warn");
+        if strict_deps_mode != "loose" && !json_output && strict_deps_imports.is_none() {
+            let scan_dir = project_dir.to_path_buf();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_worker = Arc::clone(&cancel);
+            let handle = tokio::task::spawn_blocking(move || {
+                crate::intelligence::scan_source_imports_cancellable(&scan_dir, &cancel_worker)
+            });
+            Some(BackgroundSourceScanGuard {
+                cancel,
+                handle: Some(handle),
+            })
+        } else {
+            None
+        }
+    };
+
     let fetch_phase = Box::pin(run_online_fetch_phase(OnlineFetchPhaseInput {
         start,
         arc_client: arc_client.clone(),
@@ -3908,7 +3941,18 @@ async fn run_with_options_under_store_lock(
                     .map(|link| link.link_name.clone()),
             )
             .collect();
-        let scanned_imports = crate::intelligence::scan_source_imports(project_dir);
+        let scanned_imports = if let Some(existing) = strict_deps_imports {
+            existing
+        } else if let Some(handle) = background_source_scan
+            .as_mut()
+            .and_then(|guard| guard.handle.take())
+        {
+            handle
+                .await
+                .unwrap_or_else(|_| crate::intelligence::scan_source_imports(project_dir))
+        } else {
+            crate::intelligence::scan_source_imports(project_dir)
+        };
 
         // Phantom dependency detection
         let phantom_result = crate::intelligence::detect_phantom_deps_from_imports(

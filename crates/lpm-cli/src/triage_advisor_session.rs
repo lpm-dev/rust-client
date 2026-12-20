@@ -61,6 +61,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
 use lpm_security::triage::StaticTier;
@@ -96,13 +97,13 @@ pub type AdvisorApprovalKey = (String, String, Option<String>, String);
 /// shows up at amber-count ≥ 2.
 const CLASSIFY_CONCURRENCY: usize = 8;
 
-/// Per-install advisor lifecycle. Constructed once at install start
-/// via [`AdvisorSession::preflight`]; consumed by per-package
-/// [`AdvisorSession::classify_amber`] calls.
+/// Per-install advisor lifecycle. Production installs drive this lazily via
+/// [`AdvisorSession::classify_for_provider`], checking `L4Cache` first and only
+/// probing availability / invoking the provider on uncached amber candidates.
 pub struct AdvisorSession {
-    /// `Some` only if `triage-advisor` was set AND preflight passed.
+    /// `Some` while the advisor is configured and has not degraded.
     /// `None` when the user opted into `none`, the slug was invalid,
-    /// or detect/test-invoke failed (post warn-once).
+    /// there were no amber candidates, or availability/probe failed.
     adapter: Option<Box<dyn Advisor>>,
     /// Provider slug as configured — used in the warn-once line so
     /// the user knows which advisor was attempted.
@@ -137,6 +138,11 @@ pub struct AdvisorSession {
     /// probe with a real version will simply miss the prior entries
     /// rather than collide.
     model_version: String,
+}
+
+pub enum ResolvedAdvisor {
+    Active(String, Provider),
+    Inactive(Option<String>),
 }
 
 impl AdvisorSession {
@@ -234,6 +240,374 @@ impl AdvisorSession {
         }
     }
 
+    /// Resolve the configured advisor slug without probing any provider.
+    ///
+    /// Returns [`ResolvedAdvisor::Active`] when a known provider is configured,
+    /// or [`ResolvedAdvisor::Inactive`] when `none`/empty or unknown (emitting
+    /// the warn-once notice for unknown slugs).
+    pub fn resolve_provider(
+        cli_override: Option<&str>,
+        package_json_triage_advisor: Option<&str>,
+        global_config_triage_advisor: Option<&str>,
+        json_output: bool,
+    ) -> ResolvedAdvisor {
+        let resolved = cli_override
+            .or(package_json_triage_advisor)
+            .or(global_config_triage_advisor);
+        let slug = match resolved {
+            None | Some("") | Some("none") => return ResolvedAdvisor::Inactive(None),
+            Some(s) => s,
+        };
+        let Some(provider) = Provider::from_slug(slug) else {
+            warn_once(
+                json_output,
+                &format!(
+                    "triage-advisor = \"{slug}\" is not a known provider; \
+                     install continues without advisor (portable L1-3)."
+                ),
+            );
+            return ResolvedAdvisor::Inactive(Some(slug.to_string()));
+        };
+        ResolvedAdvisor::Active(slug.to_string(), provider)
+    }
+
+    pub fn inactive(slug: Option<String>) -> Self {
+        Self::none(slug)
+    }
+
+    /// Classify amber packages lazily for an already-resolved provider.
+    ///
+    /// Skips `detect()`, `test_invoke()`, `provider_version()`, and `L4Cache`
+    /// when `candidates` is empty, and skips `detect()`/`test_invoke()`/LLM
+    /// calls when every candidate hits `L4Cache`. For uncached misses, probes
+    /// availability via `detect()` and classifies directly without spending an
+    /// extra LLM round-trip on `test_invoke()`.
+    pub async fn classify_for_provider(
+        slug: String,
+        provider: Provider,
+        json_output: bool,
+        candidates: &[AmberPackageRequest],
+    ) -> Self {
+        if candidates.is_empty() {
+            return Self::none(Some(slug));
+        }
+
+        let adapter: Box<dyn Advisor> = match provider {
+            Provider::ClaudeCli => Box::new(ClaudeCliAdapter),
+            Provider::Codex => Box::new(CodexAdapter),
+            Provider::Ollama => Box::new(OllamaAdapter::default()),
+        };
+        let cache = open_cache_or_warn(json_output);
+        let model_version = provider_version(provider).await.unwrap_or_default();
+        let template_hash = prompt_template_hash();
+
+        Self::classify_lazy_with_parts(
+            slug,
+            adapter,
+            cache,
+            template_hash,
+            model_version,
+            json_output,
+            candidates,
+        )
+        .await
+    }
+
+    async fn classify_lazy_with_parts(
+        slug: String,
+        adapter: Box<dyn Advisor>,
+        cache: Option<Arc<L4Cache>>,
+        prompt_template_hash: String,
+        model_version: String,
+        json_output: bool,
+        candidates: &[AmberPackageRequest],
+    ) -> Self {
+        let mut session = Self {
+            adapter: Some(adapter),
+            configured_slug: Some(slug),
+            approvals: HashSet::new(),
+            warned_about_unavailable: false,
+            cache,
+            prompt_template_hash,
+            model_version,
+        };
+        session
+            .classify_candidates_inner(candidates, json_output, true)
+            .await;
+        session
+    }
+
+    async fn classify_candidates_inner(
+        &mut self,
+        candidates: &[AmberPackageRequest],
+        json_output: bool,
+        lazy_probe: bool,
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(adapter_ref) = self.adapter.as_deref() else {
+            return;
+        };
+
+        let slug = self.configured_slug.clone().unwrap_or_default();
+        let cache_model_version = format!(
+            "{}:{}{}",
+            self.model_version.len(),
+            self.model_version,
+            adapter_ref.cache_identity()
+        );
+
+        let mut misses: Vec<(usize, String)> = Vec::new();
+        for (index, c) in candidates.iter().enumerate() {
+            let cache_key =
+                build_package_cache_key(c, &self.prompt_template_hash, &slug, &cache_model_version);
+            if let Some(cache) = self.cache.as_deref()
+                && let Some(verdict) = cache.lookup(&cache_key)
+            {
+                if verdict == AdvisorVerdict::Approve && !c.amber_phases.is_empty() {
+                    self.approvals.insert((
+                        c.name.clone(),
+                        c.version.clone(),
+                        c.integrity.clone(),
+                        c.script_hash.clone(),
+                    ));
+                }
+            } else {
+                misses.push((index, cache_key));
+            }
+        }
+
+        if misses.is_empty() {
+            return;
+        }
+
+        if lazy_probe && !adapter_ref.detect().await {
+            warn_once(
+                json_output,
+                &format!(
+                    "triage-advisor = \"{slug}\" not available on this machine; \
+                     install continues without advisor (portable L1-3)."
+                ),
+            );
+            self.adapter = None;
+            self.warned_about_unavailable = true;
+            return;
+        }
+
+        // In lazy mode, degrade session-wide if the provider fails before any
+        // classification succeeds (acting as the probe) and cancel in-flight
+        // siblings immediately. Once a call succeeds (or when preflight already
+        // ran), isolate per-package failures so one timeout or malformed reply
+        // does not abort remaining packages.
+        let any_succeeded = Arc::new(AtomicBool::new(!lazy_probe));
+        let degraded = Arc::new(AtomicBool::new(false));
+        let degrade_notify = Arc::new(tokio::sync::Notify::new());
+        let warned_env = Arc::new(AtomicBool::new(false));
+        let warned_integration = Arc::new(AtomicBool::new(false));
+        let inserted_any = Arc::new(AtomicBool::new(false));
+        let cache = self.cache.clone();
+        let template_hash = self.prompt_template_hash.clone();
+
+        let results: Vec<(
+            String,
+            String,
+            Option<String>,
+            String,
+            PackageAdvisorOutcome,
+            bool,
+        )> = futures::stream::iter(misses.into_iter().map(|(index, cache_key)| {
+            let c = &candidates[index];
+            let cache = cache.clone();
+            let slug = slug.clone();
+            let template_hash = template_hash.clone();
+            let cache_model_version = cache_model_version.clone();
+            let any_succeeded = Arc::clone(&any_succeeded);
+            let degraded = Arc::clone(&degraded);
+            let degrade_notify = Arc::clone(&degrade_notify);
+            let warned_env = Arc::clone(&warned_env);
+            let warned_integration = Arc::clone(&warned_integration);
+            let inserted_any = Arc::clone(&inserted_any);
+            async move {
+                if degraded.load(Ordering::Acquire) {
+                    return (
+                        c.name.clone(),
+                        c.version.clone(),
+                        c.integrity.clone(),
+                        c.script_hash.clone(),
+                        PackageAdvisorOutcome::Abstain,
+                        !c.amber_phases.is_empty(),
+                    );
+                }
+
+                let referenced: Vec<lpm_triage_advisor::ReferencedScript<'_>> = c
+                    .referenced_scripts
+                    .iter()
+                    .map(|(filename, content)| lpm_triage_advisor::ReferencedScript {
+                        filename: filename.as_str(),
+                        content: content.as_str(),
+                    })
+                    .collect();
+                let mut package_verdict = PackageAdvisorOutcome::Approve;
+                for (phase, body) in &c.amber_phases {
+                    if degraded.load(Ordering::Acquire) {
+                        package_verdict =
+                            package_verdict.degrade_to(PackageAdvisorOutcome::Abstain);
+                        return (
+                            c.name.clone(),
+                            c.version.clone(),
+                            c.integrity.clone(),
+                            c.script_hash.clone(),
+                            package_verdict,
+                            !c.amber_phases.is_empty(),
+                        );
+                    }
+                    let amber = AmberScript {
+                        package_name: &c.name,
+                        package_version: &c.version,
+                        phase: phase.as_str(),
+                        script_body: body.as_str(),
+                        repository: c.repository.as_deref(),
+                        referenced_scripts: &referenced,
+                    };
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = degrade_notify.notified(), if lazy_probe => {
+                            package_verdict =
+                                package_verdict.degrade_to(PackageAdvisorOutcome::Abstain);
+                            return (
+                                c.name.clone(),
+                                c.version.clone(),
+                                c.integrity.clone(),
+                                c.script_hash.clone(),
+                                package_verdict,
+                                !c.amber_phases.is_empty(),
+                            );
+                        }
+                        res = adapter_ref.classify_amber(&amber) => res,
+                    };
+                    match outcome {
+                        Ok(AdvisorVerdict::Approve) => {
+                            any_succeeded.store(true, Ordering::Release);
+                        }
+                        Ok(AdvisorVerdict::Manual) => {
+                            any_succeeded.store(true, Ordering::Release);
+                            package_verdict = PackageAdvisorOutcome::Manual;
+                            break;
+                        }
+                        Ok(AdvisorVerdict::Abstain) => {
+                            any_succeeded.store(true, Ordering::Release);
+                            package_verdict =
+                                package_verdict.degrade_to(PackageAdvisorOutcome::Abstain);
+                        }
+                        Err(AdvisorFailure::EnvironmentNotReady(msg)) => {
+                            if lazy_probe && !any_succeeded.load(Ordering::Acquire) {
+                                degraded.store(true, Ordering::Release);
+                                degrade_notify.notify_waiters();
+                                if !warned_env.swap(true, Ordering::AcqRel) {
+                                    warn_once(
+                                        json_output,
+                                        &format!(
+                                            "triage-advisor = \"{slug}\" is configured but not ready ({msg}); \
+                                             install continues without advisor (portable L1-3)."
+                                        ),
+                                    );
+                                }
+                            }
+                            package_verdict =
+                                package_verdict.degrade_to(PackageAdvisorOutcome::Abstain);
+                            return (
+                                c.name.clone(),
+                                c.version.clone(),
+                                c.integrity.clone(),
+                                c.script_hash.clone(),
+                                package_verdict,
+                                !c.amber_phases.is_empty(),
+                            );
+                        }
+                        Err(AdvisorFailure::IntegrationFailure(msg)) => {
+                            if lazy_probe && !any_succeeded.load(Ordering::Acquire) {
+                                degraded.store(true, Ordering::Release);
+                                degrade_notify.notify_waiters();
+                                if !warned_integration.swap(true, Ordering::AcqRel) {
+                                    warn_once(
+                                        json_output,
+                                        &format!(
+                                            "triage-advisor = \"{slug}\" returned an unparseable verdict ({msg}); \
+                                             install continues without advisor."
+                                        ),
+                                    );
+                                }
+                            }
+                            package_verdict =
+                                package_verdict.degrade_to(PackageAdvisorOutcome::Abstain);
+                            return (
+                                c.name.clone(),
+                                c.version.clone(),
+                                c.integrity.clone(),
+                                c.script_hash.clone(),
+                                package_verdict,
+                                !c.amber_phases.is_empty(),
+                            );
+                        }
+                    }
+                }
+
+                if let Some(cache) = cache.as_deref() {
+                    let stored = match package_verdict {
+                        PackageAdvisorOutcome::Approve => AdvisorVerdict::Approve,
+                        PackageAdvisorOutcome::Manual => AdvisorVerdict::Manual,
+                        PackageAdvisorOutcome::Abstain => AdvisorVerdict::Abstain,
+                    };
+                    cache.insert(
+                        cache_key,
+                        stored,
+                        &slug,
+                        &cache_model_version,
+                        &template_hash,
+                    );
+                    inserted_any.store(true, Ordering::Release);
+                }
+
+                (
+                    c.name.clone(),
+                    c.version.clone(),
+                    c.integrity.clone(),
+                    c.script_hash.clone(),
+                    package_verdict,
+                    !c.amber_phases.is_empty(),
+                )
+            }
+        }))
+        .buffer_unordered(CLASSIFY_CONCURRENCY)
+        .collect()
+        .await;
+
+        for (name, version, integrity, script_hash, outcome, has_phases) in results {
+            if outcome == PackageAdvisorOutcome::Approve && has_phases {
+                self.approvals
+                    .insert((name, version, integrity, script_hash));
+            }
+        }
+
+        if degraded.load(Ordering::Acquire) {
+            self.adapter = None;
+            self.warned_about_unavailable = true;
+        }
+
+        if inserted_any.load(Ordering::Acquire)
+            && let Some(cache) = self.cache.as_deref()
+            && let Err(e) = cache.persist()
+        {
+            tracing::warn!(
+                target: "lpm_cli::triage_advisor_session::cache",
+                path = %cache.path().display(),
+                error = %e,
+                "could not persist l4 verdict cache; next install will start cold"
+            );
+        }
+    }
+
     fn none(slug: Option<String>) -> Self {
         Self {
             adapter: None,
@@ -287,198 +661,8 @@ impl AdvisorSession {
     /// duplicate invocations waste tokens / wall-clock without
     /// changing the outcome.
     pub async fn classify_amber(&mut self, candidates: &[AmberPackageRequest]) {
-        let Some(adapter) = self.adapter.as_deref() else {
-            return;
-        };
-
-        // parallelization : fan out one task
-        // per candidate package across the advisor concurrently. The
-        // `Advisor` trait is `Send + Sync` and `classify_amber`
-        // takes `&self`, so concurrent calls are safe; only the
-        // per-package outcome accumulator mutates locals.
-        //
-        // Within a package, phases still iterate serially because
-        // the `Manual` short-circuit (worst-of with early exit) is a
-        // real win when phase 1 already disqualifies the package —
-        // no point spending an LLM round-trip on phase 2 just to
-        // discard the result. Phases per package are usually 1, so
-        // the within-package serialization is a non-issue.
-        //
-        // Bounded concurrency: cap at [`CLASSIFY_CONCURRENCY`] so
-        // local providers (Ollama) don't get queue-saturated and
-        // cloud providers stay below typical rate limits. The
-        // case (1 amber package) is unchanged; the win is on
-        // installs with several amber-tier deps. Pre-parallelization
-        // the cost was N × round-trip; post-parallelization it's
-        // ceil(N / CONCURRENCY) × round-trip.
-        //
-        // L4 cache: lookup before the LLM call, insert
-        // after. Cached hits skip the round-trip entirely; misses
-        // pay the round-trip once and amortize on every later
-        // install. The cache is `Arc`-shared across the `buffer_
-        // unordered` tasks; lookup + insert hold the inner mutex
-        // for a tiny critical section (no LLM call while holding).
-        //
-        // Outcomes flow back through the stream and the approval
-        // insertions happen serially after collection — that keeps
-        // `self.approvals` mutation single-threaded without locks.
-        let provider_slug = self.configured_slug.clone().unwrap_or_default();
-        let template_hash = self.prompt_template_hash.clone();
-        let model_version = format!(
-            "{}:{}{}",
-            self.model_version.len(),
-            self.model_version,
-            adapter.cache_identity()
-        );
-        let cache = self.cache.clone();
-
-        let results: Vec<(
-            String,
-            String,
-            Option<String>,
-            String,
-            PackageAdvisorOutcome,
-            bool,
-        )> = futures::stream::iter((0..candidates.len()).map(|index| {
-            let c = &candidates[index];
-            let cache = cache.clone();
-            let provider_slug = provider_slug.clone();
-            let template_hash = template_hash.clone();
-            let model_version = model_version.clone();
-            async move {
-                let cache_key =
-                    build_package_cache_key(c, &template_hash, &provider_slug, &model_version);
-
-                // Fast path: cache hit. Map a single cached
-                // verdict to the package-level outcome and skip
-                // the LLM round-trip.
-                if let Some(cache) = cache.as_deref()
-                    && let Some(verdict) = cache.lookup(&cache_key)
-                {
-                    let outcome = match verdict {
-                        AdvisorVerdict::Approve => PackageAdvisorOutcome::Approve,
-                        AdvisorVerdict::Manual => PackageAdvisorOutcome::Manual,
-                        AdvisorVerdict::Abstain => PackageAdvisorOutcome::Abstain,
-                    };
-                    return (
-                        c.name.clone(),
-                        c.version.clone(),
-                        c.integrity.clone(),
-                        c.script_hash.clone(),
-                        outcome,
-                        !c.amber_phases.is_empty(),
-                    );
-                }
-
-                // Borrow the referenced-file content as a slice of
-                // `ReferencedScript` so the prompt's "Referenced files"
-                // section can render the embedded view.
-                let referenced: Vec<lpm_triage_advisor::ReferencedScript<'_>> = c
-                    .referenced_scripts
-                    .iter()
-                    .map(|(filename, content)| lpm_triage_advisor::ReferencedScript {
-                        filename: filename.as_str(),
-                        content: content.as_str(),
-                    })
-                    .collect();
-                let mut package_verdict = PackageAdvisorOutcome::Approve;
-                for (phase, body) in &c.amber_phases {
-                    let amber = AmberScript {
-                        package_name: &c.name,
-                        package_version: &c.version,
-                        phase: phase.as_str(),
-                        script_body: body.as_str(),
-                        repository: c.repository.as_deref(),
-                        referenced_scripts: &referenced,
-                    };
-                    match adapter.classify_amber(&amber).await {
-                        Ok(AdvisorVerdict::Approve) => {}
-                        Ok(AdvisorVerdict::Manual) => {
-                            package_verdict = PackageAdvisorOutcome::Manual;
-                            break;
-                        }
-                        Ok(AdvisorVerdict::Abstain) => {
-                            package_verdict =
-                                package_verdict.degrade_to(PackageAdvisorOutcome::Abstain);
-                        }
-                        Err(_) => {
-                            // Silent per the locked contract;
-                            // degrade to "no approval" for this
-                            // package and keep scanning the
-                            // remaining packages. Per-package
-                            // failures are NOT cached — a
-                            // future re-install may succeed.
-                            package_verdict =
-                                package_verdict.degrade_to(PackageAdvisorOutcome::Abstain);
-                            return (
-                                c.name.clone(),
-                                c.version.clone(),
-                                c.integrity.clone(),
-                                c.script_hash.clone(),
-                                package_verdict,
-                                !c.amber_phases.is_empty(),
-                            );
-                        }
-                    }
-                }
-
-                // Persist this package's final verdict to the
-                // cache (insert is cheap; persist happens once
-                // at the end of the session). Map back to the
-                // raw verdict for storage.
-                if let Some(cache) = cache.as_deref() {
-                    let stored = match package_verdict {
-                        PackageAdvisorOutcome::Approve => AdvisorVerdict::Approve,
-                        PackageAdvisorOutcome::Manual => AdvisorVerdict::Manual,
-                        PackageAdvisorOutcome::Abstain => AdvisorVerdict::Abstain,
-                    };
-                    cache.insert(
-                        cache_key,
-                        stored,
-                        &provider_slug,
-                        &model_version,
-                        &template_hash,
-                    );
-                }
-
-                (
-                    c.name.clone(),
-                    c.version.clone(),
-                    c.integrity.clone(),
-                    c.script_hash.clone(),
-                    package_verdict,
-                    !c.amber_phases.is_empty(),
-                )
-            }
-        }))
-        .buffer_unordered(CLASSIFY_CONCURRENCY)
-        .collect()
-        .await;
-
-        // Serial application of approvals — single-thread mutation,
-        // no locks. Order doesn't matter because the approval set is
-        // a `HashSet` keyed by
-        // `(name, version, integrity, script_hash)`.
-        for (name, version, integrity, script_hash, outcome, has_phases) in results {
-            if outcome == PackageAdvisorOutcome::Approve && has_phases {
-                self.approvals
-                    .insert((name, version, integrity, script_hash));
-            }
-        }
-
-        // — write the cache back to disk once per session.
-        // Failure to persist is non-fatal: in-memory cache is still
-        // populated, but next install starts cold.
-        if let Some(cache) = self.cache.as_deref()
-            && let Err(e) = cache.persist()
-        {
-            tracing::warn!(
-                target: "lpm_cli::triage_advisor_session::cache",
-                path = %cache.path().display(),
-                error = %e,
-                "could not persist l4 verdict cache; next install will start cold"
-            );
-        }
+        self.classify_candidates_inner(candidates, true, false)
+            .await;
     }
 
     /// Borrow the immutable approval set. The trust-evaluation path
@@ -1379,11 +1563,11 @@ mod tests {
             ("first-model", other_server.uri(), false),
         ] {
             let mut session = AdvisorSession {
-                adapter: Some(Box::new(OllamaAdapter {
-                    model: model.into(),
-                    url: format!("{endpoint}/api/generate"),
-                    timeout: std::time::Duration::from_secs(5),
-                })),
+                adapter: Some(Box::new(OllamaAdapter::with_endpoint(
+                    model,
+                    format!("{endpoint}/api/generate"),
+                    std::time::Duration::from_secs(5),
+                ))),
                 configured_slug: Some("ollama".into()),
                 approvals: HashSet::new(),
                 warned_about_unavailable: false,
@@ -1409,5 +1593,236 @@ mod tests {
             );
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn classify_lazy_with_zero_amber_candidates_skips_provider_probes() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let adapter = FakeAdvisor {
+            provider: Provider::ClaudeCli,
+            detect_result: true,
+            test_invoke_result: Ok(AdvisorVerdict::Approve),
+            classify_results: Mutex::new(vec![]),
+            call_log: Arc::clone(&log),
+        };
+        let session = AdvisorSession::classify_lazy_with_parts(
+            "claude-cli".into(),
+            Box::new(adapter),
+            None,
+            "sha256-template".into(),
+            "claude 1.0".into(),
+            true,
+            &[],
+        )
+        .await;
+        assert!(session.approvals().is_empty());
+        assert!(
+            log.lock().await.is_empty(),
+            "zero candidates must never invoke detect, test_invoke, or classify"
+        );
+
+        let ResolvedAdvisor::Active(slug, provider) =
+            AdvisorSession::resolve_provider(Some("claude-cli"), None, None, true)
+        else {
+            panic!("expected valid claude-cli provider");
+        };
+        let empty = AdvisorSession::classify_for_provider(slug, provider, true, &[]).await;
+        assert!(!empty.is_active());
+        assert_eq!(empty.provider_slug(), Some("claude-cli"));
+        assert!(empty.approvals().is_empty());
+    }
+
+    #[tokio::test]
+    async fn classify_lazy_warm_cache_hit_skips_detect_and_test_invoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = {
+            let _env = crate::test_env::ScopedEnv::set([("LPM_L4_CACHE", "1".into())]);
+            Arc::new(L4Cache::open_at(dir.path().join("l4.json"), DEFAULT_TTL_FOR_TEST).unwrap())
+        };
+        let req = AmberPackageRequest {
+            script_hash: "sha256-captured-scripts".into(),
+            name: "sharp".into(),
+            version: "0.34.4".into(),
+            integrity: Some("sha512-abc".into()),
+            repository: None,
+            referenced_scripts: Vec::new(),
+            amber_phases: vec![("install".into(), "node install.js".into())],
+        };
+
+        let cold_log = Arc::new(Mutex::new(Vec::new()));
+        let cold_adapter = FakeAdvisor {
+            provider: Provider::ClaudeCli,
+            detect_result: true,
+            test_invoke_result: Ok(AdvisorVerdict::Approve),
+            classify_results: Mutex::new(vec![Ok(AdvisorVerdict::Approve)]),
+            call_log: Arc::clone(&cold_log),
+        };
+        let cold = AdvisorSession::classify_lazy_with_parts(
+            "claude-cli".into(),
+            Box::new(cold_adapter),
+            Some(Arc::clone(&cache)),
+            "sha256-template".into(),
+            "claude 1.0".into(),
+            true,
+            std::slice::from_ref(&req),
+        )
+        .await;
+        assert_eq!(cold.approvals().len(), 1);
+        let cold_calls = cold_log.lock().await.clone();
+        assert_eq!(
+            cold_calls,
+            vec!["detect".to_string(), "classify:sharp".to_string()],
+            "cold miss should call detect + classify directly without test_invoke"
+        );
+
+        let warm_log = Arc::new(Mutex::new(Vec::new()));
+        let warm_adapter = FakeAdvisor {
+            provider: Provider::ClaudeCli,
+            detect_result: false,
+            test_invoke_result: Err(AdvisorFailure::EnvironmentNotReady("unreachable".into())),
+            classify_results: Mutex::new(vec![]),
+            call_log: Arc::clone(&warm_log),
+        };
+        let warm = AdvisorSession::classify_lazy_with_parts(
+            "claude-cli".into(),
+            Box::new(warm_adapter),
+            Some(cache),
+            "sha256-template".into(),
+            "claude 1.0".into(),
+            true,
+            &[req],
+        )
+        .await;
+        assert_eq!(warm.approvals().len(), 1);
+        assert!(
+            warm_log.lock().await.is_empty(),
+            "warm cache hit must skip detect, test_invoke, and classify_amber"
+        );
+    }
+
+    #[tokio::test]
+    async fn classify_lazy_degrades_on_environment_not_ready() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let adapter = FakeAdvisor {
+            provider: Provider::ClaudeCli,
+            detect_result: true,
+            test_invoke_result: Ok(AdvisorVerdict::Approve),
+            classify_results: Mutex::new(vec![Err(AdvisorFailure::EnvironmentNotReady(
+                "daemon down".into(),
+            ))]),
+            call_log: Arc::clone(&log),
+        };
+        let req = AmberPackageRequest {
+            script_hash: "sha256-a".into(),
+            name: "addon".into(),
+            version: "1.0.0".into(),
+            integrity: None,
+            repository: None,
+            referenced_scripts: Vec::new(),
+            amber_phases: vec![("postinstall".into(), "node build.js".into())],
+        };
+        let session = AdvisorSession::classify_lazy_with_parts(
+            "claude-cli".into(),
+            Box::new(adapter),
+            None,
+            "sha256-template".into(),
+            "claude 1.0".into(),
+            true,
+            &[req],
+        )
+        .await;
+        assert!(!session.is_active());
+        assert!(session.approvals().is_empty());
+        assert!(session.warned_about_unavailable);
+    }
+
+    #[tokio::test]
+    async fn classify_lazy_degrades_on_initial_integration_failure_and_stops_queued_calls() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let results: Vec<Result<AdvisorVerdict, AdvisorFailure>> = (0..12)
+            .map(|_| Err(AdvisorFailure::IntegrationFailure("timed out".into())))
+            .collect();
+        let adapter = FakeAdvisor {
+            provider: Provider::ClaudeCli,
+            detect_result: true,
+            test_invoke_result: Ok(AdvisorVerdict::Approve),
+            classify_results: Mutex::new(results),
+            call_log: Arc::clone(&log),
+        };
+        let candidates: Vec<AmberPackageRequest> = (0..12)
+            .map(|i| AmberPackageRequest {
+                script_hash: format!("sha256-{i}"),
+                name: format!("pkg-{i}"),
+                version: "1.0.0".into(),
+                integrity: None,
+                repository: None,
+                referenced_scripts: Vec::new(),
+                amber_phases: vec![("postinstall".into(), "node build.js".into())],
+            })
+            .collect();
+        let session = AdvisorSession::classify_lazy_with_parts(
+            "claude-cli".into(),
+            Box::new(adapter),
+            None,
+            "sha256-template".into(),
+            "claude 1.0".into(),
+            true,
+            &candidates,
+        )
+        .await;
+        assert!(!session.is_active());
+        assert!(session.approvals().is_empty());
+        assert!(session.warned_about_unavailable);
+        let classify_calls = log
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| entry.starts_with("classify:"))
+            .count();
+        assert!(
+            classify_calls < candidates.len(),
+            "initial integration failure must stop queued waves (got {classify_calls} calls)"
+        );
+    }
+
+    #[tokio::test]
+    async fn classify_lazy_isolates_failure_after_first_successful_classification() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let adapter = FakeAdvisor {
+            provider: Provider::ClaudeCli,
+            detect_result: true,
+            test_invoke_result: Ok(AdvisorVerdict::Approve),
+            // FakeAdvisor pops from the front (`remove(0)`): pkg-0 succeeds first,
+            // then pkg-1 fails, while pkg-2 must still be classified and approved.
+            classify_results: Mutex::new(vec![
+                Ok(AdvisorVerdict::Approve),
+                Err(AdvisorFailure::EnvironmentNotReady("transient".into())),
+                Ok(AdvisorVerdict::Approve),
+            ]),
+            call_log: Arc::clone(&log),
+        };
+        let candidates: Vec<AmberPackageRequest> = (0..3)
+            .map(|i| AmberPackageRequest {
+                script_hash: format!("sha256-{i}"),
+                name: format!("pkg-{i}"),
+                version: "1.0.0".into(),
+                integrity: None,
+                repository: None,
+                referenced_scripts: Vec::new(),
+                amber_phases: vec![("postinstall".into(), "node build.js".into())],
+            })
+            .collect();
+        let session = AdvisorSession::classify_lazy_with_parts(
+            "claude-cli".into(),
+            Box::new(adapter),
+            None,
+            "sha256-template".into(),
+            "claude 1.0".into(),
+            true,
+            &candidates,
+        )
+        .await;
+        assert!(session.is_active());
+        assert_eq!(session.approvals().len(), 2);
     }
 }

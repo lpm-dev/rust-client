@@ -407,20 +407,29 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
     let advisor_session = if effective_policy == crate::script_policy_config::ScriptPolicy::Triage {
         let triage_advisor_pkg_json = script_policy_cfg.triage_advisor.as_deref();
         let triage_advisor_global = global_config.get_str("triage-advisor");
-        let mut session = crate::triage_advisor_session::AdvisorSession::preflight(
+        let session = match crate::triage_advisor_session::AdvisorSession::resolve_provider(
             advisor_override,
             triage_advisor_pkg_json,
             triage_advisor_global,
             json_output,
-        )
-        .await;
-        if session.is_active() {
-            let amber_requests = collect_amber_requests_from_materializations(
-                &capture_packages,
-                Some(&registry_packages),
-            )?;
-            session.classify_amber(&amber_requests).await;
-        }
+        ) {
+            crate::triage_advisor_session::ResolvedAdvisor::Active(slug, provider) => {
+                let amber_requests = collect_amber_requests_from_materializations(
+                    &capture_packages,
+                    Some(&registry_packages),
+                )?;
+                crate::triage_advisor_session::AdvisorSession::classify_for_provider(
+                    slug,
+                    provider,
+                    json_output,
+                    &amber_requests,
+                )
+                .await
+            }
+            crate::triage_advisor_session::ResolvedAdvisor::Inactive(slug) => {
+                crate::triage_advisor_session::AdvisorSession::inactive(slug)
+            }
+        };
         Some(session)
     } else {
         None
