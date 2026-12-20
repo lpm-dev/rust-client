@@ -3,39 +3,54 @@
 //! deletes the items keyring 3 wrote, and that keyring 3 reads the items this
 //! crate writes. CI runs them on Linux, macOS and Windows.
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USER: &str = "compatibility";
 
+// Serialize tests against the real credential store so concurrent D-Bus
+// Secret Service sessions do not overlap on Linux CI.
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
 /// A service name no real credential uses, whose items are deleted when the
 /// test ends however it ends.
-struct TestService(String);
+struct TestService {
+    name: String,
+    _lock: MutexGuard<'static, ()>,
+}
 
 impl TestService {
     fn new(case: &str) -> Self {
+        let lock = STORE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        Self(format!(
-            "lpm-keyring-test-{case}-{}-{nanos}",
-            std::process::id()
-        ))
+        Self {
+            name: format!("lpm-keyring-test-{case}-{}-{nanos}", std::process::id()),
+            _lock: lock,
+        }
     }
 
     fn keyring3(&self) -> keyring3::Entry {
-        keyring3::Entry::new(&self.0, USER).unwrap()
+        keyring3::Entry::new(&self.name, USER).unwrap()
     }
 
     fn lpm(&self) -> lpm_keyring::Entry {
-        lpm_keyring::entry(&self.0, USER).unwrap()
+        lpm_keyring::entry(&self.name, USER).unwrap()
     }
 }
 
 impl Drop for TestService {
     fn drop(&mut self) {
-        let _ = self.keyring3().delete_credential();
-        let _ = self.lpm().delete_credential();
+        if let Ok(entry) = keyring3::Entry::new(&self.name, USER) {
+            let _ = entry.delete_credential();
+        }
+        if let Ok(entry) = lpm_keyring::entry(&self.name, USER) {
+            let _ = entry.delete_credential();
+        }
     }
 }
 

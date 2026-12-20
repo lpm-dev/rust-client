@@ -2418,6 +2418,15 @@ pub(crate) fn collect_output_files(
             let entry = matched.map_err(|error| {
                 LpmError::Task(format!("failed to expand output glob {pattern:?}: {error}"))
             })?;
+            let relative = entry.strip_prefix(&glob_root).map_err(|_| {
+                LpmError::Task(format!(
+                    "task output is outside project path: {}",
+                    entry.display()
+                ))
+            })?;
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
             let metadata = std::fs::symlink_metadata(&entry).map_err(|error| {
                 LpmError::Task(format!(
                     "failed to inspect task output {}: {error}",
@@ -2433,12 +2442,6 @@ pub(crate) fn collect_output_files(
             if !metadata.is_file() {
                 continue;
             }
-            let relative = entry.strip_prefix(&glob_root).map_err(|_| {
-                LpmError::Task(format!(
-                    "task output is outside project path: {}",
-                    entry.display()
-                ))
-            })?;
             if is_never_an_output(relative)
                 || short_named.reaches_withheld(project_dir, relative)
                 || git_directories.contain(project_dir, relative)
@@ -2534,7 +2537,7 @@ fn append_bytes<W: Write>(
 /// direct children and nested files in a single tree walk (the `glob` crate's
 /// `dir/**` yields only directories).
 fn expand_glob_pattern(pattern: &str) -> std::borrow::Cow<'_, str> {
-    if pattern.ends_with("/**") {
+    if pattern.ends_with("/**") || (cfg!(windows) && pattern.ends_with("\\**")) {
         std::borrow::Cow::Owned(format!("{pattern}/*"))
     } else {
         std::borrow::Cow::Borrowed(pattern)

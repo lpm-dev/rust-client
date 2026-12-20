@@ -108,7 +108,15 @@ fn binary_on_path(name: &str) -> bool {
 fn resolve_binary_inner(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     let extensions = path_extensions();
-    for dir in std::env::split_paths(&path_var) {
+    resolve_binary_in_paths(name, &path_var, &extensions)
+}
+
+fn resolve_binary_in_paths(
+    name: &str,
+    path_var: &std::ffi::OsStr,
+    extensions: &[String],
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
         // Bare name first — covers Unix and the rare Windows tool
         // that ships without a PATHEXT-listed extension.
         let bare = dir.join(name);
@@ -117,7 +125,7 @@ fn resolve_binary_inner(name: &str) -> Option<PathBuf> {
         }
         // Windows: try each PATHEXT extension. On Unix `extensions`
         // is empty so this loop is a no-op (zero-cost).
-        for ext in &extensions {
+        for ext in extensions {
             let candidate = dir.join(format!("{name}{ext}"));
             if is_executable_file(&candidate) {
                 return Some(candidate);
@@ -133,8 +141,13 @@ fn resolve_binary_inner(name: &str) -> Option<PathBuf> {
 /// set if unset.
 #[cfg(windows)]
 fn path_extensions() -> Vec<String> {
-    let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-    raw.split(';')
+    parse_path_extensions(std::env::var("PATHEXT").ok().as_deref())
+}
+
+#[cfg(windows)]
+fn parse_path_extensions(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect()
@@ -161,7 +174,7 @@ fn is_executable_file(path: &Path) -> bool {
     {
         // Windows: a file existing at a PATHEXT-resolved location is
         // considered executable. The PATHEXT walk in
-        // `resolve_binary_inner` already filters to the platform's
+        // `resolve_binary_in_paths` already filters to the platform's
         // canonical executable extensions.
         true
     }
@@ -216,10 +229,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn finds_executable_under_synthetic_path() {
-        // Build a temp dir, drop an executable file in it, prepend
-        // it to PATH, confirm detection finds it. Exercises the full
-        // PATH walk + is-executable check on the platform the test
-        // is running on (Unix here; Windows tests below).
         let dir = tempfile::tempdir().unwrap();
         let bin_path = dir.path().join("synthetic-tool-xyz");
         std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
@@ -228,67 +237,42 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&bin_path, perms).unwrap();
 
-        let prior = std::env::var_os("PATH");
-        let mut paths = vec![dir.path().to_path_buf()];
-        if let Some(p) = prior.as_ref() {
-            paths.extend(std::env::split_paths(p));
-        }
-        let joined = std::env::join_paths(paths).unwrap();
-        // SAFETY: tests in this binary are single-threaded with
-        // respect to PATH mutation; the env-var probe path doesn't
-        // race with any other test.
-        unsafe { std::env::set_var("PATH", &joined) };
-
-        assert!(binary_on_path("synthetic-tool-xyz"));
-        let resolved = resolve_binary_inner("synthetic-tool-xyz").unwrap();
+        let joined = std::env::join_paths([dir.path()]).unwrap();
+        let resolved = resolve_binary_in_paths("synthetic-tool-xyz", &joined, &[]).unwrap();
         assert_eq!(resolved, bin_path);
-
-        // Restore PATH.
-        unsafe {
-            match prior {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-        }
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_walks_pathext_extensions() {
-        // Drop a `synthetic.exe` in a temp dir, prepend to PATH, ask
-        // detection to find the bare name. Exercises the Windows
-        // PATHEXT walker — without it, `binary_on_path("synthetic")`
-        // would miss the `.exe`-suffixed file.
         let dir = tempfile::tempdir().unwrap();
         let bin_path = dir.path().join("synthetic.exe");
         std::fs::write(&bin_path, b"MZ").unwrap();
 
-        let prior_path = std::env::var_os("PATH");
-        let prior_pathext = std::env::var_os("PATHEXT");
-        let mut paths = vec![dir.path().to_path_buf()];
-        if let Some(p) = prior_path.as_ref() {
-            paths.extend(std::env::split_paths(p));
-        }
-        let joined = std::env::join_paths(paths).unwrap();
-        unsafe {
-            std::env::set_var("PATH", &joined);
-            std::env::set_var("PATHEXT", ".COM;.EXE;.BAT;.CMD");
-        }
-
-        assert!(binary_on_path("synthetic"));
-        let resolved = resolve_binary_inner("synthetic").unwrap();
-        assert_eq!(resolved, bin_path);
-
-        unsafe {
-            match prior_path {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-            match prior_pathext {
-                Some(p) => std::env::set_var("PATHEXT", p),
-                None => std::env::remove_var("PATHEXT"),
-            }
-        }
+        let joined = std::env::join_paths([dir.path()]).unwrap();
+        let default_extensions = parse_path_extensions(None);
+        assert!(
+            default_extensions
+                .iter()
+                .any(|ext| ext.eq_ignore_ascii_case(".exe")),
+            "default PATHEXT must include .exe; got {default_extensions:?}"
+        );
+        assert_eq!(
+            parse_path_extensions(Some(".CMD;;.BAT;")),
+            vec![".CMD".to_string(), ".BAT".to_string()]
+        );
+        let extensions = parse_path_extensions(Some(".COM;.EXE;.BAT;.CMD"));
+        let resolved = resolve_binary_in_paths("synthetic", &joined, &extensions).unwrap();
+        assert!(
+            resolved
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+            "expected .exe extension on {resolved:?}"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&bin_path).unwrap(),
+        );
     }
 
     #[test]
@@ -297,10 +281,6 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(!exts.is_empty(), "Windows must surface PATHEXT entries");
-            assert!(
-                exts.iter().any(|e| e.eq_ignore_ascii_case(".exe")),
-                "PATHEXT must include .exe; got {exts:?}"
-            );
         }
         #[cfg(not(windows))]
         {
