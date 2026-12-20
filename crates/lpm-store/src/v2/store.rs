@@ -338,7 +338,7 @@ pub fn compat_island_key(entries: &[CompatIslandKeyEntry<'_>]) -> String {
 pub type VerifyLinkEntry = (PathBuf, Result<LinkMeta, LpmError>);
 
 /// `node_modules/` sub-name inside each `links/<graph-key>/` entry.
-const LINK_NODE_MODULES: &str = "node_modules";
+pub(super) const LINK_NODE_MODULES: &str = "node_modules";
 
 /// Pure path helper for the v2 store layout.
 ///
@@ -869,6 +869,28 @@ fn nanos_between(start: std::time::Instant, end: std::time::Instant) -> u64 {
     u64::try_from(end.duration_since(start).as_nanos()).unwrap_or(u64::MAX)
 }
 
+struct WarmIndexCell {
+    index: std::sync::OnceLock<std::sync::RwLock<super::warm_index::WarmLinkIndex>>,
+    pending_tombstones: std::sync::Mutex<Vec<[u8; 32]>>,
+    scriptless_pkg_dirs: std::sync::RwLock<std::collections::HashSet<PathBuf>>,
+}
+
+impl WarmIndexCell {
+    fn new() -> Self {
+        Self {
+            index: std::sync::OnceLock::new(),
+            pending_tombstones: std::sync::Mutex::new(Vec::new()),
+            scriptless_pkg_dirs: std::sync::RwLock::new(std::collections::HashSet::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for WarmIndexCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarmIndexCell").finish_non_exhaustive()
+    }
+}
+
 /// I/O front-end for the v2 store.
 ///
 /// Holds the [`StoreV2Paths`] and exposes the two write entry points:
@@ -883,6 +905,8 @@ pub struct Store {
     object_integrity_policy: ObjectIntegrityPolicy,
     security_analysis_policy: SecurityAnalysisPolicy,
     stream_staging_swept: Arc<std::sync::atomic::AtomicBool>,
+    warm_index: Arc<WarmIndexCell>,
+    bypass_warm_index: bool,
     /// Copies of objects published during this install that link entries
     /// can adopt; shared by every clone of this store.
     #[cfg(unix)]
@@ -1096,6 +1120,8 @@ impl Store {
             object_integrity_policy,
             security_analysis_policy,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            warm_index: Arc::new(WarmIndexCell::new()),
+            bypass_warm_index: false,
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1148,6 +1174,8 @@ impl Store {
             object_integrity_policy,
             security_analysis_policy,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            warm_index: Arc::new(WarmIndexCell::new()),
+            bypass_warm_index: false,
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1196,6 +1224,8 @@ impl Store {
             object_integrity_policy,
             security_analysis_policy,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            warm_index: Arc::new(WarmIndexCell::new()),
+            bypass_warm_index: false,
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1237,6 +1267,8 @@ impl Store {
             object_integrity_policy,
             security_analysis_policy,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            warm_index: Arc::new(WarmIndexCell::new()),
+            bypass_warm_index: false,
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1261,6 +1293,354 @@ impl Store {
         self.file_cas.is_none()
     }
 
+    fn warm_index_lock(&self) -> &std::sync::RwLock<super::warm_index::WarmLinkIndex> {
+        self.warm_index.index.get_or_init(|| {
+            let mut idx = super::warm_index::WarmLinkIndex::load(self.paths.root());
+            let tombstones = std::mem::take(
+                &mut *self
+                    .warm_index
+                    .pending_tombstones
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if !tombstones.is_empty() {
+                idx.apply_pending_removals(&tombstones);
+            }
+            std::sync::RwLock::new(idx)
+        })
+    }
+
+    pub fn with_warm_link_index_bypassed(mut self, bypass: bool) -> Self {
+        self.bypass_warm_index = bypass;
+        self
+    }
+
+    fn warm_index_allowed(&self) -> bool {
+        if !cfg!(unix) || self.bypass_warm_index {
+            return false;
+        }
+        #[cfg(test)]
+        if self.distrusts_clone_guards {
+            return false;
+        }
+        self.file_cas.is_none()
+            && self.object_integrity_policy == ObjectIntegrityPolicy::Source
+            && !self.security_analysis_policy.is_enabled()
+            && !clone_guards_distrusted()
+    }
+
+    #[inline]
+    pub fn warm_link_index_enabled(&self) -> bool {
+        self.warm_index_allowed()
+            && self
+                .warm_index_lock()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_enabled()
+    }
+
+    /// True when the warm index is allowed, enabled, and currently has at least
+    /// one persisted record (avoiding work on cold empty stores).
+    #[inline]
+    pub fn warm_link_index_has_entries(&self) -> bool {
+        self.warm_index_allowed()
+            && !self
+                .warm_index_lock()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+    }
+
+    /// Fast pre-check before callers allocate/collect dependency link lists.
+    #[inline]
+    pub fn has_warm_link_candidate(&self, key: &GraphKey) -> bool {
+        if !self.warm_index_allowed() {
+            return false;
+        }
+        let digest = super::warm_index::key_digest(key);
+        self.warm_index_lock()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&digest)
+    }
+
+    /// Fast metadata-only warm lookup for a sealed `Source`-policy link entry
+    /// on Unix (with source analysis disabled).
+    ///
+    /// Returns `Some((link_dir, pkg_dir))` when the on-disk `WarmLinkIndex` has
+    /// a matching non-racy scriptless entry whose `pkg_dir`, `package.json`,
+    /// `.lpm-link-meta.json`, and dependency parent directory stamps all match,
+    /// and whose backing `objects/<sri>` directory still exists. Refreshes
+    /// `.lpm-link-meta.json` mtime once per `LINK_TOUCH_COOLDOWN` window.
+    pub fn try_warm_link_hit(
+        &self,
+        key: &GraphKey,
+        source_sri: &str,
+        deps: &[DepLink],
+    ) -> Option<(PathBuf, PathBuf)> {
+        if !self.warm_index_allowed() {
+            return None;
+        }
+        let key_digest = super::warm_index::key_digest(key);
+        let record = self
+            .warm_index_lock()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key_digest)?;
+        if record.source_sri_hash != super::warm_index::hash_source_sri(source_sri) {
+            return None;
+        }
+        if record.deps_hash != super::warm_index::hash_deps(deps) {
+            return None;
+        }
+        let final_dir = self.paths.link_dir(key);
+        let (lock_path, existing_read_lock) = self
+            .try_acquire_existing_build_entry_read_lock(&key.digest_hex())
+            .ok()?;
+        let lock_held = matches!(existing_read_lock, ExistingBuildEntryReadLock::Held(_));
+        let read_only_fs = matches!(
+            existing_read_lock,
+            ExistingBuildEntryReadLock::ReadOnlyFilesystem
+        );
+        // Ensure the links tier is hardened and `links/<key>` itself is a real
+        // directory (not symlink-substituted).
+        if harden_tier_of(&final_dir, "links").is_err()
+            || !is_real_link_directory(&final_dir).unwrap_or(false)
+        {
+            return None;
+        }
+        // Keep `objects/<sri>` tier hardening and existence invariant intact so
+        // missing/incomplete objects are re-fetched instead of breaking `--offline`.
+        let object_dir = self.paths.object_dir(source_sri).ok()?;
+        if harden_tier_of(&object_dir, "objects").is_err() {
+            return None;
+        }
+        let obj_meta = std::fs::symlink_metadata(&object_dir).ok()?;
+        if obj_meta.file_type().is_symlink() || !obj_meta.is_dir() {
+            return None;
+        }
+        let obj_pkg_meta = std::fs::symlink_metadata(object_dir.join("package.json")).ok()?;
+        if obj_pkg_meta.file_type().is_symlink() || !obj_pkg_meta.is_file() {
+            return None;
+        }
+        if super::integrity::has_local_source_sentinel(&object_dir)
+            || !super::integrity::object_has_identity_no_symlink(&object_dir)
+        {
+            return None;
+        }
+
+        let pkg_dir = link_entry_package_dir(&final_dir, key);
+        let dir_meta = std::fs::symlink_metadata(&pkg_dir).ok()?;
+        let observed_dir = super::warm_index::FileStamp::from_dir_metadata(&dir_meta)?;
+        if observed_dir != record.pkg_dir_stamp {
+            return None;
+        }
+        let pkg_json = pkg_dir.join("package.json");
+        let meta = std::fs::symlink_metadata(&pkg_json).ok()?;
+        let observed_pkg = super::warm_index::FileStamp::from_file_metadata(&meta)?;
+        if observed_pkg != record.pkg_json_stamp {
+            return None;
+        }
+        let sidecar_path = final_dir.join(LINK_META_FILENAME);
+        let sidecar_meta = std::fs::symlink_metadata(&sidecar_path).ok()?;
+        let observed_sidecar = super::warm_index::FileStamp::from_file_metadata(&sidecar_meta)?;
+        if observed_sidecar != record.sidecar_stamp {
+            return None;
+        }
+        let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
+        let snapshot_meta = std::fs::symlink_metadata(&snapshot_path).ok()?;
+        let observed_snapshot = super::warm_index::FileStamp::from_file_metadata(&snapshot_meta)?;
+        if observed_snapshot != record.snapshot_stamp {
+            return None;
+        }
+        let (dep_dirs_fp, dep_dirs_max_change) =
+            super::warm_index::compute_dep_dirs_fingerprint(&final_dir, key, deps)?;
+        if dep_dirs_fp != record.dep_dirs_fingerprint {
+            return None;
+        }
+        let now_nanos = super::warm_index::now_unix_nanos();
+        if !record.is_non_racy_at_lookup(dep_dirs_max_change, now_nanos) {
+            return None;
+        }
+        if !lock_held && !read_only_fs && lock_path.exists() {
+            return None;
+        }
+
+        // Preserve `cache prune --max-age` LRU tracking on warm hits while
+        // keeping the stored sidecar stamp in sync with the touched file.
+        if should_touch_sidecar(record.sidecar_mtime())
+            && LinkMeta::touch_on_disk(&sidecar_path).is_ok()
+            && let Ok(new_meta) = std::fs::symlink_metadata(&sidecar_path)
+            && let Some(new_stamp) = super::warm_index::FileStamp::from_file_metadata(&new_meta)
+        {
+            let mut updated = record;
+            updated.sidecar_stamp = new_stamp;
+            self.warm_index_lock()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update_existing(key_digest, record, updated);
+        }
+
+        self.warm_index
+            .scriptless_pkg_dirs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pkg_dir.clone());
+        Some((final_dir, pkg_dir))
+    }
+
+    fn record_warm_link_entry(
+        &self,
+        key: &GraphKey,
+        final_dir: &Path,
+        source_sri: &str,
+        deps: &[DepLink],
+        freshly_populated: bool,
+    ) {
+        if !self.warm_link_index_enabled() {
+            return;
+        }
+        let pkg_dir = link_entry_package_dir(final_dir, key);
+        if !freshly_populated && pkg_dir.join(LINK_BUILD_MARKER).symlink_metadata().is_ok() {
+            return;
+        }
+        let Some((is_scriptless, pkg_json_stamp)) =
+            super::warm_index::inspect_package_manifest_is_scriptless(&pkg_dir)
+        else {
+            return;
+        };
+        if !is_scriptless {
+            return;
+        }
+        self.warm_index
+            .scriptless_pkg_dirs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pkg_dir.clone());
+
+        // Freshly populated entries are always inside the 2s racily-clean
+        // window; skip directory/sidecar/snapshot stats and wait for the next
+        // settled reuse.
+        if freshly_populated {
+            return;
+        }
+
+        let Ok(dir_meta) = std::fs::symlink_metadata(&pkg_dir) else {
+            return;
+        };
+        let Some(pkg_dir_stamp) = super::warm_index::FileStamp::from_dir_metadata(&dir_meta) else {
+            return;
+        };
+        let sidecar_path = final_dir.join(LINK_META_FILENAME);
+        let Ok(sidecar_meta) = std::fs::symlink_metadata(&sidecar_path) else {
+            return;
+        };
+        let Some(sidecar_stamp) = super::warm_index::FileStamp::from_file_metadata(&sidecar_meta)
+        else {
+            return;
+        };
+        let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
+        let Ok(snapshot_meta) = std::fs::symlink_metadata(&snapshot_path) else {
+            return;
+        };
+        let Some(snapshot_stamp) = super::warm_index::FileStamp::from_file_metadata(&snapshot_meta)
+        else {
+            return;
+        };
+        let Some((dep_dirs_fingerprint, dep_dirs_max_change)) =
+            super::warm_index::compute_dep_dirs_fingerprint(final_dir, key, deps)
+        else {
+            return;
+        };
+
+        let (captured_at_secs, captured_at_nanos) = super::warm_index::now_unix_parts();
+        let captured_total =
+            i128::from(captured_at_secs) * 1_000_000_000 + i128::from(captured_at_nanos);
+        // Exclude `sidecar_stamp` and `snapshot_stamp` from the racily-clean
+        // content window because `reused_link_entry` and shallow-guard refresh
+        // atomically update them on reuse (atomic rename changes their inode).
+        let max_change = pkg_json_stamp
+            .latest_change_nanos()
+            .max(pkg_dir_stamp.latest_change_nanos())
+            .max(dep_dirs_max_change);
+        // Never persist a record captured inside the racily-clean window; a
+        // subsequent slow-path reuse after the window will record it safely.
+        if !super::warm_index::is_capture_non_racy(captured_total, max_change) {
+            return;
+        }
+
+        let record = super::warm_index::WarmLinkRecord {
+            source_sri_hash: super::warm_index::hash_source_sri(source_sri),
+            deps_hash: super::warm_index::hash_deps(deps),
+            dep_dirs_fingerprint,
+            pkg_json_stamp,
+            pkg_dir_stamp,
+            sidecar_stamp,
+            snapshot_stamp,
+            captured_at_secs,
+            captured_at_nanos,
+            flags: 0,
+        };
+        self.warm_index_lock()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(super::warm_index::key_digest(key), record);
+    }
+
+    pub fn invalidate_warm_link_entry(&self, key: &GraphKey) {
+        let pkg_dir = link_entry_package_dir(&self.paths.link_dir(key), key);
+        self.warm_index
+            .scriptless_pkg_dirs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&pkg_dir);
+        if let Some(lock) = self.warm_index.index.get() {
+            lock.write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key.digest());
+        } else {
+            self.warm_index
+                .pending_tombstones
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(*key.digest());
+        }
+    }
+
+    pub fn flush_warm_link_index(&self) {
+        let pending = std::mem::take(
+            &mut *self
+                .warm_index
+                .pending_tombstones
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if let Some(lock) = self.warm_index.index.get() {
+            let mut guard = lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !pending.is_empty() {
+                guard.apply_pending_removals(&pending);
+            }
+            guard.flush();
+        } else if !pending.is_empty()
+            && cfg!(unix)
+            && !super::warm_index::warm_index_disabled_by_env()
+        {
+            super::warm_index::WarmLinkIndex::flush_removals_if_exists(self.paths.root(), &pending);
+        }
+    }
+
+    /// Snapshot of materialized package directories verified in this `Store`
+    /// run to have no install-phase scripts and no `binding.gyp`.
+    pub fn verified_scriptless_pkg_dirs(&self) -> std::collections::HashSet<PathBuf> {
+        self.warm_index
+            .scriptless_pkg_dirs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Lets tests exercise copying link entries early on whatever volume the
     /// test's temporary directory is on.
     #[cfg(all(test, unix))]
@@ -1271,7 +1651,7 @@ impl Store {
 
     /// Lets tests run this store as an install whose project runs install
     /// scripts of its own does, without the process-wide switch.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, unix))]
     fn distrusting_clone_guards(mut self) -> Self {
         self.distrusts_clone_guards = true;
         self
@@ -3338,6 +3718,10 @@ impl Store {
             .transpose()?;
         let require_layout_snapshot = post_stage.is_some();
 
+        if force_restage {
+            self.invalidate_warm_link_entry(&graph_key);
+        }
+
         if !force_restage && final_dir.exists() {
             let graph_key_digest = graph_key.digest_hex();
             let (lock_path, existing_read_lock) =
@@ -3368,12 +3752,22 @@ impl Store {
                         || (!lock_path.exists() && hit.deferred_heal.is_none()) =>
                 {
                     timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-                    return Ok(Self::reused_link_entry(
-                        final_dir,
-                        hit.sidecar_mtime,
-                        total_start,
-                        timings,
-                    ));
+                    let entry =
+                        Self::reused_link_entry(final_dir, hit.sidecar_mtime, total_start, timings);
+                    if !require_layout_snapshot
+                        && hit.warm_index_eligible
+                        && policy == ObjectIntegrityPolicy::Source
+                        && !has_local_source_sentinel(&object_dir)
+                    {
+                        self.record_warm_link_entry(
+                            &graph_key,
+                            &entry.link_dir,
+                            &source_sri,
+                            &deps,
+                            false,
+                        );
+                    }
+                    return Ok(entry);
                 }
                 // If we checked unlocked and saw a concurrent writer creating
                 // the lock file or a verified hit that wants to heal its
@@ -3403,12 +3797,26 @@ impl Store {
                                     )?
                             {
                                 timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-                                return Ok(Self::reused_link_entry(
+                                let entry = Self::reused_link_entry(
                                     final_dir,
                                     verified_sidecar_mtime,
                                     total_start,
                                     timings,
-                                ));
+                                );
+                                if !require_layout_snapshot
+                                    && hit.warm_index_eligible
+                                    && policy == ObjectIntegrityPolicy::Source
+                                    && !has_local_source_sentinel(&object_dir)
+                                {
+                                    self.record_warm_link_entry(
+                                        &graph_key,
+                                        &entry.link_dir,
+                                        &source_sri,
+                                        &deps,
+                                        false,
+                                    );
+                                }
+                                return Ok(entry);
                             }
                         }
                         if final_dir.exists()
@@ -3427,12 +3835,26 @@ impl Store {
                             )?
                         {
                             timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-                            return Ok(Self::reused_link_entry(
+                            let entry = Self::reused_link_entry(
                                 final_dir,
                                 reverified.sidecar_mtime,
                                 total_start,
                                 timings,
-                            ));
+                            );
+                            if !require_layout_snapshot
+                                && reverified.warm_index_eligible
+                                && policy == ObjectIntegrityPolicy::Source
+                                && !has_local_source_sentinel(&object_dir)
+                            {
+                                self.record_warm_link_entry(
+                                    &graph_key,
+                                    &entry.link_dir,
+                                    &source_sri,
+                                    &deps,
+                                    false,
+                                );
+                            }
+                            return Ok(entry);
                         }
                     } else if !lock_path.exists() {
                         timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -3681,16 +4103,25 @@ impl Store {
         let renamed = std::time::Instant::now();
         timings.rename_ms = renamed.duration_since(rename_start).as_millis();
         match rename_result {
-            Ok(()) => Ok(LinkEntry {
-                link_dir: final_dir,
-                freshly_populated: true,
-                sidecar: Some(sidecar),
-                timings: LinkEntryTimings {
-                    total_ms: renamed.duration_since(total_start).as_millis(),
-                    populate_ns: nanos_between(populate_start, renamed),
-                    ..timings
-                },
-            }),
+            Ok(()) => {
+                if !local_source
+                    && !stale_entry
+                    && !require_layout_snapshot
+                    && policy == ObjectIntegrityPolicy::Source
+                {
+                    self.record_warm_link_entry(&graph_key, &final_dir, &source_sri, &deps, true);
+                }
+                Ok(LinkEntry {
+                    link_dir: final_dir,
+                    freshly_populated: true,
+                    sidecar: Some(sidecar),
+                    timings: LinkEntryTimings {
+                        total_ms: renamed.duration_since(total_start).as_millis(),
+                        populate_ns: nanos_between(populate_start, renamed),
+                        ..timings
+                    },
+                })
+            }
             Err(error) if replacing => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 Err(LpmError::Store(format!(
@@ -5352,7 +5783,10 @@ fn clone_preserved_link_reuse(
         && check.restored.is_some()
         && snapshot.metadata_integrity_no_ctime == check.restored
     {
-        return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+        return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+            sidecar_mtime,
+            false,
+        )));
     }
     Ok(None)
 }
@@ -5711,6 +6145,8 @@ struct LinkEntryReuseHit {
     sidecar_mtime: Option<std::time::SystemTime>,
     /// Verified snapshot/guard update deferred until the shared lock is held.
     deferred_heal: Option<Box<DeferredLinkSnapshotHeal>>,
+    /// False when the entry matched via a `layout_content_integrity` override.
+    warm_index_eligible: bool,
 }
 
 impl LinkEntryReuseHit {
@@ -5718,6 +6154,18 @@ impl LinkEntryReuseHit {
         Self {
             sidecar_mtime,
             deferred_heal: None,
+            warm_index_eligible: true,
+        }
+    }
+
+    fn clean_with_warm_eligibility(
+        sidecar_mtime: Option<std::time::SystemTime>,
+        warm_index_eligible: bool,
+    ) -> Self {
+        Self {
+            sidecar_mtime,
+            deferred_heal: None,
+            warm_index_eligible,
         }
     }
 
@@ -5728,6 +6176,18 @@ impl LinkEntryReuseHit {
         Self {
             sidecar_mtime,
             deferred_heal: deferred_heal.map(Box::new),
+            warm_index_eligible: true,
+        }
+    }
+
+    fn with_deferred_heal_non_warm(
+        sidecar_mtime: Option<std::time::SystemTime>,
+        deferred_heal: Option<DeferredLinkSnapshotHeal>,
+    ) -> Self {
+        Self {
+            sidecar_mtime,
+            deferred_heal: deferred_heal.map(Box::new),
+            warm_index_eligible: false,
         }
     }
 }
@@ -5813,9 +6273,10 @@ fn link_entry_is_reusable(
         } {
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
         }
+        let warm_eligible = snapshot.layout_content_integrity.is_none();
         if snapshot.metadata_basis == MetadataBasis::ClonePreserved {
             if source_policy
-                && let Some(hit) = clone_preserved_link_reuse(
+                && let Some(mut hit) = clone_preserved_link_reuse(
                     dir,
                     &package_dir,
                     snapshot,
@@ -5826,6 +6287,7 @@ fn link_entry_is_reusable(
                     sidecar_mtime,
                 )?
             {
+                hit.warm_index_eligible &= warm_eligible;
                 return Ok(Some(hit));
             }
         } else if !trust_restored {
@@ -5841,7 +6303,10 @@ fn link_entry_is_reusable(
                             guard,
                         );
                     }
-                    return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+                    return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+                        sidecar_mtime,
+                        warm_eligible,
+                    )));
                 }
                 let deferred = (!allow_snapshot_writes)
                     .then_some(observed_guard)
@@ -5853,10 +6318,9 @@ fn link_entry_is_reusable(
                         expected_no_ctime: snapshot.metadata_integrity_no_ctime.clone(),
                         observed_guard,
                     });
-                return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
-                    sidecar_mtime,
-                    deferred,
-                )));
+                let mut hit = LinkEntryReuseHit::with_deferred_heal(sidecar_mtime, deferred);
+                hit.warm_index_eligible = warm_eligible;
+                return Ok(Some(hit));
             }
         } else {
             let actual_metadata = compute_tree_metadata_integrities(&package_dir)?;
@@ -5871,7 +6335,10 @@ fn link_entry_is_reusable(
                             guard,
                         );
                     }
-                    return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+                    return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+                        sidecar_mtime,
+                        warm_eligible,
+                    )));
                 }
                 let deferred = (!allow_snapshot_writes)
                     .then_some(observed_guard)
@@ -5883,10 +6350,9 @@ fn link_entry_is_reusable(
                         expected_no_ctime: Some(actual_metadata.metadata_no_ctime),
                         observed_guard,
                     });
-                return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
-                    sidecar_mtime,
-                    deferred,
-                )));
+                let mut hit = LinkEntryReuseHit::with_deferred_heal(sidecar_mtime, deferred);
+                hit.warm_index_eligible = warm_eligible;
+                return Ok(Some(hit));
             }
             if snapshot.metadata_integrity_no_ctime.as_deref()
                 == Some(actual_metadata.metadata_no_ctime.as_str())
@@ -5894,7 +6360,10 @@ fn link_entry_is_reusable(
                 // Never overwrite strict `metadata_integrity` or strict shallow
                 // guards from a ctime-free restored-store match so turning off
                 // `LPM_TRUST_RESTORED_STORE` enforces content verification once.
-                return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+                return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+                    sidecar_mtime,
+                    false,
+                )));
             }
             tracing::debug!(
                 target = %dir.display(),
@@ -5960,9 +6429,12 @@ fn link_entry_is_reusable(
                     "virtual store: failed to refresh link layout snapshot: {error}"
                 );
             }
-            return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+            return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+                sidecar_mtime,
+                false,
+            )));
         }
-        return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
+        return Ok(Some(LinkEntryReuseHit::with_deferred_heal_non_warm(
             sidecar_mtime,
             Some(DeferredLinkSnapshotHeal::LayoutSnapshot {
                 content_integrity: expected.into_owned(),
@@ -6389,7 +6861,7 @@ fn linked_directory_entry_mtime(
     })
 }
 
-fn link_entry_package_dir(dir: &Path, key: &GraphKey) -> PathBuf {
+pub(super) fn link_entry_package_dir(dir: &Path, key: &GraphKey) -> PathBuf {
     let capacity = dir.as_os_str().len() + LINK_NODE_MODULES.len() + key.name().len() + 2;
     let mut path = PathBuf::with_capacity(capacity);
     path.push(dir);

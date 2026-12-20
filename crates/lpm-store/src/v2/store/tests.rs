@@ -11221,3 +11221,459 @@ fn cross_layer_move_aside_still_publishes_the_staged_entry() {
     assert_eq!(std::fs::read(target.join("new.js")).unwrap(), b"new");
     assert!(!target.join("old.js").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn warm_link_index_hits_after_settled_reuse_and_misses_on_tampering_or_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let new_store = || {
+        Store::at_with_policies(
+            dir.path(),
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Disabled,
+        )
+    };
+    let store = new_store();
+    let dep_tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"warm-dep","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (dep_obj, dep_sri, _) = store
+        .extract_object_from_bytes_with_policy(&dep_tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let dep_key = arc_key("warm-dep", "1.0.0");
+    store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&dep_key),
+            source_sri: dep_sri,
+            object_dir: dep_obj.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    let deps = vec![DepLink {
+        local: "warm-dep".to_string(),
+        target: Arc::clone(&dep_key),
+    }];
+    let mut entries = Vec::new();
+    for name in ["warm-a", "warm-b", "warm-c", "warm-d"] {
+        let pkg_json = format!(
+            r#"{{"name":"{name}","version":"1.0.0","description":"npm install guide","scripts":{{"test":"echo \"ok\""}}}}"#
+        );
+        let tarball = build_test_tarball(&[
+            ("package.json", pkg_json.as_bytes()),
+            ("index.js", b"module.exports = 42;\n"),
+        ]);
+        let (object, sri, _) = store
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        let key = arc_key(name, "1.0.0");
+        let entry = store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(&key),
+                source_sri: sri.clone(),
+                object_dir: object.path.clone(),
+                deps: deps.clone(),
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        assert!(entry.freshly_populated);
+        entries.push((key, sri, object.path, entry.link_dir));
+    }
+    store.flush_warm_link_index();
+
+    // Freshly populated entries are inside the 2s racily-clean capture window,
+    // so they are not persisted into the warm index until a settled reuse pass.
+    let early = new_store();
+    assert!(
+        early
+            .try_warm_link_hit(&entries[0].0, &entries[0].1, &deps)
+            .is_none(),
+        "freshly populated entry must not warm-hit before settled capture"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    // A slow-path reuse after the 2s window verifies and records non-racy entries.
+    let settler = new_store();
+    for (key, sri, obj_path, _) in &entries {
+        let reused = settler
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(key),
+                source_sri: sri.clone(),
+                object_dir: obj_path.clone(),
+                deps: deps.clone(),
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        assert!(!reused.freshly_populated);
+    }
+    settler.flush_warm_link_index();
+    assert!(dir.path().join("warm-link-index.bin").is_file());
+
+    let reopened = new_store();
+    for (key, sri, _, link_dir) in &entries {
+        let (hit_link_dir, hit_pkg_dir) = reopened
+            .try_warm_link_hit(key, sri, &deps)
+            .expect("settled intact entry must hit warm link index");
+        assert_eq!(&hit_link_dir, link_dir);
+        let pkg_dir = link_entry_package_dir(link_dir, key);
+        assert_eq!(hit_pkg_dir, pkg_dir);
+        assert!(
+            reopened.verified_scriptless_pkg_dirs().contains(&pkg_dir),
+            "scriptless package with escapes/description text must be recorded on warm hit"
+        );
+    }
+
+    let (ref key_a, ref sri_a, _, ref link_a) = entries[0];
+    let (ref key_b, ref sri_b, _, ref link_b) = entries[1];
+    let (ref key_c, ref sri_c, _, ref link_c) = entries[2];
+    let (ref key_d, ref sri_d, ref obj_d, _) = entries[3];
+
+    // Policy, SRI, deps, force-bypass, and distrusted guards must miss.
+    assert!(
+        reopened
+            .try_warm_link_hit(key_a, "sha512-different", &deps)
+            .is_none()
+    );
+    assert!(reopened.try_warm_link_hit(key_a, sri_a, &[]).is_none());
+    let tree_store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Tree,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    assert!(tree_store.try_warm_link_hit(key_a, sri_a, &deps).is_none());
+    let sec_store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Enabled,
+    );
+    assert!(sec_store.try_warm_link_hit(key_a, sri_a, &deps).is_none());
+    assert!(
+        new_store()
+            .with_warm_link_index_bypassed(true)
+            .try_warm_link_hit(key_a, sri_a, &deps)
+            .is_none()
+    );
+    assert!(
+        new_store()
+            .distrusting_clone_guards()
+            .try_warm_link_hit(key_a, sri_a, &deps)
+            .is_none()
+    );
+
+    // Deleting a dependency symlink must invalidate the warm hit immediately.
+    std::fs::remove_file(link_a.join(LINK_NODE_MODULES).join("warm-dep")).unwrap();
+    assert!(
+        reopened.try_warm_link_hit(key_a, sri_a, &deps).is_none(),
+        "deleted dependency symlink must miss warm link index"
+    );
+
+    // Deleting the link sidecar must miss immediately.
+    std::fs::remove_file(link_b.join(LINK_META_FILENAME)).unwrap();
+    assert!(
+        reopened.try_warm_link_hit(key_b, sri_b, &deps).is_none(),
+        "deleted link sidecar must miss warm link index"
+    );
+
+    // Adding binding.gyp into pkg_dir must miss immediately (even via ctime).
+    let pkg_dir_c = link_entry_package_dir(link_c, key_c);
+    std::fs::write(pkg_dir_c.join("binding.gyp"), "{}").unwrap();
+    assert!(
+        reopened.try_warm_link_hit(key_c, sri_c, &deps).is_none(),
+        "added binding.gyp must miss warm link index"
+    );
+
+    // Deleting objects/<sri>/package.json must miss so online fetch re-populates the object.
+    std::fs::remove_file(obj_d.join("package.json")).unwrap();
+    assert!(
+        reopened.try_warm_link_hit(key_d, sri_d, &deps).is_none(),
+        "deleted backing object package.json must miss warm link index"
+    );
+
+    // Independent settled entries for each remaining tamper & lifecycle case
+    // (every mutation asserts a warm hit immediately before tampering so no
+    // earlier mutation can mask a later assertion).
+    let scoped_dir = tempfile::tempdir().unwrap();
+    let scoped_store = || {
+        Store::at_with_policies(
+            scoped_dir.path(),
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Disabled,
+        )
+    };
+    let s1 = scoped_store();
+    let mut scoped_entries = Vec::new();
+    for name in [
+        "@org/pkg-sibling",
+        "@org/pkg-symlink",
+        "@org/pkg-manifest",
+        "@org/pkg-snapshot-drop",
+        "@org/pkg-obj-record",
+        "@org/pkg-bypass-tombstone",
+    ] {
+        let pkg_json = format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+        let scoped_tb = build_test_tarball(&[
+            ("package.json", pkg_json.as_bytes()),
+            ("index.js", b"module.exports = 1;\n"),
+        ]);
+        let (s_obj, s_sri, _) = s1
+            .extract_object_from_bytes_with_policy(&scoped_tb, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        let s_key = arc_key(name, "1.0.0");
+        let s_entry = s1
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(&s_key),
+                source_sri: s_sri.clone(),
+                object_dir: s_obj.path.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        scoped_entries.push((s_key, s_sri, s_obj.path, s_entry.link_dir));
+    }
+
+    // Backdate the first entry's sidecar past the 600s cooldown so settled slow
+    // reuse touches it and must still persist a matching post-touch stamp.
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(700);
+    let sidecar_f = std::fs::File::options()
+        .write(true)
+        .open(scoped_entries[0].3.join(LINK_META_FILENAME))
+        .unwrap();
+    sidecar_f.set_modified(old_time).unwrap();
+    drop(sidecar_f);
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let s2 = scoped_store();
+    for (s_key, s_sri, s_obj_path, _) in &scoped_entries {
+        let s_reused = s2
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(s_key),
+                source_sri: s_sri.clone(),
+                object_dir: s_obj_path.clone(),
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        assert!(!s_reused.freshly_populated);
+    }
+    s2.flush_warm_link_index();
+
+    let s3 = scoped_store();
+    for (s_key, s_sri, _, _) in &scoped_entries {
+        assert!(
+            s3.try_warm_link_hit(s_key, s_sri, &[]).is_some(),
+            "each independent settled entry must warm-hit before its dedicated tamper"
+        );
+    }
+
+    // 1) Unexpected sibling inside own @org/ must miss via own-scope fingerprint.
+    let rogue = scoped_entries[0]
+        .3
+        .join(LINK_NODE_MODULES)
+        .join("@org")
+        .join("evil");
+    std::fs::create_dir(&rogue).unwrap();
+    assert!(
+        s3.try_warm_link_hit(&scoped_entries[0].0, &scoped_entries[0].1, &[])
+            .is_none(),
+        "unexpected sibling in own @scope directory must miss warm link index"
+    );
+
+    // 2) Symlink-substituting links/<key> itself must miss immediately.
+    let moved_dir = scoped_dir.path().join("moved-link");
+    std::fs::rename(&scoped_entries[1].3, &moved_dir).unwrap();
+    std::os::unix::fs::symlink(&moved_dir, &scoped_entries[1].3).unwrap();
+    assert!(
+        s3.try_warm_link_hit(&scoped_entries[1].0, &scoped_entries[1].1, &[])
+            .is_none(),
+        "symlink-substituted links/<key> must miss warm link index"
+    );
+
+    // 3) Tampering with package.json in place must miss immediately.
+    let s_pkg_dir = link_entry_package_dir(&scoped_entries[2].3, &scoped_entries[2].0);
+    std::fs::write(
+        s_pkg_dir.join("package.json"),
+        br#"{"name":"@org/pkg-manifest","version":"1.0.0","scripts":{"postinstall":"echo pwn"}}"#,
+    )
+    .unwrap();
+    assert!(
+        s3.try_warm_link_hit(&scoped_entries[2].0, &scoped_entries[2].1, &[])
+            .is_none(),
+        "in-place package.json edit must miss warm link index"
+    );
+
+    // 4) Dropping/invalidating the link tree snapshot (as drop_v2_link_guard does)
+    // must miss immediately even if pkg_dir/package.json stamps are untouched.
+    assert!(
+        crate::v2::integrity::forget_link_tree_snapshot(&scoped_entries[3].3).unwrap(),
+        "settled entry must have a link tree snapshot"
+    );
+    assert!(
+        s3.try_warm_link_hit(&scoped_entries[3].0, &scoped_entries[3].1, &[])
+            .is_none(),
+        "invalidated tree snapshot must miss warm link index"
+    );
+
+    // 5) Removing the external object identity record must miss immediately.
+    let obj_rec_path = crate::v2::object_record::object_record_path(&scoped_entries[4].2).unwrap();
+    std::fs::remove_file(&obj_rec_path).unwrap();
+    assert!(
+        s3.try_warm_link_hit(&scoped_entries[4].0, &scoped_entries[4].1, &[])
+            .is_none(),
+        "missing external object identity record must miss warm link index"
+    );
+
+    // 6) Invalidating a key on a bypassed store (--force) must flush its tombstone
+    // to warm-link-index.bin so subsequent stores no longer hit it.
+    let bypassed = scoped_store().with_warm_link_index_bypassed(true);
+    bypassed.invalidate_warm_link_entry(&scoped_entries[5].0);
+    bypassed.flush_warm_link_index();
+    let after_bypass_tombstone = scoped_store();
+    assert!(
+        after_bypass_tombstone
+            .try_warm_link_hit(&scoped_entries[5].0, &scoped_entries[5].1, &[])
+            .is_none(),
+        "tombstone flushed by a bypassed store must remove key from disk"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_link_index_excludes_layout_override_and_restored_store_ctime_free_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let new_store = || {
+        Store::at_with_policies(
+            dir.path(),
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Disabled,
+        )
+    };
+    let s1 = new_store();
+
+    // Entry 1: self-named dependency triggers a layout override (layout_content_integrity).
+    let dep_tb = build_test_tarball(&[
+        ("package.json", br#"{"name":"selfdep","version":"2.0.0"}"#),
+        ("index.js", b"module.exports = 2;\n"),
+    ]);
+    let (dep_obj, dep_sri, _) = s1
+        .extract_object_from_bytes_with_policy(&dep_tb, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let dep_key = arc_key("selfdep", "2.0.0");
+    let _dep_entry = s1
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&dep_key),
+            source_sri: dep_sri,
+            object_dir: dep_obj.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    let self_tb = build_test_tarball(&[
+        ("package.json", br#"{"name":"selfdep","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (self_obj, self_sri, _) = s1
+        .extract_object_from_bytes_with_policy(&self_tb, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let self_key = arc_key("selfdep", "1.0.0");
+    let self_deps = vec![DepLink {
+        local: "selfdep".into(),
+        target: Arc::clone(&dep_key),
+    }];
+    let self_entry = s1
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&self_key),
+            source_sri: self_sri.clone(),
+            object_dir: self_obj.path.clone(),
+            deps: self_deps.clone(),
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(
+        read_tree_snapshot(&self_entry.link_dir)
+            .unwrap()
+            .layout_content_integrity
+            .is_some(),
+        "self-named dependency must create a layout_content_integrity snapshot"
+    );
+
+    // Entry 2: restored-store ctime-free match under LPM_TRUST_RESTORED_STORE=1.
+    let restored_tb = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"restored-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'aaaa';\n"),
+    ]);
+    let (restored_obj, restored_sri, _) = s1
+        .extract_object_from_bytes_with_policy(&restored_tb, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let restored_key = arc_key("restored-pkg", "1.0.0");
+    let restored_entry = s1
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&restored_key),
+            source_sri: restored_sri.clone(),
+            object_dir: restored_obj.path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let restored_pkg_dir = link_entry_package_dir(&restored_entry.link_dir, &restored_key);
+    let restored_index = restored_pkg_dir.join("index.js");
+    let orig_mtime = std::fs::metadata(&restored_index)
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(&restored_index, b"module.exports = 'bbbb';\n").unwrap();
+    std::fs::set_times(
+        &restored_index,
+        std::fs::FileTimes::new().set_modified(orig_mtime),
+    )
+    .unwrap();
+    move_package_root_change_times(&restored_pkg_dir);
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let s2 = new_store();
+    let self_reused = s2
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&self_key),
+            source_sri: self_sri.clone(),
+            object_dir: self_obj.path,
+            deps: self_deps.clone(),
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(!self_reused.freshly_populated);
+
+    {
+        let _guard = crate::v2::override_trust_restored_store_for_test(Some(true));
+        let restored_reused = s2
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: Arc::clone(&restored_key),
+                source_sri: restored_sri.clone(),
+                object_dir: restored_obj.path,
+                deps: vec![],
+                platform: Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        assert!(!restored_reused.freshly_populated);
+    }
+    s2.flush_warm_link_index();
+
+    let s3 = new_store();
+    assert!(
+        s3.try_warm_link_hit(&self_key, &self_sri, &self_deps)
+            .is_none(),
+        "layout-override entry must never be recorded into warm link index"
+    );
+    assert!(
+        s3.try_warm_link_hit(&restored_key, &restored_sri, &[])
+            .is_none(),
+        "LPM_TRUST_RESTORED_STORE ctime-free match must never be recorded into warm link index"
+    );
+}

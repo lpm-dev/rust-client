@@ -1435,8 +1435,101 @@ pub(super) async fn run_online_fetch_phase(
     let mut v2_event_link_handles: Vec<V2LinkHandle> = Vec::new();
     fetch_stage_timings.plan_ms = fetch_plan_start.elapsed().as_millis();
     let v2_prevalidate_start = Instant::now();
+    // Invert warm lookup order: check `links/<graph-key>/` via WarmLinkIndex
+    // FIRST before touching `objects/<sri>/`. Every hit is already materialized
+    // and verified in the virtual store, skipping both object prevalidation and
+    // per-package blocking link tasks.
+    let mut warm_link_hits: HashMap<lpm_common::PackageInstanceId, V2LinkTaskResult> =
+        HashMap::new();
+    if !force
+        && v2_mode
+        && v2_event_driven
+        && workspace_coordinator.is_none()
+        && let (Some(store_v2), Some(plan)) = (store_v2_handle.as_ref(), v2_plan.as_ref())
+    {
+        let probe_targets: Vec<Arc<lpm_linker::v2::V2Target>> = packages
+            .iter()
+            .filter(|p| {
+                !matches!(
+                    p.source_kind(),
+                    Ok(lpm_lockfile::Source::Directory { .. })
+                        | Ok(lpm_lockfile::Source::Link { .. })
+                ) && !matches!(
+                    p.source_kind(),
+                    Ok(lpm_lockfile::Source::Tarball { url }) if url.starts_with("file:")
+                )
+            })
+            .filter_map(|p| {
+                p.instance_id
+                    .and_then(|id| v2_target_by_instance.get(&id).cloned())
+            })
+            .collect();
+        if !probe_targets.is_empty() {
+            let store_v2_bg = std::sync::Arc::clone(store_v2);
+            let plan_bg = std::sync::Arc::clone(plan);
+            let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> =
+                tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
+                    if !store_v2_bg.warm_link_index_has_entries() {
+                        return Ok(Vec::new());
+                    }
+                    use rayon::prelude::*;
+                    let probe_one = |target: &Arc<lpm_linker::v2::V2Target>| -> Result<
+                        Option<(lpm_common::PackageInstanceId, V2LinkTaskResult)>,
+                        LpmError,
+                    > {
+                        match lpm_linker::v2::link_v2_try_warm_hit(&plan_bg, target, &store_v2_bg)?
+                        {
+                            Some((materialized, timings)) => Ok(Some((
+                                target.instance_id,
+                                V2LinkTaskResult {
+                                    materialized,
+                                    freshly_populated: false,
+                                    ms: timings.total_ms,
+                                    timings,
+                                    waits: LinkTaskWaits::default(),
+                                    joined: false,
+                                },
+                            ))),
+                            None => Ok(None),
+                        }
+                    };
+                    let results: Result<Vec<_>, LpmError> = if probe_targets.len() >= 64 {
+                        probe_targets.par_iter().map(probe_one).collect()
+                    } else {
+                        probe_targets.iter().map(probe_one).collect()
+                    };
+                    Ok(results?.into_iter().flatten().collect())
+                })
+                .await
+                .map_err(|e| LpmError::Store(format!("warm link probe task failed: {e}")))??;
+            for (id, result) in probed {
+                warm_link_hits.insert(id, result);
+            }
+        }
+    }
+
+    let packages_needing_object_check: Vec<InstallPackage> = if warm_link_hits.is_empty() {
+        Vec::new()
+    } else {
+        packages
+            .iter()
+            .filter(|p| {
+                p.instance_id
+                    .is_none_or(|id| !warm_link_hits.contains_key(&id))
+            })
+            .cloned()
+            .collect()
+    };
+    let prevalidate_slice: &[InstallPackage] = if warm_link_hits.is_empty() {
+        &packages
+    } else {
+        &packages_needing_object_check
+    };
+
     let checked_pins = match store_v2_handle.as_deref() {
-        Some(store_v2) if !force && v2_mode => checked_pins_in_store(&packages, store_v2),
+        Some(store_v2) if !force && v2_mode && !prevalidate_slice.is_empty() => {
+            checked_pins_in_store(prevalidate_slice, store_v2)
+        }
         _ => HashMap::new(),
     };
     // What the store holds for the packages found through `checked_pins`,
@@ -1444,11 +1537,11 @@ pub(super) async fn run_online_fetch_phase(
     // install, so they stay apart from `integrity_map` and out of the
     // lockfile.
     let mut stored_integrities: HashMap<String, String> = HashMap::new();
-    let v2_reusable_prevalidation = if !force && v2_mode {
+    let v2_reusable_prevalidation = if !force && v2_mode && !prevalidate_slice.is_empty() {
         match store_v2_handle.as_ref() {
             Some(store_v2) => {
                 prevalidate_v2_reusable_objects(
-                    &packages,
+                    prevalidate_slice,
                     &checked_pins,
                     std::sync::Arc::clone(store_v2),
                 )
@@ -1579,6 +1672,21 @@ pub(super) async fn run_online_fetch_phase(
         // wastes network on every package. Mock-registry workflow tests also
         // expect one tarball request per package.
         let package_key = install_pkg_key(p);
+        if !warm_link_hits.is_empty()
+            && let Some(instance_id) = p.instance_id
+            && let Some(ready) = warm_link_hits.remove(&instance_id)
+        {
+            let classification_start = timing_detail_start(fetch_detail_timing_enabled);
+            cached += 1;
+            spec_tracker.mark_consumed_if_completed(&package_key);
+            fetch_stage_timings.link_dispatch_count += 1;
+            v2_event_link_handles.push(V2LinkHandle::Ready(Box::new(ready)));
+            record_timing_detail_ms(
+                &mut fetch_stage_timings.cache_classify_v2_reusable_hit_ms,
+                classification_start,
+            );
+            continue;
+        }
         let freshly_pre_resolved = fresh_non_registry_materialized.contains(&package_key);
         let pin = p.integrity.as_deref();
         let stored_sri = pin.map(|pin| checked_pins.get(&package_key).map_or(pin, String::as_str));

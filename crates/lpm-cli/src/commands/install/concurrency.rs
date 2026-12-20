@@ -83,6 +83,7 @@ pub(super) type LinkHandle =
     tokio::task::JoinHandle<Result<(MaterializedPackage, lpm_linker::OnePackageResult), LpmError>>;
 
 pub(super) enum V2LinkHandle {
+    Ready(Box<V2LinkTaskResult>),
     Task(tokio::task::JoinHandle<Result<V2LinkTaskResult, LpmError>>),
     Batched(tokio::sync::oneshot::Receiver<Result<V2LinkTaskResult, LpmError>>),
     Workspace(workspace_materialization::WorkspaceLinkHandle),
@@ -91,13 +92,14 @@ pub(super) enum V2LinkHandle {
 impl V2LinkHandle {
     pub(super) fn dispatched(&self) -> bool {
         match self {
-            Self::Task(_) | Self::Batched(_) => true,
+            Self::Ready(_) | Self::Task(_) | Self::Batched(_) => true,
             Self::Workspace(handle) => handle.performed(),
         }
     }
 
     pub(super) async fn wait(self) -> Result<V2LinkTaskResult, LpmError> {
         match self {
+            Self::Ready(result) => Ok(*result),
             Self::Task(handle) => handle.await.map_err(|error| {
                 LpmError::Internal(format!("virtual-store link task panicked: {error}"))
             })?,

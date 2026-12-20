@@ -784,6 +784,7 @@ pub fn compute_blocked_packages_with_metadata(
             advisor_approvals,
             execution_exclusions: None,
             registry_packages: None,
+            scriptless_pkg_dirs: None,
         },
     )
     .expect("valid test package manifests")
@@ -824,6 +825,9 @@ pub(crate) struct BlockedSetCaptureOptions<'a> {
     /// The install's registry packages, by which a dependency that only
     /// declares a green tool's name is told from the tool's publisher.
     pub(crate) registry_packages: Option<&'a crate::commands::rebuild::RegistryPackages>,
+    /// Materialized package directories verified during this install's store
+    /// warm-index pass to have neither install-phase scripts nor `binding.gyp`.
+    pub(crate) scriptless_pkg_dirs: Option<&'a HashSet<PathBuf>>,
 }
 
 fn compute_blocked_packages_with_metadata_and_baseline(
@@ -858,6 +862,11 @@ fn compute_blocked_packages_with_metadata_and_baseline(
                 integrity.clone(),
                 package.instance_id,
             ))
+        {
+            return Ok(None);
+        }
+        if let Some(set) = extras.scriptless_pkg_dirs
+            && set.contains(pkg_dir)
         {
             return Ok(None);
         }
@@ -995,10 +1004,21 @@ fn compute_blocked_packages_with_metadata_and_baseline(
     };
 
     let walk_start = std::time::Instant::now();
-    // Avoid initializing Rayon's global thread pool for typical installs;
-    // sequential scanning takes < 1 ms and avoids ~8-15 MiB thread-pool RSS.
+    // Skip parallel Rayon dispatch when few unverified manifests remain to read.
     const PARALLEL_BLOCKED_SCAN_THRESHOLD: usize = 512;
-    let rows: Result<Vec<_>, LpmError> = if installed.len() >= PARALLEL_BLOCKED_SCAN_THRESHOLD {
+    let use_parallel = installed.len() >= PARALLEL_BLOCKED_SCAN_THRESHOLD
+        && match extras.scriptless_pkg_dirs {
+            Some(verified) => {
+                installed
+                    .iter()
+                    .filter(|pkg| !verified.contains(&pkg.package_dir))
+                    .take(PARALLEL_BLOCKED_SCAN_THRESHOLD)
+                    .count()
+                    >= PARALLEL_BLOCKED_SCAN_THRESHOLD
+            }
+            None => true,
+        };
+    let rows: Result<Vec<_>, LpmError> = if use_parallel {
         installed.par_iter().map(per_pkg).collect()
     } else {
         installed.iter().map(per_pkg).collect()
@@ -1214,6 +1234,7 @@ pub fn capture_blocked_set_after_install_with_metadata_and_exclusions(
             advisor_approvals,
             execution_exclusions,
             registry_packages: None,
+            scriptless_pkg_dirs: None,
         },
     )
 }
@@ -2141,6 +2162,7 @@ mod tests {
                     advisor_approvals: None,
                     execution_exclusions: exclusions,
                     registry_packages: None,
+                    scriptless_pkg_dirs: None,
                 },
             )
             .unwrap()

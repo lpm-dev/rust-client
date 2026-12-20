@@ -120,6 +120,55 @@ pub fn compute_script_hash_with_phase_bodies(
         .flatten()
 }
 
+/// Returns `Ok(true)` iff `manifest_text` (together with `has_binding_gyp`) is
+/// valid under [`try_compute_script_hash_with_phase_bodies`] rules and produces
+/// zero executed install phases. Malformed manifests, non-object `scripts`, or
+/// non-string executed phase entries return `Err` so callers fail closed.
+pub fn manifest_text_is_scriptless(
+    manifest_text: &str,
+    has_binding_gyp: bool,
+) -> Result<bool, lpm_common::LpmError> {
+    let trimmed = lpm_common::strip_utf8_bom_str(manifest_text);
+    let manifest: ScriptHashManifest = serde_json::from_str(trimmed).map_err(|error| {
+        if trimmed.trim_start().starts_with('{') {
+            lpm_common::LpmError::Store(format!("installed manifest is malformed: {error}"))
+        } else {
+            lpm_common::LpmError::Store("installed manifest must contain a JSON object".into())
+        }
+    })?;
+    let no_scripts = serde_json::Map::new();
+    let scripts = match manifest.scripts.as_ref() {
+        Some(scripts) => scripts.as_object().ok_or_else(|| {
+            lpm_common::LpmError::Store("installed manifest has a non-object scripts field".into())
+        })?,
+        None => &no_scripts,
+    };
+    if crate::native_build::scripts_leave_install_to_binding_gyp(
+        scripts.get("install").and_then(serde_json::Value::as_str),
+        scripts
+            .get("preinstall")
+            .and_then(serde_json::Value::as_str),
+        manifest.gypfile,
+    ) && has_binding_gyp
+    {
+        return Ok(false);
+    }
+    for phase in EXECUTED_INSTALL_PHASES {
+        let body = match scripts.get(*phase) {
+            Some(value) => value.as_str().ok_or_else(|| {
+                lpm_common::LpmError::Store(format!(
+                    "installed manifest has a non-string {phase} script"
+                ))
+            })?,
+            None => "",
+        };
+        if !body.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Partial `package.json` view extracting only `scripts` and `gypfile` while
 /// still validating the full JSON syntax and skipping all other fields without
 /// allocating a `serde_json::Value` DOM.

@@ -830,28 +830,27 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let linked_count_atomic = AtomicUsize::new(0);
+    let materialize_unpatched =
+        |v2t: &&lpm_linker::v2::V2Target| -> Result<MaterializedPackage, LpmError> {
+            if let Some((mat, _)) = lpm_linker::v2::link_v2_try_warm_hit(&plan, v2t, store_v2)? {
+                return Ok(mat);
+            }
+            let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
+            if fresh {
+                linked_count_atomic.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(mat)
+        };
     let unpatched_results: Vec<Result<MaterializedPackage, LpmError>> =
         if unpatched_targets.len() > lpm_linker::v2::V2_LINK_PARALLEL_THRESHOLD {
             unpatched_targets
                 .par_iter()
-                .map(|v2t| {
-                    let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
-                    if fresh {
-                        linked_count_atomic.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(mat)
-                })
+                .map(materialize_unpatched)
                 .collect()
         } else {
             unpatched_targets
                 .iter()
-                .map(|v2t| {
-                    let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
-                    if fresh {
-                        linked_count_atomic.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(mat)
-                })
+                .map(materialize_unpatched)
                 .collect()
         };
     let mut materialized = Vec::with_capacity(target_total);
@@ -1132,10 +1131,11 @@ pub(super) async fn run_online_link_phase(
             }
         } else {
             let v2_targets = build_v2_targets(packages, link_targets)?;
+            let store_for_link = store_v2.clone().with_warm_link_index_bypassed(force);
             let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
                 project_dir,
                 v2_targets,
-                store_v2,
+                &store_for_link,
                 lpm_root,
                 linker_mode,
                 package_name,
@@ -1321,23 +1321,26 @@ pub(super) async fn run_link_and_finish(
     let authoritative_peer_context = !used_lockfile || lockfile_peer_context_authoritative;
     let link_start = Instant::now();
     let mut pre_sealed_patch_counts = SealedV2PatchCounts::new();
-    let mut link_result = if store_version.uses_virtual_store() {
-        let store_v2 = Arc::new(
+    let store_v2_for_offline = store_version.uses_virtual_store().then(|| {
+        Arc::new(
             lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
                 lpm_root,
                 store_version,
                 object_integrity_policy,
                 security_analysis_policy,
-            ),
-        );
+            )
+            .with_warm_link_index_bypassed(force),
+        )
+    });
+    let mut link_result = if let Some(store_v2) = store_v2_for_offline.as_ref() {
         // A replay links copies of local folders as the folders are now,
         // and makes a copy no earlier install left in the store.
-        populate_local_folder_objects(project_dir, &link_targets, &store_v2).await?;
+        populate_local_folder_objects(project_dir, &link_targets, store_v2).await?;
         let v2_targets = build_v2_targets(&packages, &link_targets)?;
         let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
             project_dir,
             v2_targets,
-            &store_v2,
+            store_v2,
             lpm_root,
             linker_mode,
             pkg.name.as_deref(),
@@ -1396,13 +1399,6 @@ pub(super) async fn run_link_and_finish(
     // path; the underlying clone is one HashMap and patches are rare,
     // so the cost is negligible.
     let current_patches = current_patches_for_link;
-    let store_v2_for_offline = store_version.uses_virtual_store().then(|| {
-        lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
-            lpm_root,
-            store_version,
-            object_integrity_policy,
-        )
-    });
     let ApplyPatchesOutcome {
         applied: applied_patches,
         unused: unused_patches,
@@ -1423,7 +1419,7 @@ pub(super) async fn run_link_and_finish(
     )?;
 
     if !applied_patches.is_empty()
-        && let Some(store_v2) = store_v2_for_offline.as_ref()
+        && let Some(store_v2) = store_v2_for_offline.as_deref()
         && let Some(bin_linked) = refresh_links_after_patches(
             project_dir,
             &packages,
@@ -1445,7 +1441,7 @@ pub(super) async fn run_link_and_finish(
         build_materialized_baseline_index(
             &packages,
             &link_result.materialized,
-            store_v2_for_offline.as_ref(),
+            store_v2_for_offline.as_deref(),
         )
     });
 
@@ -1475,7 +1471,20 @@ pub(super) async fn run_link_and_finish(
         crate::capability::CapabilitySet::from_project(&project_dir.join("package.json"))
             .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
     let offline_user_bound = crate::security_approval::authorized_capability_user_bound();
-    let all_trusted_for_auto_build =
+    let no_trusted_entries = match &policy.trusted_dependencies {
+        lpm_workspace::TrustedDependencies::Legacy(entries) => entries.is_empty(),
+        lpm_workspace::TrustedDependencies::Rich(entries) => entries.is_empty(),
+    };
+    let all_trusted_for_auto_build = if auto_build
+        || script_policy_cfg.auto_build
+        || effective_policy == crate::script_policy_config::ScriptPolicy::Allow
+        || force_security_floor
+        || (effective_policy == crate::script_policy_config::ScriptPolicy::Deny
+            && no_trusted_entries
+            && script_policy_cfg.trusted_scopes.is_empty())
+    {
+        false
+    } else {
         crate::commands::rebuild::all_scripted_packages_trusted_in_context(
             lpm_root,
             &installed_with_integrity,
@@ -1489,13 +1498,23 @@ pub(super) async fn run_link_and_finish(
             None,
             baseline_index.as_ref(),
             Some(&registry_packages),
-        );
+        )
+    };
     let auto_build_attempted = should_auto_build(
         auto_build,
         script_policy_cfg.auto_build,
         all_trusted_for_auto_build,
         effective_policy,
     );
+
+    let verified_scriptless_pkg_dirs = if applied_patches.is_empty() {
+        store_v2_for_offline
+            .as_deref()
+            .map(lpm_store::v2::Store::verified_scriptless_pkg_dirs)
+            .filter(|set| !set.is_empty())
+    } else {
+        None
+    };
 
     let capture_packages = resolve_blocked_capture_packages(
         project_dir,
@@ -1515,6 +1534,7 @@ pub(super) async fn run_link_and_finish(
             advisor_approvals: None,
             execution_exclusions: None,
             registry_packages: Some(&registry_packages),
+            scriptless_pkg_dirs: verified_scriptless_pkg_dirs.as_ref(),
         },
     )?;
 
@@ -1575,6 +1595,7 @@ pub(super) async fn run_link_and_finish(
                 advisor_approvals: None,
                 execution_exclusions: Some(&execution_exclusions),
                 registry_packages: Some(&registry_packages),
+                scriptless_pkg_dirs: None,
             },
         )?;
 

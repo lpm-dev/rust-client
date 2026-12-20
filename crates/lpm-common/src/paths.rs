@@ -1786,6 +1786,16 @@ pub fn acquire_single_file_exclusive_lock(
     acquire_single_file_exclusive(file, Some(&mut on_first_contention))
 }
 
+/// Like [`acquire_single_file_exclusive_lock`], waiting at most `timeout`
+/// before returning `Ok(None)`.
+pub fn acquire_single_file_exclusive_lock_within(
+    lock_path: impl AsRef<Path>,
+    timeout: std::time::Duration,
+) -> Result<Option<SingleFileExclusiveLockHandle>, LpmError> {
+    let file = open_lock_file(lock_path.as_ref())?;
+    acquire_single_file_exclusive_lock_from_file_within(file, timeout)
+}
+
 /// [`acquire_single_file_exclusive_lock`] for async callers. The wait runs on
 /// a thread of its own, since another process can hold the lock for as long
 /// as it likes, and it stops once the returned future is dropped.
