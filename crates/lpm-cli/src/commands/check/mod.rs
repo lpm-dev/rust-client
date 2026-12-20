@@ -20,6 +20,7 @@ struct Prepared {
     entry: PathBuf,
     path: Option<String>,
     arguments: Arguments,
+    gomaxprocs: Option<usize>,
 }
 
 fn preflight(cwd: &Path, args: &[String]) -> Result<(), LpmError> {
@@ -54,6 +55,7 @@ fn prepare_tsc(
         entry,
         path: Some(runtimes.path_for(cwd)?),
         arguments,
+        gomaxprocs: None,
     })
 }
 
@@ -62,6 +64,9 @@ fn build_check_command(cwd: &Path, task: &Prepared) -> Command {
     command.args(&task.arguments.values).current_dir(cwd);
     if let Some(path) = &task.path {
         command.env("PATH", path);
+    }
+    if let Some(procs) = task.gomaxprocs {
+        command.env("GOMAXPROCS", procs.to_string());
     }
     command
 }
@@ -369,6 +374,7 @@ pub fn try_check_sync(
                 entry,
                 path: None,
                 arguments,
+                gomaxprocs: None,
             }
         }
     };
@@ -416,6 +422,7 @@ pub async fn check(
                 entry: lpm_plugin::ensure_engine("tsgo", pin.as_deref(), json_output).await?,
                 path: None,
                 arguments,
+                gomaxprocs: None,
             }
         }
     };
@@ -591,6 +598,13 @@ pub async fn workspace(
     } else {
         None
     };
+    let limit = std::thread::available_parallelism().map_or(4, |count| count.get());
+    let tsgo_gomaxprocs = if targets.len() > 1 && std::env::var_os("GOMAXPROCS").is_none() {
+        let active = limit.min(targets.len()).max(1);
+        (active > 1).then_some((limit / active).max(1))
+    } else {
+        None
+    };
     let tasks = graph
         .members
         .iter()
@@ -612,6 +626,7 @@ pub async fn workspace(
                             entry,
                             path: None,
                             arguments: plan.arguments,
+                            gomaxprocs: tsgo_gomaxprocs,
                         }
                     }
                     CheckEngine::Tsc => runtimes
@@ -637,7 +652,6 @@ pub async fn workspace(
     } else {
         StdioMode::Inherit
     };
-    let limit = std::thread::available_parallelism().map_or(4, |count| count.get());
     let mut running = FuturesUnordered::new();
     let mut results = Vec::with_capacity(targets.len());
     loop {

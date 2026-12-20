@@ -504,8 +504,13 @@ impl PublishWorkspaceGeneration {
     }
 
     fn is_current(&self, root_dir: &cap_std::fs::Dir) -> Result<bool, WorkspaceError> {
+        let mut parent_cache = OpenParentDirCache::default();
         for expected in &self.entries {
-            let Some(metadata) = workspace_generation_metadata(root_dir, &expected.relative_path)?
+            let Some(metadata) = workspace_generation_metadata_cached(
+                root_dir,
+                &mut parent_cache,
+                &expected.relative_path,
+            )?
             else {
                 return Ok(false);
             };
@@ -519,6 +524,121 @@ impl PublishWorkspaceGeneration {
         }
         Ok(true)
     }
+}
+
+#[derive(Default)]
+struct OpenParentDirCache {
+    last_parent: Option<(PathBuf, cap_std::fs::Dir)>,
+}
+
+impl OpenParentDirCache {
+    fn open_dir_cached(
+        &mut self,
+        root_dir: &cap_std::fs::Dir,
+        relative: &Path,
+    ) -> Result<Option<cap_std::fs::Dir>, WorkspaceError> {
+        use cap_fs_ext::DirExt as _;
+
+        if relative.as_os_str().is_empty() {
+            return root_dir.try_clone().map(Some).map_err(|error| {
+                WorkspaceError::Io(format!("failed to clone workspace root handle: {error}"))
+            });
+        }
+        let parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
+        let Some(leaf) = relative.file_name() else {
+            return open_relative_directory(root_dir, relative);
+        };
+        if parent_path.as_os_str().is_empty() {
+            return match root_dir.open_dir_nofollow(leaf) {
+                Ok(child) => Ok(Some(child)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(WorkspaceError::Io(format!(
+                    "failed to open workspace directory {} safely: {error}",
+                    relative.display()
+                ))),
+            };
+        }
+        if self
+            .last_parent
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != parent_path)
+        {
+            let Some(parent_dir) = open_relative_directory(root_dir, parent_path)? else {
+                return Ok(None);
+            };
+            self.last_parent = Some((parent_path.to_path_buf(), parent_dir));
+        }
+        let (_, parent_dir) = self.last_parent.as_ref().expect("parent cache populated");
+        match parent_dir.open_dir_nofollow(leaf) {
+            Ok(child) => Ok(Some(child)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(WorkspaceError::Io(format!(
+                "failed to open workspace directory {} safely: {error}",
+                relative.display()
+            ))),
+        }
+    }
+
+    fn symlink_metadata_cached(
+        &mut self,
+        root_dir: &cap_std::fs::Dir,
+        relative_path: &Path,
+    ) -> Result<Option<cap_std::fs::Metadata>, WorkspaceError> {
+        if relative_path.as_os_str().is_empty() {
+            return match root_dir.dir_metadata() {
+                Ok(metadata) => Ok(Some(metadata)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(WorkspaceError::Io(format!(
+                    "failed to inspect workspace generation path {}: {error}",
+                    relative_path.display()
+                ))),
+            };
+        }
+        let parent_path = relative_path.parent().unwrap_or_else(|| Path::new(""));
+        let Some(leaf) = relative_path.file_name() else {
+            return workspace_generation_metadata(root_dir, relative_path);
+        };
+        if parent_path.as_os_str().is_empty() {
+            return match root_dir.symlink_metadata(leaf) {
+                Ok(metadata) => Ok(Some(metadata)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(WorkspaceError::Io(format!(
+                    "failed to inspect workspace generation path {}: {error}",
+                    relative_path.display()
+                ))),
+            };
+        }
+        if self
+            .last_parent
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != parent_path)
+        {
+            match open_relative_directory(root_dir, parent_path) {
+                Ok(Some(parent_dir)) => {
+                    self.last_parent = Some((parent_path.to_path_buf(), parent_dir));
+                }
+                Ok(None) => return Ok(None),
+                Err(_) => return Ok(None),
+            }
+        }
+        let (_, parent_dir) = self.last_parent.as_ref().expect("parent cache populated");
+        match parent_dir.symlink_metadata(leaf) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(WorkspaceError::Io(format!(
+                "failed to inspect workspace generation path {}: {error}",
+                relative_path.display()
+            ))),
+        }
+    }
+}
+
+fn workspace_generation_metadata_cached(
+    root_dir: &cap_std::fs::Dir,
+    parent_cache: &mut OpenParentDirCache,
+    relative_path: &Path,
+) -> Result<Option<cap_std::fs::Metadata>, WorkspaceError> {
+    parent_cache.symlink_metadata_cached(root_dir, relative_path)
 }
 
 fn capture_workspace_generation_entry(
@@ -3058,10 +3178,13 @@ fn discover_members_from_open_root(
     let member_scan =
         discover_member_paths_from_open_root(root_path, root_dir, &inclusions, &exclusions)?;
     let mut members = Vec::with_capacity(member_scan.member_paths.len());
+    let mut parent_cache = OpenParentDirCache::default();
     for relative in member_scan.member_paths {
-        let directory = open_relative_directory(root_dir, &relative)?.ok_or_else(|| {
-            WorkspaceError::NotFound(root_path.join(&relative).display().to_string())
-        })?;
+        let directory = parent_cache
+            .open_dir_cached(root_dir, &relative)?
+            .ok_or_else(|| {
+                WorkspaceError::NotFound(root_path.join(&relative).display().to_string())
+            })?;
         let display_path = root_path.join(&relative).join("package.json");
         let package = read_member(&directory, Path::new("package.json"), &display_path)?;
         members.push(WorkspaceMember {
@@ -3109,13 +3232,21 @@ fn discover_member_paths_from_open_root(
                 ))
             })?
             .to_path_buf();
-        if open_relative_directory(root_dir, &scan_relative)?.is_none() {
+        let Some(scan_dir) = open_relative_directory(root_dir, &scan_relative)? else {
             continue;
-        }
-        let mut pending = vec![(scan_relative, inclusion.scan_root_depth)];
-        while let Some((relative, depth)) = pending.pop() {
-            let Some(directory) = open_relative_directory(root_dir, &relative)? else {
-                continue;
+        };
+        let mut parent_cache = OpenParentDirCache::default();
+        let mut pending: Vec<(PathBuf, usize, Option<cap_std::fs::Dir>)> =
+            vec![(scan_relative, inclusion.scan_root_depth, Some(scan_dir))];
+        while let Some((relative, depth, open_dir)) = pending.pop() {
+            let directory = match open_dir {
+                Some(dir) => dir,
+                None => {
+                    let Some(dir) = parent_cache.open_dir_cached(root_dir, &relative)? else {
+                        continue;
+                    };
+                    dir
+                }
             };
             retain_workspace_scan_path(&relative, &mut retained_path_bytes)?;
             directories.insert(relative.clone());
@@ -3177,20 +3308,49 @@ fn discover_member_paths_from_open_root(
                 if name == "node_modules" {
                     continue;
                 }
-                let metadata = directory
-                    .symlink_metadata(Path::new(&name))
-                    .map_err(|error| {
-                        WorkspaceError::Io(format!(
-                            "failed to inspect {}: {error}",
-                            root_path.join(&relative).join(&name).display()
-                        ))
-                    })?;
-                if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                // Fast-path via readdir `d_type` skips `lstat` on every regular
+                // file; Windows reparse points and unknown d_types still stat.
+                let fast_skip = match entry.file_type() {
+                    Ok(ft) if ft.is_file() || ft.is_symlink() => true,
+                    Ok(ft) if ft.is_dir() => {
+                        #[cfg(windows)]
+                        {
+                            false
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if fast_skip {
                     continue;
+                }
+                #[cfg(not(windows))]
+                let is_known_real_dir = entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
+                #[cfg(windows)]
+                let is_known_real_dir = false;
+
+                if !is_known_real_dir {
+                    let metadata =
+                        directory
+                            .symlink_metadata(Path::new(&name))
+                            .map_err(|error| {
+                                WorkspaceError::Io(format!(
+                                    "failed to inspect {}: {error}",
+                                    root_path.join(&relative).join(&name).display()
+                                ))
+                            })?;
+                    if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                        continue;
+                    }
                 }
                 let child = relative.join(name);
                 retain_workspace_scan_path(&child, &mut retained_path_bytes)?;
-                pending.push((child, depth + 1));
+                pending.push((child, depth + 1, None));
             }
         }
     }

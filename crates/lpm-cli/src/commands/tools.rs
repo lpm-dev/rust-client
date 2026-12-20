@@ -518,6 +518,20 @@ fn build_oxfmt_workspace_invocation<'a>(
     (cwd, oxfmt_args)
 }
 
+fn build_oxlint_workspace_args(args: &[String], thread_budget: Option<usize>) -> Vec<String> {
+    let mut oxlint_args = args.to_vec();
+    if let Some(threads) = thread_budget
+        && !oxfmt_args_specify_option(args, "--threads", None)
+        && !args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
+    {
+        oxlint_args.insert(0, format!("--threads={threads}"));
+    }
+    oxlint_args
+}
+
 fn validate_fmt_args(args: &[String], check: bool) -> Result<(), LpmError> {
     if !check {
         return Ok(());
@@ -2143,10 +2157,31 @@ async fn run_selected_members(
     workspace_concurrency: usize,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 ) -> Result<Vec<MemberResult>, LpmError> {
-    let (mut unmet, mut ready) = selected_schedule_state(ws_graph, target_set)?;
+    let lint_uses_type_aware = tool == MemberTool::Lint
+        && (lint_args_need_tsgolint(&args)
+            || prepared_plugins.as_ref().is_some_and(|plugins| {
+                plugins
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.as_ref().is_ok_and(|p| p.tsgolint_bin.is_some()))
+            }));
+    let barrier_free =
+        tool == MemberTool::Fmt || (tool == MemberTool::Lint && !lint_uses_type_aware);
+    let (mut unmet, mut ready) = if barrier_free {
+        let mut selected: Vec<usize> = target_set.iter().copied().collect();
+        selected.sort_unstable();
+        (
+            vec![0usize; ws_graph.members.len()],
+            std::collections::VecDeque::from(selected),
+        )
+    } else {
+        selected_schedule_state(ws_graph, target_set)?
+    };
     let mut in_flight = FuturesUnordered::new();
     let mut indexed_results = Vec::with_capacity(target_set.len());
-    let fmt_thread_budget = if tool == MemberTool::Fmt && target_set.len() > 1 {
+    let tool_thread_budget = if matches!(tool, MemberTool::Fmt | MemberTool::Lint)
+        && target_set.len() > 1
+    {
         let active = workspace_concurrency.min(target_set.len()).max(1);
         if active > 1 {
             let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
@@ -2170,7 +2205,7 @@ async fn run_selected_members(
                 tool,
                 Arc::clone(&args),
                 check,
-                fmt_thread_budget,
+                tool_thread_budget,
                 stdio,
                 prepared_plugins,
                 runner_tasks.and_then(|tasks| tasks.get(index)).cloned(),
@@ -2182,13 +2217,15 @@ async fn run_selected_members(
             break;
         };
         indexed_results.push((index, result));
-        for &dependent in &ws_graph.reverse_edges[index] {
-            if !target_set.contains(&dependent) {
-                continue;
-            }
-            unmet[dependent] -= 1;
-            if unmet[dependent] == 0 {
-                ready.push_back(dependent);
+        if !barrier_free {
+            for &dependent in &ws_graph.reverse_edges[index] {
+                if !target_set.contains(&dependent) {
+                    continue;
+                }
+                unmet[dependent] -= 1;
+                if unmet[dependent] == 0 {
+                    ready.push_back(dependent);
+                }
             }
         }
     }
@@ -2276,7 +2313,10 @@ async fn run_one_member(
                             fmt_thread_budget,
                         )
                     } else {
-                        (member_dir, args.to_vec())
+                        (
+                            member_dir,
+                            build_oxlint_workspace_args(&args, fmt_thread_budget),
+                        )
                     };
                     let extra_env: Vec<(&str, &std::ffi::OsStr)> = prepared
                         .tsgolint_bin

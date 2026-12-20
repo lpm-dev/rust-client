@@ -186,8 +186,490 @@ impl<'de> Deserialize<'de> for PackageJson {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        package_json_from_value(&value).map_err(serde::de::Error::custom)
+        struct LossyString(Option<String>);
+        impl<'de> Deserialize<'de> for LossyString {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = LossyString;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(LossyString(Some(v.to_owned())))
+                    }
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        v: String,
+                    ) -> Result<Self::Value, E> {
+                        Ok(LossyString(Some(v)))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(LossyString(None))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(LossyString(None))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(LossyString(None))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(LossyString(None))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyString(None))
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyString(None))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(LossyString(None))
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        Ok(LossyString(None))
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+
+        struct LossyBool(Option<bool>);
+        impl<'de> Deserialize<'de> for LossyBool {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = LossyBool;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                        Ok(LossyBool(Some(v)))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(LossyBool(None))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(LossyBool(None))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(LossyBool(None))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(LossyBool(None))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyBool(None))
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyBool(None))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(LossyBool(None))
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        Ok(LossyBool(None))
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+
+        struct LossyStringMap(HashMap<String, String>);
+        impl<'de> Deserialize<'de> for LossyStringMap {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = LossyStringMap;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                        while let Some((k, v)) = map.next_entry::<String, LossyString>()? {
+                            if let Some(s) = v.0 {
+                                out.insert(k, s);
+                            }
+                        }
+                        Ok(LossyStringMap(out))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(LossyStringMap(HashMap::new()))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(LossyStringMap(HashMap::new()))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(LossyStringMap(HashMap::new()))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(LossyStringMap(HashMap::new()))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(LossyStringMap(HashMap::new()))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyStringMap(HashMap::new()))
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyStringMap(HashMap::new()))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(LossyStringMap(HashMap::new()))
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+
+        struct LossyStringVec(Vec<String>);
+        impl<'de> Deserialize<'de> for LossyStringVec {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = LossyStringVec;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                        while let Some(v) = seq.next_element::<LossyString>()? {
+                            if let Some(s) = v.0 {
+                                out.push(s);
+                            }
+                        }
+                        Ok(LossyStringVec(out))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(LossyStringVec(Vec::new()))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(LossyStringVec(Vec::new()))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(LossyStringVec(Vec::new()))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(LossyStringVec(Vec::new()))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(LossyStringVec(Vec::new()))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyStringVec(Vec::new()))
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyStringVec(Vec::new()))
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        Ok(LossyStringVec(Vec::new()))
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+
+        struct LossyBinConfig(Option<BinConfig>);
+        impl<'de> Deserialize<'de> for LossyBinConfig {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = LossyBinConfig;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(LossyBinConfig(Some(BinConfig::Single(v.to_owned()))))
+                    }
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        v: String,
+                    ) -> Result<Self::Value, E> {
+                        Ok(LossyBinConfig(Some(BinConfig::Single(v))))
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                        while let Some((k, v)) = map.next_entry::<String, LossyString>()? {
+                            if let Some(s) = v.0 {
+                                out.insert(k, s);
+                            }
+                        }
+                        Ok(LossyBinConfig(Some(BinConfig::Map(out))))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(LossyBinConfig(None))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(LossyBinConfig(None))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(LossyBinConfig(None))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(LossyBinConfig(None))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyBinConfig(None))
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyBinConfig(None))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(LossyBinConfig(None))
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+
+        struct LossyPublishConfig(PublishConfig);
+        impl<'de> Deserialize<'de> for LossyPublishConfig {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = LossyPublishConfig;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut directory = None;
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            if key == "directory" {
+                                directory = map.next_value::<LossyString>()?.0;
+                            } else {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                        Ok(LossyPublishConfig(PublishConfig { directory }))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(LossyPublishConfig(PublishConfig::default()))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(LossyPublishConfig(PublishConfig::default()))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(LossyPublishConfig(PublishConfig::default()))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(LossyPublishConfig(PublishConfig::default()))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(LossyPublishConfig(PublishConfig::default()))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyPublishConfig(PublishConfig::default()))
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(LossyPublishConfig(PublishConfig::default()))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(LossyPublishConfig(PublishConfig::default()))
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+
+        struct PackageJsonVisitor;
+        impl<'de> serde::de::Visitor<'de> for PackageJsonVisitor {
+            type Value = PackageJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("expected package.json object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut pkg = PackageJson::default();
+                let mut overrides_val: Option<serde_json::Value> = None;
+                let mut resolutions_val: Option<serde_json::Value> = None;
+                let mut workspaces_val: Option<serde_json::Value> = None;
+                let mut lpm_val: Option<serde_json::Value> = None;
+                let mut pnpm_val: Option<serde_json::Value> = None;
+                let mut catalog_val: Option<serde_json::Value> = None;
+                let mut catalogs_val: Option<serde_json::Value> = None;
+
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "name" => pkg.name = map.next_value::<LossyString>()?.0,
+                        "version" => pkg.version = map.next_value::<LossyString>()?.0,
+                        "dependencies" => pkg.dependencies = map.next_value::<LossyStringMap>()?.0,
+                        "devDependencies" => {
+                            pkg.dev_dependencies = map.next_value::<LossyStringMap>()?.0;
+                        }
+                        "peerDependencies" => {
+                            pkg.peer_dependencies = map.next_value::<LossyStringMap>()?.0;
+                        }
+                        "peerDependenciesMeta" => {
+                            let val = map.next_value::<serde_json::Value>()?;
+                            pkg.peer_dependencies_meta = peer_meta_map_from_value(Some(&val));
+                        }
+                        "optionalDependencies" => {
+                            pkg.optional_dependencies = map.next_value::<LossyStringMap>()?.0;
+                        }
+                        "dependenciesMeta" => {
+                            let val = map.next_value::<serde_json::Value>()?;
+                            pkg.dependencies_meta = dependency_meta_map_from_value(Some(&val));
+                        }
+                        "overrides" => {
+                            overrides_val = Some(map.next_value::<serde_json::Value>()?);
+                        }
+                        "resolutions" => {
+                            resolutions_val = Some(map.next_value::<serde_json::Value>()?);
+                        }
+                        "workspaces" => {
+                            workspaces_val = Some(map.next_value::<serde_json::Value>()?);
+                        }
+                        "publishConfig" => {
+                            pkg.publish_config = map.next_value::<LossyPublishConfig>()?.0;
+                        }
+                        "lpm" => {
+                            lpm_val = Some(map.next_value::<serde_json::Value>()?);
+                        }
+                        "engines" => pkg.engines = map.next_value::<LossyStringMap>()?.0,
+                        "packageManager" => {
+                            pkg.package_manager = map.next_value::<LossyString>()?.0;
+                        }
+                        "devEngines" => {
+                            let val = map.next_value::<serde_json::Value>()?;
+                            pkg.dev_engines = dev_engines_from_value(Some(&val));
+                        }
+                        "os" => pkg.os = map.next_value::<LossyStringVec>()?.0,
+                        "cpu" => pkg.cpu = map.next_value::<LossyStringVec>()?.0,
+                        "libc" => pkg.libc = map.next_value::<LossyStringVec>()?.0,
+                        "scripts" => pkg.scripts = map.next_value::<LossyStringMap>()?.0,
+                        "gypfile" => pkg.gypfile = map.next_value::<LossyBool>()?.0,
+                        "bin" => pkg.bin = map.next_value::<LossyBinConfig>()?.0,
+                        "catalog" => {
+                            catalog_val = Some(map.next_value::<serde_json::Value>()?);
+                        }
+                        "catalogs" => {
+                            catalogs_val = Some(map.next_value::<serde_json::Value>()?);
+                        }
+                        "pnpm" => {
+                            pnpm_val = Some(map.next_value::<serde_json::Value>()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let (overrides, mut unsupported_override_values) =
+                    override_map_from_value("overrides", overrides_val.as_ref());
+                let (resolutions, unsupported_resolutions) =
+                    override_map_from_value("resolutions", resolutions_val.as_ref());
+                unsupported_override_values.extend(unsupported_resolutions);
+                let pnpm_overrides = if let Some(pnpm_overrides_val) = pnpm_val
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|pnpm| pnpm.get("overrides"))
+                    .filter(|val| !val.is_null())
+                {
+                    let (parsed_pnpm, unsupported_pnpm) =
+                        override_map_from_value("pnpm.overrides", Some(pnpm_overrides_val));
+                    unsupported_override_values.extend(unsupported_pnpm);
+                    parsed_pnpm
+                } else {
+                    HashMap::new()
+                };
+                pkg.overrides = overrides;
+                pkg.resolutions = resolutions;
+                pkg.pnpm_overrides = pnpm_overrides;
+                pkg.unsupported_override_values = unsupported_override_values;
+
+                if let Some(ws) = workspaces_val
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                {
+                    merge_default_catalog(&mut pkg.catalogs, ws.get("catalog"));
+                    merge_named_catalogs(&mut pkg.catalogs, ws.get("catalogs"));
+                }
+                merge_default_catalog(&mut pkg.catalogs, catalog_val.as_ref());
+                merge_named_catalogs(&mut pkg.catalogs, catalogs_val.as_ref());
+
+                if let Some(ws_val) = workspaces_val {
+                    pkg.workspaces = Some(serde_json::from_value(ws_val).map_err(|e| {
+                        serde::de::Error::custom(format!(
+                            "failed to parse package.json field `workspaces`: {e}"
+                        ))
+                    })?);
+                }
+                if let Some(lpm_v) = lpm_val {
+                    pkg.lpm = Some(serde_json::from_value(lpm_v).map_err(|e| {
+                        serde::de::Error::custom(format!(
+                            "failed to parse package.json field `lpm`: {e}"
+                        ))
+                    })?);
+                }
+                if let Some(pnpm_v) = pnpm_val {
+                    pkg.pnpm = Some(serde_json::from_value(pnpm_v).map_err(|e| {
+                        serde::de::Error::custom(format!(
+                            "failed to parse package.json field `pnpm`: {e}"
+                        ))
+                    })?);
+                }
+
+                Ok(pkg)
+            }
+        }
+
+        deserializer.deserialize_map(PackageJsonVisitor)
     }
 }
 
