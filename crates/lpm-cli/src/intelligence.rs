@@ -103,7 +103,7 @@ const SOURCE_SCAN_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SOURCE_SCAN_MAX_WORKERS: usize = 8;
 const INSTALL_QUALITY_CONCURRENCY: usize = 8;
 const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC02";
-const SOURCE_IMPORT_SCANNER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SOURCE_IMPORT_SCANNER_VERSION: &str = crate::build_version::VERSION;
 const SOURCE_IMPORT_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const SOURCE_IMPORT_CACHE_MAX_ENTRIES: usize = 20_000;
 const SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE: usize = 10_000;
@@ -668,25 +668,42 @@ fn scan_source_imports_with_cache(
         Ok(())
     })();
 
+    let include_declarations = state.options.include_declarations;
     let cancelled = state.is_cancelled();
     let parsed_files = state.parsed_files;
     let imports = std::mem::take(&mut state.imports);
     let visited_keys = state.visited_keys.take();
     drop(state);
 
+    let scan_result = if cancelled && scan_result.is_ok() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "source scan cancelled",
+        ))
+    } else {
+        scan_result
+    };
+
     match scan_result {
         Ok(()) => {
             if let (Some(cache), Some(visited)) = (cache.as_mut(), visited_keys.as_ref()) {
                 let before = cache.entries.len();
+                let is_decl_key = |k: &str| {
+                    k.ends_with(".d.ts") || k.ends_with(".d.cts") || k.ends_with(".d.mts")
+                };
                 if scanned_full_tree {
-                    cache.entries.retain(|k, _| visited.contains(k));
+                    cache.entries.retain(|k, _| {
+                        visited.contains(k) || (!include_declarations && is_decl_key(k))
+                    });
                 } else {
                     cache.entries.retain(|k, _| {
                         let under_scanned_root = scanned_roots.iter().any(|root| {
                             k.strip_prefix(root)
                                 .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
                         });
-                        !under_scanned_root || visited.contains(k)
+                        !under_scanned_root
+                            || visited.contains(k)
+                            || (!include_declarations && is_decl_key(k))
                     });
                 }
                 if cache.entries.len() != before {
@@ -898,7 +915,11 @@ fn scan_dir(
         let display_path = state.project_dir.join(&path);
         let metadata = match directory.symlink_metadata(&name) {
             Ok(meta) => meta,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+            Err(source)
+                if source.kind() == io::ErrorKind::NotFound && state.options.cancel.is_some() =>
+            {
+                continue;
+            }
             Err(source) => {
                 return Err(scan_io_error("inspect source entry", &display_path, source));
             }
@@ -1032,11 +1053,23 @@ fn queue_source_file(
             raw_imports_overflowed: false,
         });
         // Buffer hits alongside pending cold files so interleaved warm/cold
-        // scans preserve parallel Rayon batches without breaking traversal order.
+        // scans preserve parallel Rayon batches without breaking traversal order,
+        // while keeping buffered bytes/count bounded and flushing errors promptly.
         if state.pending.is_empty() {
             absorb_parsed_file(materialized?, state, false)?;
         } else {
+            let hit_is_err = materialized.is_err();
+            state.pending_bytes = state.pending_bytes.saturating_add(opened_bytes);
             state.pending.push(PendingBatchItem::Cached(materialized));
+            let exceeds_aggregate = state.total_bytes.saturating_add(state.pending_bytes)
+                > state.limits.max_total_bytes;
+            if hit_is_err
+                || exceeds_aggregate
+                || state.pending.len() >= SOURCE_SCAN_BATCH_MAX_FILES
+                || state.pending_bytes > SOURCE_SCAN_BATCH_MAX_BYTES
+            {
+                flush_pending_files(state)?;
+            }
         }
         return Ok(());
     }
@@ -4133,6 +4166,7 @@ mod tests {
             1,
             "deleted file entry must be pruned after successful scan"
         );
-        assert!(after.entries.contains_key("src/a.ts"));
+        let expected_key = Path::new("src").join("a.ts");
+        assert!(after.entries.contains_key(expected_key.to_str().unwrap()));
     }
 }

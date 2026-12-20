@@ -80,12 +80,12 @@ impl BinaryStamp {
         #[cfg(windows)]
         let (ctime_secs, ctime_nanos, dev, ino) = {
             use std::os::windows::fs::MetadataExt;
-            (
-                i64::try_from(meta.creation_time()).unwrap_or(0),
-                0,
-                u64::from(meta.file_attributes()),
-                0,
-            )
+            let (c_secs, c_nanos) = meta
+                .created()
+                .ok()
+                .and_then(system_time_parts)
+                .unwrap_or((0, 0));
+            (c_secs, c_nanos, u64::from(meta.file_attributes()), 0)
         };
         #[cfg(not(any(unix, windows)))]
         let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0);
