@@ -1655,9 +1655,16 @@ fn exec_tsx_file_ignores_stale_transform_cache_after_runtime_output_changes() {
             let mut meta: serde_json::Value =
                 serde_json::from_str(text[idx + marker.len()..].trim())
                     .expect("lpmCacheMeta trailer must be JSON");
+            let poisoned_body = "throw new Error('stale cache was trusted');\n";
+            let poisoned_sha = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(poisoned_body.as_bytes()))
+            };
             meta["runtimeVersion"] = serde_json::json!("stale-runtime");
+            meta["len"] = serde_json::json!(poisoned_body.len());
+            meta["sha256"] = serde_json::json!(poisoned_sha);
             let poisoned = format!(
-                "throw new Error('stale cache was trusted');\n{marker}{}\n",
+                "{poisoned_body}{marker}{}\n",
                 serde_json::to_string(&meta).expect("serialize stale trailer"),
             );
             std::fs::write(&path, poisoned).expect("rewrite stale raw cache entry");
@@ -1728,6 +1735,7 @@ fn exec_typescript_regenerates_truncated_raw_cache_entry() {
 fn exec_typescript_resolves_extensionless_module_created_at_runtime() {
     let project = TempProject::empty(r#"{"name":"exec-test","version":"1.0.0"}"#);
     project.write_file("scripts/first.ts", "export const one: number = 1;\n");
+    project.write_file("scripts/later.js", "export const two = 99;\n");
     project.write_file(
         "scripts/main.ts",
         concat!(
@@ -1748,12 +1756,64 @@ fn exec_typescript_resolves_extensionless_module_created_at_runtime() {
         .expect("exec must run");
     assert!(
         output.status.success(),
-        "runtime-generated module import must succeed:\nstdout: {}\nstderr: {}",
+        "runtime-generated .ts module must shadow existing .js:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("ok 1 42"), "unexpected stdout:\n{stdout}");
+    assert!(
+        stdout.contains("ok 1 42"),
+        "expected newly written later.ts (42) over later.js (99), got:\n{stdout}"
+    );
+}
+
+#[test]
+fn exec_typescript_does_not_apply_project_tsconfig_paths_inside_node_modules() {
+    let project = TempProject::empty(r#"{"name":"exec-test","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"shared-lib":["src/app-lib.ts"]}}}"#,
+    );
+    project.write_file(
+        "src/app-lib.ts",
+        "export const origin: string = 'project-app';\n",
+    );
+    project.write_file(
+        "node_modules/shared-lib/package.json",
+        r#"{"name":"shared-lib","version":"1.0.0","type":"module","main":"index.js"}"#,
+    );
+    project.write_file(
+        "node_modules/shared-lib/index.js",
+        "export const origin = 'node-modules-pkg';\n",
+    );
+    project.write_file(
+        "node_modules/ts-dep/package.json",
+        r#"{"name":"ts-dep","version":"1.0.0","type":"module","main":"index.ts"}"#,
+    );
+    project.write_file(
+        "node_modules/ts-dep/index.ts",
+        "import { origin } from 'shared-lib';\nexport const depOrigin: string = origin;\n",
+    );
+    project.write_file(
+        "scripts/entry.ts",
+        "import { depOrigin } from 'ts-dep';\nconsole.log(`dep=${depOrigin}`);\n",
+    );
+
+    let output = lpm(&project)
+        .args(["scripts/entry.ts"])
+        .output()
+        .expect("exec must run");
+    assert!(
+        output.status.success(),
+        "ts dependency under node_modules must resolve bare specifiers via Node:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("dep=node-modules-pkg"),
+        "expected node_modules/ts-dep to load node_modules/shared-lib, not project paths, got:\n{stdout}"
+    );
 }
 
 #[cfg(unix)]

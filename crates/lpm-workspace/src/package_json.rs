@@ -181,6 +181,60 @@ impl PackageJson {
     }
 }
 
+/// Validates JSON values (UTF-8 strings/surrogates, finite numbers,
+/// recursion depth) without allocating a `serde_json::Value` tree.
+struct ValidatedIgnoredJson;
+impl<'de> Deserialize<'de> for ValidatedIgnoredJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ValidatedIgnoredJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnoredJson)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnoredJson)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnoredJson)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnoredJson)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnoredJson)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnoredJson)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnoredJson)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {}
+                Ok(ValidatedIgnoredJson)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<KeyStr<'de>, ValidatedIgnoredJson>()?
+                    .is_some()
+                {}
+                Ok(ValidatedIgnoredJson)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 impl<'de> Deserialize<'de> for PackageJson {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -226,7 +280,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {}
                         Ok(LossyString(None))
                     }
                     fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -234,7 +288,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         while map
-                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .next_entry::<KeyStr<'de>, ValidatedIgnoredJson>()?
                             .is_some()
                         {}
                         Ok(LossyString(None))
@@ -278,7 +332,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {}
                         Ok(LossyBool(None))
                     }
                     fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -286,7 +340,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         while map
-                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .next_entry::<KeyStr<'de>, ValidatedIgnoredJson>()?
                             .is_some()
                         {}
                         Ok(LossyBool(None))
@@ -344,7 +398,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {}
                         Ok(LossyStringMap(HashMap::new()))
                     }
                 }
@@ -399,7 +453,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         while map
-                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .next_entry::<KeyStr<'de>, ValidatedIgnoredJson>()?
                             .is_some()
                         {}
                         Ok(LossyStringVec(Vec::new()))
@@ -463,7 +517,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {}
                         Ok(LossyBinConfig(None))
                     }
                 }
@@ -489,7 +543,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                             if key.0 == "directory" {
                                 directory = map.next_value::<LossyString>()?.0;
                             } else {
-                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                                let _ = map.next_value::<ValidatedIgnoredJson>()?;
                             }
                         }
                         Ok(LossyPublishConfig(PublishConfig { directory }))
@@ -519,7 +573,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         self,
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {}
                         Ok(LossyPublishConfig(PublishConfig::default()))
                     }
                 }
@@ -609,7 +663,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                             pnpm_val = Some(map.next_value::<serde_json::Value>()?);
                         }
                         _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            let _ = map.next_value::<ValidatedIgnoredJson>()?;
                         }
                     }
                 }
@@ -2211,7 +2265,7 @@ impl<'de> Deserialize<'de> for StreamedPeerDeps {
                             out.meta = map.next_value::<LossyPeerMetaMap>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            let _ = map.next_value::<ValidatedIgnoredJson>()?;
                         }
                     }
                 }
@@ -2297,7 +2351,7 @@ impl<'de> Deserialize<'de> for StreamedUnshadowedPeerDeps<'de> {
                             out.optional_deps = map.next_value::<LossyStringKeySet<'de>>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            let _ = map.next_value::<ValidatedIgnoredJson>()?;
                         }
                     }
                 }
@@ -2593,7 +2647,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                         "name" => name = map.next_value::<LossyOptionalString>()?.0,
                         "bin" => bin = map.next_value::<LossyOptionalBinConfig>()?.0,
                         _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            let _ = map.next_value::<ValidatedIgnoredJson>()?;
                         }
                     }
                 }
@@ -3972,5 +4026,19 @@ mod tests {
             err.contains("expected a package.json object"),
             "unexpected error wording: {err}"
         );
+    }
+
+    #[test]
+    fn streaming_package_json_validates_ignored_fields_like_serde_json_value() {
+        assert!(serde_json::from_str::<PackageJson>(r#"{"name":"x","bad":1e999}"#).is_err());
+        assert!(
+            serde_json::from_str::<PackageJson>(r#"{"name":"x","description":"\ud800"}"#).is_err()
+        );
+        let deep = format!(
+            "{{\"name\":\"x\",\"nested\":{}{}}}",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert!(serde_json::from_str::<PackageJson>(&deep).is_err());
     }
 }

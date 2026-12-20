@@ -560,7 +560,8 @@ impl OpenParentDirCache {
             .iter()
             .position(|(cached, _)| cached == parent_path);
         let parent_idx = if let Some(idx) = pos {
-            idx
+            self.entries[idx..].rotate_left(1);
+            self.entries.len() - 1
         } else {
             let Some(parent_dir) = open_relative_directory(root_dir, parent_path)? else {
                 return Ok(None);
@@ -5333,39 +5334,45 @@ catalogs:
     }
 
     #[test]
-    fn workspace_discovery_skips_regular_files_and_discovers_nested_members() {
+    fn open_root_workspace_discovery_skips_regular_files_and_evicts_parent_cache() {
         let dir = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
         fs::write(
             dir.path().join("package.json"),
-            r#"{"name":"root","private":true,"workspaces":["packages/*","packages/*/sub/*"]}"#,
+            r#"{"name":"root","private":true,"workspaces":["groups/*/sub/*"]}"#,
         )
         .unwrap();
-        fs::create_dir_all(dir.path().join("packages/a/sub/nested")).unwrap();
-        fs::create_dir_all(dir.path().join("packages/b")).unwrap();
-        fs::write(dir.path().join("packages/README.md"), "not a dir").unwrap();
-        fs::write(
-            dir.path().join("packages/a/package.json"),
-            r#"{"name":"@ws/a","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("packages/a/sub/nested/package.json"),
-            r#"{"name":"@ws/nested","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("packages/b/package.json"),
-            r#"{"name":"@ws/b","version":"1.0.0"}"#,
-        )
-        .unwrap();
+        fs::create_dir_all(dir.path().join("groups")).unwrap();
+        fs::write(dir.path().join("groups/README.md"), "not a dir").unwrap();
+        for idx in 0..10 {
+            let member = dir.path().join(format!("groups/g{idx}/sub/pkg{idx}"));
+            fs::create_dir_all(&member).unwrap();
+            fs::write(
+                dir.path().join(format!("groups/g{idx}/sub/notes.txt")),
+                "regular file",
+            )
+            .unwrap();
+            let name = format!("@ws/pkg{idx}");
+            fs::write(
+                member.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+            expected.push(name);
+        }
+        expected.sort_unstable();
 
-        let ws = discover_workspace(dir.path()).unwrap().unwrap();
+        let root_dir =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        let ws = discover_workspace_from_open_root(dir.path(), &root_dir, dir.path())
+            .unwrap()
+            .unwrap();
         let mut names: Vec<_> = ws
             .members
             .iter()
             .filter_map(|m| m.package.name.as_deref())
             .collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["@ws/a", "@ws/b", "@ws/nested"]);
+        assert_eq!(names, expected);
     }
 }

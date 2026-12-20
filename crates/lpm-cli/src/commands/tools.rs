@@ -125,23 +125,43 @@ fn lint_args_need_tsgolint(args: &[String]) -> bool {
     type_aware || type_check || type_check_only
 }
 
-fn oxlint_config_enables_type_aware(dir: &Path) -> bool {
+fn oxlint_config_type_aware_setting(dir: &Path) -> Option<bool> {
+    let mut found_config = false;
     for name in [".oxlintrc.json", ".oxlintrc.jsonc"] {
         let path = dir.join(name);
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > 256 * 1024 {
+        if !meta.is_file() {
+            continue;
+        }
+        found_config = true;
+        if meta.len() > 256 * 1024 {
             continue;
         }
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
             if compact.contains("\"typeAware\":true") || compact.contains("\"typeCheck\":true") {
-                return true;
+                return Some(true);
             }
         }
     }
-    false
+    found_config.then_some(false)
+}
+
+fn oxlint_config_enables_type_aware(dir: &Path) -> bool {
+    oxlint_config_type_aware_setting(dir).unwrap_or(false)
+}
+
+fn should_enable_member_type_aware(
+    plugin: &str,
+    member_dir: &Path,
+    cli_type_aware: bool,
+    root_config_type_aware: bool,
+) -> bool {
+    plugin == "oxlint"
+        && (cli_type_aware
+            || oxlint_config_type_aware_setting(member_dir).unwrap_or(root_config_type_aware))
 }
 
 fn tsgolint_env_is_set() -> bool {
@@ -516,20 +536,6 @@ fn build_oxfmt_workspace_invocation<'a>(
     }
 
     (cwd, oxfmt_args)
-}
-
-fn build_oxlint_workspace_args(args: &[String], thread_budget: Option<usize>) -> Vec<String> {
-    let mut oxlint_args = args.to_vec();
-    if let Some(threads) = thread_budget
-        && !oxfmt_args_specify_option(args, "--threads", None)
-        && !args
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
-    {
-        oxlint_args.insert(0, format!("--threads={threads}"));
-    }
-    oxlint_args
 }
 
 fn validate_fmt_args(args: &[String], check: bool) -> Result<(), LpmError> {
@@ -1851,7 +1857,7 @@ async fn member_tool_workspace(
                 &workspace.root,
                 &target_set,
                 "oxlint",
-                lint_args_need_tsgolint(args) && !tsgolint_env_is_set(),
+                lint_args_need_tsgolint(args),
                 json_output,
             )
             .await,
@@ -2037,10 +2043,12 @@ async fn prepare_member_plugins(
     root: &Path,
     targets: &HashSet<usize>,
     plugin: &str,
-    needs_tsgolint: bool,
+    cli_type_aware: bool,
     quiet: bool,
 ) -> Result<Vec<Option<PreparedPlugin>>, LpmError> {
     let root_version = read_tool_version(root, plugin)?;
+    let is_oxlint = plugin == "oxlint";
+    let root_config_type_aware = is_oxlint && oxlint_config_enables_type_aware(root);
     let mut resolved = HashMap::new();
     let mut managed_tsgolint: Option<Result<PathBuf, PreparationFailure>> = None;
     let mut members = Vec::with_capacity(graph.len());
@@ -2064,9 +2072,12 @@ async fn prepare_member_plugins(
         }
         let prepared = match resolved[&version].clone() {
             Ok(bin) => {
-                let type_aware = needs_tsgolint
-                    || oxlint_config_enables_type_aware(&member.path)
-                    || oxlint_config_enables_type_aware(root);
+                let type_aware = should_enable_member_type_aware(
+                    plugin,
+                    &member.path,
+                    cli_type_aware,
+                    root_config_type_aware,
+                );
                 let member_needs_tsgolint = type_aware
                     && !tsgolint_env_is_set()
                     && current_platform_has_bundled_tsgolint()
@@ -2148,17 +2159,58 @@ struct RunnerTask {
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 }
 
-fn wave_tool_thread_budget(
-    cpus: usize,
-    in_flight: usize,
-    ready: usize,
-    workspace_concurrency: usize,
-) -> Option<usize> {
-    let active = in_flight
-        .saturating_add(ready)
-        .saturating_add(1)
-        .min(workspace_concurrency);
-    (active > 1).then_some((cpus / active).max(1))
+fn lint_args_mutate_files(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            let opt = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            matches!(opt, "--fix" | "--fix-suggestions" | "--fix-dangerously")
+        })
+}
+
+fn tool_invocation_mutates_files(tool: MemberTool, args: &[String], check: bool) -> bool {
+    match tool {
+        MemberTool::Fmt => !check && !oxfmt_args_specify_check_mode(args),
+        MemberTool::Lint => lint_args_mutate_files(args),
+        MemberTool::Runner(_) => false,
+    }
+}
+
+fn has_overlapping_member_paths(
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    target_set: &HashSet<usize>,
+) -> bool {
+    let mut paths: Vec<&Path> = target_set
+        .iter()
+        .map(|&idx| ws_graph.members[idx].path.as_path())
+        .collect();
+    paths.sort_unstable();
+    for pair in paths.windows(2) {
+        if pair[1].starts_with(pair[0]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_use_barrier_free_schedule(
+    tool: MemberTool,
+    args: &[String],
+    check: bool,
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    target_set: &HashSet<usize>,
+    lint_uses_type_aware: bool,
+) -> bool {
+    let eligible = tool == MemberTool::Fmt || (tool == MemberTool::Lint && !lint_uses_type_aware);
+    if !eligible {
+        return false;
+    }
+    if tool_invocation_mutates_files(tool, args, check)
+        && has_overlapping_member_paths(ws_graph, target_set)
+    {
+        return false;
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2183,8 +2235,21 @@ async fn run_selected_members(
                     .flatten()
                     .any(|entry| entry.as_ref().is_ok_and(|p| p.type_aware))
             }));
-    let barrier_free =
-        tool == MemberTool::Fmt || (tool == MemberTool::Lint && !lint_uses_type_aware);
+    let serialize_overlapping = tool_invocation_mutates_files(tool, &args, check)
+        && has_overlapping_member_paths(ws_graph, target_set);
+    let effective_concurrency = if serialize_overlapping {
+        1
+    } else {
+        workspace_concurrency
+    };
+    let barrier_free = should_use_barrier_free_schedule(
+        tool,
+        &args,
+        check,
+        ws_graph,
+        target_set,
+        lint_uses_type_aware,
+    );
     // Validate workspace acyclicity consistently across all tools before
     // releasing barrier-free members simultaneously.
     let (mut unmet, mut ready) = selected_schedule_state(ws_graph, target_set)?;
@@ -2196,17 +2261,22 @@ async fn run_selected_members(
     }
     let mut in_flight = FuturesUnordered::new();
     let mut indexed_results = Vec::with_capacity(target_set.len());
-    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let fmt_thread_budget = if tool == MemberTool::Fmt && target_set.len() > 1 {
+        let active = effective_concurrency.min(target_set.len()).max(1);
+        if active > 1 {
+            let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+            Some((cpus / active).max(1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     loop {
-        while in_flight.len() < workspace_concurrency {
+        while in_flight.len() < effective_concurrency {
             let Some(index) = ready.pop_front() else {
                 break;
-            };
-            let tool_thread_budget = if matches!(tool, MemberTool::Fmt | MemberTool::Lint) {
-                wave_tool_thread_budget(cpus, in_flight.len(), ready.len(), workspace_concurrency)
-            } else {
-                None
             };
             in_flight.push(run_indexed_member(
                 index,
@@ -2215,7 +2285,7 @@ async fn run_selected_members(
                 tool,
                 Arc::clone(&args),
                 check,
-                tool_thread_budget,
+                fmt_thread_budget,
                 stdio,
                 prepared_plugins,
                 runner_tasks.and_then(|tasks| tasks.get(index)).cloned(),
@@ -2255,7 +2325,7 @@ async fn run_indexed_member(
     tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
-    tool_thread_budget: Option<usize>,
+    fmt_thread_budget: Option<usize>,
     stdio: StdioMode,
     prepared_plugins: &Option<Vec<Option<PreparedPlugin>>>,
     runner_task: Option<RunnerTask>,
@@ -2269,7 +2339,7 @@ async fn run_indexed_member(
         tool,
         args,
         check,
-        tool_thread_budget,
+        fmt_thread_budget,
         stdio,
         prepared_plugins
             .as_ref()
@@ -2292,7 +2362,7 @@ async fn run_one_member(
     tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
-    tool_thread_budget: Option<usize>,
+    fmt_thread_budget: Option<usize>,
     stdio: StdioMode,
     prepared_plugin: Option<PreparedPlugin>,
     runner_task: Option<RunnerTask>,
@@ -2320,31 +2390,17 @@ async fn run_one_member(
                             member_dir,
                             &args,
                             check,
-                            tool_thread_budget,
+                            fmt_thread_budget,
                         )
                     } else {
-                        (
-                            member_dir,
-                            build_oxlint_workspace_args(&args, tool_thread_budget),
-                        )
+                        (member_dir, args.to_vec())
                     };
-                    let gomaxprocs_value = if tool == MemberTool::Lint
-                        && prepared.type_aware
-                        && std::env::var_os("GOMAXPROCS").is_none_or(|v| v.is_empty())
-                    {
-                        tool_thread_budget.map(|n| std::ffi::OsString::from(n.to_string()))
-                    } else {
-                        None
-                    };
-                    let mut extra_env: Vec<(&str, &std::ffi::OsStr)> = prepared
+                    let extra_env: Vec<(&str, &std::ffi::OsStr)> = prepared
                         .tsgolint_bin
                         .as_deref()
                         .map(|path| (OXLINT_TSGOLINT_PATH_ENV, path.as_os_str()))
                         .into_iter()
                         .collect();
-                    if let Some(procs) = gomaxprocs_value.as_deref() {
-                        extra_env.push(("GOMAXPROCS", procs));
-                    }
                     run_tool_binary(
                         &prepared.bin,
                         &tool_args,
@@ -3519,29 +3575,123 @@ mod tests {
     }
 
     #[test]
-    fn build_oxlint_workspace_args_injects_threads_unless_overridden_or_help() {
-        assert_eq!(
-            build_oxlint_workspace_args(&["src".into()], Some(2)),
-            vec!["--threads=2".to_string(), "src".to_string()]
-        );
-        assert_eq!(
-            build_oxlint_workspace_args(&["--threads=4".into(), "src".into()], Some(2)),
-            vec!["--threads=4".to_string(), "src".to_string()]
-        );
-        assert_eq!(
-            build_oxlint_workspace_args(&["--help".into()], Some(2)),
-            vec!["--help".to_string()]
-        );
-        assert_eq!(
-            build_oxlint_workspace_args(&["src".into()], None),
-            vec!["src".to_string()]
-        );
+    fn member_oxlint_type_aware_respects_plugin_nearest_config_and_cli_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_no_cfg = dir.path().join("packages/a");
+        let member_override = dir.path().join("packages/b");
+        std::fs::create_dir_all(&member_no_cfg).unwrap();
+        std::fs::create_dir_all(&member_override).unwrap();
+        std::fs::write(
+            member_override.join(".oxlintrc.json"),
+            r#"{"options":{"typeAware":false}}"#,
+        )
+        .unwrap();
+
+        assert!(should_enable_member_type_aware(
+            "oxlint",
+            &member_no_cfg,
+            false,
+            true
+        ));
+        assert!(!should_enable_member_type_aware(
+            "oxlint",
+            &member_override,
+            false,
+            true
+        ));
+        assert!(should_enable_member_type_aware(
+            "oxlint",
+            &member_override,
+            true,
+            false
+        ));
+        assert!(!should_enable_member_type_aware(
+            "oxfmt",
+            &member_no_cfg,
+            true,
+            true
+        ));
     }
 
     #[test]
-    fn wave_tool_thread_budget_leaves_solo_member_unthrottled_and_splits_parallel_waves() {
-        assert_eq!(wave_tool_thread_budget(8, 0, 0, 8), None);
-        assert_eq!(wave_tool_thread_budget(8, 0, 1, 8), Some(4));
-        assert_eq!(wave_tool_thread_budget(8, 2, 5, 8), Some(1));
+    fn barrier_free_schedule_disables_on_type_aware_lint_and_overlapping_mutating_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_a = dir.path().join("packages/a");
+        let pkg_a_sub = pkg_a.join("sub");
+        let pkg_b = dir.path().join("packages/b");
+        std::fs::create_dir_all(&pkg_a_sub).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","packages/*/sub"]}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg_a.join("package.json"), r#"{"name":"a"}"#).unwrap();
+        std::fs::write(pkg_a_sub.join("package.json"), r#"{"name":"a-sub"}"#).unwrap();
+        std::fs::write(pkg_b.join("package.json"), r#"{"name":"b"}"#).unwrap();
+
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .unwrap();
+        let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&ws);
+        let idx_a = graph.members.iter().position(|m| m.name == "a").unwrap();
+        let idx_sub = graph
+            .members
+            .iter()
+            .position(|m| m.name == "a-sub")
+            .unwrap();
+        let idx_b = graph.members.iter().position(|m| m.name == "b").unwrap();
+
+        let disjoint: HashSet<usize> = [idx_a, idx_b].into_iter().collect();
+        let overlapping: HashSet<usize> = [idx_a, idx_sub].into_iter().collect();
+
+        assert!(should_use_barrier_free_schedule(
+            MemberTool::Fmt,
+            &[],
+            false,
+            &graph,
+            &disjoint,
+            false,
+        ));
+        assert!(!should_use_barrier_free_schedule(
+            MemberTool::Fmt,
+            &[],
+            false,
+            &graph,
+            &overlapping,
+            false,
+        ));
+        assert!(should_use_barrier_free_schedule(
+            MemberTool::Fmt,
+            &[],
+            true,
+            &graph,
+            &overlapping,
+            false,
+        ));
+        assert!(should_use_barrier_free_schedule(
+            MemberTool::Lint,
+            &[],
+            false,
+            &graph,
+            &overlapping,
+            false,
+        ));
+        assert!(!should_use_barrier_free_schedule(
+            MemberTool::Lint,
+            &["--fix".into()],
+            false,
+            &graph,
+            &overlapping,
+            false,
+        ));
+        assert!(!should_use_barrier_free_schedule(
+            MemberTool::Lint,
+            &[],
+            false,
+            &graph,
+            &disjoint,
+            true,
+        ));
     }
 }
