@@ -114,6 +114,11 @@ impl PendingUpdateCheck {
         };
         UpdateCheckSnapshot::load_at(false, cache_path)
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_inflight_lookup(&self) -> bool {
+        self.cache_path.is_some()
+    }
 }
 
 #[inline]

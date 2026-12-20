@@ -104,12 +104,12 @@ pub(super) fn run_async_main() -> Result<()> {
         keep_state_ignored_at_exit_from(cwd);
     }
 
-    let cli = match try_run_sync_command(cli) {
+    let (cli, pending_update_check) = match try_run_sync_command(cli) {
         SyncDispatch::Handled(result) => {
             keep_state_ignored_at_exit();
             return result;
         }
-        SyncDispatch::ContinueAsync(cli) => *cli,
+        SyncDispatch::ContinueAsync(cli, pending_update_check) => (*cli, pending_update_check),
     };
 
     const ASYNC_STACK_BYTES: usize = lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES;
@@ -146,7 +146,7 @@ pub(super) fn run_async_main() -> Result<()> {
             let runtime = runtime_builder
                 .build()
                 .expect("failed to create tokio runtime");
-            let result = runtime.block_on(async_main(cli));
+            let result = runtime.block_on(async_main(cli, pending_update_check));
             crate::oidc::warn_spent_by_the_firewall_if_unreported();
             finish_session_refreshes_at_exit();
             keep_state_ignored_at_exit();
