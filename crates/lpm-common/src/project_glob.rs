@@ -38,7 +38,7 @@ pub fn validate_project_glob(pattern: &str) -> Result<(), String> {
 /// Standalone `.` segments are stripped so dot-relative globs like `./src/**`
 /// work under Windows verbatim `\\?\` paths (which disable `.` normalization),
 /// while a trailing `.` segment after another segment keeps a trailing
-/// separator so directory-only globs like `dist/*/.` still match directories.
+/// separator so directory-only globs like `dist/*/.` match only directories.
 pub fn rooted_project_glob(project_dir: &Path, pattern: &str) -> String {
     use std::path::{Component, MAIN_SEPARATOR};
 

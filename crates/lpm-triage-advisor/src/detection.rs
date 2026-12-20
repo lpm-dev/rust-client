@@ -174,7 +174,7 @@ fn is_executable_file(path: &Path) -> bool {
     {
         // Windows: a file existing at a PATHEXT-resolved location is
         // considered executable. The PATHEXT walk in
-        // `resolve_binary_inner` already filters to the platform's
+        // `resolve_binary_in_paths` already filters to the platform's
         // canonical executable extensions.
         true
     }
@@ -250,6 +250,17 @@ mod tests {
         std::fs::write(&bin_path, b"MZ").unwrap();
 
         let joined = std::env::join_paths([dir.path()]).unwrap();
+        let default_extensions = parse_path_extensions(None);
+        assert!(
+            default_extensions
+                .iter()
+                .any(|ext| ext.eq_ignore_ascii_case(".exe")),
+            "default PATHEXT must include .exe; got {default_extensions:?}"
+        );
+        assert_eq!(
+            parse_path_extensions(Some(".CMD;;.BAT;")),
+            vec![".CMD".to_string(), ".BAT".to_string()]
+        );
         let extensions = parse_path_extensions(Some(".COM;.EXE;.BAT;.CMD"));
         let resolved = resolve_binary_in_paths("synthetic", &joined, &extensions).unwrap();
         assert!(
@@ -270,10 +281,6 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(!exts.is_empty(), "Windows must surface PATHEXT entries");
-            assert!(
-                exts.iter().any(|e| e.eq_ignore_ascii_case(".exe")),
-                "PATHEXT must include .exe; got {exts:?}"
-            );
         }
         #[cfg(not(windows))]
         {

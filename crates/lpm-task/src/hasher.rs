@@ -1730,7 +1730,7 @@ fn expand_glob(pattern: &str) -> Vec<String> {
     #[cfg(not(unix))]
     let patterns = {
         let mut patterns = vec![pattern.to_string()];
-        if pattern.ends_with("/**") {
+        if pattern.ends_with("/**") || (cfg!(windows) && pattern.ends_with("\\**")) {
             patterns.push(format!("{pattern}/*"));
         }
         patterns
@@ -2637,6 +2637,30 @@ mod tests {
         fs::write(project.path().join("src/index.js"), "input").unwrap();
 
         let files = collect_input_files(project.path(), &["./src/**".into()]);
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, Path::new("src/index.js"));
+    }
+
+    #[test]
+    fn input_hashing_skips_directory_only_and_root_curdir_globs() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("dist/sub")).unwrap();
+        fs::write(project.path().join("dist/a.js"), "a").unwrap();
+        fs::write(project.path().join("dist/.file"), "dot").unwrap();
+
+        assert!(collect_input_files(project.path(), &[".".into(), "./".into()]).is_empty());
+        assert!(collect_input_files(project.path(), &["dist/*/.".into()]).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn input_hashing_accepts_windows_backslash_dot_relative_recursive_globs() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir(project.path().join("src")).unwrap();
+        fs::write(project.path().join("src/index.js"), "input").unwrap();
+
+        let files = collect_input_files(project.path(), &[r".\src\**".into()]);
 
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, Path::new("src/index.js"));

@@ -37,12 +37,28 @@ fn normalize_glob_curdir_components(pattern: &str) -> std::borrow::Cow<'_, str> 
         return std::borrow::Cow::Borrowed(pattern);
     }
 
+    let mut trailing_sep = pattern.ends_with('/');
     let mut normalized = String::with_capacity(pattern.len());
-    for component in pattern.split('/').filter(|component| *component != ".") {
+    let mut stripped_terminal_dot = false;
+    for component in pattern.split('/') {
+        if component.is_empty() {
+            continue;
+        }
+        if component == "." {
+            stripped_terminal_dot = true;
+            continue;
+        }
+        stripped_terminal_dot = false;
         if !normalized.is_empty() {
             normalized.push('/');
         }
         normalized.push_str(component);
+    }
+    if stripped_terminal_dot {
+        trailing_sep = true;
+    }
+    if trailing_sep && !normalized.is_empty() {
+        normalized.push('/');
     }
     std::borrow::Cow::Owned(normalized)
 }
