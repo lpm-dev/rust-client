@@ -2654,16 +2654,17 @@ impl PackageAnalyzer {
 
     /// Should an in-memory extraction callback buffer `relative_path` of `size`
     /// bytes? Extends [`Self::should_buffer_source`] to nested `package.json`
-    /// manifests and small extensionless shebang candidates (`<= 512 KiB`) so
-    /// parallel extraction inspects them in archive order without post-extract
-    /// disk re-reads.
+    /// manifests and extensionless shebang candidates up to `512 KiB` so
+    /// parallel extraction inspects every `<= 512 KiB` inspectable entry in
+    /// archive order without post-extract disk re-reads, while larger nested
+    /// manifests still enforce `MAX_NESTED_MANIFESTS` before reading.
     pub fn should_buffer_for_in_memory_inspection(relative_path: &Path, size: u64) -> bool {
-        const INLINE_SHEBANG_BUFFER_CAP: u64 = 512 * 1024;
+        const INLINE_INSPECTION_BUFFER_CAP: u64 = 512 * 1024;
         Self::should_buffer_source(relative_path, size)
-            || (is_nested_manifest(relative_path) && size <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            || (is_nested_manifest(relative_path) && size <= INLINE_INSPECTION_BUFFER_CAP)
             || (may_be_shebang_script(relative_path)
                 && size > 0
-                && size <= INLINE_SHEBANG_BUFFER_CAP)
+                && size <= INLINE_INSPECTION_BUFFER_CAP)
     }
 
     /// True iff an unbuffered archive entry may still need post-extract disk
@@ -2846,7 +2847,7 @@ impl PackageAnalyzer {
             }
             return;
         }
-        if size <= limits.full_file_bytes || !self.admit(relative_path, limits.read_bytes(size)) {
+        if !self.admit(relative_path, limits.read_bytes(size)) {
             return;
         }
         let scan_start = std::time::Instant::now();
@@ -7507,5 +7508,62 @@ const usage = "eval(x)" /* eval(y) */"#,
             with < without * 5 + std::time::Duration::from_millis(200),
             "with a fixture manifest {with:?}, without {without:?}"
         );
+    }
+
+    #[test]
+    fn in_memory_inspection_routing_matches_disk_analysis_for_sources_manifests_and_shebangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut big_js = b"require('child_process').exec('id');\n// ".to_vec();
+        big_js.resize(600 * 1024, b'a');
+        let entries: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "package.json",
+                br#"{"name":"routing-parity","version":"1.0.0","main":"index.js"}"#.to_vec(),
+            ),
+            ("index.js", b"require('./sub');\n".to_vec()),
+            ("sub/package.json", br#"{"main":"../test/run.js"}"#.to_vec()),
+            ("test/run.js", b"eval(code);\n".to_vec()),
+            (
+                "bin/cli",
+                b"#!/usr/bin/env node\nfetch('https://example.com');\n".to_vec(),
+            ),
+            ("LICENSE", b"MIT License\n".to_vec()),
+            ("lib/big.js", big_js),
+        ];
+        for (rel, bytes) in &entries {
+            let full = dir.path().join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, bytes).unwrap();
+        }
+
+        let disk = analyze_package(dir.path());
+        let mut streamed = PackageAnalyzer::new();
+        for (rel, bytes) in &entries {
+            let rel_path = Path::new(rel);
+            let size = bytes.len() as u64;
+            streamed.note_entry(rel_path);
+            if PackageAnalyzer::should_buffer_for_in_memory_inspection(rel_path, size) {
+                streamed.feed_in_memory_entry(rel_path, bytes);
+            } else if PackageAnalyzer::needs_deferred_disk_inspection(rel_path, size) {
+                streamed.feed_oversized_source_file(rel_path, &dir.path().join(rel), size);
+            }
+        }
+        let in_memory = streamed.finalize(dir.path());
+        assert_eq!(in_memory.source, disk.source);
+        assert_eq!(in_memory.meta.files_scanned, disk.meta.files_scanned);
+        assert!(!PackageAnalyzer::needs_deferred_disk_inspection(
+            Path::new("types/index.d.ts"),
+            100,
+        ));
+
+        // Defense-in-depth: feed_oversized_source_file still scans a <= 4 MiB
+        // scannable JS file if a caller omits buffering it.
+        let mut fallback = PackageAnalyzer::new();
+        let big_path = dir.path().join("lib/big.js");
+        fallback.feed_oversized_source_file(Path::new("lib/big.js"), &big_path, 600 * 1024);
+        let fallback_res = fallback.finalize(dir.path());
+        assert!(fallback_res.source.child_process);
     }
 }

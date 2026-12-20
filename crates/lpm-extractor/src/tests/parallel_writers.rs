@@ -917,3 +917,55 @@ fn private_staging_in_memory_inspector_matches_standard_digests_and_buffers_requ
     #[cfg(any(unix, windows))]
     assert!(private.files.iter().all(|f| f.source_stamp.is_some()));
 }
+
+#[cfg(unix)]
+#[test]
+fn non_owner_only_staging_root_falls_back_to_commit_identity_verification() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let entries = [
+        ("a.txt", b"first".as_slice()),
+        ("b.txt", b"second".as_slice()),
+    ];
+    let archive = super::create_test_tarball_with_entries(&entries);
+    let target = tempfile::tempdir().unwrap();
+    // Broaden staging directory permissions beyond 0700 so private_staging
+    // must automatically fall back to full verify_for_commit checks.
+    std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let swapped = std::sync::atomic::AtomicBool::new(false);
+    let hooks = TestHooks {
+        after_write: Some(Arc::new({
+            let root = target.path().to_path_buf();
+            move |_| {
+                let target_file = root.join("a.txt");
+                if target_file.exists() && !swapped.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::fs::remove_file(&target_file).unwrap();
+                    std::fs::write(&target_file, b"tampered").unwrap();
+                }
+                Ok(())
+            }
+        })),
+        ..TestHooks::default()
+    };
+    let result = extract_tar_archive_with_writers::<_, _, _, _, ExtractedFileDigest>(
+        GzDecoder::new(archive.as_slice()),
+        target.path(),
+        DEFAULT_EXTRACTION_LIMITS,
+        true,
+        |_, _| false,
+        |_| {},
+        InspectionMode::PrivateStagingWithoutCallback,
+        |mut reader| {
+            io::copy(&mut reader, &mut io::sink())
+                .map(|_| ())
+                .map_err(Into::into)
+        },
+        crate::writers::WriterSetup::Ready(WriterPool::new_with_hooks(2, hooks, None).unwrap()),
+    );
+    assert!(
+        result.is_err(),
+        "non-0700 staging root must fall back to verify_for_commit and reject a swapped file"
+    );
+}

@@ -2663,25 +2663,12 @@ impl Store {
             }
             (None, _) => None,
         };
-        type DeferredSourceList = (
-            Vec<Option<(PathBuf, u64)>>,
-            std::collections::HashMap<PathBuf, usize>,
-        );
-        let oversized_sources: std::cell::RefCell<DeferredSourceList> =
-            std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
         let inspect_entry = |entry: lpm_extractor::EntryInfo<'_>| {
             if !source_analysis_enabled {
                 return;
             }
             analyzer.borrow_mut().note_entry(entry.relative_path);
             if let Some(bytes) = entry.bytes {
-                // If an earlier duplicate archive entry was deferred, drop it
-                // now that the newer bytes have been analyzed in memory.
-                let mut deferred = oversized_sources.borrow_mut();
-                if let Some(idx) = deferred.1.remove(entry.relative_path) {
-                    deferred.0[idx] = None;
-                }
-                drop(deferred);
                 analyzer
                     .borrow_mut()
                     .feed_in_memory_entry(entry.relative_path, bytes);
@@ -2689,15 +2676,14 @@ impl Store {
                 entry.relative_path,
                 entry.size,
             ) {
-                let mut deferred = oversized_sources.borrow_mut();
-                if let Some(&idx) = deferred.1.get(entry.relative_path) {
-                    deferred.0[idx] = Some((entry.relative_path.to_path_buf(), entry.size));
-                } else {
-                    let idx = deferred.0.len();
-                    let owned = entry.relative_path.to_path_buf();
-                    deferred.0.push(Some((owned.clone(), entry.size)));
-                    deferred.1.insert(owned, idx);
-                }
+                // Every unbuffered entry that needs disk inspection exceeds the
+                // 512 KiB writer buffer and is already written and closed on
+                // disk before this callback runs, preserving archive order.
+                analyzer.borrow_mut().feed_oversized_source_file(
+                    entry.relative_path,
+                    &tmp_dir.join(entry.relative_path),
+                    entry.size,
+                );
             }
         };
         let buffer_predicate = |path: &Path, size: u64| {
@@ -2934,10 +2920,7 @@ impl Store {
 
         if source_analysis_enabled {
             let security_start = std::time::Instant::now();
-            let mut analyzer = analyzer.into_inner();
-            for (rel_path, size) in oversized_sources.into_inner().0.into_iter().flatten() {
-                analyzer.feed_oversized_source_file(&rel_path, &tmp_dir.join(&rel_path), size);
-            }
+            let analyzer = analyzer.into_inner();
             timings.source_scan_ns = analyzer.source_scan_ns();
             let analysis = analyzer.finalize(tmp_dir);
             let source_integrity = registry_identity

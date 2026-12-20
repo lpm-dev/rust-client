@@ -200,8 +200,11 @@ impl OutputTree {
         let root_meta = root.metadata()?;
         let root_identity = Identity::from_metadata(&root_meta);
         // Only trust caller-declared private staging when the staging root is
-        // actually owner-only (no group/other permission bits).
-        let effective_private_staging = private_staging && (root_meta.mode() & 0o077 == 0);
+        // owned by the current effective user and has no group/other bits.
+        // SAFETY: `geteuid` is thread-safe and has no preconditions.
+        let effective_private_staging = private_staging
+            && (root_meta.mode() & 0o077 == 0)
+            && root_meta.uid() == unsafe { libc::geteuid() };
         let mut directory_identities = HashMap::with_capacity(16);
         directory_identities.insert(root_identity, PathBuf::new());
         Ok(Self {

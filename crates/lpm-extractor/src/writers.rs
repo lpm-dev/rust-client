@@ -192,8 +192,12 @@ impl WriterSetup {
                 #[cfg(test)]
                 hooks,
             } if extracted >= *minimum => {
-                let Some(admission) =
-                    WriterAdmission::acquire(&ACTIVE_WRITER_POOLS, writer_pool_capacity())
+                let capacity = writer_pool_capacity();
+                if capacity == 0 {
+                    *self = Self::Disabled;
+                    return None;
+                }
+                let Some(admission) = WriterAdmission::acquire(&ACTIVE_WRITER_POOLS, capacity)
                 else {
                     // Retry after another 64 files instead of permanently
                     // latching serial mode when a burst of small packages
@@ -647,12 +651,6 @@ impl WriterPool {
 
     pub(super) fn finish(mut self) -> Result<(), LpmError> {
         self.join(true)
-    }
-
-    /// Discard unsent queued jobs and join workers quickly when extraction
-    /// already failed on the archive reader thread.
-    pub(super) fn abort(mut self) {
-        let _ = self.join(false);
     }
 
     fn join(&mut self, flush_pending: bool) -> Result<(), LpmError> {

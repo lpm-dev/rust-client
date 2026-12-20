@@ -2193,6 +2193,7 @@ where
                         exec_bits,
                         compute_blake3,
                     )?;
+                    let completed = file.complete()?;
                     if inspection_mode.has_in_memory_callback() {
                         inspector(EntryInfo {
                             relative_path: &relative_path,
@@ -2205,7 +2206,7 @@ where
                     pending.push_written(
                         relative_path,
                         writers::Written {
-                            output: file.complete()?,
+                            output: completed,
                             size,
                             digest,
                         },
@@ -2298,18 +2299,23 @@ where
                     (output.accepted_file_identity(&relative_path)?, stamp)
                 }
                 InspectionMode::PrivateStagingInMemory => {
-                    let committed = pending.commit_with_stamp()?;
+                    let completed = pending.complete()?;
+                    let stamp = completed.verify_for_commit()?;
+                    let identity = completed.finish_commit();
                     inspector(EntryInfo {
                         relative_path: &relative_path,
                         size,
                         bytes: buffered_bytes.as_deref(),
                         blake3_digest,
                     });
-                    committed
+                    (identity, stamp)
                 }
-                InspectionMode::WithoutCallback | InspectionMode::PrivateStagingWithoutCallback => {
-                    pending.commit_with_stamp()?
+                InspectionMode::PrivateStagingWithoutCallback => {
+                    let completed = pending.complete()?;
+                    let stamp = completed.verify_for_commit()?;
+                    (completed.finish_commit(), stamp)
                 }
+                InspectionMode::WithoutCallback => pending.commit_with_stamp()?,
             };
             let extracted_file =
                 E::from_extracted_file(relative_path, size, blake3_digest, source_stamp)?;
@@ -2347,17 +2353,9 @@ where
     };
 
     let writers_result = if let Some((mut pool, mut pending)) = parallel {
-        if visit_result.is_ok() {
-            let drained = pending.drain(&mut pool, &mut extracted_files, &mut accepted_identities);
-            let joined = pool.finish();
-            drained.and(joined)
-        } else {
-            // Check whether a writer already recorded a failure before
-            // aborting so writer-originated errors still surface first.
-            let drained = pending.drain(&mut pool, &mut extracted_files, &mut accepted_identities);
-            pool.abort();
-            drained
-        }
+        let drained = pending.drain(&mut pool, &mut extracted_files, &mut accepted_identities);
+        let joined = pool.finish();
+        drained.and(joined)
     } else {
         Ok(())
     };

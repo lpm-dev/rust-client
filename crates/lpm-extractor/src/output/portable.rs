@@ -256,7 +256,7 @@ impl OutputTree {
     ) -> Result<Self, LpmError> {
         let root = Dir::open_ambient_dir(&root_path, ambient_authority())?;
         let root_identity = Identity::from_dir(&root)?;
-        let mut directory_identities = HashMap::with_capacity(64);
+        let mut directory_identities = HashMap::with_capacity(16);
         directory_identities.insert(root_identity, PathBuf::new());
         // Windows staging directories do not carry owner-only ACLs, so keep
         // `verify_for_commit` identity checks enabled on Windows.
