@@ -1215,6 +1215,266 @@ pub fn package_input_fingerprint_from_open_dir(
     Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
 }
 
+/// Settle window for trusting a package directory's filesystem stat-stamp
+/// instead of re-reading and hashing every byte of its source files.
+const STAT_STAMP_SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Maximum number of relevant regular files accepted by the stat-stamp fast
+/// path before falling back to full content hashing.
+const MAX_STAT_STAMP_FILES: usize = MAX_FILES_PER_PACKAGE * 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RegularFileStatStamp {
+    volume: u64,
+    file_id: u128,
+    len: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+impl RegularFileStatStamp {
+    fn hash_into(self, hasher: &mut Sha256) {
+        hasher.update(self.volume.to_le_bytes());
+        hasher.update(self.file_id.to_le_bytes());
+        hasher.update(self.len.to_le_bytes());
+        hasher.update(self.mtime_ns.to_le_bytes());
+        hasher.update(self.ctime_ns.to_le_bytes());
+    }
+}
+
+fn system_time_to_unix_ns(time: std::time::SystemTime) -> i128 {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX),
+        Err(error) => -i128::try_from(error.duration().as_nanos()).unwrap_or(i128::MAX),
+    }
+}
+
+enum OptionalFileStamp {
+    Present(RegularFileStatStamp),
+    Missing,
+    Unusable,
+}
+
+fn regular_file_stat_stamp_from_cap_dir(
+    directory: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+    cutoff_ns: i128,
+) -> std::io::Result<OptionalFileStamp> {
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::OsMetadataExt as _;
+
+        let metadata = match directory.symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(OptionalFileStamp::Missing);
+            }
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Ok(OptionalFileStamp::Unusable);
+        }
+        let ino = metadata.ino();
+        if ino == 0 {
+            return Ok(OptionalFileStamp::Unusable);
+        }
+        let mtime_ns = i128::from(metadata.mtime())
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i128::from(metadata.mtime_nsec()));
+        let ctime_ns = i128::from(metadata.ctime())
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i128::from(metadata.ctime_nsec()));
+        if mtime_ns >= cutoff_ns || ctime_ns >= cutoff_ns {
+            return Ok(OptionalFileStamp::Unusable);
+        }
+        Ok(OptionalFileStamp::Present(RegularFileStatStamp {
+            volume: metadata.dev(),
+            file_id: u128::from(ino),
+            len: metadata.len(),
+            mtime_ns,
+            ctime_ns,
+        }))
+    }
+    #[cfg(windows)]
+    {
+        match directory.symlink_metadata(name) {
+            Ok(metadata) => {
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    return Ok(OptionalFileStamp::Unusable);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(OptionalFileStamp::Missing);
+            }
+            Err(error) => return Err(error),
+        }
+        let Some(stamp) = lpm_common::windows_regular_file_stamp_from_cap_dir(directory, name)
+        else {
+            return Ok(OptionalFileStamp::Unusable);
+        };
+        if stamp.identity.volume == 0
+            || stamp.identity.file_id == 0
+            || stamp.mtime_ns == 0
+            || stamp.ctime_ns == 0
+        {
+            return Ok(OptionalFileStamp::Unusable);
+        }
+        let mtime_ns = i128::from(stamp.mtime_ns);
+        let ctime_ns = i128::from(stamp.ctime_ns);
+        if mtime_ns >= cutoff_ns || ctime_ns >= cutoff_ns {
+            return Ok(OptionalFileStamp::Unusable);
+        }
+        Ok(OptionalFileStamp::Present(RegularFileStatStamp {
+            volume: stamp.identity.volume,
+            file_id: stamp.identity.file_id,
+            len: stamp.len,
+            mtime_ns,
+            ctime_ns,
+        }))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (directory, name, cutoff_ns);
+        Ok(OptionalFileStamp::Unusable)
+    }
+}
+
+/// Compute a metadata-only stamp for a descriptor-rooted package directory
+/// without reading file contents.
+///
+/// Returns `Ok(None)` whenever any relevant file is not yet settled past the
+/// racily-clean guard, lacks persistent volume/inode identity, exceeds the
+/// stat-stamp file cap, or cannot be validated as a regular non-symlink file.
+/// Callers must fall back to [`package_input_fingerprint_from_open_dir`] on
+/// `Ok(None)` or any mismatch.
+pub fn package_input_stat_stamp_from_open_dir(
+    package_dir: &cap_std::fs::Dir,
+    contents: PackageDirectory<'_>,
+) -> std::io::Result<Option<String>> {
+    package_input_stat_stamp_from_open_dir_at(package_dir, contents, std::time::SystemTime::now())
+}
+
+fn package_input_stat_stamp_from_open_dir_at(
+    package_dir: &cap_std::fs::Dir,
+    contents: PackageDirectory<'_>,
+    now: std::time::SystemTime,
+) -> std::io::Result<Option<String>> {
+    let Some(cutoff) = now.checked_sub(STAT_STAMP_SETTLE_WINDOW) else {
+        return Ok(None);
+    };
+    let cutoff_ns = system_time_to_unix_ns(cutoff);
+    let rules = WalkRules::new(package_dir, contents);
+    let mut entries = Vec::new();
+    if !collect_cap_stat_stamp_files(
+        package_dir,
+        Path::new(""),
+        &rules,
+        cutoff_ns,
+        &mut entries,
+    )? {
+        return Ok(None);
+    }
+
+    let manifest_stamp = regular_file_stat_stamp_from_cap_dir(
+        package_dir,
+        std::ffi::OsStr::new("package.json"),
+        cutoff_ns,
+    )?;
+    if matches!(manifest_stamp, OptionalFileStamp::Unusable) {
+        return Ok(None);
+    }
+
+    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-behavioral-stat-stamp-v1\0");
+    hasher.update(SCHEMA_VERSION.to_le_bytes());
+    match contents {
+        PackageDirectory::Published => hasher.update([0u8]),
+        PackageDirectory::Installed(nested) => {
+            hasher.update([1u8]);
+            let mut sorted_nested: Vec<&[u8]> = nested
+                .iter()
+                .map(|path| path.as_os_str().as_encoded_bytes())
+                .collect();
+            sorted_nested.sort_unstable();
+            hasher.update((sorted_nested.len() as u64).to_le_bytes());
+            for path in sorted_nested {
+                hasher.update((path.len() as u64).to_le_bytes());
+                hasher.update(path);
+                hasher.update(b"\0");
+            }
+        }
+        PackageDirectory::LocalSource => hasher.update([2u8]),
+    }
+
+    hasher.update((entries.len() as u64).to_le_bytes());
+    for (relative_bytes, stamp) in &entries {
+        hasher.update((relative_bytes.len() as u64).to_le_bytes());
+        hasher.update(relative_bytes);
+        stamp.hash_into(&mut hasher);
+    }
+
+    match manifest_stamp {
+        OptionalFileStamp::Present(stamp) => {
+            hasher.update(b"manifest\0present\0");
+            stamp.hash_into(&mut hasher);
+        }
+        OptionalFileStamp::Missing => hasher.update(b"manifest\0missing\0"),
+        OptionalFileStamp::Unusable => return Ok(None),
+    }
+
+    Ok(Some(format!("sha256-{}", hex::encode(hasher.finalize()))))
+}
+
+fn collect_cap_stat_stamp_files(
+    directory: &cap_std::fs::Dir,
+    relative_dir: &Path,
+    rules: &WalkRules<'_>,
+    cutoff_ns: i128,
+    entries: &mut Vec<(Vec<u8>, RegularFileStatStamp)>,
+) -> std::io::Result<bool> {
+    use cap_fs_ext::DirExt as _;
+
+    for entry in directory.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let mut file_type = entry.file_type()?;
+        if !(file_type.is_dir() || file_type.is_file() || file_type.is_symlink()) {
+            file_type = directory.symlink_metadata(&name)?.file_type();
+        }
+        if file_type.is_symlink() {
+            continue;
+        }
+        let relative = relative_dir.join(&name);
+        if !rules.reads(&relative, file_type.is_dir()) {
+            continue;
+        }
+        if file_type.is_dir() {
+            let child = directory.open_dir_nofollow(&name)?;
+            if !collect_cap_stat_stamp_files(&child, &relative, rules, cutoff_ns, entries)? {
+                return Ok(false);
+            }
+        } else if file_type.is_file()
+            && (PackageAnalyzer::should_scan(&relative, 0)
+                || may_be_shebang_script(&relative)
+                || PackageAnalyzer::is_native_artifact(&relative)
+                || is_nested_manifest(&relative))
+        {
+            if entries.len() >= MAX_STAT_STAMP_FILES {
+                return Ok(false);
+            }
+            let OptionalFileStamp::Present(stamp) =
+                regular_file_stat_stamp_from_cap_dir(directory, &name, cutoff_ns)?
+            else {
+                return Ok(false);
+            };
+            entries.push((relative.as_os_str().as_encoded_bytes().to_vec(), stamp));
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the regular file `name` in `directory` is a script a JavaScript
 /// runtime runs, by its shebang line, opened as the walk's reads open a file.
 fn opens_as_shebang_script(directory: &cap_std::fs::Dir, name: &std::ffi::OsStr) -> bool {
@@ -7565,5 +7825,94 @@ const usage = "eval(x)" /* eval(y) */"#,
         fallback.feed_oversized_source_file(Path::new("lib/big.js"), &big_path, 600 * 1024);
         let fallback_res = fallback.finalize(dir.path());
         assert!(fallback_res.source.child_process);
+    }
+
+    #[test]
+    fn stat_stamp_rejects_unsettled_files_and_detects_edits_additions_and_mode_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"stamped","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("index.js"), "module.exports = 1;\n").unwrap();
+        fs::write(dir.path().join("bin-helper"), "plain text\n").unwrap();
+
+        let open_dir =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+
+        // Freshly written files are inside the 2s racily-clean guard.
+        assert!(
+            package_input_stat_stamp_from_open_dir(&open_dir, PackageDirectory::Published)
+                .unwrap()
+                .is_none()
+        );
+
+        let settled_now = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let stamp_published = package_input_stat_stamp_from_open_dir_at(
+            &open_dir,
+            PackageDirectory::Published,
+            settled_now,
+        )
+        .unwrap()
+        .expect("settled files must produce a stat stamp");
+
+        // Same directory with different PackageDirectory mode or nested exclusions must differ.
+        let stamp_local = package_input_stat_stamp_from_open_dir_at(
+            &open_dir,
+            PackageDirectory::LocalSource,
+            settled_now,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(stamp_published, stamp_local);
+
+        let nested = vec![PathBuf::from("node_modules/sub")];
+        let stamp_installed = package_input_stat_stamp_from_open_dir_at(
+            &open_dir,
+            PackageDirectory::Installed(&nested),
+            settled_now,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(stamp_published, stamp_installed);
+
+        // Replacing an extensionless file (potential shebang script) changes the stamp even with same length.
+        let orig_mtime = fs::metadata(dir.path().join("bin-helper"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(dir.path().join("bin-helper"), "#!/bin/sh!\n").unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(dir.path().join("bin-helper"))
+            .unwrap();
+        file.set_modified(orig_mtime).unwrap();
+        drop(file);
+        let settled_after_edit = std::time::SystemTime::now() + std::time::Duration::from_secs(20);
+        let stamp_after_shebang_edit = package_input_stat_stamp_from_open_dir_at(
+            &open_dir,
+            PackageDirectory::Published,
+            settled_after_edit,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(
+            stamp_published, stamp_after_shebang_edit,
+            "same-length edit with restored mtime must still invalidate stat stamp via ctime/ChangeTime"
+        );
+
+        // Adding a new JS file changes the stamp.
+        fs::write(dir.path().join("extra.js"), "eval('x');\n").unwrap();
+        let settled_after_add = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        let stamp_after_add = package_input_stat_stamp_from_open_dir_at(
+            &open_dir,
+            PackageDirectory::Published,
+            settled_after_add,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(stamp_after_shebang_edit, stamp_after_add);
     }
 }
