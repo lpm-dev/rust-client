@@ -51,6 +51,7 @@ pub(crate) mod object_record;
 pub mod platform;
 pub mod store;
 pub(crate) mod tree_hash;
+pub(crate) mod warm_index;
 
 pub use build_cache::{
     BUILD_ARTIFACT_COMPLETE_FILENAME, BuildArtifact, BuildArtifactManifest, BuildArtifactPublish,

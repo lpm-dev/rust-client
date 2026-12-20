@@ -301,29 +301,21 @@ fn link_packages_v2_with_plan(
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let linked_count_atomic = AtomicUsize::new(0);
+    let materialize_one = |v2t: &Arc<V2Target>| -> Result<MaterializedPackage, LpmError> {
+        if let Some((mat, _)) = link_v2_try_warm_hit(&plan, v2t, store)? {
+            return Ok(mat);
+        }
+        let (mat, fresh) = link_v2_one(&plan, v2t, store)?;
+        if fresh {
+            linked_count_atomic.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(mat)
+    };
     let materialized_results: Vec<Result<MaterializedPackage, LpmError>> =
         if augmented_slice.len() > V2_LINK_PARALLEL_THRESHOLD {
-            augmented_slice
-                .par_iter()
-                .map(|v2t| {
-                    let (mat, fresh) = link_v2_one(&plan, v2t, store)?;
-                    if fresh {
-                        linked_count_atomic.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(mat)
-                })
-                .collect()
+            augmented_slice.par_iter().map(materialize_one).collect()
         } else {
-            augmented_slice
-                .iter()
-                .map(|v2t| {
-                    let (mat, fresh) = link_v2_one(&plan, v2t, store)?;
-                    if fresh {
-                        linked_count_atomic.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(mat)
-                })
-                .collect()
+            augmented_slice.iter().map(materialize_one).collect()
         };
     let materialized: Vec<MaterializedPackage> =
         materialized_results.into_iter().collect::<Result<_, _>>()?;
@@ -708,6 +700,53 @@ fn link_v2_one_inner(
     Ok((mat, entry.freshly_populated, entry.timings))
 }
 
+/// Fast warm-index check for a single `V2Target` under `ObjectIntegrityPolicy::Source`.
+///
+/// Returns `Ok(Some((materialized, timings)))` when the target's `links/<key>/`
+/// entry is already verified via `store.try_warm_link_hit`, allowing callers to
+/// skip both `objects/<sri>/` prevalidation and full `link_v2_one` dispatch.
+pub fn link_v2_try_warm_hit(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+) -> Result<Option<(MaterializedPackage, lpm_store::v2::LinkEntryTimings)>, LpmError> {
+    if target.target.materialization == Materialization::LinkedDirectory {
+        return Ok(None);
+    }
+    let Some(key) = plan.key_map.get_for(target) else {
+        return Ok(None);
+    };
+    let deps = collect_dep_links(target, &plan.key_map)?;
+    let start = std::time::Instant::now();
+    let Some((_link_dir, _sidecar_mtime)) = store.try_warm_link_hit(key, &target.source_sri, &deps)
+    else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "linux")]
+    if !plan.compatibility_bin_names.is_empty() {
+        plan.reused_link_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.dir_name().to_string());
+    }
+    let elapsed_ms = start.elapsed().as_millis();
+    let mat = MaterializedPackage {
+        instance_id: Some(target.instance_id),
+        name: target.target.name.clone(),
+        version: target.target.version.clone(),
+        analysis_source: None,
+        destination: store.paths().link_package_dir(key),
+    };
+    Ok(Some((
+        mat,
+        lpm_store::v2::LinkEntryTimings {
+            total_ms: elapsed_ms,
+            reuse_check_ms: elapsed_ms,
+            ..Default::default()
+        },
+    )))
+}
+
 /// Result handle for [`link_v2_finalize`] — separated from
 /// [`LinkResult`] so the caller assembles the final result with its
 /// own `linked` / `materialized` counts (which the per-package phase
@@ -938,6 +977,7 @@ fn link_v2_finalize_inner(
         )?
     };
     let bin_shims_ms = stage_timer.elapsed().as_millis();
+    store.flush_warm_link_index();
     let self_referenced = if let Some(self_name) = self_package_name {
         let claimed = augmented_slice.iter().any(|v2t| {
             reconcile::root_link_names(&v2t.target)
@@ -1338,37 +1378,7 @@ struct PopulatedEntry {
     timings: lpm_store::v2::LinkEntryTimings,
 }
 
-fn populate_one_inner(
-    v2t: &V2Target,
-    store: &Store,
-    key_map: &KeyMap,
-    meta_platform: &Arc<LinkMetaPlatform>,
-    post_stage: Option<PostStageHook<'_>>,
-    force_restage: bool,
-) -> Result<PopulatedEntry, LpmError> {
-    let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
-        LpmError::Store(format!(
-            "virtual-store linker: missing graph key for {}@{} (key map pre-pass failed)",
-            v2t.target.name, v2t.target.version
-        ))
-    })?;
-
-    if v2t.target.materialization == Materialization::LinkedDirectory {
-        let entry = store.populate_linked_directory_entry(LinkedDirectoryEntryRequest {
-            graph_key: key.clone(),
-            source_sri: v2t.source_sri.clone(),
-            directory: v2t.target.store_path.clone(),
-            platform: Arc::clone(meta_platform),
-        })?;
-        return Ok(PopulatedEntry {
-            key,
-            freshly_populated: entry.freshly_populated,
-            timings: entry.timings,
-        });
-    }
-
-    let object_dir = store.paths().object_dir(&v2t.source_sri)?;
-
+fn collect_dep_links(v2t: &V2Target, key_map: &KeyMap) -> Result<Vec<DepLink>, LpmError> {
     // Dependency and peer edges preserve their local slots while resolving
     // targets through canonical package identities.
     let mut deps: Vec<DepLink> =
@@ -1452,6 +1462,40 @@ fn populate_one_inner(
         }
         deps.extend(peer_extras);
     }
+    Ok(deps)
+}
+
+fn populate_one_inner(
+    v2t: &V2Target,
+    store: &Store,
+    key_map: &KeyMap,
+    meta_platform: &Arc<LinkMetaPlatform>,
+    post_stage: Option<PostStageHook<'_>>,
+    force_restage: bool,
+) -> Result<PopulatedEntry, LpmError> {
+    let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
+        LpmError::Store(format!(
+            "virtual-store linker: missing graph key for {}@{} (key map pre-pass failed)",
+            v2t.target.name, v2t.target.version
+        ))
+    })?;
+
+    if v2t.target.materialization == Materialization::LinkedDirectory {
+        let entry = store.populate_linked_directory_entry(LinkedDirectoryEntryRequest {
+            graph_key: key.clone(),
+            source_sri: v2t.source_sri.clone(),
+            directory: v2t.target.store_path.clone(),
+            platform: Arc::clone(meta_platform),
+        })?;
+        return Ok(PopulatedEntry {
+            key,
+            freshly_populated: entry.freshly_populated,
+            timings: entry.timings,
+        });
+    }
+
+    let object_dir = store.paths().object_dir(&v2t.source_sri)?;
+    let deps = collect_dep_links(v2t, key_map)?;
 
     let request = LinkEntryRequest {
         graph_key: key.clone(),

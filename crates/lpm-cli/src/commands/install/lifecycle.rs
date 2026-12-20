@@ -314,6 +314,7 @@ pub(super) struct OnlineLifecyclePrepareInput<'a> {
     pub(super) auto_build: bool,
     pub(super) json_output: bool,
     pub(super) lpm_root: &'a lpm_common::LpmRoot,
+    pub(super) scriptless_pkg_dirs: Option<&'a HashSet<PathBuf>>,
 }
 
 pub(super) struct OnlineLifecyclePrepareResult {
@@ -350,6 +351,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
         auto_build,
         json_output,
         lpm_root,
+        scriptless_pkg_dirs,
     } = input;
 
     let policy = super::linking::security_policy_with_workspace_denials(policy_project_dir);
@@ -490,6 +492,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
             ),
             execution_exclusions: None,
             registry_packages: Some(&registry_packages),
+            scriptless_pkg_dirs,
         },
     )?;
     tracing::debug!(
@@ -654,6 +657,7 @@ pub(super) async fn run_online_auto_build_phase(
                 ),
                 execution_exclusions: Some(&execution_exclusions),
                 registry_packages: Some(&registry_packages(packages)),
+                scriptless_pkg_dirs: None,
             },
         )?;
     }

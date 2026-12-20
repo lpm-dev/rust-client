@@ -2550,9 +2550,9 @@ pub(super) async fn run_offline_install_phase(
         .as_ref()
         .map(|store_v2| checked_pins_in_store(&locked, store_v2))
         .unwrap_or_default();
-    let mut missing = Vec::new();
     let mut stored_pins = Vec::with_capacity(checked_pins.len());
     let keyed = !member_keys.is_empty() || !checked_pins.is_empty();
+    let mut to_check: Vec<(usize, Option<&String>)> = Vec::with_capacity(locked.len());
     for (index, p) in locked.iter().enumerate() {
         let key = keyed.then(|| install_pkg_key(p));
         // A copied member's object is made from its folder when it links.
@@ -2563,17 +2563,39 @@ pub(super) async fn run_offline_install_phase(
         if let Some(stored) = stored {
             stored_pins.push((index, stored));
         }
-        let in_store = match stored.zip(store_v2.as_ref()) {
-            Some((stored, store_v2)) => store_v2
-                .reusable_object_dir(stored)
-                .is_ok_and(|object_dir| object_dir.is_some()),
-            // Source-aware lookup prevents registry cache hits from satisfying local/tarball entries.
-            None => p.store_has_for_install_layout(&store, store_v2.as_ref(), project_dir),
-        };
-        if !in_store {
-            missing.push(format!("{}@{}", p.name, p.version));
-        }
+        to_check.push((index, stored));
     }
+    let validation_batch = store_v2
+        .as_ref()
+        .map(lpm_store::v2::Store::reusable_object_validation_batch);
+    let check_one = |(index, stored): &(usize, Option<&String>)| -> Option<String> {
+        let p = &locked[*index];
+        let in_store = match (*stored, store_v2.as_ref(), validation_batch.as_ref()) {
+            (Some(stored), Some(store_v2), Some(batch)) => store_v2
+                .reusable_object_with_timings_in_batch(stored, batch)
+                .is_ok_and(|(object, _)| object.is_some()),
+            (None, Some(store_v2), Some(batch)) => match p.source_kind() {
+                Ok(lpm_lockfile::Source::Link { .. }) => true,
+                Ok(lpm_lockfile::Source::Directory { .. }) => {
+                    p.store_has_source_aware(&store, project_dir)
+                }
+                _ => p.integrity.as_deref().is_some_and(|sri| {
+                    store_v2
+                        .reusable_object_with_timings_in_batch(sri, batch)
+                        .is_ok_and(|(object, _)| object.is_some())
+                }),
+            },
+            // Source-aware lookup prevents registry cache hits from satisfying local/tarball entries.
+            _ => p.store_has_for_install_layout(&store, store_v2.as_ref(), project_dir),
+        };
+        (!in_store).then(|| format!("{}@{}", p.name, p.version))
+    };
+    let missing: Vec<String> = if to_check.len() >= 64 {
+        use rayon::prelude::*;
+        to_check.par_iter().filter_map(check_one).collect()
+    } else {
+        to_check.iter().filter_map(check_one).collect()
+    };
     if !missing.is_empty() {
         return Err(LpmError::NotFound(format!(
             "{}: {} package(s) not in the global store under the integrity lpm.lock pins: {}",

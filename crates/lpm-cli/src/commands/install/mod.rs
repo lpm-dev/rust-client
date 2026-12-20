@@ -3890,6 +3890,15 @@ async fn run_with_options_under_store_lock(
 
     drop(post_union_materialization_permit);
 
+    let verified_scriptless_pkg_dirs = if applied_patches.is_empty() {
+        store_v2_handle
+            .as_deref()
+            .map(lpm_store::v2::Store::verified_scriptless_pkg_dirs)
+            .filter(|set| !set.is_empty())
+    } else {
+        None
+    };
+
     let OnlineLifecyclePrepareResult {
         policy,
         capture_packages,
@@ -3919,6 +3928,7 @@ async fn run_with_options_under_store_lock(
         auto_build,
         json_output,
         lpm_root,
+        scriptless_pkg_dirs: verified_scriptless_pkg_dirs.as_ref(),
     })
     .await?;
 

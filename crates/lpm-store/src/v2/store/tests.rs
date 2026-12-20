@@ -11221,3 +11221,88 @@ fn cross_layer_move_aside_still_publishes_the_staged_entry() {
     assert_eq!(std::fs::read(target.join("new.js")).unwrap(), b"new");
     assert!(!target.join("old.js").exists());
 }
+
+#[test]
+fn warm_link_index_hits_intact_entries_and_misses_on_mutation_or_policy_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source);
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"warm-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 42;\n"),
+    ]);
+    let (object, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let key = arc_key("warm-pkg", "1.0.0");
+    let entry = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: object.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(entry.freshly_populated);
+    store.flush_warm_link_index();
+    assert!(dir.path().join("warm-link-index.bin").is_file());
+
+    // Newly written entry is still inside the 2s racily-clean window.
+    let reopened_early =
+        Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source);
+    assert!(
+        reopened_early.try_warm_link_hit(&key, &sri, &[]).is_none(),
+        "freshly created entry inside racily-clean window must miss warm index"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let reopened =
+        Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source);
+    let hit = reopened
+        .try_warm_link_hit(&key, &sri, &[])
+        .expect("settled intact entry must hit warm link index");
+    assert_eq!(hit.0, entry.link_dir);
+    let pkg_dir = link_entry_package_dir(&entry.link_dir, &key);
+    assert!(
+        reopened.verified_scriptless_pkg_dirs().contains(&pkg_dir),
+        "scriptless package must be recorded on warm index hit"
+    );
+
+    // Mismatched SRI, mismatched deps, Tree policy, and distrusted guards must miss.
+    assert!(
+        reopened
+            .try_warm_link_hit(&key, "sha512-different", &[])
+            .is_none()
+    );
+    assert!(
+        reopened
+            .try_warm_link_hit(
+                &key,
+                &sri,
+                &[DepLink {
+                    local: "extra".to_string(),
+                    target: arc_key("extra", "1.0.0"),
+                }],
+            )
+            .is_none()
+    );
+    let tree_store =
+        Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Tree);
+    assert!(tree_store.try_warm_link_hit(&key, &sri, &[]).is_none());
+    let distrusted =
+        Store::at_with_object_integrity_policy(dir.path(), ObjectIntegrityPolicy::Source)
+            .distrusting_clone_guards();
+    assert!(distrusted.try_warm_link_hit(&key, &sri, &[]).is_none());
+
+    // Tampering with package.json must invalidate the warm hit immediately.
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        br#"{"name":"warm-pkg","version":"1.0.0","scripts":{"postinstall":"echo pwn"}}"#,
+    )
+    .unwrap();
+    assert!(
+        reopened.try_warm_link_hit(&key, &sri, &[]).is_none(),
+        "modified package.json must miss warm link index"
+    );
+}
