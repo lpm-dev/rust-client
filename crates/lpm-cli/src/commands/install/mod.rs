@@ -2649,11 +2649,13 @@ async fn run_with_options_under_store_lock(
         overrides_match_lockfile,
     });
 
-    let owned_client =
-        configure_install_client_for_routing(client, &route_table, &eager_origins, json_output)?;
-    let client = &owned_client;
-
-    let arc_client = Arc::new(client.clone_with_config());
+    let arc_client = Arc::new(configure_install_client_for_routing(
+        client,
+        &route_table,
+        &eager_origins,
+        json_output,
+    )?);
+    let client = arc_client.as_ref();
 
     let v2_workspace_root_pre_resolve = if requested_v2_mode {
         pre_resolve_v2_direct_workspace_member_deps(
