@@ -436,7 +436,14 @@ pub(super) fn children_saving(
             (None, Some(journal)) => {
                 remove_pinned_ace_saving(&child.handle, &child_path, sid, journal)?;
             }
-            _ => update_pinned_ace(&child.handle, &child_path, sid, grant)?,
+            _ => update_pinned_ace_with_identity(
+                &child.handle,
+                child.identity,
+                child.directory && !child.link,
+                &child_path,
+                sid,
+                grant,
+            )?,
         }
         if child.link {
             continue;

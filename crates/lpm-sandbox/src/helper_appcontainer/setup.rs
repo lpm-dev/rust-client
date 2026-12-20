@@ -574,16 +574,35 @@ fn read_dacl(
     Ok((acl, descriptor))
 }
 
-fn has_grant(
-    handle: &HandleGuard,
-    path: &Path,
+fn map_file_mask(mut mask: u32) -> u32 {
+    // SAFETY: both pointers are valid for the duration of the call.
+    unsafe {
+        windows_sys::Win32::Security::MapGenericMask(
+            &mut mask,
+            &windows_sys::Win32::Security::GENERIC_MAPPING {
+                GenericRead: FILE_GENERIC_READ,
+                GenericWrite: FILE_GENERIC_WRITE,
+                GenericExecute: FILE_GENERIC_EXECUTE,
+                GenericAll: windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS,
+            },
+        );
+    }
+    mask
+}
+
+const PROPAGATION_INHERITANCE_FLAGS: u32 = OBJECT_INHERIT_ACE
+    | CONTAINER_INHERIT_ACE
+    | windows_sys::Win32::Security::NO_PROPAGATE_INHERIT_ACE;
+
+fn dacl_has_grant(
+    acl: *mut ACL,
     sid: PSID,
     mask: u32,
     inheritance: u32,
 ) -> Result<bool, AppContainerError> {
-    let (acl, _descriptor) = read_dacl(handle, path)?;
+    let target_mask = map_file_mask(mask);
     let mut granted = 0;
-    // SAFETY: the DACL and its ACEs remain owned by the live security descriptor.
+    // SAFETY: the DACL and its ACEs remain owned by the caller's live security descriptor.
     for index in 0..unsafe { (*acl).AceCount } as u32 {
         let mut ace = ptr::null_mut();
         if unsafe { GetAce(acl, index, &mut ace) } == 0 {
@@ -592,34 +611,133 @@ fn has_grant(
         let header = ace as *const windows_sys::Win32::Security::ACE_HEADER;
         unsafe {
             let flags = (*header).AceFlags as u32;
-            if flags & windows_sys::Win32::Security::INHERIT_ONLY_ACE != 0 {
+            let inherit_only = flags & windows_sys::Win32::Security::INHERIT_ONLY_ACE != 0;
+            // Readiness is conservative when a deny or conditional ACE could
+            // override an allow on this object or on children that inherit it.
+            if (*header).AceType != ACCESS_ALLOWED_ACE_TYPE {
+                if !inherit_only || inheritance != 0 {
+                    return Ok(false);
+                }
                 continue;
             }
-            // Readiness is conservative when a deny or conditional ACE could
-            // override an allow through another group in the eventual token.
+            if inherit_only {
+                continue;
+            }
+            let allowed = ace as *const ACCESS_ALLOWED_ACE;
+            let inheritance_ok =
+                inheritance == 0 || (flags & PROPAGATION_INHERITANCE_FLAGS) == inheritance;
+            if EqualSid(ptr::addr_of!((*allowed).SidStart) as PSID, sid) != 0 && inheritance_ok {
+                granted |= map_file_mask((*allowed).Mask);
+            }
+        }
+    }
+    Ok(granted & target_mask == target_mask)
+}
+
+fn has_grant(
+    handle: &HandleGuard,
+    path: &Path,
+    sid: PSID,
+    mask: u32,
+    inheritance: u32,
+) -> Result<bool, AppContainerError> {
+    let (acl, _descriptor) = read_dacl(handle, path)?;
+    dacl_has_grant(acl, sid, mask, inheritance)
+}
+
+/// Returns true when the object already carries exact `mask` rights for `sid`
+/// (via explicit or inherited allow entries) with no deny/non-allow ACEs, no
+/// broader rights on any explicit or inherited ACE for `sid`, and no leftover
+/// explicit inherit-only or mismatched propagation flags.
+fn dacl_has_exact_grant(
+    acl: *mut ACL,
+    sid: PSID,
+    mask: u32,
+    inheritance: u32,
+) -> Result<bool, AppContainerError> {
+    let target_mask = map_file_mask(mask);
+    let mut granted = 0;
+    // SAFETY: the DACL and its ACEs remain owned by the caller's live security descriptor.
+    for index in 0..unsafe { (*acl).AceCount } as u32 {
+        let mut ace = ptr::null_mut();
+        if unsafe { GetAce(acl, index, &mut ace) } == 0 {
+            return Err(last_error("read a sandbox permission entry"));
+        }
+        let header = ace as *const windows_sys::Win32::Security::ACE_HEADER;
+        unsafe {
             if (*header).AceType != ACCESS_ALLOWED_ACE_TYPE {
                 return Ok(false);
             }
             let allowed = ace as *const ACCESS_ALLOWED_ACE;
-            if EqualSid(ptr::addr_of!((*allowed).SidStart) as PSID, sid) != 0
-                && flags & windows_sys::Win32::Security::INHERIT_ONLY_ACE == 0
-                && flags & inheritance == inheritance
+            if EqualSid(ptr::addr_of!((*allowed).SidStart) as PSID, sid) == 0 {
+                continue;
+            }
+            let flags = (*header).AceFlags as u32;
+            let access = map_file_mask((*allowed).Mask);
+            if access & !target_mask != 0 {
+                return Ok(false);
+            }
+            let inherited = flags & windows_sys::Win32::Security::INHERITED_ACE != 0;
+            let inherit_only = flags & windows_sys::Win32::Security::INHERIT_ONLY_ACE != 0;
+            if !inherited && inherit_only {
+                return Ok(false);
+            }
+            if !inherited && (flags & PROPAGATION_INHERITANCE_FLAGS) != inheritance {
+                return Ok(false);
+            }
+            if !inherit_only
+                && (inheritance == 0 || (flags & PROPAGATION_INHERITANCE_FLAGS) == inheritance)
             {
-                let mut access = (*allowed).Mask;
-                windows_sys::Win32::Security::MapGenericMask(
-                    &mut access,
-                    &windows_sys::Win32::Security::GENERIC_MAPPING {
-                        GenericRead: FILE_GENERIC_READ,
-                        GenericWrite: FILE_GENERIC_WRITE,
-                        GenericExecute: FILE_GENERIC_EXECUTE,
-                        GenericAll: windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS,
-                    },
-                );
                 granted |= access;
             }
         }
     }
-    Ok(granted & mask == mask)
+    Ok(granted == target_mask)
+}
+
+fn has_exact_grant(
+    handle: &HandleGuard,
+    path: &Path,
+    sid: PSID,
+    mask: u32,
+    inheritance: u32,
+) -> Result<bool, AppContainerError> {
+    let (acl, _descriptor) = read_dacl(handle, path)?;
+    dacl_has_exact_grant(acl, sid, mask, inheritance)
+}
+
+/// Returns true when `acl` contains an inherited allow ACE for `sid` carrying
+/// access bits outside `mask`, which `SetEntriesInAclW(SET_ACCESS)` alone
+/// would leave in place.
+fn dacl_has_broader_inherited_allow(
+    acl: *mut ACL,
+    sid: PSID,
+    mask: u32,
+) -> Result<bool, AppContainerError> {
+    let target_mask = map_file_mask(mask);
+    // SAFETY: the DACL and its ACEs remain owned by the caller's live security descriptor.
+    for index in 0..unsafe { (*acl).AceCount } as u32 {
+        let mut ace = ptr::null_mut();
+        if unsafe { GetAce(acl, index, &mut ace) } == 0 {
+            return Err(last_error("read a sandbox permission entry"));
+        }
+        let header = ace as *const windows_sys::Win32::Security::ACE_HEADER;
+        unsafe {
+            let flags = (*header).AceFlags as u32;
+            if (*header).AceType != ACCESS_ALLOWED_ACE_TYPE
+                || flags & windows_sys::Win32::Security::INHERITED_ACE == 0
+            {
+                continue;
+            }
+            let allowed = ace as *const ACCESS_ALLOWED_ACE;
+            if EqualSid(ptr::addr_of!((*allowed).SidStart) as PSID, sid) != 0
+                && map_file_mask((*allowed).Mask) & !target_mask != 0
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// How an object's DACL takes part in inheritance: whether it is protected
@@ -765,6 +883,43 @@ pub(super) enum LockWait {
     WatchedEnded,
 }
 
+struct CachedMutexDescriptor(PSECURITY_DESCRIPTOR);
+
+// SAFETY: The self-relative SECURITY_DESCRIPTOR allocated by
+// ConvertStringSecurityDescriptorToSecurityDescriptorW is immutable once
+// constructed and lives for the process lifetime.
+unsafe impl Send for CachedMutexDescriptor {}
+unsafe impl Sync for CachedMutexDescriptor {}
+
+fn cached_permission_lock_descriptor() -> Result<PSECURITY_DESCRIPTOR, AppContainerError> {
+    static DESCRIPTOR: std::sync::OnceLock<CachedMutexDescriptor> = std::sync::OnceLock::new();
+    if let Some(cached) = DESCRIPTOR.get() {
+        return Ok(cached.0);
+    }
+    let sddl = str_to_wide_with_nul("D:(A;;0x00100001;;;AU)(A;;GA;;;SY)");
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: the SDDL is terminated and the descriptor is LocalFree-owned on success.
+    if unsafe {
+        windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(last_error("create the permission lock descriptor"));
+    }
+    match DESCRIPTOR.set(CachedMutexDescriptor(descriptor)) {
+        Ok(()) => Ok(descriptor),
+        Err(_) => {
+            // Another thread initialized the OnceLock concurrently; free our duplicate.
+            let _dup = LocalAllocGuard(descriptor.cast());
+            Ok(DESCRIPTOR.get().expect("OnceLock was initialized").0)
+        }
+    }
+}
+
 /// Takes the lock `name` as [`lock_named_within`] does, and stops waiting
 /// for it once the process `watched` has ended as well.
 pub(super) fn lock_named_while_running(
@@ -773,17 +928,7 @@ pub(super) fn lock_named_while_running(
     watched: Option<HANDLE>,
 ) -> Result<LockWait, AppContainerError> {
     let wide = str_to_wide_with_nul(name);
-    let sddl = str_to_wide_with_nul("D:(A;;0x00100001;;;AU)(A;;GA;;;SY)");
-    let mut descriptor = ptr::null_mut();
-    // SAFETY: the SDDL is terminated and the descriptor is LocalFree-owned on success.
-    if unsafe {
-        windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        sddl.as_ptr(), 1, &mut descriptor, ptr::null_mut())
-    } == 0
-    {
-        return Err(last_error("create the permission lock descriptor"));
-    }
-    let _descriptor = LocalAllocGuard(descriptor.cast());
+    let descriptor = cached_permission_lock_descriptor()?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
@@ -933,6 +1078,23 @@ fn update_open_ace(
     match grant {
         Some((mask, inheritance)) => {
             let (old, descriptor) = read_dacl(handle, path)?;
+            if dacl_has_exact_grant(old, sid, mask, inheritance)? {
+                return Ok(());
+            }
+            let mut stripped_inherited = if dacl_has_broader_inherited_allow(old, sid, mask)? {
+                // SAFETY: both SIDs are valid for the comparison.
+                Some(super::dacl_without_allowed_aces_where(
+                    path,
+                    old,
+                    |ace| unsafe { EqualSid(ace, sid) != 0 },
+                )?)
+            } else {
+                None
+            };
+            let (base_acl, rewrite) = match stripped_inherited.as_mut() {
+                Some(filtered) => (filtered.acl.as_mut_ptr().cast(), Rewrite::of(filtered)),
+                None => (old, Rewrite::Own),
+            };
             let entry = EXPLICIT_ACCESS_W {
                 grfAccessPermissions: mask,
                 grfAccessMode: SET_ACCESS,
@@ -946,8 +1108,8 @@ fn update_open_ace(
                 },
             };
             let mut updated = ptr::null_mut();
-            // SAFETY: the SID and old ACL remain live through the synchronous merge.
-            let error = unsafe { SetEntriesInAclW(1, &entry, old, &mut updated) };
+            // SAFETY: the SID and base ACL remain live through the synchronous merge.
+            let error = unsafe { SetEntriesInAclW(1, &entry, base_acl, &mut updated) };
             if error != ERROR_SUCCESS {
                 return Err(AppContainerError::MergeDacl {
                     path: path.to_path_buf(),
@@ -955,12 +1117,15 @@ fn update_open_ace(
                 });
             }
             let _updated = LocalAllocGuard(updated.cast());
+            // Do not roll back to `old` if the second write of `Rewrite::Inherited`
+            // fails: the first write already narrowed access, and restoring `old`
+            // would reinstate revoked permissions.
             write_dacl(
                 handle,
                 path,
                 updated,
                 DaclInheritance::of(&descriptor)?,
-                Rewrite::Own,
+                rewrite,
             )
         }
         None => remove_open_ace(handle, path, sid).map(|_| ()),
@@ -1097,7 +1262,14 @@ impl GrantTree {
     }
 
     pub(super) fn grant_root(&self, sid: PSID, grant: (u32, u32)) -> Result<(), AppContainerError> {
-        update_pinned_ace(&self.root.handle, &self.path, sid, Some(grant))
+        update_pinned_ace_with_identity(
+            &self.root.handle,
+            self.root.identity,
+            self.root.directory,
+            &self.path,
+            sid,
+            Some(grant),
+        )
     }
 
     /// Grants `sid` on `path`, an entry below the root, opened without
@@ -1109,7 +1281,14 @@ impl GrantTree {
         grant: (u32, u32),
     ) -> Result<(), AppContainerError> {
         let entry = self.root.below(self.relative(path)?, path)?;
-        update_pinned_ace(&entry.handle, path, sid, Some(grant))
+        update_pinned_ace_with_identity(
+            &entry.handle,
+            entry.identity,
+            entry.directory,
+            path,
+            sid,
+            Some(grant),
+        )
     }
 
     /// Gives `sid` [`LINK_ACCESS`] on `path`, a link below the root, opened
@@ -1117,7 +1296,14 @@ impl GrantTree {
     /// way. Nothing is set on what the link leads to.
     pub(super) fn grant_link(&self, path: &Path, sid: PSID) -> Result<(), AppContainerError> {
         let link = self.root.link_below(self.relative(path)?, path)?;
-        update_pinned_ace(&link.handle, path, sid, Some((LINK_ACCESS, 0)))
+        update_pinned_ace_with_identity(
+            &link.handle,
+            link.identity,
+            false,
+            path,
+            sid,
+            Some((LINK_ACCESS, 0)),
+        )
     }
 
     fn relative<'a>(&self, path: &'a Path) -> Result<&'a Path, AppContainerError> {
@@ -1219,8 +1405,33 @@ fn update_pinned_ace(
     sid: PSID,
     value: Option<(u32, u32)>,
 ) -> Result<(), AppContainerError> {
+    if let Some((mask, inheritance)) = value
+        && has_exact_grant(handle, path, sid, mask, inheritance)?
+    {
+        return Ok(());
+    }
     let _lock = lock_pinned(handle)?;
     update_open_ace(handle, path, sid, value)
+}
+
+fn update_pinned_ace_with_identity(
+    handle: &HandleGuard,
+    identity: Identity,
+    is_directory: bool,
+    path: &Path,
+    sid: PSID,
+    value: Option<(u32, u32)>,
+) -> Result<(), AppContainerError> {
+    if let Some((mask, inheritance)) = value {
+        let effective_inheritance = if is_directory { inheritance } else { 0 };
+        if has_exact_grant(handle, path, sid, mask, effective_inheritance)? {
+            return Ok(());
+        }
+        let _lock = lock_object(identity)?;
+        return update_open_ace(handle, path, sid, Some((mask, effective_inheritance)));
+    }
+    let _lock = lock_object(identity)?;
+    update_open_ace(handle, path, sid, None)
 }
 
 /// The lock on the object `handle` has open, which every DACL change to it
@@ -1587,7 +1798,14 @@ fn resolve_link_in(parent: &walk::Target, link: &Path, sid: PSID) -> Result<(), 
         });
     };
     let opened = parent.link_below(Path::new(name), link)?;
-    update_pinned_ace(&opened.handle, link, sid, Some((LINK_ACCESS, 0)))
+    update_pinned_ace_with_identity(
+        &opened.handle,
+        opened.identity,
+        false,
+        link,
+        sid,
+        Some((LINK_ACCESS, 0)),
+    )
 }
 
 /// [`resolve_link_in`] for `link` alone, as a stopped run would have left
@@ -3127,6 +3345,205 @@ mod tests {
         assert!(
             !has_grant(&file, &secret, sid.raw(), TOOL_ACCESS, 0).unwrap(),
             "setup followed the changed directory and granted access outside the approved tree"
+        );
+    }
+
+    #[test]
+    fn a_tree_that_was_writable_and_is_now_only_readable_loses_write_access_on_the_next_grant() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let child = root.join("file.txt");
+        std::fs::write(&child, "data").unwrap();
+        let entry = grant_for(
+            &root,
+            Permission::ToolReadExecute,
+            &current_user_sid().unwrap(),
+        )
+        .unwrap();
+        let sid = capability_sid(&entry.capability_name).unwrap();
+        let rw_mask = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE;
+        let ro_mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        let dir_flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
+        let (_parents, root_target) = pin_grant(&entry).unwrap();
+        update_pinned_ace_with_identity(
+            &root_target.handle,
+            root_target.identity,
+            true,
+            &entry.path,
+            sid.raw(),
+            Some((rw_mask, dir_flags)),
+        )
+        .unwrap();
+        walk::children(
+            &root_target,
+            &entry.path,
+            sid.raw(),
+            Some((rw_mask, dir_flags)),
+        )
+        .unwrap();
+
+        // Created after the RW grant on `root` so NTFS stamps an inherited RW ACE.
+        let inherited_child = root.join("inherited.txt");
+        std::fs::write(&inherited_child, "inherited-data").unwrap();
+
+        let (child_handle, _) = open_permissions(&child, false).unwrap();
+        let (inherited_handle, _) = open_permissions(&inherited_child, false).unwrap();
+        let (_, inherited_before_desc) = read_dacl(&inherited_handle, &inherited_child).unwrap();
+        let inherited_before_ctrl = DaclInheritance::of(&inherited_before_desc).unwrap();
+        assert!(
+            has_grant(
+                &root_target.handle,
+                &entry.path,
+                sid.raw(),
+                FILE_GENERIC_WRITE,
+                dir_flags
+            )
+            .unwrap()
+        );
+        assert!(has_grant(&child_handle, &child, sid.raw(), FILE_GENERIC_WRITE, 0).unwrap());
+        assert!(
+            has_grant(
+                &inherited_handle,
+                &inherited_child,
+                sid.raw(),
+                FILE_GENERIC_WRITE,
+                0
+            )
+            .unwrap()
+        );
+
+        update_pinned_ace_with_identity(
+            &root_target.handle,
+            root_target.identity,
+            true,
+            &entry.path,
+            sid.raw(),
+            Some((ro_mask, dir_flags)),
+        )
+        .unwrap();
+        walk::children(
+            &root_target,
+            &entry.path,
+            sid.raw(),
+            Some((ro_mask, dir_flags)),
+        )
+        .unwrap();
+
+        assert!(
+            has_grant(
+                &root_target.handle,
+                &entry.path,
+                sid.raw(),
+                ro_mask,
+                dir_flags
+            )
+            .unwrap()
+        );
+        assert!(
+            !has_grant(
+                &root_target.handle,
+                &entry.path,
+                sid.raw(),
+                FILE_GENERIC_WRITE,
+                0
+            )
+            .unwrap(),
+            "downgraded directory must not retain write access"
+        );
+        assert!(has_grant(&child_handle, &child, sid.raw(), ro_mask, 0).unwrap());
+        assert!(
+            !has_grant(&child_handle, &child, sid.raw(), FILE_GENERIC_WRITE, 0).unwrap(),
+            "downgraded child file must not retain write access"
+        );
+        assert!(has_grant(&inherited_handle, &inherited_child, sid.raw(), ro_mask, 0).unwrap());
+        assert!(
+            !has_grant(
+                &inherited_handle,
+                &inherited_child,
+                sid.raw(),
+                FILE_GENERIC_WRITE,
+                0
+            )
+            .unwrap(),
+            "downgraded child with inherited RW ACE must not retain write access"
+        );
+        let (_, inherited_after_desc) = read_dacl(&inherited_handle, &inherited_child).unwrap();
+        assert_eq!(
+            DaclInheritance::of(&inherited_after_desc).unwrap(),
+            inherited_before_ctrl,
+            "narrowing an inherited RW ACE must preserve DACL inheritance control"
+        );
+    }
+
+    #[test]
+    fn no_propagate_inherit_ace_does_not_satisfy_inheritable_directory_grant() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let entry = grant_for(
+            &root,
+            Permission::ToolReadExecute,
+            &current_user_sid().unwrap(),
+        )
+        .unwrap();
+        let sid = capability_sid(&entry.capability_name).unwrap();
+        let (_parents, root_target) = pin_grant(&entry).unwrap();
+        let limited_flags = OBJECT_INHERIT_ACE
+            | CONTAINER_INHERIT_ACE
+            | windows_sys::Win32::Security::NO_PROPAGATE_INHERIT_ACE;
+        let full_flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
+        update_pinned_ace_with_identity(
+            &root_target.handle,
+            root_target.identity,
+            true,
+            &entry.path,
+            sid.raw(),
+            Some((TOOL_ACCESS, limited_flags)),
+        )
+        .unwrap();
+        assert!(
+            !has_grant(
+                &root_target.handle,
+                &entry.path,
+                sid.raw(),
+                TOOL_ACCESS,
+                full_flags
+            )
+            .unwrap(),
+            "NO_PROPAGATE_INHERIT_ACE must not satisfy an unrestricted inheritable grant"
+        );
+        assert!(
+            !has_exact_grant(
+                &root_target.handle,
+                &entry.path,
+                sid.raw(),
+                TOOL_ACCESS,
+                full_flags
+            )
+            .unwrap()
+        );
+
+        update_pinned_ace_with_identity(
+            &root_target.handle,
+            root_target.identity,
+            true,
+            &entry.path,
+            sid.raw(),
+            Some((TOOL_ACCESS, full_flags)),
+        )
+        .unwrap();
+        assert!(
+            has_exact_grant(
+                &root_target.handle,
+                &entry.path,
+                sid.raw(),
+                TOOL_ACCESS,
+                full_flags
+            )
+            .unwrap()
         );
     }
 }

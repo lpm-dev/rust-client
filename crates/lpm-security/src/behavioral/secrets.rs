@@ -96,15 +96,63 @@ pub const SECRET_SCAN_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum findings retained by one secret-scan operation.
 pub const SECRET_SCAN_MAX_FINDINGS: usize = 10_000;
 
+/// Shared atomic backing for a multi-threaded secret-scan operation budget.
+#[derive(Debug)]
+struct SharedBudgetInner {
+    remaining_files: Option<std::sync::atomic::AtomicUsize>,
+    remaining_bytes: Option<std::sync::atomic::AtomicU64>,
+    remaining_findings: std::sync::atomic::AtomicUsize,
+    /// 0 = None, 1 = Files, 2 = Bytes, 3 = Findings.
+    exceeded: std::sync::atomic::AtomicU8,
+}
+
+impl SharedBudgetInner {
+    fn encode_limit(limit: SecretScanLimit) -> u8 {
+        match limit {
+            SecretScanLimit::Files => 1,
+            SecretScanLimit::Bytes => 2,
+            SecretScanLimit::Findings => 3,
+        }
+    }
+
+    fn decode_limit(code: u8) -> Option<SecretScanLimit> {
+        match code {
+            1 => Some(SecretScanLimit::Files),
+            2 => Some(SecretScanLimit::Bytes),
+            3 => Some(SecretScanLimit::Findings),
+            _ => None,
+        }
+    }
+
+    fn exceeded(&self) -> Option<SecretScanLimit> {
+        Self::decode_limit(self.exceeded.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn record_exceeded(&self, limit: SecretScanLimit) {
+        let _ = self.exceeded.compare_exchange(
+            0,
+            Self::encode_limit(limit),
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+enum BudgetStorage {
+    Local {
+        remaining_files: Option<usize>,
+        remaining_bytes: Option<u64>,
+        remaining_findings: usize,
+        exceeded: Option<SecretScanLimit>,
+    },
+    Shared(std::sync::Arc<SharedBudgetInner>),
+}
+
 /// Shared resource budget for one complete audit or publish operation.
 #[derive(Debug, Clone)]
 pub struct SecretScanBudget {
-    /// `None` for no limit.
-    remaining_files: Option<usize>,
-    /// `None` for no limit.
-    remaining_bytes: Option<u64>,
-    remaining_findings: usize,
-    exceeded: Option<SecretScanLimit>,
+    storage: BudgetStorage,
 }
 
 impl SecretScanBudget {
@@ -112,72 +160,195 @@ impl SecretScanBudget {
     /// as large as what it scans: only its findings are limited.
     pub const fn for_copy() -> Self {
         Self {
-            remaining_files: None,
-            remaining_bytes: None,
-            remaining_findings: SECRET_SCAN_MAX_FINDINGS,
-            exceeded: None,
+            storage: BudgetStorage::Local {
+                remaining_files: None,
+                remaining_bytes: None,
+                remaining_findings: SECRET_SCAN_MAX_FINDINGS,
+                exceeded: None,
+            },
         }
     }
 
     /// Create the aggregate budget for one audit or publish operation.
     pub const fn for_operation() -> Self {
         Self {
-            remaining_files: Some(SECRET_SCAN_MAX_FILES),
-            remaining_bytes: Some(SECRET_SCAN_MAX_BYTES),
-            remaining_findings: SECRET_SCAN_MAX_FINDINGS,
-            exceeded: None,
+            storage: BudgetStorage::Local {
+                remaining_files: Some(SECRET_SCAN_MAX_FILES),
+                remaining_bytes: Some(SECRET_SCAN_MAX_BYTES),
+                remaining_findings: SECRET_SCAN_MAX_FINDINGS,
+                exceeded: None,
+            },
+        }
+    }
+
+    /// Create a shared atomic budget with explicit file, byte, and finding caps.
+    pub fn for_limits_shared(files: usize, bytes: u64, findings: usize) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
+        Self {
+            storage: BudgetStorage::Shared(Arc::new(SharedBudgetInner {
+                remaining_files: Some(AtomicUsize::new(files)),
+                remaining_bytes: Some(AtomicU64::new(bytes)),
+                remaining_findings: AtomicUsize::new(findings),
+                exceeded: AtomicU8::new(0),
+            })),
         }
     }
 
     #[cfg(test)]
     const fn new(files: usize, bytes: u64, findings: usize) -> Self {
         Self {
-            remaining_files: Some(files),
-            remaining_bytes: Some(bytes),
-            remaining_findings: findings,
-            exceeded: None,
+            storage: BudgetStorage::Local {
+                remaining_files: Some(files),
+                remaining_bytes: Some(bytes),
+                remaining_findings: findings,
+                exceeded: None,
+            },
         }
     }
 
     /// Return the first resource limit that stopped the scan.
-    pub const fn exceeded(&self) -> Option<SecretScanLimit> {
-        self.exceeded
+    pub fn exceeded(&self) -> Option<SecretScanLimit> {
+        match &self.storage {
+            BudgetStorage::Local { exceeded, .. } => *exceeded,
+            BudgetStorage::Shared(inner) => inner.exceeded(),
+        }
+    }
+
+    fn remaining_findings(&self) -> usize {
+        match &self.storage {
+            BudgetStorage::Local {
+                remaining_findings, ..
+            } => *remaining_findings,
+            BudgetStorage::Shared(inner) => inner
+                .remaining_findings
+                .load(std::sync::atomic::Ordering::Acquire),
+        }
     }
 
     fn consume_file(&mut self) -> bool {
-        match &mut self.remaining_files {
-            None => true,
-            Some(0) => {
-                self.exceeded = Some(SecretScanLimit::Files);
-                false
-            }
-            Some(remaining) => {
-                *remaining -= 1;
-                true
+        use std::sync::atomic::Ordering;
+        match &mut self.storage {
+            BudgetStorage::Local {
+                remaining_files,
+                exceeded,
+                ..
+            } => match remaining_files {
+                None => true,
+                Some(0) => {
+                    *exceeded = Some(SecretScanLimit::Files);
+                    false
+                }
+                Some(remaining) => {
+                    *remaining -= 1;
+                    true
+                }
+            },
+            BudgetStorage::Shared(inner) => {
+                if inner.exceeded().is_some() {
+                    return false;
+                }
+                let Some(counter) = &inner.remaining_files else {
+                    return true;
+                };
+                match counter.try_update(Ordering::AcqRel, Ordering::Acquire, |rem| {
+                    rem.checked_sub(1)
+                }) {
+                    Ok(_) => true,
+                    Err(_) => {
+                        inner.record_exceeded(SecretScanLimit::Files);
+                        false
+                    }
+                }
             }
         }
     }
 
     fn consume_bytes(&mut self, bytes: u64) -> bool {
-        match &mut self.remaining_bytes {
-            None => true,
-            Some(remaining) if bytes > *remaining => {
-                self.exceeded = Some(SecretScanLimit::Bytes);
-                false
-            }
-            Some(remaining) => {
-                *remaining -= bytes;
-                true
+        use std::sync::atomic::Ordering;
+        match &mut self.storage {
+            BudgetStorage::Local {
+                remaining_bytes,
+                exceeded,
+                ..
+            } => match remaining_bytes {
+                None => true,
+                Some(remaining) if bytes > *remaining => {
+                    *exceeded = Some(SecretScanLimit::Bytes);
+                    false
+                }
+                Some(remaining) => {
+                    *remaining -= bytes;
+                    true
+                }
+            },
+            BudgetStorage::Shared(inner) => {
+                if inner.exceeded().is_some() {
+                    return false;
+                }
+                let Some(counter) = &inner.remaining_bytes else {
+                    return true;
+                };
+                match counter.try_update(Ordering::AcqRel, Ordering::Acquire, |rem| {
+                    rem.checked_sub(bytes)
+                }) {
+                    Ok(_) => true,
+                    Err(_) => {
+                        inner.record_exceeded(SecretScanLimit::Bytes);
+                        false
+                    }
+                }
             }
         }
     }
 
-    fn consume_findings(&mut self, findings: usize) {
-        self.remaining_findings -= findings;
+    fn consume_findings(&mut self, findings: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        if findings == 0 {
+            return self.exceeded().is_none();
+        }
+        match &mut self.storage {
+            BudgetStorage::Local {
+                remaining_findings,
+                exceeded,
+                ..
+            } => {
+                if findings > *remaining_findings {
+                    *remaining_findings = 0;
+                    *exceeded = Some(SecretScanLimit::Findings);
+                    return false;
+                }
+                *remaining_findings -= findings;
+                true
+            }
+            BudgetStorage::Shared(inner) => {
+                if inner.exceeded().is_some() {
+                    return false;
+                }
+                match inner.remaining_findings.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |rem| rem.checked_sub(findings),
+                ) {
+                    Ok(_) => true,
+                    Err(_) => {
+                        inner.record_exceeded(SecretScanLimit::Findings);
+                        false
+                    }
+                }
+            }
+        }
     }
 
     fn exceed_findings(&mut self) {
-        self.exceeded = Some(SecretScanLimit::Findings);
+        match &mut self.storage {
+            BudgetStorage::Local { exceeded, .. } => {
+                *exceeded = Some(SecretScanLimit::Findings);
+            }
+            BudgetStorage::Shared(inner) => {
+                inner.record_exceeded(SecretScanLimit::Findings);
+            }
+        }
     }
 }
 
@@ -611,10 +782,12 @@ impl<'a> LineScan<'a> {
 
     /// The matches, charged to `budget`, as `result`'s.
     fn finish_into(self, result: &mut SecretScanResult, budget: &mut SecretScanBudget) {
-        budget.consume_findings(self.matches.len());
-        result.matches = self.matches;
+        let within_budget = budget.consume_findings(self.matches.len());
         result.files_scanned = 1;
-        if self.exceeded {
+        if within_budget {
+            result.matches = self.matches;
+        }
+        if self.exceeded || !within_budget {
             budget.exceed_findings();
             result.limit_exceeded = budget.exceeded();
         }
@@ -705,7 +878,11 @@ fn scan_file_content_after_file_charge(
         || is_scannable_only_as_text(file_path) && is_binary_content(content)
     {
         let start = &content[..content.len().min(PRIVATE_KEY_SNIFF_BYTES)];
-        let mut scan = LineScan::new(private_key_patterns(), file_path, budget.remaining_findings);
+        let mut scan = LineScan::new(
+            private_key_patterns(),
+            file_path,
+            budget.remaining_findings(),
+        );
         scan.scan_rest(start);
         if !start.is_empty() {
             scan.finish_into(&mut result, budget);
@@ -717,7 +894,7 @@ fn scan_file_content_after_file_charge(
         return result;
     }
 
-    let mut scan = LineScan::new(every_pattern(), file_path, budget.remaining_findings);
+    let mut scan = LineScan::new(every_pattern(), file_path, budget.remaining_findings());
     scan.scan_rest(content);
     scan.finish_into(&mut result, budget);
     result
@@ -725,7 +902,7 @@ fn scan_file_content_after_file_charge(
 
 fn blocked_file_result(file_path: &str, budget: &mut SecretScanBudget) -> SecretScanResult {
     let mut result = SecretScanResult::default();
-    if budget.remaining_findings == 0 {
+    if !budget.consume_findings(1) {
         budget.exceed_findings();
         result.limit_exceeded = budget.exceeded();
         return result;
@@ -736,7 +913,6 @@ fn blocked_file_result(file_path: &str, budget: &mut SecretScanBudget) -> Secret
         line: 0,
         severity: "critical".to_string(),
     });
-    budget.consume_findings(1);
     result.files_scanned = 1;
     result
 }
@@ -794,7 +970,7 @@ pub fn scan_file_reader_with_budget(
         return Ok(result);
     }
 
-    let mut scan = LineScan::new(every_pattern(), file_path, budget.remaining_findings);
+    let mut scan = LineScan::new(every_pattern(), file_path, budget.remaining_findings());
     let mut piece = vec![0; READ_PIECE_BYTES];
     // `pending` holds the line so far, until it is too long to hold.
     let first = std::mem::take(&mut pending);
@@ -1849,5 +2025,45 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "streaming scan with late chunk match took {elapsed:?}, expected linear scan"
         );
+    }
+
+    #[test]
+    fn shared_atomic_budget_enforces_concurrent_finding_and_byte_caps() {
+        let stripe = format!("export const K = \"sk_live_{}\";\n", "A".repeat(24));
+        let budget = SecretScanBudget::for_limits_shared(100, 1024 * 1024, 1);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let spawn_worker = |idx: usize| {
+            let mut worker_budget = budget.clone();
+            let gate = std::sync::Arc::clone(&barrier);
+            let payload = stripe.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                scan_file_content_with_budget(
+                    payload.as_bytes(),
+                    &format!("src/w{idx}.js"),
+                    &mut worker_budget,
+                )
+            })
+        };
+        let t0 = spawn_worker(0);
+        let t1 = spawn_worker(1);
+        let results = [t0.join().unwrap(), t1.join().unwrap()];
+        let total_matches: usize = results.iter().map(|r| r.matches.len()).sum();
+        assert!(
+            total_matches <= 1,
+            "concurrent workers sharing a 1-finding budget must never retain >1 match, got {total_matches}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| r.limit_exceeded == Some(SecretScanLimit::Findings))
+                || budget.exceeded() == Some(SecretScanLimit::Findings)
+        );
+
+        let mut byte_budget = SecretScanBudget::for_limits_shared(10, 8, 100);
+        let over = scan_file_content_with_budget(b"0123456789abcdef", "src/a.js", &mut byte_budget);
+        assert_eq!(over.limit_exceeded, Some(SecretScanLimit::Bytes));
+        assert_eq!(byte_budget.exceeded(), Some(SecretScanLimit::Bytes));
     }
 }
