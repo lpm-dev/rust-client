@@ -165,7 +165,10 @@ impl<'de> serde::de::Visitor<'de> for WireBundleDependenciesVisitor {
 }
 
 #[derive(Deserialize)]
-pub(super) struct VersionMetadataWire<const OMIT_DEV: bool = false> {
+pub(super) struct VersionMetadataWire<
+    const OMIT_DEV: bool = false,
+    const OMIT_RESOLVER_BULK: bool = false,
+> {
     name: String,
     version: String,
 
@@ -176,7 +179,10 @@ pub(super) struct VersionMetadataWire<const OMIT_DEV: bool = false> {
     )]
     publication_status: Option<String>,
 
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_unless::<_, _, OMIT_RESOLVER_BULK>"
+    )]
     description: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,10 +233,17 @@ pub(super) struct VersionMetadataWire<const OMIT_DEV: bool = false> {
     #[serde(default)]
     dist: Option<DistInfo>,
 
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_unless::<_, _, OMIT_RESOLVER_BULK>"
+    )]
     readme: Option<String>,
 
-    #[serde(default, rename = "lpmConfig")]
+    #[serde(
+        default,
+        rename = "lpmConfig",
+        deserialize_with = "deserialize_opt_unless::<_, _, OMIT_RESOLVER_BULK>"
+    )]
     lpm_config: Option<serde_json::Value>,
 
     #[serde(default, rename = "_ecosystem")]
@@ -242,16 +255,32 @@ pub(super) struct VersionMetadataWire<const OMIT_DEV: bool = false> {
     #[serde(default, rename = "_npmUser")]
     npm_user: Option<Box<NpmUserMetadata>>,
 
-    #[serde(default, rename = "_behavioralTags")]
+    #[serde(
+        default,
+        rename = "_behavioralTags",
+        deserialize_with = "deserialize_opt_unless::<_, _, OMIT_RESOLVER_BULK>"
+    )]
     behavioral_tags: Option<BehavioralTags>,
 
-    #[serde(default, rename = "_testOnlyTags")]
+    #[serde(
+        default,
+        rename = "_testOnlyTags",
+        deserialize_with = "deserialize_opt_unless::<_, _, OMIT_RESOLVER_BULK>"
+    )]
     test_only_tags: Option<Vec<String>>,
 
-    #[serde(default, rename = "_lifecycleScripts")]
+    #[serde(
+        default,
+        rename = "_lifecycleScripts",
+        deserialize_with = "deserialize_opt_unless::<_, _, OMIT_RESOLVER_BULK>"
+    )]
     lifecycle_scripts: Option<HashMap<String, String>>,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_unless::<_, _, OMIT_RESOLVER_BULK>"
+    )]
     scripts: Option<HashMap<String, String>>,
 
     #[serde(
@@ -261,7 +290,11 @@ pub(super) struct VersionMetadataWire<const OMIT_DEV: bool = false> {
     )]
     has_install_script: Option<bool>,
 
-    #[serde(default, rename = "_securityFindings")]
+    #[serde(
+        default,
+        rename = "_securityFindings",
+        deserialize_with = "deserialize_opt_unless::<_, _, OMIT_RESOLVER_BULK>"
+    )]
     security_findings: Option<Vec<SecurityFinding>>,
 
     #[serde(default, rename = "_qualityScore")]
@@ -286,10 +319,14 @@ where
         .map(Some)
 }
 
-impl<const OMIT_DEV: bool> TryFrom<VersionMetadataWire<OMIT_DEV>> for VersionMetadata {
+impl<const OMIT_DEV: bool, const OMIT_RESOLVER_BULK: bool>
+    TryFrom<VersionMetadataWire<OMIT_DEV, OMIT_RESOLVER_BULK>> for VersionMetadata
+{
     type Error = serde_json::Error;
 
-    fn try_from(wire: VersionMetadataWire<OMIT_DEV>) -> Result<Self, Self::Error> {
+    fn try_from(
+        wire: VersionMetadataWire<OMIT_DEV, OMIT_RESOLVER_BULK>,
+    ) -> Result<Self, Self::Error> {
         let bundle_dependencies = match wire.bundle_dependencies.or(wire.bundled_dependencies) {
             Some(WireBundleDependencies::All) => {
                 let mut names: Vec<String> = wire.dependencies.keys().cloned().collect();
@@ -343,10 +380,34 @@ fn deserialize_dev_dependencies<'de, D: serde::Deserializer<'de>, const OMIT_DEV
     }
 }
 
+fn deserialize_opt_unless<
+    'de,
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+    const OMIT: bool,
+>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    if OMIT {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(None)
+    } else {
+        Option::<T>::deserialize(deserializer)
+    }
+}
+
 pub(crate) fn deserialize_version_without_dev_dependencies<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<VersionMetadata, D::Error> {
-    VersionMetadataWire::<true>::deserialize(deserializer)?
+    VersionMetadataWire::<true, false>::deserialize(deserializer)?
+        .try_into()
+        .map_err(serde::de::Error::custom)
+}
+
+pub(crate) fn deserialize_version_for_full_resolver<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<VersionMetadata, D::Error> {
+    VersionMetadataWire::<true, true>::deserialize(deserializer)?
         .try_into()
         .map_err(serde::de::Error::custom)
 }

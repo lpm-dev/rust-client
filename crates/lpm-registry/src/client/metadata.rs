@@ -772,6 +772,15 @@ impl RegistryClient {
         self.metadata_cache_key_for_origin("npm-direct-full", &self.npm_registry_url, name, None)
     }
 
+    pub(super) fn npm_direct_full_resolver_metadata_cache_key(&self, name: &str) -> String {
+        self.metadata_cache_key_for_origin(
+            "npm-direct-full-resolver",
+            &self.npm_registry_url,
+            name,
+            None,
+        )
+    }
+
     pub(super) fn npm_worker_release_times_cache_key(
         &self,
         name: &str,
@@ -3548,6 +3557,133 @@ impl RegistryClient {
             .await
     }
 
+    pub async fn refetch_npm_metadata_direct_full_for_resolver(
+        &self,
+        name: &str,
+    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
+        self.get_npm_metadata_direct_full_for_resolver_inner(name, false, false)
+            .await
+    }
+
+    async fn get_npm_metadata_direct_full_for_resolver_inner(
+        &self,
+        name: &str,
+        use_cache: bool,
+        use_validator: bool,
+    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
+        crate::timing::record_metadata_request(name);
+        let cache_key = self.npm_direct_full_resolver_metadata_cache_key(name);
+        if use_cache
+            && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+            && batch_metadata_entry_matches_name(name, &cached)
+        {
+            crate::timing::record_metadata_cache_hit();
+            tracing::debug!("metadata cache hit (direct full resolver): npm-full:{name}");
+            return Ok(std::sync::Arc::new(cached));
+        }
+        crate::timing::record_metadata_cache_miss();
+
+        let rpc_start = std::time::Instant::now();
+        macro_rules! finish {
+            ($expr:expr) => {{
+                let r = $expr;
+                crate::timing::record_rpc(rpc_start.elapsed());
+                r
+            }};
+        }
+
+        let cache_validator = if use_validator {
+            self.read_cache_validator_async(&cache_key).await
+        } else {
+            None
+        };
+        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let req = self
+            .http
+            .for_url(&npm_url)
+            .await?
+            .get(&npm_url)
+            .header("Accept", "application/json");
+        let req = Self::apply_cached_etag(req, cache_validator.as_ref());
+        let mut response = match self.send_package_metadata_request(req).await {
+            Ok(r) => r,
+            Err(e) => return finish!(Err(e)),
+        };
+        if use_validator && response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(cached) = self
+                .cached_metadata_after_304(
+                    &cache_key,
+                    &response,
+                    cache_validator.as_ref(),
+                    |metadata| batch_metadata_entry_matches_name(name, metadata),
+                )
+                .await
+            {
+                tracing::debug!(
+                    "metadata cache revalidated (direct full resolver 304): npm:{name}"
+                );
+                return finish!(Ok(std::sync::Arc::new(cached.value)));
+            }
+            response = match self
+                .send_package_metadata_request(
+                    self.http
+                        .for_url(&npm_url)
+                        .await?
+                        .get(&npm_url)
+                        .header("Accept", "application/json"),
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return finish!(Err(e)),
+            };
+        }
+        let etag = Self::response_etag(&response);
+        let cache_directive = Self::metadata_cache_directive(response.headers());
+        let metadata =
+            match parse_capped_metadata::<preferred::resolver_cache::ResolverFullMetadata>(
+                response,
+                &format!("get_npm_metadata_direct_full_for_resolver {name}"),
+            )
+            .await
+            {
+                Ok(m) => m.0,
+                Err(e) => return finish!(Err(e)),
+            };
+        let metadata =
+            match Self::validate_package_metadata_identity(name, metadata, "direct npm registry") {
+                Ok(metadata) => metadata,
+                Err(error) => return finish!(Err(error)),
+            };
+        let (metadata, written) = match self
+            .write_metadata_cache_entry_arc_async(
+                &cache_key,
+                std::sync::Arc::new(metadata),
+                etag.as_deref(),
+                cache_directive,
+                None,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return finish!(Err(error)),
+        };
+        let fresh_for = written
+            .as_ref()
+            .map(|w| w.fresh_for)
+            .or_else(|| cache_directive.local_freshness())
+            .unwrap_or_default();
+        let abbr_cache_key =
+            self.npm_direct_metadata_cache_key(name, PublicNpmAccess::with_auth(None));
+        let abbr_memory_key = self.direct_metadata_memory_cache_key(&abbr_cache_key);
+        self.remember_metadata_for_command_arc(
+            &abbr_memory_key,
+            std::sync::Arc::clone(&metadata),
+            fresh_for,
+        );
+        finish!(Ok(metadata))
+    }
+
     async fn get_npm_metadata_direct_full_inner(
         &self,
         name: &str,
@@ -3797,6 +3933,63 @@ impl RegistryClient {
                 .revalidate_npm_metadata_from_with_timings(&target.base_url, name, auth.as_deref())
                 .await
                 .map(|result| result.metadata),
+        }
+    }
+
+    /// Fetch full npm metadata for resolver policy evaluation, skipping bulk
+    /// non-resolver fields (`devDependencies`, `readme`, `description`,
+    /// `scripts`) and writing the resolver cache asynchronously off the Tokio
+    /// worker thread.
+    pub async fn get_npm_metadata_routed_full_for_resolver(
+        &self,
+        name: &str,
+        route: crate::UpstreamRoute,
+    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
+        match route {
+            crate::UpstreamRoute::LpmWorker => self
+                .get_npm_package_metadata_full(name)
+                .await
+                .map(std::sync::Arc::new),
+            crate::UpstreamRoute::NpmDirect => {
+                self.get_npm_metadata_direct_full_for_resolver_inner(name, true, true)
+                    .await
+            }
+            crate::UpstreamRoute::Custom { target, auth } => {
+                self.get_npm_metadata_from_full_for_resolver_inner(
+                    &target.base_url,
+                    name,
+                    auth.as_deref(),
+                    true,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Revalidate full npm metadata for resolver policy evaluation.
+    pub async fn revalidate_npm_metadata_routed_full_for_resolver(
+        &self,
+        name: &str,
+        route: crate::UpstreamRoute,
+    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
+        match route {
+            crate::UpstreamRoute::LpmWorker => self
+                .revalidate_npm_package_metadata_full(name)
+                .await
+                .map(std::sync::Arc::new),
+            crate::UpstreamRoute::NpmDirect => {
+                self.get_npm_metadata_direct_full_for_resolver_inner(name, false, true)
+                    .await
+            }
+            crate::UpstreamRoute::Custom { target, auth } => {
+                self.get_npm_metadata_from_full_for_resolver_inner(
+                    &target.base_url,
+                    name,
+                    auth.as_deref(),
+                    false,
+                )
+                .await
+            }
         }
     }
 
@@ -5672,6 +5865,130 @@ impl RegistryClient {
     ) -> Result<PackageMetadata, LpmError> {
         self.get_npm_metadata_from_full_inner(base_url, name, auth, false)
             .await
+    }
+
+    async fn get_npm_metadata_from_full_for_resolver_inner(
+        &self,
+        base_url: &str,
+        name: &str,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        use_cache: bool,
+    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
+        crate::timing::record_metadata_request(name);
+        let base_url = base_url.trim_end_matches('/');
+        let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+        let url = destination.as_str();
+        let cache_key = format!(
+            "npm-full-resolver:{}:{url}",
+            principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
+        );
+
+        if use_cache && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        {
+            if batch_metadata_entry_matches_name(name, &cached) {
+                crate::timing::record_metadata_cache_hit();
+                tracing::debug!("metadata cache hit (custom full resolver)");
+                return Ok(std::sync::Arc::new(cached));
+            }
+            self.invalidate_metadata_cache_key(&cache_key);
+        }
+        crate::timing::record_metadata_cache_miss();
+
+        let cache_validator = self.read_cache_validator_async(&cache_key).await;
+        let rpc_start = std::time::Instant::now();
+        macro_rules! finish {
+            ($expr:expr) => {{
+                let r = $expr;
+                crate::timing::record_rpc(rpc_start.elapsed());
+                r
+            }};
+        }
+
+        let request = Self::build_direct_get_request(
+            &destination,
+            "application/json",
+            auth,
+            cache_validator.as_ref(),
+        )?;
+        let mut response = match self
+            .send_metadata_request_with_npmrc_auth(request, auth)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return finish!(Err(e)),
+        };
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(cached) = self
+                .cached_metadata_after_304(
+                    &cache_key,
+                    &response,
+                    cache_validator.as_ref(),
+                    |metadata| batch_metadata_entry_matches_name(name, metadata),
+                )
+                .await
+            {
+                tracing::debug!("metadata cache revalidated (custom full resolver 304)");
+                return finish!(Ok(std::sync::Arc::new(cached.value)));
+            }
+            let request =
+                Self::build_direct_get_request(&destination, "application/json", auth, None)?;
+            response = match self
+                .send_metadata_request_with_npmrc_auth(request, auth)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return finish!(Err(e)),
+            };
+        }
+        let etag = Self::response_etag(&response);
+        let cache_directive = Self::metadata_cache_directive(response.headers());
+        let metadata =
+            match parse_capped_metadata::<preferred::resolver_cache::ResolverFullMetadata>(
+                response,
+                &format!(
+                    "get_npm_metadata_from_full_for_resolver {name} @ {}",
+                    super::config::safe_url_for_diagnostic(base_url)
+                ),
+            )
+            .await
+            {
+                Ok(m) => m.0,
+                Err(e) => return finish!(Err(e)),
+            };
+        let metadata =
+            match Self::validate_package_metadata_identity(name, metadata, "custom npm registry") {
+                Ok(metadata) => metadata,
+                Err(error) => return finish!(Err(error)),
+            };
+        let (metadata, written) = match self
+            .write_metadata_cache_entry_arc_async(
+                &cache_key,
+                std::sync::Arc::new(metadata),
+                etag.as_deref(),
+                cache_directive,
+                None,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return finish!(Err(error)),
+        };
+        let fresh_for = written
+            .as_ref()
+            .map(|w| w.fresh_for)
+            .or_else(|| cache_directive.local_freshness())
+            .unwrap_or_default();
+        let abbr_cache_key = format!(
+            "npm:{}:{url}",
+            principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
+        );
+        let abbr_memory_key = format!("custom:{abbr_cache_key}");
+        self.remember_metadata_for_command_arc(
+            &abbr_memory_key,
+            std::sync::Arc::clone(&metadata),
+            fresh_for,
+        );
+        finish!(Ok(metadata))
     }
 
     async fn get_npm_metadata_from_full_inner(

@@ -4,7 +4,9 @@
 
 mod version_metadata;
 
-pub(crate) use version_metadata::deserialize_version_without_dev_dependencies;
+pub(crate) use version_metadata::{
+    deserialize_version_for_full_resolver, deserialize_version_without_dev_dependencies,
+};
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;

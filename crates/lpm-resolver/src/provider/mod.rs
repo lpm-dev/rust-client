@@ -28,12 +28,11 @@ pub use manifest_core::{
 pub(crate) use manifest_core::{ManifestCore, ManifestProjection};
 #[allow(unused_imports)]
 pub(crate) use parse::is_valid_dep_name;
-#[cfg(any(test, feature = "bench-internals"))]
-pub(crate) use parse::parse_full_metadata_to_cache_info;
 pub(crate) use parse::{
-    merge_release_times_into_cache_info, parse_metadata_to_cache_info,
-    parse_owned_full_metadata_to_cache_info, parse_owned_metadata_to_cache_info,
-    parse_owned_partial_metadata_to_cache_info, parse_partial_metadata_to_cache_info,
+    merge_release_times_into_cache_info, parse_full_metadata_to_cache_info,
+    parse_metadata_to_cache_info, parse_owned_full_metadata_to_cache_info,
+    parse_owned_metadata_to_cache_info, parse_owned_partial_metadata_to_cache_info,
+    parse_partial_metadata_to_cache_info,
 };
 #[cfg(test)]
 pub(crate) use platform::Platform;

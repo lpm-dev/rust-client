@@ -337,6 +337,35 @@ async fn fetch_metadata_for_resolver_inner(
             .map(|access| (*name, access))
     });
 
+    if matches!(canonical, CanonicalKey::Npm { .. })
+        && policy.trust_policy_applies_to_package(canonical)
+    {
+        drop(abbreviated_permit.take());
+        let _policy_permit = match policy_semaphore {
+            Some(sem) => Arc::clone(sem).acquire_owned().await.ok(),
+            None => None,
+        };
+        let policy_start = capture_timings.then(Instant::now);
+        let mut fetched = fetch_full_metadata_for_policy(
+            client,
+            route_table,
+            canonical,
+            policy,
+            include_speculation,
+            capture_timings,
+            false,
+        )
+        .await?;
+        fetched.shared_fact = Some(Arc::clone(&fetched.info));
+        if let Some(start) = policy_start {
+            timings.policy_full_metadata_ms = start.elapsed().as_millis();
+        }
+        if let Some(start) = total_start {
+            timings.total_ms = start.elapsed().as_millis();
+        }
+        return Ok((fetched, timings));
+    }
+
     let (mut info, dist_tags, latest_version, version_count, projection_hit, projection_slot) =
         if let Some((name, access)) = public_npm {
             let raw_start = capture_timings.then(Instant::now);
@@ -1463,8 +1492,8 @@ fn parse_fetched_metadata_with_cache_completeness(
     }
 }
 
-pub(super) fn parse_full_fetched_metadata(
-    metadata: lpm_registry::PackageMetadata,
+pub(super) fn parse_full_fetched_metadata_arc(
+    metadata: Arc<lpm_registry::PackageMetadata>,
     include_speculation: bool,
     include_latest_version: bool,
 ) -> FetchedMetadata {
@@ -1472,11 +1501,23 @@ pub(super) fn parse_full_fetched_metadata(
         .then(|| latest_version_from_metadata(&metadata))
         .flatten();
     let dist_tags = metadata.dist_tags.clone();
-    fetched_metadata_from_info(
-        latest_version,
-        dist_tags,
-        parse_owned_full_metadata_to_cache_info(metadata),
+    let info = match Arc::try_unwrap(metadata) {
+        Ok(owned) => parse_owned_full_metadata_to_cache_info(owned),
+        Err(shared) => crate::provider::parse_full_metadata_to_cache_info(&shared),
+    };
+    fetched_metadata_from_info(latest_version, dist_tags, info, include_speculation)
+}
+
+#[cfg(test)]
+pub(super) fn parse_full_fetched_metadata(
+    metadata: lpm_registry::PackageMetadata,
+    include_speculation: bool,
+    include_latest_version: bool,
+) -> FetchedMetadata {
+    parse_full_fetched_metadata_arc(
+        Arc::new(metadata),
         include_speculation,
+        include_latest_version,
     )
 }
 
@@ -2261,8 +2302,9 @@ async fn fetch_full_metadata_for_policy(
     include_latest_version: bool,
     revalidate: bool,
 ) -> Result<FetchedMetadata, ResolveError> {
-    let full = fetch_full_metadata_raw(client, route_table, canonical, revalidate).await?;
-    let fetched = parse_full_fetched_metadata(full, include_speculation, include_latest_version);
+    let full = fetch_full_metadata_raw_arc(client, route_table, canonical, revalidate).await?;
+    let fetched =
+        parse_full_fetched_metadata_arc(full, include_speculation, include_latest_version);
     if !fetched.info.needs_supplemental_metadata(canonical, policy) {
         return Ok(fetched);
     }
@@ -2281,10 +2323,10 @@ async fn fetch_full_metadata_for_policy(
         "Worker full metadata for {name} omitted policy fields; falling back to direct npm full metadata"
     );
     let direct_full = client
-        .refetch_npm_metadata_direct_full(name)
+        .refetch_npm_metadata_direct_full_for_resolver(name)
         .await
         .map_err(|error| registry_fetch_error(canonical, error))?;
-    Ok(parse_full_fetched_metadata(
+    Ok(parse_full_fetched_metadata_arc(
         direct_full,
         include_speculation,
         include_latest_version,
@@ -2617,12 +2659,12 @@ async fn fetch_metadata_raw_with_timings(
     }
 }
 
-async fn fetch_full_metadata_raw(
+async fn fetch_full_metadata_raw_arc(
     client: &RegistryClient,
     route_table: &RouteTable,
     canonical: &CanonicalKey,
     revalidate: bool,
-) -> Result<lpm_registry::PackageMetadata, ResolveError> {
+) -> Result<Arc<lpm_registry::PackageMetadata>, ResolveError> {
     match canonical {
         CanonicalKey::Root => Err(ResolveError::Internal(
             "fetch_full_metadata_raw called for root".to_string(),
@@ -2634,12 +2676,13 @@ async fn fetch_full_metadata_raw(
                 client
                     .revalidate_package_metadata_with_timings(&pkg_name)
                     .await
-                    .map(|result| result.metadata)
+                    .map(|result| Arc::new(result.metadata))
                     .map_err(|error| metadata_fetch_error(canonical, error))
             } else {
                 client
                     .get_package_metadata(&pkg_name)
                     .await
+                    .map(Arc::new)
                     .map_err(|error| metadata_fetch_error(canonical, error))
             }
         }
@@ -2647,12 +2690,12 @@ async fn fetch_full_metadata_raw(
             let route = route_table.route_for_package(name);
             if revalidate {
                 client
-                    .revalidate_npm_metadata_routed_full(name, route)
+                    .revalidate_npm_metadata_routed_full_for_resolver(name, route)
                     .await
                     .map_err(|error| metadata_fetch_error(canonical, error))
             } else {
                 client
-                    .get_npm_metadata_routed_full(name, route)
+                    .get_npm_metadata_routed_full_for_resolver(name, route)
                     .await
                     .map_err(|error| metadata_fetch_error(canonical, error))
             }

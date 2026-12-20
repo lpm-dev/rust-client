@@ -320,6 +320,14 @@ impl<P: MetadataProjection> CachedHistory<P> {
         versions_complete: bool,
         source: Option<ProjectionSource>,
     ) -> Self {
+        Self::document_arc(std::sync::Arc::new(metadata), versions_complete, source)
+    }
+
+    fn document_arc(
+        metadata: std::sync::Arc<PackageMetadata>,
+        versions_complete: bool,
+        source: Option<ProjectionSource>,
+    ) -> Self {
         let facts = ProjectionFacts {
             versions_complete,
             latest: metadata.dist_tags.get("latest").cloned(),
@@ -327,7 +335,7 @@ impl<P: MetadataProjection> CachedHistory<P> {
         let projection = source.and_then(|source| source.slot::<P>(facts.clone()));
         Self {
             metadata: ResolutionMetadata::Document {
-                metadata: std::sync::Arc::new(metadata),
+                metadata,
                 projection,
             },
             facts,
@@ -729,13 +737,17 @@ impl RegistryClient {
                         None,
                         directive,
                     );
-                    (selected.metadata, selected.versions_complete, None)
+                    (
+                        std::sync::Arc::new(selected.metadata),
+                        selected.versions_complete,
+                        None,
+                    )
                 } else if selected.versions_complete {
                     self.invalidate_metadata_cache_key(&cache_key);
                     let (metadata, written) = self
-                        .write_metadata_cache_entry_async(
+                        .write_metadata_cache_entry_arc_async(
                             &complete_key,
-                            selected.metadata,
+                            std::sync::Arc::new(selected.metadata),
                             etag.as_deref(),
                             directive,
                             None,
@@ -752,10 +764,14 @@ impl RegistryClient {
                             None,
                         )
                         .await?;
-                    (selected.metadata, selected.versions_complete, written)
+                    (
+                        std::sync::Arc::new(selected.metadata),
+                        selected.versions_complete,
+                        written,
+                    )
                 };
             timings.cache_write_dispatch_ms = write_start.elapsed().as_millis();
-            Ok(CachedHistory::<P>::document(
+            Ok(CachedHistory::<P>::document_arc(
                 metadata,
                 versions_complete,
                 written.and_then(|write| write.source),
@@ -1000,9 +1016,9 @@ impl RegistryClient {
         timings.body_bytes = body_timings.body_bytes;
         let cache_write_start = std::time::Instant::now();
         let (metadata, written) = match self
-            .write_metadata_cache_entry_async(
+            .write_metadata_cache_entry_arc_async(
                 &cache_key,
-                metadata,
+                std::sync::Arc::new(metadata),
                 etag.as_deref(),
                 cache_directive,
                 None,
@@ -1013,7 +1029,6 @@ impl RegistryClient {
             Err(error) => return finish!(Err(error)),
         };
         timings.cache_write_dispatch_ms = cache_write_start.elapsed().as_millis();
-        let metadata = std::sync::Arc::new(metadata);
         self.remember_metadata_for_command_arc(
             &memory_cache_key,
             std::sync::Arc::clone(&metadata),

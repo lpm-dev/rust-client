@@ -2793,6 +2793,146 @@ impl RegistryClient {
         Some(written)
     }
 
+    /// Encode and persist a shared metadata cache entry completely off the
+    /// caller's async path. When running on a Tokio runtime with asynchronous
+    /// cache writes enabled, returns immediately without waiting for MessagePack
+    /// encoding or disk I/O while keeping the write registered with
+    /// `pending_cache_writes` for clean shutdown flushing.
+    pub(super) async fn write_metadata_cache_entry_arc_async<
+        T: serde::Serialize + Send + Sync + 'static,
+    >(
+        &self,
+        key: &str,
+        metadata: Arc<T>,
+        etag: Option<&str>,
+        directive: MetadataCacheDirective,
+        history_generation: Option<u64>,
+    ) -> Result<(Arc<T>, Option<MetadataCacheWrite>), LpmError> {
+        let runtime_handle = tokio::runtime::Handle::try_current();
+        let (mut prepared, written) =
+            match self.prepare_metadata_cache_write(key, etag, directive, history_generation) {
+                PreparedMetadataCacheAction::Skip => return Ok((metadata, None)),
+                PreparedMetadataCacheAction::NoStore {
+                    path,
+                    mutation,
+                    revision,
+                    content_revision,
+                } => {
+                    if !self.synchronous_cache_writes
+                        && let Ok(handle) = runtime_handle
+                    {
+                        let pending_guard = self.pending_cache_writes.enter();
+                        let _ = handle
+                            .spawn_blocking(move || {
+                                let _pending_guard = pending_guard;
+                                remove_metadata_cache_files_locked(
+                                    &path,
+                                    &mutation,
+                                    revision,
+                                    content_revision,
+                                );
+                            })
+                            .await;
+                    } else {
+                        remove_metadata_cache_files_locked(
+                            &path,
+                            &mutation,
+                            revision,
+                            content_revision,
+                        );
+                    }
+                    return Ok((metadata, None));
+                }
+                PreparedMetadataCacheAction::Write { prepared, written } => (prepared, written),
+            };
+
+        if self.synchronous_cache_writes || runtime_handle.is_err() {
+            let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                encode_metadata_cache_buffer(
+                    &self.pending_cache_write_bytes,
+                    key,
+                    &prepared.freshness,
+                    &prepared.etag_str,
+                    &prepared.content_id_line,
+                    metadata.as_ref(),
+                )
+            }));
+            let written = match encoded {
+                Ok(Ok((content, prefix_len, used_json_fallback))) => {
+                    prepared.handed_out_projection_source = true;
+                    finish_metadata_cache_write(
+                        key,
+                        content,
+                        prefix_len,
+                        used_json_fallback,
+                        &self.pending_cache_write_bytes,
+                        &mut prepared,
+                    );
+                    Some(written)
+                }
+                Ok(Err(Some(BufferLimit::Budget))) => Some(MetadataCacheWrite {
+                    fresh_for: prepared.fresh_for,
+                    source: None,
+                }),
+                Ok(Err(Some(BufferLimit::FileSize) | None)) => None,
+                Err(_) => {
+                    let key_for_log = sanitize_cache_key_for_log(key);
+                    tracing::warn!("metadata cache serialization panicked for {key_for_log}");
+                    None
+                }
+            };
+            return Ok((metadata, written));
+        }
+
+        let handle = runtime_handle.unwrap();
+        let key_owned = key.to_owned();
+        let budget = Arc::clone(&self.pending_cache_write_bytes);
+        let pending_guard = self.pending_cache_writes.enter();
+        let metadata_for_bg = Arc::clone(&metadata);
+        prepared.handed_out_projection_source = true;
+        let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_write");
+        tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
+        handle.spawn_blocking(move || {
+            let _pending_guard = pending_guard;
+            let _entered = span.enter();
+            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                encode_metadata_cache_buffer(
+                    &budget,
+                    &key_owned,
+                    &prepared.freshness,
+                    &prepared.etag_str,
+                    &prepared.content_id_line,
+                    metadata_for_bg.as_ref(),
+                )
+            }));
+            match encoded {
+                Ok(Ok((content, prefix_len, used_json_fallback))) => {
+                    finish_metadata_cache_write(
+                        &key_owned,
+                        content,
+                        prefix_len,
+                        used_json_fallback,
+                        &budget,
+                        &mut prepared,
+                    );
+                }
+                Ok(Err(Some(BufferLimit::Budget))) => {
+                    tracing::debug!(
+                        "skipping best-effort metadata cache write because the allocation budget is full"
+                    );
+                }
+                Ok(Err(Some(BufferLimit::FileSize) | None)) => {}
+                Err(_) => {
+                    let key_for_log = sanitize_cache_key_for_log(&key_owned);
+                    tracing::warn!("metadata cache serialization panicked for {key_for_log}");
+                }
+            }
+            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+        });
+        Ok((metadata, Some(written)))
+    }
+
     /// Encode and persist a best-effort metadata cache entry without failing
     /// the fetch, offloading serialization, zstd compression, and disk I/O to
     /// the blocking pool so sibling async futures on the caller's task are
