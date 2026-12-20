@@ -781,6 +781,21 @@ impl RegistryClient {
         )
     }
 
+    pub(super) fn npm_custom_full_resolver_metadata_cache_key(
+        &self,
+        base_url: &str,
+        name: &str,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+    ) -> Option<String> {
+        let base_url = base_url.trim_end_matches('/');
+        let destination = RequestDestination::parse(&format!("{base_url}/{name}")).ok()?;
+        let url = destination.as_str();
+        Some(format!(
+            "npm-full-resolver:{}:{url}",
+            principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
+        ))
+    }
+
     pub(super) fn npm_worker_release_times_cache_key(
         &self,
         name: &str,
@@ -3573,13 +3588,59 @@ impl RegistryClient {
     ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
         crate::timing::record_metadata_request(name);
         let cache_key = self.npm_direct_full_resolver_metadata_cache_key(name);
+        let resolver_memory_key = self.direct_metadata_memory_cache_key(&cache_key);
+        let flight_token = metadata_fetch_flight_token(&cache_key);
+
         if use_cache
-            && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+            && let Some(cached) = self.read_metadata_memory_cache_arc(&resolver_memory_key)
             && batch_metadata_entry_matches_name(name, &cached)
         {
             crate::timing::record_metadata_cache_hit();
-            tracing::debug!("metadata cache hit (direct full resolver): npm-full:{name}");
-            return Ok(std::sync::Arc::new(cached));
+            return Ok(cached);
+        }
+        if use_cache
+            && let Some(cached) = self
+                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                .await
+        {
+            if batch_metadata_entry_matches_name(name, &cached.value) {
+                crate::timing::record_metadata_cache_hit();
+                tracing::debug!("metadata cache hit (direct full resolver): npm-full:{name}");
+                let value = std::sync::Arc::new(cached.value);
+                self.remember_metadata_for_command_arc(
+                    &resolver_memory_key,
+                    std::sync::Arc::clone(&value),
+                    cached.remaining_freshness,
+                );
+                return Ok(value);
+            }
+            self.invalidate_metadata_cache_key(&cache_key);
+        }
+
+        let _flight = flight_token.lock().await;
+        if use_cache
+            && let Some(cached) = self.read_metadata_memory_cache_arc(&resolver_memory_key)
+            && batch_metadata_entry_matches_name(name, &cached)
+        {
+            crate::timing::record_metadata_cache_hit();
+            return Ok(cached);
+        }
+        if use_cache
+            && let Some(cached) = self
+                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                .await
+        {
+            if batch_metadata_entry_matches_name(name, &cached.value) {
+                crate::timing::record_metadata_cache_hit();
+                let value = std::sync::Arc::new(cached.value);
+                self.remember_metadata_for_command_arc(
+                    &resolver_memory_key,
+                    std::sync::Arc::clone(&value),
+                    cached.remaining_freshness,
+                );
+                return Ok(value);
+            }
+            self.invalidate_metadata_cache_key(&cache_key);
         }
         crate::timing::record_metadata_cache_miss();
 
@@ -3599,15 +3660,12 @@ impl RegistryClient {
         };
         let npm_url = format!("{}/{}", self.npm_registry_url, name);
         let req = self
-            .http
-            .for_url(&npm_url)
-            .await?
-            .get(&npm_url)
-            .header("Accept", "application/json");
+            .npm_registry_get(&npm_url, "application/json", PublicNpmAccess::ANONYMOUS)
+            .await?;
         let req = Self::apply_cached_etag(req, cache_validator.as_ref());
         let mut response = match self.send_package_metadata_request(req).await {
             Ok(r) => r,
-            Err(e) => return finish!(Err(e)),
+            Err(e) => return finish!(Err(Self::identify_empty_metadata_not_found(name, e))),
         };
         if use_validator && response.status() == reqwest::StatusCode::NOT_MODIFIED {
             if let Some(cached) = self
@@ -3622,20 +3680,20 @@ impl RegistryClient {
                 tracing::debug!(
                     "metadata cache revalidated (direct full resolver 304): npm:{name}"
                 );
-                return finish!(Ok(std::sync::Arc::new(cached.value)));
+                let value = std::sync::Arc::new(cached.value);
+                self.remember_metadata_for_command_arc(
+                    &resolver_memory_key,
+                    std::sync::Arc::clone(&value),
+                    cached.remaining_freshness,
+                );
+                return finish!(Ok(value));
             }
-            response = match self
-                .send_package_metadata_request(
-                    self.http
-                        .for_url(&npm_url)
-                        .await?
-                        .get(&npm_url)
-                        .header("Accept", "application/json"),
-                )
-                .await
-            {
+            let retry_req = self
+                .npm_registry_get(&npm_url, "application/json", PublicNpmAccess::ANONYMOUS)
+                .await?;
+            response = match self.send_package_metadata_request(retry_req).await {
                 Ok(r) => r,
-                Err(e) => return finish!(Err(e)),
+                Err(e) => return finish!(Err(Self::identify_empty_metadata_not_found(name, e))),
             };
         }
         let etag = Self::response_etag(&response);
@@ -3648,7 +3706,7 @@ impl RegistryClient {
             .await
             {
                 Ok(m) => m.0,
-                Err(e) => return finish!(Err(e)),
+                Err(e) => return finish!(Err(Self::identify_empty_metadata_not_found(name, e))),
             };
         let metadata =
             match Self::validate_package_metadata_identity(name, metadata, "direct npm registry") {
@@ -3668,19 +3726,18 @@ impl RegistryClient {
             Ok(result) => result,
             Err(error) => return finish!(Err(error)),
         };
-        let fresh_for = written
-            .as_ref()
-            .map(|w| w.fresh_for)
-            .or_else(|| cache_directive.local_freshness())
-            .unwrap_or_default();
-        let abbr_cache_key =
-            self.npm_direct_metadata_cache_key(name, PublicNpmAccess::with_auth(None));
-        let abbr_memory_key = self.direct_metadata_memory_cache_key(&abbr_cache_key);
-        self.remember_metadata_for_command_arc(
-            &abbr_memory_key,
-            std::sync::Arc::clone(&metadata),
-            fresh_for,
-        );
+        if use_cache || use_validator {
+            let fresh_for = written
+                .as_ref()
+                .map(|w| w.fresh_for)
+                .or_else(|| cache_directive.local_freshness())
+                .unwrap_or_default();
+            self.remember_metadata_for_command_arc(
+                &resolver_memory_key,
+                std::sync::Arc::clone(&metadata),
+                fresh_for,
+            );
+        }
         finish!(Ok(metadata))
     }
 
@@ -5882,13 +5939,57 @@ impl RegistryClient {
             "npm-full-resolver:{}:{url}",
             principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
         );
+        let resolver_memory_key = format!("custom:{cache_key}");
+        let flight_token = metadata_fetch_flight_token(&cache_key);
 
-        if use_cache && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
+        if use_cache
+            && let Some(cached) = self.read_metadata_memory_cache_arc(&resolver_memory_key)
+            && batch_metadata_entry_matches_name(name, &cached)
         {
-            if batch_metadata_entry_matches_name(name, &cached) {
+            crate::timing::record_metadata_cache_hit();
+            return Ok(cached);
+        }
+        if use_cache
+            && let Some(cached) = self
+                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                .await
+        {
+            if batch_metadata_entry_matches_name(name, &cached.value) {
                 crate::timing::record_metadata_cache_hit();
                 tracing::debug!("metadata cache hit (custom full resolver)");
-                return Ok(std::sync::Arc::new(cached));
+                let value = std::sync::Arc::new(cached.value);
+                self.remember_metadata_for_command_arc(
+                    &resolver_memory_key,
+                    std::sync::Arc::clone(&value),
+                    cached.remaining_freshness,
+                );
+                return Ok(value);
+            }
+            self.invalidate_metadata_cache_key(&cache_key);
+        }
+
+        let _flight = flight_token.lock().await;
+        if use_cache
+            && let Some(cached) = self.read_metadata_memory_cache_arc(&resolver_memory_key)
+            && batch_metadata_entry_matches_name(name, &cached)
+        {
+            crate::timing::record_metadata_cache_hit();
+            return Ok(cached);
+        }
+        if use_cache
+            && let Some(cached) = self
+                .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
+                .await
+        {
+            if batch_metadata_entry_matches_name(name, &cached.value) {
+                crate::timing::record_metadata_cache_hit();
+                let value = std::sync::Arc::new(cached.value);
+                self.remember_metadata_for_command_arc(
+                    &resolver_memory_key,
+                    std::sync::Arc::clone(&value),
+                    cached.remaining_freshness,
+                );
+                return Ok(value);
             }
             self.invalidate_metadata_cache_key(&cache_key);
         }
@@ -5928,7 +6029,13 @@ impl RegistryClient {
                 .await
             {
                 tracing::debug!("metadata cache revalidated (custom full resolver 304)");
-                return finish!(Ok(std::sync::Arc::new(cached.value)));
+                let value = std::sync::Arc::new(cached.value);
+                self.remember_metadata_for_command_arc(
+                    &resolver_memory_key,
+                    std::sync::Arc::clone(&value),
+                    cached.remaining_freshness,
+                );
+                return finish!(Ok(value));
             }
             let request =
                 Self::build_direct_get_request(&destination, "application/json", auth, None)?;
@@ -5978,13 +6085,8 @@ impl RegistryClient {
             .map(|w| w.fresh_for)
             .or_else(|| cache_directive.local_freshness())
             .unwrap_or_default();
-        let abbr_cache_key = format!(
-            "npm:{}:{url}",
-            principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
-        );
-        let abbr_memory_key = format!("custom:{abbr_cache_key}");
         self.remember_metadata_for_command_arc(
-            &abbr_memory_key,
+            &resolver_memory_key,
             std::sync::Arc::clone(&metadata),
             fresh_for,
         );

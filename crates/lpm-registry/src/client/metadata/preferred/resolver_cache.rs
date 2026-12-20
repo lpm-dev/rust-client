@@ -280,24 +280,37 @@ mod tests {
     fn resolver_full_metadata_omits_bulk_fields_while_preserving_trust_and_policy_signals() {
         let body = r#"{
             "name": "pkg",
-            "description": "top-level description",
-            "downloads": 999,
+            "description": {"malformed": "ignored"},
+            "downloads": "not-a-number-ignored",
             "dist-tags": {"latest": "1.0.0"},
             "time": {"1.0.0": "2026-01-01T00:00:00.000Z"},
             "versions": {
                 "1.0.0": {
                     "name": "pkg",
                     "version": "1.0.0",
-                    "description": "huge version description",
-                    "readme": "huge readme payload",
+                    "description": {"malformed": true},
+                    "readme": 12345,
+                    "deprecated": "use 2.0.0",
                     "dependencies": {"dep-a": "^1.0.0"},
                     "devDependencies": {"huge-dev": "^9.0.0"},
-                    "scripts": {"test": "vitest", "build": "tsc"},
+                    "peerDependencies": {"peer-a": "^1.0.0"},
+                    "peerDependenciesMeta": {"peer-a": {"optional": true}},
+                    "bundleDependencies": ["dep-a"],
+                    "engines": {"node": ">=20"},
+                    "scripts": {"test": 999, "install": "node build.js"},
+                    "hasInstallScript": true,
+                    "lpmConfig": {"key": "value"},
+                    "_lifecycleScripts": {"postinstall": "node post.js"},
+                    "_behavioralTags": {"network": true},
+                    "_testOnlyTags": {"network": true},
+                    "_securityFindings": [{"severity": "high"}],
                     "os": ["linux"],
                     "cpu": ["arm64"],
+                    "libc": ["musl"],
                     "dist": {
                         "tarball": "https://example.test/pkg-1.0.0.tgz",
                         "integrity": "sha512-AA==",
+                        "signatures": [{"keyid": "SHA256:abc", "sig": "sig-bytes"}],
                         "attestations": {"url": "https://example.test/att.json", "provenance": {"predicateType": "https://slsa.dev/provenance/v1"}}
                     },
                     "_npmUser": {"trustedPublisher": {"id": "github"}}
@@ -314,15 +327,24 @@ mod tests {
         assert!(v.readme.is_none());
         assert!(v.description.is_none());
         assert!(v.scripts.is_none());
+        assert!(v.lpm_config.is_none());
+        assert!(v.lifecycle_scripts.is_none());
+        assert!(v.behavioral_tags.is_none());
+        assert!(v.test_only_tags.is_none());
+        assert!(v.security_findings.is_none());
         assert_eq!(v.dependencies["dep-a"], "^1.0.0");
+        assert_eq!(v.peer_dependencies["peer-a"], "^1.0.0");
+        assert!(v.peer_dependencies_meta["peer-a"].optional);
+        assert_eq!(v.bundle_dependencies, vec!["dep-a"]);
+        assert_eq!(v.engines["node"], ">=20");
+        assert_eq!(v.has_install_script, Some(true));
+        assert!(v.deprecated.is_some());
         assert_eq!(v.os, vec!["linux"]);
         assert_eq!(v.cpu, vec!["arm64"]);
+        assert_eq!(v.libc, vec!["musl"]);
         assert!(v.npm_user.is_some());
-        assert!(
-            v.dist
-                .as_ref()
-                .and_then(|d| d.attestations.as_ref())
-                .is_some()
-        );
+        let dist = v.dist.as_ref().unwrap();
+        assert_eq!(dist.signatures.as_ref().unwrap().len(), 1);
+        assert!(dist.attestations.is_some());
     }
 }

@@ -569,12 +569,26 @@ pub struct FanOutStats {
     pub halve_events: usize,
 }
 
+const MAX_CONCURRENT_BACKGROUND_ARC_WRITES: usize = 8;
+
 /// Tracks in-flight asynchronous metadata cache writes without retaining
 /// completed `JoinHandle`s across long-lived clients.
-#[derive(Default)]
 pub(super) struct PendingCacheWrites {
     active: std::sync::atomic::AtomicUsize,
     drained: tokio::sync::Notify,
+    arc_write_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for PendingCacheWrites {
+    fn default() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            drained: tokio::sync::Notify::new(),
+            arc_write_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BACKGROUND_ARC_WRITES,
+            )),
+        }
+    }
 }
 
 pub(super) struct PendingCacheWriteGuard {
@@ -588,6 +602,10 @@ impl PendingCacheWrites {
         PendingCacheWriteGuard {
             tracker: Arc::clone(self),
         }
+    }
+
+    pub(super) fn try_acquire_arc_write_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.arc_write_slots).try_acquire_owned().ok()
     }
 
     pub(super) async fn flush(&self) {

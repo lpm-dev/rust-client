@@ -1787,12 +1787,16 @@ impl RegistryClient {
     }
 
     fn invalidate_public_npm_metadata(&self, package_name: &str, access: PublicNpmAccess<'_>) {
+        let full_resolver_key = self.npm_direct_full_resolver_metadata_cache_key(package_name);
+        let full_resolver_memory_key = self.direct_metadata_memory_cache_key(&full_resolver_key);
+        self.invalidate_metadata_memory_cache(&full_resolver_memory_key);
         for key in [
             self.npm_direct_metadata_cache_key(package_name, access),
             self.npm_preferred_metadata_cache_key(package_name, access),
             self.npm_latest_metadata_cache_key(package_name, access),
             self.npm_direct_release_times_cache_key(package_name),
             self.npm_direct_full_metadata_cache_key(package_name),
+            full_resolver_key,
         ] {
             self.invalidate_metadata_cache_key(&key);
         }
@@ -1869,6 +1873,16 @@ impl RegistryClient {
                     keys.push(self.npm_latest_metadata_cache_key(package_name, access));
                     keys.push(self.npm_direct_release_times_cache_key(package_name));
                     keys.push(self.npm_direct_full_metadata_cache_key(package_name));
+                    keys.push(self.npm_direct_full_resolver_metadata_cache_key(package_name));
+                    if let Some(custom_resolver_key) = self
+                        .npm_custom_full_resolver_metadata_cache_key(
+                            &target.base_url,
+                            package_name,
+                            auth.as_deref(),
+                        )
+                    {
+                        keys.push(custom_resolver_key);
+                    }
                     if let Some(version) = version {
                         keys.push(self.npm_direct_version_metadata_cache_key(
                             package_name,
@@ -1892,6 +1906,15 @@ impl RegistryClient {
                             self.http.identity_fp_for_destination(&destination),
                         )
                     ));
+                    if let Some(custom_resolver_key) = self
+                        .npm_custom_full_resolver_metadata_cache_key(
+                            &target.base_url,
+                            package_name,
+                            auth.as_deref(),
+                        )
+                    {
+                        keys.push(custom_resolver_key);
+                    }
                 }
             }
             crate::UpstreamRoute::NpmDirect | crate::UpstreamRoute::LpmWorker => {
@@ -1906,6 +1929,7 @@ impl RegistryClient {
                     keys.push(self.npm_latest_metadata_cache_key(package_name, access));
                     keys.push(self.npm_direct_release_times_cache_key(package_name));
                     keys.push(self.npm_direct_full_metadata_cache_key(package_name));
+                    keys.push(self.npm_direct_full_resolver_metadata_cache_key(package_name));
                     if let Ok(worker_key) = self.npm_worker_metadata_cache_key(package_name) {
                         keys.push(worker_key);
                     }
@@ -1947,6 +1971,19 @@ impl RegistryClient {
             {
                 self.invalidate_metadata_memory_cache(&memory_key);
             }
+            let direct_resolver_key =
+                self.npm_direct_full_resolver_metadata_cache_key(package_name);
+            let direct_resolver_mem = self.direct_metadata_memory_cache_key(&direct_resolver_key);
+            self.invalidate_metadata_memory_cache(&direct_resolver_mem);
+            if let crate::UpstreamRoute::Custom { target, auth } = route
+                && let Some(custom_resolver_key) = self.npm_custom_full_resolver_metadata_cache_key(
+                    &target.base_url,
+                    package_name,
+                    auth.as_deref(),
+                )
+            {
+                self.invalidate_metadata_memory_cache(&format!("custom:{custom_resolver_key}"));
+            }
         }
     }
 
@@ -1979,6 +2016,12 @@ impl RegistryClient {
         name: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) {
+        if let Some(custom_resolver_key) =
+            self.npm_custom_full_resolver_metadata_cache_key(base_url, name, auth)
+        {
+            self.invalidate_metadata_memory_cache(&format!("custom:{custom_resolver_key}"));
+            self.invalidate_metadata_cache_key(&custom_resolver_key);
+        }
         if self.is_npm_registry(base_url) {
             self.history_cache.invalidate();
             self.invalidate_public_npm_metadata(name, PublicNpmAccess::with_auth(auth));
@@ -2860,15 +2903,23 @@ impl RegistryClient {
             let written = match encoded {
                 Ok(Ok((content, prefix_len, used_json_fallback))) => {
                     prepared.handed_out_projection_source = true;
-                    finish_metadata_cache_write(
-                        key,
-                        content,
-                        prefix_len,
-                        used_json_fallback,
-                        &self.pending_cache_write_bytes,
-                        &mut prepared,
-                    );
-                    Some(written)
+                    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        finish_metadata_cache_write(
+                            key,
+                            content,
+                            prefix_len,
+                            used_json_fallback,
+                            &self.pending_cache_write_bytes,
+                            &mut prepared,
+                        );
+                    }));
+                    if finished.is_err() {
+                        let key_for_log = sanitize_cache_key_for_log(key);
+                        tracing::warn!("metadata cache write panicked for {key_for_log}");
+                        None
+                    } else {
+                        Some(written)
+                    }
                 }
                 Ok(Err(Some(BufferLimit::Budget))) => Some(MetadataCacheWrite {
                     fresh_for: prepared.fresh_for,
@@ -2884,6 +2935,32 @@ impl RegistryClient {
             return Ok((metadata, written));
         }
 
+        // Bound concurrent background Arc<PackageMetadata> writes and ensure
+        // byte-budget headroom before returning a projection source so queued
+        // packument encodes cannot flood Tokio's blocking pool or be starved by
+        // parked projection buffers.
+        const MIN_BACKGROUND_PACKUMENT_BUDGET_HEADROOM: usize = 4 * 1024 * 1024;
+        let Some(slot_permit) = self.pending_cache_writes.try_acquire_arc_write_slot() else {
+            return Ok((
+                metadata,
+                Some(MetadataCacheWrite {
+                    fresh_for: prepared.fresh_for,
+                    source: None,
+                }),
+            ));
+        };
+        if self.pending_cache_write_bytes.available_permits()
+            < MIN_BACKGROUND_PACKUMENT_BUDGET_HEADROOM
+        {
+            return Ok((
+                metadata,
+                Some(MetadataCacheWrite {
+                    fresh_for: prepared.fresh_for,
+                    source: None,
+                }),
+            ));
+        }
+
         let handle = runtime_handle.unwrap();
         let key_owned = key.to_owned();
         let budget = Arc::clone(&self.pending_cache_write_bytes);
@@ -2893,6 +2970,7 @@ impl RegistryClient {
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_write");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
         handle.spawn_blocking(move || {
+            let _slot_permit = slot_permit;
             let _pending_guard = pending_guard;
             let _entered = span.enter();
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
@@ -5664,6 +5742,145 @@ mod timeline_tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o755,
             "symlinked cache directory must be refused without altering target permissions"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_routed_metadata_cache_clears_full_resolver_keys_and_isolates_abbreviated_memory()
+     {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url("https://registry.npmjs.org")
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+            .clone_with_metadata_memory_cache();
+
+        let sample_meta = || {
+            serde_json::from_str::<PackageMetadata>(
+                r#"{"name":"sample-pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"sample-pkg","version":"1.0.0"}}}"#,
+            )
+            .unwrap()
+        };
+
+        // 1) Direct full-resolver cache entry is flushed asynchronously and
+        // cleared by `invalidate_routed_metadata_cache(NpmDirect, ...)`.
+        let direct_key = client.npm_direct_full_resolver_metadata_cache_key("sample-pkg");
+        let direct_mem = client.direct_metadata_memory_cache_key(&direct_key);
+        let abbr_key =
+            client.npm_direct_metadata_cache_key("sample-pkg", PublicNpmAccess::ANONYMOUS);
+        let abbr_mem = client.direct_metadata_memory_cache_key(&abbr_key);
+
+        let (arc_meta, written) = client
+            .write_metadata_cache_entry_arc_async(
+                &direct_key,
+                Arc::new(sample_meta()),
+                Some("\"etag-1\""),
+                MetadataCacheDirective::Unspecified,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(written.is_some());
+        client.remember_metadata_for_command_arc(
+            &direct_mem,
+            Arc::clone(&arc_meta),
+            std::time::Duration::from_secs(60),
+        );
+        client.flush_pending_cache_writes().await;
+        assert!(
+            client
+                .read_metadata_cache_async(&direct_key)
+                .await
+                .is_some(),
+            "flushed background Arc write must be readable on disk"
+        );
+        assert!(
+            client.read_metadata_memory_cache(&abbr_mem).is_none(),
+            "direct full-resolver cache must not populate abbreviated memory key"
+        );
+
+        client.invalidate_routed_metadata_cache(
+            &crate::UpstreamRoute::NpmDirect,
+            "sample-pkg",
+            None,
+        );
+        assert!(
+            client
+                .read_metadata_cache_async(&direct_key)
+                .await
+                .is_none(),
+            "NpmDirect invalidation must clear npm-direct-full-resolver disk entry"
+        );
+        assert!(
+            client.read_metadata_memory_cache(&direct_mem).is_none(),
+            "NpmDirect invalidation must clear npm-direct-full-resolver memory entry"
+        );
+
+        // 2) Custom full-resolver cache entry is cleared by custom routed invalidation
+        // even when base_url carries a trailing slash.
+        let custom_base = "https://custom.example.test/npm/";
+        let custom_key = client
+            .npm_custom_full_resolver_metadata_cache_key(custom_base, "sample-pkg", None)
+            .unwrap();
+        let custom_mem = format!("custom:{custom_key}");
+        let (custom_arc, _) = client
+            .write_metadata_cache_entry_arc_async(
+                &custom_key,
+                Arc::new(sample_meta()),
+                None,
+                MetadataCacheDirective::Unspecified,
+                None,
+            )
+            .await
+            .unwrap();
+        client.remember_metadata_for_command_arc(
+            &custom_mem,
+            custom_arc,
+            std::time::Duration::from_secs(60),
+        );
+        client.flush_pending_cache_writes().await;
+        assert!(
+            client
+                .read_metadata_cache_async(&custom_key)
+                .await
+                .is_some()
+        );
+
+        let custom_route = crate::UpstreamRoute::Custom {
+            target: crate::RegistryTarget::from_npmrc_url(custom_base).unwrap(),
+            auth: None,
+        };
+        client.invalidate_routed_metadata_cache(&custom_route, "sample-pkg", None);
+        assert!(
+            client
+                .read_metadata_cache_async(&custom_key)
+                .await
+                .is_none(),
+            "Custom invalidation must clear npm-full-resolver disk entry"
+        );
+        assert!(
+            client.read_metadata_memory_cache(&custom_mem).is_none(),
+            "Custom invalidation must clear npm-full-resolver memory entry"
+        );
+
+        // 3) NoStore directive must not persist anything on disk.
+        let (_, no_store_written) = client
+            .write_metadata_cache_entry_arc_async(
+                &direct_key,
+                Arc::new(sample_meta()),
+                None,
+                MetadataCacheDirective::NoStore,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(no_store_written.is_none());
+        client.flush_pending_cache_writes().await;
+        assert!(
+            client
+                .read_metadata_cache_async(&direct_key)
+                .await
+                .is_none(),
+            "NoStore write must not create a disk entry"
         );
     }
 }

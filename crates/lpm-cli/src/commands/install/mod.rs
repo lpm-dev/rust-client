@@ -2649,14 +2649,12 @@ async fn run_with_options_under_store_lock(
         overrides_match_lockfile,
     });
 
-    let owned_client =
-        configure_install_client_for_routing(client, &route_table, &eager_origins, json_output)?;
-    let owned_client = if owned_client.has_metadata_memory_cache() {
-        owned_client
-    } else {
-        owned_client.clone_with_metadata_memory_cache()
-    };
-    let arc_client = Arc::new(owned_client);
+    let arc_client = Arc::new(configure_install_client_for_routing(
+        client,
+        &route_table,
+        &eager_origins,
+        json_output,
+    )?);
     let client = arc_client.as_ref();
 
     let v2_workspace_root_pre_resolve = if requested_v2_mode {

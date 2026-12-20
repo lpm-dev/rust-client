@@ -339,6 +339,7 @@ async fn fetch_metadata_for_resolver_inner(
 
     if matches!(canonical, CanonicalKey::Npm { .. })
         && policy.trust_policy_applies_to_package(canonical)
+        && policy.trust_policy_ignore_after_cutoff_unix().is_none()
     {
         drop(abbreviated_permit.take());
         let _policy_permit = match policy_semaphore {
@@ -359,6 +360,12 @@ async fn fetch_metadata_for_resolver_inner(
         fetched.shared_fact = Some(Arc::clone(&fetched.info));
         if let Some(start) = policy_start {
             timings.policy_full_metadata_ms = start.elapsed().as_millis();
+            timings.route = match npm_route.as_ref().map(|(_, r)| r) {
+                Some(lpm_registry::UpstreamRoute::Custom { .. }) => "npm_custom_full",
+                Some(lpm_registry::UpstreamRoute::LpmWorker) => "npm_worker_full",
+                _ => "npm_direct_full",
+            };
+            timings.version_count = fetched.info.versions.len() as u64;
         }
         if let Some(start) = total_start {
             timings.total_ms = start.elapsed().as_millis();
