@@ -1329,6 +1329,11 @@ mod tests {
     // them to signal-hook, which never gives them back.
     #[test]
     fn the_prompt_takes_only_signals_that_would_end_the_process_and_gives_them_back() {
+        if !lpm_cli_test_support::test_env::alone_in_a_process(
+            "hidden_prompt::unix::tests::the_prompt_takes_only_signals_that_would_end_the_process_and_gives_them_back",
+        ) {
+            return;
+        }
         // SAFETY: an all-zero termios is a valid value of its plain fields,
         // and no handler runs to restore it.
         let original: libc::termios = unsafe { std::mem::zeroed() };
@@ -1399,6 +1404,11 @@ mod tests {
     #[test]
     fn the_prompt_wants_raw_mode_before_giving_it_and_holds_its_signals_off_this_thread_meanwhile()
     {
+        if !lpm_cli_test_support::test_env::alone_in_a_process(
+            "hidden_prompt::unix::tests::the_prompt_wants_raw_mode_before_giving_it_and_holds_its_signals_off_this_thread_meanwhile",
+        ) {
+            return;
+        }
         // SAFETY: an all-zero termios is a valid value of its plain fields,
         // and nothing gives it to a terminal.
         let original: libc::termios = unsafe { std::mem::zeroed() };

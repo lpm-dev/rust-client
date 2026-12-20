@@ -9,6 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 mkdir -p \
 	"$tmp/crates/lpm-cli/src" \
+	"$tmp/crates/lpm-cli-extracted/src" \
 	"$tmp/crates/lpm-workspace/src" \
 	"$tmp/crates/lpm-mac/src" \
 	"$tmp/crates/lpm-apple/src" \
@@ -21,6 +22,14 @@ mkdir -p \
 cat > "$tmp/crates/lpm-cli/Cargo.toml" <<'EOF'
 [package]
 name = "lpm-cli"
+EOF
+cat > "$tmp/crates/lpm-cli-extracted/Cargo.toml" <<'EOF'
+[package]
+name = "lpm-cli-extracted"
+EOF
+cat > "$tmp/crates/lpm-cli-extracted/src/lib.rs" <<'EOF'
+#[cfg(unix)]
+pub fn unix_only() {}
 EOF
 cat > "$tmp/crates/lpm-workspace/Cargo.toml" <<'EOF'
 [package]
@@ -76,7 +85,7 @@ libc = "0.2"
 EOF
 
 got="$(bash "$script" "$tmp")"
-expected=$'lpm-apple\nlpm-build-script-pkg\nlpm-cli\nlpm-dep\nlpm-integration-tests\nlpm-mac\nlpm-nonlinux\nlpm-workspace'
+expected=$'lpm-apple\nlpm-build-script-pkg\nlpm-cli\nlpm-cli-extracted\nlpm-dep\nlpm-integration-tests\nlpm-mac\nlpm-nonlinux\nlpm-workspace'
 if [ "$got" != "$expected" ]; then
 	echo "mismatch:" >&2
 	diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$got") >&2
@@ -95,7 +104,7 @@ if ! printf '%s\n' "$err" | grep -qF "required focused macOS crate 'lpm-cli' was
 fi
 
 real_got="$(bash "$script" "$repo_root")"
-for must_have in lpm-cli lpm-integration-tests lpm-workspace lpm-store lpm-linker lpm-sandbox lpm-keyring lpm-cert lpm-sessions lpm-runner; do
+for must_have in lpm-cli lpm-cli-ui lpm-cli-test-support lpm-integration-tests lpm-workspace lpm-store lpm-linker lpm-sandbox lpm-keyring lpm-cert lpm-sessions lpm-runner; do
 	if ! printf '%s\n' "$real_got" | grep -qxF "$must_have"; then
 		echo "missing expected macOS crate: $must_have" >&2
 		exit 1

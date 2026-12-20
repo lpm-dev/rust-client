@@ -3,7 +3,8 @@
 # Linux runs every workspace crate on each pull request, so focused macOS builds
 # only the crates whose manifest, build script, or source has macOS-specific or
 # non-Linux Unix code, plus required crates that exercise macOS filesystem/CLI
-# behavior without a cfg marker (`lpm-cli`, `lpm-workspace`, `lpm-integration-tests`).
+# behavior without a cfg marker (`lpm-cli`, extracted `lpm-cli-*` crates,
+# `lpm-workspace`, `lpm-integration-tests`).
 # Release verification (`suite: full`) still runs the entire workspace on macOS.
 set -euo pipefail
 
@@ -61,13 +62,17 @@ selected=$(
 	{
 		printf '%s\n' "${REQUIRED_CRATES[@]}"
 		for manifest in ${manifests[@]+"${manifests[@]}"}; do
+			name="$(package_name "$manifest")"
+			if [[ "$name" == lpm-cli-* ]]; then
+				echo "$name"
+				continue
+			fi
 			dir="${manifest%/Cargo.toml}"
 			paths=("$manifest")
 			[ -f "$dir/build.rs" ] && paths+=("$dir/build.rs")
 			[ -d "$dir/src" ] && paths+=("$dir/src")
 			[ -d "$dir/tests" ] && paths+=("$dir/tests")
 			if grep -rqF "${markers[@]}" "${paths[@]}"; then
-				name="$(package_name "$manifest")"
 				[ -n "$name" ] && echo "$name"
 			fi
 		done
