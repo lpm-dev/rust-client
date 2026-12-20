@@ -1816,6 +1816,46 @@ fn exec_typescript_does_not_apply_project_tsconfig_paths_inside_node_modules() {
     );
 }
 
+#[test]
+fn exec_typescript_stat_index_cleanup_preserves_other_projects_in_shared_cache() {
+    let project_a = TempProject::empty(r#"{"name":"exec-a","version":"1.0.0"}"#);
+    let project_b = TempProject::empty(r#"{"name":"exec-b","version":"1.0.0"}"#);
+    project_a.write_file("scripts/a.ts", "const a: number = 1;\nconsole.log(a);\n");
+    project_b.write_file("scripts/b.ts", "const b: number = 2;\nconsole.log(b);\n");
+
+    let shared_home = project_a.home().to_path_buf();
+    let run_a = lpm(&project_a)
+        .args(["scripts/a.ts"])
+        .output()
+        .expect("project A must run");
+    assert!(run_a.status.success());
+
+    let run_b = lpm(&project_b)
+        .env("HOME", &shared_home)
+        .env("USERPROFILE", &shared_home)
+        .env("LPM_HOME", shared_home.join(".lpm"))
+        .args(["scripts/b.ts"])
+        .output()
+        .expect("project B must run");
+    assert!(run_b.status.success());
+
+    let cache_dir = transform_cache_dir(&project_a);
+    let stat_indexes: Vec<_> = std::fs::read_dir(&cache_dir)
+        .expect("transform cache dir must exist")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("stat-index-v1-") && name.ends_with(".json")
+        })
+        .collect();
+    assert_eq!(
+        stat_indexes.len(),
+        2,
+        "saving project B's stat index must not delete project A's stat index, found: {stat_indexes:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_tsx_file_reports_mismatched_closing_tags_without_hanging() {

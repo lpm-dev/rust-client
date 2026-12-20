@@ -181,6 +181,24 @@ impl PackageJson {
     }
 }
 
+/// Validates a JSON string (UTF-8 and surrogate pairs) without allocating.
+struct ValidatedIgnoredStr;
+impl<'de> Deserialize<'de> for ValidatedIgnoredStr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ValidatedIgnoredStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON string")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ValidatedIgnoredStr)
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
 /// Validates JSON values (UTF-8 strings/surrogates, finite numbers,
 /// recursion depth) without allocating a `serde_json::Value` tree.
 struct ValidatedIgnoredJson;
@@ -225,7 +243,7 @@ impl<'de> Deserialize<'de> for ValidatedIgnoredJson {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 while map
-                    .next_entry::<KeyStr<'de>, ValidatedIgnoredJson>()?
+                    .next_entry::<ValidatedIgnoredStr, ValidatedIgnoredJson>()?
                     .is_some()
                 {}
                 Ok(ValidatedIgnoredJson)
@@ -288,7 +306,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         while map
-                            .next_entry::<KeyStr<'de>, ValidatedIgnoredJson>()?
+                            .next_entry::<ValidatedIgnoredStr, ValidatedIgnoredJson>()?
                             .is_some()
                         {}
                         Ok(LossyString(None))
@@ -340,7 +358,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         while map
-                            .next_entry::<KeyStr<'de>, ValidatedIgnoredJson>()?
+                            .next_entry::<ValidatedIgnoredStr, ValidatedIgnoredJson>()?
                             .is_some()
                         {}
                         Ok(LossyBool(None))
@@ -453,7 +471,7 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         while map
-                            .next_entry::<KeyStr<'de>, ValidatedIgnoredJson>()?
+                            .next_entry::<ValidatedIgnoredStr, ValidatedIgnoredJson>()?
                             .is_some()
                         {}
                         Ok(LossyStringVec(Vec::new()))
@@ -2265,7 +2283,7 @@ impl<'de> Deserialize<'de> for StreamedPeerDeps {
                             out.meta = map.next_value::<LossyPeerMetaMap>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<ValidatedIgnoredJson>()?;
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }
@@ -2351,7 +2369,7 @@ impl<'de> Deserialize<'de> for StreamedUnshadowedPeerDeps<'de> {
                             out.optional_deps = map.next_value::<LossyStringKeySet<'de>>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<ValidatedIgnoredJson>()?;
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }
@@ -2647,7 +2665,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                         "name" => name = map.next_value::<LossyOptionalString>()?.0,
                         "bin" => bin = map.next_value::<LossyOptionalBinConfig>()?.0,
                         _ => {
-                            let _ = map.next_value::<ValidatedIgnoredJson>()?;
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }

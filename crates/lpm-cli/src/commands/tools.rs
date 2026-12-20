@@ -125,8 +125,15 @@ fn lint_args_need_tsgolint(args: &[String]) -> bool {
     type_aware || type_check || type_check_only
 }
 
-fn oxlint_config_type_aware_setting(dir: &Path) -> Option<bool> {
+struct OxlintConfigInspection {
+    type_aware: bool,
+    has_extends: bool,
+}
+
+fn inspect_oxlint_config(dir: &Path) -> Option<OxlintConfigInspection> {
     let mut found_config = false;
+    let mut type_aware = false;
+    let mut has_extends = false;
     for name in [".oxlintrc.json", ".oxlintrc.jsonc"] {
         let path = dir.join(name);
         let Ok(meta) = std::fs::metadata(&path) else {
@@ -142,26 +149,52 @@ fn oxlint_config_type_aware_setting(dir: &Path) -> Option<bool> {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
             if compact.contains("\"typeAware\":true") || compact.contains("\"typeCheck\":true") {
-                return Some(true);
+                type_aware = true;
+            }
+            if compact.contains("\"extends\":[") || compact.contains("\"extends\":\"") {
+                has_extends = true;
             }
         }
     }
-    found_config.then_some(false)
+    found_config.then_some(OxlintConfigInspection {
+        type_aware,
+        has_extends,
+    })
 }
 
 fn oxlint_config_enables_type_aware(dir: &Path) -> bool {
-    oxlint_config_type_aware_setting(dir).unwrap_or(false)
+    inspect_oxlint_config(dir).is_some_and(|cfg| cfg.type_aware)
 }
 
 fn should_enable_member_type_aware(
     plugin: &str,
     member_dir: &Path,
+    workspace_root: &Path,
     cli_type_aware: bool,
     root_config_type_aware: bool,
 ) -> bool {
-    plugin == "oxlint"
-        && (cli_type_aware
-            || oxlint_config_type_aware_setting(member_dir).unwrap_or(root_config_type_aware))
+    if plugin != "oxlint" {
+        return false;
+    }
+    if cli_type_aware {
+        return true;
+    }
+    let mut current = Some(member_dir);
+    while let Some(dir) = current {
+        if dir == workspace_root {
+            return root_config_type_aware;
+        }
+        if let Some(cfg) = inspect_oxlint_config(dir) {
+            if cfg.type_aware {
+                return true;
+            }
+            if !cfg.has_extends {
+                return false;
+            }
+        }
+        current = dir.parent().filter(|p| p.starts_with(workspace_root));
+    }
+    root_config_type_aware
 }
 
 fn tsgolint_env_is_set() -> bool {
@@ -2075,6 +2108,7 @@ async fn prepare_member_plugins(
                 let type_aware = should_enable_member_type_aware(
                     plugin,
                     &member.path,
+                    root,
                     cli_type_aware,
                     root_config_type_aware,
                 );
@@ -2193,6 +2227,28 @@ fn has_overlapping_member_paths(
     false
 }
 
+fn forwarded_args_may_escape_member_dir(args: &[String]) -> bool {
+    let mut after_sep = false;
+    for arg in args {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            continue;
+        }
+        if !after_sep && arg.starts_with('-') {
+            continue;
+        }
+        let path = Path::new(arg);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn should_use_barrier_free_schedule(
     tool: MemberTool,
     args: &[String],
@@ -2206,7 +2262,8 @@ fn should_use_barrier_free_schedule(
         return false;
     }
     if tool_invocation_mutates_files(tool, args, check)
-        && has_overlapping_member_paths(ws_graph, target_set)
+        && (has_overlapping_member_paths(ws_graph, target_set)
+            || forwarded_args_may_escape_member_dir(args))
     {
         return false;
     }
@@ -2236,7 +2293,8 @@ async fn run_selected_members(
                     .any(|entry| entry.as_ref().is_ok_and(|p| p.type_aware))
             }));
     let serialize_overlapping = tool_invocation_mutates_files(tool, &args, check)
-        && has_overlapping_member_paths(ws_graph, target_set);
+        && (has_overlapping_member_paths(ws_graph, target_set)
+            || forwarded_args_may_escape_member_dir(&args));
     let effective_concurrency = if serialize_overlapping {
         1
     } else {
@@ -3575,39 +3633,71 @@ mod tests {
     }
 
     #[test]
-    fn member_oxlint_type_aware_respects_plugin_nearest_config_and_cli_flag() {
+    fn member_oxlint_type_aware_respects_plugin_nearest_config_extends_and_cli_flag() {
         let dir = tempfile::tempdir().unwrap();
         let member_no_cfg = dir.path().join("packages/a");
         let member_override = dir.path().join("packages/b");
+        let member_extends = dir.path().join("packages/c");
+        let nested_under_group = dir.path().join("groups/nested/d");
         std::fs::create_dir_all(&member_no_cfg).unwrap();
         std::fs::create_dir_all(&member_override).unwrap();
+        std::fs::create_dir_all(&member_extends).unwrap();
+        std::fs::create_dir_all(&nested_under_group).unwrap();
         std::fs::write(
             member_override.join(".oxlintrc.json"),
             r#"{"options":{"typeAware":false}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_extends.join(".oxlintrc.json"),
+            r#"{"extends":["../../.oxlintrc.json"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("groups/.oxlintrc.json"),
+            r#"{"options":{"typeAware":true}}"#,
         )
         .unwrap();
 
         assert!(should_enable_member_type_aware(
             "oxlint",
             &member_no_cfg,
+            dir.path(),
             false,
             true
         ));
         assert!(!should_enable_member_type_aware(
             "oxlint",
             &member_override,
+            dir.path(),
             false,
             true
         ));
         assert!(should_enable_member_type_aware(
             "oxlint",
+            &member_extends,
+            dir.path(),
+            false,
+            true
+        ));
+        assert!(should_enable_member_type_aware(
+            "oxlint",
+            &nested_under_group,
+            dir.path(),
+            false,
+            false
+        ));
+        assert!(should_enable_member_type_aware(
+            "oxlint",
             &member_override,
+            dir.path(),
             true,
             false
         ));
         assert!(!should_enable_member_type_aware(
             "oxfmt",
             &member_no_cfg,
+            dir.path(),
             true,
             true
         ));
@@ -3683,6 +3773,14 @@ mod tests {
             false,
             &graph,
             &overlapping,
+            false,
+        ));
+        assert!(!should_use_barrier_free_schedule(
+            MemberTool::Lint,
+            &["--fix".into(), "/tmp/shared.ts".into()],
+            false,
+            &graph,
+            &disjoint,
             false,
         ));
         assert!(!should_use_barrier_free_schedule(

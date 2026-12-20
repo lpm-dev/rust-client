@@ -96,11 +96,10 @@ const STAT_CONTEXT_FINGERPRINT = hashJson({
   arch: process.arch,
   tsconfigFingerprint,
 });
-const STAT_INDEX_ID = hashJson({
-  projectDir: PROJECT_DIR,
-  context: STAT_CONTEXT_FINGERPRINT,
-}).slice(0, 16);
-const STAT_INDEX_FILENAME = `stat-index-v1-${STAT_INDEX_ID}.json`;
+const STAT_PROJECT_ID = hashJson({ projectDir: PROJECT_DIR }).slice(0, 12);
+const STAT_CONTEXT_ID = STAT_CONTEXT_FINGERPRINT.slice(0, 12);
+const STAT_INDEX_PROJECT_PREFIX = `stat-index-v1-${STAT_PROJECT_ID}-`;
+const STAT_INDEX_FILENAME = `${STAT_INDEX_PROJECT_PREFIX}${STAT_CONTEXT_ID}.json`;
 const STAT_INDEX_PATH = path.join(CACHE_DIR, STAT_INDEX_FILENAME);
 let statIndexMap = null;
 let dirtyStatEntries = new Map();
@@ -317,7 +316,7 @@ function cleanupStaleStatIndexFiles() {
     for (const name of fs.readdirSync(CACHE_DIR)) {
       if (
         name !== STAT_INDEX_FILENAME &&
-        name.startsWith("stat-index-v1") &&
+        name.startsWith(STAT_INDEX_PROJECT_PREFIX) &&
         name.endsWith(".json")
       ) {
         try {
@@ -848,7 +847,9 @@ function ensurePersistentTransformClient() {
   );
   try {
     ensurePrivateDir(CACHE_DIR);
+    ensurePrivateDir(sessionRoot);
     fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    assertRealDir(sessionDir);
   } catch (_error) {
     persistentTransformUnavailable = true;
     return null;
@@ -960,6 +961,9 @@ function shutdownPersistentTransformClient() {
 
 function cleanupPersistentSession(sessionDir) {
   try {
+    if (!isRealDir(CACHE_DIR) || !isRealDir(path.dirname(sessionDir)) || !isRealDir(sessionDir)) {
+      return;
+    }
     fs.rmSync(sessionDir, { recursive: true, force: true });
   } catch (_error) {
     persistentTransformUnavailable = true;
@@ -1532,7 +1536,6 @@ function resolveTsconfigPath(specifier) {
   return null;
 }
 
-const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 const NON_ASCII_RE = /[^\x00-\x7f]/;
 const MISSING_DIR_SENTINEL = Object.freeze({ missing: true });
 
@@ -1543,19 +1546,23 @@ function getDirEntries(dir) {
     DIR_ENTRIES_CACHE.delete(dir);
     return MISSING_DIR_SENTINEL;
   }
+  const latestChangeMs = Math.max(Number(dirSt.mtimeNs) / 1e6, Number(dirSt.ctimeNs) / 1e6);
+  if (latestChangeMs >= observedAtMs - RACILY_CLEAN_GUARD_MS) {
+    DIR_ENTRIES_CACHE.delete(dir);
+    return null;
+  }
   const cached = DIR_ENTRIES_CACHE.get(dir);
   if (
     cached !== undefined &&
     cached.mtimeNs === dirSt.mtimeNs &&
-    cached.ctimeNs === dirSt.ctimeNs &&
-    cached.settled
+    cached.ctimeNs === dirSt.ctimeNs
   ) {
     return cached;
   }
   try {
     const raw = fs.readdirSync(dir, { withFileTypes: true });
     const exact = new Map();
-    const lower = CASE_INSENSITIVE_FS ? new Map() : null;
+    const lower = new Map();
     for (let i = 0; i < raw.length; i += 1) {
       const entry = raw[i];
       const kind = entry.isFile()
@@ -1566,26 +1573,22 @@ function getDirEntries(dir) {
             ? 3
             : 0;
       exact.set(entry.name, kind);
-      if (lower !== null) {
-        const key = entry.name.toLowerCase();
-        if (!lower.has(key)) {
-          lower.set(key, kind);
-        }
-        if (NON_ASCII_RE.test(entry.name)) {
-          const nfcKey = entry.name.normalize("NFC").toLowerCase();
-          if (!lower.has(nfcKey)) {
-            lower.set(nfcKey, kind);
-          }
+      const key = entry.name.toLowerCase();
+      if (!lower.has(key)) {
+        lower.set(key, kind);
+      }
+      if (NON_ASCII_RE.test(entry.name)) {
+        const nfcKey = entry.name.normalize("NFC").toLowerCase();
+        if (!lower.has(nfcKey)) {
+          lower.set(nfcKey, kind);
         }
       }
     }
-    const latestChangeMs = Math.max(Number(dirSt.mtimeNs) / 1e6, Number(dirSt.ctimeNs) / 1e6);
     const record = {
       exact,
       lower,
       mtimeNs: dirSt.mtimeNs,
       ctimeNs: dirSt.ctimeNs,
-      settled: latestChangeMs < observedAtMs - RACILY_CLEAN_GUARD_MS,
     };
     DIR_ENTRIES_CACHE.set(dir, record);
     return record;
@@ -1599,16 +1602,14 @@ function lookupDirEntry(record, name) {
   if (kind !== undefined) {
     return { kind, exact: true };
   }
-  if (record.lower !== null) {
-    const lowerKind = record.lower.get(name.toLowerCase());
-    if (lowerKind !== undefined) {
-      return { kind: lowerKind, exact: false };
-    }
-    if (NON_ASCII_RE.test(name)) {
-      const nfcKind = record.lower.get(name.normalize("NFC").toLowerCase());
-      if (nfcKind !== undefined) {
-        return { kind: nfcKind, exact: false };
-      }
+  const lowerKind = record.lower.get(name.toLowerCase());
+  if (lowerKind !== undefined) {
+    return { kind: lowerKind, exact: false };
+  }
+  if (NON_ASCII_RE.test(name)) {
+    const nfcKind = record.lower.get(name.normalize("NFC").toLowerCase());
+    if (nfcKind !== undefined) {
+      return { kind: nfcKind, exact: false };
     }
   }
   return null;
@@ -1716,6 +1717,12 @@ function resolveCandidate(candidate) {
         }
       }
     }
+  }
+
+  // Non-ASCII specifiers may match filesystem Unicode folding rules (e.g.
+  // Greek final sigma on APFS) that JS toLowerCase() + NFC cannot mirror.
+  if (NON_ASCII_RE.test(base)) {
+    return resolveCandidateDirect(candidate);
   }
 
   return null;
