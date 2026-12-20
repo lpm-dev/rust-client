@@ -645,10 +645,10 @@ fn has_grant(
     dacl_has_grant(acl, sid, mask, inheritance)
 }
 
-/// Returns true only when `SetEntriesInAclW(SET_ACCESS)` for `(sid, mask, inheritance)`
-/// would be an exact no-op: no deny/non-allow ACEs, no broader rights on any explicit or
-/// inherited ACE for `sid`, no leftover explicit inherit-only or mismatched inheritance flags,
-/// and effective granted rights equal `mask` with matching propagation flags.
+/// Returns true when the object already carries exact `mask` rights for `sid`
+/// (via explicit or inherited allow entries) with no deny/non-allow ACEs, no
+/// broader rights on any explicit or inherited ACE for `sid`, and no leftover
+/// explicit inherit-only or mismatched propagation flags.
 fn dacl_has_exact_grant(
     acl: *mut ACL,
     sid: PSID,
@@ -1117,6 +1117,9 @@ fn update_open_ace(
                 });
             }
             let _updated = LocalAllocGuard(updated.cast());
+            // Do not roll back to `old` if the second write of `Rewrite::Inherited`
+            // fails: the first write already narrowed access, and restoring `old`
+            // would reinstate revoked permissions.
             write_dacl(
                 handle,
                 path,
@@ -3381,7 +3384,14 @@ mod tests {
         )
         .unwrap();
 
+        // Created after the RW grant on `root` so NTFS stamps an inherited RW ACE.
+        let inherited_child = root.join("inherited.txt");
+        std::fs::write(&inherited_child, "inherited-data").unwrap();
+
         let (child_handle, _) = open_permissions(&child, false).unwrap();
+        let (inherited_handle, _) = open_permissions(&inherited_child, false).unwrap();
+        let (_, inherited_before_desc) = read_dacl(&inherited_handle, &inherited_child).unwrap();
+        let inherited_before_ctrl = DaclInheritance::of(&inherited_before_desc).unwrap();
         assert!(
             has_grant(
                 &root_target.handle,
@@ -3393,6 +3403,16 @@ mod tests {
             .unwrap()
         );
         assert!(has_grant(&child_handle, &child, sid.raw(), FILE_GENERIC_WRITE, 0).unwrap());
+        assert!(
+            has_grant(
+                &inherited_handle,
+                &inherited_child,
+                sid.raw(),
+                FILE_GENERIC_WRITE,
+                0
+            )
+            .unwrap()
+        );
 
         update_pinned_ace_with_identity(
             &root_target.handle,
@@ -3436,6 +3456,24 @@ mod tests {
         assert!(
             !has_grant(&child_handle, &child, sid.raw(), FILE_GENERIC_WRITE, 0).unwrap(),
             "downgraded child file must not retain write access"
+        );
+        assert!(has_grant(&inherited_handle, &inherited_child, sid.raw(), ro_mask, 0).unwrap());
+        assert!(
+            !has_grant(
+                &inherited_handle,
+                &inherited_child,
+                sid.raw(),
+                FILE_GENERIC_WRITE,
+                0
+            )
+            .unwrap(),
+            "downgraded child with inherited RW ACE must not retain write access"
+        );
+        let (_, inherited_after_desc) = read_dacl(&inherited_handle, &inherited_child).unwrap();
+        assert_eq!(
+            DaclInheritance::of(&inherited_after_desc).unwrap(),
+            inherited_before_ctrl,
+            "narrowing an inherited RW ACE must preserve DACL inheritance control"
         );
     }
 

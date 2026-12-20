@@ -181,15 +181,6 @@ impl SecretScanBudget {
         }
     }
 
-    /// Create an atomic operation budget shared across worker clones.
-    pub fn for_operation_shared() -> Self {
-        Self::for_limits_shared(
-            SECRET_SCAN_MAX_FILES,
-            SECRET_SCAN_MAX_BYTES,
-            SECRET_SCAN_MAX_FINDINGS,
-        )
-    }
-
     /// Create a shared atomic budget with explicit file, byte, and finding caps.
     pub fn for_limits_shared(files: usize, bytes: u64, findings: usize) -> Self {
         use std::sync::Arc;
@@ -792,8 +783,10 @@ impl<'a> LineScan<'a> {
     /// The matches, charged to `budget`, as `result`'s.
     fn finish_into(self, result: &mut SecretScanResult, budget: &mut SecretScanBudget) {
         let within_budget = budget.consume_findings(self.matches.len());
-        result.matches = self.matches;
         result.files_scanned = 1;
+        if within_budget {
+            result.matches = self.matches;
+        }
         if self.exceeded || !within_budget {
             budget.exceed_findings();
             result.limit_exceeded = budget.exceeded();
@@ -2032,5 +2025,45 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "streaming scan with late chunk match took {elapsed:?}, expected linear scan"
         );
+    }
+
+    #[test]
+    fn shared_atomic_budget_enforces_concurrent_finding_and_byte_caps() {
+        let stripe = format!("export const K = \"sk_live_{}\";\n", "A".repeat(24));
+        let budget = SecretScanBudget::for_limits_shared(100, 1024 * 1024, 1);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let spawn_worker = |idx: usize| {
+            let mut worker_budget = budget.clone();
+            let gate = std::sync::Arc::clone(&barrier);
+            let payload = stripe.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                scan_file_content_with_budget(
+                    payload.as_bytes(),
+                    &format!("src/w{idx}.js"),
+                    &mut worker_budget,
+                )
+            })
+        };
+        let t0 = spawn_worker(0);
+        let t1 = spawn_worker(1);
+        let results = [t0.join().unwrap(), t1.join().unwrap()];
+        let total_matches: usize = results.iter().map(|r| r.matches.len()).sum();
+        assert!(
+            total_matches <= 1,
+            "concurrent workers sharing a 1-finding budget must never retain >1 match, got {total_matches}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| r.limit_exceeded == Some(SecretScanLimit::Findings))
+                || budget.exceeded() == Some(SecretScanLimit::Findings)
+        );
+
+        let mut byte_budget = SecretScanBudget::for_limits_shared(10, 8, 100);
+        let over = scan_file_content_with_budget(b"0123456789abcdef", "src/a.js", &mut byte_budget);
+        assert_eq!(over.limit_exceeded, Some(SecretScanLimit::Bytes));
+        assert_eq!(byte_budget.exceeded(), Some(SecretScanLimit::Bytes));
     }
 }
