@@ -1556,12 +1556,12 @@ impl Store {
         let (captured_at_secs, captured_at_nanos) = super::warm_index::now_unix_parts();
         let captured_total =
             i128::from(captured_at_secs) * 1_000_000_000 + i128::from(captured_at_nanos);
-        // Exclude `sidecar_stamp` from the racily-clean content window because
-        // `reused_link_entry` may have just touched its mtime for LRU tracking.
+        // Exclude `sidecar_stamp` and `snapshot_stamp` from the racily-clean
+        // content window because `reused_link_entry` and shallow-guard refresh
+        // atomically update them on reuse (atomic rename changes their inode).
         let max_change = pkg_json_stamp
             .latest_change_nanos()
             .max(pkg_dir_stamp.latest_change_nanos())
-            .max(snapshot_stamp.latest_change_nanos())
             .max(dep_dirs_max_change);
         // Never persist a record captured inside the racily-clean window; a
         // subsequent slow-path reuse after the window will record it safely.

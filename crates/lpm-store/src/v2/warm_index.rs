@@ -204,7 +204,6 @@ impl WarmLinkRecord {
         self.pkg_json_stamp
             .latest_change_nanos()
             .max(self.pkg_dir_stamp.latest_change_nanos())
-            .max(self.snapshot_stamp.latest_change_nanos())
     }
 
     /// True iff `flags == 0` and the record was captured strictly after the
