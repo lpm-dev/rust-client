@@ -4558,6 +4558,7 @@ dependencies = [
 name = "lpm-task"
 version = "0.90.0"
 dependencies = [
+ "blake3",
  "cap-fs-ext",
  "cap-std",
  "getrandom 0.4.4",
@@ -4568,6 +4569,7 @@ dependencies = [
  "lpm-extractor",
  "lpm-workspace",
  "notify",
+ "rayon",
  "rustix",
  "same-file",
  "serde",
