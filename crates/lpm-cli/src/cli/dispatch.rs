@@ -254,7 +254,7 @@ pub(crate) fn run() -> Result<()> {
 
 pub(super) enum SyncDispatch {
     Handled(Result<()>),
-    ContinueAsync(Box<Cli>),
+    ContinueAsync(Box<Cli>, Option<update_check::PendingUpdateCheck>),
 }
 
 fn command_requests_offline(command: &Commands) -> bool {
@@ -339,14 +339,41 @@ fn check_lpm_home_guard(command: &Commands, json: bool) {
     }
 }
 
+fn needs_update_check(json: bool, suppress_banner: bool, allow_background_update: bool) -> bool {
+    (!json && !suppress_banner) || allow_background_update
+}
+
+fn resolve_async_update_check(
+    command: &Commands,
+    json: bool,
+    suppress_banner: bool,
+    allow_background_update: bool,
+    pending: Option<update_check::PendingUpdateCheck>,
+) -> Option<update_check::PendingUpdateCheck> {
+    let should_check = !matches!(
+        command,
+        Commands::InternalUpdateCheck
+            | Commands::InternalSessionTunnel(_)
+            | Commands::InternalProfileSnapshot(_)
+    ) && needs_update_check(json, suppress_banner, allow_background_update);
+    if should_check {
+        Some(pending.unwrap_or_else(update_check::PendingUpdateCheck::start))
+    } else {
+        debug_assert!(
+            pending.is_none(),
+            "sync dispatch must not start an update check that async dispatch discards"
+        );
+        None
+    }
+}
+
 fn finish_update_check(
     pending: Option<update_check::PendingUpdateCheck>,
     json: bool,
     suppress_banner: bool,
     allow_background_update: bool,
 ) {
-    let needs_update_check = (!json && !suppress_banner) || allow_background_update;
-    if !needs_update_check {
+    if !needs_update_check(json, suppress_banner, allow_background_update) {
         return;
     }
     let snapshot = pending.map_or_else(
@@ -565,7 +592,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         _ => false,
     };
     if !sync_eligible {
-        return SyncDispatch::ContinueAsync(Box::new(cli));
+        return SyncDispatch::ContinueAsync(Box::new(cli), None);
     }
 
     init_tracing_once(command, cli.verbose);
@@ -575,6 +602,10 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     }
 
     let allow_background_update = command_allows_background_update(command);
+    let suppress_banner = should_suppress_update_banner(false);
+    let pending_update_check =
+        needs_update_check(cli.json, suppress_banner, allow_background_update)
+            .then(update_check::PendingUpdateCheck::start);
     let sync_result: Option<std::result::Result<(), lpm_common::LpmError>> = match command {
         Commands::Schema(args) => Some(commands::schema::run(args.kind, args.out.as_deref())),
         Commands::Sessions(args) => {
@@ -823,17 +854,25 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     };
 
     let Some(result) = sync_result else {
-        return SyncDispatch::ContinueAsync(Box::new(cli));
+        return SyncDispatch::ContinueAsync(Box::new(cli), pending_update_check);
     };
 
-    finish_update_check(None, cli.json, false, allow_background_update);
+    finish_update_check(
+        pending_update_check,
+        cli.json,
+        suppress_banner,
+        allow_background_update,
+    );
     if let Err(error) = &result {
         exit_with_lpm_error(error, cli.json);
     }
     SyncDispatch::Handled(Ok(()))
 }
 
-async fn async_main(cli: Cli) -> Result<()> {
+async fn async_main(
+    cli: Cli,
+    pending_update_check: Option<update_check::PendingUpdateCheck>,
+) -> Result<()> {
     let Some(command) = cli.command else {
         unreachable!("no-subcommand help exits before async dispatch");
     };
@@ -1062,14 +1101,13 @@ async fn async_main(cli: Cli) -> Result<()> {
     let allow_background_update = command_allows_background_update(&command);
     let suppress_banner =
         should_suppress_update_banner(is_self_update_command) || is_internal_session_tunnel;
-    let needs_update_check = (!cli.json && !suppress_banner) || allow_background_update;
-    let update_check = (!matches!(
-        command,
-        Commands::InternalUpdateCheck
-            | Commands::InternalSessionTunnel(_)
-            | Commands::InternalProfileSnapshot(_)
-    ) && needs_update_check)
-        .then(update_check::PendingUpdateCheck::start);
+    let update_check = resolve_async_update_check(
+        &command,
+        cli.json,
+        suppress_banner,
+        allow_background_update,
+        pending_update_check,
+    );
 
     // Wrap the entire dispatch in an async block so every
     // `?` inside a match arm body propagates to THIS block's
@@ -4450,5 +4488,116 @@ mod log_layer_tests {
                 super::log_subscriber(tracing_subscriber::EnvFilter::new(filter), None);
             assert_eq!(subscriber.max_level_hint(), Some(level), "{filter}");
         }
+    }
+}
+
+#[cfg(test)]
+mod update_check_dispatch_tests {
+    use clap::Parser as _;
+    use std::ffi::OsString;
+
+    fn isolated_update_env(
+        home: &std::path::Path,
+        disable_update_check: bool,
+    ) -> crate::test_env::ScopedEnv {
+        let home_os = home.as_os_str().to_owned();
+        crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home_os.clone())),
+            ("LPM_TEST_SELF_UPDATE_ACCOUNT_HOME", Some(home_os)),
+            (
+                "LPM_NO_UPDATE_CHECK",
+                disable_update_check.then(|| OsString::from("1")),
+            ),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ])
+    }
+
+    #[test]
+    fn non_sync_command_continues_async_without_starting_update_check() {
+        if !crate::test_env::alone_in_a_process(
+            "cli::dispatch::update_check_dispatch_tests::non_sync_command_continues_async_without_starting_update_check",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = isolated_update_env(home.path(), false);
+
+        let cli = crate::Cli::try_parse_from(["lpm", "env", "pair"]).unwrap();
+        match super::try_run_sync_command(cli) {
+            super::SyncDispatch::ContinueAsync(_, pending) => assert!(pending.is_none()),
+            super::SyncDispatch::Handled(_) => panic!("env pair must continue async"),
+        }
+    }
+
+    #[test]
+    fn sync_fallback_forwards_in_flight_update_check_and_async_reuses_it() {
+        if !crate::test_env::alone_in_a_process(
+            "cli::dispatch::update_check_dispatch_tests::sync_fallback_forwards_in_flight_update_check_and_async_reuses_it",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = isolated_update_env(home.path(), false);
+        let starts_before = crate::update_check::PendingUpdateCheck::start_count();
+
+        let cli = crate::Cli::try_parse_from(["lpm", "env", "pull"]).unwrap();
+        match super::try_run_sync_command(cli) {
+            super::SyncDispatch::ContinueAsync(cli, pending) => {
+                let pending = pending.expect("sync-eligible fallback must forward update check");
+                assert!(pending.has_inflight_lookup());
+                assert_eq!(
+                    crate::update_check::PendingUpdateCheck::start_count(),
+                    starts_before + 1
+                );
+
+                let command = cli.command.as_ref().unwrap();
+                let reused = super::resolve_async_update_check(
+                    command,
+                    cli.json,
+                    false,
+                    super::command_allows_background_update(command),
+                    Some(pending),
+                )
+                .expect("async stage must keep the forwarded update check");
+                assert_eq!(
+                    crate::update_check::PendingUpdateCheck::start_count(),
+                    starts_before + 1,
+                    "async stage must reuse the forwarded update check without calling start() again"
+                );
+                assert!(reused.has_inflight_lookup());
+                // Join before `_env` restores process environment variables.
+                let _ = reused.finish();
+            }
+            super::SyncDispatch::Handled(_) => panic!("env pull must fall back to async"),
+        }
+    }
+
+    #[test]
+    fn disabled_update_check_skips_spawning_lookup_thread_on_sync_fallback() {
+        if !crate::test_env::alone_in_a_process(
+            "cli::dispatch::update_check_dispatch_tests::disabled_update_check_skips_spawning_lookup_thread_on_sync_fallback",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = isolated_update_env(home.path(), true);
+
+        let cli = crate::Cli::try_parse_from(["lpm", "env", "pull"]).unwrap();
+        match super::try_run_sync_command(cli) {
+            super::SyncDispatch::ContinueAsync(_, pending) => {
+                let pending = pending.expect("fallback still returns PendingUpdateCheck wrapper");
+                assert!(!pending.has_inflight_lookup());
+                let _ = pending.finish();
+            }
+            super::SyncDispatch::Handled(_) => panic!("env pull must fall back to async"),
+        }
+    }
+
+    #[test]
+    fn needs_update_check_requires_visible_banner_or_background_update() {
+        assert!(!super::needs_update_check(true, false, false));
+        assert!(super::needs_update_check(true, false, true));
+        assert!(super::needs_update_check(false, false, false));
+        assert!(!super::needs_update_check(false, true, false));
     }
 }
