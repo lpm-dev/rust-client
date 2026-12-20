@@ -149,9 +149,9 @@ impl InputHashCache {
     }
 
     /// Inserts a file digest whose post-read metadata remained outside the
-    /// racily-clean window relative to `read_started` (captured before opening
-    /// the file). Unsettled files must never be passed here so unrelated saves
-    /// cannot promote racy entries into trusted hits.
+    /// racily-clean window relative to the read's start time. Unsettled files
+    /// must never be passed here so unrelated saves cannot promote racy entries
+    /// into trusted hits.
     pub(crate) fn insert_settled(
         &mut self,
         rel_path_bytes: Vec<u8>,

@@ -484,24 +484,48 @@ pub(super) fn try_fast_noop_restore(
         return Ok(None);
     }
 
-    // Re-verify every matched output's path, identity, and metadata before
-    // committing or retiming so concurrent replacement during hashing falls
-    // back cleanly to the transactional restore.
-    let mut applied_retimes: Vec<AppliedRetime> = Vec::new();
-    let mut cached_parent: Option<(PathBuf, Dir)> = None;
-    for verified in verified_outputs {
-        let Some(applied) = reverify_and_apply_output(&project.dir, &mut cached_parent, verified)
-        else {
-            if let Err(error) = rollback_retimes(&project.dir, &applied_retimes) {
-                tracing::warn!(
-                    "task cache fast-restore rollback incomplete before fallback: {error}"
-                );
+    // Re-verify every matched output's live path, identity, and metadata
+    // before committing or retiming so concurrent replacement during hashing
+    // falls back cleanly to the transactional restore.
+    let (exact_outputs, retime_outputs): (Vec<_>, Vec<_>) = verified_outputs
+        .into_iter()
+        .partition(|item| item.archived_retime.is_none());
+
+    let exact_ok = if exact_outputs.len() >= PARALLEL_VERIFY_THRESHOLD {
+        let exact_aborted = AtomicBool::new(false);
+        exact_outputs.par_iter().all(|verified| {
+            if exact_aborted.load(Ordering::Relaxed) {
+                return false;
             }
+            let ok = reverify_exact_output(&project.dir, verified);
+            if !ok {
+                exact_aborted.store(true, Ordering::Relaxed);
+            }
+            ok
+        })
+    } else {
+        exact_outputs
+            .iter()
+            .all(|verified| reverify_exact_output(&project.dir, verified))
+    };
+    if !exact_ok {
+        return Ok(None);
+    }
+
+    let mut applied_retimes: Vec<AppliedRetime> = Vec::with_capacity(retime_outputs.len());
+    for verified in retime_outputs {
+        let Some(retimed) = reverify_and_apply_retime(&project.dir, verified) else {
+            rollback_retimes(&project.dir, &applied_retimes)?;
             return Ok(None);
         };
-        if let Some(retimed) = applied {
-            applied_retimes.push(retimed);
-        }
+        applied_retimes.push(retimed);
+    }
+
+    if verify_open_directory_path(&project.dir, &project.path, "task cache project directory")
+        .is_err()
+    {
+        rollback_retimes(&project.dir, &applied_retimes)?;
+        return Ok(None);
     }
 
     match validate() {
@@ -511,7 +535,11 @@ pub(super) fn try_fast_noop_restore(
             Ok(Some(true))
         }
         Ok(false) => {
-            rollback_retimes(&project.dir, &applied_retimes)?;
+            if let Err(rollback_error) = rollback_retimes(&project.dir, &applied_retimes) {
+                tracing::warn!(
+                    "failed to roll back task output timestamps after declined validation: {rollback_error}"
+                );
+            }
             Ok(Some(false))
         }
         Err(error) => {
@@ -525,14 +553,25 @@ pub(super) fn try_fast_noop_restore(
     }
 }
 
-fn reverify_and_apply_output(
-    project: &Dir,
-    cached_parent: &mut Option<(PathBuf, Dir)>,
-    verified: VerifiedOutput,
-) -> Option<Option<AppliedRetime>> {
+fn reverify_exact_output(project: &Dir, verified: &VerifiedOutput) -> bool {
+    let mut no_parent_cache = None;
     let Ok((file, metadata)) = open_project_file_nofollow_cached(
         project,
-        cached_parent,
+        &mut no_parent_cache,
+        &verified.relative,
+        "task cache output",
+    ) else {
+        return false;
+    };
+    file_matches_verified(&file, &metadata, verified)
+}
+
+fn reverify_and_apply_retime(project: &Dir, verified: VerifiedOutput) -> Option<AppliedRetime> {
+    let archived_mtime = verified.archived_retime?;
+    let mut no_parent_cache = None;
+    let Ok((file, metadata)) = open_project_file_nofollow_cached(
+        project,
+        &mut no_parent_cache,
         &verified.relative,
         "task cache output",
     ) else {
@@ -541,18 +580,21 @@ fn reverify_and_apply_output(
     if !file_matches_verified(&file, &metadata, &verified) {
         return None;
     }
-    let Some(archived_mtime) = verified.archived_retime else {
-        return Some(None);
-    };
-    if !lpm_common::link_count(&file).is_ok_and(|links| links == 1) {
+    if !metadata_has_single_link(&file, &metadata) {
         return None;
     }
     if file.set_modified(archived_mtime).is_err() {
         return None;
     }
     #[cfg(unix)]
-    let post_retime_ctime = unix_ctime(&file.metadata().ok()?);
-    Some(Some(AppliedRetime {
+    let post_retime_ctime = match file.metadata() {
+        Ok(post_meta) => unix_ctime(&post_meta),
+        Err(_) => {
+            let _ = file.set_modified(verified.original_mtime);
+            return None;
+        }
+    };
+    Some(AppliedRetime {
         relative: verified.relative,
         identity: verified.identity,
         size: verified.size,
@@ -560,7 +602,45 @@ fn reverify_and_apply_output(
         archived_mtime,
         #[cfg(unix)]
         post_retime_ctime,
-    }))
+    })
+}
+
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Windows handle identity query can fail"
+    )
+)]
+fn file_identity_from_handle_and_meta(
+    file: &std::fs::File,
+    metadata: &std::fs::Metadata,
+) -> Option<lpm_common::FileIdentity> {
+    #[cfg(unix)]
+    {
+        let _ = file;
+        Some(lpm_common::FileIdentity::from_unix_metadata(metadata))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        lpm_common::FileIdentity::from_open_file(file).ok()
+    }
+}
+
+fn metadata_has_single_link(file: &std::fs::File, metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let _ = file;
+        metadata.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        lpm_common::link_count(file).is_ok_and(|links| links == 1)
+    }
 }
 
 fn file_matches_verified(
@@ -568,7 +648,8 @@ fn file_matches_verified(
     metadata: &std::fs::Metadata,
     verified: &VerifiedOutput,
 ) -> bool {
-    if !lpm_common::FileIdentity::from_open_file(file).is_ok_and(|id| id == verified.identity) {
+    if !file_identity_from_handle_and_meta(file, metadata).is_some_and(|id| id == verified.identity)
+    {
         return false;
     }
     if metadata.len() != verified.size || !permissions_match_manifest(metadata, verified.mode) {
@@ -588,19 +669,19 @@ fn file_matches_verified(
 }
 
 fn rollback_retimes(project: &Dir, retimes: &[AppliedRetime]) -> Result<(), LpmError> {
-    let mut cached_parent: Option<(PathBuf, Dir)> = None;
     let mut first_error: Option<LpmError> = None;
     for item in retimes.iter().rev() {
+        let mut no_parent_cache = None;
         let result = (|| -> Result<(), LpmError> {
             let (file, metadata) = open_project_file_nofollow_cached(
                 project,
-                &mut cached_parent,
+                &mut no_parent_cache,
                 &item.relative,
                 "task cache output",
             )?;
-            let unchanged = lpm_common::FileIdentity::from_open_file(&file)
-                .is_ok_and(|id| id == item.identity)
-                && lpm_common::link_count(&file).is_ok_and(|links| links == 1)
+            let unchanged = file_identity_from_handle_and_meta(&file, &metadata)
+                .is_some_and(|id| id == item.identity)
+                && metadata_has_single_link(&file, &metadata)
                 && metadata.len() == item.size
                 && metadata
                     .modified()
@@ -716,7 +797,7 @@ fn verify_existing_project_output(
     } else {
         return OutputVerification::Mismatch;
     };
-    let Ok(identity) = lpm_common::FileIdentity::from_open_file(&file) else {
+    let Some(identity) = file_identity_from_handle_and_meta(&file, &metadata) else {
         return OutputVerification::Mismatch;
     };
     #[cfg(unix)]
@@ -878,18 +959,19 @@ mod tests {
         let _ = take_fast_noop_restores();
         restore_cache_with_root(&root, &key, project.path(), &globs).unwrap();
         assert_eq!(take_fast_noop_restores(), 1);
-        assert_eq!(
-            std::fs::metadata(project.path().join("dist/file-069.js"))
-                .unwrap()
-                .modified()
-                .unwrap(),
-            whole_second
-        );
+        let last_file = project.path().join("dist/file-069.js");
+        let after_first_meta = std::fs::metadata(&last_file).unwrap();
+        assert_eq!(after_first_meta.modified().unwrap(), whole_second);
         assert!(!project.path().join(".lpm").exists());
 
-        // Second restore hits the exact-mtime path as well.
         restore_cache_with_root(&root, &key, project.path(), &globs).unwrap();
         assert_eq!(take_fast_noop_restores(), 1);
+        let after_second_meta = std::fs::metadata(&last_file).unwrap();
+        assert_eq!(after_second_meta.modified().unwrap(), whole_second);
+        assert_eq!(
+            unix_ctime(&after_second_meta),
+            unix_ctime(&after_first_meta)
+        );
     }
 
     #[test]
@@ -1031,6 +1113,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn warm_noop_restore_rollback_skips_output_modified_during_validation() {
+        let (_root_dir, root, project) = create_sample_project(2);
+        let key = "0".repeat(64);
+        let globs = vec!["dist/**".to_string()];
+        let target = project.path().join("dist/file-000.js");
+        let subsecond = UNIX_EPOCH + Duration::new(1_700_000_000, 500_000_000);
+        let later = UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+        std::fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(subsecond)
+            .unwrap();
+        store_sample(&root, &key, project.path());
+
+        let declined = restore_cache_with_root_if(
+            &root,
+            &key,
+            project.path(),
+            &globs,
+            |_| true,
+            |_| {
+                std::fs::write(&target, "export const n = 777;\n").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_modified(later)
+                    .unwrap();
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert!(matches!(declined, LocalRestore::Declined));
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().modified().unwrap(),
+            later,
+            "rollback must not clobber mtime of an output modified during validate"
+        );
+    }
+
+    #[test]
     fn warm_noop_restore_falls_back_on_manifest_record_bitflip() {
         let (_root_dir, root, project) = create_sample_project(2);
         let key = "2".repeat(64);
@@ -1039,9 +1163,14 @@ mod tests {
 
         let manifest_path = root.cache_tasks().join(&key).join(OUTPUTS_MANIFEST_NAME);
         let mut bytes = std::fs::read(&manifest_path).unwrap();
-        // Flip a bit in the payload without updating the trailing BLAKE3 checksum.
-        let flip_idx = bytes.len() - MANIFEST_CHECKSUM_BYTES - 10;
-        bytes[flip_idx] ^= 0x01;
+        // Flip a bit in the last entry's mode field (not its blake3 digest) so
+        // only the trailing manifest checksum rejects the corrupted record.
+        let mode_byte_idx = bytes.len() - MANIFEST_CHECKSUM_BYTES - 34;
+        bytes[mode_byte_idx] ^= 0x01;
+        assert!(
+            OutputManifest::decode(&bytes).is_none(),
+            "trailing BLAKE3 checksum must reject any payload bitflip"
+        );
         std::fs::write(&manifest_path, &bytes).unwrap();
 
         let _ = take_fast_noop_restores();
@@ -1127,7 +1256,6 @@ mod tests {
         let globs = vec!["dist/**".to_string()];
         store_sample(&root, &key, project.path());
 
-        // Plant a pending restore registration file for this canonical project.
         let canonical_project = std::fs::canonicalize(project.path()).unwrap();
         let reg_dir = root.cache_root().join(".task-restores");
         std::fs::create_dir_all(&reg_dir).unwrap();

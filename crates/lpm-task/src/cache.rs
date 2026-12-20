@@ -440,7 +440,7 @@ pub(crate) fn open_input_hash_cache_dir(
     };
     #[cfg(windows)]
     {
-        lpm_common::owner_only::protect_state_directory(&dir, false).map_err(|error| {
+        lpm_common::owner_only::protect_owner_only_directory(&dir).map_err(|error| {
             LpmError::Task(format!(
                 "failed to protect task input hash cache directory: {error}"
             ))

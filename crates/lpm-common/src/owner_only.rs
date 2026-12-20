@@ -227,6 +227,35 @@ pub fn keeps_others_out(file: &impl std::os::windows::io::AsRawHandle) -> std::i
     Ok(true)
 }
 
+/// Keeps `directory` strictly to its owner, the current process user, SYSTEM,
+/// and Administrators (without the application-package traversal ACE that
+/// [`protect_state_directory`] adds). On a volume that keeps no permissions,
+/// nothing is set.
+pub fn protect_owner_only_directory(directory: &cap_std::fs::Dir) -> std::io::Result<()> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsMaybeDirExt as _};
+    use cap_std::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
+    };
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .follow(FollowSymlinks::No)
+        .maybe_dir(true);
+    let handle = directory.open_with(".", &options)?;
+    if keeps_no_permissions(&handle) || keeps_others_out(&handle)? {
+        return Ok(());
+    }
+    set_security_object(
+        &handle,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        &security_descriptor(&owner_only_directory_dacl()?)?,
+    )
+}
+
 /// Keeps the state directory `directory`, a project's `.lpm` or the LPM
 /// home, to its owner, the user LPM runs as and SYSTEM, letting sandboxed
 /// lifecycle scripts through to what they are granted below, and says

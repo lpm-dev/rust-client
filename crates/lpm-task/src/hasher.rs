@@ -1179,6 +1179,21 @@ enum OpenInputOutcome {
     Vanished,
 }
 
+fn is_vanished_input_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_DELETE_PENDING (303): file is marked for deletion between
+        // capture and open.
+        if error.raw_os_error() == Some(303) {
+            return true;
+        }
+    }
+    false
+}
+
 fn hash_input_candidates(
     canonical_project: &Path,
     candidates: Vec<InputHashCandidate>,
@@ -1574,7 +1589,7 @@ impl InputDirectories {
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
         let file = match parent.open_with(name, &options) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if is_vanished_input_error(&error) => {
                 return Ok(OpenInputOutcome::Vanished);
             }
             Err(error) => {
