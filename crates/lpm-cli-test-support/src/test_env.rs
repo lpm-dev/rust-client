@@ -3,14 +3,12 @@ use std::sync::{Mutex, MutexGuard};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
 thread_local! {
     static ENV_LOCK_CONTENTION_SIGNAL: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn lock_env() -> MutexGuard<'static, ()> {
-    #[cfg(test)]
+pub fn lock_env() -> MutexGuard<'static, ()> {
     match ENV_LOCK.try_lock() {
         Ok(guard) => return guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => {
@@ -30,8 +28,7 @@ pub(crate) fn lock_env() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(test)]
-pub(crate) fn signal_next_env_lock_contention(signal: std::sync::mpsc::Sender<()>) {
+pub fn signal_next_env_lock_contention(signal: std::sync::mpsc::Sender<()>) {
     ENV_LOCK_CONTENTION_SIGNAL.with(|slot| {
         assert!(
             slot.borrow_mut().replace(signal).is_none(),
@@ -40,20 +37,20 @@ pub(crate) fn signal_next_env_lock_contention(signal: std::sync::mpsc::Sender<()
     });
 }
 
-pub(crate) struct ScopedEnv {
+pub struct ScopedEnv {
     previous: Vec<(&'static str, Option<OsString>)>,
     _guard: MutexGuard<'static, ()>,
 }
 
 impl ScopedEnv {
-    pub(crate) fn set<I>(vars: I) -> Self
+    pub fn set<I>(vars: I) -> Self
     where
         I: IntoIterator<Item = (&'static str, OsString)>,
     {
         Self::update(vars.into_iter().map(|(key, value)| (key, Some(value))))
     }
 
-    pub(crate) fn update<I>(vars: I) -> Self
+    pub fn update<I>(vars: I) -> Self
     where
         I: IntoIterator<Item = (&'static str, Option<OsString>)>,
     {
@@ -101,7 +98,7 @@ impl Drop for ScopedEnv {
 }
 
 /// A fresh, empty `LPM_HOME` for as long as the returned guard lives.
-pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
+pub fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
     let home = tempfile::tempdir().unwrap();
     let env = ScopedEnv::set([("LPM_HOME", home.path().as_os_str().to_owned())]);
     (home, env)
@@ -112,8 +109,7 @@ pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
 /// environment, which every test sharing a process reads; otherwise runs
 /// `path` alone in a child process of this test binary and asserts that it
 /// passed.
-#[cfg(test)]
-pub(crate) fn alone_in_a_process(path: &str) -> bool {
+pub fn alone_in_a_process(path: &str) -> bool {
     const ALONE: &str = "LPM_CLI_TEST_ALONE";
     if std::env::var_os(ALONE).is_some_and(|alone| alone == path) {
         return true;

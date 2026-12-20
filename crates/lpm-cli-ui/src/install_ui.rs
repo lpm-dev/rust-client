@@ -228,7 +228,7 @@ impl TerminalLine {
     }
 
     #[doc(hidden)]
-    pub(crate) fn from_fragments(arguments: fmt::Arguments<'_>) -> Self {
+    pub fn from_fragments(arguments: fmt::Arguments<'_>) -> Self {
         Self(Cow::Owned(arguments.to_string()))
     }
 
@@ -280,7 +280,7 @@ pub const fn assert_positional_terminal_format(format: &str) {
 }
 
 #[doc(hidden)]
-pub(crate) trait TerminalValue {
+pub trait TerminalValue {
     fn render_terminal_fragment(&self) -> TerminalFragment;
 }
 
@@ -336,12 +336,11 @@ impl_untrusted_terminal_value!(
 );
 
 #[doc(hidden)]
-pub(crate) fn require_terminal_fragment<T: TerminalValue + ?Sized>(
-    fragment: &T,
-) -> TerminalFragment {
+pub fn require_terminal_fragment<T: TerminalValue + ?Sized>(fragment: &T) -> TerminalFragment {
     fragment.render_terminal_fragment()
 }
 
+#[macro_export]
 macro_rules! terminal_line {
     ($format:literal $(, $fragment:expr)* $(,)?) => {{
         const _: () = $crate::install_ui::assert_positional_terminal_format($format);
@@ -352,7 +351,7 @@ macro_rules! terminal_line {
     }};
 }
 
-pub(crate) use terminal_line;
+pub use crate::terminal_line;
 
 impl fmt::Display for TerminalLine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -541,17 +540,17 @@ fn format_line(kind: LineKind, msg: &str) -> String {
 }
 
 /// A `›` phase row for a caller that draws its own rows, as a live region.
-pub(crate) fn phase_row(msg: &TerminalLine) -> String {
+pub fn phase_row(msg: &TerminalLine) -> String {
     format_line(LineKind::Phase, msg)
 }
 
 /// A `✓` done row for a caller that draws its own rows.
-pub(crate) fn done_row(msg: &TerminalLine) -> String {
+pub fn done_row(msg: &TerminalLine) -> String {
     format_line(LineKind::Done, msg)
 }
 
 /// A `!` warning row for a caller that draws its own rows.
-pub(crate) fn warn_row(msg: &TerminalLine) -> String {
+pub fn warn_row(msg: &TerminalLine) -> String {
     format_line(LineKind::Warn, msg)
 }
 
@@ -686,7 +685,7 @@ pub fn with_firewall_badge(message: TerminalLine, active: ActiveFirewalls) -> Te
 /// can't be parsed (rare; suggests a misconfigured registry, which the
 /// install will surface elsewhere with a louder error).
 pub fn short_registry_host(url: &str) -> String {
-    reqwest::Url::parse(url)
+    url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .map_or_else(
@@ -696,7 +695,7 @@ pub fn short_registry_host(url: &str) -> String {
 }
 
 pub fn safe_url_origin(raw: &str) -> String {
-    reqwest::Url::parse(raw)
+    url::Url::parse(raw)
         .ok()
         .map(|parsed| parsed.origin().ascii_serialization())
         .filter(|origin| origin != "null")
@@ -1044,7 +1043,7 @@ fn format_hyperlink(text: &str, enabled: bool) -> TerminalFragment {
     if !enabled || text.chars().any(char::is_control) {
         return fallback();
     }
-    let Ok(target) = reqwest::Url::parse(text) else {
+    let Ok(target) = url::Url::parse(text) else {
         return fallback();
     };
     if !matches!(target.scheme(), "http" | "https")

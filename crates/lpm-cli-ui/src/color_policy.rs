@@ -283,7 +283,10 @@ mod tests {
     // ─── env_force_color parser ────────────────────────────────────────
 
     fn run_with_force_color<F: FnOnce()>(value: Option<&str>, body: F) {
-        let _env = crate::test_env::ScopedEnv::update([("FORCE_COLOR", value.map(Into::into))]);
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([(
+            "FORCE_COLOR",
+            value.map(Into::into),
+        )]);
         body();
     }
 

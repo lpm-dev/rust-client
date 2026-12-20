@@ -43,7 +43,7 @@ const UNFINISHED_QUIET: Duration = Duration::from_millis(500);
 
 /// Why a prompt returned no value.
 #[derive(Debug)]
-pub(crate) enum PromptError {
+pub enum PromptError {
     /// The person cancelled with Ctrl+C or Ctrl+D.
     Cancelled,
     /// Text arrived after the line ended: a paste of several lines the
@@ -65,7 +65,7 @@ pub(crate) enum PromptError {
 /// Whether this terminal can hide what's typed: on Windows only a console
 /// can, and a pty such as Git Bash's mintty, which `IsTerminal` also calls a
 /// terminal, can't.
-pub(crate) fn can_hide_input() -> bool {
+pub fn can_hide_input() -> bool {
     platform::can_hide_input()
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn can_hide_input() -> bool {
 /// terminal that [`can_hide_input`], and that stderr or stdout is one too.
 /// The prompt goes to stderr, or to stdout when stderr is redirected, so the
 /// person always sees what they're asked.
-pub(crate) fn read_hidden(prompt: &str, limit: usize) -> Result<Zeroizing<String>, PromptError> {
+pub fn read_hidden(prompt: &str, limit: usize) -> Result<Zeroizing<String>, PromptError> {
     let output = Output::for_prompt();
     let result = {
         let mut terminal =

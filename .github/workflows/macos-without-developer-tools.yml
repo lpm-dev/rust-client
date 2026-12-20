@@ -13,7 +13,7 @@ on:
     # bump or a change to shared code reaches these jobs through the daily run;
     # one pull request starts three macOS jobs, and the plan has five slots.
     paths:
-      - 'crates/lpm-cli/src/json_contract.rs'
+      - 'crates/lpm-cli-ui/src/json_contract.rs'
       - 'crates/lpm-cli/src/release_channel.rs'
       - 'crates/lpm-cli/src/commands/self_update*'
       - 'crates/lpm-cli/src/commands/self_update/**'

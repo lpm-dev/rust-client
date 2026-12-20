@@ -469,14 +469,17 @@ mod tests {
                 "personal_overrides.rs",
                 include_str!("personal_overrides.rs"),
             ),
-            ("hidden_prompt.rs", include_str!("../../hidden_prompt.rs")),
+            (
+                "hidden_prompt.rs",
+                include_str!("../../../../lpm-cli-ui/src/hidden_prompt.rs"),
+            ),
             (
                 "hidden_prompt/unix.rs",
-                include_str!("../../hidden_prompt/unix.rs"),
+                include_str!("../../../../lpm-cli-ui/src/hidden_prompt/unix.rs"),
             ),
             (
                 "hidden_prompt/windows.rs",
-                include_str!("../../hidden_prompt/windows.rs"),
+                include_str!("../../../../lpm-cli-ui/src/hidden_prompt/windows.rs"),
             ),
         ] {
             let source = production(source);

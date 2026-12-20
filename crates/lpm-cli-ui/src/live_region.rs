@@ -20,14 +20,14 @@ fn region() -> MutexGuard<'static, Option<Vec<String>>> {
 
 /// The open region. Dropping it leaves its last rows on screen and starts
 /// later output on the line below them.
-pub(crate) struct LiveRegion {
+pub struct LiveRegion {
     _open: (),
 }
 
 impl LiveRegion {
     /// Opens the region, or returns `None` where stderr can't be redrawn in
     /// place: it isn't a terminal, the terminal is dumb, or a region is open.
-    pub(crate) fn open() -> Option<Self> {
+    pub fn open() -> Option<Self> {
         if !std::io::stderr().is_terminal()
             || std::env::var_os("TERM").is_some_and(|term| term == "dumb")
         {
@@ -48,7 +48,7 @@ impl LiveRegion {
 
     /// Replaces the region's rows. Rows must not contain line breaks; a row
     /// wider than the terminal wraps.
-    pub(crate) fn draw(&self, mut rows: Vec<String>) {
+    pub fn draw(&self, mut rows: Vec<String>) {
         if lpm_common::secret_mask::has_active_patterns() {
             for row in &mut rows {
                 if let std::borrow::Cow::Owned(masked) =
@@ -81,12 +81,12 @@ impl Drop for LiveRegion {
 }
 
 /// Whether a region is open, so nothing else may draw at the cursor.
-pub(crate) fn is_open() -> bool {
+pub fn is_open() -> bool {
     region().is_some()
 }
 
 /// Prints one line of output, above the open region's rows if there is one.
-pub(crate) fn print_line(line: &str) {
+pub fn print_line(line: &str) {
     let masked = lpm_common::secret_mask::mask_active_str(line);
     let region = region();
     match region.as_deref() {
@@ -99,7 +99,7 @@ pub(crate) fn print_line(line: &str) {
 /// prints it as [`print_line`] does, ignoring write errors as tracing's own
 /// stderr writer does.
 #[derive(Default)]
-pub(crate) struct TracingEvent {
+pub struct TracingEvent {
     bytes: Vec<u8>,
 }
 
@@ -141,7 +141,7 @@ fn print_above(drawn: &[String], line: &str) {
 }
 
 /// The terminal's columns and rows, or 80×24 when it doesn't say.
-pub(crate) fn terminal_size() -> (u16, u16) {
+pub fn terminal_size() -> (u16, u16) {
     match crossterm::terminal::size() {
         Ok((width, height)) if width > 0 && height > 0 => (width, height),
         _ => (80, 24),
@@ -179,7 +179,7 @@ fn redraw(out: &mut String, drawn: &[String], line: Option<&str>, rows: &[String
 }
 
 /// The terminal rows `row` takes at `width` columns.
-pub(crate) fn screen_rows(row: &str, width: u16) -> usize {
+pub fn screen_rows(row: &str, width: u16) -> usize {
     console::measure_text_width(row)
         .div_ceil(usize::from(width))
         .max(1)

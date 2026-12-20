@@ -14,7 +14,6 @@ pub mod build_state;
 mod build_version;
 pub mod capability;
 mod cli;
-mod color_policy;
 mod commands;
 mod dependency_skills;
 mod directory_transaction;
@@ -27,16 +26,11 @@ mod exotic_subdeps_config;
 mod firewall_bypass;
 mod global_blocked_set;
 mod graph_render;
-mod hidden_prompt;
 mod import_rewriter;
 mod install_recovery;
 pub mod install_state;
-pub mod install_ui;
 pub mod intelligence;
-mod json_contract;
-mod json_stream;
 mod linker_config;
-mod live_region;
 mod lpm_config;
 mod lpm_insights_config;
 mod lpm_skills_config;
@@ -48,7 +42,6 @@ mod npm_public_source;
 mod oidc;
 mod open_file_limit;
 mod outbound_http;
-mod output;
 pub mod overrides_state;
 mod package_manager_policy;
 mod package_manager_switch;
@@ -61,7 +54,6 @@ mod prefer_offline_config;
 mod private_cache_dir;
 mod privilege;
 mod project_fs;
-mod prompt;
 mod provenance;
 mod provenance_bundle;
 mod provenance_fetch;
@@ -88,11 +80,6 @@ mod socket_dev;
 mod source_analysis_config;
 mod step_up;
 mod swift_manifest;
-mod terminal_output;
-#[cfg(test)]
-mod test_env;
-#[cfg(test)]
-mod test_tracing;
 mod tool_pin_validation;
 pub mod triage_advisor_session;
 mod trust_policy_config;
@@ -115,6 +102,22 @@ mod xcode_project;
 
 #[cfg(all(target_os = "macos", not(feature = "dhat-heap")))]
 mod macos_allocator;
+
+#[cfg(test)]
+pub(crate) use lpm_cli_test_support::test_env;
+pub use lpm_cli_ui::install_ui;
+pub(crate) use lpm_cli_ui::{
+    color_policy, hidden_prompt, json_contract, json_stream, live_region, output, prompt,
+    terminal_output,
+};
+#[cfg(test)]
+pub(crate) mod test_tracing {
+    pub(crate) use lpm_cli_test_support::test_tracing::with_default;
+
+    pub(crate) fn captured_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+        lpm_cli_test_support::test_tracing::captured_logs_for_target(env!("CARGO_CRATE_NAME"), f)
+    }
+}
 
 #[cfg(test)]
 pub(crate) use cli::Commands;

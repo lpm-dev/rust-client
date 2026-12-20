@@ -6,7 +6,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 /// JSON object key that borrows directly from the input slice whenever the key
 /// contains no escapes, avoiding the unconditional allocation of serde's
 /// blanket `Deserialize for Cow<'de, str>`.
-pub(crate) struct BorrowedJsonKey<'de>(pub(crate) Cow<'de, str>);
+pub struct BorrowedJsonKey<'de>(pub Cow<'de, str>);
 
 impl Deref for BorrowedJsonKey<'_> {
     type Target = str;
@@ -63,7 +63,7 @@ impl<'de> Deserialize<'de> for BorrowedJsonKey<'de> {
 /// as `serde_json::Value` (including UTF-16 surrogate pairing, numeric bounds,
 /// and recursion depth), unlike `serde::de::IgnoredAny` which skips string
 /// escape pairing checks in `serde_json`.
-pub(crate) struct StrictIgnoredJson;
+pub struct StrictIgnoredJson;
 
 impl<'de> Deserialize<'de> for StrictIgnoredJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

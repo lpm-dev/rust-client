@@ -4,7 +4,7 @@
 /// registering thread's own dispatcher, so a callsite first reached by a
 /// concurrent test without a subscriber stays disabled for this one. A second
 /// live dispatcher makes registration consult every subscriber.
-pub(crate) fn with_default<S, T>(subscriber: S, f: impl FnOnce() -> T) -> T
+pub fn with_default<S, T>(subscriber: S, f: impl FnOnce() -> T) -> T
 where
     S: tracing::Subscriber + Send + Sync + 'static,
 {
@@ -12,9 +12,9 @@ where
     tracing::subscriber::with_default(subscriber, f)
 }
 
-/// What `f` returns, and every event this crate logs while it runs, at any
+/// What `f` returns, and every event `target` logs while it runs, at any
 /// level, as plain text.
-pub(crate) fn captured_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+pub fn captured_logs_for_target<T>(target: &str, f: impl FnOnce() -> T) -> (T, String) {
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -24,8 +24,7 @@ pub(crate) fn captured_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
         .without_time()
         .with_writer(buffer.clone())
         .with_filter(
-            tracing_subscriber::filter::Targets::new()
-                .with_target(env!("CARGO_CRATE_NAME"), tracing::Level::TRACE),
+            tracing_subscriber::filter::Targets::new().with_target(target, tracing::Level::TRACE),
         );
     let value = with_default(tracing_subscriber::registry().with(layer), f);
     let logs = String::from_utf8(buffer.0.lock().expect("log buffer poisoned").clone())
