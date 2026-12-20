@@ -953,16 +953,12 @@ fn load_behavioral_analyses_with_index_subset(
             SourceOrigin::LocalDirectory => PackageDirectory::LocalSource,
         };
 
-        let stat_stamp_before = if project_cache_ref.is_some() {
-            lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
-                &group.representative_dir,
-                contents,
-            )
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
+        let stat_stamp_before = lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
+            &group.representative_dir,
+            contents,
+        )
+        .ok()
+        .flatten();
 
         let mut fingerprint_hits = Vec::new();
         if let Some(cache) = project_cache_ref {
@@ -1852,6 +1848,102 @@ mod tests {
         assert!(
             !fourth.analyses[0].as_ref().unwrap().source.eval,
             "file edit must bypass stale stat_stamp entry and re-analyze from disk"
+        );
+    }
+
+    #[test]
+    fn mixed_store_group_reuses_cached_fingerprint_hit_for_uncached_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let lpm_home = root.path().join("lpm-home");
+        let _env = crate::test_env::ScopedEnv::set([("LPM_HOME", lpm_home.into_os_string())]);
+        let lpm_root = lpm_common::LpmRoot::from_dir(root.path().join("lpm"));
+        let project_root = root.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+
+        let store_pkg = lpm_root.store_v1().join("mixed-lib@1.0.0");
+        std::fs::create_dir_all(&store_pkg).unwrap();
+        let integrity = "sha512-mixed-lib-test";
+        std::fs::write(store_pkg.join(".integrity"), integrity).unwrap();
+        std::fs::write(
+            store_pkg.join("package.json"),
+            r#"{"name":"mixed-lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(store_pkg.join("index.js"), "module.exports = 'safe';\n").unwrap();
+
+        let pkg_a = DiscoveredPackage {
+            name: "mixed-lib".to_string(),
+            version: "1.0.0".to_string(),
+            path: "node_modules/a/node_modules/mixed-lib".to_string(),
+            scan_mode: ScanMode::RegistryAndStore,
+            ..discovered_package(Some(integrity), None)
+        };
+        let pkg_b = DiscoveredPackage {
+            name: "mixed-lib".to_string(),
+            version: "1.0.0".to_string(),
+            path: "node_modules/b/node_modules/mixed-lib".to_string(),
+            scan_mode: ScanMode::RegistryAndStore,
+            ..discovered_package(Some(integrity), None)
+        };
+
+        let open_store =
+            cap_std::fs::Dir::open_ambient_dir(&store_pkg, cap_std::ambient_authority()).unwrap();
+        let real_fp = lpm_security::behavioral::package_input_fingerprint_from_open_dir(
+            &open_store,
+            PackageDirectory::Published,
+        )
+        .unwrap();
+        let mut sentinel = lpm_security::behavioral::analyze_package_from_open_dir(
+            &open_store,
+            PackageDirectory::Published,
+        );
+        sentinel.source.eval = true;
+        let mut cache = ProjectAuditCache::new(&project_root, "lpm").unwrap();
+        cache.insert(
+            pkg_a.analysis_key(),
+            &pkg_a,
+            real_fp.clone(),
+            None,
+            Arc::new(sentinel),
+        );
+        cache.write(&project_root).unwrap();
+
+        let discovery = DiscoveryResult {
+            manager: super::super::discovery::ManagerKind::Lpm,
+            lockfile_path: None,
+            project_root: project_root.clone(),
+            is_degraded: false,
+            is_yarn_pnp: false,
+            packages: vec![pkg_a.clone(), pkg_b.clone()],
+            lpm_lockfile: None,
+            workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
+        };
+        let baseline_index = build_project_v2_baseline_index(
+            &project_root,
+            &lpm_root,
+            lpm_store::StoreVersion::V1,
+            None,
+            None,
+        );
+
+        let loaded =
+            load_behavioral_analyses_with_index(&discovery, Some(&lpm_root), Some(&baseline_index));
+        let first = loaded.analyses[0].as_ref().unwrap();
+        let second = loaded.analyses[1].as_ref().unwrap();
+        assert!(
+            first.source.eval && second.source.eval,
+            "uncached sibling must reuse cached hit without re-analyzing from disk"
+        );
+        assert!(Arc::ptr_eq(first, second));
+
+        let persisted = ProjectAuditCache::read(&project_root, "lpm").unwrap();
+        assert!(
+            persisted
+                .get(&pkg_b.analysis_key(), &pkg_b, &real_fp)
+                .is_some(),
+            "uncached sibling must be persisted under the shared fingerprint"
         );
     }
 }

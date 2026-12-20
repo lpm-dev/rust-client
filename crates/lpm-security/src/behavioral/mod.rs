@@ -1060,19 +1060,18 @@ fn analyze_package_from_open_dir_reading(
     let mut discovery_limit_reached = false;
     let mut shebang_probe_failed = false;
     let (rules, manifest_read_failed) = WalkRules::new_checked(package_dir, contents);
-    let discovery_complete = !manifest_read_failed
-        && collect_cap_fingerprint_files(
-            package_dir,
-            Path::new(""),
-            &rules,
-            &mut sources,
-            &mut native_artifacts,
-            &mut manifests,
-            &mut discovery_limit_reached,
-            Some(&mut shebang_probe_failed),
-        )
-        .is_ok()
-        && !shebang_probe_failed;
+    let walk_ok = collect_cap_fingerprint_files(
+        package_dir,
+        Path::new(""),
+        &rules,
+        &mut sources,
+        &mut native_artifacts,
+        &mut manifests,
+        &mut discovery_limit_reached,
+        Some(&mut shebang_probe_failed),
+    )
+    .is_ok();
+    let discovery_complete = !manifest_read_failed && walk_ok && !shebang_probe_failed;
     native_artifacts.sort_unstable();
     let left_out = UnreadFiles {
         runtime: sources.left_out_runtime(),
@@ -1632,7 +1631,8 @@ fn collect_cap_fingerprint_files(
                 shebang_probe_failed.as_deref_mut(),
             )?;
         } else if file_type.is_file() {
-            let is_shebang_script = if PackageAnalyzer::should_scan(&relative, 0) {
+            let should_scan = PackageAnalyzer::should_scan(&relative, 0);
+            let is_shebang_script = if should_scan {
                 false
             } else if may_be_shebang_script(&relative) {
                 match opens_as_shebang_script(directory, &name) {
@@ -1649,7 +1649,7 @@ fn collect_cap_fingerprint_files(
             } else {
                 false
             };
-            if PackageAnalyzer::should_scan(&relative, 0) || is_shebang_script {
+            if should_scan || is_shebang_script {
                 let candidate = SourceFile {
                     role: FileRole::of(&relative),
                     path: relative,
@@ -8046,6 +8046,7 @@ const usage = "eval(x)" /* eval(y) */"#,
         .unwrap();
         assert_ne!(after_replace, after_dir_swap);
 
+        std::thread::sleep(std::time::Duration::from_millis(25));
         fs::write(dir.path().join("lib/NOTES.md"), "plain notes\n").unwrap();
         let after_child_dir_touch = package_input_stat_stamp_from_open_dir_at(
             &open_dir,
@@ -8085,6 +8086,11 @@ const usage = "eval(x)" /* eval(y) */"#,
         fs::write(dir.path().join("sub/other.js"), "eval('b');\n").unwrap();
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
 
+        if fs::File::open(&blocked).is_ok() {
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+
         let open_dir =
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
         let (analysis, fingerprint) =
@@ -8096,6 +8102,49 @@ const usage = "eval(x)" /* eval(y) */"#,
         assert_eq!(analysis.meta.files_scanned, 2);
         assert!(analysis.meta.input_incomplete);
         assert!(fingerprint.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_source_with_symlinked_manifest_still_scans_sources_but_withholds_fingerprint_and_stamp()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let external_manifest = dir.path().join("external-package.json");
+        fs::write(
+            &external_manifest,
+            r#"{"name":"symlink-manifest","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let pkg_dir = dir.path().join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        std::os::unix::fs::symlink(&external_manifest, pkg_dir.join("package.json")).unwrap();
+        fs::write(pkg_dir.join("index.js"), "eval('from-local');\n").unwrap();
+
+        let open_dir =
+            cap_std::fs::Dir::open_ambient_dir(&pkg_dir, cap_std::ambient_authority()).unwrap();
+        let (analysis, fingerprint) = analyze_package_from_open_dir_with_fingerprint(
+            &open_dir,
+            PackageDirectory::LocalSource,
+        );
+        assert!(analysis.source.eval);
+        assert_eq!(analysis.meta.files_scanned, 1);
+        assert!(analysis.meta.input_incomplete);
+        assert!(fingerprint.is_none());
+
+        assert!(
+            package_input_fingerprint_from_open_dir(&open_dir, PackageDirectory::LocalSource)
+                .is_err()
+        );
+        let settled_now = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        assert_eq!(
+            package_input_stat_stamp_from_open_dir_at(
+                &open_dir,
+                PackageDirectory::LocalSource,
+                settled_now,
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]
