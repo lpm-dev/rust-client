@@ -60,10 +60,10 @@ struct ReleasePublishWorkspace {
 }
 
 impl ReleasePublishWorkspace {
-    fn from_snapshot(
+    fn from_snapshot_and_generation(
         snapshot: lpm_workspace::Workspace,
-        initial_root: &SelectedReleaseWorkspaceRoot,
-    ) -> Result<Self, LpmError> {
+        generation: lpm_workspace::PublishWorkspaceGeneration,
+    ) -> Self {
         let mut member_paths_by_name = HashMap::with_capacity(snapshot.members.len());
         let mut member_paths = Vec::with_capacity(snapshot.members.len());
         for member in &snapshot.members {
@@ -72,18 +72,11 @@ impl ReleasePublishWorkspace {
                 member_paths_by_name.insert(name.clone(), member.path.clone());
             }
         }
-        let generation = lpm_workspace::capture_publish_workspace_generation_from_open_root(
-            &initial_root.path,
-            &initial_root.directory,
-            &member_paths_by_name,
-            &member_paths,
-        )
-        .map_err(|error| LpmError::Workspace(error.to_string()))?;
-        Ok(Self {
+        Self {
             member_paths_by_name,
             member_paths,
             generation,
-        })
+        }
     }
 }
 
@@ -161,7 +154,7 @@ impl SelectedReleaseWorkspaceRoot {
         })
     }
 
-    fn discover(&self, start_dir: &Path) -> Result<lpm_workspace::Workspace, LpmError> {
+    fn record_discovery_marker(&self) -> Result<(), LpmError> {
         #[cfg(any(debug_assertions, feature = "acceptance-test-hooks"))]
         if let Some(marker_path) = std::env::var_os(RELEASE_WORKSPACE_DISCOVERY_MARKER_ENV) {
             use std::io::Write as _;
@@ -173,7 +166,34 @@ impl SelectedReleaseWorkspaceRoot {
                 .map_err(LpmError::Io)?;
             marker.write_all(b"discover\n").map_err(LpmError::Io)?;
         }
+        Ok(())
+    }
+
+    fn discover(&self, start_dir: &Path) -> Result<lpm_workspace::Workspace, LpmError> {
+        self.record_discovery_marker()?;
         lpm_workspace::discover_release_workspace_from_open_root(
+            &self.path,
+            &self.directory,
+            start_dir,
+        )
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+        .ok_or_else(|| {
+            LpmError::Workspace("no workspace found. `lpm release` requires a monorepo.".into())
+        })
+    }
+
+    fn discover_with_generation(
+        &self,
+        start_dir: &Path,
+    ) -> Result<
+        (
+            lpm_workspace::Workspace,
+            lpm_workspace::PublishWorkspaceGeneration,
+        ),
+        LpmError,
+    > {
+        self.record_discovery_marker()?;
+        lpm_workspace::discover_release_workspace_with_generation_from_open_root(
             &self.path,
             &self.directory,
             start_dir,
@@ -573,6 +593,14 @@ async fn plan_release_publish_under_workspace_lock(
     Ok(members)
 }
 
+fn should_validate_workspace_generation(
+    dry_run: bool,
+    is_published: bool,
+    needs_generation_check: bool,
+) -> bool {
+    !dry_run && (needs_generation_check || !is_published)
+}
+
 async fn publish_intent_members(
     client: &RegistryClient,
     initial_root: SelectedReleaseWorkspaceRoot,
@@ -613,11 +641,16 @@ async fn publish_intent_members(
     }
     let mut workspace = refresh_release_publish_workspace(&initial_root, &members)?;
     let mut declined = Vec::new();
+    let mut needs_generation_check = false;
 
     for (index, (member, is_published)) in members.iter().zip(&already_published).enumerate() {
         let name = member.intent.package_name().to_string();
         let version = member.intent.package_version().to_string();
-        let validate_workspace_generation = !options.dry_run && index > 0;
+        let validate_workspace_generation = should_validate_workspace_generation(
+            options.dry_run,
+            *is_published,
+            needs_generation_check,
+        );
         if *is_published {
             if let Err(error) = validate_release_publish_member(
                 &initial_root,
@@ -642,6 +675,7 @@ async fn publish_intent_members(
                 )?;
                 return Err(LpmError::ExitCode(1));
             }
+            needs_generation_check = false;
             results.push(serde_json::json!({
                 "name": name,
                 "version": version,
@@ -665,7 +699,10 @@ async fn publish_intent_members(
         )
         .await
         {
-            Ok(prepared) => prepared,
+            Ok(prepared) => {
+                needs_generation_check = false;
+                prepared
+            }
             Err(error) => {
                 append_failed_and_unattempted_results(
                     &mut results,
@@ -719,6 +756,7 @@ async fn publish_intent_members(
             continue;
         }
 
+        needs_generation_check = true;
         let publish_result: Result<publish::PublishExecutionReport, LpmError> =
             publish::execute_prepared_for_release(client, prepared, &publish_clients).await;
         match publish_result {
@@ -993,7 +1031,7 @@ fn refresh_release_publish_workspace(
     members: &[ReleasePublishMember],
 ) -> Result<ReleasePublishWorkspace, LpmError> {
     initial_root.validate_named_path()?;
-    let workspace = initial_root.discover(&initial_root.path)?;
+    let (workspace, generation) = initial_root.discover_with_generation(&initial_root.path)?;
     release_plan::validate_workspace_internal_ranges(&workspace)?;
     let current_member_paths: HashSet<&Path> = workspace
         .members
@@ -1008,7 +1046,9 @@ fn refresh_release_publish_workspace(
             )));
         }
     }
-    ReleasePublishWorkspace::from_snapshot(workspace, initial_root)
+    Ok(ReleasePublishWorkspace::from_snapshot_and_generation(
+        workspace, generation,
+    ))
 }
 
 fn current_release_publish_projection(
@@ -1591,6 +1631,15 @@ mod tests {
             .to_string();
 
         assert!(error.contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn release_publish_validates_generation_before_uploads_and_after_publish_but_skips_consecutive_already_published()
+     {
+        assert!(should_validate_workspace_generation(false, false, false));
+        assert!(!should_validate_workspace_generation(false, true, false));
+        assert!(should_validate_workspace_generation(false, true, true));
+        assert!(!should_validate_workspace_generation(true, false, true));
     }
 }
 
