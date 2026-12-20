@@ -4538,18 +4538,18 @@ mod update_check_dispatch_tests {
         }
         let home = tempfile::tempdir().unwrap();
         let _env = isolated_update_env(home.path(), false);
+        let starts_before = crate::update_check::PendingUpdateCheck::start_count();
 
         let cli = crate::Cli::try_parse_from(["lpm", "env", "pull"]).unwrap();
         match super::try_run_sync_command(cli) {
             super::SyncDispatch::ContinueAsync(cli, pending) => {
                 let pending = pending.expect("sync-eligible fallback must forward update check");
                 assert!(pending.has_inflight_lookup());
+                assert_eq!(
+                    crate::update_check::PendingUpdateCheck::start_count(),
+                    starts_before + 1
+                );
 
-                // Setting `LPM_NO_UPDATE_CHECK=1` before calling `resolve_async_update_check`
-                // proves the async stage reused `pending` rather than calling `start()` again
-                // (which would return a wrapper with `has_inflight_lookup() == false`).
-                drop(_env);
-                let _env_disabled = isolated_update_env(home.path(), true);
                 let command = cli.command.as_ref().unwrap();
                 let reused = super::resolve_async_update_check(
                     command,
@@ -4559,8 +4559,13 @@ mod update_check_dispatch_tests {
                     Some(pending),
                 )
                 .expect("async stage must keep the forwarded update check");
+                assert_eq!(
+                    crate::update_check::PendingUpdateCheck::start_count(),
+                    starts_before + 1,
+                    "async stage must reuse the forwarded update check without calling start() again"
+                );
                 assert!(reused.has_inflight_lookup());
-                // Join before `_env_disabled` restores process environment variables.
+                // Join before `_env` restores process environment variables.
                 let _ = reused.finish();
             }
             super::SyncDispatch::Handled(_) => panic!("env pull must fall back to async"),
@@ -4589,7 +4594,7 @@ mod update_check_dispatch_tests {
     }
 
     #[test]
-    fn json_mode_skips_update_check_when_background_update_is_disallowed() {
+    fn needs_update_check_requires_visible_banner_or_background_update() {
         assert!(!super::needs_update_check(true, false, false));
         assert!(super::needs_update_check(true, false, true));
         assert!(super::needs_update_check(false, false, false));

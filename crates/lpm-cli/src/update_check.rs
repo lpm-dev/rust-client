@@ -90,8 +90,13 @@ pub(crate) struct PendingUpdateCheck {
     cache_path: Option<JoinHandle<Option<PathBuf>>>,
 }
 
+#[cfg(test)]
+static PENDING_START_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl PendingUpdateCheck {
     pub(crate) fn start() -> Self {
+        #[cfg(test)]
+        PENDING_START_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let cache_path = (!update_checks_disabled())
             .then(|| {
                 std::thread::Builder::new()
@@ -118,6 +123,11 @@ impl PendingUpdateCheck {
     #[cfg(test)]
     pub(crate) fn has_inflight_lookup(&self) -> bool {
         self.cache_path.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_count() -> usize {
+        PENDING_START_COUNT.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
