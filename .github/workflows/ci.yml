@@ -556,7 +556,7 @@ jobs:
         run: |
           bash scripts/ci/install-apt-packages.sh --no-install-recommends gnome-keyring dbus-daemon
           cargo test --locked -p lpm-keyring --test keyring3_compatibility --no-run
-          bash scripts/ci/with-unlocked-gnome-keyring.sh cargo test --locked -p lpm-keyring --test keyring3_compatibility -- --ignored
+          bash scripts/ci/with-unlocked-gnome-keyring.sh cargo test --locked -p lpm-keyring --test keyring3_compatibility -- --ignored --test-threads=1
 
       - name: Install nextest
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19

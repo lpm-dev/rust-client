@@ -255,6 +255,25 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_walks_pathext_extensions() {
+        struct EnvGuard {
+            prior_path: Option<std::ffi::OsString>,
+            prior_pathext: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prior_path {
+                        Some(p) => std::env::set_var("PATH", p),
+                        None => std::env::remove_var("PATH"),
+                    }
+                    match &self.prior_pathext {
+                        Some(p) => std::env::set_var("PATHEXT", p),
+                        None => std::env::remove_var("PATHEXT"),
+                    }
+                }
+            }
+        }
+
         // Drop a `synthetic.exe` in a temp dir, prepend to PATH, ask
         // detection to find the bare name. Exercises the Windows
         // PATHEXT walker — without it, `binary_on_path("synthetic")`
@@ -263,10 +282,12 @@ mod tests {
         let bin_path = dir.path().join("synthetic.exe");
         std::fs::write(&bin_path, b"MZ").unwrap();
 
-        let prior_path = std::env::var_os("PATH");
-        let prior_pathext = std::env::var_os("PATHEXT");
+        let guard = EnvGuard {
+            prior_path: std::env::var_os("PATH"),
+            prior_pathext: std::env::var_os("PATHEXT"),
+        };
         let mut paths = vec![dir.path().to_path_buf()];
-        if let Some(p) = prior_path.as_ref() {
+        if let Some(p) = guard.prior_path.as_ref() {
             paths.extend(std::env::split_paths(p));
         }
         let joined = std::env::join_paths(paths).unwrap();
@@ -277,18 +298,16 @@ mod tests {
 
         assert!(binary_on_path("synthetic"));
         let resolved = resolve_binary_inner("synthetic").unwrap();
-        assert_eq!(resolved, bin_path);
-
-        unsafe {
-            match prior_path {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-            match prior_pathext {
-                Some(p) => std::env::set_var("PATHEXT", p),
-                None => std::env::remove_var("PATHEXT"),
-            }
-        }
+        assert!(
+            resolved
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+            "expected .exe extension on {resolved:?}"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&bin_path).unwrap(),
+        );
     }
 
     #[test]

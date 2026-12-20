@@ -50,10 +50,24 @@ pub fn rooted_project_glob(project_dir: &Path, pattern: &str) -> String {
             }
         }
     }
-    if !rooted.is_empty() && !rooted.ends_with(MAIN_SEPARATOR) {
+    // Strip `.` path components so dot-relative globs like `./src/**` stay
+    // valid under Windows verbatim `\\?\` paths, which disable `.` normalization.
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    let trailing_sep = pattern.chars().next_back().is_some_and(is_sep);
+    let mut pushed_segment = false;
+    for segment in pattern.split(is_sep) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if !rooted.is_empty() && !rooted.ends_with(MAIN_SEPARATOR) {
+            rooted.push(MAIN_SEPARATOR);
+        }
+        rooted.push_str(segment);
+        pushed_segment = true;
+    }
+    if trailing_sep && pushed_segment && !rooted.ends_with(MAIN_SEPARATOR) {
         rooted.push(MAIN_SEPARATOR);
     }
-    rooted.push_str(pattern);
     rooted
 }
 
@@ -176,5 +190,54 @@ mod tests {
         let pattern = glob::Pattern::new(&rooted).unwrap();
         assert!(pattern.matches_path(&Path::new("project[abc]").join("dist/value.js")));
         assert!(!pattern.matches_path(&Path::new("projecta").join("dist/value.js")));
+    }
+
+    #[test]
+    fn a_canonical_project_path_accepts_dot_relative_globs() {
+        use super::project_glob_root;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/index.js"), "1").unwrap();
+        let root = project_glob_root(&project);
+
+        let matched: Vec<_> = glob::glob(&rooted_project_glob(&root, "./src/**/*"))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+
+        let expected = Path::new("src").join("index.js");
+        assert!(
+            matched
+                .iter()
+                .any(|entry| entry.strip_prefix(&root).ok() == Some(expected.as_path())),
+            "{matched:?}"
+        );
+    }
+
+    #[test]
+    fn rooted_glob_strips_curdir_segments_without_touching_dotfiles() {
+        use std::path::MAIN_SEPARATOR;
+
+        let sep = MAIN_SEPARATOR;
+        assert_eq!(
+            rooted_project_glob(Path::new("project"), "./src/**"),
+            format!("project{sep}src{sep}**")
+        );
+        assert_eq!(
+            rooted_project_glob(Path::new("project"), "././src/./*.js"),
+            format!("project{sep}src{sep}*.js")
+        );
+        assert_eq!(
+            rooted_project_glob(Path::new("project"), ".env"),
+            format!("project{sep}.env")
+        );
+        assert_eq!(
+            rooted_project_glob(Path::new("project"), "./dist/"),
+            format!("project{sep}dist{sep}")
+        );
+        assert_eq!(rooted_project_glob(Path::new("project"), "."), "project");
+        assert_eq!(rooted_project_glob(Path::new("project"), "./"), "project");
     }
 }
