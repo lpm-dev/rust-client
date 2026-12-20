@@ -4,7 +4,7 @@
 //! fail-closed JSON response field redaction.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
@@ -538,6 +538,24 @@ fn byte_rarity_score(b: u8) -> i32 {
     }
 }
 
+const REDACTED_JSON_LITERAL: &[u8] = b"\"[redacted]\"";
+// Matches serde_json's recursion limit (127 nested containers accepted; 128 rejected).
+const MAX_JSON_DEPTH: usize = 127;
+const SMALL_OBJECT_KEY_LIMIT: usize = 16;
+const MAX_POOLED_KEY_SET_CAPACITY: usize = 256;
+
+const STRING_SPECIAL_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        table[i] = true;
+        i += 1;
+    }
+    table[b'"' as usize] = true;
+    table[b'\\' as usize] = true;
+    table
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonRedactError {
     /// Body was not a single valid JSON value (e.g., NDJSON, BOM, JSONP, or malformed).
@@ -550,15 +568,34 @@ pub enum JsonRedactError {
 #[derive(Debug, Clone)]
 pub struct CompiledJsonRedactor {
     normalized_targets: Vec<Vec<u8>>,
+    min_target_len: usize,
+    first_byte_mask: [bool; 256],
+    has_empty_target: bool,
 }
 
 impl CompiledJsonRedactor {
     pub fn new(fields: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-        let normalized_targets = fields
+        let normalized_targets: Vec<Vec<u8>> = fields
             .into_iter()
             .map(|f| normalize_field_key_bytes(f.as_ref()))
             .collect();
-        Self { normalized_targets }
+        let mut min_target_len = usize::MAX;
+        let mut first_byte_mask = [false; 256];
+        let mut has_empty_target = false;
+        for target in &normalized_targets {
+            min_target_len = min_target_len.min(target.len());
+            if let Some(&first) = target.first() {
+                first_byte_mask[first as usize] = true;
+            } else {
+                has_empty_target = true;
+            }
+        }
+        Self {
+            normalized_targets,
+            min_target_len,
+            first_byte_mask,
+            has_empty_target,
+        }
     }
 
     #[inline]
@@ -566,19 +603,508 @@ impl CompiledJsonRedactor {
         self.normalized_targets.is_empty()
     }
 
+    #[inline]
+    fn matches_key(&self, key: &str) -> bool {
+        if key.len() < self.min_target_len {
+            return false;
+        }
+        let first = key
+            .bytes()
+            .find(|&b| b != b'_' && b != b'-')
+            .map(|b| b.to_ascii_lowercase());
+        match first {
+            Some(b) if !self.first_byte_mask[b as usize] => return false,
+            None => return self.has_empty_target,
+            Some(_) => {}
+        }
+        self.normalized_targets
+            .iter()
+            .any(|t| key_matches_normalized(key, t))
+    }
+
     pub fn redact(&self, body: &[u8]) -> Result<Option<Vec<u8>>, JsonRedactError> {
         if self.normalized_targets.is_empty() || body.is_empty() {
             return Ok(None);
         }
+        let src = std::str::from_utf8(body).map_err(|_| JsonRedactError::InvalidJson)?;
+        let mut scanner = JsonRedactionScanner::new(src, self);
+        match scanner.scan_document() {
+            Ok(()) => {
+                if scanner.redactions.is_empty() {
+                    return Ok(None);
+                }
+                let removed: usize = scanner
+                    .redactions
+                    .iter()
+                    .map(|(start, end)| end - start)
+                    .sum();
+                let exact_len = body
+                    .len()
+                    .saturating_sub(removed)
+                    .saturating_add(scanner.redactions.len() * REDACTED_JSON_LITERAL.len());
+                let mut out = Vec::with_capacity(exact_len);
+                let mut cursor = 0usize;
+                for (start, end) in scanner.redactions {
+                    out.extend_from_slice(&body[cursor..start]);
+                    out.extend_from_slice(REDACTED_JSON_LITERAL);
+                    cursor = end;
+                }
+                out.extend_from_slice(&body[cursor..]);
+                Ok(Some(out))
+            }
+            Err(ScanError::InvalidJson) => Err(JsonRedactError::InvalidJson),
+            Err(ScanError::DuplicateKey) => self.redact_via_serde_dom(body),
+        }
+    }
+
+    fn redact_via_serde_dom(&self, body: &[u8]) -> Result<Option<Vec<u8>>, JsonRedactError> {
         let mut val: Value =
             serde_json::from_slice(body).map_err(|_| JsonRedactError::InvalidJson)?;
         let _ = redact_value(&mut val, &self.normalized_targets);
-        // Always re-serialize parsed JSON on redaction-required hosts so shadowed
-        // duplicate keys at any nesting level (`{"data":{"auth_token":"REAL"},"data":null}`)
-        // are guaranteed stripped from the emitted wire bytes.
+        // Re-serialize when any object contains duplicate keys so shadowed
+        // entries (`{"data":{"auth_token":"REAL"},"data":null}`) are stripped
+        // from the emitted wire bytes using serde_json's last-key-wins semantics.
         let bytes = serde_json::to_vec(&val).map_err(|_| JsonRedactError::SerializeFailed)?;
         Ok(Some(bytes))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanError {
+    InvalidJson,
+    DuplicateKey,
+}
+
+struct JsonRedactionScanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+    redactor: &'a CompiledJsonRedactor,
+    key_stack: Vec<Cow<'a, str>>,
+    key_set_pool: Vec<HashSet<Cow<'a, str>>>,
+    redactions: Vec<(usize, usize)>,
+}
+
+impl<'a> JsonRedactionScanner<'a> {
+    fn new(src: &'a str, redactor: &'a CompiledJsonRedactor) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            depth: 0,
+            redactor,
+            key_stack: Vec::new(),
+            key_set_pool: Vec::new(),
+            redactions: Vec::new(),
+        }
+    }
+
+    fn scan_document(&mut self) -> Result<(), ScanError> {
+        self.skip_ws();
+        self.parse_value(false)?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(ScanError::InvalidJson);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    /// Parses one JSON value and returns `true` iff the value is the `null` literal.
+    fn parse_value(&mut self, suppress_spans: bool) -> Result<bool, ScanError> {
+        let &b = self.bytes.get(self.pos).ok_or(ScanError::InvalidJson)?;
+        match b {
+            b'{' => {
+                self.parse_object(suppress_spans)?;
+                Ok(false)
+            }
+            b'[' => {
+                self.parse_array(suppress_spans)?;
+                Ok(false)
+            }
+            b'"' => {
+                self.scan_string()?;
+                Ok(false)
+            }
+            b't' => {
+                self.expect_literal(b"true")?;
+                Ok(false)
+            }
+            b'f' => {
+                self.expect_literal(b"false")?;
+                Ok(false)
+            }
+            b'n' => {
+                self.expect_literal(b"null")?;
+                Ok(true)
+            }
+            b'-' | b'0'..=b'9' => {
+                self.scan_number()?;
+                Ok(false)
+            }
+            _ => Err(ScanError::InvalidJson),
+        }
+    }
+
+    fn parse_object(&mut self, suppress_spans: bool) -> Result<(), ScanError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(ScanError::InvalidJson);
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(());
+        }
+
+        let key_base = self.key_stack.len();
+        let mut key_set: Option<HashSet<Cow<'a, str>>> = None;
+
+        let result = (|| -> Result<(), ScanError> {
+            loop {
+                if self.bytes.get(self.pos) != Some(&b'"') {
+                    return Err(ScanError::InvalidJson);
+                }
+                let (content_start, content_end, has_escape) = self.scan_string()?;
+                let matches = if suppress_spans {
+                    false
+                } else {
+                    let key: Cow<'a, str> = if !has_escape {
+                        Cow::Borrowed(&self.src[content_start..content_end])
+                    } else {
+                        Cow::Owned(unescape_json_string(
+                            &self.bytes[content_start..content_end],
+                        )?)
+                    };
+                    let matched = self.redactor.matches_key(key.as_ref());
+                    if let Some(set) = key_set.as_mut() {
+                        if !set.insert(key) {
+                            return Err(ScanError::DuplicateKey);
+                        }
+                    } else {
+                        if self.key_stack[key_base..]
+                            .iter()
+                            .any(|existing| existing.as_ref() == key.as_ref())
+                        {
+                            return Err(ScanError::DuplicateKey);
+                        }
+                        if self.key_stack.len() - key_base >= SMALL_OBJECT_KEY_LIMIT {
+                            let mut set = self.key_set_pool.pop().unwrap_or_else(|| {
+                                HashSet::with_capacity(SMALL_OBJECT_KEY_LIMIT * 2)
+                            });
+                            set.clear();
+                            for existing in self.key_stack.drain(key_base..) {
+                                set.insert(existing);
+                            }
+                            set.insert(key);
+                            key_set = Some(set);
+                        } else {
+                            self.key_stack.push(key);
+                        }
+                    }
+                    matched
+                };
+
+                self.skip_ws();
+                if self.bytes.get(self.pos) != Some(&b':') {
+                    return Err(ScanError::InvalidJson);
+                }
+                self.pos += 1;
+                self.skip_ws();
+
+                let val_start = self.pos;
+                let is_null = self.parse_value(suppress_spans || matches)?;
+                let val_end = self.pos;
+                if matches && !is_null {
+                    self.redactions.push((val_start, val_end));
+                }
+
+                self.skip_ws();
+                match self.bytes.get(self.pos) {
+                    Some(&b',') => {
+                        self.pos += 1;
+                        self.skip_ws();
+                    }
+                    Some(&b'}') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return Err(ScanError::InvalidJson),
+                }
+            }
+            Ok(())
+        })();
+
+        if let Some(mut set) = key_set
+            && set.capacity() <= MAX_POOLED_KEY_SET_CAPACITY
+        {
+            set.clear();
+            self.key_set_pool.push(set);
+        }
+        self.key_stack.truncate(key_base);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_array(&mut self, suppress_spans: bool) -> Result<(), ScanError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(ScanError::InvalidJson);
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(());
+        }
+
+        loop {
+            self.parse_value(suppress_spans)?;
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(&b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(ScanError::InvalidJson),
+            }
+        }
+
+        self.depth -= 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), ScanError> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(ScanError::InvalidJson)
+        }
+    }
+
+    fn scan_string(&mut self) -> Result<(usize, usize, bool), ScanError> {
+        self.pos += 1;
+        let content_start = self.pos;
+        let mut has_escape = false;
+        let bytes = self.bytes;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if !STRING_SPECIAL_BYTES[b as usize] {
+                self.pos += 1;
+                continue;
+            }
+            if b == b'"' {
+                let content_end = self.pos;
+                self.pos += 1;
+                return Ok((content_start, content_end, has_escape));
+            }
+            if b == b'\\' {
+                has_escape = true;
+                self.scan_escape()?;
+                continue;
+            }
+            return Err(ScanError::InvalidJson);
+        }
+        Err(ScanError::InvalidJson)
+    }
+
+    fn scan_escape(&mut self) -> Result<(), ScanError> {
+        self.pos += 1;
+        let &esc = self.bytes.get(self.pos).ok_or(ScanError::InvalidJson)?;
+        match esc {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                self.pos += 1;
+                Ok(())
+            }
+            b'u' => {
+                self.pos += 1;
+                let code = self.parse_hex4()?;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if self.bytes.get(self.pos) != Some(&b'\\')
+                        || self.bytes.get(self.pos + 1) != Some(&b'u')
+                    {
+                        return Err(ScanError::InvalidJson);
+                    }
+                    self.pos += 2;
+                    let low = self.parse_hex4()?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(ScanError::InvalidJson);
+                    }
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    return Err(ScanError::InvalidJson);
+                }
+                Ok(())
+            }
+            _ => Err(ScanError::InvalidJson),
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ScanError> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(ScanError::InvalidJson);
+        }
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let d = hex_digit_value(self.bytes[self.pos]).ok_or(ScanError::InvalidJson)?;
+            val = (val << 4) | u16::from(d);
+            self.pos += 1;
+        }
+        Ok(val)
+    }
+
+    fn scan_number(&mut self) -> Result<(), ScanError> {
+        let start = self.pos;
+        let bytes = self.bytes;
+        if self.pos < bytes.len() && bytes[self.pos] == b'-' {
+            self.pos += 1;
+        }
+        match bytes.get(self.pos) {
+            Some(&b'0') => {
+                self.pos += 1;
+                if matches!(bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    return Err(ScanError::InvalidJson);
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(ScanError::InvalidJson),
+        }
+
+        if bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !matches!(bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return Err(ScanError::InvalidJson);
+            }
+            while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+
+        let mut has_exp = false;
+        if matches!(bytes.get(self.pos), Some(b'e' | b'E')) {
+            has_exp = true;
+            self.pos += 1;
+            if matches!(bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return Err(ScanError::InvalidJson);
+            }
+            while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+
+        let num_len = self.pos - start;
+        // Any exponent-free JSON number under 300 characters is strictly below
+        // f64::MAX (~1.797e308), avoiding float parsing on 64-bit integer IDs.
+        // Near f64::MAX, Rust's exact f64 rounding can differ from serde_json
+        // without `float_roundtrip`; neither affects secret redaction.
+        if has_exp || num_len > 300 {
+            let num_str = &self.src[start..self.pos];
+            if !num_str.parse::<f64>().is_ok_and(f64::is_finite) {
+                return Err(ScanError::InvalidJson);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn hex_digit_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn unescape_json_string(raw: &[u8]) -> Result<String, ScanError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b != b'\\' {
+            let start = i;
+            while i < raw.len() && raw[i] != b'\\' {
+                i += 1;
+            }
+            let chunk = std::str::from_utf8(&raw[start..i]).map_err(|_| ScanError::InvalidJson)?;
+            out.push_str(chunk);
+            continue;
+        }
+        i += 1;
+        let &esc = raw.get(i).ok_or(ScanError::InvalidJson)?;
+        i += 1;
+        match esc {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000C}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let code = parse_hex4_slice(raw, &mut i)?;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if raw.get(i) != Some(&b'\\') || raw.get(i + 1) != Some(&b'u') {
+                        return Err(ScanError::InvalidJson);
+                    }
+                    i += 2;
+                    let low = parse_hex4_slice(raw, &mut i)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(ScanError::InvalidJson);
+                    }
+                    let cp = 0x10000 + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                    let ch = char::from_u32(cp).ok_or(ScanError::InvalidJson)?;
+                    out.push(ch);
+                } else {
+                    let ch = char::from_u32(u32::from(code)).ok_or(ScanError::InvalidJson)?;
+                    out.push(ch);
+                }
+            }
+            _ => return Err(ScanError::InvalidJson),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_hex4_slice(raw: &[u8], i: &mut usize) -> Result<u16, ScanError> {
+    if *i + 4 > raw.len() {
+        return Err(ScanError::InvalidJson);
+    }
+    let mut val = 0u16;
+    for _ in 0..4 {
+        let d = hex_digit_value(raw[*i]).ok_or(ScanError::InvalidJson)?;
+        val = (val << 4) | u16::from(d);
+        *i += 1;
+    }
+    Ok(val)
 }
 
 /// Recursively redacts any JSON object field matching `redact_fields` (exact,
@@ -586,10 +1112,10 @@ impl CompiledJsonRedactor {
 /// `auth_token` / `authToken`) to `"[redacted]"`.
 ///
 /// Fails closed (`Err(JsonRedactError::InvalidJson)`) if `body` is non-empty and
-/// does not parse as a single JSON value. Always re-serializes non-empty valid
-/// JSON when `redact_fields` is non-empty so shadowed duplicate keys at any
-/// nesting level are stripped from wire bytes. Returns `Ok(None)` only when
-/// `redact_fields` or `body` is empty.
+/// does not parse as a single valid RFC 8259 JSON value. Returns `Ok(None)` when
+/// no fields require redaction and no object contains duplicate keys; otherwise
+/// splices redacted spans in place or falls back to DOM re-serialization when
+/// duplicate keys must be stripped from the wire bytes.
 pub fn redact_json_fields(
     body: &[u8],
     redact_fields: &[String],
@@ -821,5 +1347,91 @@ mod tests {
                 .unwrap()
                 .contains("REAL_PARENT_OBJ")
         );
+    }
+
+    #[test]
+    fn json_redactor_returns_none_for_clean_and_null_only_bodies() {
+        let redactor = CompiledJsonRedactor::new(["auth_token", "client_secret"]);
+        let clean = br#"{"id":42,"ok":true,"tags":["a","b"],"nested":{"empty":{},"arr":[]}}"#;
+        assert_eq!(redactor.redact(clean).unwrap(), None);
+
+        let null_only = br#"{"auth_token":null,"ok":true}"#;
+        assert_eq!(redactor.redact(null_only).unwrap(), None);
+    }
+
+    #[test]
+    fn json_redactor_splices_non_null_matching_spans_in_place() {
+        let redactor = CompiledJsonRedactor::new(["auth_token", "client_secret"]);
+        let mixed = br#"{"a":1,"auth_token":"s1","\u0063lient_secret":{"nested":"s2","auth_token":"s3"},"AUTH-TOKEN":999,"keep":false}"#;
+        let out = redactor.redact(mixed).unwrap().expect("must splice spans");
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["a"], 1);
+        assert_eq!(parsed["auth_token"], "[redacted]");
+        assert_eq!(parsed["client_secret"], "[redacted]");
+        assert_eq!(parsed["AUTH-TOKEN"], "[redacted]");
+        assert_eq!(parsed["keep"], false);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(!text.contains("s1"));
+        assert!(!text.contains("s2"));
+        assert!(!text.contains("s3"));
+        assert!(!text.contains("999"));
+    }
+
+    #[test]
+    fn json_redactor_rejects_malformed_rfc8259_inputs_and_depth_128() {
+        let redactor = CompiledJsonRedactor::new(["auth_token"]);
+        for invalid in [
+            br#"{"a":01}"#.as_slice(),
+            br#"{"a":1,}"#.as_slice(),
+            b"{\"a\":\"raw\nnewline\"}".as_slice(),
+            br#"{"a":"\uD800"}"#.as_slice(),
+            br#"{"a":"\uDC00"}"#.as_slice(),
+            br#"{"a":1e400}"#.as_slice(),
+            br#"{"a":1} trailing"#.as_slice(),
+            b"\xff\xfe".as_slice(),
+        ] {
+            assert_eq!(
+                redactor.redact(invalid),
+                Err(JsonRedactError::InvalidJson),
+                "expected InvalidJson for {:?}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+
+        let mut depth_127 = vec![b'['; 127];
+        depth_127.push(b'1');
+        depth_127.extend(std::iter::repeat_n(b']', 127));
+        assert_eq!(redactor.redact(&depth_127).unwrap(), None);
+
+        let mut depth_128 = vec![b'['; 128];
+        depth_128.push(b'1');
+        depth_128.extend(std::iter::repeat_n(b']', 128));
+        assert_eq!(
+            redactor.redact(&depth_128),
+            Err(JsonRedactError::InvalidJson)
+        );
+    }
+
+    #[test]
+    fn json_redactor_strips_duplicate_keys_in_objects_exceeding_inline_key_limit() {
+        let redactor = CompiledJsonRedactor::new(["auth_token"]);
+        let mut large = String::from("{");
+        for i in 0..24 {
+            large.push_str(&format!("\"k{i}\":{i},"));
+        }
+        large.push_str("\"auth_token\":\"REAL_BIG_DUP\",\"auth_token\":null}");
+        let out = redactor
+            .redact(large.as_bytes())
+            .unwrap()
+            .expect("must fall back and strip duplicate key in large object");
+        assert!(!std::str::from_utf8(&out).unwrap().contains("REAL_BIG_DUP"));
+    }
+
+    #[test]
+    fn json_redactor_replaces_entire_matched_subtree_containing_duplicate_and_escaped_keys() {
+        let redactor = CompiledJsonRedactor::new(["auth_token"]);
+        let body = br#"{"auth_token":{"x":1,"x":2,"\u0061":3},"ok":1}"#;
+        let out = redactor.redact(body).unwrap().expect("must splice span");
+        assert_eq!(out, br#"{"auth_token":"[redacted]","ok":1}"#);
     }
 }
