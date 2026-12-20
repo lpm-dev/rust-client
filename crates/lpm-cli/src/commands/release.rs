@@ -593,6 +593,15 @@ async fn plan_release_publish_under_workspace_lock(
     Ok(members)
 }
 
+fn should_validate_workspace_generation(
+    dry_run: bool,
+    index: usize,
+    is_published: bool,
+    needs_generation_check: bool,
+) -> bool {
+    !dry_run && (needs_generation_check || (!is_published && index > 0))
+}
+
 async fn publish_intent_members(
     client: &RegistryClient,
     initial_root: SelectedReleaseWorkspaceRoot,
@@ -638,7 +647,12 @@ async fn publish_intent_members(
     for (index, (member, is_published)) in members.iter().zip(&already_published).enumerate() {
         let name = member.intent.package_name().to_string();
         let version = member.intent.package_version().to_string();
-        let validate_workspace_generation = !options.dry_run && needs_generation_check;
+        let validate_workspace_generation = should_validate_workspace_generation(
+            options.dry_run,
+            index,
+            *is_published,
+            needs_generation_check,
+        );
         if *is_published {
             if let Err(error) = validate_release_publish_member(
                 &initial_root,
@@ -663,9 +677,7 @@ async fn publish_intent_members(
                 )?;
                 return Err(LpmError::ExitCode(1));
             }
-            if validate_workspace_generation {
-                needs_generation_check = false;
-            }
+            needs_generation_check = false;
             results.push(serde_json::json!({
                 "name": name,
                 "version": version,
@@ -690,9 +702,7 @@ async fn publish_intent_members(
         .await
         {
             Ok(prepared) => {
-                if validate_workspace_generation {
-                    needs_generation_check = false;
-                }
+                needs_generation_check = false;
                 prepared
             }
             Err(error) => {
@@ -1623,6 +1633,16 @@ mod tests {
             .to_string();
 
         assert!(error.contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn release_publish_validates_generation_before_uploads_and_after_publish_but_skips_consecutive_already_published()
+     {
+        assert!(!should_validate_workspace_generation(false, 0, true, false));
+        assert!(!should_validate_workspace_generation(false, 1, true, false));
+        assert!(should_validate_workspace_generation(false, 2, false, false));
+        assert!(should_validate_workspace_generation(false, 3, true, true));
+        assert!(!should_validate_workspace_generation(true, 1, false, true));
     }
 }
 
