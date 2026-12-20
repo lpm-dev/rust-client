@@ -203,7 +203,7 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "spawn_detached_daemon",
     ),
     // MCP local tool runner `Command::spawn` function pointer (captured & masked via `CaptureSession`).
-    ("crates/lpm-cli/src/commands/mcp/local_tools.rs", "new"),
+    ("crates/lpm-cli-mcp/src/local_tools.rs", "new"),
     // Shared OS service helper (`sudo`/`runas`/`launchctl`/`systemctl`/`schtasks`), no Vault env.
     ("crates/lpm-cli/src/user_service.rs", "run_checked_status"),
     // Privileged `tee` helper writing root config files (`stdout(null)`), no Vault env.
@@ -873,7 +873,9 @@ impl ChildIoAudit {
             in_child_io: relative.starts_with("crates/lpm-runner/src/child_io/"),
             in_sandbox: relative.starts_with("crates/lpm-sandbox/src/"),
             in_runner: relative.starts_with("crates/lpm-runner/src/"),
-            in_cli: relative.starts_with("crates/lpm-cli/src/"),
+            in_cli: relative.starts_with("crates/lpm-cli/src/")
+                || (relative.starts_with("crates/lpm-cli-")
+                    && !relative.starts_with("crates/lpm-cli-test-support/")),
             relative,
             in_stdin_arg_depth: 0,
             current_function: None,
@@ -1499,6 +1501,26 @@ fn guard_handles_cfg_boolean_algebra_and_non_test_mod_tests() {
     assert!(
         real_cfg_test.is_empty(),
         "#[cfg(all(unix, test))] must be skipped: {real_cfg_test:?}"
+    );
+}
+
+#[test]
+fn guard_audits_extracted_cli_crates_and_skips_cli_test_support() {
+    let snippet = r#"
+        fn launch() {
+            let _ = std::process::Command::new("echo").spawn();
+        }
+    "#;
+    let extracted = audit_snippet("crates/lpm-cli-cache/src/fake.rs", snippet);
+    assert!(
+        !extracted.is_empty(),
+        "extracted CLI crates must enforce CLI command-launch auditing"
+    );
+
+    let test_support = audit_snippet("crates/lpm-cli-test-support/src/fake.rs", snippet);
+    assert!(
+        test_support.is_empty(),
+        "dev-only lpm-cli-test-support must not be treated as shipped CLI code: {test_support:?}"
     );
 }
 

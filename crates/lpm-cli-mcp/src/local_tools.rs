@@ -642,7 +642,7 @@ impl<'de> Deserialize<'de> for SuccessField {
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 while seq
-                    .next_element::<crate::json_stream::StrictIgnoredJson>()?
+                    .next_element::<lpm_cli_ui::json_stream::StrictIgnoredJson>()?
                     .is_some()
                 {}
                 Ok(SuccessField::Other)
@@ -653,7 +653,7 @@ impl<'de> Deserialize<'de> for SuccessField {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 while map
-                    .next_entry::<crate::json_stream::StrictIgnoredJson, crate::json_stream::StrictIgnoredJson>()?
+                    .next_entry::<lpm_cli_ui::json_stream::StrictIgnoredJson, lpm_cli_ui::json_stream::StrictIgnoredJson>()?
                     .is_some()
                 {}
                 Ok(SuccessField::Other)
@@ -680,12 +680,14 @@ impl<'de> Deserialize<'de> for ReportObjectStatus {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut reported_failure = false;
-                while let Some(key) = map.next_key::<crate::json_stream::BorrowedJsonKey<'de>>()? {
+                while let Some(key) =
+                    map.next_key::<lpm_cli_ui::json_stream::BorrowedJsonKey<'de>>()?
+                {
                     if &*key == "success" {
                         let value: SuccessField = map.next_value()?;
                         reported_failure = matches!(value, SuccessField::Bool(false));
                     } else {
-                        let _: crate::json_stream::StrictIgnoredJson = map.next_value()?;
+                        let _: lpm_cli_ui::json_stream::StrictIgnoredJson = map.next_value()?;
                     }
                 }
                 Ok(ReportObjectStatus { reported_failure })

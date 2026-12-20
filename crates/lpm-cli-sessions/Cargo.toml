@@ -1,0 +1,21 @@
+[package]
+name = "lpm-cli-sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI command implementation for `lpm sessions`"
+
+[dependencies]
+lpm-cli-ui = { workspace = true }
+lpm-common = { workspace = true }
+lpm-runner = { workspace = true }
+lpm-sessions = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+insta = { version = "1", features = ["json"] }
+
+[lints]
+workspace = true

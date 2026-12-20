@@ -1,5 +1,5 @@
 ---
-source: crates/lpm-cli/src/commands/sessions.rs
+source: crates/lpm-cli-sessions/src/lib.rs
 expression: "vec![session_json(&served), session_json(&open)]"
 ---
 [

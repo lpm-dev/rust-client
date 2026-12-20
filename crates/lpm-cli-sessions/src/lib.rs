@@ -1,7 +1,7 @@
 //! `lpm sessions`: the running `lpm dev` sessions, in the macOS menu bar or
 //! the terminal.
 
-use crate::install_ui;
+use lpm_cli_ui::install_ui;
 use lpm_common::{LpmError, LpmRoot};
 use lpm_sessions::{CacheBadge, LanAccess, SessionState, SessionView, Snapshot};
 use serde_json::{Value, json};

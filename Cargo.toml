@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "crates/lpm-cli",
+    "crates/lpm-cli-cache",
+    "crates/lpm-cli-mcp",
+    "crates/lpm-cli-sessions",
     "crates/lpm-cli-test-support",
     "crates/lpm-cli-ui",
     "crates/lpm-common",
@@ -73,6 +76,9 @@ repository = "https://github.com/lpm-dev/rust-client"
 
 [workspace.dependencies]
 # Internal crates
+lpm-cli-cache = { path = "crates/lpm-cli-cache" }
+lpm-cli-mcp = { path = "crates/lpm-cli-mcp" }
+lpm-cli-sessions = { path = "crates/lpm-cli-sessions" }
 lpm-cli-test-support = { path = "crates/lpm-cli-test-support" }
 lpm-cli-ui = { path = "crates/lpm-cli-ui" }
 lpm-common = { path = "crates/lpm-common" }
@@ -320,6 +326,12 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.lpm-cert]
+opt-level = "z"
+
+[profile.release.package.lpm-cli-mcp]
+opt-level = "z"
+
+[profile.release.package.lpm-cli-sessions]
 opt-level = "z"
 
 [profile.release.package.lpm-cli-ui]

@@ -19,22 +19,21 @@
 //! `lpm cache clean && lpm store clean`. Keeping the command/directory
 //! mapping one-to-one is the whole point of the rename.
 
-use crate::install_ui;
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::Dir;
+use lpm_cli_ui::install_ui;
 use lpm_common::{
     LpmError, LpmRoot, format_bytes, try_acquire_capability_exclusive_lock,
     with_capability_exclusive_lock,
 };
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 const RECENT_STORE_ACTIVITY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, clap::Subcommand)]
-pub(crate) enum CacheCmd {
+pub enum CacheCmd {
     /// Remove ephemeral cache data.
     #[command(alias = "clear")]
     Clean {
@@ -70,7 +69,7 @@ pub(crate) enum CacheCmd {
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub(crate) enum CacheCategory {
+pub enum CacheCategory {
     Metadata,
     Tasks,
     Dlx,
@@ -112,7 +111,8 @@ pub struct PruneFlags<'a> {
 pub async fn run(
     action: CacheCmd,
     json_output: bool,
-    session: Option<Arc<lpm_auth::SessionManager>>,
+    on_status: &mut dyn FnMut() -> Result<(), LpmError>,
+    clear_cached_profile: fn(&LpmRoot),
 ) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
 
@@ -135,10 +135,11 @@ pub async fn run(
                     max_age,
                     project: project.as_deref(),
                 },
+                clear_cached_profile,
             )
             .await
         }
-        CacheCmd::Status => run_status(json_output, session),
+        CacheCmd::Status => on_status(),
     }
 }
 
@@ -539,28 +540,9 @@ fn run_path(root: &LpmRoot, category: Option<CacheCategory>, json_output: bool) 
     } else {
         println!(
             "{}",
-            crate::install_ui::terminal_line!("{}", path.display().to_string())
+            lpm_cli_ui::install_ui::terminal_line!("{}", path.display().to_string())
         );
     }
-}
-
-fn run_status(
-    json_output: bool,
-    session: Option<Arc<lpm_auth::SessionManager>>,
-) -> Result<(), LpmError> {
-    let cwd = std::env::current_dir()?;
-    let home = dirs::home_dir();
-    let project_dir = lpm_workspace::find_project_config_root(&cwd, home.as_deref()).unwrap_or(cwd);
-    let status = super::remote_cache::status_for_project(&project_dir, session)?;
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&super::remote_cache::cache_status_json(&status)).unwrap()
-        );
-    } else {
-        super::remote_cache::print_cache_status_human(&status);
-    }
-    Ok(())
 }
 
 // ─── helpers ───────────────────────────────────────────────────────────
@@ -568,7 +550,7 @@ fn run_status(
 /// Recursively compute the on-disk size of a directory in bytes.
 /// Exposed to sibling command modules so `lpm store clean` can report the
 /// freed size without duplicating the walker.
-pub(crate) fn dir_size(path: &Path) -> std::io::Result<u64> {
+pub fn dir_size(path: &Path) -> std::io::Result<u64> {
     let root_metadata = std::fs::symlink_metadata(path)?;
     if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -634,16 +616,16 @@ fn emit_semantic_change_notice() {
 
 fn semantic_change_notice_details() -> Vec<install_ui::TerminalLine> {
     vec![
-        crate::install_ui::terminal_line!(
+        lpm_cli_ui::install_ui::terminal_line!(
             "  {} `lpm cache clean` now cleans metadata, task, and dlx caches only.",
             install_ui::dim("note")
         ),
-        crate::install_ui::terminal_line!(
+        lpm_cli_ui::install_ui::terminal_line!(
             "  {} Use {} for reference-aware cleanup.",
             install_ui::dim("command"),
             install_ui::yellow("lpm cache prune --apply")
         ),
-        crate::install_ui::terminal_line!(
+        lpm_cli_ui::install_ui::terminal_line!(
             "  {} Use {} to wipe the store.",
             install_ui::dim("command"),
             install_ui::yellow("lpm store clean")
@@ -701,8 +683,8 @@ mod tests {
         LpmRoot::from_dir(tmp.path())
     }
 
-    fn scoped_lpm_home(path: &Path) -> crate::test_env::ScopedEnv {
-        crate::test_env::ScopedEnv::set([("LPM_HOME", path.as_os_str().to_owned())])
+    fn scoped_lpm_home(path: &Path) -> lpm_cli_test_support::test_env::ScopedEnv {
+        lpm_cli_test_support::test_env::ScopedEnv::set([("LPM_HOME", path.as_os_str().to_owned())])
     }
 
     fn populate(dir: &Path, files: &[&str]) {
@@ -954,15 +936,23 @@ mod tests {
         // We can't easily capture stdout from inside a tokio test without
         // pulling in a redirect harness; we assert success + sane behavior
         // and trust the emit_* helpers. The JSON path is deterministic.
-        run(CacheCmd::Path { category: None }, true, None)
-            .await
-            .unwrap();
+        let mut noop_status = || Ok(());
+        let noop_clear = |_: &LpmRoot| {};
+        run(
+            CacheCmd::Path { category: None },
+            true,
+            &mut noop_status,
+            noop_clear,
+        )
+        .await
+        .unwrap();
         run(
             CacheCmd::Path {
                 category: Some(CacheCategory::Metadata),
             },
             true,
-            None,
+            &mut noop_status,
+            noop_clear,
         )
         .await
         .unwrap();
@@ -971,7 +961,8 @@ mod tests {
                 category: Some(CacheCategory::Tasks),
             },
             true,
-            None,
+            &mut noop_status,
+            noop_clear,
         )
         .await
         .unwrap();
@@ -980,7 +971,8 @@ mod tests {
                 category: Some(CacheCategory::Dlx),
             },
             true,
-            None,
+            &mut noop_status,
+            noop_clear,
         )
         .await
         .unwrap();

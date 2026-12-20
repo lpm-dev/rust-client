@@ -317,7 +317,10 @@ fn render_summary(fixes_applied: &[String], fixes_failed: &[FixFailure]) {
 fn prune_store() -> Result<String, LpmError> {
     let root = LpmRoot::from_env()?;
     let _global_installs = lpm_common::GlobalInstallsDirectory::open_or_create(&root)?;
-    let summary = crate::commands::cache_prune::apply_for_doctor(&root)?;
+    let summary = crate::commands::cache_prune::apply_for_doctor(
+        &root,
+        lpm_sessions::profile::clear_cached_profile,
+    )?;
     Ok(format!(
         "pruned {} store link entries and {} objects",
         summary.link_entries_orphaned.len(),
