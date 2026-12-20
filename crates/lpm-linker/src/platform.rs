@@ -69,33 +69,32 @@ pub(crate) fn make_bin_target_executable(target: &Path) -> Result<(), LpmError> 
     if mode & 0o111 != 0 {
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
     detach_single_hardlinked_file(target)?;
-    #[cfg(all(unix, not(target_os = "linux")))]
-    detach_single_hardlinked_file(target);
     std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode | 0o111))?;
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn detach_single_hardlinked_file(path: &Path) -> Result<(), LpmError> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() || metadata.nlink() <= 1 {
         return Ok(());
     }
+    let writable_mode = (metadata.permissions().mode() & 0o777) | 0o200;
 
-    lpm_common::write_file_atomic_with(path, lpm_common::AtomicWriteOptions::new(), |destination| {
-        let mut source = std::fs::File::open(path)?;
-        std::io::copy(&mut source, destination)?;
-        Ok(())
-    })
+    lpm_common::write_file_atomic_with(
+        path,
+        lpm_common::AtomicWriteOptions::new().unix_mode(writable_mode),
+        |destination| {
+            let mut source = std::fs::File::open(path)?;
+            std::io::copy(&mut source, destination)?;
+            Ok(())
+        },
+    )
     .map_err(LpmError::Io)
 }
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn detach_single_hardlinked_file(_path: &Path) {}
 
 // Windows command-path validation is shared with lpm-store so both
 // linkers enforce the same executable shim safety contract.
@@ -152,21 +151,19 @@ pub(crate) use lpm_common::symlink::{
 /// Returns the number of files detached (always 0 on non-Linux,
 /// 0 on Linux when every file already had `nlink == 1`).
 pub fn detach_package_hardlinks(dir: &Path) -> Result<usize, LpmError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(unix, windows))]
     {
         detach_hardlinks_recursive(dir)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         Ok(0)
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(unix, windows))]
 fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
-    use std::os::unix::fs::MetadataExt;
-
     // Materialize the entry list before replacements add and remove
     // same-directory temporary entries.
     let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
@@ -175,15 +172,10 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
     for entry in entries {
         let path = entry.path();
 
-        // `symlink_metadata` does NOT follow symlinks — required so
-        // sibling-dep symlinks under `.lpm/<safe>@<ver>/node_modules/`
-        // are left alone (their targets are other packages' live
-        // dirs, which get detached by their own pre-script pass if
-        // they themselves run scripts).
         let metadata = std::fs::symlink_metadata(&path)?;
         let file_type = metadata.file_type();
 
-        if file_type.is_symlink() {
+        if file_type.is_symlink() || lpm_common::is_symlink_or_junction(&metadata) {
             continue;
         }
         if file_type.is_dir() {
@@ -193,22 +185,34 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
         if !file_type.is_file() {
             continue;
         }
-        if metadata.nlink() <= 1 {
-            // Already independent (could be a copy from the
-            // cross-device fallback in `link_dir_recursive`, or a
-            // file we detached in a previous run). Idempotent skip.
+        #[cfg(unix)]
+        let needs_detach = {
+            use std::os::unix::fs::MetadataExt;
+            metadata.nlink() > 1
+        };
+        #[cfg(windows)]
+        let needs_detach = {
+            let file = std::fs::File::open(&path)?;
+            lpm_common::link_count(&file)? > 1
+        };
+        if !needs_detach {
             continue;
         }
 
-        lpm_common::write_file_atomic_with(
-            &path,
-            lpm_common::AtomicWriteOptions::new(),
-            |destination| -> std::io::Result<()> {
-                let mut source = std::fs::File::open(&path)?;
-                std::io::copy(&mut source, destination)?;
-                Ok(())
-            },
-        )?;
+        #[cfg(unix)]
+        let options = {
+            use std::os::unix::fs::PermissionsExt;
+            let writable_mode = (metadata.permissions().mode() & 0o777) | 0o200;
+            lpm_common::AtomicWriteOptions::new().unix_mode(writable_mode)
+        };
+        #[cfg(windows)]
+        let options = lpm_common::AtomicWriteOptions::new();
+
+        lpm_common::write_file_atomic_with(&path, options, |destination| -> std::io::Result<()> {
+            let mut source = std::fs::File::open(&path)?;
+            std::io::copy(&mut source, destination)?;
+            Ok(())
+        })?;
         detached += 1;
     }
     Ok(detached)

@@ -148,7 +148,8 @@ pub(super) enum WriterSetup {
 
 impl WriterSetup {
     pub(super) fn configured() -> Self {
-        let default_count = lpm_common::resources::effective_cpu_count().clamp(1, 2);
+        let max_writers = if cfg!(target_os = "macos") { 4 } else { 6 };
+        let default_count = lpm_common::resources::effective_cpu_count().clamp(1, max_writers);
         let count = std::env::var("LPM_INTERNAL_EXTRACT_WRITERS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())

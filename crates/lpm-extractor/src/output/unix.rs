@@ -40,7 +40,7 @@ struct Parent {
 }
 
 const MIN_CACHED_PARENTS: usize = 4;
-const MAX_CACHED_PARENTS: usize = 32;
+const MAX_CACHED_PARENTS: usize = 256;
 
 fn parent_cache_capacity_for_limit(soft: u64, max_concurrent: usize) -> usize {
     if soft < 128 {
@@ -181,10 +181,20 @@ pub(crate) struct OutputTree {
     directory_identities: HashMap<Identity, PathBuf>,
     parent: Option<Parent>,
     recent_parents: Arc<Mutex<ParentCache>>,
+    private_staging: bool,
 }
 
 impl OutputTree {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(root_path: PathBuf, visible_root_path: PathBuf) -> Result<Self, LpmError> {
+        Self::new_with_private_staging(root_path, visible_root_path, false)
+    }
+
+    pub(crate) fn new_with_private_staging(
+        root_path: PathBuf,
+        visible_root_path: PathBuf,
+        private_staging: bool,
+    ) -> Result<Self, LpmError> {
         let root = open_directory(libc::AT_FDCWD, &c_path(&root_path)?)?;
         let root_identity = Identity::from_metadata(&root.metadata()?);
         let mut directory_identities = HashMap::with_capacity(64);
@@ -200,6 +210,7 @@ impl OutputTree {
             recent_parents: Arc::new(Mutex::new(ParentCache::with_capacity(
                 parent_cache_capacity(),
             ))),
+            private_staging,
         })
     }
 
@@ -432,6 +443,7 @@ impl OutputTree {
             name: CString::new(leaf.as_bytes()).map_err(invalid_path)?,
             path: path.to_path_buf(),
             recent_parents: Arc::downgrade(&self.recent_parents),
+            private_staging: self.private_staging,
         })
     }
 
@@ -694,6 +706,7 @@ pub(crate) struct NewFile {
     name: CString,
     path: PathBuf,
     recent_parents: Weak<Mutex<ParentCache>>,
+    private_staging: bool,
 }
 
 impl NewFile {
@@ -756,6 +769,7 @@ impl NewFile {
             directory: self.directory,
             name: self.name,
             committed: false,
+            private_staging: self.private_staging,
         })
     }
 }
@@ -827,11 +841,9 @@ pub(crate) struct PendingFile {
     directory: Arc<File>,
     name: CString,
     committed: bool,
+    private_staging: bool,
 }
 impl PendingFile {
-    pub(crate) fn identity(&self) -> Result<Identity, LpmError> {
-        Ok(Identity::from_metadata(&self.file.metadata()?))
-    }
     pub(crate) fn validate(&self) -> Result<(), LpmError> {
         let written = self.file.metadata()?;
         let current = stat_at(self.directory.as_raw_fd(), &self.name)?;
@@ -845,10 +857,15 @@ impl PendingFile {
         Ok(())
     }
     pub(crate) fn complete(self) -> Result<CompletedFile, LpmError> {
-        let identity = self.identity()?;
+        let meta = self.file.metadata()?;
+        let identity = Identity::from_metadata(&meta);
+        let prechecked_stamp = self
+            .private_staging
+            .then(|| unix_stamp_from_metadata(&meta));
         Ok(CompletedFile {
             pending: self,
             identity,
+            prechecked_stamp,
         })
     }
     pub(crate) fn commit_with_stamp(
@@ -889,10 +906,14 @@ pub(crate) struct CompletedFile {
     // Pin the original file identity until ordered acceptance or rollback.
     pending: PendingFile,
     identity: Identity,
+    prechecked_stamp: Option<Option<ExtractedFileStamp>>,
 }
 
 impl CompletedFile {
     pub(crate) fn verify_for_commit(&self) -> Result<Option<ExtractedFileStamp>, LpmError> {
+        if let Some(stamp) = self.prechecked_stamp {
+            return Ok(stamp);
+        }
         let current = stat_at(self.pending.directory.as_raw_fd(), &self.pending.name)?;
         if current.st_mode & libc::S_IFMT != libc::S_IFREG
             || self.identity != Identity::from_stat(&current)

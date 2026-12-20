@@ -127,7 +127,7 @@ struct Parent {
     identity: Identity,
 }
 
-const MAX_CACHED_PARENTS: usize = 64;
+const MAX_CACHED_PARENTS: usize = 256;
 
 struct LruNode {
     parent: Parent,
@@ -239,10 +239,20 @@ pub(crate) struct OutputTree {
     directory_identities: HashMap<Identity, PathBuf>,
     parent: Option<Parent>,
     recent_parents: ParentCache,
+    private_staging: bool,
 }
 
 impl OutputTree {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(root_path: PathBuf, visible_root_path: PathBuf) -> Result<Self, LpmError> {
+        Self::new_with_private_staging(root_path, visible_root_path, false)
+    }
+
+    pub(crate) fn new_with_private_staging(
+        root_path: PathBuf,
+        visible_root_path: PathBuf,
+        private_staging: bool,
+    ) -> Result<Self, LpmError> {
         let root = Dir::open_ambient_dir(&root_path, ambient_authority())?;
         let root_identity = Identity::from_dir(&root)?;
         let mut directory_identities = HashMap::with_capacity(64);
@@ -256,6 +266,7 @@ impl OutputTree {
             directory_identities,
             parent: None,
             recent_parents: ParentCache::with_capacity(MAX_CACHED_PARENTS),
+            private_staging,
         })
     }
 
@@ -373,6 +384,7 @@ impl OutputTree {
             directory: Arc::clone(directory),
             name: PathBuf::from(name),
             path: path.to_path_buf(),
+            private_staging: self.private_staging,
         })
     }
 
@@ -544,6 +556,7 @@ pub(crate) struct NewFile {
     directory: Arc<Dir>,
     name: PathBuf,
     path: PathBuf,
+    private_staging: bool,
 }
 
 impl NewFile {
@@ -598,6 +611,7 @@ impl NewFile {
             directory: self.directory,
             name: self.name,
             committed: false,
+            private_staging: self.private_staging,
         })
     }
 }
@@ -607,6 +621,7 @@ pub(crate) struct PendingFile {
     directory: Arc<Dir>,
     name: PathBuf,
     committed: bool,
+    private_staging: bool,
 }
 
 impl PendingFile {
@@ -642,13 +657,16 @@ impl PendingFile {
                 pin: Some(pin),
                 identity,
                 committed: false,
+                private_staging: pending.private_staging,
             })
         }
         #[cfg(not(windows))]
         {
+            let private_staging = self.private_staging;
             Ok(CompletedFile {
                 pending: self,
                 identity,
+                private_staging,
             })
         }
     }
@@ -705,6 +723,7 @@ pub(crate) struct CompletedFile {
     pin: Option<File>,
     identity: Identity,
     committed: bool,
+    private_staging: bool,
 }
 
 #[cfg(not(windows))]
@@ -712,13 +731,16 @@ pub(crate) struct CompletedFile {
     // Pin the original file identity until ordered acceptance or rollback.
     pending: PendingFile,
     identity: Identity,
+    private_staging: bool,
 }
 
 impl CompletedFile {
     pub(crate) fn verify_for_commit(&self) -> Result<Option<ExtractedFileStamp>, LpmError> {
         #[cfg(windows)]
         {
-            if Identity::from_regular_entry(&self.directory, &self.name)? != Some(self.identity) {
+            if !self.private_staging
+                && Identity::from_regular_entry(&self.directory, &self.name)? != Some(self.identity)
+            {
                 return Err(LpmError::Archive(
                     "tarball output file changed before acceptance".into(),
                 ));
@@ -727,6 +749,9 @@ impl CompletedFile {
         }
         #[cfg(not(windows))]
         {
+            if self.private_staging {
+                return Ok(None);
+            }
             let current = self
                 .pending
                 .directory

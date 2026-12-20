@@ -329,6 +329,24 @@ pub(crate) fn materialize_into_with_integrity(
     warm_source: bool,
     allow_parallel_files: bool,
 ) -> Result<Option<TreeMetadataDigests>, LpmError> {
+    materialize_into_with_integrity_and_hardlinks(
+        src,
+        dst,
+        allow_source_symlinks,
+        warm_source,
+        allow_parallel_files,
+        false,
+    )
+}
+
+pub(crate) fn materialize_into_with_integrity_and_hardlinks(
+    src: &Path,
+    dst: &Path,
+    allow_source_symlinks: bool,
+    warm_source: bool,
+    allow_parallel_files: bool,
+    allow_hardlinks: bool,
+) -> Result<Option<TreeMetadataDigests>, LpmError> {
     #[cfg(target_os = "macos")]
     {
         let _ = (warm_source, allow_parallel_files);
@@ -343,6 +361,7 @@ pub(crate) fn materialize_into_with_integrity(
         allow_source_symlinks,
         warm_source,
         allow_parallel_files,
+        allow_hardlinks,
     )
     .map(Some)
 }
@@ -353,6 +372,7 @@ fn materialize_into_portable_with_integrity_inner(
     allow_source_symlinks: bool,
     warm_source: bool,
     allow_parallel_files: bool,
+    allow_hardlinks: bool,
 ) -> Result<TreeMetadataDigests, LpmError> {
     #[cfg(target_os = "linux")]
     {
@@ -362,6 +382,7 @@ fn materialize_into_portable_with_integrity_inner(
             allow_source_symlinks,
             warm_source,
             allow_parallel_files,
+            allow_hardlinks,
         )
     }
     #[cfg(not(target_os = "linux"))]
@@ -372,9 +393,11 @@ fn materialize_into_portable_with_integrity_inner(
                 dst,
                 allow_source_symlinks,
                 warm_source,
+                allow_hardlinks,
             );
         }
         let mut metadata = TreeMetadataBuilder::new();
+        let hardlinks_enabled = std::sync::atomic::AtomicBool::new(allow_hardlinks);
         materialize_into_inner_impl(
             src,
             src,
@@ -384,6 +407,7 @@ fn materialize_into_portable_with_integrity_inner(
             false,
             warm_source,
             false,
+            Some(&hardlinks_enabled),
             Some(&mut metadata),
         )?;
         Ok(metadata.finish())
@@ -505,11 +529,13 @@ fn copy_linux_planned_file(
     file: &LinuxMaterializeFile,
     warm_source: bool,
     known_dst_dev: Option<u64>,
+    hardlinks_enabled: &std::sync::atomic::AtomicBool,
     cached_dir: &mut Option<(usize, std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
 ) -> Result<Option<std::fs::Metadata>, LpmError> {
     use std::ffi::OsStr;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::Ordering;
 
     let (src_dir, dst_dir) = &dirs[file.dir_id];
     let needs_open = cached_dir
@@ -526,6 +552,16 @@ fn copy_linux_planned_file(
         }
     }
     if let Some((_, src_fd, dst_fd)) = cached_dir.as_ref() {
+        if hardlinks_enabled.load(Ordering::Relaxed)
+            && linux_copy::try_hardlink_readonly_at(
+                src_fd.as_raw_fd(),
+                dst_fd.as_raw_fd(),
+                &file.name,
+                hardlinks_enabled,
+            )
+        {
+            return Ok(None);
+        }
         return linux_copy::copy_file_at_with_metadata(
             src_fd.as_raw_fd(),
             dst_fd.as_raw_fd(),
@@ -537,9 +573,16 @@ fn copy_linux_planned_file(
         );
     }
     let os_name = OsStr::from_bytes(file.name.as_bytes());
+    let src_path = src_dir.join(os_name);
+    let dst_path = dst_dir.join(os_name);
+    if hardlinks_enabled.load(Ordering::Relaxed)
+        && let Some(meta) = try_hardlink_readonly_file(&src_path, &dst_path, hardlinks_enabled)
+    {
+        return Ok(meta);
+    }
     linux_copy::copy_file_with_metadata_and_dst_dev(
-        &src_dir.join(os_name),
-        &dst_dir.join(os_name),
+        &src_path,
+        &dst_path,
         warm_source,
         known_dst_dev,
     )
@@ -551,6 +594,7 @@ fn materialize_regular_files_parallel_linux(
     files: &[LinuxMaterializeFile],
     warm_source: bool,
     known_dst_dev: Option<u64>,
+    hardlinks_enabled: &std::sync::atomic::AtomicBool,
     workers: usize,
 ) -> Result<Vec<Option<std::fs::Metadata>>, LpmError> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -580,6 +624,7 @@ fn materialize_regular_files_parallel_linux(
                     file,
                     warm_source,
                     known_dst_dev,
+                    hardlinks_enabled,
                     &mut cached_dir,
                 ) {
                     Ok(meta) => local.push((start + idx, meta)),
@@ -637,6 +682,7 @@ fn materialize_tree_linux_with_integrity(
     allow_source_symlinks: bool,
     warm_source: bool,
     allow_parallel_files: bool,
+    allow_hardlinks: bool,
 ) -> Result<TreeMetadataDigests, LpmError> {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -658,6 +704,7 @@ fn materialize_tree_linux_with_integrity(
     // All directories created under `dst` share its filesystem device, so
     // querying `dst_dev` once eliminates a pre-copy `fstat` on every file.
     let known_dst_dev = std::fs::metadata(dst).ok().map(|meta| meta.dev());
+    let hardlinks_enabled = std::sync::atomic::AtomicBool::new(allow_hardlinks);
     let workers = if allow_parallel_files && files.len() >= PARALLEL_MATERIALIZE_FILES_MIN {
         lpm_common::resources::effective_cpu_count().clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
     } else {
@@ -669,6 +716,7 @@ fn materialize_tree_linux_with_integrity(
             &files,
             warm_source,
             known_dst_dev,
+            &hardlinks_enabled,
             workers,
         )?
     } else {
@@ -680,6 +728,7 @@ fn materialize_tree_linux_with_integrity(
                 file,
                 warm_source,
                 known_dst_dev,
+                &hardlinks_enabled,
                 &mut cached_dir,
             )?);
         }
@@ -816,6 +865,7 @@ fn materialize_tree_parallel_with_integrity(
     dst: &Path,
     allow_source_symlinks: bool,
     warm_source: bool,
+    allow_hardlinks: bool,
 ) -> Result<TreeMetadataDigests, LpmError> {
     let mut files = Vec::new();
     let mut events = Vec::new();
@@ -828,17 +878,23 @@ fn materialize_tree_parallel_with_integrity(
         &mut events,
     )?;
 
+    let hardlinks_enabled = std::sync::atomic::AtomicBool::new(allow_hardlinks);
     let workers = if files.len() >= PARALLEL_MATERIALIZE_FILES_MIN {
         lpm_common::resources::effective_cpu_count().clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
     } else {
         1
     };
     let file_metas = if workers > 1 {
-        materialize_regular_files_parallel(&files, warm_source, workers)?
+        materialize_regular_files_parallel(&files, warm_source, Some(&hardlinks_enabled), workers)?
     } else {
         let mut metas = Vec::with_capacity(files.len());
         for (src_path, dst_path) in &files {
-            metas.push(materialize_regular_file(src_path, dst_path, warm_source)?);
+            metas.push(materialize_regular_file(
+                src_path,
+                dst_path,
+                warm_source,
+                Some(&hardlinks_enabled),
+            )?);
         }
         metas
     };
@@ -899,6 +955,7 @@ pub(crate) fn materialize_into_portable_with_integrity(
         has_local_source_sentinel(src),
         false,
         false,
+        false,
     )
     .map(|digests| digests.metadata)
 }
@@ -914,6 +971,7 @@ pub(crate) fn materialize_into_portable_with_integrity_warm(
         has_local_source_sentinel(src),
         true,
         false,
+        false,
     )
     .map(|digests| digests.metadata)
 }
@@ -924,8 +982,15 @@ pub(crate) fn materialize_into_portable_with_integrity_and_symlink_policy(
     dst: &Path,
     allow_source_symlinks: bool,
 ) -> Result<String, LpmError> {
-    materialize_into_portable_with_integrity_inner(src, dst, allow_source_symlinks, false, false)
-        .map(|digests| digests.metadata)
+    materialize_into_portable_with_integrity_inner(
+        src,
+        dst,
+        allow_source_symlinks,
+        false,
+        false,
+        false,
+    )
+    .map(|digests| digests.metadata)
 }
 
 pub(crate) fn materialize_into_inner(
@@ -944,6 +1009,7 @@ pub(crate) fn materialize_into_inner(
         true,
         false,
         None,
+        None,
     )
 }
 
@@ -960,6 +1026,7 @@ fn materialize_into_inner_impl(
     allow_clonefile: bool,
     warm_source: bool,
     allow_parallel_files: bool,
+    hardlinks_enabled: Option<&std::sync::atomic::AtomicBool>,
     mut tree_metadata: Option<&mut TreeMetadataBuilder>,
 ) -> Result<(), LpmError> {
     #[cfg(target_os = "macos")]
@@ -1036,8 +1103,12 @@ fn materialize_into_inner_impl(
             }
             let _ = idx;
         }
-        let parallel_results =
-            materialize_regular_files_parallel(&regular_files, warm_source, parallel_workers)?;
+        let parallel_results = materialize_regular_files_parallel(
+            &regular_files,
+            warm_source,
+            hardlinks_enabled,
+            parallel_workers,
+        )?;
         for ((name, file_type), regular_slot) in entries.into_iter().zip(regular_slots) {
             if is_object_metadata_sidecar_name(root, src, &name) {
                 continue;
@@ -1082,6 +1153,7 @@ fn materialize_into_inner_impl(
                     allow_clonefile,
                     warm_source,
                     allow_parallel_files,
+                    hardlinks_enabled,
                     tree_metadata.as_deref_mut(),
                 )?;
                 if let (Some(metadata), Some(record)) = (tree_metadata.as_deref_mut(), record) {
@@ -1123,6 +1195,7 @@ fn materialize_into_inner_impl(
                 allow_clonefile,
                 warm_source,
                 allow_parallel_files,
+                hardlinks_enabled,
                 tree_metadata.as_deref_mut(),
             )?;
             if let (Some(metadata), Some(record)) = (tree_metadata.as_deref_mut(), record) {
@@ -1137,7 +1210,8 @@ fn materialize_into_inner_impl(
                 tree_metadata.as_deref_mut(),
             )?;
         } else {
-            let file_metadata = materialize_regular_file(&src_path, &dst_path, warm_source)?;
+            let file_metadata =
+                materialize_regular_file(&src_path, &dst_path, warm_source, hardlinks_enabled)?;
             if let Some(metadata) = tree_metadata.as_deref_mut() {
                 if let Some(dst_meta) = file_metadata {
                     metadata.record_with_metadata(
@@ -1254,6 +1328,7 @@ where
 fn materialize_regular_files_parallel(
     files: &[(PathBuf, PathBuf)],
     warm_source: bool,
+    hardlinks_enabled: Option<&std::sync::atomic::AtomicBool>,
     workers: usize,
 ) -> Result<Vec<Option<std::fs::Metadata>>, LpmError> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1270,7 +1345,7 @@ fn materialize_regular_files_parallel(
             let Some((src_path, dst_path)) = files.get(idx) else {
                 break;
             };
-            match materialize_regular_file(src_path, dst_path, warm_source) {
+            match materialize_regular_file(src_path, dst_path, warm_source, hardlinks_enabled) {
                 Ok(meta) => local.push((idx, meta)),
                 Err(error) => {
                     failed.store(true, Ordering::Relaxed);
@@ -1318,11 +1393,56 @@ fn materialize_regular_files_parallel(
     Ok(results)
 }
 
+fn try_hardlink_readonly_file(
+    src: &Path,
+    dst: &Path,
+    hardlinks_enabled: &std::sync::atomic::AtomicBool,
+) -> Option<Option<std::fs::Metadata>> {
+    use std::sync::atomic::Ordering;
+
+    let meta = std::fs::symlink_metadata(src).ok()?;
+    if !meta.is_file() || is_symlink_or_junction(&meta) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o222 != 0 {
+            let _ = std::fs::set_permissions(src, std::fs::Permissions::from_mode(mode & !0o222));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut perms = meta.permissions();
+        if !perms.readonly() {
+            perms.set_readonly(true);
+            let _ = std::fs::set_permissions(src, perms);
+        }
+    }
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => Some(std::fs::symlink_metadata(dst).ok()),
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::CrossesDevices {
+                hardlinks_enabled.store(false, Ordering::Relaxed);
+            }
+            None
+        }
+    }
+}
+
 fn materialize_regular_file(
     src: &Path,
     dst: &Path,
     warm_source: bool,
+    hardlinks_enabled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<std::fs::Metadata>, LpmError> {
+    if let Some(enabled) = hardlinks_enabled
+        && enabled.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(meta) = try_hardlink_readonly_file(src, dst, enabled)
+    {
+        return Ok(meta);
+    }
     #[cfg(target_os = "linux")]
     {
         linux_copy::copy_file_with_metadata(src, dst, warm_source)
@@ -1778,6 +1898,50 @@ pub(crate) mod linux_copy {
             let _ = std::fs::remove_file(dst);
             ("copy", error)
         })
+    }
+
+    pub(super) fn try_hardlink_readonly_at(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        hardlinks_enabled: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `src_dir_fd` is an open directory fd, `name` is NUL-terminated, and `stat_buf` is valid.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                src_dir_fd,
+                name.as_ptr(),
+                stat_buf.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc != 0 {
+            return false;
+        }
+        // SAFETY: `fstatat` succeeded.
+        let st = unsafe { stat_buf.assume_init() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return false;
+        }
+        let mode = st.st_mode & 0o7777;
+        if mode & 0o222 != 0 {
+            // SAFETY: `src_dir_fd` is an open directory fd and `name` is NUL-terminated.
+            let _ = unsafe { libc::fchmodat(src_dir_fd, name.as_ptr(), mode & !0o222, 0) };
+        }
+        // SAFETY: `src_dir_fd` and `dst_dir_fd` are open directory fds and `name` is NUL-terminated.
+        let link_rc =
+            unsafe { libc::linkat(src_dir_fd, name.as_ptr(), dst_dir_fd, name.as_ptr(), 0) };
+        if link_rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EXDEV) {
+            hardlinks_enabled.store(false, Ordering::Relaxed);
+        }
+        false
     }
 
     fn copy_file_at_io(
@@ -2372,7 +2536,7 @@ mod parallel_fallback_tests {
         }
 
         FORCE_MATERIALIZE_SPAWN_FAILURE.with(|flag| flag.set(true));
-        let res = materialize_regular_files_parallel(&files, false, 4);
+        let res = materialize_regular_files_parallel(&files, false, None, 4);
         FORCE_MATERIALIZE_SPAWN_FAILURE.with(|flag| flag.set(false));
 
         let metas =
@@ -2410,9 +2574,15 @@ mod parallel_fallback_tests {
             }
         }
 
-        let digests =
-            materialize_into_portable_with_integrity_inner(&src, &dst_parallel, false, false, true)
-                .expect("whole-tree parallel materialization should succeed");
+        let digests = materialize_into_portable_with_integrity_inner(
+            &src,
+            &dst_parallel,
+            false,
+            false,
+            true,
+            false,
+        )
+        .expect("whole-tree parallel materialization should succeed");
         let recomputed = crate::v2::tree_hash::compute_tree_metadata_integrity(&dst_parallel)
             .expect("recomputed tree metadata hash");
         assert_eq!(digests.metadata, recomputed);
@@ -2432,5 +2602,40 @@ mod parallel_fallback_tests {
             ACTIVE_MATERIALIZE_HELPERS.load(std::sync::atomic::Ordering::Acquire),
             0
         );
+    }
+
+    #[test]
+    fn portable_hardlink_materialization_seals_readonly_shares_inode_and_validates_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(src.join("lib")).unwrap();
+        let src_file = src.join("lib/index.js");
+        std::fs::write(&src_file, b"export const ok = true;\n").unwrap();
+
+        let digests =
+            materialize_into_portable_with_integrity_inner(&src, &dst, false, false, false, true)
+                .expect("hardlink materialization must succeed");
+        let recomputed = crate::v2::tree_hash::compute_tree_metadata_integrity(&dst)
+            .expect("recomputed tree metadata hash");
+        assert_eq!(digests.metadata, recomputed);
+
+        let dst_file = dst.join("lib/index.js");
+        assert_eq!(
+            std::fs::read(&dst_file).unwrap(),
+            b"export const ok = true;\n"
+        );
+        let dst_meta = std::fs::symlink_metadata(&dst_file).unwrap();
+        assert!(
+            dst_meta.permissions().readonly(),
+            "hardlinked file must be sealed read-only to protect object store"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_meta = std::fs::symlink_metadata(&src_file).unwrap();
+            assert_eq!(src_meta.ino(), dst_meta.ino());
+            assert_eq!(dst_meta.nlink(), 2);
+        }
     }
 }

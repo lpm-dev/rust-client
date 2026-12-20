@@ -810,3 +810,63 @@ fn an_entry_too_large_for_the_writers_is_written_while_earlier_writes_are_blocke
     assert_eq!(records[2].blake3_digest, *blake3::hash(&large).as_bytes());
     assert_eq!(std::fs::read(target.path().join("large")).unwrap(), large);
 }
+
+#[test]
+fn private_staging_in_memory_inspector_matches_standard_digests_and_buffers_requested_entries() {
+    let entries: Vec<(String, Vec<u8>)> = (0..120)
+        .map(|i| {
+            let ext = if i % 3 == 0 { "js" } else { "d.ts" };
+            (
+                format!("dir-{:02}/file-{i:03}.{ext}", i / 10),
+                format!("export const v{i} = {i};\n").into_bytes(),
+            )
+        })
+        .collect();
+    let entry_refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    let archive = super::create_test_tarball_with_entries(&entry_refs);
+
+    let baseline_dir = tempfile::tempdir().unwrap();
+    let private_dir = tempfile::tempdir().unwrap();
+
+    let mut baseline_seen = 0usize;
+    let mut baseline_js_bytes = 0usize;
+    let baseline = crate::extract_tarball_with_entry_digests(
+        &archive,
+        baseline_dir.path(),
+        |path, _| path.extension().and_then(|e| e.to_str()) == Some("js"),
+        |info| {
+            baseline_seen += 1;
+            if let Some(bytes) = info.bytes {
+                baseline_js_bytes += bytes.len();
+            }
+        },
+    )
+    .unwrap();
+
+    let mut private_seen = 0usize;
+    let mut private_js_bytes = 0usize;
+    let private = crate::extract_tarball_private_staging_with_in_memory_inspector(
+        &archive,
+        private_dir.path(),
+        |path, _| path.extension().and_then(|e| e.to_str()) == Some("js"),
+        |info| {
+            private_seen += 1;
+            if let Some(bytes) = info.bytes {
+                private_js_bytes += bytes.len();
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(private_seen, baseline_seen);
+    assert_eq!(private_js_bytes, baseline_js_bytes);
+    assert_eq!(
+        digest_summary(&private.files),
+        digest_summary(&baseline.files)
+    );
+    #[cfg(any(unix, windows))]
+    assert!(private.files.iter().all(|f| f.source_stamp.is_some()));
+}

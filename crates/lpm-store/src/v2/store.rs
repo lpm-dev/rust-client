@@ -35,7 +35,7 @@ use super::finalize_permits::v2_finalize_limiter;
 use super::fs_util::{
     copy_dir_recursively, create_dir_symlink, create_tmp_dir_locked, ensure_store_tier_dir_locked,
     ensure_store_tier_dir_locked_once, harden_store_tier_once_if_present,
-    invalidate_hardened_store_tier, materialize_into_with_integrity, tmp_sibling,
+    invalidate_hardened_store_tier, materialize_into_with_integrity_and_hardlinks, tmp_sibling,
 };
 use super::integrity::MetadataBasis;
 pub use super::integrity::{
@@ -904,6 +904,7 @@ pub struct Store {
     migration_paths: Option<StoreV2Paths>,
     object_integrity_policy: ObjectIntegrityPolicy,
     security_analysis_policy: SecurityAnalysisPolicy,
+    hardlink_materialization: bool,
     stream_staging_swept: Arc<std::sync::atomic::AtomicBool>,
     warm_index: Arc<WarmIndexCell>,
     bypass_warm_index: bool,
@@ -1119,6 +1120,9 @@ impl Store {
             migration_paths: Some(StoreV2Paths::from_lpm_root_v3(lpm_root)),
             object_integrity_policy,
             security_analysis_policy,
+            hardlink_materialization: default_hardlink_materialization_from_env(
+                object_integrity_policy,
+            ),
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
@@ -1173,6 +1177,9 @@ impl Store {
             migration_paths: Some(StoreV2Paths::from_lpm_root(lpm_root)),
             object_integrity_policy,
             security_analysis_policy,
+            hardlink_materialization: default_hardlink_materialization_from_env(
+                object_integrity_policy,
+            ),
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
@@ -1223,6 +1230,7 @@ impl Store {
             migration_paths: None,
             object_integrity_policy,
             security_analysis_policy,
+            hardlink_materialization: false,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
@@ -1266,6 +1274,7 @@ impl Store {
             migration_paths: None,
             object_integrity_policy,
             security_analysis_policy,
+            hardlink_materialization: false,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
@@ -1286,6 +1295,13 @@ impl Store {
             #[cfg(test)]
             stream_staging_hooks: StreamStagingHooks::default(),
         }
+    }
+
+    /// Enable or disable read-only hardlink materialization when CoW cloning
+    /// is unavailable.
+    pub fn with_hardlink_materialization(mut self, enabled: bool) -> Self {
+        self.hardlink_materialization = enabled;
+        self
     }
 
     #[inline]
@@ -2663,6 +2679,8 @@ impl Store {
             }
             (None, _) => None,
         };
+        let oversized_sources: std::cell::RefCell<Vec<(PathBuf, u64)>> =
+            std::cell::RefCell::new(Vec::new());
         let inspect_entry = |entry: lpm_extractor::EntryInfo<'_>| {
             if !source_analysis_enabled {
                 return;
@@ -2671,11 +2689,9 @@ impl Store {
             if let Some(bytes) = entry.bytes {
                 analyzer.borrow_mut().feed(entry.relative_path, bytes);
             } else {
-                analyzer.borrow_mut().feed_oversized_source_file(
-                    entry.relative_path,
-                    &tmp_dir.join(entry.relative_path),
-                    entry.size,
-                );
+                oversized_sources
+                    .borrow_mut()
+                    .push((entry.relative_path.to_path_buf(), entry.size));
             }
         };
         let buffer_predicate = |path: &Path, size: u64| {
@@ -2686,23 +2702,25 @@ impl Store {
             let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
             match &mut tarball_input {
                 TarballInput::Bytes(bytes) => {
-                    lpm_extractor::extract_tarball_digests(bytes, tmp_dir)
+                    lpm_extractor::extract_tarball_private_staging_digests(bytes, tmp_dir)
                 }
                 TarballInput::File(reader) if pipeline_file => {
-                    lpm_extractor::extract_tarball_from_reader_pipelined_digests(
+                    lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_digests(
                         reader,
                         tmp_dir,
                         || {},
                     )
                 }
                 TarballInput::File(reader) => {
-                    lpm_extractor::extract_tarball_from_reader_hybrid_digests(reader, tmp_dir)
+                    lpm_extractor::extract_tarball_from_reader_hybrid_private_staging_digests(
+                        reader, tmp_dir,
+                    )
                 }
                 TarballInput::LocalFile {
                     reader,
                     use_hybrid_buffered: true,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_hybrid_digests(
+                } => lpm_extractor::extract_tarball_from_reader_hybrid_private_staging_digests(
                     &mut **reader,
                     tmp_dir,
                 ),
@@ -2710,13 +2728,13 @@ impl Store {
                     reader,
                     use_hybrid_buffered: false,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_pipelined_digests(
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_digests(
                     &mut **reader,
                     tmp_dir,
                     || {},
                 ),
                 TarballInput::Streaming { reader, .. } => {
-                    lpm_extractor::extract_tarball_from_reader_streaming_digests(
+                    lpm_extractor::extract_tarball_from_reader_streaming_private_staging_digests(
                         &mut **reader,
                         tmp_dir,
                     )
@@ -2725,7 +2743,7 @@ impl Store {
                     reader,
                     cancel_input,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_pipelined_digests(
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_digests(
                     &mut **reader,
                     tmp_dir,
                     cancel_input,
@@ -2734,14 +2752,16 @@ impl Store {
         } else {
             let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
             match &mut tarball_input {
-                TarballInput::Bytes(bytes) => lpm_extractor::extract_tarball_with_entry_digests(
-                    bytes,
-                    tmp_dir,
-                    buffer_predicate,
-                    inspect_entry,
-                ),
+                TarballInput::Bytes(bytes) => {
+                    lpm_extractor::extract_tarball_private_staging_with_in_memory_inspector(
+                        bytes,
+                        tmp_dir,
+                        buffer_predicate,
+                        inspect_entry,
+                    )
+                }
                 TarballInput::File(reader) if pipeline_file => {
-                    lpm_extractor::extract_tarball_from_reader_pipelined_with_entry_digests(
+                    lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector(
                         reader,
                         tmp_dir,
                         buffer_predicate,
@@ -2750,7 +2770,7 @@ impl Store {
                     )
                 }
                 TarballInput::File(reader) => {
-                    lpm_extractor::extract_tarball_from_reader_hybrid_with_entry_digests(
+                    lpm_extractor::extract_tarball_from_reader_hybrid_private_staging_with_in_memory_inspector(
                         reader,
                         tmp_dir,
                         buffer_predicate,
@@ -2761,7 +2781,7 @@ impl Store {
                     reader,
                     use_hybrid_buffered: true,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_hybrid_with_entry_digests(
+                } => lpm_extractor::extract_tarball_from_reader_hybrid_private_staging_with_in_memory_inspector(
                     &mut **reader,
                     tmp_dir,
                     buffer_predicate,
@@ -2771,7 +2791,7 @@ impl Store {
                     reader,
                     use_hybrid_buffered: false,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_pipelined_with_entry_digests(
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector(
                     &mut **reader,
                     tmp_dir,
                     buffer_predicate,
@@ -2779,7 +2799,7 @@ impl Store {
                     || {},
                 ),
                 TarballInput::Streaming { reader, .. } => {
-                    lpm_extractor::extract_tarball_from_reader_streaming_with_entry_digests(
+                    lpm_extractor::extract_tarball_from_reader_streaming_private_staging_with_in_memory_inspector(
                         &mut **reader,
                         tmp_dir,
                         buffer_predicate,
@@ -2790,7 +2810,7 @@ impl Store {
                     reader,
                     cancel_input,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_pipelined_with_entry_digests(
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector(
                     &mut **reader,
                     tmp_dir,
                     buffer_predicate,
@@ -2906,7 +2926,10 @@ impl Store {
 
         if source_analysis_enabled {
             let security_start = std::time::Instant::now();
-            let analyzer = analyzer.into_inner();
+            let mut analyzer = analyzer.into_inner();
+            for (rel_path, size) in oversized_sources.into_inner() {
+                analyzer.feed_oversized_source_file(&rel_path, &tmp_dir.join(&rel_path), size);
+            }
             timings.source_scan_ns = analyzer.source_scan_ns();
             let analysis = analyzer.finalize(tmp_dir);
             let source_integrity = registry_identity
@@ -4050,6 +4073,10 @@ impl Store {
                 fresh_object_integrity: fresh_object_digest,
                 tree_digest: cas_tree_digest.as_deref(),
                 allow_parallel_files: !self.uses_serialized_volume_metadata(),
+                allow_hardlinks: self.hardlink_materialization
+                    && !local_source
+                    && post_stage.is_none()
+                    && policy == ObjectIntegrityPolicy::Source,
                 local_source,
                 records_clone_change_times: self.records_clone_change_times(),
                 // Replacing an edited entry shows something edits this
@@ -5460,6 +5487,17 @@ impl Store {
     }
 }
 
+fn default_hardlink_materialization_from_env(policy: ObjectIntegrityPolicy) -> bool {
+    if policy != ObjectIntegrityPolicy::Source {
+        return false;
+    }
+    match std::env::var("LPM_STORE_HARDLINK").ok().as_deref() {
+        Some("0" | "false" | "FALSE" | "off" | "OFF") => false,
+        Some("1" | "true" | "TRUE" | "on" | "ON") => true,
+        _ => cfg!(any(target_os = "linux", windows)),
+    }
+}
+
 struct PopulateObject<'a> {
     dir: &'a Path,
     materialize_dir: &'a Path,
@@ -5469,6 +5507,7 @@ struct PopulateObject<'a> {
     fresh_object_integrity: Option<&'a FreshObjectIntegrity>,
     tree_digest: Option<&'a str>,
     allow_parallel_files: bool,
+    allow_hardlinks: bool,
     local_source: bool,
     records_clone_change_times: bool,
     records_clone_guard: bool,
@@ -5568,12 +5607,13 @@ fn populate_into(
     let clone_started_nanos = super::integrity::now_nanos();
     let materialized_metadata_integrity = match adopted {
         Some(digests) => Some(digests),
-        None => materialize_into_with_integrity(
+        None => materialize_into_with_integrity_and_hardlinks(
             object.materialize_dir,
             &pkg_dir,
             local_source,
             object.fresh_object_integrity.is_none(),
             object.allow_parallel_files,
+            object.allow_hardlinks,
         )?,
     };
     timings.materialize_ms = materialize_start.elapsed().as_millis();
