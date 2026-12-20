@@ -8,12 +8,13 @@
 //! output.
 
 use super::{
-    CacheMeta, MAX_CACHE_ARCHIVE_ENTRIES, MAX_CACHE_ENTRY_BYTES, MAX_CACHE_LOG_BYTES,
-    OUTPUTS_ARCHIVE_NAME, PublishedCacheEntry, append_bytes, archive_decoder, archive_encoder,
-    cache_entry_lock_path, cache_meta_json, check_archive_size_limits, create_private_cache_file,
-    directory_identity, finish_archive_stream, open_cache_entry, open_cache_entry_file,
-    open_task_cache, publish_cache_entry, read_cache_log, read_cache_meta, read_entry_to_string,
-    sync_file, validate_archive_entry_type, validate_archive_path, validate_cache_key,
+    CacheMeta, MAX_CACHE_ARCHIVE_BYTES, MAX_CACHE_ARCHIVE_ENTRIES, MAX_CACHE_ENTRY_BYTES,
+    MAX_CACHE_LOG_BYTES, OUTPUTS_ARCHIVE_NAME, PublishedCacheEntry, append_bytes, archive_decoder,
+    archive_encoder, cache_entry_lock_path, cache_meta_json, check_archive_size_limits,
+    create_private_cache_file, directory_identity, finish_archive_stream, local_archive_encoder,
+    manifest, normalize_archive_path, open_cache_entry, open_cache_entry_file, open_task_cache,
+    publish_cache_entry, read_cache_log, read_cache_meta, read_entry_to_string, sync_file,
+    validate_archive_entry_type, validate_archive_path, validate_cache_key,
     validate_local_cache_entry, validate_text_entry_size, write_cache_meta,
     write_private_cache_file,
 };
@@ -29,6 +30,7 @@ const REMOTE_STDERR: &str = ".lpm-cache/stderr.log";
 fn archive_limits() -> lpm_extractor::TarArchiveLimits {
     lpm_extractor::TarArchiveLimits {
         max_entry_bytes: MAX_CACHE_ENTRY_BYTES,
+        max_total_entry_bytes: MAX_CACHE_ARCHIVE_BYTES,
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     }
 }
@@ -178,8 +180,15 @@ fn write_local_entry_from_remote_artifact(
     let mut stdout = None;
     let mut stderr = None;
     let mut outputs: Option<
-        tar::Builder<zstd::stream::write::Encoder<'static, std::io::BufWriter<std::fs::File>>>,
+        tar::Builder<
+            zstd::stream::write::Encoder<
+                'static,
+                manifest::HashingWriter<std::io::BufWriter<std::fs::File>>,
+            >,
+        >,
     > = None;
+    let mut manifest_entries: Vec<manifest::OutputManifestEntry> = Vec::new();
+    let mut manifest_eligible = true;
     let mut output_file_count = 0;
     let mut total_bytes = 0;
 
@@ -219,15 +228,32 @@ fn write_local_entry_from_remote_artifact(
         validate_output_entry(&entry, &path, &mut total_bytes, label)?;
         let builder = match &mut outputs {
             Some(builder) => builder,
-            empty => empty.insert(tar::Builder::new(archive_encoder(
-                std::io::BufWriter::with_capacity(
+            empty => empty.insert(tar::Builder::new(local_archive_encoder(
+                manifest::HashingWriter::new(std::io::BufWriter::with_capacity(
                     super::ARCHIVE_IO_BUFFER_BYTES,
                     create_private_cache_file(staging, OUTPUTS_ARCHIVE_NAME)?,
-                ),
+                )),
                 "task cache archive",
             )?)),
         };
-        copy_entry(builder, &mut entry, &relative)?;
+        let (size, mtime_secs, mode, blake3) =
+            copy_entry_with_hash(builder, &mut entry, &relative)?;
+        if manifest_eligible {
+            if let Some(mtime_secs) = mtime_secs
+                && normalize_archive_path(&relative, label)
+                    .is_ok_and(|normalized| normalized == relative)
+            {
+                manifest_entries.push(manifest::OutputManifestEntry {
+                    relative,
+                    size,
+                    mtime_secs,
+                    mode,
+                    blake3,
+                });
+            } else {
+                manifest_eligible = false;
+            }
+        }
         output_file_count += 1;
         Ok(std::ops::ControlFlow::<()>::Continue(()))
     })?;
@@ -262,14 +288,36 @@ fn write_local_entry_from_remote_artifact(
         stderr.ok_or_else(|| LpmError::Task(format!("{label} is missing {REMOTE_STDERR}")))?;
 
     if let Some(builder) = outputs {
-        let buffered = builder
+        let hashing = builder
             .into_inner()
             .and_then(zstd::stream::write::Encoder::finish)
             .map_err(|e| LpmError::Task(format!("failed to finish task cache archive: {e}")))?;
+        let (buffered, archive_blake3, archive_size) = hashing.into_inner_and_summary();
         let file = buffered
             .into_inner()
             .map_err(|error| LpmError::Io(error.into_error()))?;
         sync_file(&file)?;
+        if manifest_eligible {
+            manifest_entries.sort_by(|a, b| a.relative.cmp(&b.relative));
+            let unique_sorted = manifest_entries
+                .windows(2)
+                .all(|pair| pair[0].relative < pair[1].relative);
+            if unique_sorted {
+                let output_manifest = manifest::OutputManifest {
+                    cache_key: key.to_owned(),
+                    archive_size,
+                    archive_blake3,
+                    entries: manifest_entries,
+                };
+                if let Some(manifest_bytes) = output_manifest.encode() {
+                    write_private_cache_file(
+                        staging,
+                        manifest::OUTPUTS_MANIFEST_NAME,
+                        &manifest_bytes,
+                    )?;
+                }
+            }
+        }
     }
     write_private_cache_file(staging, "stdout.log", stdout.as_bytes())?;
     write_private_cache_file(staging, "stderr.log", stderr.as_bytes())?;
@@ -297,4 +345,23 @@ fn copy_entry<R: Read, W: Write>(
     builder
         .append_data(&mut header, path, entry)
         .map_err(|e| LpmError::Task(format!("failed to add {} to archive: {e}", path.display())))
+}
+
+/// Appends `entry` under `path`, keeping its mode, times and size, and returns
+/// the archived metadata and BLAKE3 digest for the local output manifest.
+fn copy_entry_with_hash<R: Read, W: Write>(
+    builder: &mut tar::Builder<W>,
+    entry: &mut lpm_extractor::BoundedTarEntry<'_, R>,
+    path: &Path,
+) -> Result<(u64, Option<u64>, u32, [u8; 32]), LpmError> {
+    let mut header = entry.header().clone();
+    let size = header.size().unwrap_or(0);
+    let mtime_secs = header.mtime().ok();
+    let mode = header.mode().unwrap_or(0o644);
+    let mut hashing = manifest::HashingReader::new(entry);
+    builder
+        .append_data(&mut header, path, &mut hashing)
+        .map_err(|e| LpmError::Task(format!("failed to add {} to archive: {e}", path.display())))?;
+    let (_, digest) = hashing.into_inner_and_hash();
+    Ok((size, mtime_secs, mode, digest))
 }

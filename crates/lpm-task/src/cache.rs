@@ -10,7 +10,7 @@
 //!     outputs.tar.zst ← archived output files
 //! ```
 
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::Dir;
 use lpm_common::{LpmError, LpmRoot};
 use sha2::{Digest, Sha256};
@@ -314,6 +314,7 @@ fn ensure_cache_format_version(
             let name = entry.file_name();
             if name == std::ffi::OsStr::new(".locks")
                 || name == std::ffi::OsStr::new(CACHE_FORMAT_VERSION_FILE)
+                || name == std::ffi::OsStr::new(crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME)
             {
                 continue;
             }
@@ -387,6 +388,65 @@ fn open_cache_root(root: &LpmRoot, create: bool) -> Result<Option<(Dir, PathBuf)
         open_or_create_directory_with(&lpm, "cache", create, false, "cache directory")?
             .map(|cache| (cache, root.cache_root())),
     )
+}
+
+/// Opens the project input-hash cache directory under `cache/tasks/.input-hashes`.
+/// When `create` is false, parent and leaf directories are opened read-only
+/// without mutating permissions so callers can reject directories accessible
+/// to other accounts and still read from read-only cache mounts.
+pub(crate) fn open_input_hash_cache_dir(
+    root: &LpmRoot,
+    create: bool,
+) -> Result<Option<(Dir, PathBuf)>, LpmError> {
+    let path = root
+        .cache_tasks()
+        .join(crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME);
+    if !create {
+        let lpm = match Dir::open_ambient_dir(root.root(), cap_std::ambient_authority()) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let cache = match lpm.open_dir_nofollow("cache") {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let tasks = match cache.open_dir_nofollow("tasks") {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        return match tasks.open_dir_nofollow(crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME) {
+            Ok(dir) => Ok(Some((dir, path))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(LpmError::Task(format!(
+                "failed to open task input hash cache directory without following links: {error}"
+            ))),
+        };
+    }
+    let Some(cache) = open_task_cache_raw(root, true)? else {
+        return Ok(None);
+    };
+    let Some(dir) = open_or_create_directory_with(
+        &cache.tasks,
+        crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME,
+        true,
+        false,
+        "task input hash cache directory",
+    )?
+    else {
+        return Ok(None);
+    };
+    #[cfg(windows)]
+    {
+        lpm_common::owner_only::protect_owner_only_directory(&dir).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to protect task input hash cache directory: {error}"
+            ))
+        })?;
+    }
+    Ok(Some((dir, path)))
 }
 
 fn open_or_create_directory(
@@ -747,22 +807,36 @@ fn restore_cache_locked_if(
             "cache entry is missing outputs archive".into(),
         ));
     }
-    let accepted = if let Some(archive) = archive {
-        #[cfg(test)]
-        wait_for_cache_race_barrier(
-            &CACHE_FILE_READ_RACE_BARRIER,
-            &entry.path.join(OUTPUTS_ARCHIVE_NAME),
-        );
-        restore_archive_with_expected_count_if(
+    let mut validate = Some(validate);
+    let accepted = if let Some(mut archive) = archive {
+        if let Some(fast_accepted) = manifest::try_fast_noop_restore(
             root,
-            archive,
-            project,
+            entry,
+            key,
+            &mut archive,
             meta.output_file_count,
+            project,
             output_globs,
-            || validate(&meta),
-        )?
+            || validate.take().expect("validate called once")(&meta),
+        )? {
+            fast_accepted
+        } else {
+            #[cfg(test)]
+            wait_for_cache_race_barrier(
+                &CACHE_FILE_READ_RACE_BARRIER,
+                &entry.path.join(OUTPUTS_ARCHIVE_NAME),
+            );
+            restore_archive_with_expected_count_if(
+                root,
+                archive,
+                project,
+                meta.output_file_count,
+                output_globs,
+                || validate.take().expect("validate called once")(&meta),
+            )?
+        }
     } else {
-        validate(&meta)?
+        validate.take().expect("validate called once")(&meta)?
     };
     if !accepted {
         return Ok(LocalRestore::Declined);
@@ -1073,7 +1147,12 @@ fn store_cache_locked(
             0
         } else {
             let mut archive = create_private_cache_file(open, OUTPUTS_ARCHIVE_NAME)?;
-            create_archive_in_file(project_dir, output_globs, &mut archive)?
+            let (count, output_manifest) =
+                create_archive_in_file_with_manifest(key, project_dir, output_globs, &mut archive)?;
+            if let Some(manifest_bytes) = output_manifest.encode() {
+                write_private_cache_file(open, manifest::OUTPUTS_MANIFEST_NAME, &manifest_bytes)?;
+            }
+            count
         };
         write_cache_meta(
             open,
@@ -1350,7 +1429,7 @@ fn open_cache_entry_file(
     label: &str,
 ) -> Result<Option<std::fs::File>, LpmError> {
     let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
     let file = match entry.dir.open_with(name, &options) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1404,6 +1483,16 @@ fn validate_local_cache_entry(cache: &OpenTaskCache, key: &str) -> Result<CacheM
             "cache entry is missing outputs archive".into(),
         ));
     }
+    let archive_size = archive
+        .as_ref()
+        .map(|file| file.metadata().map(|m| m.len()))
+        .transpose()?;
+    manifest::validate_entry_manifest_if_present(
+        &entry,
+        key,
+        meta.output_file_count,
+        archive_size,
+    )?;
     let actual_count = archive
         .map(|archive| scan_cache_archive(archive, "task cache archive"))
         .transpose()?
@@ -1821,6 +1910,7 @@ fn restore_remote_artifact_locked_if(
     let mut stderr: Option<String> = None;
     let archive_limits = lpm_extractor::TarArchiveLimits {
         max_entry_bytes: MAX_CACHE_ENTRY_BYTES,
+        max_total_entry_bytes: MAX_CACHE_ARCHIVE_BYTES,
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     };
 
@@ -2112,20 +2202,39 @@ fn create_archive(
     Ok(file_count)
 }
 
+#[cfg(test)]
 fn create_archive_in_file(
     project_dir: &Path,
     output_globs: &[String],
     file: &mut std::fs::File,
 ) -> Result<usize, LpmError> {
+    create_archive_in_file_with_manifest("0", project_dir, output_globs, file)
+        .map(|(count, _)| count)
+}
+
+fn create_archive_in_file_with_manifest(
+    cache_key: &str,
+    project_dir: &Path,
+    output_globs: &[String],
+    file: &mut std::fs::File,
+) -> Result<(usize, manifest::OutputManifest), LpmError> {
     #[cfg(test)]
     ARCHIVES_BUILT.set(ARCHIVES_BUILT.get() + 1);
     file.set_len(0)?;
     file.rewind()?;
     let buffered = std::io::BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, file);
-    let enc = archive_encoder(buffered, "task cache archive")?;
+    let hashing = manifest::HashingWriter::new(buffered);
+    let enc = local_archive_encoder(hashing, "task cache archive")?;
     let mut builder = tar::Builder::new(enc);
 
-    let file_count = append_output_files(&mut builder, project_dir, output_globs, None)?;
+    let mut manifest_entries = Vec::new();
+    let file_count = append_output_files_with_manifest(
+        &mut builder,
+        project_dir,
+        output_globs,
+        None,
+        Some(&mut manifest_entries),
+    )?;
 
     builder
         .finish()
@@ -2133,22 +2242,32 @@ fn create_archive_in_file(
     let encoder = builder
         .into_inner()
         .map_err(|e| LpmError::Task(format!("failed to finish task cache archive: {e}")))?;
-    let buffered = encoder
+    let hashing = encoder
         .finish()
         .map_err(|e| LpmError::Task(format!("failed to finish task cache zstd stream: {e}")))?;
+    let (buffered, archive_blake3, archive_size) = hashing.into_inner_and_summary();
     let file = buffered
         .into_inner()
         .map_err(|error| LpmError::Io(error.into_error()))?;
     sync_file(file)?;
     file.rewind()?;
-    Ok(file_count)
+    Ok((
+        file_count,
+        manifest::OutputManifest {
+            cache_key: cache_key.to_owned(),
+            archive_size,
+            archive_blake3,
+            entries: manifest_entries,
+        },
+    ))
 }
 
-fn append_output_files<W: Write>(
+fn append_output_files_with_manifest<W: Write>(
     builder: &mut tar::Builder<W>,
     project_dir: &Path,
     output_globs: &[String],
     archive_prefix: Option<&Path>,
+    manifest_entries: Option<&mut Vec<manifest::OutputManifestEntry>>,
 ) -> Result<usize, LpmError> {
     let canonical_project = std::fs::canonicalize(project_dir).map_err(|error| {
         LpmError::Task(format!(
@@ -2159,17 +2278,19 @@ fn append_output_files<W: Write>(
     let project = Dir::open_ambient_dir(&canonical_project, cap_std::ambient_authority())?;
     let output_files = collect_output_files(project_dir, output_globs)?;
 
-    append_collected_output_files(
+    append_collected_output_files_with_manifest(
         builder,
         project_dir,
         &project,
         &output_files,
         archive_prefix,
+        manifest_entries,
     )?;
 
     Ok(output_files.len())
 }
 
+#[cfg(test)]
 fn append_collected_output_files<W: Write>(
     builder: &mut tar::Builder<W>,
     project_dir: &Path,
@@ -2177,21 +2298,41 @@ fn append_collected_output_files<W: Write>(
     output_files: &[PathBuf],
     archive_prefix: Option<&Path>,
 ) -> Result<(), LpmError> {
+    append_collected_output_files_with_manifest(
+        builder,
+        project_dir,
+        project,
+        output_files,
+        archive_prefix,
+        None,
+    )
+}
+
+fn append_collected_output_files_with_manifest<W: Write>(
+    builder: &mut tar::Builder<W>,
+    project_dir: &Path,
+    project: &Dir,
+    output_files: &[PathBuf],
+    archive_prefix: Option<&Path>,
+    mut manifest_entries: Option<&mut Vec<manifest::OutputManifestEntry>>,
+) -> Result<(), LpmError> {
     let mut total_bytes = 0;
     let mut cached_parent: Option<(PathBuf, Dir)> = None;
+    if let Some(entries) = manifest_entries.as_mut() {
+        entries.reserve(output_files.len());
+    }
 
     for relative in output_files {
         let archive_name =
             archive_prefix.map_or_else(|| relative.clone(), |prefix| prefix.join(relative));
         #[cfg(test)]
         wait_for_cache_race_barrier(&SNAPSHOT_RACE_BARRIER, &project_dir.join(relative));
-        let mut source = open_project_file_nofollow_cached(
+        let (mut source, metadata) = open_project_file_nofollow_cached(
             project,
             &mut cached_parent,
             relative,
             "task output",
         )?;
-        let metadata = source.metadata()?;
         let size = metadata.len();
         let identity = crate::hasher::archive_metadata_identity_bytes(&source, &metadata);
         check_archive_size_limits(size, &mut total_bytes, relative, "task output archive")?;
@@ -2202,23 +2343,36 @@ fn append_collected_output_files<W: Write>(
         header.set_entry_type(tar::EntryType::Regular);
         header.set_size(size);
         header.set_cksum();
-        {
-            let mut limited = (&mut source).take(size);
+        let archived_mtime = header.mtime().unwrap_or(0);
+        let archived_mode = header.mode().unwrap_or(0o644);
+        let blake3 = {
+            let buffered_source = std::io::BufReader::with_capacity(
+                ARCHIVE_IO_BUFFER_BYTES.min(
+                    usize::try_from(size)
+                        .unwrap_or(ARCHIVE_IO_BUFFER_BYTES)
+                        .max(1),
+                ),
+                (&mut source).take(size),
+            );
+            let mut reader = manifest::HashingReader::new(buffered_source);
             builder
-                .append_data(&mut header, &archive_name, &mut limited)
+                .append_data(&mut header, &archive_name, &mut reader)
                 .map_err(|error| {
                     LpmError::Task(format!(
                         "failed to add {} to archive: {error}",
                         project_dir.join(relative).display()
                     ))
                 })?;
+            let (buffered_source, digest) = reader.into_inner_and_hash();
+            let limited = buffered_source.into_inner();
             if limited.limit() != 0 {
                 return Err(LpmError::Task(format!(
                     "task output became shorter while archiving: {}",
                     project_dir.join(relative).display()
                 )));
             }
-        }
+            digest
+        };
         let mut extra = [0u8; 1];
         let final_metadata = source.metadata()?;
         if source.read(&mut extra)? != 0
@@ -2228,6 +2382,15 @@ fn append_collected_output_files<W: Write>(
                 "task output changed while archiving: {}",
                 project_dir.join(relative).display()
             )));
+        }
+        if let Some(entries) = manifest_entries.as_mut() {
+            entries.push(manifest::OutputManifestEntry {
+                relative: relative.clone(),
+                size,
+                mtime_secs: archived_mtime,
+                mode: archived_mode,
+                blake3,
+            });
         }
     }
 
@@ -2301,7 +2464,7 @@ fn open_project_file_nofollow_cached(
     cached_parent: &mut Option<(PathBuf, Dir)>,
     relative: &Path,
     label: &str,
-) -> Result<std::fs::File, LpmError> {
+) -> Result<(std::fs::File, std::fs::Metadata), LpmError> {
     let parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
     let file_name = relative
         .file_name()
@@ -2332,20 +2495,24 @@ fn open_project_file_nofollow_cached(
         .expect("cached parent was populated")
         .1;
     let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    let file = parent.open_with(file_name, &options).map_err(|error| {
-        LpmError::Task(format!(
-            "failed to open {label} {} without following links: {error}",
-            relative.display()
-        ))
-    })?;
-    if !file.metadata()?.is_file() {
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+    let file = parent
+        .open_with(file_name, &options)
+        .map_err(|error| {
+            LpmError::Task(format!(
+                "failed to open {label} {} without following links: {error}",
+                relative.display()
+            ))
+        })?
+        .into_std();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(LpmError::Task(format!(
             "{label} is not a real file: {}",
             relative.display()
         )));
     }
-    Ok(file.into_std())
+    Ok((file, metadata))
 }
 
 fn append_bytes<W: Write>(
@@ -2484,6 +2651,7 @@ fn is_never_an_output(path: &Path) -> bool {
 pub(super) const OUTPUTS_ARCHIVE_NAME: &str = "outputs.tar.zst";
 const ARCHIVE_IO_BUFFER_BYTES: usize = 64 * 1024;
 const ARCHIVE_ZSTD_LEVEL: i32 = 3;
+const LOCAL_ARCHIVE_ZSTD_LEVEL: i32 = 1;
 // Level 3 uses at most an 8 MiB window; capping prevents oversized window allocations on untrusted remote artifacts.
 const ARCHIVE_ZSTD_WINDOW_LOG_MAX: u32 = 23;
 const MAX_ARCHIVE_TRAILING_ZERO_BYTES: usize = 16 * 1024;
@@ -2492,7 +2660,22 @@ pub(super) fn archive_encoder<W: Write>(
     writer: W,
     label: &str,
 ) -> Result<zstd::stream::write::Encoder<'static, W>, LpmError> {
-    let mut encoder = zstd::stream::write::Encoder::new(writer, ARCHIVE_ZSTD_LEVEL)
+    archive_encoder_with_level(writer, ARCHIVE_ZSTD_LEVEL, label)
+}
+
+fn local_archive_encoder<W: Write>(
+    writer: W,
+    label: &str,
+) -> Result<zstd::stream::write::Encoder<'static, W>, LpmError> {
+    archive_encoder_with_level(writer, LOCAL_ARCHIVE_ZSTD_LEVEL, label)
+}
+
+fn archive_encoder_with_level<W: Write>(
+    writer: W,
+    level: i32,
+    label: &str,
+) -> Result<zstd::stream::write::Encoder<'static, W>, LpmError> {
+    let mut encoder = zstd::stream::write::Encoder::new(writer, level)
         .map_err(|e| LpmError::Task(format!("failed to initialize {label} zstd encoder: {e}")))?;
     encoder
         .include_checksum(true)
@@ -2500,11 +2683,45 @@ pub(super) fn archive_encoder<W: Write>(
     Ok(encoder)
 }
 
+/// Bounds total decompressed bytes produced by a zstd decoder so PAX metadata
+/// bombs or skipped entries in a refused remote artifact cannot exhaust CPU/I/O.
+pub(super) struct BoundedDecompressReader<R> {
+    inner: R,
+    remaining: u64,
+    label: String,
+}
+
+impl<R: Read> Read for BoundedDecompressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_read = usize::try_from(self.remaining.saturating_add(1).min(buf.len() as u64))
+            .unwrap_or(buf.len());
+        let n = self.inner.read(&mut buf[..max_read])?;
+        if n as u64 > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} exceeds maximum decompressed stream size ({MAX_CACHE_ARCHIVE_DECOMPRESSED_BYTES} bytes)",
+                    self.label
+                ),
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 pub(super) fn archive_decoder<R: Read>(
     reader: R,
     label: &str,
-) -> Result<std::io::BufReader<zstd::stream::read::Decoder<'static, std::io::BufReader<R>>>, LpmError>
-{
+) -> Result<
+    std::io::BufReader<
+        BoundedDecompressReader<zstd::stream::read::Decoder<'static, std::io::BufReader<R>>>,
+    >,
+    LpmError,
+> {
     let mut decoder = zstd::stream::read::Decoder::with_buffer(std::io::BufReader::with_capacity(
         ARCHIVE_IO_BUFFER_BYTES,
         reader,
@@ -2517,9 +2734,14 @@ pub(super) fn archive_decoder<R: Read>(
                 "failed to configure {label} zstd window limit: {e}"
             ))
         })?;
+    let bounded = BoundedDecompressReader {
+        inner: decoder,
+        remaining: MAX_CACHE_ARCHIVE_DECOMPRESSED_BYTES,
+        label: label.to_owned(),
+    };
     Ok(std::io::BufReader::with_capacity(
         ARCHIVE_IO_BUFFER_BYTES,
-        decoder,
+        bounded,
     ))
 }
 
@@ -2560,12 +2782,16 @@ const MAX_CACHE_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Hard cap on all restored bytes from one cache archive.
 const MAX_CACHE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Aggregate decompressed stream budget covering `MAX_CACHE_ARCHIVE_BYTES`
+/// payload plus tar headers, padding, and GNU long-name blocks for up to 100k entries.
+const MAX_CACHE_ARCHIVE_DECOMPRESSED_BYTES: u64 = MAX_CACHE_ARCHIVE_BYTES + 512 * 1024 * 1024;
 
 /// Hard cap on entries from one cache archive.
 const MAX_CACHE_ARCHIVE_ENTRIES: usize = 100_000;
 
 const RESTORE_TEMP_PREFIX: &str = ".lpm-cache-restore-";
 mod artifact;
+mod manifest;
 mod restore;
 
 pub use artifact::{store_cache_from_remote_artifact, write_remote_artifact_from_local_entry};

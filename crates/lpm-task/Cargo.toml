@@ -13,8 +13,10 @@ lpm-extractor = { workspace = true }
 lpm-workspace = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+blake3 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 globset = { workspace = true }

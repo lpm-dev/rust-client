@@ -85,6 +85,7 @@ fn stage_cache_archive_with_project(
     let mut staged = StagedOutputs::new_with_project(root, project)?;
     let archive_limits = lpm_extractor::TarArchiveLimits {
         max_entry_bytes: MAX_CACHE_ENTRY_BYTES,
+        max_total_entry_bytes: MAX_CACHE_ARCHIVE_BYTES,
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     };
 
@@ -114,6 +115,7 @@ pub(super) fn scan_cache_archive(
     let mut file_count = 0;
     let archive_limits = lpm_extractor::TarArchiveLimits {
         max_entry_bytes: MAX_CACHE_ENTRY_BYTES,
+        max_total_entry_bytes: MAX_CACHE_ARCHIVE_BYTES,
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     };
 
@@ -2186,14 +2188,68 @@ fn read_restore_journal_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, Lpm
     Ok(u32::from_le_bytes(encoded))
 }
 
+pub(super) fn has_pending_restore_registration(
+    root: &LpmRoot,
+    canonical_project: &Path,
+) -> Result<bool, LpmError> {
+    let Some((cache, _)) = open_cache_root(root, false)? else {
+        return Ok(false);
+    };
+    let Some(registry_dir) = open_or_create_directory_with(
+        &cache,
+        RESTORE_REGISTRY_DIR,
+        false,
+        false,
+        "task cache restore registry",
+    )?
+    else {
+        return Ok(false);
+    };
+    let mut hasher = Sha256::new();
+    hash_path_identity(&mut hasher, canonical_project);
+    let name = format!("{}.bin", hex::encode(hasher.finalize()));
+    match registry_dir.symlink_metadata(&name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn has_active_restore_test_hooks(archive_path: &Path, canonical_project: &Path) -> bool {
+    let any_barrier = |mutex: &std::sync::Mutex<Vec<CacheRaceBarrier>>, prefix: &Path| {
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|b| b.target == prefix || b.target.starts_with(prefix))
+    };
+    if any_barrier(&CACHE_FILE_READ_RACE_BARRIER, archive_path)
+        || any_barrier(&RESTORE_RACE_BARRIER, canonical_project)
+        || any_barrier(&STAGED_OUTPUT_RACE_BARRIER, canonical_project)
+        || any_barrier(&PUBLISHED_OUTPUT_RACE_BARRIER, canonical_project)
+    {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if any_barrier(&STAGED_TREE_RACE_BARRIER, canonical_project) {
+        return true;
+    }
+    STAGED_FILE_FINALIZE_FAILURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|failure| failure.project == canonical_project)
+}
+
 #[cfg(unix)]
-fn restore_journal_path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
+pub(super) fn restore_journal_path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
     use std::os::unix::ffi::OsStrExt;
     std::borrow::Cow::Borrowed(path.as_os_str().as_bytes())
 }
 
 #[cfg(windows)]
-fn restore_journal_path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
+pub(super) fn restore_journal_path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
     use std::os::windows::ffi::OsStrExt;
     let mut bytes = Vec::new();
     for unit in path.as_os_str().encode_wide() {
@@ -2207,13 +2263,13 @@ fn restore_journal_path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
     clippy::unnecessary_wraps,
     reason = "the Windows implementation rejects malformed UTF-16 path bytes"
 )]
-fn restore_journal_path_from_bytes(bytes: &[u8]) -> Result<PathBuf, LpmError> {
+pub(super) fn restore_journal_path_from_bytes(bytes: &[u8]) -> Result<PathBuf, LpmError> {
     use std::os::unix::ffi::OsStringExt;
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
 }
 
 #[cfg(windows)]
-fn restore_journal_path_from_bytes(bytes: &[u8]) -> Result<PathBuf, LpmError> {
+pub(super) fn restore_journal_path_from_bytes(bytes: &[u8]) -> Result<PathBuf, LpmError> {
     use std::os::windows::ffi::OsStringExt;
     let (pairs, []) = bytes.as_chunks::<2>() else {
         return Err(LpmError::Task(

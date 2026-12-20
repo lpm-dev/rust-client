@@ -13,5 +13,6 @@ pub mod affected;
 pub mod cache;
 pub mod filter;
 pub mod graph;
+mod hash_cache;
 pub mod hasher;
 pub mod watch;
