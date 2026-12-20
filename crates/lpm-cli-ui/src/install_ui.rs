@@ -279,7 +279,6 @@ pub const fn assert_positional_terminal_format(format: &str) {
     }
 }
 
-#[doc(hidden)]
 mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::install_ui::TerminalFragment {}
@@ -305,6 +304,7 @@ mod sealed {
     impl Sealed for bool {}
 }
 
+#[doc(hidden)]
 pub trait TerminalValue: sealed::Sealed {
     fn render_terminal_fragment(&self) -> TerminalFragment;
 }

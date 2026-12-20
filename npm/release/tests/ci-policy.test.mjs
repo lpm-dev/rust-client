@@ -571,14 +571,24 @@ test("lpm-rs unit tests run in parallel processes, never serially in one", () =>
     "the Windows gate must run every lpm-rs unit test",
   );
   const cliLibStep = ciStep(gate, "Windows CLI library crate tests") ?? "";
+  assert.match(
+    cliLibStep,
+    /python scripts\/ci\/nextest-run\.py --locked\b/,
+    "the Windows CLI library crate step must run nextest with --locked",
+  );
+  assert.doesNotMatch(
+    cliLibStep,
+    /--no-run\b/,
+    "the Windows CLI library crate step must execute tests, not compile only",
+  );
   const cliLibCrates = fs.readdirSync(path.join(repoRoot, "crates"))
-    .filter((name) => name.startsWith("lpm-cli-"))
+    .filter((name) => name.startsWith("lpm-cli-") && fs.existsSync(path.join(repoRoot, "crates", name, "Cargo.toml")))
     .sort();
   assert.ok(cliLibCrates.length > 0, "expected extracted lpm-cli-* workspace crates");
   for (const crateName of cliLibCrates) {
     assert.match(
       cliLibStep,
-      new RegExp(`-p ${crateName}\\b`),
+      new RegExp(`-p ${crateName}(?![\\w-])`),
       `the Windows gate must run unit tests for extracted CLI crate ${crateName}`,
     );
   }

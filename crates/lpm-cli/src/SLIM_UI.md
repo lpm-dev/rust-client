@@ -3,7 +3,7 @@
 The contract every non-interactive `lpm` command should follow. The
 worked reference implementation is the install pipeline:
 [`install_ui.rs`](../../lpm-cli-ui/src/install_ui.rs) + the call sites in
-[`commands/install.rs`](./commands/install.rs).
+[`commands/install/mod.rs`](./commands/install/mod.rs).
 
 Read this before rewriting human output for any command.
 
@@ -165,7 +165,7 @@ Read the install pipeline as the worked example:
 
 - [`install_ui.rs`](../../lpm-cli-ui/src/install_ui.rs) — the module + module-doc that
   spells out the design contract again at the source.
-- [`commands/install.rs`](./commands/install.rs) — search for
+- [`commands/install/mod.rs`](./commands/install/mod.rs) — search for
   `install_ui::` to see every call site in context.
 
 The progression of the install command's output across the rewrite —

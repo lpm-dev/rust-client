@@ -3,7 +3,8 @@
 # Linux runs every workspace crate on each pull request, so focused macOS builds
 # only the crates whose manifest, build script, or source has macOS-specific or
 # non-Linux Unix code, plus required crates that exercise macOS filesystem/CLI
-# behavior without a cfg marker (`lpm-cli`, `lpm-workspace`, `lpm-integration-tests`).
+# behavior without a cfg marker (`lpm-cli`, extracted `lpm-cli-*` crates,
+# `lpm-workspace`, `lpm-integration-tests`).
 # Release verification (`suite: full`) still runs the entire workspace on macOS.
 set -euo pipefail
 
