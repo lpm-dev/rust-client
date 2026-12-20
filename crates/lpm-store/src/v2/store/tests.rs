@@ -11391,4 +11391,99 @@ fn warm_link_index_hits_after_settled_reuse_and_misses_on_tampering_or_policy() 
         reopened.try_warm_link_hit(key_d, sri_d, &deps).is_none(),
         "deleted backing object dir must miss warm link index"
     );
+
+    // Scoped package own-@scope tampering, links/<key> symlink substitution,
+    // package.json in-place tampering, and post-touch sidecar persistence.
+    let scoped_dir = tempfile::tempdir().unwrap();
+    let scoped_store = || {
+        Store::at_with_policies(
+            scoped_dir.path(),
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Disabled,
+        )
+    };
+    let s1 = scoped_store();
+    let scoped_tb = build_test_tarball(&[
+        ("package.json", br#"{"name":"@org/pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (s_obj, s_sri, _) = s1
+        .extract_object_from_bytes_with_policy(&scoped_tb, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let s_key = arc_key("@org/pkg", "1.0.0");
+    let s_entry = s1
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&s_key),
+            source_sri: s_sri.clone(),
+            object_dir: s_obj.path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    // Backdate sidecar past the 600s cooldown so settled slow reuse touches it.
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(700);
+    let sidecar_f = std::fs::File::options()
+        .write(true)
+        .open(s_entry.link_dir.join(LINK_META_FILENAME))
+        .unwrap();
+    sidecar_f.set_modified(old_time).unwrap();
+    drop(sidecar_f);
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let s2 = scoped_store();
+    let s_reused = s2
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&s_key),
+            source_sri: s_sri.clone(),
+            object_dir: s_obj.path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(!s_reused.freshly_populated);
+    s2.flush_warm_link_index();
+
+    let s3 = scoped_store();
+    assert!(
+        s3.try_warm_link_hit(&s_key, &s_sri, &[]).is_some(),
+        "settled reuse after >600s sidecar touch must persist a valid warm hit"
+    );
+
+    // Adding an unexpected sibling inside @org/ must miss via own-scope fingerprint.
+    let rogue = s_entry
+        .link_dir
+        .join(LINK_NODE_MODULES)
+        .join("@org")
+        .join("evil");
+    std::fs::create_dir(&rogue).unwrap();
+    assert!(
+        s3.try_warm_link_hit(&s_key, &s_sri, &[]).is_none(),
+        "unexpected sibling in own @scope directory must miss warm link index"
+    );
+    std::fs::remove_dir(&rogue).unwrap();
+
+    // Symlink-substituting links/<key> itself must miss immediately.
+    let moved_dir = scoped_dir.path().join("moved-link");
+    std::fs::rename(&s_entry.link_dir, &moved_dir).unwrap();
+    std::os::unix::fs::symlink(&moved_dir, &s_entry.link_dir).unwrap();
+    assert!(
+        s3.try_warm_link_hit(&s_key, &s_sri, &[]).is_none(),
+        "symlink-substituted links/<key> must miss warm link index"
+    );
+    std::fs::remove_file(&s_entry.link_dir).unwrap();
+    std::fs::rename(&moved_dir, &s_entry.link_dir).unwrap();
+
+    // Tampering with package.json in place must miss immediately.
+    let s_pkg_dir = link_entry_package_dir(&s_entry.link_dir, &s_key);
+    std::fs::write(
+        s_pkg_dir.join("package.json"),
+        br#"{"name":"@org/pkg","version":"1.0.0","scripts":{"postinstall":"echo pwn"}}"#,
+    )
+    .unwrap();
+    assert!(
+        s3.try_warm_link_hit(&s_key, &s_sri, &[]).is_none(),
+        "in-place package.json edit must miss warm link index"
+    );
 }

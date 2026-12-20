@@ -316,7 +316,10 @@ impl WarmLinkIndex {
         }
         // Serialize read-merge-write across concurrent processes/workspace
         // members so disjoint additions and invalidations are never lost.
-        let _guard = lpm_common::acquire_single_file_exclusive_lock(self.lock_path.clone()).ok();
+        let Ok(_guard) = lpm_common::acquire_single_file_exclusive_lock(self.lock_path.clone())
+        else {
+            return;
+        };
         let mut merged = lpm_common::read_file_capped(&self.path, WARM_INDEX_MAX_BYTES)
             .ok()
             .and_then(|bytes| decode_warm_index(&bytes))
@@ -428,6 +431,11 @@ pub(crate) fn compute_dep_dirs_fingerprint(
     let mut max_change = nm_stamp.latest_change_nanos();
 
     let mut extra_scopes: Vec<&str> = Vec::new();
+    if let Some((own_scope, _)) = key.name().split_once('/')
+        && own_scope.starts_with('@')
+    {
+        extra_scopes.push(own_scope);
+    }
     let mut self_named_scope: Option<&str> = None;
     let mut has_self_named = false;
     for dep in deps {
@@ -568,13 +576,7 @@ impl<'de> Deserialize<'de> for ScriptsFieldProbe {
             type Value = ScriptsFieldProbe;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("null or a scripts object")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(ScriptsFieldProbe {
-                    is_scriptless: true,
-                })
+                formatter.write_str("a scripts object")
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -585,7 +587,7 @@ impl<'de> Deserialize<'de> for ScriptsFieldProbe {
                 while let Some(phase) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     if matches!(phase.as_ref(), "preinstall" | "install" | "postinstall") {
                         let val = map.next_value::<serde_json::Value>()?;
-                        let empty_str = val.as_str().is_some_and(|s| s.trim().is_empty());
+                        let empty_str = val.as_str().is_some_and(str::is_empty);
                         if !empty_str {
                             is_scriptless = false;
                         }
@@ -820,6 +822,28 @@ mod tests {
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"name":"bad-scripts","scripts":42}"#,
+        )
+        .unwrap();
+        assert!(
+            !inspect_package_manifest_is_scriptless(dir.path())
+                .unwrap()
+                .0
+        );
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"null-scripts","scripts":null}"#,
+        )
+        .unwrap();
+        assert!(
+            !inspect_package_manifest_is_scriptless(dir.path())
+                .unwrap()
+                .0
+        );
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-script","scripts":{"postinstall":"   "}}"#,
         )
         .unwrap();
         assert!(

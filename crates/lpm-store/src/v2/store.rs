@@ -1394,15 +1394,33 @@ impl Store {
             return None;
         }
         let final_dir = self.paths.link_dir(key);
-        // Ensure the links tier itself is hardened and not symlink-substituted.
-        if harden_tier_of(&final_dir, "links").is_err() {
+        let (lock_path, existing_read_lock) = self
+            .try_acquire_existing_build_entry_read_lock(&key.digest_hex())
+            .ok()?;
+        let lock_held = matches!(existing_read_lock, ExistingBuildEntryReadLock::Held(_));
+        let read_only_fs = matches!(
+            existing_read_lock,
+            ExistingBuildEntryReadLock::ReadOnlyFilesystem
+        );
+        // Ensure the links tier is hardened and `links/<key>` itself is a real
+        // directory (not symlink-substituted).
+        if harden_tier_of(&final_dir, "links").is_err()
+            || !is_real_link_directory(&final_dir).unwrap_or(false)
+        {
             return None;
         }
-        // Keep `objects/<sri>` existence invariant intact so missing objects
-        // are re-fetched instead of breaking `--offline` or `lpm store verify`.
+        // Keep `objects/<sri>` tier hardening and existence invariant intact so
+        // missing/incomplete objects are re-fetched instead of breaking `--offline`.
         let object_dir = self.paths.object_dir(source_sri).ok()?;
+        if harden_tier_of(&object_dir, "objects").is_err() {
+            return None;
+        }
         let obj_meta = std::fs::symlink_metadata(&object_dir).ok()?;
         if obj_meta.file_type().is_symlink() || !obj_meta.is_dir() {
+            return None;
+        }
+        let obj_pkg_meta = std::fs::symlink_metadata(object_dir.join("package.json")).ok()?;
+        if obj_pkg_meta.file_type().is_symlink() || !obj_pkg_meta.is_file() {
             return None;
         }
 
@@ -1431,6 +1449,9 @@ impl Store {
         }
         let now_nanos = super::warm_index::now_unix_nanos();
         if !record.is_non_racy_at_lookup(dep_dirs_max_change, now_nanos) {
+            return None;
+        }
+        if !lock_held && !read_only_fs && lock_path.exists() {
             return None;
         }
 
@@ -1492,6 +1513,12 @@ impl Store {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(pkg_dir);
 
+        // Freshly populated entries are always inside the 2s racily-clean
+        // window; skip sidecar/dep-dir stats and wait for the next settled reuse.
+        if freshly_populated {
+            return;
+        }
+
         let sidecar_path = final_dir.join(LINK_META_FILENAME);
         let Ok(sidecar_meta) = std::fs::symlink_metadata(&sidecar_path) else {
             return;
@@ -1509,10 +1536,11 @@ impl Store {
         let (captured_at_secs, captured_at_nanos) = super::warm_index::now_unix_parts();
         let captured_total =
             i128::from(captured_at_secs) * 1_000_000_000 + i128::from(captured_at_nanos);
+        // Exclude `sidecar_stamp` from the racily-clean content window because
+        // `reused_link_entry` may have just touched its mtime for LRU tracking.
         let max_change = pkg_json_stamp
             .latest_change_nanos()
             .max(pkg_dir_stamp.latest_change_nanos())
-            .max(sidecar_stamp.latest_change_nanos())
             .max(dep_dirs_max_change);
         // Never persist a record captured inside the racily-clean window; a
         // subsequent slow-path reuse after the window will record it safely.
@@ -1558,21 +1586,28 @@ impl Store {
     }
 
     pub fn flush_warm_link_index(&self) {
-        let has_tombstones = !self
-            .warm_index
-            .pending_tombstones
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty();
+        let pending = std::mem::take(
+            &mut *self
+                .warm_index
+                .pending_tombstones
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         if let Some(lock) = self.warm_index.index.get() {
-            lock.write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .flush();
-        } else if has_tombstones && self.warm_index_allowed() {
-            self.warm_index_lock()
+            let mut guard = lock
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .flush();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !pending.is_empty() {
+                guard.apply_pending_removals(&pending);
+            }
+            guard.flush();
+        } else if !pending.is_empty()
+            && cfg!(unix)
+            && !super::warm_index::warm_index_disabled_by_env()
+        {
+            let mut idx = super::warm_index::WarmLinkIndex::load(self.paths.root());
+            idx.apply_pending_removals(&pending);
+            idx.flush();
         }
     }
 
@@ -1596,7 +1631,7 @@ impl Store {
 
     /// Lets tests run this store as an install whose project runs install
     /// scripts of its own does, without the process-wide switch.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn distrusting_clone_guards(mut self) -> Self {
         self.distrusts_clone_guards = true;
         self
@@ -3696,6 +3731,9 @@ impl Store {
                         || read_only_fs
                         || (!lock_path.exists() && hit.deferred_heal.is_none()) =>
                 {
+                    timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
+                    let entry =
+                        Self::reused_link_entry(final_dir, hit.sidecar_mtime, total_start, timings);
                     if !require_layout_snapshot
                         && hit.warm_index_eligible
                         && policy == ObjectIntegrityPolicy::Source
@@ -3703,19 +3741,13 @@ impl Store {
                     {
                         self.record_warm_link_entry(
                             &graph_key,
-                            &final_dir,
+                            &entry.link_dir,
                             &source_sri,
                             &deps,
                             false,
                         );
                     }
-                    timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-                    return Ok(Self::reused_link_entry(
-                        final_dir,
-                        hit.sidecar_mtime,
-                        total_start,
-                        timings,
-                    ));
+                    return Ok(entry);
                 }
                 // If we checked unlocked and saw a concurrent writer creating
                 // the lock file or a verified hit that wants to heal its
@@ -3744,6 +3776,13 @@ impl Store {
                                         &heal,
                                     )?
                             {
+                                timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
+                                let entry = Self::reused_link_entry(
+                                    final_dir,
+                                    verified_sidecar_mtime,
+                                    total_start,
+                                    timings,
+                                );
                                 if !require_layout_snapshot
                                     && hit.warm_index_eligible
                                     && policy == ObjectIntegrityPolicy::Source
@@ -3751,19 +3790,13 @@ impl Store {
                                 {
                                     self.record_warm_link_entry(
                                         &graph_key,
-                                        &final_dir,
+                                        &entry.link_dir,
                                         &source_sri,
                                         &deps,
                                         false,
                                     );
                                 }
-                                timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-                                return Ok(Self::reused_link_entry(
-                                    final_dir,
-                                    verified_sidecar_mtime,
-                                    total_start,
-                                    timings,
-                                ));
+                                return Ok(entry);
                             }
                         }
                         if final_dir.exists()
@@ -3781,6 +3814,13 @@ impl Store {
                                 require_layout_snapshot,
                             )?
                         {
+                            timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
+                            let entry = Self::reused_link_entry(
+                                final_dir,
+                                reverified.sidecar_mtime,
+                                total_start,
+                                timings,
+                            );
                             if !require_layout_snapshot
                                 && reverified.warm_index_eligible
                                 && policy == ObjectIntegrityPolicy::Source
@@ -3788,19 +3828,13 @@ impl Store {
                             {
                                 self.record_warm_link_entry(
                                     &graph_key,
-                                    &final_dir,
+                                    &entry.link_dir,
                                     &source_sri,
                                     &deps,
                                     false,
                                 );
                             }
-                            timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
-                            return Ok(Self::reused_link_entry(
-                                final_dir,
-                                reverified.sidecar_mtime,
-                                total_start,
-                                timings,
-                            ));
+                            return Ok(entry);
                         }
                     } else if !lock_path.exists() {
                         timings.reuse_check_ms = reuse_check_start.elapsed().as_millis();
@@ -5729,7 +5763,10 @@ fn clone_preserved_link_reuse(
         && check.restored.is_some()
         && snapshot.metadata_integrity_no_ctime == check.restored
     {
-        return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+        return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+            sidecar_mtime,
+            false,
+        )));
     }
     Ok(None)
 }
@@ -6216,9 +6253,10 @@ fn link_entry_is_reusable(
         } {
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
         }
+        let warm_eligible = snapshot.layout_content_integrity.is_none();
         if snapshot.metadata_basis == MetadataBasis::ClonePreserved {
             if source_policy
-                && let Some(hit) = clone_preserved_link_reuse(
+                && let Some(mut hit) = clone_preserved_link_reuse(
                     dir,
                     &package_dir,
                     snapshot,
@@ -6229,6 +6267,7 @@ fn link_entry_is_reusable(
                     sidecar_mtime,
                 )?
             {
+                hit.warm_index_eligible &= warm_eligible;
                 return Ok(Some(hit));
             }
         } else if !trust_restored {
@@ -6244,7 +6283,10 @@ fn link_entry_is_reusable(
                             guard,
                         );
                     }
-                    return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+                    return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+                        sidecar_mtime,
+                        warm_eligible,
+                    )));
                 }
                 let deferred = (!allow_snapshot_writes)
                     .then_some(observed_guard)
@@ -6256,10 +6298,9 @@ fn link_entry_is_reusable(
                         expected_no_ctime: snapshot.metadata_integrity_no_ctime.clone(),
                         observed_guard,
                     });
-                return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
-                    sidecar_mtime,
-                    deferred,
-                )));
+                let mut hit = LinkEntryReuseHit::with_deferred_heal(sidecar_mtime, deferred);
+                hit.warm_index_eligible = warm_eligible;
+                return Ok(Some(hit));
             }
         } else {
             let actual_metadata = compute_tree_metadata_integrities(&package_dir)?;
@@ -6274,7 +6315,10 @@ fn link_entry_is_reusable(
                             guard,
                         );
                     }
-                    return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+                    return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+                        sidecar_mtime,
+                        warm_eligible,
+                    )));
                 }
                 let deferred = (!allow_snapshot_writes)
                     .then_some(observed_guard)
@@ -6286,10 +6330,9 @@ fn link_entry_is_reusable(
                         expected_no_ctime: Some(actual_metadata.metadata_no_ctime),
                         observed_guard,
                     });
-                return Ok(Some(LinkEntryReuseHit::with_deferred_heal(
-                    sidecar_mtime,
-                    deferred,
-                )));
+                let mut hit = LinkEntryReuseHit::with_deferred_heal(sidecar_mtime, deferred);
+                hit.warm_index_eligible = warm_eligible;
+                return Ok(Some(hit));
             }
             if snapshot.metadata_integrity_no_ctime.as_deref()
                 == Some(actual_metadata.metadata_no_ctime.as_str())
@@ -6297,7 +6340,10 @@ fn link_entry_is_reusable(
                 // Never overwrite strict `metadata_integrity` or strict shallow
                 // guards from a ctime-free restored-store match so turning off
                 // `LPM_TRUST_RESTORED_STORE` enforces content verification once.
-                return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
+                return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
+                    sidecar_mtime,
+                    false,
+                )));
             }
             tracing::debug!(
                 target = %dir.display(),
