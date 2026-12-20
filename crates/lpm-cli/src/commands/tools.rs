@@ -2239,9 +2239,15 @@ fn forwarded_args_may_escape_member_dir(args: &[String]) -> bool {
         }
         let path = Path::new(arg);
         if path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || path.has_root()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_)
+                        | std::path::Component::RootDir
+                        | std::path::Component::ParentDir
+                )
+            })
         {
             return true;
         }
