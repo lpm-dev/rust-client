@@ -144,31 +144,97 @@ struct PackageRoots {
     allowed: Vec<PathBuf>,
 }
 
+const PARALLEL_SECRET_SCAN_THRESHOLD: usize = 8;
+
 fn scan_installed_packages(
     project_dir: &Path,
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<(usize, Vec<(String, SecretScanResult)>), LpmError> {
     let packages = discover_installed_packages(project_dir, lpm_root)?;
     let total_packages = packages.len();
-    let mut budget = SecretScanBudget::for_operation();
-    let mut packages_with_secrets = Vec::with_capacity(total_packages.min(128));
-
-    for package in packages {
-        let result = scan_directory_with_budget(&package.directory, &mut budget);
-        if let Some(limit) = result.limit_exceeded.or_else(|| budget.exceeded()) {
-            return Err(secret_scan_limit_error(limit));
+    if total_packages < PARALLEL_SECRET_SCAN_THRESHOLD {
+        let mut budget = SecretScanBudget::for_operation();
+        let mut packages_with_secrets = Vec::with_capacity(total_packages.min(128));
+        for package in packages {
+            let result = scan_directory_with_budget(&package.directory, &mut budget);
+            if let Some(limit) = result.limit_exceeded.or_else(|| budget.exceeded()) {
+                return Err(secret_scan_limit_error(limit));
+            }
+            if let Some(reason) = &result.incomplete_reason {
+                return Err(LpmError::Audit(format!(
+                    "secret scan incomplete for {}: {reason}; no clean result was reported",
+                    package.name
+                )));
+            }
+            if result.has_secrets() {
+                packages_with_secrets.push((package.name, result));
+            }
         }
-        if let Some(reason) = &result.incomplete_reason {
-            return Err(LpmError::Audit(format!(
-                "secret scan incomplete for {}: {reason}; no clean result was reported",
-                package.name
-            )));
-        }
-        if result.has_secrets() {
-            packages_with_secrets.push((package.name, result));
-        }
+        return Ok((total_packages, packages_with_secrets));
     }
 
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    let files_used = AtomicUsize::new(0);
+    let bytes_used = AtomicU64::new(0);
+    let findings_used = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+
+    let outcomes: Vec<Result<Option<(String, SecretScanResult)>, LpmError>> = packages
+        .into_par_iter()
+        .map(|package| {
+            if aborted.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let mut pkg_budget = SecretScanBudget::for_operation();
+            let result = scan_directory_with_budget(&package.directory, &mut pkg_budget);
+            if let Some(limit) = result.limit_exceeded.or_else(|| pkg_budget.exceeded()) {
+                aborted.store(true, Ordering::Relaxed);
+                return Err(secret_scan_limit_error(limit));
+            }
+            if let Some(reason) = &result.incomplete_reason {
+                aborted.store(true, Ordering::Relaxed);
+                return Err(LpmError::Audit(format!(
+                    "secret scan incomplete for {}: {reason}; no clean result was reported",
+                    package.name
+                )));
+            }
+            let total_files = files_used
+                .fetch_add(pkg_budget.consumed_files(), Ordering::Relaxed)
+                .saturating_add(pkg_budget.consumed_files());
+            if total_files > lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FILES {
+                aborted.store(true, Ordering::Relaxed);
+                return Err(secret_scan_limit_error(SecretScanLimit::Files));
+            }
+            let total_bytes = bytes_used
+                .fetch_add(pkg_budget.consumed_bytes(), Ordering::Relaxed)
+                .saturating_add(pkg_budget.consumed_bytes());
+            if total_bytes > lpm_security::behavioral::secrets::SECRET_SCAN_MAX_BYTES {
+                aborted.store(true, Ordering::Relaxed);
+                return Err(secret_scan_limit_error(SecretScanLimit::Bytes));
+            }
+            let new_findings = result.matches.len();
+            if new_findings > 0 {
+                let total_findings = findings_used
+                    .fetch_add(new_findings, Ordering::Relaxed)
+                    .saturating_add(new_findings);
+                if total_findings > lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FINDINGS {
+                    aborted.store(true, Ordering::Relaxed);
+                    return Err(secret_scan_limit_error(SecretScanLimit::Findings));
+                }
+                return Ok(Some((package.name, result)));
+            }
+            Ok(None)
+        })
+        .collect();
+
+    let mut packages_with_secrets = Vec::with_capacity(total_packages.min(128));
+    for outcome in outcomes {
+        if let Some(found) = outcome? {
+            packages_with_secrets.push(found);
+        }
+    }
     Ok((total_packages, packages_with_secrets))
 }
 

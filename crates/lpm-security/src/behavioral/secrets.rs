@@ -144,6 +144,22 @@ impl SecretScanBudget {
         self.exceeded
     }
 
+    /// Return files consumed against an operation budget (`0` when unbounded).
+    pub const fn consumed_files(&self) -> usize {
+        match self.remaining_files {
+            Some(remaining) => SECRET_SCAN_MAX_FILES.saturating_sub(remaining),
+            None => 0,
+        }
+    }
+
+    /// Return bytes consumed against an operation budget (`0` when unbounded).
+    pub const fn consumed_bytes(&self) -> u64 {
+        match self.remaining_bytes {
+            Some(remaining) => SECRET_SCAN_MAX_BYTES.saturating_sub(remaining),
+            None => 0,
+        }
+    }
+
     fn consume_file(&mut self) -> bool {
         match &mut self.remaining_files {
             None => true,

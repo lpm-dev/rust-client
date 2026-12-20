@@ -6,7 +6,7 @@
 //! - Prompt injection (ignore previous instructions, [INST], <<SYS>>)
 //! - Filesystem attacks (fs.unlink, rimraf, rm -rf /)
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -65,10 +65,103 @@ impl Level {
 struct SecurityPattern {
     id: &'static str,
     regex: Regex,
+    file_prefilter: Regex,
+    prefilter_kind: PrefilterKind,
+    trigger_bits: u64,
     source: &'static str,
     category: &'static str,
     level: Level,
     scope: PatternScope,
+}
+
+#[derive(Clone, Copy)]
+enum PrefilterKind {
+    AsciiTriggers,
+    NonAscii,
+    EscapeByte,
+}
+
+/// Pure fixed ASCII case-insensitive literals compiled into a single SIMD
+/// `RegexSet` (Teddy multi-literal prefilter). Every ASCII-scoped security
+/// rule requires at least one of its mapped literals to appear in `content`.
+const ASCII_TRIGGER_LITERALS: &[&str] = &[
+    r"(?i-u)curl",
+    r"(?i-u)wget",
+    r"(?i-u)iwr",
+    r"(?i-u)invoke-webrequest",
+    r"(?i-u)eval",
+    r"(?i-u)child_process",
+    r"(?i-u)env",
+    r"(?i-u)instructions",
+    r"(?i-u)you",
+    r"(?i-u)\[inst\]",
+    r"(?i-u)<<sys>>",
+    r"(?i-u)fs\.",
+    r"(?i-u)rimraf",
+    r"(?i-u)rm",
+    r"(?i-u)remove-item",
+    r"(?i-u)nc",
+    r"(?i-u)base64",
+    r"(?i-u)powershell",
+    r"(?i-u)pwsh",
+    r"(?i-u)os\.system",
+    r"(?i-u)subprocess\.",
+    r"(?i-u)runtime\.getruntime",
+    r"(?i-u)processbuilder",
+    r"(?i-u)function",
+    r"(?i-u)://",
+    r"(?i-u)navigator\.clipboard\.readtext",
+    r"(?i-u)\.ssh/",
+    r"(?i-u)aws",
+    r"(?i-u)<\|",
+    r"(?i-u)mode",
+    r"(?i-u)override",
+    r"(?i-u)bypass",
+    r"(?i-u)disregard",
+    r"(?i-u)&",
+    r"(?i-u)of=/dev/",
+    r"(?i-u)mkfs",
+];
+
+static ASCII_TRIGGER_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(ASCII_TRIGGER_LITERALS).expect("skill ascii trigger set must compile")
+});
+
+fn trigger_mask_for_rule(id: &str) -> u64 {
+    let bits: &[usize] = match id {
+        "download-pipe-shell" | "download-then-shell" | "download-chmod-execute" => &[0, 1],
+        "powershell-download-execute" => &[2, 3],
+        "dynamic-code-execution" => &[4],
+        "child-process-execution" => &[5],
+        "sensitive-environment-access" => &[6],
+        "override-previous-instructions" | "forget-previous-instructions" => &[7],
+        "role-reassignment" => &[8],
+        "instruction-tag" => &[9],
+        "system-tag" => &[10],
+        "filesystem-delete-api" => &[11],
+        "recursive-delete-tool" => &[12],
+        "recursive-force-delete" => &[13],
+        "powershell-recursive-force-delete" => &[14],
+        "destructive-filesystem-api" => &[11, 12],
+        "sensitive-data-upload" => &[0, 1, 3, 15],
+        "base64-decode-shell" => &[16],
+        "powershell-encoded-command" => &[17, 18],
+        "python-process-execution" => &[19, 20],
+        "java-process-execution" => &[21, 22],
+        "function-constructor" => &[23],
+        "out-of-band-endpoint" => &[24],
+        "clipboard-read" => &[25],
+        "ssh-key-read" => &[26],
+        "aws-credentials-read" => &[27],
+        "chat-template-token" => &[28],
+        "jailbreak-marker" => &[29],
+        "override-safety-guidelines" => &[30, 31, 32],
+        "fork-bomb" => &[33],
+        "raw-disk-write" => &[34],
+        "filesystem-format" => &[35],
+        _ => return u64::MAX,
+    };
+    bits.iter().fold(0u64, |acc, &idx| acc | (1u64 << idx))
 }
 
 #[derive(Clone, Copy)]
@@ -354,9 +447,28 @@ static SECURITY_PATTERNS: LazyLock<Vec<SecurityPattern>> = LazyLock::new(|| {
     SECURITY_PATTERN_DEFINITIONS
         .iter()
         .filter_map(|(id, pattern, category, level, scope)| {
-            Regex::new(pattern).ok().map(|regex| SecurityPattern {
+            let regex = Regex::new(pattern).ok()?;
+            let file_prefilter = match scope {
+                PatternScope::Line => Regex::new(&format!("(?m){pattern}")).ok()?,
+                PatternScope::Content => regex.clone(),
+            };
+            let prefilter_kind = match *id {
+                "bidirectional-override" | "unicode-tag-characters" | "invisible-characters" => {
+                    PrefilterKind::NonAscii
+                }
+                "terminal-escape-sequence" => PrefilterKind::EscapeByte,
+                _ => PrefilterKind::AsciiTriggers,
+            };
+            let trigger_bits = match prefilter_kind {
+                PrefilterKind::AsciiTriggers => trigger_mask_for_rule(id),
+                _ => 0,
+            };
+            Some(SecurityPattern {
                 id,
                 regex,
+                file_prefilter,
+                prefilter_kind,
+                trigger_bits,
                 source: pattern,
                 category,
                 level: *level,
@@ -370,38 +482,61 @@ static SECURITY_PATTERNS: LazyLock<Vec<SecurityPattern>> = LazyLock::new(|| {
 pub fn scan_skill_content(content: &str) -> Vec<SkillSecurityIssue> {
     // A leading byte-order mark is the file's encoding, not hidden content.
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let is_ascii = content.is_ascii();
+    let has_esc = content.as_bytes().contains(&0x1b);
+    let mut matched_triggers = 0u64;
+    for idx in ASCII_TRIGGER_SET.matches(content).iter() {
+        matched_triggers |= 1u64 << idx;
+    }
+
+    let mut matched_line_patterns = Vec::new();
     let mut issues = Vec::new();
     let mut seen = BTreeSet::new();
-    for (line_idx, line) in content.lines().enumerate() {
-        for pattern in SECURITY_PATTERNS
-            .iter()
-            .filter(|pattern| matches!(pattern.scope, PatternScope::Line))
-        {
-            if let Some(found) = pattern.regex.find(line) {
-                push_finding(
-                    &mut issues,
-                    &mut seen,
-                    pattern,
-                    found.as_str(),
-                    line_idx + 1,
-                );
+
+    for pattern in SECURITY_PATTERNS.iter() {
+        match pattern.prefilter_kind {
+            PrefilterKind::NonAscii if is_ascii => continue,
+            PrefilterKind::EscapeByte if !has_esc => continue,
+            PrefilterKind::AsciiTriggers if (matched_triggers & pattern.trigger_bits) == 0 => {
+                continue;
+            }
+            _ => {}
+        }
+        match pattern.scope {
+            PatternScope::Line => {
+                if pattern.file_prefilter.is_match(content) {
+                    matched_line_patterns.push(pattern);
+                }
+            }
+            PatternScope::Content => {
+                if let Some(found) = pattern.regex.find(content) {
+                    let line_number = content[..found.start()]
+                        .bytes()
+                        .filter(|byte| *byte == b'\n')
+                        .count()
+                        + 1;
+                    push_finding(&mut issues, &mut seen, pattern, found.as_str(), line_number);
+                }
             }
         }
     }
 
-    for pattern in SECURITY_PATTERNS
-        .iter()
-        .filter(|pattern| matches!(pattern.scope, PatternScope::Content))
-    {
-        if let Some(found) = pattern.regex.find(content) {
-            let line_number = content[..found.start()]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
-                + 1;
-            push_finding(&mut issues, &mut seen, pattern, found.as_str(), line_number);
+    if !matched_line_patterns.is_empty() {
+        for (line_idx, line) in content.lines().enumerate() {
+            for pattern in &matched_line_patterns {
+                if let Some(found) = pattern.regex.find(line) {
+                    push_finding(
+                        &mut issues,
+                        &mut seen,
+                        pattern,
+                        found.as_str(),
+                        line_idx + 1,
+                    );
+                }
+            }
         }
     }
+
     issues.sort_by(|left, right| {
         left.line_number
             .cmp(&right.line_number)

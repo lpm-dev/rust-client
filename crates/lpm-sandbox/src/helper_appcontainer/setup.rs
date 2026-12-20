@@ -765,6 +765,43 @@ pub(super) enum LockWait {
     WatchedEnded,
 }
 
+struct CachedMutexDescriptor(PSECURITY_DESCRIPTOR);
+
+// SAFETY: The self-relative SECURITY_DESCRIPTOR allocated by
+// ConvertStringSecurityDescriptorToSecurityDescriptorW is immutable once
+// constructed and lives for the process lifetime.
+unsafe impl Send for CachedMutexDescriptor {}
+unsafe impl Sync for CachedMutexDescriptor {}
+
+fn cached_permission_lock_descriptor() -> Result<PSECURITY_DESCRIPTOR, AppContainerError> {
+    static DESCRIPTOR: std::sync::OnceLock<CachedMutexDescriptor> = std::sync::OnceLock::new();
+    if let Some(cached) = DESCRIPTOR.get() {
+        return Ok(cached.0);
+    }
+    let sddl = str_to_wide_with_nul("D:(A;;0x00100001;;;AU)(A;;GA;;;SY)");
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: the SDDL is terminated and the descriptor is LocalFree-owned on success.
+    if unsafe {
+        windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(last_error("create the permission lock descriptor"));
+    }
+    match DESCRIPTOR.set(CachedMutexDescriptor(descriptor)) {
+        Ok(()) => Ok(descriptor),
+        Err(_) => {
+            // Another thread initialized the OnceLock concurrently; free our duplicate.
+            let _dup = LocalAllocGuard(descriptor.cast());
+            Ok(DESCRIPTOR.get().expect("OnceLock was initialized").0)
+        }
+    }
+}
+
 /// Takes the lock `name` as [`lock_named_within`] does, and stops waiting
 /// for it once the process `watched` has ended as well.
 pub(super) fn lock_named_while_running(
@@ -773,17 +810,7 @@ pub(super) fn lock_named_while_running(
     watched: Option<HANDLE>,
 ) -> Result<LockWait, AppContainerError> {
     let wide = str_to_wide_with_nul(name);
-    let sddl = str_to_wide_with_nul("D:(A;;0x00100001;;;AU)(A;;GA;;;SY)");
-    let mut descriptor = ptr::null_mut();
-    // SAFETY: the SDDL is terminated and the descriptor is LocalFree-owned on success.
-    if unsafe {
-        windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        sddl.as_ptr(), 1, &mut descriptor, ptr::null_mut())
-    } == 0
-    {
-        return Err(last_error("create the permission lock descriptor"));
-    }
-    let _descriptor = LocalAllocGuard(descriptor.cast());
+    let descriptor = cached_permission_lock_descriptor()?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
@@ -1097,7 +1124,14 @@ impl GrantTree {
     }
 
     pub(super) fn grant_root(&self, sid: PSID, grant: (u32, u32)) -> Result<(), AppContainerError> {
-        update_pinned_ace(&self.root.handle, &self.path, sid, Some(grant))
+        update_pinned_ace_with_identity(
+            &self.root.handle,
+            self.root.identity,
+            self.root.directory,
+            &self.path,
+            sid,
+            Some(grant),
+        )
     }
 
     /// Grants `sid` on `path`, an entry below the root, opened without
@@ -1109,7 +1143,14 @@ impl GrantTree {
         grant: (u32, u32),
     ) -> Result<(), AppContainerError> {
         let entry = self.root.below(self.relative(path)?, path)?;
-        update_pinned_ace(&entry.handle, path, sid, Some(grant))
+        update_pinned_ace_with_identity(
+            &entry.handle,
+            entry.identity,
+            entry.directory,
+            path,
+            sid,
+            Some(grant),
+        )
     }
 
     /// Gives `sid` [`LINK_ACCESS`] on `path`, a link below the root, opened
@@ -1117,7 +1158,14 @@ impl GrantTree {
     /// way. Nothing is set on what the link leads to.
     pub(super) fn grant_link(&self, path: &Path, sid: PSID) -> Result<(), AppContainerError> {
         let link = self.root.link_below(self.relative(path)?, path)?;
-        update_pinned_ace(&link.handle, path, sid, Some((LINK_ACCESS, 0)))
+        update_pinned_ace_with_identity(
+            &link.handle,
+            link.identity,
+            false,
+            path,
+            sid,
+            Some((LINK_ACCESS, 0)),
+        )
     }
 
     fn relative<'a>(&self, path: &'a Path) -> Result<&'a Path, AppContainerError> {
@@ -1219,8 +1267,41 @@ fn update_pinned_ace(
     sid: PSID,
     value: Option<(u32, u32)>,
 ) -> Result<(), AppContainerError> {
+    if let Some((mask, inheritance)) = value
+        && has_grant(handle, path, sid, mask, inheritance)?
+    {
+        return Ok(());
+    }
     let _lock = lock_pinned(handle)?;
+    if let Some((mask, inheritance)) = value
+        && has_grant(handle, path, sid, mask, inheritance)?
+    {
+        return Ok(());
+    }
     update_open_ace(handle, path, sid, value)
+}
+
+fn update_pinned_ace_with_identity(
+    handle: &HandleGuard,
+    identity: Identity,
+    is_directory: bool,
+    path: &Path,
+    sid: PSID,
+    value: Option<(u32, u32)>,
+) -> Result<(), AppContainerError> {
+    if let Some((mask, inheritance)) = value {
+        let effective_inheritance = if is_directory { inheritance } else { 0 };
+        if has_grant(handle, path, sid, mask, effective_inheritance)? {
+            return Ok(());
+        }
+        let _lock = lock_object(identity)?;
+        if has_grant(handle, path, sid, mask, effective_inheritance)? {
+            return Ok(());
+        }
+        return update_open_ace(handle, path, sid, Some((mask, effective_inheritance)));
+    }
+    let _lock = lock_object(identity)?;
+    update_open_ace(handle, path, sid, None)
 }
 
 /// The lock on the object `handle` has open, which every DACL change to it
