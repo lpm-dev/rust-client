@@ -20,7 +20,7 @@ struct Prepared {
     entry: PathBuf,
     path: Option<String>,
     arguments: Arguments,
-    gomaxprocs: Option<usize>,
+    is_tsgo: bool,
 }
 
 fn preflight(cwd: &Path, args: &[String]) -> Result<(), LpmError> {
@@ -55,17 +55,32 @@ fn prepare_tsc(
         entry,
         path: Some(runtimes.path_for(cwd)?),
         arguments,
-        gomaxprocs: None,
+        is_tsgo: false,
     })
 }
 
+fn wave_gomaxprocs(cpus: usize, running: usize, ready: usize, limit: usize) -> Option<usize> {
+    let active = running.saturating_add(ready).saturating_add(1).min(limit);
+    (active > 1).then_some((cpus / active).max(1))
+}
+
 fn build_check_command(cwd: &Path, task: &Prepared) -> Command {
+    build_check_command_with_gomaxprocs(cwd, task, None)
+}
+
+fn build_check_command_with_gomaxprocs(
+    cwd: &Path,
+    task: &Prepared,
+    gomaxprocs: Option<usize>,
+) -> Command {
     let mut command = Command::new(&task.entry);
     command.args(&task.arguments.values).current_dir(cwd);
     if let Some(path) = &task.path {
         command.env("PATH", path);
     }
-    if let Some(procs) = task.gomaxprocs {
+    if task.is_tsgo
+        && let Some(procs) = gomaxprocs
+    {
         command.env("GOMAXPROCS", procs.to_string());
     }
     command
@@ -77,7 +92,17 @@ async fn run(
     stdio: StdioMode,
     signals: Arc<ExecutionSignals>,
 ) -> ToolOutcome {
-    let command = build_check_command(cwd, task);
+    run_with_gomaxprocs(cwd, task, None, stdio, signals).await
+}
+
+async fn run_with_gomaxprocs(
+    cwd: &Path,
+    task: &Prepared,
+    gomaxprocs: Option<usize>,
+    stdio: StdioMode,
+    signals: Arc<ExecutionSignals>,
+) -> ToolOutcome {
+    let command = build_check_command_with_gomaxprocs(cwd, task, gomaxprocs);
     super::tool_execution::run(command, stdio, signals).await
 }
 
@@ -374,7 +399,7 @@ pub fn try_check_sync(
                 entry,
                 path: None,
                 arguments,
-                gomaxprocs: None,
+                is_tsgo: true,
             }
         }
     };
@@ -422,7 +447,7 @@ pub async fn check(
                 entry: lpm_plugin::ensure_engine("tsgo", pin.as_deref(), json_output).await?,
                 path: None,
                 arguments,
-                gomaxprocs: None,
+                is_tsgo: true,
             }
         }
     };
@@ -599,12 +624,7 @@ pub async fn workspace(
         None
     };
     let limit = std::thread::available_parallelism().map_or(4, |count| count.get());
-    let tsgo_gomaxprocs = if targets.len() > 1 && std::env::var_os("GOMAXPROCS").is_none() {
-        let active = limit.min(targets.len()).max(1);
-        (active > 1).then_some((limit / active).max(1))
-    } else {
-        None
-    };
+    let allow_gomaxprocs = std::env::var_os("GOMAXPROCS").is_none_or(|v| v.is_empty());
     let tasks = graph
         .members
         .iter()
@@ -626,7 +646,7 @@ pub async fn workspace(
                             entry,
                             path: None,
                             arguments: plan.arguments,
-                            gomaxprocs: tsgo_gomaxprocs,
+                            is_tsgo: true,
                         }
                     }
                     CheckEngine::Tsc => runtimes
@@ -660,6 +680,11 @@ pub async fn workspace(
                 break;
             };
             let member = &graph.members[index];
+            let dynamic_gomaxprocs = if allow_gomaxprocs {
+                wave_gomaxprocs(limit, running.len(), ready.len(), limit)
+            } else {
+                None
+            };
             let task = &tasks[index];
             let signals = Arc::clone(&signals);
             running.push(async move {
@@ -671,7 +696,10 @@ pub async fn workspace(
                     ));
                 }
                 let outcome = match task {
-                    Ok(task) => run(&member.path, task, stdio, signals).await,
+                    Ok(task) => {
+                        run_with_gomaxprocs(&member.path, task, dynamic_gomaxprocs, stdio, signals)
+                            .await
+                    }
                     Err(failure) => failure.outcome(),
                 };
                 (
@@ -778,5 +806,13 @@ mod tests {
         std::os::unix::fs::symlink(&target, root.join(".lpm").join("cache")).unwrap();
         let dir_err = ensure_managed_check_cache_dir(&arguments).unwrap_err();
         assert!(dir_err.to_string().contains("refusing"));
+    }
+
+    #[test]
+    fn wave_gomaxprocs_leaves_solo_members_unthrottled_and_divides_wide_waves() {
+        assert_eq!(wave_gomaxprocs(8, 0, 0, 8), None);
+        assert_eq!(wave_gomaxprocs(8, 0, 1, 8), Some(4));
+        assert_eq!(wave_gomaxprocs(8, 3, 4, 8), Some(1));
+        assert_eq!(wave_gomaxprocs(16, 0, 3, 8), Some(4));
     }
 }

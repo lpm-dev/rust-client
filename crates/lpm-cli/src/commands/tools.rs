@@ -2064,8 +2064,10 @@ async fn prepare_member_plugins(
         }
         let prepared = match resolved[&version].clone() {
             Ok(bin) => {
-                let member_needs_tsgolint = (needs_tsgolint
-                    || oxlint_config_enables_type_aware(&member.path))
+                let type_aware = needs_tsgolint
+                    || oxlint_config_enables_type_aware(&member.path)
+                    || oxlint_config_enables_type_aware(root);
+                let member_needs_tsgolint = type_aware
                     && !tsgolint_env_is_set()
                     && current_platform_has_bundled_tsgolint()
                     && !has_local_tsgolint(&member.path, root);
@@ -2083,11 +2085,13 @@ async fn prepare_member_plugins(
                     tsgolint.map(|tsgolint_bin| PreparedTool {
                         bin,
                         tsgolint_bin: Some(tsgolint_bin),
+                        type_aware,
                     })
                 } else {
                     Ok(PreparedTool {
                         bin,
                         tsgolint_bin: None,
+                        type_aware,
                     })
                 }
             }
@@ -2102,6 +2106,7 @@ async fn prepare_member_plugins(
 struct PreparedTool {
     bin: PathBuf,
     tsgolint_bin: Option<PathBuf>,
+    type_aware: bool,
 }
 
 /// A selected member's managed tool, or why it couldn't be prepared.
@@ -2143,6 +2148,19 @@ struct RunnerTask {
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 }
 
+fn wave_tool_thread_budget(
+    cpus: usize,
+    in_flight: usize,
+    ready: usize,
+    workspace_concurrency: usize,
+) -> Option<usize> {
+    let active = in_flight
+        .saturating_add(ready)
+        .saturating_add(1)
+        .min(workspace_concurrency);
+    (active > 1).then_some((cpus / active).max(1))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_selected_members(
     workspace_root: &Path,
@@ -2163,40 +2181,32 @@ async fn run_selected_members(
                 plugins
                     .iter()
                     .flatten()
-                    .any(|entry| entry.as_ref().is_ok_and(|p| p.tsgolint_bin.is_some()))
+                    .any(|entry| entry.as_ref().is_ok_and(|p| p.type_aware))
             }));
     let barrier_free =
         tool == MemberTool::Fmt || (tool == MemberTool::Lint && !lint_uses_type_aware);
-    let (mut unmet, mut ready) = if barrier_free {
+    // Validate workspace acyclicity consistently across all tools before
+    // releasing barrier-free members simultaneously.
+    let (mut unmet, mut ready) = selected_schedule_state(ws_graph, target_set)?;
+    if barrier_free {
         let mut selected: Vec<usize> = target_set.iter().copied().collect();
         selected.sort_unstable();
-        (
-            vec![0usize; ws_graph.members.len()],
-            std::collections::VecDeque::from(selected),
-        )
-    } else {
-        selected_schedule_state(ws_graph, target_set)?
-    };
+        unmet.fill(0);
+        ready = std::collections::VecDeque::from(selected);
+    }
     let mut in_flight = FuturesUnordered::new();
     let mut indexed_results = Vec::with_capacity(target_set.len());
-    let tool_thread_budget = if matches!(tool, MemberTool::Fmt | MemberTool::Lint)
-        && target_set.len() > 1
-    {
-        let active = workspace_concurrency.min(target_set.len()).max(1);
-        if active > 1 {
-            let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-            Some((cpus / active).max(1))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
 
     loop {
         while in_flight.len() < workspace_concurrency {
             let Some(index) = ready.pop_front() else {
                 break;
+            };
+            let tool_thread_budget = if matches!(tool, MemberTool::Fmt | MemberTool::Lint) {
+                wave_tool_thread_budget(cpus, in_flight.len(), ready.len(), workspace_concurrency)
+            } else {
+                None
             };
             in_flight.push(run_indexed_member(
                 index,
@@ -2245,7 +2255,7 @@ async fn run_indexed_member(
     tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
-    fmt_thread_budget: Option<usize>,
+    tool_thread_budget: Option<usize>,
     stdio: StdioMode,
     prepared_plugins: &Option<Vec<Option<PreparedPlugin>>>,
     runner_task: Option<RunnerTask>,
@@ -2259,7 +2269,7 @@ async fn run_indexed_member(
         tool,
         args,
         check,
-        fmt_thread_budget,
+        tool_thread_budget,
         stdio,
         prepared_plugins
             .as_ref()
@@ -2282,7 +2292,7 @@ async fn run_one_member(
     tool: MemberTool,
     args: Arc<[String]>,
     check: bool,
-    fmt_thread_budget: Option<usize>,
+    tool_thread_budget: Option<usize>,
     stdio: StdioMode,
     prepared_plugin: Option<PreparedPlugin>,
     runner_task: Option<RunnerTask>,
@@ -2310,20 +2320,31 @@ async fn run_one_member(
                             member_dir,
                             &args,
                             check,
-                            fmt_thread_budget,
+                            tool_thread_budget,
                         )
                     } else {
                         (
                             member_dir,
-                            build_oxlint_workspace_args(&args, fmt_thread_budget),
+                            build_oxlint_workspace_args(&args, tool_thread_budget),
                         )
                     };
-                    let extra_env: Vec<(&str, &std::ffi::OsStr)> = prepared
+                    let gomaxprocs_value = if tool == MemberTool::Lint
+                        && prepared.type_aware
+                        && std::env::var_os("GOMAXPROCS").is_none_or(|v| v.is_empty())
+                    {
+                        tool_thread_budget.map(|n| std::ffi::OsString::from(n.to_string()))
+                    } else {
+                        None
+                    };
+                    let mut extra_env: Vec<(&str, &std::ffi::OsStr)> = prepared
                         .tsgolint_bin
                         .as_deref()
                         .map(|path| (OXLINT_TSGOLINT_PATH_ENV, path.as_os_str()))
                         .into_iter()
                         .collect();
+                    if let Some(procs) = gomaxprocs_value.as_deref() {
+                        extra_env.push(("GOMAXPROCS", procs));
+                    }
                     run_tool_binary(
                         &prepared.bin,
                         &tool_args,
@@ -3495,5 +3516,32 @@ mod tests {
             &node_runner,
             &["--".into(), "--watch".into()]
         ));
+    }
+
+    #[test]
+    fn build_oxlint_workspace_args_injects_threads_unless_overridden_or_help() {
+        assert_eq!(
+            build_oxlint_workspace_args(&["src".into()], Some(2)),
+            vec!["--threads=2".to_string(), "src".to_string()]
+        );
+        assert_eq!(
+            build_oxlint_workspace_args(&["--threads=4".into(), "src".into()], Some(2)),
+            vec!["--threads=4".to_string(), "src".to_string()]
+        );
+        assert_eq!(
+            build_oxlint_workspace_args(&["--help".into()], Some(2)),
+            vec!["--help".to_string()]
+        );
+        assert_eq!(
+            build_oxlint_workspace_args(&["src".into()], None),
+            vec!["src".to_string()]
+        );
+    }
+
+    #[test]
+    fn wave_tool_thread_budget_leaves_solo_member_unthrottled_and_splits_parallel_waves() {
+        assert_eq!(wave_tool_thread_budget(8, 0, 0, 8), None);
+        assert_eq!(wave_tool_thread_budget(8, 0, 1, 8), Some(4));
+        assert_eq!(wave_tool_thread_budget(8, 2, 5, 8), Some(1));
     }
 }

@@ -504,13 +504,8 @@ impl PublishWorkspaceGeneration {
     }
 
     fn is_current(&self, root_dir: &cap_std::fs::Dir) -> Result<bool, WorkspaceError> {
-        let mut parent_cache = OpenParentDirCache::default();
         for expected in &self.entries {
-            let Some(metadata) = workspace_generation_metadata_cached(
-                root_dir,
-                &mut parent_cache,
-                &expected.relative_path,
-            )?
+            let Some(metadata) = workspace_generation_metadata(root_dir, &expected.relative_path)?
             else {
                 return Ok(false);
             };
@@ -526,9 +521,11 @@ impl PublishWorkspaceGeneration {
     }
 }
 
+const MAX_CACHED_PARENT_DIRS: usize = 8;
+
 #[derive(Default)]
 struct OpenParentDirCache {
-    last_parent: Option<(PathBuf, cap_std::fs::Dir)>,
+    entries: Vec<(PathBuf, cap_std::fs::Dir)>,
 }
 
 impl OpenParentDirCache {
@@ -558,17 +555,23 @@ impl OpenParentDirCache {
                 ))),
             };
         }
-        if self
-            .last_parent
-            .as_ref()
-            .is_none_or(|(cached, _)| cached != parent_path)
-        {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(cached, _)| cached == parent_path);
+        let parent_idx = if let Some(idx) = pos {
+            idx
+        } else {
             let Some(parent_dir) = open_relative_directory(root_dir, parent_path)? else {
                 return Ok(None);
             };
-            self.last_parent = Some((parent_path.to_path_buf(), parent_dir));
-        }
-        let (_, parent_dir) = self.last_parent.as_ref().expect("parent cache populated");
+            if self.entries.len() >= MAX_CACHED_PARENT_DIRS {
+                self.entries.remove(0);
+            }
+            self.entries.push((parent_path.to_path_buf(), parent_dir));
+            self.entries.len() - 1
+        };
+        let (_, parent_dir) = &self.entries[parent_idx];
         match parent_dir.open_dir_nofollow(leaf) {
             Ok(child) => Ok(Some(child)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -578,67 +581,6 @@ impl OpenParentDirCache {
             ))),
         }
     }
-
-    fn symlink_metadata_cached(
-        &mut self,
-        root_dir: &cap_std::fs::Dir,
-        relative_path: &Path,
-    ) -> Result<Option<cap_std::fs::Metadata>, WorkspaceError> {
-        if relative_path.as_os_str().is_empty() {
-            return match root_dir.dir_metadata() {
-                Ok(metadata) => Ok(Some(metadata)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(WorkspaceError::Io(format!(
-                    "failed to inspect workspace generation path {}: {error}",
-                    relative_path.display()
-                ))),
-            };
-        }
-        let parent_path = relative_path.parent().unwrap_or_else(|| Path::new(""));
-        let Some(leaf) = relative_path.file_name() else {
-            return workspace_generation_metadata(root_dir, relative_path);
-        };
-        if parent_path.as_os_str().is_empty() {
-            return match root_dir.symlink_metadata(leaf) {
-                Ok(metadata) => Ok(Some(metadata)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(WorkspaceError::Io(format!(
-                    "failed to inspect workspace generation path {}: {error}",
-                    relative_path.display()
-                ))),
-            };
-        }
-        if self
-            .last_parent
-            .as_ref()
-            .is_none_or(|(cached, _)| cached != parent_path)
-        {
-            match open_relative_directory(root_dir, parent_path) {
-                Ok(Some(parent_dir)) => {
-                    self.last_parent = Some((parent_path.to_path_buf(), parent_dir));
-                }
-                Ok(None) => return Ok(None),
-                Err(_) => return Ok(None),
-            }
-        }
-        let (_, parent_dir) = self.last_parent.as_ref().expect("parent cache populated");
-        match parent_dir.symlink_metadata(leaf) {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(WorkspaceError::Io(format!(
-                "failed to inspect workspace generation path {}: {error}",
-                relative_path.display()
-            ))),
-        }
-    }
-}
-
-fn workspace_generation_metadata_cached(
-    root_dir: &cap_std::fs::Dir,
-    parent_cache: &mut OpenParentDirCache,
-    relative_path: &Path,
-) -> Result<Option<cap_std::fs::Metadata>, WorkspaceError> {
-    parent_cache.symlink_metadata_cached(root_dir, relative_path)
 }
 
 fn capture_workspace_generation_entry(
@@ -3310,27 +3252,12 @@ fn discover_member_paths_from_open_root(
                 }
                 // Fast-path via readdir `d_type` skips `lstat` on every regular
                 // file; Windows reparse points and unknown d_types still stat.
-                let fast_skip = match entry.file_type() {
-                    Ok(ft) if ft.is_file() || ft.is_symlink() => true,
-                    Ok(ft) if ft.is_dir() => {
-                        #[cfg(windows)]
-                        {
-                            false
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            false
-                        }
-                    }
-                    _ => false,
-                };
-                if fast_skip {
+                let file_type = entry.file_type().ok();
+                if file_type.is_some_and(|ft| ft.is_file() || ft.is_symlink()) {
                     continue;
                 }
                 #[cfg(not(windows))]
-                let is_known_real_dir = entry
-                    .file_type()
-                    .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
+                let is_known_real_dir = file_type.is_some_and(|ft| ft.is_dir() && !ft.is_symlink());
                 #[cfg(windows)]
                 let is_known_real_dir = false;
 
@@ -5403,5 +5330,42 @@ catalogs:
             discover_workspace(&member),
             Err(WorkspaceError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn workspace_discovery_skips_regular_files_and_discovers_nested_members() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","packages/*/sub/*"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("packages/a/sub/nested")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/b")).unwrap();
+        fs::write(dir.path().join("packages/README.md"), "not a dir").unwrap();
+        fs::write(
+            dir.path().join("packages/a/package.json"),
+            r#"{"name":"@ws/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/a/sub/nested/package.json"),
+            r#"{"name":"@ws/nested","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/b/package.json"),
+            r#"{"name":"@ws/b","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let ws = discover_workspace(dir.path()).unwrap().unwrap();
+        let mut names: Vec<_> = ws
+            .members
+            .iter()
+            .filter_map(|m| m.package.name.as_deref())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["@ws/a", "@ws/b", "@ws/nested"]);
     }
 }

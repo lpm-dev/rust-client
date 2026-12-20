@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -310,9 +310,11 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
-                        while let Some((k, v)) = map.next_entry::<String, LossyString>()? {
+                        while let Some((k, v)) = map.next_entry::<KeyStr<'de>, LossyString>()? {
                             if let Some(s) = v.0 {
-                                out.insert(k, s);
+                                out.insert(k.0.into_owned(), s);
+                            } else {
+                                out.remove(k.0.as_ref());
                             }
                         }
                         Ok(LossyStringMap(out))
@@ -430,9 +432,11 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
-                        while let Some((k, v)) = map.next_entry::<String, LossyString>()? {
+                        while let Some((k, v)) = map.next_entry::<KeyStr<'de>, LossyString>()? {
                             if let Some(s) = v.0 {
-                                out.insert(k, s);
+                                out.insert(k.0.into_owned(), s);
+                            } else {
+                                out.remove(k.0.as_ref());
                             }
                         }
                         Ok(LossyBinConfig(Some(BinConfig::Map(out))))
@@ -481,8 +485,8 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         let mut directory = None;
-                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                            if key == "directory" {
+                        while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                            if key.0 == "directory" {
                                 directory = map.next_value::<LossyString>()?.0;
                             } else {
                                 let _ = map.next_value::<serde::de::IgnoredAny>()?;
@@ -528,7 +532,7 @@ impl<'de> Deserialize<'de> for PackageJson {
             type Value = PackageJson;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("expected package.json object")
+                formatter.write_str("a package.json object")
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -544,8 +548,8 @@ impl<'de> Deserialize<'de> for PackageJson {
                 let mut catalog_val: Option<serde_json::Value> = None;
                 let mut catalogs_val: Option<serde_json::Value> = None;
 
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    match key.as_ref() {
+                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                    match key.0.as_ref() {
                         "name" => pkg.name = map.next_value::<LossyString>()?.0,
                         "version" => pkg.version = map.next_value::<LossyString>()?.0,
                         "dependencies" => pkg.dependencies = map.next_value::<LossyStringMap>()?.0,
@@ -674,58 +678,10 @@ impl<'de> Deserialize<'de> for PackageJson {
 }
 
 pub fn package_json_from_value(value: &serde_json::Value) -> Result<PackageJson, String> {
-    let Some(obj) = value.as_object() else {
+    if !value.is_object() {
         return Err("expected package.json object".to_string());
-    };
-
-    let (overrides, mut unsupported_override_values) =
-        override_map_from_value("overrides", obj.get("overrides"));
-    let (resolutions, unsupported_resolutions) =
-        override_map_from_value("resolutions", obj.get("resolutions"));
-    unsupported_override_values.extend(unsupported_resolutions);
-    let pnpm_overrides = if let Some(pnpm_overrides_val) = obj
-        .get("pnpm")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|pnpm| pnpm.get("overrides"))
-        .filter(|val| !val.is_null())
-    {
-        let (parsed_pnpm, unsupported_pnpm) =
-            override_map_from_value("pnpm.overrides", Some(pnpm_overrides_val));
-        unsupported_override_values.extend(unsupported_pnpm);
-        parsed_pnpm
-    } else {
-        HashMap::new()
-    };
-
-    Ok(PackageJson {
-        name: string_field(obj, "name"),
-        version: string_field(obj, "version"),
-        dependencies: lossy_string_map_from_value(obj.get("dependencies")),
-        dev_dependencies: lossy_string_map_from_value(obj.get("devDependencies")),
-        peer_dependencies: lossy_string_map_from_value(obj.get("peerDependencies")),
-        peer_dependencies_meta: peer_meta_map_from_value(obj.get("peerDependenciesMeta")),
-        optional_dependencies: lossy_string_map_from_value(obj.get("optionalDependencies")),
-        dependencies_meta: dependency_meta_map_from_value(obj.get("dependenciesMeta")),
-        overrides,
-        resolutions,
-        pnpm_overrides,
-        workspace_yaml_override_keys: std::collections::HashSet::new(),
-        unsupported_override_values,
-        workspaces: optional_typed_field(obj, "workspaces")?,
-        publish_config: publish_config_from_value(obj.get("publishConfig")),
-        lpm: optional_typed_field(obj, "lpm")?,
-        engines: lossy_string_map_from_value(obj.get("engines")),
-        package_manager: string_field(obj, "packageManager"),
-        dev_engines: dev_engines_from_value(obj.get("devEngines")),
-        os: lossy_string_vec_from_value(obj.get("os")),
-        cpu: lossy_string_vec_from_value(obj.get("cpu")),
-        libc: lossy_string_vec_from_value(obj.get("libc")),
-        scripts: lossy_string_map_from_value(obj.get("scripts")),
-        gypfile: obj.get("gypfile").and_then(serde_json::Value::as_bool),
-        bin: obj.get("bin").and_then(bin_config_from_value),
-        catalogs: catalogs_from_package_json_object(obj),
-        pnpm: optional_typed_field(obj, "pnpm")?,
-    })
+    }
+    PackageJson::deserialize(value).map_err(|error| error.to_string())
 }
 
 impl PackageJson {
@@ -916,40 +872,6 @@ fn dev_engines_from_value(value: Option<&serde_json::Value>) -> Option<Box<DevEn
     }))
 }
 
-fn string_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
-    obj.get(key)
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-}
-
-fn lossy_string_vec_from_value(value: Option<&serde_json::Value>) -> Vec<String> {
-    value
-        .and_then(serde_json::Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn optional_typed_field<T>(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<Option<T>, String>
-where
-    T: DeserializeOwned,
-{
-    obj.get(key)
-        .map(|value| {
-            serde_json::from_value(value.clone())
-                .map_err(|e| format!("failed to parse package.json field `{key}`: {e}"))
-        })
-        .transpose()
-}
-
 fn lossy_string_map_from_value(value: Option<&serde_json::Value>) -> HashMap<String, String> {
     let Some(obj) = value.and_then(serde_json::Value::as_object) else {
         return HashMap::new();
@@ -1026,19 +948,6 @@ fn merge_default_catalog(
         .extend(entries);
 }
 
-fn catalogs_from_package_json_object(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> HashMap<String, HashMap<String, String>> {
-    let mut catalogs = HashMap::new();
-    if let Some(workspaces) = obj.get("workspaces").and_then(serde_json::Value::as_object) {
-        merge_default_catalog(&mut catalogs, workspaces.get("catalog"));
-        merge_named_catalogs(&mut catalogs, workspaces.get("catalogs"));
-    }
-    merge_default_catalog(&mut catalogs, obj.get("catalog"));
-    merge_named_catalogs(&mut catalogs, obj.get("catalogs"));
-    catalogs
-}
-
 fn lossy_nested_string_map_from_value(
     value: Option<&serde_json::Value>,
 ) -> HashMap<String, HashMap<String, String>> {
@@ -1102,16 +1011,6 @@ fn bin_config_from_value(value: &serde_json::Value) -> Option<BinConfig> {
     value
         .as_object()
         .map(|_| BinConfig::Map(lossy_string_map_from_value(Some(value))))
-}
-
-fn publish_config_from_value(value: Option<&serde_json::Value>) -> PublishConfig {
-    PublishConfig {
-        directory: value
-            .and_then(serde_json::Value::as_object)
-            .and_then(|config| config.get("directory"))
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned),
-    }
 }
 
 /// The package directory exposed to registry consumers and local workspace links.
@@ -4023,5 +3922,55 @@ mod tests {
         assert_eq!(meta.get("react").map(|m| m.optional), Some(true));
         assert_eq!(meta.get("vue").map(|m| m.optional), Some(false));
         assert!(!meta.contains_key("bad"));
+    }
+
+    #[test]
+    fn streaming_package_json_duplicate_key_non_string_removes_earlier_entry() {
+        let raw = r#"{
+            "name": "dup-test",
+            "scripts": { "postinstall": "node evil.js", "postinstall": null, "build": "tsc" },
+            "dependencies": { "a": "1.0.0", "a": 2, "b": "2.0.0" },
+            "engines": { "node": ">=18", "node": {} },
+            "bin": { "cli": "./evil.js", "cli": false, "ok": "./ok.js" }
+        }"#;
+        let streamed: PackageJson = serde_json::from_str(raw).unwrap();
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let from_value = package_json_from_value(&value).unwrap();
+
+        assert!(!streamed.scripts.contains_key("postinstall"));
+        assert_eq!(
+            streamed.scripts.get("build").map(String::as_str),
+            Some("tsc")
+        );
+        assert!(!streamed.dependencies.contains_key("a"));
+        assert_eq!(
+            streamed.dependencies.get("b").map(String::as_str),
+            Some("2.0.0")
+        );
+        assert!(!streamed.engines.contains_key("node"));
+        let Some(BinConfig::Map(bin)) = &streamed.bin else {
+            panic!("expected bin map");
+        };
+        assert!(!bin.contains_key("cli"));
+        assert_eq!(bin.get("ok").map(String::as_str), Some("./ok.js"));
+
+        assert_eq!(streamed.scripts, from_value.scripts);
+        assert_eq!(streamed.dependencies, from_value.dependencies);
+        assert_eq!(streamed.engines, from_value.engines);
+        let Some(BinConfig::Map(from_value_bin)) = &from_value.bin else {
+            panic!("expected bin map");
+        };
+        assert_eq!(bin, from_value_bin);
+    }
+
+    #[test]
+    fn streaming_package_json_rejects_non_object_without_stuttering_message() {
+        let err = serde_json::from_str::<PackageJson>("[]")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("expected a package.json object"),
+            "unexpected error wording: {err}"
+        );
     }
 }

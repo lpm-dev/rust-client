@@ -18,9 +18,13 @@ function workerThreads() {
 
 const RUNTIME_VERSION = "6";
 const TRANSFORM_PROTOCOL_VERSION = 1;
-const CACHE_ENTRY_SCHEMA_VERSION = 1;
+const RAW_CACHE_META_VERSION = 1;
+const RAW_CACHE_TRAILER_PREFIX = "\n//# lpmCacheMeta=";
 const STAT_INDEX_SCHEMA_VERSION = 1;
-const RACILY_CLEAN_GUARD_MS = 2000;
+const STAT_INDEX_MAX_BYTES = 4 * 1024 * 1024;
+const STAT_INDEX_MAX_ENTRIES = 4096;
+const RACILY_CLEAN_GUARD_MS = 2500;
+const CACHE_KEY_RE = /^[0-9a-f]{64}$/;
 const STAT_CACHE_ENABLED = process.env.LPM_TS_RUNTIME_STAT_CACHE !== "0";
 const TS_EXT_RE = /\.(?:ts|tsx|mts|cts)$/;
 const JS_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"];
@@ -29,7 +33,6 @@ const CACHE_DIR =
   process.env.LPM_TS_RUNTIME_CACHE_DIR ||
   path.join(PROJECT_DIR, ".lpm", "exec-ts-runtime-cache");
 const RAW_CACHE_DIR = path.join(CACHE_DIR, "raw");
-const STAT_INDEX_PATH = path.join(CACHE_DIR, "stat-index-v1.json");
 const TRANSFORMER = process.env.LPM_TS_RUNTIME_TRANSFORMER;
 const WORKER_PATH = path.join(__dirname, "lpm-ts-runtime-worker.cjs");
 const TRACE_ENABLED = process.env.LPM_TS_RUNTIME_TRACE === "1";
@@ -90,60 +93,207 @@ const STAT_CONTEXT_FINGERPRINT = hashJson({
   arch: process.arch,
   tsconfigFingerprint,
 });
+const STAT_INDEX_ID = hashJson({
+  projectDir: PROJECT_DIR,
+  context: STAT_CONTEXT_FINGERPRINT,
+}).slice(0, 16);
+const STAT_INDEX_PATH = path.join(CACHE_DIR, `stat-index-v1-${STAT_INDEX_ID}.json`);
 let statIndexMap = null;
-let statIndexDirty = false;
+let dirtyStatEntries = new Map();
+let statIndexExitRegistered = false;
 let rawCacheDirEnsured = false;
+
+function currentThreadId() {
+  if (workerThreadsModule && typeof workerThreadsModule.threadId === "number") {
+    return workerThreadsModule.threadId;
+  }
+  return 0;
+}
+
+function isValidCacheKey(key) {
+  return typeof key === "string" && CACHE_KEY_RE.test(key);
+}
+
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function ensurePrivateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new Error("cache directory is not a real directory");
+  }
+}
+
+function readRegularFileUtf8(filePath, maxBytes) {
+  let fd = null;
+  try {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(filePath, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) {
+      return null;
+    }
+    if (process.platform === "win32") {
+      const lst = fs.lstatSync(filePath);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        return null;
+      }
+    }
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, null);
+      if (n <= 0) {
+        return null;
+      }
+      offset += n;
+    }
+    return buf.toString("utf8");
+  } catch (_error) {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_closeError) {
+        // Ignore close error on read-only cache descriptor.
+      }
+    }
+  }
+}
+
+function writeFileAtomicPrivate(dir, targetPath, content) {
+  ensurePrivateDir(dir);
+  try {
+    const existing = fs.lstatSync(targetPath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      return false;
+    }
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") {
+      return false;
+    }
+  }
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const tmp = `${targetPath}.${process.pid}.${currentThreadId()}.${nonce}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, targetPath);
+    return true;
+  } catch (_error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch (_unlinkError) {
+      // Ignore best-effort temp cleanup error.
+    }
+    return false;
+  }
+}
+
+function parseStatIndexFromDisk() {
+  const result = new Map();
+  const raw = readRegularFileUtf8(STAT_INDEX_PATH, STAT_INDEX_MAX_BYTES);
+  if (raw === null) {
+    return result;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (_error) {
+    return result;
+  }
+  const maxAllowedWrittenAtMs = Date.now() + 1000;
+  if (
+    parsed &&
+    parsed.schemaVersion === STAT_INDEX_SCHEMA_VERSION &&
+    parsed.context === STAT_CONTEXT_FINGERPRINT &&
+    parsed.entries &&
+    typeof parsed.entries === "object"
+  ) {
+    for (const [file, entry] of Object.entries(parsed.entries)) {
+      if (result.size >= STAT_INDEX_MAX_ENTRIES) {
+        break;
+      }
+      if (
+        typeof file === "string" &&
+        path.isAbsolute(file) &&
+        entry &&
+        typeof entry.size === "number" &&
+        Number.isFinite(entry.size) &&
+        entry.size >= 0 &&
+        typeof entry.mtimeMs === "number" &&
+        Number.isFinite(entry.mtimeMs) &&
+        entry.mtimeMs >= 0 &&
+        typeof entry.ctimeMs === "number" &&
+        Number.isFinite(entry.ctimeMs) &&
+        entry.ctimeMs >= 0 &&
+        typeof entry.dev === "string" &&
+        typeof entry.ino === "string" &&
+        entry.ino !== "0" &&
+        typeof entry.writtenAtMs === "number" &&
+        Number.isFinite(entry.writtenAtMs) &&
+        entry.writtenAtMs >= 0 &&
+        entry.writtenAtMs <= maxAllowedWrittenAtMs &&
+        (entry.format === "module" || entry.format === "commonjs") &&
+        (entry.pkgType === "" || entry.pkgType === "module" || entry.pkgType === "commonjs") &&
+        isValidCacheKey(entry.cacheKey)
+      ) {
+        result.set(file, {
+          size: entry.size,
+          mtimeMs: entry.mtimeMs,
+          ctimeMs: entry.ctimeMs,
+          dev: entry.dev,
+          ino: entry.ino,
+          pkgType: entry.pkgType,
+          format: entry.format,
+          cacheKey: entry.cacheKey,
+          writtenAtMs: entry.writtenAtMs,
+        });
+      }
+    }
+  }
+  return result;
+}
 
 function ensureStatIndexLoaded() {
   if (statIndexMap !== null) {
     return statIndexMap;
   }
-  statIndexMap = new Map();
   if (!STAT_CACHE_ENABLED) {
+    statIndexMap = new Map();
     return statIndexMap;
   }
-  try {
-    const raw = fs.readFileSync(STAT_INDEX_PATH, "utf8");
-    const parsed = JSON.parse(raw);
-    if (
-      parsed &&
-      parsed.schemaVersion === STAT_INDEX_SCHEMA_VERSION &&
-      parsed.context === STAT_CONTEXT_FINGERPRINT &&
-      parsed.entries &&
-      typeof parsed.entries === "object"
-    ) {
-      for (const [file, entry] of Object.entries(parsed.entries)) {
-        if (
-          entry &&
-          typeof entry.size === "number" &&
-          typeof entry.mtimeMs === "number" &&
-          typeof entry.ctimeMs === "number" &&
-          typeof entry.ino === "number" &&
-          typeof entry.writtenAtMs === "number" &&
-          typeof entry.format === "string" &&
-          typeof entry.pkgType === "string" &&
-          typeof entry.cacheKey === "string"
-        ) {
-          statIndexMap.set(file, entry);
-        }
-      }
-    }
-  } catch (_error) {
-    // Missing or corrupt stat index falls back to content-hashed lookup.
+  statIndexMap = parseStatIndexFromDisk();
+  if (!statIndexExitRegistered) {
+    statIndexExitRegistered = true;
+    process.once("beforeExit", saveStatIndex);
+    process.once("exit", saveStatIndex);
   }
-  process.once("exit", saveStatIndex);
   return statIndexMap;
 }
 
 function saveStatIndex() {
-  if (!statIndexDirty || !statIndexMap || !STAT_CACHE_ENABLED) {
+  if (dirtyStatEntries.size === 0 || !STAT_CACHE_ENABLED) {
     return;
   }
-  statIndexDirty = false;
+  const pending = dirtyStatEntries;
+  dirtyStatEntries = new Map();
   try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    // Merge onto the latest verified on-disk snapshot so parallel workers or
+    // processes in the same project preserve each other's entries.
+    const merged = parseStatIndexFromDisk();
+    for (const [file, entry] of pending.entries()) {
+      merged.delete(file);
+      merged.set(file, entry);
+    }
+    while (merged.size > STAT_INDEX_MAX_ENTRIES) {
+      const oldestKey = merged.keys().next().value;
+      merged.delete(oldestKey);
+    }
     const entries = Object.create(null);
-    for (const [file, entry] of statIndexMap.entries()) {
+    for (const [file, entry] of merged.entries()) {
       entries[file] = entry;
     }
     const payload = JSON.stringify({
@@ -151,35 +301,84 @@ function saveStatIndex() {
       context: STAT_CONTEXT_FINGERPRINT,
       entries,
     });
-    const tmp = `${STAT_INDEX_PATH}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, payload);
-    fs.renameSync(tmp, STAT_INDEX_PATH);
+    if (Buffer.byteLength(payload, "utf8") <= STAT_INDEX_MAX_BYTES) {
+      writeFileAtomicPrivate(CACHE_DIR, STAT_INDEX_PATH, payload);
+    }
+    statIndexMap = merged;
   } catch (_error) {
     // Best-effort stat index persistence.
   }
 }
 
 function tryReadRawCache(key) {
-  const rawPath = path.join(RAW_CACHE_DIR, `${key}.js`);
-  try {
-    return fs.readFileSync(rawPath, "utf8");
-  } catch (error) {
-    if (error && error.code === "ENOENT") {
-      return null;
-    }
+  if (!isValidCacheKey(key)) {
     return null;
   }
+  const rawPath = path.join(RAW_CACHE_DIR, `${key}.js`);
+  const raw = readRegularFileUtf8(rawPath, MAX_TRANSFORM_OUTPUT_BYTES + 1024);
+  if (raw === null) {
+    return null;
+  }
+  const trailerIdx = raw.lastIndexOf(RAW_CACHE_TRAILER_PREFIX);
+  if (trailerIdx === -1) {
+    return null;
+  }
+  const metaJson = raw.slice(trailerIdx + RAW_CACHE_TRAILER_PREFIX.length).trim();
+  let meta;
+  try {
+    meta = JSON.parse(metaJson);
+  } catch (_error) {
+    return null;
+  }
+  if (
+    !meta ||
+    meta.v !== RAW_CACHE_META_VERSION ||
+    meta.key !== key ||
+    meta.runtimeVersion !== RUNTIME_VERSION ||
+    meta.protocolVersion !== TRANSFORM_PROTOCOL_VERSION ||
+    typeof meta.len !== "number" ||
+    typeof meta.sha256 !== "string"
+  ) {
+    return null;
+  }
+  const code = raw.slice(0, trailerIdx);
+  if (Buffer.byteLength(code, "utf8") !== meta.len || sha256Hex(code) !== meta.sha256) {
+    return null;
+  }
+  return code;
 }
 
 function writeRawCache(key, code) {
-  if (!rawCacheDirEnsured) {
-    fs.mkdirSync(RAW_CACHE_DIR, { recursive: true });
-    rawCacheDirEnsured = true;
+  if (!isValidCacheKey(key)) {
+    return false;
   }
+  const meta = JSON.stringify({
+    v: RAW_CACHE_META_VERSION,
+    key,
+    runtimeVersion: RUNTIME_VERSION,
+    protocolVersion: TRANSFORM_PROTOCOL_VERSION,
+    len: Buffer.byteLength(code, "utf8"),
+    sha256: sha256Hex(code),
+  });
+  const payload = `${code}${RAW_CACHE_TRAILER_PREFIX}${meta}\n`;
   const rawPath = path.join(RAW_CACHE_DIR, `${key}.js`);
-  const tmp = `${rawPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, code);
-  fs.renameSync(tmp, rawPath);
+  try {
+    if (!rawCacheDirEnsured) {
+      ensurePrivateDir(RAW_CACHE_DIR);
+      rawCacheDirEnsured = true;
+    }
+    if (writeFileAtomicPrivate(RAW_CACHE_DIR, rawPath, payload)) {
+      return true;
+    }
+    // Retry once in case a concurrent cache clean removed RAW_CACHE_DIR.
+    rawCacheDirEnsured = false;
+    ensurePrivateDir(RAW_CACHE_DIR);
+    rawCacheDirEnsured = true;
+    return writeFileAtomicPrivate(RAW_CACHE_DIR, rawPath, payload);
+  } catch (_error) {
+    rawCacheDirEnsured = false;
+    return false;
+  }
 }
 
 function compileTsconfigPaths(paths) {
@@ -213,10 +412,17 @@ moduleApi.registerHooks({
   resolve(specifier, context, nextResolve) {
     const parentURL = context.parentURL;
     if (
-      !TRACE_ENABLED &&
       parentURL &&
-      (parentURL.includes("/node_modules/") || parentURL.includes("%5Cnode_modules%5C"))
+      (parentURL.includes("/node_modules/") || parentURL.includes("%5Cnode_modules%5C")) &&
+      !TS_EXT_RE.test(parentURL)
     ) {
+      if (TRACE_ENABLED) {
+        traceEvent("resolve", process.hrtime.bigint(), {
+          specifier,
+          parentURL,
+          result: "next",
+        });
+      }
       return nextResolve(specifier, context);
     }
     const traceStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
@@ -244,23 +450,30 @@ moduleApi.registerHooks({
     }
 
     const loadStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
-    const st = STAT_CACHE_ENABLED ? statNoThrow(filename) : undefined;
+    const observedAtMs = Date.now();
+    const st = STAT_CACHE_ENABLED ? statBigIntNoThrow(filename) : undefined;
+    const stSize = st ? Number(st.size) : -1;
+    const stMtimeMs = st ? Number(st.mtimeNs) / 1e6 : -1;
+    const stCtimeMs = st ? Number(st.ctimeNs) / 1e6 : -1;
+    const stDev = st ? st.dev.toString() : "";
+    const stIno = st ? st.ino.toString() : "0";
     const pkgType =
       filename.endsWith(".mts") || filename.endsWith(".cts")
         ? ""
         : nearestPackageType(filename);
 
-    if (st && st.isFile()) {
+    if (st && st.isFile() && st.ino !== 0n) {
       const index = ensureStatIndexLoaded();
       const entry = index.get(filename);
       if (
         entry &&
-        entry.size === st.size &&
-        entry.mtimeMs === st.mtimeMs &&
-        entry.ctimeMs === st.ctimeMs &&
-        entry.ino === st.ino &&
+        entry.size === stSize &&
+        entry.mtimeMs === stMtimeMs &&
+        entry.ctimeMs === stCtimeMs &&
+        entry.dev === stDev &&
+        entry.ino === stIno &&
         entry.pkgType === pkgType &&
-        Math.max(st.mtimeMs, st.ctimeMs) <= entry.writtenAtMs - RACILY_CLEAN_GUARD_MS
+        Math.max(stMtimeMs, stCtimeMs) < entry.writtenAtMs - RACILY_CLEAN_GUARD_MS
       ) {
         const cacheLookupStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
         const rawCached = tryReadRawCache(entry.cacheKey);
@@ -295,27 +508,30 @@ moduleApi.registerHooks({
       traceEvent("module_format", formatStart, { filename, format });
     }
     const { code: transformedSource, key } = loadTransformedSource(filename, source, format);
-    if (st && st.isFile() && STAT_CACHE_ENABLED) {
-      const postSt = statNoThrow(filename);
+    if (st && st.isFile() && st.ino !== 0n && STAT_CACHE_ENABLED) {
+      const postSt = statBigIntNoThrow(filename);
       if (
         postSt &&
         postSt.size === st.size &&
-        postSt.mtimeMs === st.mtimeMs &&
-        postSt.ctimeMs === st.ctimeMs &&
+        postSt.mtimeNs === st.mtimeNs &&
+        postSt.ctimeNs === st.ctimeNs &&
+        postSt.dev === st.dev &&
         postSt.ino === st.ino
       ) {
         const index = ensureStatIndexLoaded();
-        index.set(filename, {
-          size: st.size,
-          mtimeMs: st.mtimeMs,
-          ctimeMs: st.ctimeMs,
-          ino: st.ino,
+        const record = {
+          size: stSize,
+          mtimeMs: stMtimeMs,
+          ctimeMs: stCtimeMs,
+          dev: stDev,
+          ino: stIno,
           pkgType,
           format,
           cacheKey: key,
-          writtenAtMs: Date.now(),
-        });
-        statIndexDirty = true;
+          writtenAtMs: observedAtMs,
+        };
+        index.set(filename, record);
+        dirtyStatEntries.set(filename, record);
       }
     }
     if (TRACE_ENABLED) {
@@ -338,18 +554,7 @@ function loadTransformedSource(filename, source, format) {
   }
   const rawCachePath = path.join(RAW_CACHE_DIR, `${key}.js`);
   const cacheLookupStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
-  let cached = tryReadRawCache(key);
-  if (cached === null) {
-    const legacyCachePath = path.join(CACHE_DIR, `${key}.json`);
-    cached = readCacheEntry(legacyCachePath, key);
-    if (cached !== null) {
-      try {
-        writeRawCache(key, cached);
-      } catch (_error) {
-        // Best-effort migration to raw cache file.
-      }
-    }
-  }
+  const cached = tryReadRawCache(key);
   if (TRACE_ENABLED) {
     traceEvent("cache_lookup", cacheLookupStart, {
       filename,
@@ -381,37 +586,6 @@ function loadTransformedSource(filename, source, format) {
     });
   }
   return { code: transformed, key };
-}
-
-function readCacheEntry(cachePath, expectedKey) {
-  let raw;
-  try {
-    raw = fs.readFileSync(cachePath, "utf8");
-  } catch (error) {
-    if (error && error.code === "ENOENT") {
-      return null;
-    }
-    throw error;
-  }
-
-  let entry;
-  try {
-    entry = JSON.parse(raw);
-  } catch (_error) {
-    return null;
-  }
-
-  if (
-    entry &&
-    entry.schemaVersion === CACHE_ENTRY_SCHEMA_VERSION &&
-    entry.cacheKey === expectedKey &&
-    entry.runtimeVersion === RUNTIME_VERSION &&
-    entry.protocolVersion === TRANSFORM_PROTOCOL_VERSION &&
-    typeof entry.code === "string"
-  ) {
-    return entry.code;
-  }
-  return null;
 }
 
 function transformSource(filename, source, format, options) {
@@ -1102,8 +1276,7 @@ function sourceSyntaxMask(source) {
     if (ch === "/" && next !== ">" && source[index - 1] !== "<") {
       flush(index);
       copyStart = index;
-      const prefix = parts.length === 1 ? parts[0] : parts.join("");
-      if (canStartRegexLiteral(prefix)) {
+      if (canStartRegexLiteralFromParts(parts)) {
         const regexEnd = regexLiteralEnd(source, index);
         if (regexEnd !== -1) {
           parts.push(maskSourceSegment(source, index, regexEnd));
@@ -1119,16 +1292,42 @@ function sourceSyntaxMask(source) {
   return parts.length === 1 ? parts[0] : parts.join("");
 }
 
-function canStartRegexLiteral(maskedPrefix) {
-  let cursor = maskedPrefix.length - 1;
-  while (cursor >= 0 && /\s/.test(maskedPrefix[cursor])) {
-    cursor -= 1;
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "await",
+  "case",
+  "delete",
+  "do",
+  "else",
+  "in",
+  "instanceof",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
+
+function canStartRegexLiteralFromParts(parts) {
+  let partIdx = parts.length - 1;
+  let cursor = partIdx >= 0 ? parts[partIdx].length - 1 : -1;
+
+  while (partIdx >= 0) {
+    const part = parts[partIdx];
+    while (cursor >= 0 && /\s/.test(part[cursor])) {
+      cursor -= 1;
+    }
+    if (cursor >= 0) {
+      break;
+    }
+    partIdx -= 1;
+    cursor = partIdx >= 0 ? parts[partIdx].length - 1 : -1;
   }
-  if (cursor < 0) {
+  if (partIdx < 0) {
     return true;
   }
 
-  const ch = maskedPrefix[cursor];
+  const ch = parts[partIdx][cursor];
   if ("({[=,:;?!&|+-*%^~<>".includes(ch)) {
     return true;
   }
@@ -1136,25 +1335,27 @@ function canStartRegexLiteral(maskedPrefix) {
     return false;
   }
 
-  let start = cursor;
-  while (start > 0 && /[A-Za-z0-9_$]/.test(maskedPrefix[start - 1])) {
-    start -= 1;
+  let ident = "";
+  while (partIdx >= 0) {
+    const part = parts[partIdx];
+    let start = cursor;
+    while (start > 0 && /[A-Za-z0-9_$]/.test(part[start - 1])) {
+      start -= 1;
+    }
+    ident = part.slice(start, cursor + 1) + ident;
+    if (start > 0 || ident.length > 12) {
+      break;
+    }
+    partIdx -= 1;
+    if (partIdx < 0) {
+      break;
+    }
+    cursor = parts[partIdx].length - 1;
+    if (cursor < 0 || !/[A-Za-z0-9_$]/.test(parts[partIdx][cursor])) {
+      break;
+    }
   }
-  return [
-    "await",
-    "case",
-    "delete",
-    "do",
-    "else",
-    "in",
-    "instanceof",
-    "of",
-    "return",
-    "throw",
-    "typeof",
-    "void",
-    "yield",
-  ].includes(maskedPrefix.slice(start, cursor + 1));
+  return REGEX_PREFIX_KEYWORDS.has(ident);
 }
 
 function regexLiteralEnd(source, start) {
@@ -1286,7 +1487,7 @@ function resolveTsconfigPath(specifier) {
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 
 function getDirEntries(dir) {
-  let cached = DIR_ENTRIES_CACHE.get(dir);
+  const cached = DIR_ENTRIES_CACHE.get(dir);
   if (cached !== undefined) {
     return cached;
   }
@@ -1315,7 +1516,6 @@ function getDirEntries(dir) {
     DIR_ENTRIES_CACHE.set(dir, record);
     return record;
   } catch (_error) {
-    DIR_ENTRIES_CACHE.set(dir, null);
     return null;
   }
 }
@@ -1323,12 +1523,39 @@ function getDirEntries(dir) {
 function lookupDirEntry(record, name) {
   const kind = record.exact.get(name);
   if (kind !== undefined) {
-    return kind;
+    return { kind, exact: true };
   }
   if (record.lower !== null) {
-    return record.lower.get(name.toLowerCase());
+    const lowerKind = record.lower.get(name.toLowerCase());
+    if (lowerKind !== undefined) {
+      return { kind: lowerKind, exact: false };
+    }
   }
-  return undefined;
+  return null;
+}
+
+function resolveCandidateDirect(candidate) {
+  const direct = statNoThrow(candidate);
+  if (direct && direct.isFile()) {
+    return candidate;
+  }
+  for (let i = 0; i < JS_EXTS.length; i += 1) {
+    const withExt = `${candidate}${JS_EXTS[i]}`;
+    const st = statNoThrow(withExt);
+    if (st && st.isFile()) {
+      return withExt;
+    }
+  }
+  if (direct && direct.isDirectory()) {
+    for (let i = 0; i < JS_EXTS.length; i += 1) {
+      const index = path.join(candidate, `index${JS_EXTS[i]}`);
+      const st = statNoThrow(index);
+      if (st && st.isFile()) {
+        return index;
+      }
+    }
+  }
+  return null;
 }
 
 function resolveCandidate(candidate) {
@@ -1336,30 +1563,38 @@ function resolveCandidate(candidate) {
   const base = path.basename(candidate);
   const entries = getDirEntries(parent);
   if (entries === null) {
-    return null;
+    return resolveCandidateDirect(candidate);
   }
 
-  let directKind = lookupDirEntry(entries, base);
-  if (directKind === 1) {
-    return candidate;
-  }
-  let directIsDir = directKind === 2;
-  if (directKind === 3) {
-    const direct = statNoThrow(candidate);
-    if (direct && direct.isFile()) {
+  const directMatch = lookupDirEntry(entries, base);
+  let directIsDir = false;
+  if (directMatch !== null) {
+    if (directMatch.exact && directMatch.kind === 1) {
       return candidate;
     }
-    directIsDir = Boolean(direct && direct.isDirectory());
+    if (directMatch.exact && directMatch.kind === 2) {
+      directIsDir = true;
+    } else {
+      // Symlinks (3), DT_UNKNOWN (0), and case-folded hits must verify with stat.
+      const direct = statNoThrow(candidate);
+      if (direct && direct.isFile()) {
+        return candidate;
+      }
+      directIsDir = Boolean(direct && direct.isDirectory());
+    }
   }
 
   for (let i = 0; i < JS_EXTS.length; i += 1) {
     const ext = JS_EXTS[i];
     const name = `${base}${ext}`;
-    const kind = lookupDirEntry(entries, name);
-    if (kind === 1) {
+    const match = lookupDirEntry(entries, name);
+    if (match === null) {
+      continue;
+    }
+    if (match.exact && match.kind === 1) {
       return `${candidate}${ext}`;
     }
-    if (kind === 3) {
+    if (!match.exact || match.kind === 3 || match.kind === 0) {
       const withExt = `${candidate}${ext}`;
       const st = statNoThrow(withExt);
       if (st && st.isFile()) {
@@ -1374,11 +1609,14 @@ function resolveCandidate(candidate) {
       for (let i = 0; i < JS_EXTS.length; i += 1) {
         const ext = JS_EXTS[i];
         const name = `index${ext}`;
-        const kind = lookupDirEntry(childEntries, name);
-        if (kind === 1) {
+        const match = lookupDirEntry(childEntries, name);
+        if (match === null) {
+          continue;
+        }
+        if (match.exact && match.kind === 1) {
           return path.join(candidate, name);
         }
-        if (kind === 3) {
+        if (!match.exact || match.kind === 3 || match.kind === 0) {
           const index = path.join(candidate, name);
           const st = statNoThrow(index);
           if (st && st.isFile()) {
@@ -1388,12 +1626,29 @@ function resolveCandidate(candidate) {
       }
     }
   }
-  return null;
+
+  // Fall back to direct stat on cache miss so files generated after the
+  // directory was first listed, NFD/NFC macOS names, and case-insensitive
+  // Linux mounts resolve identically to uncached probing.
+  const directFallback = resolveCandidateDirect(candidate);
+  if (directFallback !== null) {
+    DIR_ENTRIES_CACHE.delete(parent);
+    DIR_ENTRIES_CACHE.delete(candidate);
+  }
+  return directFallback;
 }
 
 function statNoThrow(candidate) {
   try {
     return fs.statSync(candidate, { throwIfNoEntry: false });
+  } catch (_error) {
+    return undefined;
+  }
+}
+
+function statBigIntNoThrow(candidate) {
+  try {
+    return fs.statSync(candidate, { bigint: true, throwIfNoEntry: false });
   } catch (_error) {
     return undefined;
   }

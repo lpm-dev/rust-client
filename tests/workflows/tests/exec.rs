@@ -756,20 +756,16 @@ fn exec_typescript_transform_cache_contains_inline_source_map() {
         String::from_utf8_lossy(&output.stderr),
     );
 
-    let cache_dir = transform_cache_dir(&project);
+    let raw_cache_dir = transform_cache_dir(&project).join("raw");
     let mut found_source_map = false;
-    for entry in std::fs::read_dir(&cache_dir).expect("transform cache dir must exist") {
+    for entry in std::fs::read_dir(&raw_cache_dir).expect("raw transform cache dir must exist") {
         let entry = entry.expect("cache entry must be readable");
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("js") {
             continue;
         }
-        let text = std::fs::read_to_string(&path).expect("cache entry must be utf8 JSON");
-        let json: serde_json::Value =
-            serde_json::from_str(&text).expect("cache entry must be JSON");
-        found_source_map |= json["code"]
-            .as_str()
-            .is_some_and(|code| code.contains("sourceMappingURL=data:application/json"));
+        let text = std::fs::read_to_string(&path).expect("raw cache entry must be utf8 JS");
+        found_source_map |= text.contains("sourceMappingURL=data:application/json");
     }
 
     assert!(
@@ -1645,28 +1641,32 @@ fn exec_tsx_file_ignores_stale_transform_cache_after_runtime_output_changes() {
         String::from_utf8_lossy(&first_output.stdout),
         String::from_utf8_lossy(&first_output.stderr),
     );
-    let cache_dir = transform_cache_dir(&project);
+    let raw_cache_dir = transform_cache_dir(&project).join("raw");
     let mut corrupted_entries = 0;
-    for entry in std::fs::read_dir(&cache_dir).expect("transform cache dir must exist") {
+    for entry in std::fs::read_dir(&raw_cache_dir).expect("raw transform cache dir must exist") {
         let entry = entry.expect("cache entry must be readable");
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-            let text = std::fs::read_to_string(&path).expect("cache entry must be utf8 JSON");
-            let mut json: serde_json::Value =
-                serde_json::from_str(&text).expect("cache entry must be JSON");
-            json["runtimeVersion"] = serde_json::json!("stale-runtime");
-            json["code"] = serde_json::json!("throw new Error('stale cache was trusted');\n");
-            std::fs::write(
-                &path,
-                serde_json::to_vec(&json).expect("serialize stale cache"),
-            )
-            .expect("rewrite stale cache entry");
+        if path.extension().and_then(|ext| ext.to_str()) == Some("js") {
+            let text = std::fs::read_to_string(&path).expect("raw cache entry must be utf8 JS");
+            let marker = "\n//# lpmCacheMeta=";
+            let idx = text
+                .rfind(marker)
+                .expect("raw cache entry must carry lpmCacheMeta trailer");
+            let mut meta: serde_json::Value =
+                serde_json::from_str(text[idx + marker.len()..].trim())
+                    .expect("lpmCacheMeta trailer must be JSON");
+            meta["runtimeVersion"] = serde_json::json!("stale-runtime");
+            let poisoned = format!(
+                "throw new Error('stale cache was trusted');\n{marker}{}\n",
+                serde_json::to_string(&meta).expect("serialize stale trailer"),
+            );
+            std::fs::write(&path, poisoned).expect("rewrite stale raw cache entry");
             corrupted_entries += 1;
         }
     }
     assert!(
         corrupted_entries > 0,
-        "initial run must create at least one transform cache entry"
+        "initial run must create at least one raw transform cache entry"
     );
 
     let output = lpm(&project)
@@ -1685,6 +1685,75 @@ fn exec_tsx_file_ignores_stale_transform_cache_after_runtime_output_changes() {
         stdout.contains("local-globalThis"),
         "exec must ignore stale transform cache entries after runtime output changes, got:\n{stdout}"
     );
+}
+
+#[test]
+fn exec_typescript_regenerates_truncated_raw_cache_entry() {
+    let project = TempProject::empty(r#"{"name":"exec-test","version":"1.0.0"}"#);
+    project.write_file(
+        "scripts/seed.ts",
+        "const value: number = 42;\nconsole.log(`value=${value}`);\n",
+    );
+
+    let first = lpm(&project)
+        .args(["scripts/seed.ts"])
+        .output()
+        .expect("initial exec must run");
+    assert!(first.status.success());
+
+    let raw_cache_dir = transform_cache_dir(&project).join("raw");
+    let mut truncated = 0;
+    for entry in std::fs::read_dir(&raw_cache_dir).expect("raw cache dir must exist") {
+        let path = entry.expect("readable entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("js") {
+            std::fs::write(&path, "").expect("truncate raw cache file");
+            truncated += 1;
+        }
+    }
+    assert!(truncated > 0);
+
+    let second = lpm(&project)
+        .args(["scripts/seed.ts"])
+        .output()
+        .expect("second exec must run");
+    assert!(second.status.success());
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        stdout.contains("value=42"),
+        "truncated raw cache must regenerate instead of running empty module, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn exec_typescript_resolves_extensionless_module_created_at_runtime() {
+    let project = TempProject::empty(r#"{"name":"exec-test","version":"1.0.0"}"#);
+    project.write_file("scripts/first.ts", "export const one: number = 1;\n");
+    project.write_file(
+        "scripts/main.ts",
+        concat!(
+            "import fs from 'node:fs';\n",
+            "import path from 'node:path';\n",
+            "import { fileURLToPath } from 'node:url';\n",
+            "import { one } from './first';\n",
+            "const dir = path.dirname(fileURLToPath(import.meta.url));\n",
+            "fs.writeFileSync(path.join(dir, 'later.ts'), 'export const two: number = 42;\\n');\n",
+            "const mod = await import('./later');\n",
+            "console.log(`ok ${one} ${mod.two}`);\n",
+        ),
+    );
+
+    let output = lpm(&project)
+        .args(["scripts/main.ts"])
+        .output()
+        .expect("exec must run");
+    assert!(
+        output.status.success(),
+        "runtime-generated module import must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ok 1 42"), "unexpected stdout:\n{stdout}");
 }
 
 #[cfg(unix)]
