@@ -644,7 +644,15 @@ async fn assert_delegated_phases_are_reviewed(
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    let prompts = std::fs::read_to_string(prompts).unwrap();
+    let prompts = if expect_review {
+        std::fs::read_to_string(prompts).unwrap()
+    } else {
+        match std::fs::read_to_string(prompts) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => panic!("unexpected error reading advisor prompts: {err}"),
+        }
+    };
     assert_eq!(
         prompts.contains(AMBER_DEP_NAME),
         expect_review,
