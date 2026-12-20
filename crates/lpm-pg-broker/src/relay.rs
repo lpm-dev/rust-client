@@ -57,7 +57,7 @@ use crate::connect::{
 };
 use crate::scram::{
     ChannelBinding, DEFAULT_LOCAL_SCRAM_ITERATIONS, MECH_SCRAM_SHA_256, MECH_SCRAM_SHA_256_PLUS,
-    ScramClient, ScramServer, ScramVerifier,
+    ScramClient, ScramKeyCache, ScramServer, ScramVerifier,
 };
 use crate::standin::{PgStandInEnv, build_standin_env, generate_session_token};
 use crate::tls::{
@@ -252,6 +252,7 @@ struct SessionShared {
     binding_label: String,
     binding: PostgresqlBinding,
     upstream_password: Zeroizing<Vec<u8>>,
+    scram_key_cache: Arc<ScramKeyCache>,
     verifier: ScramVerifier,
     upstream_tls: Option<Arc<ClientConfig>>,
     local_tls: OnceCell<Arc<ServerConfig>>,
@@ -526,6 +527,7 @@ impl PgBrokerSession {
             binding_label: config.binding_label,
             binding: config.binding,
             upstream_password: config.upstream_password,
+            scram_key_cache: Arc::new(ScramKeyCache::new()),
             verifier,
             upstream_tls,
             local_tls: OnceCell::new(),
@@ -2276,32 +2278,58 @@ async fn connect_and_auth_upstream(
         .await
         .map_err(|e| UpstreamAuthError::new("08006", format!("LPM Vault ({label}): {e}")))?;
 
-    // Acquire the single-flight authentication gate ONLY across PostgreSQL
-    // Startup + SCRAM/password verification, dropping it as soon as
-    // `AuthenticationOk` is validated so concurrent pool bursts can send at most
-    // ONE failed login (`28P01`) upstream without serializing dials or post-auth setup.
-    let flight_gate = shared.circuit_breaker.lock().auth_flight_gate();
-    let mut flight_guard = Some(
-        timeout(HANDSHAKE_TIMEOUT, flight_gate.lock())
-            .await
-            .map_err(|_| {
-                UpstreamAuthError::new(
-                    "08006",
+    // Acquire the single-flight authentication gate ONLY while the current
+    // credentials have not yet been verified (`!is_auth_verified`), dropping it
+    // as soon as `AuthenticationOk` is validated. Once verified, concurrent pool
+    // bursts authenticate in parallel; any `28P01` or password rotation resets
+    // `auth_verified` back to false.
+    let mut flight_guard = {
+        let needs_gate = {
+            let breaker = shared.circuit_breaker.lock();
+            if breaker.is_tripped() {
+                return Err(UpstreamAuthError::new(
+                    "28P01",
                     format!(
-                        "LPM Vault ({label}): timed out waiting for upstream authentication gate"
+                        "LPM Vault ({label}): binding held after prior upstream authentication failure; update the stored password to resume"
                     ),
-                )
-            })?,
-    );
-
-    if shared.circuit_breaker.lock().is_tripped() {
-        return Err(UpstreamAuthError::new(
-            "28P01",
-            format!(
-                "LPM Vault ({label}): binding held after prior upstream authentication failure; update the stored password to resume"
-            ),
-        ));
-    }
+                ));
+            }
+            !breaker.is_auth_verified()
+        };
+        if needs_gate {
+            let flight_gate = shared.circuit_breaker.lock().auth_flight_gate();
+            let guard = timeout(HANDSHAKE_TIMEOUT, flight_gate.lock_owned())
+                .await
+                .map_err(|_| {
+                    UpstreamAuthError::new(
+                        "08006",
+                        format!(
+                            "LPM Vault ({label}): timed out waiting for upstream authentication gate"
+                        ),
+                    )
+                })?;
+            let (tripped, verified) = {
+                let breaker = shared.circuit_breaker.lock();
+                (breaker.is_tripped(), breaker.is_auth_verified())
+            };
+            if tripped {
+                return Err(UpstreamAuthError::new(
+                    "28P01",
+                    format!(
+                        "LPM Vault ({label}): binding held after prior upstream authentication failure; update the stored password to resume"
+                    ),
+                ));
+            }
+            if verified {
+                drop(guard);
+                None
+            } else {
+                Some(guard)
+            }
+        } else {
+            None
+        }
+    };
 
     let auth_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
 
@@ -2395,6 +2423,7 @@ async fn connect_and_auth_upstream(
                             shared.seen_scram_plus.store(true, Ordering::Release);
                         }
                         authenticated_ok = true;
+                        shared.circuit_breaker.lock().record_auth_succeeded();
                         // Release single-flight gate immediately once password auth succeeded.
                         drop(flight_guard.take());
                     }
@@ -2525,40 +2554,57 @@ async fn connect_and_auth_upstream(
                                 format!("LPM Vault ({label}): unexpected SASLContinue"),
                             ));
                         };
-                        let _pbkdf2_permit = timeout_at(
-                            auth_deadline,
-                            Arc::clone(pbkdf2_semaphore()).acquire_owned(),
-                        )
-                        .await
-                        .map_err(|_| {
-                            UpstreamAuthError::new(
-                                "08006",
-                                format!("LPM Vault ({label}): upstream authentication timed out"),
+                        let cached_final = client
+                            .try_handle_server_first_from_cache(&data, &shared.scram_key_cache)
+                            .map_err(|e| {
+                                UpstreamAuthError::new(
+                                    "28000",
+                                    format!("LPM Vault ({label}): SCRAM challenge failed: {e}"),
+                                )
+                            })?;
+                        let (client, client_final) = if let Some(client_final) = cached_final {
+                            (client, client_final)
+                        } else {
+                            let _pbkdf2_permit = timeout_at(
+                                auth_deadline,
+                                Arc::clone(pbkdf2_semaphore()).acquire_owned(),
                             )
-                        })?
-                        .map_err(|_| {
-                            UpstreamAuthError::new(
-                                "08006",
-                                format!("LPM Vault ({label}): SCRAM worker pool closed"),
-                            )
-                        })?;
-                        let (client, client_final) = tokio::task::spawn_blocking(move || {
-                            let res = client.handle_server_first(&data);
-                            (client, res)
-                        })
-                        .await
-                        .map_err(|_| {
-                            UpstreamAuthError::new(
-                                "28000",
-                                format!("LPM Vault ({label}): SCRAM calculation task panicked"),
-                            )
-                        })?;
-                        let client_final = client_final.map_err(|e| {
-                            UpstreamAuthError::new(
-                                "28000",
-                                format!("LPM Vault ({label}): SCRAM challenge failed: {e}"),
-                            )
-                        })?;
+                            .await
+                            .map_err(|_| {
+                                UpstreamAuthError::new(
+                                    "08006",
+                                    format!(
+                                        "LPM Vault ({label}): upstream authentication timed out"
+                                    ),
+                                )
+                            })?
+                            .map_err(|_| {
+                                UpstreamAuthError::new(
+                                    "08006",
+                                    format!("LPM Vault ({label}): SCRAM worker pool closed"),
+                                )
+                            })?;
+                            let key_cache = Arc::clone(&shared.scram_key_cache);
+                            let (client, client_final) = tokio::task::spawn_blocking(move || {
+                                let res =
+                                    client.handle_server_first_cached(&data, Some(&key_cache));
+                                (client, res)
+                            })
+                            .await
+                            .map_err(|_| {
+                                UpstreamAuthError::new(
+                                    "28000",
+                                    format!("LPM Vault ({label}): SCRAM calculation task panicked"),
+                                )
+                            })?;
+                            let client_final = client_final.map_err(|e| {
+                                UpstreamAuthError::new(
+                                    "28000",
+                                    format!("LPM Vault ({label}): SCRAM challenge failed: {e}"),
+                                )
+                            })?;
+                            (client, client_final)
+                        };
                         scram_client = Some(client);
                         timeout_at(
                             auth_deadline,

@@ -39,7 +39,7 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storag
 [dev-dependencies]
 lpm-common = { workspace = true, features = ["test-support"] }
 tempfile = "3"
-flate2 = "1"
+flate2 = { workspace = true }
 tar = "0.4"
 criterion = { version = "0.8", features = ["html_reports"] }
 

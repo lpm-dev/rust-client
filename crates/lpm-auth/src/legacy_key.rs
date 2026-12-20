@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
+use secrecy::zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -8,6 +11,11 @@ use sha2::{Digest, Sha256};
 struct DerivedKeyCache {
     fingerprint: String,
     key: String,
+}
+
+fn process_derived_key_cache() -> &'static Mutex<HashMap<String, Zeroizing<[u8; 32]>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Zeroizing<[u8; 32]>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(super) fn decode(password: &str, directory: &Path) -> Result<[u8; 32], String> {
@@ -19,6 +27,17 @@ pub(super) fn decode(password: &str, directory: &Path) -> Result<[u8; 32], Strin
     if salt.len() != 32 {
         return Err("existing credential salt must contain 32 bytes".to_owned());
     }
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(password.as_bytes());
+    fingerprint.update(&salt);
+    let fingerprint = hex::encode(fingerprint.finalize());
+    if let Some(cached) = process_derived_key_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&fingerprint)
+    {
+        return Ok(**cached);
+    }
     let credentials = match lpm_common::read_text_file_capped(
         &directory.join(".credentials"),
         lpm_common::STATE_FILE_SIZE_CAP_BYTES,
@@ -27,15 +46,15 @@ pub(super) fn decode(password: &str, directory: &Path) -> Result<[u8; 32], Strin
         Err(lpm_common::BoundedReadError::NotFound { .. }) => None,
         Err(error) => return Err(format!("failed to read credential store: {error}")),
     };
-    let mut fingerprint = Sha256::new();
-    fingerprint.update(password.as_bytes());
-    fingerprint.update(&salt);
-    let fingerprint = hex::encode(fingerprint.finalize());
     let cache_path = directory.join(".key-derived");
     if cfg!(unix)
         && let Some(key) =
             read_authenticated_cache(&cache_path, &fingerprint, credentials.as_deref())
     {
+        process_derived_key_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(fingerprint, Zeroizing::new(key));
         return Ok(key);
     }
 
@@ -46,6 +65,10 @@ pub(super) fn decode(password: &str, directory: &Path) -> Result<[u8; 32], Strin
     let mut key = [0_u8; 32];
     scrypt::scrypt(password.as_bytes(), &salt, &params, &mut key)
         .map_err(|error| format!("credential key derivation failed: {error}"))?;
+    process_derived_key_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(fingerprint.clone(), Zeroizing::new(key));
     if cfg!(unix)
         && let Some(credentials) = credentials
     {

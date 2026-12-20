@@ -188,6 +188,7 @@ pub struct InspectionError {
 #[derive(Debug)]
 pub struct EndCheckCircuitBreaker {
     tripped: bool,
+    auth_verified: bool,
     auth_flight_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -201,6 +202,7 @@ impl EndCheckCircuitBreaker {
     pub fn new() -> Self {
         Self {
             tripped: false,
+            auth_verified: false,
             auth_flight_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -209,16 +211,31 @@ impl EndCheckCircuitBreaker {
         self.tripped
     }
 
+    /// True once at least one upstream login with the current credentials has
+    /// succeeded (and neither failed nor rotated since), allowing concurrent
+    /// pool handshakes without serializing on `auth_flight_lock`.
+    pub fn is_auth_verified(&self) -> bool {
+        self.auth_verified && !self.tripped
+    }
+
     pub fn auth_flight_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.auth_flight_lock)
     }
 
+    pub fn record_auth_succeeded(&mut self) {
+        if !self.tripped {
+            self.auth_verified = true;
+        }
+    }
+
     pub fn record_auth_rejected(&mut self) {
         self.tripped = true;
+        self.auth_verified = false;
     }
 
     pub fn reset_after_password_change(&mut self) {
         self.tripped = false;
+        self.auth_verified = false;
     }
 }
 
@@ -1262,5 +1279,22 @@ mod tests {
         let rejected = evaluate_end_check_result(&mut cb, true, false, &snap, Err("28P01".into()));
         assert!(matches!(rejected, EndCheckOutcome::PasswordRejected { .. }));
         assert!(cb.is_tripped());
+    }
+
+    #[test]
+    fn circuit_breaker_auth_verified_tracks_success_rejection_and_password_reset() {
+        let mut cb = EndCheckCircuitBreaker::new();
+        assert!(!cb.is_auth_verified());
+        cb.record_auth_succeeded();
+        assert!(cb.is_auth_verified());
+        assert!(!cb.is_tripped());
+
+        cb.record_auth_rejected();
+        assert!(!cb.is_auth_verified());
+        assert!(cb.is_tripped());
+
+        cb.reset_after_password_change();
+        assert!(!cb.is_tripped());
+        assert!(!cb.is_auth_verified());
     }
 }

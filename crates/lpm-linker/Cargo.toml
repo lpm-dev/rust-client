@@ -25,7 +25,7 @@ tracing = { workspace = true }
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
-flate2 = "1"
+flate2 = { workspace = true }
 libc = "0.2"
 tar = "0.4"
 tempfile = "3"
