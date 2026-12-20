@@ -70,6 +70,7 @@ export function installNativeBinaries(options = {}) {
     platform,
     arch,
     libc,
+    osRelease: options.osRelease,
     env,
     requireFn,
   });
@@ -93,6 +94,7 @@ export function installNativeBinaries(options = {}) {
             platform,
             arch,
             libc,
+            osRelease: options.osRelease,
             env,
             requireFn,
           });

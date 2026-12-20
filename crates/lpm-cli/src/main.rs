@@ -408,20 +408,32 @@ fn darwin_release_meets_macos_15_minimum(release: &str) -> bool {
 /// prevents older installations from upgrading onto an unsupported build.
 #[cfg(all(target_os = "macos", lpm_macos_min_15))]
 fn enforce_macos_minimum_version() {
-    let mut uts = std::mem::MaybeUninit::<libc::utsname>::uninit();
-    // SAFETY: `uts` is valid writable storage for `uname`.
-    let rc = unsafe { libc::uname(uts.as_mut_ptr()) };
-    let supported = if rc == 0 {
-        // SAFETY: `uname` initialized `uts.release` as a NUL-terminated C string.
-        let uts = unsafe { uts.assume_init() };
-        let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
-        release
-            .to_str()
-            .is_ok_and(darwin_release_meets_macos_15_minimum)
-    } else {
-        false
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: `kern.osrelease` is a NUL-terminated static name and `buf` is
+    // zero-initialized writable storage of `len` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.osrelease".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
     };
-    if !supported {
+    if rc != 0 || len == 0 {
+        // Fail open if a restrictive sandbox denies `kern.osrelease` so
+        // supported macOS hosts are not blocked.
+        return;
+    }
+    let slice = &buf[..len.min(buf.len())];
+    let text = match slice.iter().position(|&b| b == 0) {
+        Some(nul) => std::str::from_utf8(&slice[..nul]).ok(),
+        None => std::str::from_utf8(slice).ok(),
+    };
+    if let Some(release) = text
+        && !darwin_release_meets_macos_15_minimum(release)
+    {
         write_raw_stderr(b"error: LPM CLI requires macOS 15 (Sequoia) or newer.\n");
         std::process::exit(1);
     }
@@ -472,6 +484,11 @@ mod panic_hook_tests {
             "panic formatter must replace secret with hidden marker: {rendered}"
         );
     }
+}
+
+#[cfg(test)]
+mod macos_minimum_version_tests {
+    use super::darwin_release_meets_macos_15_minimum;
 
     #[test]
     fn darwin_release_minimum_rejects_pre_sequoia_and_accepts_sequoia_and_newer() {

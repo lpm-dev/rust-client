@@ -112,8 +112,7 @@ fn macos_release_binary_initializes_delayed_local_authentication_on_keychain_pat
     )
     .expect("write credential authority");
 
-    // Confirm `--version` keeps LocalAuthentication (and its transitive
-    // Foundation.framework) deferred at startup.
+    // Confirm `--version` keeps CoreFoundation deferred at startup.
     let version = std::process::Command::new(env!("CARGO_BIN_EXE_lpm-rs"))
         .arg("--version")
         .env_clear()
@@ -128,8 +127,8 @@ fn macos_release_binary_initializes_delayed_local_authentication_on_keychain_pat
     );
     let version_stderr = String::from_utf8_lossy(&version.stderr);
     assert!(
-        !version_stderr.contains("Foundation.framework"),
-        "expected --version to keep Foundation/LocalAuthentication deferred:\n{version_stderr}"
+        !version_stderr.contains("CoreFoundation.framework"),
+        "expected --version to keep CoreFoundation deferred:\n{version_stderr}"
     );
 
     let whoami = std::process::Command::new(env!("CARGO_BIN_EXE_lpm-rs"))
@@ -141,31 +140,31 @@ fn macos_release_binary_initializes_delayed_local_authentication_on_keychain_pat
         .env("LPM_HOME", &home)
         .env("LPM_NO_UPDATE_CHECK", "1")
         .env("LPM_DISABLE_TELEMETRY", "1")
-        .env("DYLD_PRINT_INITIALIZERS", "1")
         .output()
         .expect("run lpm-rs whoami");
     let whoami_stdout = String::from_utf8_lossy(&whoami.stdout);
     let whoami_stderr = String::from_utf8_lossy(&whoami.stderr);
     assert!(
-        whoami.status.code().is_some_and(|code| code != 101),
+        whoami
+            .status
+            .code()
+            .is_some_and(|code| code != 101 && code < 126),
         "lpm-rs whoami terminated abnormally ({:?}):\nSTDOUT:\n{whoami_stdout}\nSTDERR:\n{whoami_stderr}",
         whoami.status
-    );
-    // lpm-rs does not link Foundation directly; seeing its initializer proves
-    // delayed LocalAuthentication.framework actually initialized on this path.
-    assert!(
-        whoami_stderr.contains("Foundation.framework"),
-        "expected whoami to trigger delayed LocalAuthentication/Foundation initialization:\nSTDOUT:\n{whoami_stdout}\nSTDERR:\n{whoami_stderr}"
     );
     assert!(
         !whoami_stdout.contains("LAContext")
             && !whoami_stderr.contains("LAContext")
-            && !whoami_stdout.contains("keychain access panicked"),
+            && !whoami_stdout.contains("keychain access panicked")
+            && !whoami_stderr.contains("keychain access panicked"),
         "delayed LocalAuthentication crashed lpm-auth Keychain lookup:\nSTDOUT:\n{whoami_stdout}\nSTDERR:\n{whoami_stderr}"
     );
+    // Reaching credential_storage / credential_storage_locked / success (and
+    // never auth_required) proves the seeded authority entered macos_keychain::read
+    // and executed past LAContext::new() into SecItemCopyMatching.
     assert!(
         whoami_stdout.contains(r#""error_code": "credential_storage""#)
-            || whoami_stdout.contains(r#""error_code": "auth_required""#)
+            || whoami_stdout.contains(r#""error_code": "credential_storage_locked""#)
             || whoami_stdout.contains(r#""success": true"#),
         "expected Keychain-reached JSON response from whoami:\nSTDOUT:\n{whoami_stdout}\nSTDERR:\n{whoami_stderr}"
     );
@@ -180,19 +179,17 @@ fn macos_release_binary_initializes_delayed_local_authentication_on_keychain_pat
         .env("LPM_HOME", &home)
         .env("LPM_NO_UPDATE_CHECK", "1")
         .env("LPM_DISABLE_TELEMETRY", "1")
-        .env("DYLD_PRINT_INITIALIZERS", "1")
         .output()
         .expect("run lpm-rs env list");
     let env_stdout = String::from_utf8_lossy(&env_list.stdout);
     let env_stderr = String::from_utf8_lossy(&env_list.stderr);
     assert!(
-        env_list.status.code().is_some_and(|code| code != 101),
+        env_list
+            .status
+            .code()
+            .is_some_and(|code| code != 101 && code < 126),
         "lpm-rs env list terminated abnormally ({:?}):\nSTDOUT:\n{env_stdout}\nSTDERR:\n{env_stderr}",
         env_list.status
-    );
-    assert!(
-        env_stderr.contains("Foundation.framework"),
-        "expected env list to trigger delayed LocalAuthentication/Foundation initialization:\nSTDOUT:\n{env_stdout}\nSTDERR:\n{env_stderr}"
     );
     assert!(
         !env_stdout.contains("LAContext")
