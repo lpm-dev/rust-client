@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const USER: &str = "compatibility";
 
-// Serialize tests against the real credential store: concurrent D-Bus
-// OpenSession/disconnect sequences can abort upstream gnome-keyring-daemon.
+// Serialize tests against the real credential store so concurrent D-Bus
+// Secret Service sessions do not overlap on Linux CI.
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// A service name no real credential uses, whose items are deleted when the

@@ -1760,6 +1760,9 @@ fn for_each_cache_glob_match(
                 entry.display()
             ))
         })?;
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
         visit(relative.to_path_buf())?;
     }
     Ok(())
