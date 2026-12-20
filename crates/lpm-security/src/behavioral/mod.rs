@@ -947,21 +947,32 @@ struct WalkRules<'a> {
 }
 
 impl<'a> WalkRules<'a> {
-    fn new(package_dir: &cap_std::fs::Dir, contents: PackageDirectory<'a>) -> Self {
-        let local_entries = matches!(contents, PackageDirectory::LocalSource)
-            .then(|| read_package_manifest_from_open_dir(package_dir))
-            .and_then(|manifest| manifest.ok().flatten())
-            .and_then(|(_, content)| read_manifest(&content))
-            .map(|(_, references)| references);
+    fn new_checked(package_dir: &cap_std::fs::Dir, contents: PackageDirectory<'a>) -> (Self, bool) {
+        let mut manifest_read_failed = false;
+        let local_entries = if matches!(contents, PackageDirectory::LocalSource) {
+            match read_package_manifest_from_open_dir(package_dir) {
+                Ok(Some((_, content))) => read_manifest(&content).map(|(_, references)| references),
+                Ok(None) => None,
+                Err(_) => {
+                    manifest_read_failed = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let nested = match contents {
             PackageDirectory::Installed(nested) => nested.iter().map(PathBuf::as_path).collect(),
             _ => HashSet::new(),
         };
-        Self {
-            contents,
-            nested,
-            local_entries,
-        }
+        (
+            Self {
+                contents,
+                nested,
+                local_entries,
+            },
+            manifest_read_failed,
+        )
     }
 
     /// Whether the walk reads the package-relative entry `relative`, a
@@ -1047,17 +1058,21 @@ fn analyze_package_from_open_dir_reading(
     let mut native_artifacts = Vec::new();
     let mut manifests = Vec::new();
     let mut discovery_limit_reached = false;
-    let rules = WalkRules::new(package_dir, contents);
-    let discovery_complete = collect_cap_fingerprint_files(
-        package_dir,
-        Path::new(""),
-        &rules,
-        &mut sources,
-        &mut native_artifacts,
-        &mut manifests,
-        &mut discovery_limit_reached,
-    )
-    .is_ok();
+    let mut shebang_probe_failed = false;
+    let (rules, manifest_read_failed) = WalkRules::new_checked(package_dir, contents);
+    let discovery_complete = !manifest_read_failed
+        && collect_cap_fingerprint_files(
+            package_dir,
+            Path::new(""),
+            &rules,
+            &mut sources,
+            &mut native_artifacts,
+            &mut manifests,
+            &mut discovery_limit_reached,
+            Some(&mut shebang_probe_failed),
+        )
+        .is_ok()
+        && !shebang_probe_failed;
     native_artifacts.sort_unstable();
     let left_out = UnreadFiles {
         runtime: sources.left_out_runtime(),
@@ -1154,7 +1169,12 @@ pub fn package_input_fingerprint_from_open_dir(
     let mut native_artifacts = Vec::new();
     let mut manifests = Vec::new();
     let mut discovery_limit_reached = false;
-    let rules = WalkRules::new(package_dir, contents);
+    let (rules, manifest_read_failed) = WalkRules::new_checked(package_dir, contents);
+    if manifest_read_failed {
+        return Err(std::io::Error::other(
+            "failed to read local package manifest",
+        ));
+    }
     collect_cap_fingerprint_files(
         package_dir,
         Path::new(""),
@@ -1163,6 +1183,7 @@ pub fn package_input_fingerprint_from_open_dir(
         &mut native_artifacts,
         &mut manifests,
         &mut discovery_limit_reached,
+        None,
     )?;
     native_artifacts.sort_unstable();
     let mut unread = UnreadFiles {
@@ -1342,7 +1363,7 @@ fn regular_file_stat_stamp_from_cap_dir(
     }))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 fn is_stat_stamped_file(relative: &Path) -> bool {
     PackageAnalyzer::should_scan(relative, 0)
         || may_be_shebang_script(relative)
@@ -1401,7 +1422,10 @@ fn package_input_stat_stamp_from_open_dir_at(
         return Ok(None);
     }
 
-    let rules = WalkRules::new(package_dir, contents);
+    let (rules, manifest_read_failed) = WalkRules::new_checked(package_dir, contents);
+    if manifest_read_failed {
+        return Ok(None);
+    }
     let mut dirs = vec![(Vec::new(), root_dir_stamp)];
     let mut entries = Vec::new();
     if !collect_cap_stat_stamp_files(
@@ -1565,6 +1589,7 @@ fn new_fingerprint_hasher() -> Sha256 {
     hasher
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_cap_fingerprint_files(
     directory: &cap_std::fs::Dir,
     relative_dir: &Path,
@@ -1573,6 +1598,7 @@ fn collect_cap_fingerprint_files(
     native_artifacts: &mut Vec<std::path::PathBuf>,
     manifests: &mut Vec<std::path::PathBuf>,
     limit_reached: &mut bool,
+    mut shebang_probe_failed: Option<&mut bool>,
 ) -> std::io::Result<()> {
     use cap_fs_ext::DirExt as _;
 
@@ -1603,11 +1629,27 @@ fn collect_cap_fingerprint_files(
                 native_artifacts,
                 manifests,
                 limit_reached,
+                shebang_probe_failed.as_deref_mut(),
             )?;
         } else if file_type.is_file() {
-            if PackageAnalyzer::should_scan(&relative, 0)
-                || (may_be_shebang_script(&relative) && opens_as_shebang_script(directory, &name)?)
-            {
+            let is_shebang_script = if PackageAnalyzer::should_scan(&relative, 0) {
+                false
+            } else if may_be_shebang_script(&relative) {
+                match opens_as_shebang_script(directory, &name) {
+                    Ok(is_script) => is_script,
+                    Err(error) => {
+                        if let Some(failed) = shebang_probe_failed.as_deref_mut() {
+                            *failed = true;
+                            false
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
+            } else {
+                false
+            };
+            if PackageAnalyzer::should_scan(&relative, 0) || is_shebang_script {
                 let candidate = SourceFile {
                     role: FileRole::of(&relative),
                     path: relative,
@@ -4519,14 +4561,18 @@ mod tests {
         let mut native_artifacts = Vec::new();
         let mut limit_reached = false;
 
+        let (rules, manifest_read_failed) =
+            WalkRules::new_checked(&directory, PackageDirectory::Published);
+        assert!(!manifest_read_failed);
         collect_cap_fingerprint_files(
             &directory,
             Path::new(""),
-            &WalkRules::new(&directory, PackageDirectory::Published),
+            &rules,
             &mut files,
             &mut native_artifacts,
             &mut Vec::new(),
             &mut limit_reached,
+            None,
         )
         .unwrap();
         let (files, found) = files.into_read_order();
@@ -8000,6 +8046,16 @@ const usage = "eval(x)" /* eval(y) */"#,
         .unwrap();
         assert_ne!(after_replace, after_dir_swap);
 
+        fs::write(dir.path().join("lib/NOTES.md"), "plain notes\n").unwrap();
+        let after_child_dir_touch = package_input_stat_stamp_from_open_dir_at(
+            &open_dir,
+            PackageDirectory::Published,
+            settled_now + std::time::Duration::from_secs(25),
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(after_dir_swap, after_child_dir_touch);
+
         fs::write(dir.path().join("extra.js"), "eval('x');\n").unwrap();
         let after_add = package_input_stat_stamp_from_open_dir_at(
             &open_dir,
@@ -8008,7 +8064,38 @@ const usage = "eval(x)" /* eval(y) */"#,
         )
         .unwrap()
         .unwrap();
-        assert_ne!(after_dir_swap, after_add);
+        assert_ne!(after_child_dir_touch, after_add);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_extensionless_file_does_not_abort_analysis_but_withholds_fingerprint() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"unreadable-probe","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let blocked = dir.path().join("LICENSE");
+        fs::write(&blocked, "MIT\n").unwrap();
+        fs::write(dir.path().join("index.js"), "eval('a');\n").unwrap();
+        fs::write(dir.path().join("sub/other.js"), "eval('b');\n").unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let open_dir =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        let (analysis, fingerprint) =
+            analyze_package_from_open_dir_with_fingerprint(&open_dir, PackageDirectory::Published);
+
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(analysis.source.eval);
+        assert_eq!(analysis.meta.files_scanned, 2);
+        assert!(analysis.meta.input_incomplete);
+        assert!(fingerprint.is_none());
     }
 
     #[test]
@@ -8037,7 +8124,9 @@ const usage = "eval(x)" /* eval(y) */"#,
         let mut native_artifacts = Vec::new();
         let mut manifests = Vec::new();
         let mut limit_reached = false;
-        let rules = WalkRules::new(&open_dir, PackageDirectory::Published);
+        let (rules, manifest_read_failed) =
+            WalkRules::new_checked(&open_dir, PackageDirectory::Published);
+        assert!(!manifest_read_failed);
         collect_cap_fingerprint_files(
             &open_dir,
             Path::new(""),
@@ -8046,6 +8135,7 @@ const usage = "eval(x)" /* eval(y) */"#,
             &mut native_artifacts,
             &mut manifests,
             &mut limit_reached,
+            None,
         )
         .unwrap();
         let (candidates, _) = sources.into_read_order();

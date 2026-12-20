@@ -915,12 +915,18 @@ mod tests {
         let pkg = package(Some("sha512-source"), Some("sha256-patch"));
         let mut cache = populated_cache(project.path(), &pkg);
         cache.set_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-input", String::new());
+        assert!(
+            cache
+                .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "")
+                .is_none()
+        );
         cache.set_stat_stamp(
             &pkg.analysis_key(),
             &pkg,
             "sha256-input",
             "sha256-stamp-1".into(),
         );
+        cache.set_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-input", String::new());
         cache.write(project.path()).unwrap();
 
         let loaded = ProjectAuditCache::read(project.path(), "npm").unwrap();
@@ -928,6 +934,11 @@ mod tests {
             loaded
                 .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-stamp-1")
                 .is_some()
+        );
+        assert!(
+            loaded
+                .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "")
+                .is_none()
         );
     }
 

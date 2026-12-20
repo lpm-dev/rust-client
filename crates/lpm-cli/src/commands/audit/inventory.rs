@@ -953,12 +953,16 @@ fn load_behavioral_analyses_with_index_subset(
             SourceOrigin::LocalDirectory => PackageDirectory::LocalSource,
         };
 
-        let stat_stamp_before = lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
-            &group.representative_dir,
-            contents,
-        )
-        .ok()
-        .flatten();
+        let stat_stamp_before = if project_cache_ref.is_some() {
+            lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
+                &group.representative_dir,
+                contents,
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
 
         let mut fingerprint_hits = Vec::new();
         if let Some(cache) = project_cache_ref {
@@ -1060,6 +1064,32 @@ fn load_behavioral_analyses_with_index_subset(
                     source_path,
                 });
             }
+        } else if let Some((_, _, _, reused_fp, reused_analysis)) = fingerprint_hits.first() {
+            let verified_stat_stamp = verify_post_stamp();
+            let shared_fp = reused_fp.clone();
+            let shared_analysis = Arc::clone(reused_analysis);
+            for (scan_index, package_index, source_path, fp, cached) in fingerprint_hits {
+                results.push(LoadedAnalysis {
+                    scan_index,
+                    package_index,
+                    analysis: cached,
+                    cache_fingerprint: None,
+                    stat_stamp: verified_stat_stamp.clone(),
+                    stat_stamp_upgrade_fingerprint: verified_stat_stamp.as_ref().map(|_| fp),
+                    source_path,
+                });
+            }
+            for (scan_index, package_index, source_path) in cache_misses {
+                results.push(LoadedAnalysis {
+                    scan_index,
+                    package_index,
+                    analysis: Arc::clone(&shared_analysis),
+                    cache_fingerprint: Some(shared_fp.clone()),
+                    stat_stamp: verified_stat_stamp.clone(),
+                    stat_stamp_upgrade_fingerprint: None,
+                    source_path,
+                });
+            }
         } else {
             let (analysis, cache_fingerprint) =
                 lpm_security::behavioral::analyze_package_from_open_dir_with_fingerprint(
@@ -1077,17 +1107,6 @@ fn load_behavioral_analyses_with_index_subset(
                     Entry::Occupied(entry) => Arc::clone(entry.get()),
                     Entry::Vacant(entry) => Arc::clone(&entry.insert(analysis)),
                 };
-            }
-            for (scan_index, package_index, source_path, _, _) in fingerprint_hits {
-                results.push(LoadedAnalysis {
-                    scan_index,
-                    package_index,
-                    analysis: Arc::clone(&analysis),
-                    cache_fingerprint: cache_fingerprint.clone(),
-                    stat_stamp: verified_stat_stamp.clone(),
-                    stat_stamp_upgrade_fingerprint: None,
-                    source_path,
-                });
             }
             for (scan_index, package_index, source_path) in cache_misses {
                 results.push(LoadedAnalysis {
