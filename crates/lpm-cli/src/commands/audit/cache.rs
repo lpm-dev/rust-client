@@ -2,9 +2,13 @@
 //!
 //! Cache files live below `LPM_HOME/cache/metadata/audit/`, outside the
 //! repository, and carry an HMAC generated from an owner-only local key.
-//! Entries are also bound to the current analyzer-input fingerprint.
+//! Entries are bound to the current analyzer-input fingerprint and, on Unix
+//! once settled past the racily-clean window, an optional filesystem stat-stamp
+//! (covering directory and file identities plus kernel-maintained `ctime`).
 //! The key excludes repository-supplied state and other user accounts from
-//! cache authority; code already running as the same OS user can read it.
+//! cache authority; code already running as the same OS user can read it
+//! (and on macOS, an open `MAP_SHARED` mapping can defer `ctime` updates until
+//! unmap).
 
 use hmac::{Hmac, KeyInit, Mac};
 use lpm_security::behavioral::PackageAnalysis;
@@ -217,6 +221,9 @@ impl ProjectAuditCache {
         input_fingerprint: &str,
         stat_stamp: String,
     ) {
+        if stat_stamp.is_empty() {
+            return;
+        }
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
@@ -901,17 +908,13 @@ mod tests {
     }
 
     #[test]
-    fn stat_stamp_round_trip_matches_identity_and_rejects_mismatched_stamp_or_metadata() {
+    fn stat_stamp_round_trip_matches_identity_and_ignores_empty_updates() {
         let lpm_home = tempfile::tempdir().unwrap();
         let _env = scoped_lpm_home(lpm_home.path());
         let project = tempfile::tempdir().unwrap();
         let pkg = package(Some("sha512-source"), Some("sha256-patch"));
         let mut cache = populated_cache(project.path(), &pkg);
-        assert!(
-            cache
-                .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-stamp-1")
-                .is_none()
-        );
+        cache.set_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-input", String::new());
         cache.set_stat_stamp(
             &pkg.analysis_key(),
             &pkg,
@@ -926,6 +929,24 @@ mod tests {
                 .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-stamp-1")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn stat_stamp_lookup_rejects_mismatched_stamp_or_patch_metadata() {
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = scoped_lpm_home(lpm_home.path());
+        let project = tempfile::tempdir().unwrap();
+        let pkg = package(Some("sha512-source"), Some("sha256-patch"));
+        let mut cache = populated_cache(project.path(), &pkg);
+        cache.set_stat_stamp(
+            &pkg.analysis_key(),
+            &pkg,
+            "sha256-input",
+            "sha256-stamp-1".into(),
+        );
+        cache.write(project.path()).unwrap();
+
+        let loaded = ProjectAuditCache::read(project.path(), "npm").unwrap();
         assert!(
             loaded
                 .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-stamp-2")

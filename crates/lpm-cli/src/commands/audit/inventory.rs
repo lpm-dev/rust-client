@@ -960,68 +960,76 @@ fn load_behavioral_analyses_with_index_subset(
         .ok()
         .flatten();
 
+        let mut fingerprint_hits = Vec::new();
         if let Some(cache) = project_cache_ref {
-            let mut unresolved = Vec::new();
-            for member in group.members {
-                let (scan_index, package_index, source_path) = member;
-                let key = &analysis_keys[scan_index];
-                let package = &discovery.packages[package_index];
-                if let Some(cached) = stat_stamp_before
-                    .as_deref()
-                    .and_then(|stamp| cache.get_by_stat_stamp(key, package, stamp))
-                {
-                    results.push(LoadedAnalysis {
-                        scan_index,
-                        package_index,
-                        analysis: cached,
-                        cache_fingerprint: None,
-                        stat_stamp: None,
-                        stat_stamp_upgrade_fingerprint: None,
-                        source_path,
-                    });
-                } else {
-                    unresolved.push((scan_index, package_index, source_path));
+            if let Some(stamp) = stat_stamp_before.as_deref() {
+                let mut stamp_hits = Vec::with_capacity(group.members.len());
+                let mut all_hit = true;
+                for &(scan_index, package_index, ref source_path) in &group.members {
+                    let key = &analysis_keys[scan_index];
+                    let package = &discovery.packages[package_index];
+                    if let Some(cached) = cache.get_by_stat_stamp(key, package, stamp) {
+                        stamp_hits.push(LoadedAnalysis {
+                            scan_index,
+                            package_index,
+                            analysis: cached,
+                            cache_fingerprint: None,
+                            stat_stamp: None,
+                            stat_stamp_upgrade_fingerprint: None,
+                            source_path: source_path.clone(),
+                        });
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
+                }
+                if all_hit {
+                    return stamp_hits;
                 }
             }
 
-            if !unresolved.is_empty() {
-                let any_candidate = unresolved.iter().any(|(scan_index, package_index, _)| {
-                    cache.has_candidate(
-                        &analysis_keys[*scan_index],
-                        &discovery.packages[*package_index],
-                    )
-                });
-                let fingerprint = if any_candidate {
-                    lpm_security::behavioral::package_input_fingerprint_from_open_dir(
-                        &group.representative_dir,
-                        contents,
-                    )
-                    .ok()
+            let any_candidate = group.members.iter().any(|(scan_index, package_index, _)| {
+                cache.has_candidate(
+                    &analysis_keys[*scan_index],
+                    &discovery.packages[*package_index],
+                )
+            });
+            let fingerprint = if any_candidate {
+                lpm_security::behavioral::package_input_fingerprint_from_open_dir(
+                    &group.representative_dir,
+                    contents,
+                )
+                .ok()
+            } else {
+                None
+            };
+            for (scan_index, package_index, source_path) in group.members {
+                let key = &analysis_keys[scan_index];
+                let package = &discovery.packages[package_index];
+                if let Some((fp, cached)) = fingerprint
+                    .as_deref()
+                    .and_then(|fp| cache.get(key, package, fp).map(|cached| (fp, cached)))
+                {
+                    fingerprint_hits.push((
+                        scan_index,
+                        package_index,
+                        source_path,
+                        fp.to_owned(),
+                        cached,
+                    ));
                 } else {
-                    None
-                };
-                let mut fingerprint_hits = Vec::new();
-                for member in unresolved {
-                    let (scan_index, package_index, source_path) = member;
-                    let key = &analysis_keys[scan_index];
-                    let package = &discovery.packages[package_index];
-                    if let Some((fp, cached)) = fingerprint
-                        .as_deref()
-                        .and_then(|fp| cache.get(key, package, fp).map(|cached| (fp, cached)))
-                    {
-                        fingerprint_hits.push((
-                            scan_index,
-                            package_index,
-                            source_path,
-                            fp.to_owned(),
-                            cached,
-                        ));
-                    } else {
-                        cache_misses.push((scan_index, package_index, source_path));
-                    }
+                    cache_misses.push((scan_index, package_index, source_path));
                 }
-                if !fingerprint_hits.is_empty() {
-                    let verified_upgrade_stamp = if stat_stamp_before.is_some() {
+            }
+        } else {
+            cache_misses = group.members;
+        }
+
+        let mut verified_post_stamp: Option<Option<String>> = None;
+        let mut verify_post_stamp = || -> Option<String> {
+            verified_post_stamp
+                .get_or_insert_with(|| {
+                    if stat_stamp_before.is_some() {
                         let stat_stamp_after =
                             lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
                                 &group.representative_dir,
@@ -1034,53 +1042,52 @@ fn load_behavioral_analyses_with_index_subset(
                             .flatten()
                     } else {
                         None
-                    };
-                    for (scan_index, package_index, source_path, fp, cached) in fingerprint_hits {
-                        results.push(LoadedAnalysis {
-                            scan_index,
-                            package_index,
-                            analysis: cached,
-                            cache_fingerprint: None,
-                            stat_stamp: verified_upgrade_stamp.clone(),
-                            stat_stamp_upgrade_fingerprint: verified_upgrade_stamp
-                                .as_ref()
-                                .map(|_| fp),
-                            source_path,
-                        });
                     }
-                }
+                })
+                .clone()
+        };
+
+        if cache_misses.is_empty() {
+            let upgrade_stamp = verify_post_stamp();
+            for (scan_index, package_index, source_path, fp, cached) in fingerprint_hits {
+                results.push(LoadedAnalysis {
+                    scan_index,
+                    package_index,
+                    analysis: cached,
+                    cache_fingerprint: None,
+                    stat_stamp: upgrade_stamp.clone(),
+                    stat_stamp_upgrade_fingerprint: upgrade_stamp.as_ref().map(|_| fp),
+                    source_path,
+                });
             }
         } else {
-            cache_misses = group.members;
-        }
-
-        if !cache_misses.is_empty() {
             let (analysis, cache_fingerprint) =
                 lpm_security::behavioral::analyze_package_from_open_dir_with_fingerprint(
                     &group.representative_dir,
                     contents,
                 );
-            let verified_stat_stamp =
-                if cache_fingerprint.is_some() && stat_stamp_before.is_some() {
-                    let stat_stamp_after =
-                        lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
-                            &group.representative_dir,
-                            contents,
-                        )
-                        .ok()
-                        .flatten();
-                    (stat_stamp_after == stat_stamp_before)
-                        .then_some(stat_stamp_before)
-                        .flatten()
-                } else {
-                    None
-                };
+            let verified_stat_stamp = if cache_fingerprint.is_some() {
+                verify_post_stamp()
+            } else {
+                None
+            };
             let mut analysis = Arc::new(analysis);
             if let Some(fingerprint) = cache_fingerprint.as_ref() {
                 analysis = match shared_by_fingerprint.entry(fingerprint.clone()) {
                     Entry::Occupied(entry) => Arc::clone(entry.get()),
                     Entry::Vacant(entry) => Arc::clone(&entry.insert(analysis)),
                 };
+            }
+            for (scan_index, package_index, source_path, _, _) in fingerprint_hits {
+                results.push(LoadedAnalysis {
+                    scan_index,
+                    package_index,
+                    analysis: Arc::clone(&analysis),
+                    cache_fingerprint: cache_fingerprint.clone(),
+                    stat_stamp: verified_stat_stamp.clone(),
+                    stat_stamp_upgrade_fingerprint: None,
+                    source_path,
+                });
             }
             for (scan_index, package_index, source_path) in cache_misses {
                 results.push(LoadedAnalysis {
@@ -1741,8 +1748,9 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn warm_audit_stat_stamp_upgrades_after_settle_and_invalidates_on_edit() {
+    fn warm_audit_stat_stamp_serves_fast_path_hit_and_invalidates_on_edit() {
         let root = tempfile::tempdir().unwrap();
         let lpm_home = root.path().join("lpm-home");
         let _env = crate::test_env::ScopedEnv::set([("LPM_HOME", lpm_home.into_os_string())]);
@@ -1777,25 +1785,15 @@ mod tests {
             pnpm_snapshot_keys: Vec::new(),
         };
 
-        // Run 1: freshly written files are unsettled, so cache stores fingerprint without stat_stamp.
         let first = load_behavioral_analyses_with_index(&discovery, None, None);
         assert!(!first.analyses[0].as_ref().unwrap().source.eval);
+
+        std::thread::sleep(std::time::Duration::from_millis(2150));
         let open_pkg = open_project_package_directory(
             open_project_root(&project_root).ok().as_ref(),
             &pkg.path,
         )
         .unwrap();
-        assert!(
-            lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
-                &open_pkg,
-                PackageDirectory::Installed(&[]),
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Wait past the 2-second racily-clean settle window so Run 2 upgrades the cache with stat_stamp.
-        std::thread::sleep(std::time::Duration::from_millis(2150));
         let stamp = lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
             &open_pkg,
             PackageDirectory::Installed(&[]),
@@ -1805,7 +1803,7 @@ mod tests {
 
         let second = load_behavioral_analyses_with_index(&discovery, None, None);
         assert!(!second.analyses[0].as_ref().unwrap().source.eval);
-        let cached = ProjectAuditCache::read(&project_root, "npm").unwrap();
+        let mut cached = ProjectAuditCache::read(&project_root, "npm").unwrap();
         assert!(
             cached
                 .get_by_stat_stamp(&pkg.analysis_key(), &pkg, &stamp)
@@ -1813,16 +1811,28 @@ mod tests {
             "settled run must upgrade authenticated cache entry with stat_stamp"
         );
 
-        // Run 3: warm hit via stat_stamp.
-        let third = load_behavioral_analyses_with_index(&discovery, None, None);
-        assert!(!third.analyses[0].as_ref().unwrap().source.eval);
+        let mut sentinel = (*second.analyses[0].as_ref().unwrap()).as_ref().clone();
+        sentinel.source.eval = true;
+        cached.insert(
+            pkg.analysis_key(),
+            &pkg,
+            "sha256-nonmatching-fingerprint".to_string(),
+            Some(stamp),
+            Arc::new(sentinel),
+        );
+        cached.write(&project_root).unwrap();
 
-        // Same-length edit must invalidate the stat_stamp and detect eval().
-        std::fs::write(&index_path, "module.exports = eval(1);\n").unwrap();
+        let third = load_behavioral_analyses_with_index(&discovery, None, None);
+        assert!(
+            third.analyses[0].as_ref().unwrap().source.eval,
+            "warm lookup with matching stat_stamp must return cached entry without content re-hash"
+        );
+
+        std::fs::write(&index_path, "module.exports = 'safe2';\n").unwrap();
         let fourth = load_behavioral_analyses_with_index(&discovery, None, None);
         assert!(
-            fourth.analyses[0].as_ref().unwrap().source.eval,
-            "same-length edit must invalidate stat_stamp and trigger re-analysis"
+            !fourth.analyses[0].as_ref().unwrap().source.eval,
+            "file edit must bypass stale stat_stamp entry and re-analyze from disk"
         );
     }
 }
