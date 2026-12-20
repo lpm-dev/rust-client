@@ -2278,58 +2278,31 @@ async fn connect_and_auth_upstream(
         .await
         .map_err(|e| UpstreamAuthError::new("08006", format!("LPM Vault ({label}): {e}")))?;
 
-    // Acquire the single-flight authentication gate ONLY while the current
-    // credentials have not yet been verified (`!is_auth_verified`), dropping it
-    // as soon as `AuthenticationOk` is validated. Once verified, concurrent pool
-    // bursts authenticate in parallel; any `28P01` or password rotation resets
-    // `auth_verified` back to false.
-    let mut flight_guard = {
-        let needs_gate = {
-            let breaker = shared.circuit_breaker.lock();
-            if breaker.is_tripped() {
-                return Err(UpstreamAuthError::new(
-                    "28P01",
+    // Acquire the single-flight authentication gate ONLY across PostgreSQL
+    // Startup + SCRAM/password verification, dropping it as soon as
+    // `AuthenticationOk` is validated so concurrent pool bursts can send at most
+    // ONE failed login (`28P01`) upstream without serializing dials or post-auth setup.
+    let flight_gate = shared.circuit_breaker.lock().auth_flight_gate();
+    let mut flight_guard = Some(
+        timeout(HANDSHAKE_TIMEOUT, flight_gate.lock())
+            .await
+            .map_err(|_| {
+                UpstreamAuthError::new(
+                    "08006",
                     format!(
-                        "LPM Vault ({label}): binding held after prior upstream authentication failure; update the stored password to resume"
+                        "LPM Vault ({label}): timed out waiting for upstream authentication gate"
                     ),
-                ));
-            }
-            !breaker.is_auth_verified()
-        };
-        if needs_gate {
-            let flight_gate = shared.circuit_breaker.lock().auth_flight_gate();
-            let guard = timeout(HANDSHAKE_TIMEOUT, flight_gate.lock_owned())
-                .await
-                .map_err(|_| {
-                    UpstreamAuthError::new(
-                        "08006",
-                        format!(
-                            "LPM Vault ({label}): timed out waiting for upstream authentication gate"
-                        ),
-                    )
-                })?;
-            let (tripped, verified) = {
-                let breaker = shared.circuit_breaker.lock();
-                (breaker.is_tripped(), breaker.is_auth_verified())
-            };
-            if tripped {
-                return Err(UpstreamAuthError::new(
-                    "28P01",
-                    format!(
-                        "LPM Vault ({label}): binding held after prior upstream authentication failure; update the stored password to resume"
-                    ),
-                ));
-            }
-            if verified {
-                drop(guard);
-                None
-            } else {
-                Some(guard)
-            }
-        } else {
-            None
-        }
-    };
+                )
+            })?,
+    );
+    if shared.circuit_breaker.lock().is_tripped() {
+        return Err(UpstreamAuthError::new(
+            "28P01",
+            format!(
+                "LPM Vault ({label}): binding held after prior upstream authentication failure; update the stored password to resume"
+            ),
+        ));
+    }
 
     let auth_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
 
@@ -2423,7 +2396,6 @@ async fn connect_and_auth_upstream(
                             shared.seen_scram_plus.store(true, Ordering::Release);
                         }
                         authenticated_ok = true;
-                        shared.circuit_breaker.lock().record_auth_succeeded();
                         // Release single-flight gate immediately once password auth succeeded.
                         drop(flight_guard.take());
                     }
@@ -2565,7 +2537,7 @@ async fn connect_and_auth_upstream(
                         let (client, client_final) = if let Some(client_final) = cached_final {
                             (client, client_final)
                         } else {
-                            let _pbkdf2_permit = timeout_at(
+                            let pbkdf2_permit = timeout_at(
                                 auth_deadline,
                                 Arc::clone(pbkdf2_semaphore()).acquire_owned(),
                             )
@@ -2586,6 +2558,7 @@ async fn connect_and_auth_upstream(
                             })?;
                             let key_cache = Arc::clone(&shared.scram_key_cache);
                             let (client, client_final) = tokio::task::spawn_blocking(move || {
+                                let _permit = pbkdf2_permit;
                                 let res =
                                     client.handle_server_first_cached(&data, Some(&key_cache));
                                 (client, res)
@@ -2625,7 +2598,7 @@ async fn connect_and_auth_upstream(
                         })?;
                     }
                     AuthMessage::SaslFinal(data) => {
-                        let Some(client) = scram_client.as_ref() else {
+                        let Some(client) = scram_client.as_mut() else {
                             return Err(UpstreamAuthError::new(
                                 "08P01",
                                 format!("LPM Vault ({label}): unexpected SASLFinal"),
@@ -2639,6 +2612,7 @@ async fn connect_and_auth_upstream(
                                 ),
                             )
                         })?;
+                        client.commit_cached_keys(&shared.scram_key_cache);
                         scram_server_verified = true;
                     }
                     AuthMessage::Unsupported(code) => {

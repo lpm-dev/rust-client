@@ -821,17 +821,27 @@ pub enum ChannelBinding {
     TlsServerEndPoint(Vec<u8>),
 }
 
-/// Session-scoped cache of derived SCRAM-SHA-256 `(client_key, server_key)`
-/// keyed by `(salt, iterations)` for a fixed upstream password, avoiding
+const SCRAM_KEY_CACHE_MAX_ENTRIES: usize = 4;
+const SCRAM_KEY_CACHE_MAX_SALT_BYTES: usize = 256;
+
+/// Session-scoped bounded cache of verified SCRAM-SHA-256 `(client_key, server_key)`
+/// pairs keyed by `(HMAC(cache_key, password), salt, iterations)`, avoiding
 /// repeated PBKDF2-HMAC-SHA256 derivations across pooled connections.
-/// All derived key material is zeroized on drop.
-#[derive(Default)]
+/// Heap-boxed key material is zeroized on eviction and drop.
 pub struct ScramKeyCache {
-    inner: parking_lot::Mutex<Option<CachedScramKeys>>,
+    hmac_key: Zeroizing<[u8; 32]>,
+    inner: parking_lot::Mutex<Vec<CachedScramKeys>>,
 }
 
 struct CachedScramKeys {
-    password_digest: Zeroizing<[u8; 32]>,
+    password_mac: Box<Zeroizing<[u8; 32]>>,
+    salt: Vec<u8>,
+    iterations: u32,
+    client_key: Box<Zeroizing<[u8; 32]>>,
+    server_key: Box<Zeroizing<[u8; 32]>>,
+}
+
+struct PendingScramCacheEntry {
     salt: Vec<u8>,
     iterations: u32,
     client_key: Zeroizing<[u8; 32]>,
@@ -840,48 +850,88 @@ struct CachedScramKeys {
 
 pub type ScramKeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
 
+impl Default for ScramKeyCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ScramKeyCache {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn get(
-        &self,
-        password_digest: &[u8; 32],
-        salt: &[u8],
-        iterations: u32,
-    ) -> Option<ScramKeyPair> {
-        let guard = self.inner.lock();
-        let entry = guard.as_ref()?;
-        if entry.iterations == iterations
-            && entry.salt.as_slice() == salt
-            && entry
-                .password_digest
-                .as_slice()
-                .ct_eq(password_digest)
-                .unwrap_u8()
-                == 1
-        {
-            Some((entry.client_key.clone(), entry.server_key.clone()))
-        } else {
-            None
+        let mut hmac_key = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(&mut *hmac_key);
+        Self {
+            hmac_key,
+            inner: parking_lot::Mutex::new(Vec::with_capacity(SCRAM_KEY_CACHE_MAX_ENTRIES)),
         }
     }
 
-    pub fn insert(
+    fn password_mac(&self, password: &[u8]) -> Zeroizing<[u8; 32]> {
+        hmac_sha256(&*self.hmac_key, password)
+    }
+
+    pub(crate) fn get(
         &self,
-        password_digest: Zeroizing<[u8; 32]>,
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+    ) -> Option<ScramKeyPair> {
+        if salt.len() > SCRAM_KEY_CACHE_MAX_SALT_BYTES {
+            return None;
+        }
+        let mac = self.password_mac(password);
+        let mut guard = self.inner.lock();
+        let pos = guard.iter().position(|entry| {
+            entry.iterations == iterations
+                && entry.salt.as_slice() == salt
+                && entry
+                    .password_mac
+                    .as_slice()
+                    .ct_eq(mac.as_slice())
+                    .unwrap_u8()
+                    == 1
+        })?;
+        let pair = (
+            Zeroizing::new(**guard[pos].client_key),
+            Zeroizing::new(**guard[pos].server_key),
+        );
+        guard[pos..].rotate_left(1);
+        Some(pair)
+    }
+
+    pub(crate) fn insert(
+        &self,
+        password: &[u8],
         salt: Vec<u8>,
         iterations: u32,
         client_key: Zeroizing<[u8; 32]>,
         server_key: Zeroizing<[u8; 32]>,
     ) {
-        *self.inner.lock() = Some(CachedScramKeys {
-            password_digest,
+        if salt.len() > SCRAM_KEY_CACHE_MAX_SALT_BYTES {
+            return;
+        }
+        let mac = self.password_mac(password);
+        let mut guard = self.inner.lock();
+        if let Some(pos) = guard.iter().position(|entry| {
+            entry.iterations == iterations
+                && entry.salt.as_slice() == salt.as_slice()
+                && entry
+                    .password_mac
+                    .as_slice()
+                    .ct_eq(mac.as_slice())
+                    .unwrap_u8()
+                    == 1
+        }) {
+            guard.remove(pos);
+        } else if guard.len() >= SCRAM_KEY_CACHE_MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(CachedScramKeys {
+            password_mac: Box::new(mac),
             salt,
             iterations,
-            client_key,
-            server_key,
+            client_key: Box::new(client_key),
+            server_key: Box::new(server_key),
         });
     }
 }
@@ -893,6 +943,7 @@ pub struct ScramClient {
     client_nonce: String,
     client_first_bare: String,
     expected_server_sig: Option<Zeroizing<[u8; 32]>>,
+    pending_cache_entry: Option<PendingScramCacheEntry>,
 }
 
 impl ScramClient {
@@ -922,6 +973,7 @@ impl ScramClient {
                 client_nonce,
                 client_first_bare,
                 expected_server_sig: None,
+                pending_cache_entry: None,
             },
             client_first,
         )
@@ -951,12 +1003,12 @@ impl ScramClient {
         cache: &ScramKeyCache,
     ) -> Result<Option<String>, ScramError> {
         let parsed = self.parse_server_first(server_first)?;
-        let pw_digest = sha256_bytes(&self.password);
         let Some((client_key, server_key)) =
-            cache.get(&pw_digest, &parsed.salt, parsed.iterations.get())
+            cache.get(&self.password, &parsed.salt, parsed.iterations.get())
         else {
             return Ok(None);
         };
+        self.pending_cache_entry = None;
         Ok(Some(self.finish_server_first(
             &parsed.client_final_without_proof,
             &parsed.auth_message,
@@ -965,33 +1017,36 @@ impl ScramClient {
         )))
     }
 
-    /// Like [`Self::handle_server_first`], reusing or populating `cache` for
-    /// the derived `(client_key, server_key)` pair.
+    /// Like [`Self::handle_server_first`], reusing `cache` on hit or staging
+    /// the newly derived `(client_key, server_key)` pair to be committed via
+    /// [`Self::commit_cached_keys`] only after [`Self::verify_server_final`] succeeds.
     pub fn handle_server_first_cached(
         &mut self,
         server_first: &[u8],
         cache: Option<&ScramKeyCache>,
     ) -> Result<String, ScramError> {
         let parsed = self.parse_server_first(server_first)?;
-        let pw_digest = cache.map(|_| sha256_bytes(&self.password));
-        let (client_key, server_key) = if let (Some(c), Some(digest)) = (cache, pw_digest.as_ref())
-            && let Some((ck, sk)) = c.get(digest, &parsed.salt, parsed.iterations.get())
+        let (client_key, server_key) = if let Some(c) = cache
+            && let Some((ck, sk)) = c.get(&self.password, &parsed.salt, parsed.iterations.get())
         {
+            self.pending_cache_entry = None;
             (ck, sk)
         } else {
             let prepped = pg_saslprep(&self.password);
             let salted = hi_sha256(&prepped, &parsed.salt, parsed.iterations);
             let ck = hmac_sha256(&*salted, b"Client Key");
             let sk = hmac_sha256(&*salted, b"Server Key");
-            if let (Some(c), Some(digest)) = (cache, pw_digest) {
-                c.insert(
-                    digest,
-                    parsed.salt,
-                    parsed.iterations.get(),
-                    ck.clone(),
-                    sk.clone(),
-                );
-            }
+            self.pending_cache_entry =
+                if cache.is_some() && parsed.salt.len() <= SCRAM_KEY_CACHE_MAX_SALT_BYTES {
+                    Some(PendingScramCacheEntry {
+                        salt: parsed.salt,
+                        iterations: parsed.iterations.get(),
+                        client_key: ck.clone(),
+                        server_key: sk.clone(),
+                    })
+                } else {
+                    None
+                };
             (ck, sk)
         };
         Ok(self.finish_server_first(
@@ -1000,6 +1055,21 @@ impl ScramClient {
             &client_key,
             &server_key,
         ))
+    }
+
+    /// Commits staged derived SCRAM keys into `cache`. Call only after
+    /// [`Self::verify_server_final`] succeeds so failed or aborted handshakes
+    /// cannot evict verified entries.
+    pub fn commit_cached_keys(&mut self, cache: &ScramKeyCache) {
+        if let Some(entry) = self.pending_cache_entry.take() {
+            cache.insert(
+                &self.password,
+                entry.salt,
+                entry.iterations,
+                entry.client_key,
+                entry.server_key,
+            );
+        }
     }
 
     fn parse_server_first(&self, server_first: &[u8]) -> Result<ParsedServerFirst, ScramError> {
@@ -1299,11 +1369,12 @@ mod tests {
     }
 
     #[test]
-    fn scram_key_cache_reuses_keys_for_matching_password_salt_iterations_and_misses_otherwise() {
+    fn scram_key_cache_commits_only_after_verification_and_misses_on_password_salt_or_iterations() {
         let verifier = ScramVerifier::from_token("correct-password", 4096).unwrap();
+        let diff_salt_verifier = ScramVerifier::from_token("correct-password", 4096).unwrap();
+        let diff_iters_verifier = ScramVerifier::from_token("correct-password", 8192).unwrap();
         let cache = ScramKeyCache::new();
 
-        // First handshake misses the cache and populates it.
         let (mut c1, c1_first) = ScramClient::start_with_nonce(
             Zeroizing::new(b"correct-password".to_vec()),
             ChannelBinding::None,
@@ -1319,10 +1390,24 @@ mod tests {
         let c1_final = c1
             .handle_server_first_cached(s1_first.as_bytes(), Some(&cache))
             .unwrap();
+        let (mut pre_commit, pre_first) = ScramClient::start_with_nonce(
+            Zeroizing::new(b"correct-password".to_vec()),
+            ChannelBinding::None,
+            "nonce-pre".to_owned(),
+        );
+        let (_sp, sp_first) =
+            ScramServer::accept_client_first(verifier.clone(), pre_first.as_bytes()).unwrap();
+        assert!(
+            pre_commit
+                .try_handle_server_first_from_cache(sp_first.as_bytes(), &cache)
+                .unwrap()
+                .is_none(),
+            "cache must remain empty until verify_server_final succeeds and commits"
+        );
         let s1_final = s1.finish(c1_final.as_bytes()).unwrap();
         c1.verify_server_final(s1_final.as_bytes()).unwrap();
+        c1.commit_cached_keys(&cache);
 
-        // Second handshake hits inline cache and verifies cleanly against server.
         let (mut c2, c2_first) = ScramClient::start_with_nonce(
             Zeroizing::new(b"correct-password".to_vec()),
             ChannelBinding::None,
@@ -1337,7 +1422,6 @@ mod tests {
         let s2_final = s2.finish(c2_final.as_bytes()).unwrap();
         c2.verify_server_final(s2_final.as_bytes()).unwrap();
 
-        // Different password with the same salt/iterations must miss the cache.
         let (mut wrong_pw, wrong_first) = ScramClient::start_with_nonce(
             Zeroizing::new(b"rotated-password".to_vec()),
             ChannelBinding::None,
@@ -1350,7 +1434,72 @@ mod tests {
                 .try_handle_server_first_from_cache(s3_first.as_bytes(), &cache)
                 .unwrap()
                 .is_none(),
-            "cache must miss when password changes even if salt and iterations match"
+            "cache must miss when password changes"
+        );
+
+        let (mut diff_salt_client, diff_salt_first) = ScramClient::start_with_nonce(
+            Zeroizing::new(b"correct-password".to_vec()),
+            ChannelBinding::None,
+            "nonce-four".to_owned(),
+        );
+        let (_s4, s4_first) =
+            ScramServer::accept_client_first(diff_salt_verifier, diff_salt_first.as_bytes())
+                .unwrap();
+        assert!(
+            diff_salt_client
+                .try_handle_server_first_from_cache(s4_first.as_bytes(), &cache)
+                .unwrap()
+                .is_none(),
+            "cache must miss when salt changes"
+        );
+
+        let (mut diff_iters_client, diff_iters_first) = ScramClient::start_with_nonce(
+            Zeroizing::new(b"correct-password".to_vec()),
+            ChannelBinding::None,
+            "nonce-five".to_owned(),
+        );
+        let (_s5, s5_first) =
+            ScramServer::accept_client_first(diff_iters_verifier, diff_iters_first.as_bytes())
+                .unwrap();
+        assert!(
+            diff_iters_client
+                .try_handle_server_first_from_cache(s5_first.as_bytes(), &cache)
+                .unwrap()
+                .is_none(),
+            "cache must miss when iteration count changes"
+        );
+    }
+
+    #[test]
+    fn scram_key_cache_bounds_entries_and_ignores_oversized_salts() {
+        let cache = ScramKeyCache::new();
+        let oversize = vec![0xAB; SCRAM_KEY_CACHE_MAX_SALT_BYTES + 1];
+        cache.insert(
+            b"pw",
+            oversize.clone(),
+            4096,
+            Zeroizing::new([1u8; 32]),
+            Zeroizing::new([2u8; 32]),
+        );
+        assert!(cache.get(b"pw", &oversize, 4096).is_none());
+
+        for idx in 0..=SCRAM_KEY_CACHE_MAX_ENTRIES {
+            cache.insert(
+                b"pw",
+                vec![idx as u8; 16],
+                4096,
+                Zeroizing::new([idx as u8; 32]),
+                Zeroizing::new([idx as u8; 32]),
+            );
+        }
+        assert!(
+            cache.get(b"pw", &[0u8; 16], 4096).is_none(),
+            "oldest entry must be evicted when capacity is exceeded"
+        );
+        assert!(
+            cache
+                .get(b"pw", &[SCRAM_KEY_CACHE_MAX_ENTRIES as u8; 16], 4096)
+                .is_some()
         );
     }
 }

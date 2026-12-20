@@ -159,6 +159,93 @@ proptest! {
             prop_assert_eq!(res, WsFrameAction::Forward);
         }
     }
+
+    #[test]
+    fn json_redactor_matches_serde_dom_on_arbitrary_bytes_and_structured_objects(
+        raw in prop::collection::vec(any::<u8>(), 0..512),
+        keys in prop::collection::vec(
+            prop_oneof![
+                Just("auth_token".to_owned()),
+                Just("auth\\u005ftoken".to_owned()),
+                Just("AUTH-TOKEN".to_owned()),
+                Just("client_secret".to_owned()),
+                Just("data".to_owned()),
+                Just("id".to_owned()),
+                Just("k\\u0065y".to_owned()),
+                "[a-z0-9_-]{1,12}",
+            ],
+            0..24,
+        ),
+        vals in prop::collection::vec(
+            prop_oneof![
+                Just("\"SECRET_VAL\"".to_owned()),
+                Just("null".to_owned()),
+                Just("true".to_owned()),
+                Just("42".to_owned()),
+                Just("{\"auth_token\":\"NESTED_SECRET\"}".to_owned()),
+                Just("[1,\"a\",null]".to_owned()),
+            ],
+            0..24,
+        ),
+    ) {
+        let redactor = lpm_http_broker::scrub::CompiledJsonRedactor::new([
+            "auth_token",
+            "client_secret",
+        ]);
+
+        // Arbitrary untrusted bytes must never panic and must reject invalid UTF-8 / JSON.
+        let _ = redactor.redact(&raw);
+
+        // Structured objects (including >16 keys, escaped keys, and duplicates) must
+        // produce valid JSON semantically identical to serde_json DOM redaction.
+        let mut body = String::from("{");
+        for (idx, (k, v)) in keys.iter().zip(vals.iter()).enumerate() {
+            if idx > 0 {
+                body.push(',');
+            }
+            body.push('"');
+            body.push_str(k);
+            body.push_str("\":");
+            body.push_str(v);
+        }
+        body.push('}');
+
+        let fast = redactor.redact(body.as_bytes()).expect("generated object is valid JSON");
+        let emitted = fast.as_deref().unwrap_or(body.as_bytes());
+        let parsed_fast: serde_json::Value = serde_json::from_slice(emitted)
+            .expect("redacted output must remain valid JSON");
+
+        let mut expected_val: serde_json::Value = serde_json::from_slice(body.as_bytes()).unwrap();
+        fn redact_dom(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    for (k, val) in map.iter_mut() {
+                        let norm: String = k
+                            .bytes()
+                            .filter(|b| *b != b'_' && *b != b'-')
+                            .map(|b| (b as char).to_ascii_lowercase())
+                            .collect();
+                        if norm == "authtoken" || norm == "clientsecret" {
+                            if !val.is_null() {
+                                *val = serde_json::Value::String("[redacted]".to_owned());
+                            }
+                        } else {
+                            redact_dom(val);
+                        }
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        redact_dom(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        redact_dom(&mut expected_val);
+        prop_assert_eq!(parsed_fast, expected_val);
+        prop_assert!(!std::str::from_utf8(emitted).unwrap().contains("NESTED_SECRET"));
+    }
 }
 
 #[test]

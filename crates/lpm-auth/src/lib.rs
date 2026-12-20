@@ -721,6 +721,7 @@ pub(crate) fn clear_rejected_refresh_session_if_current(
 }
 
 pub(crate) fn clear_login_state_unlocked(registry_url: &str) -> Result<(), String> {
+    legacy_key::clear_process_cache();
     if let Ok(marker) = lpm_dir().map(|dir| dir.join(".token-check")) {
         let _ = std::fs::remove_file(marker);
     }
