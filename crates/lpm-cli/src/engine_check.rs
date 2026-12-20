@@ -422,7 +422,7 @@ impl DependencyEnginePolicy {
     }
 
     pub(crate) fn allows_dependency_materialization(&self, required: Option<&str>) -> bool {
-        if !self.engine_strict.dependencies {
+        if !self.engine_strict.root {
             return true;
         }
         let Some(required) = required else {
@@ -441,9 +441,8 @@ impl DependencyEnginePolicy {
         &self,
         required: Option<&str>,
     ) -> bool {
-        let probes_node = self.engine_strict.dependencies
-            && required.is_some()
-            && !self.node_resolution_is_ready();
+        let probes_node =
+            self.engine_strict.root && required.is_some() && !self.node_resolution_is_ready();
         let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
             runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         });
