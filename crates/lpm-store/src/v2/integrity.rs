@@ -760,6 +760,10 @@ fn object_has_identity(dir: &Path) -> bool {
     dir.join(OBJECT_INTEGRITY_FILENAME).is_file() || has_object_record(dir)
 }
 
+pub(crate) fn object_has_identity_no_symlink(dir: &Path) -> bool {
+    is_regular_file_no_symlink(&dir.join(OBJECT_INTEGRITY_FILENAME)) || has_object_record(dir)
+}
+
 /// The tree snapshot an object keeps of itself, wherever it keeps its
 /// identity.
 pub(crate) fn read_object_tree_snapshot(dir: &Path) -> Option<TreeSnapshot> {

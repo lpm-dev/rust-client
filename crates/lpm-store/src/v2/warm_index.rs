@@ -15,25 +15,38 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
-use serde::de::{IgnoredAny, MapAccess, Visitor};
-
 use super::graph_key::GraphKey;
 use super::link_meta::LINK_META_SCHEMA_VERSION;
 use super::store::{DepLink, LINK_NODE_MODULES, link_entry_package_dir};
 
-const WARM_INDEX_MAGIC: &[u8; 8] = b"LPMWLI02";
+const WARM_INDEX_MAGIC: &[u8; 8] = b"LPMWLI03";
 const WARM_INDEX_FILENAME: &str = "warm-link-index.bin";
 const WARM_INDEX_LOCK_FILENAME: &str = "warm-link-index.lock";
-const WARM_INDEX_HEADER_BYTES: usize = 12;
-const WARM_INDEX_MAX_ENTRIES: usize = 60_000;
+const WARM_INDEX_HEADER_BYTES: usize = 16;
+const WARM_INDEX_MAX_ENTRIES: usize = 50_000;
 const STAMP_BYTES: usize = 8 + 8 + 4 + 8 + 4 + 8 + 8;
-const RECORD_BYTES: usize = 32 + 32 + 32 + 16 + STAMP_BYTES * 3 + 8 + 4 + 1;
+const RECORD_BYTES: usize = 32 + 32 + 32 + 16 + STAMP_BYTES * 4 + 8 + 4 + 1;
 const WARM_INDEX_MAX_BYTES: u64 =
     (WARM_INDEX_HEADER_BYTES + WARM_INDEX_MAX_ENTRIES * RECORD_BYTES) as u64;
 const RACILY_CLEAN_WINDOW_NANOS: i128 = 2_000_000_000;
+const WARM_INDEX_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 
 const _: () = assert!(WARM_INDEX_MAX_BYTES <= 16 * 1024 * 1024);
+
+fn rules_tag() -> [u8; 4] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lpm-warm-rules-v3\0");
+    hasher.update(lpm_security::INSTALL_SCRIPT_RULES.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&LINK_META_SCHEMA_VERSION.to_le_bytes());
+    let digest = hasher.finalize();
+    [
+        digest.as_bytes()[0],
+        digest.as_bytes()[1],
+        digest.as_bytes()[2],
+        digest.as_bytes()[3],
+    ]
+}
 
 /// Fast identity hasher for pre-hashed 32-byte BLAKE3 digests.
 #[derive(Debug, Default, Clone, Copy)]
@@ -174,6 +187,7 @@ pub(crate) struct WarmLinkRecord {
     pub(crate) pkg_json_stamp: FileStamp,
     pub(crate) pkg_dir_stamp: FileStamp,
     pub(crate) sidecar_stamp: FileStamp,
+    pub(crate) snapshot_stamp: FileStamp,
     pub(crate) captured_at_secs: i64,
     pub(crate) captured_at_nanos: u32,
     pub(crate) flags: u8,
@@ -190,16 +204,21 @@ impl WarmLinkRecord {
         self.pkg_json_stamp
             .latest_change_nanos()
             .max(self.pkg_dir_stamp.latest_change_nanos())
+            .max(self.snapshot_stamp.latest_change_nanos())
     }
 
-    /// True iff the record was captured strictly after the racily-clean window
-    /// following its own recorded stamps and not in the future relative to `now_nanos`.
+    /// True iff `flags == 0` and the record was captured strictly after the
+    /// racily-clean window following its own recorded stamps and not in the
+    /// future relative to `now_nanos`.
     #[inline]
     pub(crate) fn is_non_racy_at_lookup(
         &self,
         observed_dep_dirs_max_change: i128,
         now_nanos: i128,
     ) -> bool {
+        if self.flags != 0 {
+            return false;
+        }
         let captured = self.captured_at_unix_nanos();
         if captured > now_nanos {
             return false;
@@ -208,6 +227,13 @@ impl WarmLinkRecord {
             .max_recorded_change_nanos()
             .max(observed_dep_dirs_max_change);
         captured.saturating_sub(latest) >= RACILY_CLEAN_WINDOW_NANOS
+    }
+
+    #[inline]
+    fn same_content_identity(&self, other: &Self) -> bool {
+        self.pkg_dir_stamp == other.pkg_dir_stamp
+            && self.pkg_json_stamp == other.pkg_json_stamp
+            && self.snapshot_stamp == other.snapshot_stamp
     }
 
     pub(crate) fn sidecar_mtime(&self) -> Option<SystemTime> {
@@ -225,7 +251,9 @@ pub(crate) struct WarmLinkIndex {
     path: PathBuf,
     lock_path: PathBuf,
     entries: DigestMap<WarmLinkRecord>,
+    baseline_entries: DigestMap<WarmLinkRecord>,
     pending_inserts: DigestMap<WarmLinkRecord>,
+    pending_updates: DigestMap<(WarmLinkRecord, WarmLinkRecord)>,
     pending_removals: DigestSet,
     dirty: bool,
     enabled: bool,
@@ -244,11 +272,14 @@ impl WarmLinkIndex {
         } else {
             DigestMap::default()
         };
+        let baseline_entries = entries.clone();
         Self {
             path,
             lock_path,
             entries,
+            baseline_entries,
             pending_inserts: DigestMap::default(),
+            pending_updates: DigestMap::default(),
             pending_removals: DigestSet::default(),
             dirty: false,
             enabled,
@@ -288,12 +319,40 @@ impl WarmLinkIndex {
         evict_if_full(&mut self.entries, &key);
         self.entries.insert(key, record);
         self.pending_removals.remove(&key);
+        self.pending_updates.remove(&key);
         self.pending_inserts.insert(key, record);
+        self.dirty = true;
+    }
+
+    /// Stage an in-place refresh (such as a post-touch `sidecar_stamp` update)
+    /// that only applies on flush if disk still holds `expected_old`, so a
+    /// delayed writer can never resurrect a tombstoned key.
+    pub(crate) fn update_existing(
+        &mut self,
+        key: [u8; 32],
+        expected_old: WarmLinkRecord,
+        updated: WarmLinkRecord,
+    ) {
+        if !self.enabled || expected_old == updated {
+            return;
+        }
+        self.entries.insert(key, updated);
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.pending_inserts.entry(key)
+        {
+            e.insert(updated);
+        } else {
+            let base = self
+                .pending_updates
+                .get(&key)
+                .map_or(expected_old, |(orig, _)| *orig);
+            self.pending_updates.insert(key, (base, updated));
+        }
         self.dirty = true;
     }
 
     pub(crate) fn remove(&mut self, key: &[u8; 32]) {
         self.pending_inserts.remove(key);
+        self.pending_updates.remove(key);
         self.pending_removals.insert(*key);
         self.entries.remove(key);
         self.dirty = true;
@@ -307,7 +366,10 @@ impl WarmLinkIndex {
 
     pub(crate) fn flush(&mut self) {
         if !self.enabled
-            || (!self.dirty && self.pending_inserts.is_empty() && self.pending_removals.is_empty())
+            || (!self.dirty
+                && self.pending_inserts.is_empty()
+                && self.pending_updates.is_empty()
+                && self.pending_removals.is_empty())
         {
             return;
         }
@@ -315,21 +377,58 @@ impl WarmLinkIndex {
             let _ = std::fs::create_dir_all(parent);
         }
         // Serialize read-merge-write across concurrent processes/workspace
-        // members so disjoint additions and invalidations are never lost.
-        let Ok(_guard) = lpm_common::acquire_single_file_exclusive_lock(self.lock_path.clone())
-        else {
+        // members with a bounded timeout so a suspended holder never hangs install.
+        let Ok(Some(_guard)) = lpm_common::acquire_single_file_exclusive_lock_within(
+            &self.lock_path,
+            WARM_INDEX_LOCK_TIMEOUT,
+        ) else {
             return;
         };
         let mut merged = lpm_common::read_file_capped(&self.path, WARM_INDEX_MAX_BYTES)
             .ok()
             .and_then(|bytes| decode_warm_index(&bytes))
             .unwrap_or_default();
+        let mut changed = false;
         for key in &self.pending_removals {
-            merged.remove(key);
+            if merged.remove(key).is_some() {
+                changed = true;
+            }
+        }
+        for (&key, &(expected_old, updated)) in &self.pending_updates {
+            if merged.get(&key) == Some(&expected_old) {
+                merged.insert(key, updated);
+                changed = true;
+            }
         }
         for (&key, &record) in &self.pending_inserts {
-            evict_if_full(&mut merged, &key);
-            merged.insert(key, record);
+            if let Some(existing) = merged.get(&key) {
+                if *existing != record
+                    && record.captured_at_unix_nanos() >= existing.captured_at_unix_nanos()
+                {
+                    merged.insert(key, record);
+                    changed = true;
+                }
+            } else if self
+                .baseline_entries
+                .get(&key)
+                .is_some_and(|base| base.same_content_identity(&record))
+            {
+                // Another writer tombstoned this exact version on disk after we loaded it.
+                continue;
+            } else {
+                evict_if_full(&mut merged, &key);
+                merged.insert(key, record);
+                changed = true;
+            }
+        }
+        if !changed {
+            self.baseline_entries = merged.clone();
+            self.entries = merged;
+            self.pending_inserts.clear();
+            self.pending_updates.clear();
+            self.pending_removals.clear();
+            self.dirty = false;
+            return;
         }
         let encoded = encode_warm_index(&merged);
         if lpm_common::write_file_atomic_with_options(
@@ -339,11 +438,53 @@ impl WarmLinkIndex {
         )
         .is_ok()
         {
+            self.baseline_entries = merged.clone();
             self.entries = merged;
             self.pending_inserts.clear();
+            self.pending_updates.clear();
             self.pending_removals.clear();
             self.dirty = false;
         }
+    }
+
+    /// Apply tombstone removals directly to an existing on-disk index without
+    /// creating a new index or lock file when no index exists yet.
+    pub(crate) fn flush_removals_if_exists(store_root: &Path, keys: &[[u8; 32]]) {
+        if keys.is_empty() {
+            return;
+        }
+        let path = store_root.join(WARM_INDEX_FILENAME);
+        if !path.is_file() {
+            return;
+        }
+        let lock_path = store_root.join(WARM_INDEX_LOCK_FILENAME);
+        let Ok(Some(_guard)) = lpm_common::acquire_single_file_exclusive_lock_within(
+            &lock_path,
+            WARM_INDEX_LOCK_TIMEOUT,
+        ) else {
+            return;
+        };
+        let Some(mut merged) = lpm_common::read_file_capped(&path, WARM_INDEX_MAX_BYTES)
+            .ok()
+            .and_then(|bytes| decode_warm_index(&bytes))
+        else {
+            return;
+        };
+        let mut changed = false;
+        for key in keys {
+            if merged.remove(key).is_some() {
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let encoded = encode_warm_index(&merged);
+        let _ = lpm_common::write_file_atomic_with_options(
+            &path,
+            encoded,
+            lpm_common::AtomicWriteOptions::new().owner_only(),
+        );
     }
 }
 
@@ -497,13 +638,9 @@ fn hash_dir_stamp(hasher: &mut blake3::Hasher, label: &[u8], stamp: &FileStamp) 
     hasher.update(&stamp.ctime_nanos.to_le_bytes());
 }
 
-/// Validates `pkg_dir/package.json` as a JSON object and checks whether the
-/// package is definitely free of install-phase lifecycle scripts (`preinstall`,
-/// `install`, `postinstall`) and `binding.gyp`.
-///
-/// Fails closed (returns `is_scriptless = false`) on malformed JSON, non-object
-/// roots, non-object `scripts` fields, non-string install script values, or
-/// unreadable manifests so `build_state.rs` runs its full validation path.
+/// Validates `pkg_dir/package.json` using `lpm_security`'s exact install-script
+/// rules (`manifest_text_is_scriptless` + `has_binding_gyp`) so warm-index
+/// classification cannot drift from `build_state.rs`.
 /// Also returns the `FileStamp` captured from the opened `package.json` fd in
 /// the same read, avoiding a second stat syscall.
 pub(crate) fn inspect_package_manifest_is_scriptless(pkg_dir: &Path) -> Option<(bool, FileStamp)> {
@@ -514,92 +651,11 @@ pub(crate) fn inspect_package_manifest_is_scriptless(pkg_dir: &Path) -> Option<(
     )
     .ok()?;
     let stamp = FileStamp::from_file_metadata(&meta)?;
-    if lpm_security::native_build::has_binding_gyp(pkg_dir) {
-        return Some((false, stamp));
-    }
-    let trimmed = lpm_common::strip_utf8_bom_str(&content);
-    let scriptless = serde_json::from_str::<ScriptlessManifestProbe>(trimmed)
-        .is_ok_and(|probe| probe.is_scriptless);
+    let has_binding_gyp = lpm_security::native_build::has_binding_gyp(pkg_dir);
+    let scriptless =
+        lpm_security::script_hash::manifest_text_is_scriptless(&content, has_binding_gyp)
+            .unwrap_or(false);
     Some((scriptless, stamp))
-}
-
-struct ScriptlessManifestProbe {
-    is_scriptless: bool,
-}
-
-impl<'de> Deserialize<'de> for ScriptlessManifestProbe {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct ManifestVisitor;
-        impl<'de> Visitor<'de> for ManifestVisitor {
-            type Value = ScriptlessManifestProbe;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a package.json object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut is_scriptless = true;
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    if key.as_ref() == "scripts" {
-                        let scripts_ok = map.next_value::<ScriptsFieldProbe>()?.is_scriptless;
-                        if !scripts_ok {
-                            is_scriptless = false;
-                        }
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(ScriptlessManifestProbe { is_scriptless })
-            }
-        }
-        deserializer.deserialize_map(ManifestVisitor)
-    }
-}
-
-struct ScriptsFieldProbe {
-    is_scriptless: bool,
-}
-
-impl<'de> Deserialize<'de> for ScriptsFieldProbe {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct ScriptsVisitor;
-        impl<'de> Visitor<'de> for ScriptsVisitor {
-            type Value = ScriptsFieldProbe;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a scripts object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut is_scriptless = true;
-                while let Some(phase) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    if matches!(phase.as_ref(), "preinstall" | "install" | "postinstall") {
-                        let val = map.next_value::<serde_json::Value>()?;
-                        let empty_str = val.as_str().is_some_and(str::is_empty);
-                        if !empty_str {
-                            is_scriptless = false;
-                        }
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(ScriptsFieldProbe { is_scriptless })
-            }
-        }
-        deserializer.deserialize_any(ScriptsVisitor)
-    }
 }
 
 pub(crate) fn now_unix_nanos() -> i128 {
@@ -652,6 +708,7 @@ fn encode_warm_index(entries: &DigestMap<WarmLinkRecord>) -> Vec<u8> {
     let count = entries.len().min(WARM_INDEX_MAX_ENTRIES);
     let mut out = Vec::with_capacity(WARM_INDEX_HEADER_BYTES + count.saturating_mul(RECORD_BYTES));
     out.extend_from_slice(WARM_INDEX_MAGIC);
+    out.extend_from_slice(&rules_tag());
     out.extend_from_slice(&(count as u32).to_le_bytes());
     for (key, rec) in entries.iter().take(count) {
         out.extend_from_slice(key);
@@ -661,6 +718,7 @@ fn encode_warm_index(entries: &DigestMap<WarmLinkRecord>) -> Vec<u8> {
         rec.pkg_json_stamp.encode_into(&mut out);
         rec.pkg_dir_stamp.encode_into(&mut out);
         rec.sidecar_stamp.encode_into(&mut out);
+        rec.snapshot_stamp.encode_into(&mut out);
         out.extend_from_slice(&rec.captured_at_secs.to_le_bytes());
         out.extend_from_slice(&rec.captured_at_nanos.to_le_bytes());
         out.push(rec.flags);
@@ -669,10 +727,13 @@ fn encode_warm_index(entries: &DigestMap<WarmLinkRecord>) -> Vec<u8> {
 }
 
 fn decode_warm_index(bytes: &[u8]) -> Option<DigestMap<WarmLinkRecord>> {
-    if bytes.len() < WARM_INDEX_HEADER_BYTES || &bytes[..8] != WARM_INDEX_MAGIC {
+    if bytes.len() < WARM_INDEX_HEADER_BYTES
+        || &bytes[..8] != WARM_INDEX_MAGIC
+        || bytes[8..12] != rules_tag()
+    {
         return None;
     }
-    let count = usize::try_from(u32::from_le_bytes(bytes[8..12].try_into().ok()?)).ok()?;
+    let count = usize::try_from(u32::from_le_bytes(bytes[12..16].try_into().ok()?)).ok()?;
     if count > WARM_INDEX_MAX_ENTRIES {
         return None;
     }
@@ -697,6 +758,7 @@ fn decode_warm_index(bytes: &[u8]) -> Option<DigestMap<WarmLinkRecord>> {
         let pkg_json_stamp = FileStamp::decode_from(bytes, &mut pos)?;
         let pkg_dir_stamp = FileStamp::decode_from(bytes, &mut pos)?;
         let sidecar_stamp = FileStamp::decode_from(bytes, &mut pos)?;
+        let snapshot_stamp = FileStamp::decode_from(bytes, &mut pos)?;
         let captured_at_secs = i64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
         let captured_at_nanos = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?);
         let flags = *take(&mut pos, 1)?.first()?;
@@ -709,6 +771,7 @@ fn decode_warm_index(bytes: &[u8]) -> Option<DigestMap<WarmLinkRecord>> {
                 pkg_json_stamp,
                 pkg_dir_stamp,
                 sidecar_stamp,
+                snapshot_stamp,
                 captured_at_secs,
                 captured_at_nanos,
                 flags,
@@ -750,6 +813,7 @@ mod tests {
             pkg_json_stamp: sample_stamp(420, 1_700_000_000, 9999),
             pkg_dir_stamp: sample_stamp(0, 1_700_000_000, 10000),
             sidecar_stamp: sample_stamp(180, 1_700_000_000, 10001),
+            snapshot_stamp: sample_stamp(260, 1_700_000_000, 10002),
             captured_at_secs: 1_700_000_005,
             captured_at_nanos: 0,
             flags: 0,
@@ -760,6 +824,12 @@ mod tests {
         assert_eq!(decoded.get(&key), Some(&rec));
         assert!(
             rec.is_non_racy_at_lookup(1_700_000_000 * 1_000_000_000, 1_700_000_010 * 1_000_000_000)
+        );
+        assert!(
+            !WarmLinkRecord { flags: 1, ..rec }.is_non_racy_at_lookup(
+                1_700_000_000 * 1_000_000_000,
+                1_700_000_010 * 1_000_000_000
+            )
         );
 
         // A record captured inside the 2s window stays racy even far in the future.
@@ -776,9 +846,13 @@ mod tests {
         );
 
         assert!(decode_warm_index(b"").is_none());
-        assert!(decode_warm_index(b"BADMAGIC\x00\x00\x00\x00").is_none());
+        assert!(decode_warm_index(b"BADMAGIC\x00\x00\x00\x00\x00\x00\x00\x00").is_none());
+        let mut bad_rules = encoded.clone();
+        bad_rules[8] ^= 0xff;
+        assert!(decode_warm_index(&bad_rules).is_none());
         assert!(decode_warm_index(&encoded[..encoded.len() - 1]).is_none());
         let mut oversized = Vec::from(&WARM_INDEX_MAGIC[..]);
+        oversized.extend_from_slice(&rules_tag());
         oversized.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_warm_index(&oversized).is_none());
     }
@@ -861,6 +935,17 @@ mod tests {
 
         std::fs::write(
             dir.path().join("package.json"),
+            r#"{"name":"lone-surrogate","scripts":{"test":"\uD800"}}"#,
+        )
+        .unwrap();
+        assert!(
+            !inspect_package_manifest_is_scriptless(dir.path())
+                .unwrap()
+                .0
+        );
+
+        std::fs::write(
+            dir.path().join("package.json"),
             r#"{"name":"gyp-only","version":"1.0.0"}"#,
         )
         .unwrap();
@@ -882,6 +967,7 @@ mod tests {
             pkg_json_stamp: sample_stamp(10, 100, 1),
             pkg_dir_stamp: sample_stamp(0, 100, 2),
             sidecar_stamp: sample_stamp(20, 100, 3),
+            snapshot_stamp: sample_stamp(30, 100, 4),
             captured_at_secs: 105,
             captured_at_nanos: 0,
             flags: 0,
@@ -903,12 +989,30 @@ mod tests {
         assert_eq!(reloaded.get(&[0xaa; 32]), Some(rec_a));
         assert_eq!(reloaded.get(&[0xbb; 32]), Some(rec_b));
 
-        // Tombstone removal persists even from an instance that never read [0xaa; 32].
-        let mut idx3 = WarmLinkIndex::load(dir.path());
-        idx3.remove(&[0xaa; 32]);
-        idx3.flush();
-        let after_remove = WarmLinkIndex::load(dir.path());
-        assert_eq!(after_remove.get(&[0xaa; 32]), None);
-        assert_eq!(after_remove.get(&[0xbb; 32]), Some(rec_b));
+        // A delayed sidecar-touch writer must not resurrect a key tombstoned on disk.
+        let mut delayed = WarmLinkIndex::load(dir.path());
+        let touched_a = WarmLinkRecord {
+            sidecar_stamp: sample_stamp(20, 700, 3),
+            ..rec_a
+        };
+        delayed.update_existing([0xaa; 32], rec_a, touched_a);
+
+        let mut invalidator = WarmLinkIndex::load(dir.path());
+        invalidator.remove(&[0xaa; 32]);
+        invalidator.flush();
+
+        delayed.flush();
+        let after_delayed = WarmLinkIndex::load(dir.path());
+        assert_eq!(
+            after_delayed.get(&[0xaa; 32]),
+            None,
+            "delayed writer must not resurrect a tombstoned key"
+        );
+        assert_eq!(after_delayed.get(&[0xbb; 32]), Some(rec_b));
+
+        // Tombstone-only flush when no index exists must not create one.
+        let empty_dir = tempfile::tempdir().unwrap();
+        WarmLinkIndex::flush_removals_if_exists(empty_dir.path(), &[[0xaa; 32]]);
+        assert!(!empty_dir.path().join(WARM_INDEX_FILENAME).exists());
     }
 }

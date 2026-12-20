@@ -1423,6 +1423,11 @@ impl Store {
         if obj_pkg_meta.file_type().is_symlink() || !obj_pkg_meta.is_file() {
             return None;
         }
+        if super::integrity::has_local_source_sentinel(&object_dir)
+            || !super::integrity::object_has_identity_no_symlink(&object_dir)
+        {
+            return None;
+        }
 
         let pkg_dir = link_entry_package_dir(&final_dir, key);
         let dir_meta = std::fs::symlink_metadata(&pkg_dir).ok()?;
@@ -1440,6 +1445,12 @@ impl Store {
         let sidecar_meta = std::fs::symlink_metadata(&sidecar_path).ok()?;
         let observed_sidecar = super::warm_index::FileStamp::from_file_metadata(&sidecar_meta)?;
         if observed_sidecar != record.sidecar_stamp {
+            return None;
+        }
+        let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
+        let snapshot_meta = std::fs::symlink_metadata(&snapshot_path).ok()?;
+        let observed_snapshot = super::warm_index::FileStamp::from_file_metadata(&snapshot_meta)?;
+        if observed_snapshot != record.snapshot_stamp {
             return None;
         }
         let (dep_dirs_fp, dep_dirs_max_change) =
@@ -1467,7 +1478,7 @@ impl Store {
             self.warm_index_lock()
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key_digest, updated);
+                .update_existing(key_digest, record, updated);
         }
 
         self.warm_index
@@ -1493,12 +1504,6 @@ impl Store {
         if !freshly_populated && pkg_dir.join(LINK_BUILD_MARKER).symlink_metadata().is_ok() {
             return;
         }
-        let Ok(dir_meta) = std::fs::symlink_metadata(&pkg_dir) else {
-            return;
-        };
-        let Some(pkg_dir_stamp) = super::warm_index::FileStamp::from_dir_metadata(&dir_meta) else {
-            return;
-        };
         let Some((is_scriptless, pkg_json_stamp)) =
             super::warm_index::inspect_package_manifest_is_scriptless(&pkg_dir)
         else {
@@ -1511,19 +1516,34 @@ impl Store {
             .scriptless_pkg_dirs
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(pkg_dir);
+            .insert(pkg_dir.clone());
 
         // Freshly populated entries are always inside the 2s racily-clean
-        // window; skip sidecar/dep-dir stats and wait for the next settled reuse.
+        // window; skip directory/sidecar/snapshot stats and wait for the next
+        // settled reuse.
         if freshly_populated {
             return;
         }
 
+        let Ok(dir_meta) = std::fs::symlink_metadata(&pkg_dir) else {
+            return;
+        };
+        let Some(pkg_dir_stamp) = super::warm_index::FileStamp::from_dir_metadata(&dir_meta) else {
+            return;
+        };
         let sidecar_path = final_dir.join(LINK_META_FILENAME);
         let Ok(sidecar_meta) = std::fs::symlink_metadata(&sidecar_path) else {
             return;
         };
         let Some(sidecar_stamp) = super::warm_index::FileStamp::from_file_metadata(&sidecar_meta)
+        else {
+            return;
+        };
+        let snapshot_path = final_dir.join(super::integrity::TREE_SNAPSHOT_FILENAME);
+        let Ok(snapshot_meta) = std::fs::symlink_metadata(&snapshot_path) else {
+            return;
+        };
+        let Some(snapshot_stamp) = super::warm_index::FileStamp::from_file_metadata(&snapshot_meta)
         else {
             return;
         };
@@ -1541,6 +1561,7 @@ impl Store {
         let max_change = pkg_json_stamp
             .latest_change_nanos()
             .max(pkg_dir_stamp.latest_change_nanos())
+            .max(snapshot_stamp.latest_change_nanos())
             .max(dep_dirs_max_change);
         // Never persist a record captured inside the racily-clean window; a
         // subsequent slow-path reuse after the window will record it safely.
@@ -1555,6 +1576,7 @@ impl Store {
             pkg_json_stamp,
             pkg_dir_stamp,
             sidecar_stamp,
+            snapshot_stamp,
             captured_at_secs,
             captured_at_nanos,
             flags: 0,
@@ -1605,9 +1627,7 @@ impl Store {
             && cfg!(unix)
             && !super::warm_index::warm_index_disabled_by_env()
         {
-            let mut idx = super::warm_index::WarmLinkIndex::load(self.paths.root());
-            idx.apply_pending_removals(&pending);
-            idx.flush();
+            super::warm_index::WarmLinkIndex::flush_removals_if_exists(self.paths.root(), &pending);
         }
     }
 
