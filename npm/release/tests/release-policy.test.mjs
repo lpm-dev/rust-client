@@ -31,7 +31,26 @@ test("release verification reruns every release-critical CI policy gate", () => 
     /node bench\/scripts\/run-runtime-readiness\.mjs --self-test/,
     /npm --prefix npm\/cli test/,
     /npm --prefix npm\/cli run pack:check/,
+    /cargo nextest run --locked --workspace --features lpm-cli\/internal-test-sigstore-mock --no-run/,
+    /scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked --workspace --features lpm-cli\/internal-test-sigstore-mock --ignore-default-filter/,
+    /cargo build --locked -p lpm-cli --bin lpm-rs/,
+    /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast/,
   ]) {
     assert.match(verify, required);
   }
+
+  const fullNextest = verify.indexOf("Full workspace nextest");
+  const shippedBuild = verify.indexOf("cargo build --locked -p lpm-cli --bin lpm-rs");
+  const plainCliUnitTests = verify.indexOf(
+    "python3 scripts/ci/nextest-run.py --locked -p lpm-cli --bin lpm-rs",
+  );
+  const auditFixtures = verify.indexOf("Audit-scale workflow fixtures");
+  assert.ok(
+    fullNextest < shippedBuild && shippedBuild < auditFixtures,
+    "shipped lpm-rs must be rebuilt after full workspace nextest and before audit-scale fixtures",
+  );
+  assert.ok(
+    fullNextest < plainCliUnitTests && plainCliUnitTests < auditFixtures,
+    "feature-free lpm-cli unit tests must run in release verification",
+  );
 });
