@@ -193,8 +193,12 @@ proptest! {
             "client_secret",
         ]);
 
-        // Arbitrary untrusted bytes must never panic and must reject invalid UTF-8 / JSON.
-        let _ = redactor.redact(&raw);
+        // Arbitrary non-empty untrusted bytes must match serde_json's accept/reject verdict.
+        if !raw.is_empty() {
+            let fast_err = redactor.redact(&raw).is_err();
+            let serde_err = serde_json::from_slice::<serde_json::Value>(&raw).is_err();
+            prop_assert_eq!(fast_err, serde_err);
+        }
 
         // Structured objects (including >16 keys, escaped keys, and duplicates) must
         // produce valid JSON semantically identical to serde_json DOM redaction.

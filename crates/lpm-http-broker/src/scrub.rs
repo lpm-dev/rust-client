@@ -542,6 +542,7 @@ const REDACTED_JSON_LITERAL: &[u8] = b"\"[redacted]\"";
 // Matches serde_json's recursion limit (127 nested containers accepted; 128 rejected).
 const MAX_JSON_DEPTH: usize = 127;
 const SMALL_OBJECT_KEY_LIMIT: usize = 16;
+const MAX_POOLED_KEY_SET_CAPACITY: usize = 256;
 
 const STRING_SPECIAL_BYTES: [bool; 256] = {
     let mut table = [false; 256];
@@ -846,7 +847,9 @@ impl<'a> JsonRedactionScanner<'a> {
             Ok(())
         })();
 
-        if let Some(mut set) = key_set {
+        if let Some(mut set) = key_set
+            && set.capacity() <= MAX_POOLED_KEY_SET_CAPACITY
+        {
             set.clear();
             self.key_set_pool.push(set);
         }
@@ -1422,5 +1425,13 @@ mod tests {
             .unwrap()
             .expect("must fall back and strip duplicate key in large object");
         assert!(!std::str::from_utf8(&out).unwrap().contains("REAL_BIG_DUP"));
+    }
+
+    #[test]
+    fn json_redactor_replaces_entire_matched_subtree_containing_duplicate_and_escaped_keys() {
+        let redactor = CompiledJsonRedactor::new(["auth_token"]);
+        let body = br#"{"auth_token":{"x":1,"x":2,"\u0061":3},"ok":1}"#;
+        let out = redactor.redact(body).unwrap().expect("must splice span");
+        assert_eq!(out, br#"{"auth_token":"[redacted]","ok":1}"#);
     }
 }

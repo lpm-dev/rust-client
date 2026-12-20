@@ -844,8 +844,8 @@ struct CachedScramKeys {
 struct PendingScramCacheEntry {
     salt: Vec<u8>,
     iterations: u32,
-    client_key: Zeroizing<[u8; 32]>,
-    server_key: Zeroizing<[u8; 32]>,
+    client_key: Box<Zeroizing<[u8; 32]>>,
+    server_key: Box<Zeroizing<[u8; 32]>>,
 }
 
 pub type ScramKeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
@@ -904,8 +904,8 @@ impl ScramKeyCache {
         password: &[u8],
         salt: Vec<u8>,
         iterations: u32,
-        client_key: Zeroizing<[u8; 32]>,
-        server_key: Zeroizing<[u8; 32]>,
+        client_key: Box<Zeroizing<[u8; 32]>>,
+        server_key: Box<Zeroizing<[u8; 32]>>,
     ) {
         if salt.len() > SCRAM_KEY_CACHE_MAX_SALT_BYTES {
             return;
@@ -930,8 +930,8 @@ impl ScramKeyCache {
             password_mac: Box::new(mac),
             salt,
             iterations,
-            client_key: Box::new(client_key),
-            server_key: Box::new(server_key),
+            client_key,
+            server_key,
         });
     }
 }
@@ -1041,8 +1041,8 @@ impl ScramClient {
                     Some(PendingScramCacheEntry {
                         salt: parsed.salt,
                         iterations: parsed.iterations.get(),
-                        client_key: ck.clone(),
-                        server_key: sk.clone(),
+                        client_key: Box::new(ck.clone()),
+                        server_key: Box::new(sk.clone()),
                     })
                 } else {
                     None
@@ -1372,7 +1372,6 @@ mod tests {
     fn scram_key_cache_commits_only_after_verification_and_misses_on_password_salt_or_iterations() {
         let verifier = ScramVerifier::from_token("correct-password", 4096).unwrap();
         let diff_salt_verifier = ScramVerifier::from_token("correct-password", 4096).unwrap();
-        let diff_iters_verifier = ScramVerifier::from_token("correct-password", 8192).unwrap();
         let cache = ScramKeyCache::new();
 
         let (mut c1, c1_first) = ScramClient::start_with_nonce(
@@ -1453,48 +1452,69 @@ mod tests {
             "cache must miss when salt changes"
         );
 
-        let (mut diff_iters_client, diff_iters_first) = ScramClient::start_with_nonce(
+        let (mut diff_iters_client, _diff_iters_first) = ScramClient::start_with_nonce(
             Zeroizing::new(b"correct-password".to_vec()),
             ChannelBinding::None,
             "nonce-five".to_owned(),
         );
-        let (_s5, s5_first) =
-            ScramServer::accept_client_first(diff_iters_verifier, diff_iters_first.as_bytes())
-                .unwrap();
+        // Reuse the exact cached salt with a different iteration count to prove
+        // iteration count is checked independently of salt.
+        let same_salt_b64 = s1_first
+            .split(',')
+            .find_map(|part| part.strip_prefix("s="))
+            .expect("server-first must contain salt");
+        let same_salt_diff_iters = format!("r=nonce-five-srv,s={same_salt_b64},i=8192");
         assert!(
             diff_iters_client
-                .try_handle_server_first_from_cache(s5_first.as_bytes(), &cache)
+                .try_handle_server_first_from_cache(same_salt_diff_iters.as_bytes(), &cache)
                 .unwrap()
                 .is_none(),
-            "cache must miss when iteration count changes"
+            "cache must miss when iteration count changes for the same salt"
         );
     }
 
     #[test]
-    fn scram_key_cache_bounds_entries_and_ignores_oversized_salts() {
+    fn scram_key_cache_enforces_lru_eviction_and_ignores_oversized_salts() {
         let cache = ScramKeyCache::new();
+        for idx in 0..SCRAM_KEY_CACHE_MAX_ENTRIES {
+            cache.insert(
+                b"pw",
+                vec![idx as u8; 16],
+                4096,
+                Box::new(Zeroizing::new([idx as u8; 32])),
+                Box::new(Zeroizing::new([idx as u8; 32])),
+            );
+        }
+
+        // Oversized salt insert into a full cache must not store or evict any entry.
         let oversize = vec![0xAB; SCRAM_KEY_CACHE_MAX_SALT_BYTES + 1];
         cache.insert(
             b"pw",
             oversize.clone(),
             4096,
-            Zeroizing::new([1u8; 32]),
-            Zeroizing::new([2u8; 32]),
+            Box::new(Zeroizing::new([0xAA; 32])),
+            Box::new(Zeroizing::new([0xBB; 32])),
         );
+        assert_eq!(cache.inner.lock().len(), SCRAM_KEY_CACHE_MAX_ENTRIES);
         assert!(cache.get(b"pw", &oversize, 4096).is_none());
 
-        for idx in 0..=SCRAM_KEY_CACHE_MAX_ENTRIES {
-            cache.insert(
-                b"pw",
-                vec![idx as u8; 16],
-                4096,
-                Zeroizing::new([idx as u8; 32]),
-                Zeroizing::new([idx as u8; 32]),
-            );
-        }
+        // Touch slot 0 so it becomes most-recently-used, then insert a 5th entry:
+        // slot 0 must survive while slot 1 (now least-recently-used) is evicted.
+        assert!(cache.get(b"pw", &[0u8; 16], 4096).is_some());
+        cache.insert(
+            b"pw",
+            vec![SCRAM_KEY_CACHE_MAX_ENTRIES as u8; 16],
+            4096,
+            Box::new(Zeroizing::new([99u8; 32])),
+            Box::new(Zeroizing::new([99u8; 32])),
+        );
         assert!(
-            cache.get(b"pw", &[0u8; 16], 4096).is_none(),
-            "oldest entry must be evicted when capacity is exceeded"
+            cache.get(b"pw", &[0u8; 16], 4096).is_some(),
+            "recently accessed entry must survive LRU eviction"
+        );
+        assert!(
+            cache.get(b"pw", &[1u8; 16], 4096).is_none(),
+            "least-recently-used entry must be evicted"
         );
         assert!(
             cache

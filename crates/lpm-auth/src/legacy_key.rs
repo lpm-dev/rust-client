@@ -99,9 +99,9 @@ impl ProcessDerivedKeyCache {
 fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff |= std::hint::black_box(a[i] ^ b[i]);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn process_derived_key_cache() -> &'static Mutex<ProcessDerivedKeyCache> {
@@ -163,11 +163,9 @@ pub(super) fn decode(password: &str, directory: &Path) -> Result<[u8; 32], Strin
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(password, &salt)
     {
-        if cfg!(unix)
-            && let Some(credentials) = credentials.as_deref()
-        {
+        if let Some(credentials) = credentials.as_deref() {
             super::decrypt_with_key(credentials.trim(), &cached_key)?;
-            if !cache_path.is_file() {
+            if cfg!(unix) && !cache_path.is_file() {
                 persist_authenticated_cache(&cache_path, fingerprint, &cached_key);
             }
         }
@@ -193,11 +191,11 @@ pub(super) fn decode(password: &str, directory: &Path) -> Result<[u8; 32], Strin
     let mut key = Zeroizing::new([0_u8; 32]);
     scrypt::scrypt(password.as_bytes(), &salt, &params, &mut *key)
         .map_err(|error| format!("credential key derivation failed: {error}"))?;
-    if cfg!(unix)
-        && let Some(credentials) = credentials
-    {
+    if let Some(credentials) = credentials {
         super::decrypt_with_key(credentials.trim(), &key)?;
-        persist_authenticated_cache(&cache_path, fingerprint, &key);
+        if cfg!(unix) {
+            persist_authenticated_cache(&cache_path, fingerprint, &key);
+        }
     }
     process_derived_key_cache()
         .lock()
@@ -356,6 +354,7 @@ mod tests {
     fn process_cache_reuses_authenticated_key_still_validates_credentials_and_clears_on_reset() {
         use std::os::unix::fs::PermissionsExt;
 
+        let _env_guard = crate::test_env::lock_env();
         clear_process_cache();
         let (directory, cache_path, credentials) = cache_fixture();
         let password = "b".repeat(64);

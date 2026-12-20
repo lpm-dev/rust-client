@@ -538,6 +538,13 @@ fn clear_stored_credential_under_store_lock(
     kind: CredentialKind,
     keychain_clear: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    struct ClearLegacyCacheOnDrop;
+    impl Drop for ClearLegacyCacheOnDrop {
+        fn drop(&mut self) {
+            legacy_key::clear_process_cache();
+        }
+    }
+    let _clear_guard = ClearLegacyCacheOnDrop;
     let cleared = clear_credential_spelling_under_store_lock(registry, kind, keychain_clear);
     combine_credential_results([cleared, retire_slashed_login_under_store_lock(registry)])
 }
@@ -721,7 +728,13 @@ pub(crate) fn clear_rejected_refresh_session_if_current(
 }
 
 pub(crate) fn clear_login_state_unlocked(registry_url: &str) -> Result<(), String> {
-    legacy_key::clear_process_cache();
+    struct ClearLegacyCacheOnDrop;
+    impl Drop for ClearLegacyCacheOnDrop {
+        fn drop(&mut self) {
+            legacy_key::clear_process_cache();
+        }
+    }
+    let _clear_guard = ClearLegacyCacheOnDrop;
     if let Ok(marker) = lpm_dir().map(|dir| dir.join(".token-check")) {
         let _ = std::fs::remove_file(marker);
     }
@@ -3420,7 +3433,7 @@ mod test_env {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock_env() -> MutexGuard<'static, ()> {
+    pub(crate) fn lock_env() -> MutexGuard<'static, ()> {
         ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
