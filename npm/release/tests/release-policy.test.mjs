@@ -31,6 +31,8 @@ test("release verification reruns every release-critical CI policy gate", () => 
     /node bench\/scripts\/run-runtime-readiness\.mjs --self-test/,
     /npm --prefix npm\/cli test/,
     /npm --prefix npm\/cli run pack:check/,
+    /cargo nextest run --locked --workspace --features lpm-cli\/internal-test-sigstore-mock,lpm-cli\/acceptance-test-hooks --no-run/,
+    /scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked --workspace --features lpm-cli\/internal-test-sigstore-mock,lpm-cli\/acceptance-test-hooks --ignore-default-filter/,
   ]) {
     assert.match(verify, required);
   }

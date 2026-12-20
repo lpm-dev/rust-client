@@ -16,7 +16,7 @@ cat >"$TEST_ROOT/bin/cargo" <<'STUB'
 #!/bin/bash
 set -euo pipefail
 
-if [ "$*" != "build --locked -p lpm-cli --bin lpm-rs --features internal-test-sigstore-mock" ]; then
+if [ "$*" != "build --locked -p lpm-cli --bin lpm-rs --features internal-test-sigstore-mock,acceptance-test-hooks" ]; then
 	echo "unexpected cargo invocation: $*" >&2
 	exit 1
 fi
