@@ -3617,8 +3617,9 @@ impl RegistryClient {
             self.invalidate_metadata_cache_key(&cache_key);
         }
 
-        let _flight = flight_token.lock().await;
+        let flight = flight_token.lock().await;
         if use_cache
+            && flight.should_recheck_disk()
             && let Some(cached) = self.read_metadata_memory_cache_arc(&resolver_memory_key)
             && batch_metadata_entry_matches_name(name, &cached)
         {
@@ -3626,6 +3627,7 @@ impl RegistryClient {
             return Ok(cached);
         }
         if use_cache
+            && flight.should_recheck_disk()
             && let Some(cached) = self
                 .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
                 .await
@@ -3737,6 +3739,8 @@ impl RegistryClient {
                 std::sync::Arc::clone(&metadata),
                 fresh_for,
             );
+        } else {
+            self.forget_metadata_for_command(&resolver_memory_key);
         }
         finish!(Ok(metadata))
     }
@@ -5934,11 +5938,14 @@ impl RegistryClient {
         crate::timing::record_metadata_request(name);
         let base_url = base_url.trim_end_matches('/');
         let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
-        let url = destination.as_str();
-        let cache_key = format!(
-            "npm-full-resolver:{}:{url}",
-            principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
-        );
+        let cache_key = self
+            .npm_custom_full_resolver_metadata_cache_key(base_url, name, auth)
+            .ok_or_else(|| {
+                LpmError::Network(format!(
+                    "invalid custom registry URL for {name}: {}",
+                    super::config::safe_url_for_diagnostic(base_url)
+                ))
+            })?;
         let resolver_memory_key = format!("custom:{cache_key}");
         let flight_token = metadata_fetch_flight_token(&cache_key);
 
@@ -5968,8 +5975,9 @@ impl RegistryClient {
             self.invalidate_metadata_cache_key(&cache_key);
         }
 
-        let _flight = flight_token.lock().await;
+        let flight = flight_token.lock().await;
         if use_cache
+            && flight.should_recheck_disk()
             && let Some(cached) = self.read_metadata_memory_cache_arc(&resolver_memory_key)
             && batch_metadata_entry_matches_name(name, &cached)
         {
@@ -5977,6 +5985,7 @@ impl RegistryClient {
             return Ok(cached);
         }
         if use_cache
+            && flight.should_recheck_disk()
             && let Some(cached) = self
                 .read_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
                 .await

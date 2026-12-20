@@ -1782,6 +1782,9 @@ impl RegistryClient {
             if let Ok(worker_key) = self.npm_worker_metadata_cache_key(package_name) {
                 self.invalidate_metadata_cache_key(&worker_key);
             }
+            if let Ok(worker_full_key) = self.npm_worker_full_metadata_cache_key(package_name) {
+                self.invalidate_metadata_cache_key(&worker_full_key);
+            }
         }
         tracing::debug!("invalidated metadata cache for {package_name}");
     }
@@ -1932,6 +1935,11 @@ impl RegistryClient {
                     keys.push(self.npm_direct_full_resolver_metadata_cache_key(package_name));
                     if let Ok(worker_key) = self.npm_worker_metadata_cache_key(package_name) {
                         keys.push(worker_key);
+                    }
+                    if let Ok(worker_full_key) =
+                        self.npm_worker_full_metadata_cache_key(package_name)
+                    {
+                        keys.push(worker_full_key);
                     }
                     if let Some(version) = version {
                         keys.push(self.npm_direct_version_metadata_cache_key(
@@ -2935,33 +2943,14 @@ impl RegistryClient {
             return Ok((metadata, written));
         }
 
-        // Bound concurrent background Arc<PackageMetadata> writes and ensure
-        // byte-budget headroom before returning a projection source so queued
-        // packument encodes cannot flood Tokio's blocking pool or be starved by
-        // parked projection buffers.
-        const MIN_BACKGROUND_PACKUMENT_BUDGET_HEADROOM: usize = 4 * 1024 * 1024;
-        let Some(slot_permit) = self.pending_cache_writes.try_acquire_arc_write_slot() else {
-            return Ok((
-                metadata,
-                Some(MetadataCacheWrite {
-                    fresh_for: prepared.fresh_for,
-                    source: None,
-                }),
-            ));
-        };
-        if self.pending_cache_write_bytes.available_permits()
-            < MIN_BACKGROUND_PACKUMENT_BUDGET_HEADROOM
-        {
-            return Ok((
-                metadata,
-                Some(MetadataCacheWrite {
-                    fresh_for: prepared.fresh_for,
-                    source: None,
-                }),
-            ));
-        }
-
+        // Bound concurrent `spawn_blocking` packument serialization/compression
+        // via an async semaphore without dropping writes under cold-install
+        // bursts. `_pending_guard` is declared first inside the spawned task so
+        // it drops last, waking `flush_pending_cache_writes` only after
+        // `metadata_for_bg`, `prepared`, and `_slot_permit` have all dropped.
         let handle = runtime_handle.unwrap();
+        let handle_for_blocking = handle.clone();
+        let arc_write_slots = self.pending_cache_writes.arc_write_slots();
         let key_owned = key.to_owned();
         let budget = Arc::clone(&self.pending_cache_write_bytes);
         let pending_guard = self.pending_cache_writes.enter();
@@ -2969,44 +2958,55 @@ impl RegistryClient {
         prepared.handed_out_projection_source = true;
         let span = tracing::trace_span!(target: "lpm_install_timeline", "metadata_cache_write");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::TRACE, {});
-        handle.spawn_blocking(move || {
-            let _slot_permit = slot_permit;
+        handle.spawn(async move {
             let _pending_guard = pending_guard;
-            let _entered = span.enter();
-            tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
-            let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                encode_metadata_cache_buffer(
-                    &budget,
-                    &key_owned,
-                    &prepared.freshness,
-                    &prepared.etag_str,
-                    &prepared.content_id_line,
-                    metadata_for_bg.as_ref(),
-                )
-            }));
-            match encoded {
-                Ok(Ok((content, prefix_len, used_json_fallback))) => {
-                    finish_metadata_cache_write(
-                        &key_owned,
-                        content,
-                        prefix_len,
-                        used_json_fallback,
-                        &budget,
-                        &mut prepared,
-                    );
-                }
-                Ok(Err(Some(BufferLimit::Budget))) => {
-                    tracing::debug!(
-                        "skipping best-effort metadata cache write because the allocation budget is full"
-                    );
-                }
-                Ok(Err(Some(BufferLimit::FileSize) | None)) => {}
-                Err(_) => {
-                    let key_for_log = sanitize_cache_key_for_log(&key_owned);
-                    tracing::warn!("metadata cache serialization panicked for {key_for_log}");
-                }
-            }
-            tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+            let Ok(slot_permit) = arc_write_slots.acquire_owned().await else {
+                return;
+            };
+            let _ = handle_for_blocking
+                .spawn_blocking(move || {
+                    let _slot_permit = slot_permit;
+                    let mut prepared = prepared;
+                    let metadata_for_bg = metadata_for_bg;
+                    let _entered = span.enter();
+                    tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                    let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        encode_metadata_cache_buffer(
+                            &budget,
+                            &key_owned,
+                            &prepared.freshness,
+                            &prepared.etag_str,
+                            &prepared.content_id_line,
+                            metadata_for_bg.as_ref(),
+                        )
+                    }));
+                    match encoded {
+                        Ok(Ok((content, prefix_len, used_json_fallback))) => {
+                            finish_metadata_cache_write(
+                                &key_owned,
+                                content,
+                                prefix_len,
+                                used_json_fallback,
+                                &budget,
+                                &mut prepared,
+                            );
+                        }
+                        Ok(Err(Some(BufferLimit::Budget))) => {
+                            tracing::debug!(
+                                "skipping best-effort metadata cache write because the allocation budget is full"
+                            );
+                        }
+                        Ok(Err(Some(BufferLimit::FileSize) | None)) => {}
+                        Err(_) => {
+                            let key_for_log = sanitize_cache_key_for_log(&key_owned);
+                            tracing::warn!(
+                                "metadata cache serialization panicked for {key_for_log}"
+                            );
+                        }
+                    }
+                    tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::TRACE, {});
+                })
+                .await;
         });
         Ok((metadata, Some(written)))
     }
@@ -5882,5 +5882,110 @@ mod timeline_tests {
                 .is_none(),
             "NoStore write must not create a disk entry"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_arc_metadata_cache_burst_persists_all_entries_without_dropping() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url("https://registry.npmjs.org")
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+        let mut keys = Vec::new();
+        for i in 0..24usize {
+            let name = format!("burst-pkg-{i:02}");
+            let key = client.npm_direct_full_resolver_metadata_cache_key(&name);
+            let meta: PackageMetadata = serde_json::from_str(&format!(
+                r#"{{"name":"{name}","dist-tags":{{"latest":"1.0.0"}},"versions":{{"1.0.0":{{"name":"{name}","version":"1.0.0"}}}}}}"#
+            ))
+            .unwrap();
+            let (_, written) = client
+                .write_metadata_cache_entry_arc_async(
+                    &key,
+                    Arc::new(meta),
+                    None,
+                    MetadataCacheDirective::Unspecified,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                written.as_ref().and_then(|w| w.source.as_ref()).is_some(),
+                "burst write {i} must not drop its cache/projection source"
+            );
+            keys.push((name, key));
+        }
+        client.flush_pending_cache_writes().await;
+        for (name, key) in keys {
+            let cached = client
+                .read_metadata_cache_async(&key)
+                .await
+                .unwrap_or_else(|| panic!("burst write for {name} must be persisted on disk"));
+            assert_eq!(cached.0.name, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_resolver_fetch_isolates_abbreviated_memory_and_refetches_after_invalidation() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = r#"{
+            "name": "trust-pkg",
+            "dist-tags": {"latest": "1.0.0"},
+            "time": {"1.0.0": "2026-01-01T00:00:00.000Z"},
+            "versions": {
+                "1.0.0": {
+                    "name": "trust-pkg",
+                    "version": "1.0.0",
+                    "_behavioralTags": {"network": true},
+                    "dist": {"tarball": "https://example.test/trust-pkg-1.0.0.tgz", "integrity": "sha512-AA=="}
+                }
+            }
+        }"#;
+        Mock::given(method("GET"))
+            .and(path("/trust-pkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(body, "application/json")
+                    .insert_header("cache-control", "max-age=300"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+            .clone_with_metadata_memory_cache();
+
+        let first = client
+            .get_npm_metadata_routed_full_for_resolver("trust-pkg", crate::UpstreamRoute::NpmDirect)
+            .await
+            .unwrap();
+        assert_eq!(first.name, "trust-pkg");
+        assert!(first.versions["1.0.0"].behavioral_tags.is_none());
+        client.flush_pending_cache_writes().await;
+
+        let abbr_key =
+            client.npm_direct_metadata_cache_key("trust-pkg", PublicNpmAccess::ANONYMOUS);
+        let abbr_mem = client.direct_metadata_memory_cache_key(&abbr_key);
+        assert!(
+            client.read_metadata_memory_cache(&abbr_mem).is_none(),
+            "real full-resolver fetch must never populate the abbreviated memory key"
+        );
+
+        client.invalidate_routed_metadata_cache(
+            &crate::UpstreamRoute::NpmDirect,
+            "trust-pkg",
+            None,
+        );
+        let second = client
+            .get_npm_metadata_routed_full_for_resolver("trust-pkg", crate::UpstreamRoute::NpmDirect)
+            .await
+            .unwrap();
+        assert_eq!(second.name, "trust-pkg");
     }
 }

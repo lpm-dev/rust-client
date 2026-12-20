@@ -604,8 +604,8 @@ impl PendingCacheWrites {
         }
     }
 
-    pub(super) fn try_acquire_arc_write_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.arc_write_slots).try_acquire_owned().ok()
+    pub(super) fn arc_write_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.arc_write_slots)
     }
 
     pub(super) async fn flush(&self) {
