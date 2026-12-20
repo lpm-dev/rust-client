@@ -34,11 +34,22 @@ struct WorkspaceMemberScan {
     directory_paths: Vec<PathBuf>,
 }
 
-struct WorkspaceGenerationEntry {
+struct GenerationFileNode {
+    name: std::ffi::OsString,
     relative_path: PathBuf,
-    directory: bool,
     metadata: WorkspaceMetadataGeneration,
 }
+
+struct GenerationDirNode {
+    name: std::ffi::OsString,
+    relative_path: PathBuf,
+    metadata: Option<WorkspaceMetadataGeneration>,
+    files: Vec<GenerationFileNode>,
+    children: Vec<GenerationDirNode>,
+}
+
+const PARALLEL_GENERATION_CHECK_THRESHOLD: usize = 16;
+const PARALLEL_GENERATION_CHECK_MAX_WORKERS: usize = 8;
 
 #[derive(PartialEq, Eq)]
 struct WorkspaceMetadataGeneration {
@@ -63,7 +74,7 @@ pub struct PublishWorkspaceGeneration {
     root_package: PackageJson,
     inclusions: Vec<WorkspaceGlob>,
     exclusions: Vec<WorkspaceGlob>,
-    entries: Vec<WorkspaceGenerationEntry>,
+    root: GenerationDirNode,
 }
 
 /// Cached workspace state used to construct one release-publish projection.
@@ -202,6 +213,71 @@ pub fn discover_release_workspace_from_open_root(
         read_release_member_from_open_dir,
         true,
     )
+}
+
+/// Discover a release workspace and capture its [`PublishWorkspaceGeneration`]
+/// in a single scan without re-reading every member manifest a second time.
+pub fn discover_release_workspace_with_generation_from_open_root(
+    root_path: &Path,
+    root_dir: &cap_std::fs::Dir,
+    start_dir: &Path,
+) -> Result<Option<(Workspace, PublishWorkspaceGeneration)>, WorkspaceError> {
+    let (root_package, pnpm_workspace) = read_workspace_root_from_open_dir(root_path, root_dir)?;
+    let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
+    if globs.is_empty() {
+        return Ok(None);
+    }
+    let (inclusions, exclusions) = compile_workspace_globs(root_path, &globs)?;
+    let member_scan =
+        discover_member_paths_from_open_root(root_path, root_dir, &inclusions, &exclusions)?;
+    let mut members = Vec::with_capacity(member_scan.member_paths.len());
+    let mut parent_cache = OpenParentDirCache::default();
+    for relative in &member_scan.member_paths {
+        let directory = parent_cache
+            .open_dir_cached(root_dir, relative)?
+            .ok_or_else(|| {
+                WorkspaceError::NotFound(root_path.join(relative).display().to_string())
+            })?;
+        let display_path = root_path.join(relative).join("package.json");
+        let package = read_release_member_from_open_dir(
+            &directory,
+            Path::new("package.json"),
+            &display_path,
+        )?;
+        members.push(WorkspaceMember {
+            path: root_path.join(relative),
+            package,
+        });
+    }
+    validate_unique_package_names(root_path, &root_package, &members)?;
+    warn_on_member_catalogs(&members);
+    let workspace = Workspace {
+        root: root_path.to_path_buf(),
+        root_package: root_package.clone(),
+        members,
+    };
+    let start_is_root = start_dir == root_path;
+    let start_is_member = workspace
+        .members
+        .iter()
+        .any(|member| start_dir.starts_with(&member.path));
+    if !start_is_root && !start_is_member {
+        return Ok(None);
+    }
+    let root = capture_generation_tree_from_open_root(
+        root_dir,
+        &member_scan.directory_paths,
+        &member_scan.member_paths,
+    )?;
+    Ok(Some((
+        workspace,
+        PublishWorkspaceGeneration {
+            root_package,
+            inclusions,
+            exclusions,
+            root,
+        },
+    )))
 }
 
 fn discover_workspace_with_member_reader(
@@ -436,50 +512,16 @@ pub fn capture_publish_workspace_generation_from_open_root(
         expected_member_paths,
     )?;
 
-    let mut directory_paths = member_scan.directory_paths;
-    directory_paths.push(PathBuf::new());
-    directory_paths.sort_unstable();
-    directory_paths.dedup();
-    let mut entries =
-        Vec::with_capacity(directory_paths.len() + member_scan.member_paths.len() + 2);
-    for relative_path in directory_paths {
-        entries.push(capture_workspace_generation_entry(
-            root_dir,
-            relative_path,
-            true,
-        )?);
-    }
-    entries.push(capture_workspace_generation_entry(
+    let root = capture_generation_tree_from_open_root(
         root_dir,
-        PathBuf::from("package.json"),
-        false,
-    )?);
-    if root_dir.symlink_metadata("pnpm-workspace.yaml").is_ok() {
-        entries.push(capture_workspace_generation_entry(
-            root_dir,
-            PathBuf::from("pnpm-workspace.yaml"),
-            false,
-        )?);
-    }
-    if root_dir.symlink_metadata(".yarnrc.yml").is_ok() {
-        entries.push(capture_workspace_generation_entry(
-            root_dir,
-            PathBuf::from(".yarnrc.yml"),
-            false,
-        )?);
-    }
-    for relative_path in member_scan.member_paths {
-        entries.push(capture_workspace_generation_entry(
-            root_dir,
-            relative_path.join("package.json"),
-            false,
-        )?);
-    }
+        &member_scan.directory_paths,
+        &member_scan.member_paths,
+    )?;
     Ok(PublishWorkspaceGeneration {
         root_package,
         inclusions,
         exclusions,
-        entries,
+        root,
     })
 }
 
@@ -504,20 +546,8 @@ impl PublishWorkspaceGeneration {
     }
 
     fn is_current(&self, root_dir: &cap_std::fs::Dir) -> Result<bool, WorkspaceError> {
-        for expected in &self.entries {
-            let Some(metadata) = workspace_generation_metadata(root_dir, &expected.relative_path)?
-            else {
-                return Ok(false);
-            };
-            if metadata.is_dir() != expected.directory
-                || metadata_is_link_or_reparse(&metadata)
-                || workspace_metadata_generation(&metadata, &expected.relative_path)?
-                    != expected.metadata
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        check_generation_dir_node(root_dir, &self.root, &cancelled, true)
     }
 }
 
@@ -584,44 +614,363 @@ impl OpenParentDirCache {
     }
 }
 
-fn capture_workspace_generation_entry(
-    root_dir: &cap_std::fs::Dir,
+struct GenerationDirPlan {
+    name: std::ffi::OsString,
     relative_path: PathBuf,
-    directory: bool,
-) -> Result<WorkspaceGenerationEntry, WorkspaceError> {
-    let metadata = workspace_generation_metadata(root_dir, &relative_path)?
-        .ok_or_else(|| WorkspaceError::NotFound(relative_path.display().to_string()))?;
-    if metadata.is_dir() != directory || metadata_is_link_or_reparse(&metadata) {
-        return Err(WorkspaceError::Io(format!(
-            "workspace generation path {} changed type",
-            relative_path.display()
-        )));
+    track_dir: bool,
+    file_names: Vec<std::ffi::OsString>,
+    children: Vec<GenerationDirPlan>,
+    child_indices: HashMap<std::ffi::OsString, usize>,
+}
+
+impl GenerationDirPlan {
+    fn new(name: std::ffi::OsString, relative_path: PathBuf) -> Self {
+        Self {
+            name,
+            relative_path,
+            track_dir: false,
+            file_names: Vec::new(),
+            children: Vec::new(),
+            child_indices: HashMap::new(),
+        }
     }
-    let generation = workspace_metadata_generation(&metadata, &relative_path)?;
-    Ok(WorkspaceGenerationEntry {
-        relative_path,
-        directory,
-        metadata: generation,
+
+    fn get_or_insert_dir(&mut self, relative_dir: &Path) -> &mut Self {
+        let mut current = self;
+        for component in relative_dir.components() {
+            let std::path::Component::Normal(segment) = component else {
+                continue;
+            };
+            let next_idx = if let Some(&idx) = current.child_indices.get(segment) {
+                idx
+            } else {
+                let idx = current.children.len();
+                let child_path = current.relative_path.join(segment);
+                current
+                    .children
+                    .push(GenerationDirPlan::new(segment.to_os_string(), child_path));
+                current.child_indices.insert(segment.to_os_string(), idx);
+                idx
+            };
+            current = &mut current.children[next_idx];
+        }
+        current
+    }
+
+    fn add_file(&mut self, file_name: &std::ffi::OsStr) {
+        if !self.file_names.iter().any(|existing| existing == file_name) {
+            self.file_names.push(file_name.to_os_string());
+        }
+    }
+}
+
+fn capture_generation_tree_from_open_root(
+    root_dir: &cap_std::fs::Dir,
+    directory_paths: &[PathBuf],
+    member_paths: &[PathBuf],
+) -> Result<GenerationDirNode, WorkspaceError> {
+    let mut plan = GenerationDirPlan::new(std::ffi::OsString::new(), PathBuf::new());
+    plan.track_dir = true;
+    for dir_path in directory_paths {
+        plan.get_or_insert_dir(dir_path).track_dir = true;
+    }
+    plan.add_file(std::ffi::OsStr::new("package.json"));
+    if root_dir.symlink_metadata("pnpm-workspace.yaml").is_ok() {
+        plan.add_file(std::ffi::OsStr::new("pnpm-workspace.yaml"));
+    }
+    if root_dir.symlink_metadata(".yarnrc.yml").is_ok() {
+        plan.add_file(std::ffi::OsStr::new(".yarnrc.yml"));
+    }
+    for member_path in member_paths {
+        plan.get_or_insert_dir(member_path)
+            .add_file(std::ffi::OsStr::new("package.json"));
+    }
+    capture_generation_dir_node(root_dir, &plan)
+}
+
+fn capture_generation_dir_node(
+    dir: &cap_std::fs::Dir,
+    plan: &GenerationDirPlan,
+) -> Result<GenerationDirNode, WorkspaceError> {
+    use cap_fs_ext::DirExt as _;
+
+    let metadata = if plan.track_dir {
+        let meta = dir.dir_metadata().map_err(|error| {
+            WorkspaceError::Io(format!(
+                "failed to inspect workspace generation path {}: {error}",
+                plan.relative_path.display()
+            ))
+        })?;
+        if !meta.is_dir() || metadata_is_link_or_reparse(&meta) {
+            return Err(WorkspaceError::Io(format!(
+                "workspace generation path {} changed type",
+                plan.relative_path.display()
+            )));
+        }
+        Some(workspace_metadata_generation(&meta, &plan.relative_path)?)
+    } else {
+        None
+    };
+
+    let mut files = Vec::with_capacity(plan.file_names.len());
+    for file_name in &plan.file_names {
+        let file_path = plan.relative_path.join(file_name);
+        let meta = match dir.symlink_metadata(file_name) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WorkspaceError::NotFound(file_path.display().to_string()));
+            }
+            Err(error) => {
+                return Err(WorkspaceError::Io(format!(
+                    "failed to inspect workspace generation path {}: {error}",
+                    file_path.display()
+                )));
+            }
+        };
+        if meta.is_dir() || metadata_is_link_or_reparse(&meta) {
+            return Err(WorkspaceError::Io(format!(
+                "workspace generation path {} changed type",
+                file_path.display()
+            )));
+        }
+        files.push(GenerationFileNode {
+            name: file_name.clone(),
+            metadata: workspace_metadata_generation(&meta, &file_path)?,
+            relative_path: file_path,
+        });
+    }
+
+    let mut children = Vec::with_capacity(plan.children.len());
+    for child_plan in &plan.children {
+        if child_plan.file_names.is_empty() && child_plan.children.is_empty() {
+            let meta = match dir.symlink_metadata(&child_plan.name) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(WorkspaceError::NotFound(
+                        child_plan.relative_path.display().to_string(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(WorkspaceError::Io(format!(
+                        "failed to inspect workspace generation path {}: {error}",
+                        child_plan.relative_path.display()
+                    )));
+                }
+            };
+            if !meta.is_dir() || metadata_is_link_or_reparse(&meta) {
+                return Err(WorkspaceError::Io(format!(
+                    "workspace generation path {} changed type",
+                    child_plan.relative_path.display()
+                )));
+            }
+            let child_meta = if child_plan.track_dir {
+                Some(workspace_metadata_generation(
+                    &meta,
+                    &child_plan.relative_path,
+                )?)
+            } else {
+                None
+            };
+            children.push(GenerationDirNode {
+                name: child_plan.name.clone(),
+                relative_path: child_plan.relative_path.clone(),
+                metadata: child_meta,
+                files: Vec::new(),
+                children: Vec::new(),
+            });
+            continue;
+        }
+        let child_dir = match dir.open_dir_nofollow(&child_plan.name) {
+            Ok(child_dir) => child_dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WorkspaceError::NotFound(
+                    child_plan.relative_path.display().to_string(),
+                ));
+            }
+            Err(error) => {
+                return Err(WorkspaceError::Io(format!(
+                    "failed to inspect workspace generation path {}: {error}",
+                    child_plan.relative_path.display()
+                )));
+            }
+        };
+        children.push(capture_generation_dir_node(&child_dir, child_plan)?);
+    }
+
+    Ok(GenerationDirNode {
+        name: plan.name.clone(),
+        relative_path: plan.relative_path.clone(),
+        metadata,
+        files,
+        children,
     })
 }
 
-fn workspace_generation_metadata(
-    root_dir: &cap_std::fs::Dir,
-    relative_path: &Path,
-) -> Result<Option<cap_std::fs::Metadata>, WorkspaceError> {
-    let result = if relative_path.as_os_str().is_empty() {
-        root_dir.dir_metadata()
-    } else {
-        root_dir.symlink_metadata(relative_path)
-    };
-    match result {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(WorkspaceError::Io(format!(
-            "failed to inspect workspace generation path {}: {error}",
-            relative_path.display()
-        ))),
+fn check_generation_child(
+    parent_dir: &cap_std::fs::Dir,
+    child: &GenerationDirNode,
+    cancelled: &std::sync::atomic::AtomicBool,
+    allow_parallel: bool,
+) -> Result<bool, WorkspaceError> {
+    use cap_fs_ext::DirExt as _;
+    use std::sync::atomic::Ordering;
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(false);
     }
+    if child.files.is_empty() && child.children.is_empty() {
+        let meta = match parent_dir.symlink_metadata(&child.name) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cancelled.store(true, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(WorkspaceError::Io(format!(
+                    "failed to inspect workspace generation path {}: {error}",
+                    child.relative_path.display()
+                )));
+            }
+        };
+        if !meta.is_dir() || metadata_is_link_or_reparse(&meta) {
+            cancelled.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if let Some(expected) = &child.metadata
+            && workspace_metadata_generation(&meta, &child.relative_path)? != *expected
+        {
+            cancelled.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+
+    let child_dir = match parent_dir.open_dir_nofollow(&child.name) {
+        Ok(child_dir) => child_dir,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.kind() == std::io::ErrorKind::NotADirectory =>
+        {
+            cancelled.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+        Err(error) => {
+            if parent_dir
+                .symlink_metadata(&child.name)
+                .is_ok_and(|meta| !meta.is_dir() || metadata_is_link_or_reparse(&meta))
+            {
+                cancelled.store(true, Ordering::Relaxed);
+                return Ok(false);
+            }
+            return Err(WorkspaceError::Io(format!(
+                "failed to inspect workspace generation path {}: {error}",
+                child.relative_path.display()
+            )));
+        }
+    };
+    check_generation_dir_node(&child_dir, child, cancelled, allow_parallel)
+}
+
+fn check_generation_dir_node(
+    dir: &cap_std::fs::Dir,
+    node: &GenerationDirNode,
+    cancelled: &std::sync::atomic::AtomicBool,
+    allow_parallel: bool,
+) -> Result<bool, WorkspaceError> {
+    use std::sync::atomic::Ordering;
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    if let Some(expected) = &node.metadata {
+        let meta = dir.dir_metadata().map_err(|error| {
+            WorkspaceError::Io(format!(
+                "failed to inspect workspace generation path {}: {error}",
+                node.relative_path.display()
+            ))
+        })?;
+        if !meta.is_dir()
+            || metadata_is_link_or_reparse(&meta)
+            || workspace_metadata_generation(&meta, &node.relative_path)? != *expected
+        {
+            cancelled.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+    }
+
+    for file in &node.files {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let meta = match dir.symlink_metadata(&file.name) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cancelled.store(true, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(WorkspaceError::Io(format!(
+                    "failed to inspect workspace generation path {}: {error}",
+                    file.relative_path.display()
+                )));
+            }
+        };
+        if meta.is_dir()
+            || metadata_is_link_or_reparse(&meta)
+            || workspace_metadata_generation(&meta, &file.relative_path)? != file.metadata
+        {
+            cancelled.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+    }
+
+    if allow_parallel && node.children.len() >= PARALLEL_GENERATION_CHECK_THRESHOLD {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, PARALLEL_GENERATION_CHECK_MAX_WORKERS)
+            .min(node.children.len());
+        if workers > 1 {
+            let chunk_size = node.children.len().div_ceil(workers);
+            let mut results: Vec<Result<bool, WorkspaceError>> = Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in node.children.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        for child in chunk {
+                            if !check_generation_child(dir, child, cancelled, false)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }));
+                }
+                for handle in handles {
+                    match handle.join() {
+                        Ok(result) => results.push(result),
+                        Err(_) => {
+                            cancelled.store(true, Ordering::Relaxed);
+                            results.push(Err(WorkspaceError::Io(
+                                "workspace generation check worker panicked".into(),
+                            )));
+                        }
+                    }
+                }
+            });
+            for result in results {
+                if !result? {
+                    return Ok(false);
+                }
+            }
+            return Ok(!cancelled.load(Ordering::Acquire));
+        }
+    }
+
+    for child in &node.children {
+        if !check_generation_child(dir, child, cancelled, allow_parallel)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn workspace_metadata_generation(
@@ -5374,5 +5723,82 @@ catalogs:
             .collect();
         names.sort_unstable();
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn publish_workspace_generation_tree_detects_file_dir_and_symlink_changes_in_parallel() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let mut expected_by_name = HashMap::new();
+        let mut expected_paths = Vec::new();
+        for idx in 0..24 {
+            let member = root.join(format!("packages/pkg-{idx:02}"));
+            fs::create_dir_all(&member).unwrap();
+            let name = format!("@ws/pkg-{idx:02}");
+            fs::write(
+                member.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+            expected_by_name.insert(name, member.clone());
+            expected_paths.push(member);
+        }
+
+        let root_dir =
+            cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let (ws, generation) =
+            discover_release_workspace_with_generation_from_open_root(&root, &root_dir, &root)
+                .unwrap()
+                .unwrap();
+        assert_eq!(ws.members.len(), 24);
+        assert!(generation.is_current(&root_dir).unwrap());
+
+        // Editing a sibling member's manifest invalidates the generation.
+        let edited_manifest = root.join("packages/pkg-19/package.json");
+        fs::write(
+            &edited_manifest,
+            r#"{"name":"@ws/pkg-19","version":"1.0.1","description":"changed"}"#,
+        )
+        .unwrap();
+        assert!(!generation.is_current(&root_dir).unwrap());
+
+        let refreshed = capture_publish_workspace_generation_from_open_root(
+            &root,
+            &root_dir,
+            &expected_by_name,
+            &expected_paths,
+        )
+        .unwrap();
+        assert!(refreshed.is_current(&root_dir).unwrap());
+
+        // Adding a new directory under packages/ invalidates the parent directory node.
+        let extra = root.join("packages/pkg-extra");
+        fs::create_dir_all(&extra).unwrap();
+        assert!(!refreshed.is_current(&root_dir).unwrap());
+        fs::remove_dir(&extra).unwrap();
+
+        // Replacing a member directory with a symlink fails closed (`is_current == false`).
+        #[cfg(unix)]
+        {
+            let refreshed2 = capture_publish_workspace_generation_from_open_root(
+                &root,
+                &root_dir,
+                &expected_by_name,
+                &expected_paths,
+            )
+            .unwrap();
+            assert!(refreshed2.is_current(&root_dir).unwrap());
+
+            let outside = tempfile::tempdir().unwrap();
+            let target = root.join("packages/pkg-05");
+            fs::remove_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+            assert!(!refreshed2.is_current(&root_dir).unwrap());
+        }
     }
 }
