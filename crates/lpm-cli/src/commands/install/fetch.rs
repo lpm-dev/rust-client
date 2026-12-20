@@ -5920,7 +5920,7 @@ pub(super) fn invalidate_metadata_routed(
 }
 
 fn sanitized_source_identity(package: &InstallPackage) -> String {
-    install_ui::safe_package_source_identity(&package.source)
+    lpm_lockfile::safe_source_identity(&package.source)
 }
 
 fn upgrade_command_for_root_links(

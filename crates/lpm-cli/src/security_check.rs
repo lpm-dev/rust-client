@@ -699,7 +699,7 @@ fn sorted_package_labels(packages: &HashSet<String>) -> Vec<String> {
             }
             let source = fields.next().unwrap_or("");
             let integrity = fields.next().unwrap_or("");
-            let source = install_ui::safe_package_source_identity(source);
+            let source = lpm_lockfile::safe_source_identity(source);
             let integrity_preview: String = integrity.chars().take(20).collect();
             if integrity_preview.is_empty() {
                 format!("{coordinate} ({source})")

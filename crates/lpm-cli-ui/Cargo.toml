@@ -9,7 +9,6 @@ description = "Terminal UI, color policy, live regions, hidden prompts, and JSON
 
 [dependencies]
 lpm-common = { workspace = true }
-lpm-lockfile = { workspace = true }
 clap = { workspace = true }
 cliclack = { workspace = true }
 console = "0.16"
@@ -18,7 +17,6 @@ gag = "1"
 owo-colors = { workspace = true, features = ["supports-colors"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = "2"
 zeroize = "1"
@@ -39,6 +37,7 @@ windows-sys = { version = "0.101", features = [
 
 [dev-dependencies]
 lpm-cli-test-support = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

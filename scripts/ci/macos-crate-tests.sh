@@ -61,13 +61,17 @@ selected=$(
 	{
 		printf '%s\n' "${REQUIRED_CRATES[@]}"
 		for manifest in ${manifests[@]+"${manifests[@]}"}; do
+			name="$(package_name "$manifest")"
+			if [[ "$name" == lpm-cli-* ]]; then
+				echo "$name"
+				continue
+			fi
 			dir="${manifest%/Cargo.toml}"
 			paths=("$manifest")
 			[ -f "$dir/build.rs" ] && paths+=("$dir/build.rs")
 			[ -d "$dir/src" ] && paths+=("$dir/src")
 			[ -d "$dir/tests" ] && paths+=("$dir/tests")
 			if grep -rqF "${markers[@]}" "${paths[@]}"; then
-				name="$(package_name "$manifest")"
 				[ -n "$name" ] && echo "$name"
 			fi
 		done

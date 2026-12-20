@@ -77,11 +77,6 @@ rmcp = { workspace = true }
 serde_yaml = { workspace = true }
 shlex = { workspace = true }
 miette = { workspace = true }
-# `supports-colors` feature exposes `owo_colors::set_override` — the global
-# gate for the `if_supports_color` API that the color policy uses to keep
-# any future call site aligned with the explicit `--color` flag / NO_COLOR
-# / FORCE_COLOR resolution.
-owo-colors = { workspace = true, features = ["supports-colors"] }
 indicatif = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -94,10 +89,6 @@ dirs = { workspace = true }
 # Interactive prompts & terminal UI
 cliclack = { workspace = true }
 crossterm = "0.29"
-# `console` is cliclack's styling primitive — `cliclack::Theme` returns
-# `console::Style` from its color hooks, so the no-color theme override
-# needs a direct dep to construct an unstyled `Style::new()`. Pinned to the
-# same 0.16.x line cliclack 0.5.x uses so the two `Style` types unify.
 console = "0.16"
 
 # Browser open
@@ -197,10 +188,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
-    "Win32_System_DataExchange",
     "Win32_System_IO",
-    "Win32_System_Memory",
-    "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Pipes",

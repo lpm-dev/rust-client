@@ -280,7 +280,32 @@ pub const fn assert_positional_terminal_format(format: &str) {
 }
 
 #[doc(hidden)]
-pub trait TerminalValue {
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for crate::install_ui::TerminalFragment {}
+    impl Sealed for crate::install_ui::TerminalLine {}
+    impl Sealed for str {}
+    impl Sealed for String {}
+    impl Sealed for std::borrow::Cow<'_, str> {}
+    impl<T: Sealed + ?Sized> Sealed for &T {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+    impl Sealed for u128 {}
+    impl Sealed for usize {}
+    impl Sealed for i8 {}
+    impl Sealed for i16 {}
+    impl Sealed for i32 {}
+    impl Sealed for i64 {}
+    impl Sealed for i128 {}
+    impl Sealed for isize {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+    impl Sealed for bool {}
+}
+
+pub trait TerminalValue: sealed::Sealed {
     fn render_terminal_fragment(&self) -> TerminalFragment;
 }
 
@@ -700,10 +725,6 @@ pub fn safe_url_origin(raw: &str) -> String {
         .map(|parsed| parsed.origin().ascii_serialization())
         .filter(|origin| origin != "null")
         .unwrap_or_else(|| "remote-url".to_owned())
-}
-
-pub fn safe_package_source_identity(raw: &str) -> String {
-    lpm_lockfile::safe_source_identity(raw)
 }
 
 /// Success terminus: `✓ {msg}`.
@@ -1214,8 +1235,8 @@ pub fn format_audit_advisory(
 mod tests {
     use super::{
         LineKind, TerminalFragment, TerminalLine, assert_positional_terminal_format, format_line,
-        names_preview, safe_package_source_identity, safe_url_origin, spinner_animation_enabled,
-        static_spin_fallback_line, usage_bar_filled_cells,
+        names_preview, safe_url_origin, spinner_animation_enabled, static_spin_fallback_line,
+        usage_bar_filled_cells,
     };
     use std::borrow::Cow;
 
@@ -1476,15 +1497,6 @@ mod tests {
     }
 
     #[test]
-    fn package_source_identity_keeps_only_registry_origin() {
-        let identity = safe_package_source_identity(
-            "registry+https://user:password@example.test/private?token=secret#fragment",
-        );
-
-        assert_eq!(identity, "registry+https://example.test");
-    }
-
-    #[test]
     fn safe_url_origin_removes_credentials_path_query_and_fragment() {
         assert_eq!(
             safe_url_origin(
@@ -1492,15 +1504,6 @@ mod tests {
             ),
             "https://example.test"
         );
-    }
-
-    #[test]
-    fn package_source_identity_uses_opaque_id_for_non_registry_source() {
-        let identity =
-            safe_package_source_identity("git+https://user:password@example.test/private.git");
-
-        assert!(identity.starts_with("git:g-"));
-        assert!(!identity.contains("example.test"));
     }
 
     #[test]

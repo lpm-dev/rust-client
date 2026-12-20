@@ -570,6 +570,18 @@ test("lpm-rs unit tests run in parallel processes, never serially in one", () =>
     /^        run: python scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs /m,
     "the Windows gate must run every lpm-rs unit test",
   );
+  const cliLibStep = ciStep(gate, "Windows CLI library crate tests") ?? "";
+  const cliLibCrates = fs.readdirSync(path.join(repoRoot, "crates"))
+    .filter((name) => name.startsWith("lpm-cli-"))
+    .sort();
+  assert.ok(cliLibCrates.length > 0, "expected extracted lpm-cli-* workspace crates");
+  for (const crateName of cliLibCrates) {
+    assert.match(
+      cliLibStep,
+      new RegExp(`-p ${crateName}\\b`),
+      `the Windows gate must run unit tests for extracted CLI crate ${crateName}`,
+    );
+  }
   for (const [file, text] of workflowFiles()) {
     assert.doesNotMatch(
       text,
