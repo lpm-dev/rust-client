@@ -1004,10 +1004,15 @@ fn compute_blocked_packages_with_metadata_and_baseline(
     };
 
     let walk_start = std::time::Instant::now();
-    // Avoid initializing Rayon's global thread pool for typical installs;
-    // sequential scanning takes < 1 ms and avoids ~8-15 MiB thread-pool RSS.
-    const PARALLEL_BLOCKED_SCAN_THRESHOLD: usize = 64;
-    let rows: Result<Vec<_>, LpmError> = if installed.len() >= PARALLEL_BLOCKED_SCAN_THRESHOLD {
+    // Avoid initializing Rayon's global thread pool for typical installs or
+    // warm installs where most packages are already verified scriptless in memory.
+    const PARALLEL_BLOCKED_SCAN_THRESHOLD: usize = 512;
+    let unverified_count = installed.len().saturating_sub(
+        extras
+            .scriptless_pkg_dirs
+            .map_or(0, std::collections::HashSet::len),
+    );
+    let rows: Result<Vec<_>, LpmError> = if unverified_count >= PARALLEL_BLOCKED_SCAN_THRESHOLD {
         installed.par_iter().map(per_pkg).collect()
     } else {
         installed.iter().map(per_pkg).collect()

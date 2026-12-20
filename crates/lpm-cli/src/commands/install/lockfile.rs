@@ -2565,36 +2565,92 @@ pub(super) async fn run_offline_install_phase(
         }
         to_check.push((index, stored));
     }
-    let validation_batch = store_v2
-        .as_ref()
-        .map(lpm_store::v2::Store::reusable_object_validation_batch);
-    let check_one = |(index, stored): &(usize, Option<&String>)| -> Option<String> {
-        let p = &locked[*index];
-        let in_store = match (*stored, store_v2.as_ref(), validation_batch.as_ref()) {
-            (Some(stored), Some(store_v2), Some(batch)) => store_v2
-                .reusable_object_with_timings_in_batch(stored, batch)
-                .is_ok_and(|(object, _)| object.is_some()),
-            (None, Some(store_v2), Some(batch)) => match p.source_kind() {
+    let missing: Vec<String> = if let Some(store_v2_ref) = store_v2.as_ref() {
+        // Deduplicate SRIs before parallel object validation so peer-context
+        // instances sharing an SRI never validate/migrate/remove the same
+        // object directory concurrently.
+        let mut unique_sris: Vec<String> = Vec::new();
+        let mut sri_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut sri_refs: Vec<(usize, Option<usize>)> = Vec::with_capacity(to_check.len());
+        let mut non_sri_indices: Vec<usize> = Vec::new();
+        for &(index, stored) in &to_check {
+            let p = &locked[index];
+            let effective_sri = if let Some(s) = stored {
+                Some(s.as_str())
+            } else {
+                match p.source_kind() {
+                    Ok(lpm_lockfile::Source::Link { .. })
+                    | Ok(lpm_lockfile::Source::Directory { .. }) => {
+                        non_sri_indices.push(index);
+                        None
+                    }
+                    _ => p.integrity.as_deref(),
+                }
+            };
+            if let Some(sri) = effective_sri {
+                let slot = *sri_to_idx.entry(sri.to_owned()).or_insert_with(|| {
+                    let id = unique_sris.len();
+                    unique_sris.push(sri.to_owned());
+                    id
+                });
+                sri_refs.push((index, Some(slot)));
+            } else if !matches!(
+                p.source_kind(),
+                Ok(lpm_lockfile::Source::Link { .. }) | Ok(lpm_lockfile::Source::Directory { .. })
+            ) {
+                sri_refs.push((index, None));
+            }
+        }
+        let store_v2_bg = store_v2_ref.clone();
+        let unique_present: Vec<bool> = tokio::task::spawn_blocking(move || {
+            let batch = store_v2_bg.reusable_object_validation_batch();
+            let validate = |sri: &String| {
+                store_v2_bg
+                    .reusable_object_with_timings_in_batch(sri, &batch)
+                    .is_ok_and(|(object, _)| object.is_some())
+            };
+            if unique_sris.len() >= 64 {
+                use rayon::prelude::*;
+                unique_sris.par_iter().map(validate).collect()
+            } else {
+                unique_sris.iter().map(validate).collect()
+            }
+        })
+        .await
+        .map_err(|e| LpmError::Store(format!("offline store validation task failed: {e}")))?;
+
+        let mut missing_list = Vec::new();
+        for (index, slot) in sri_refs {
+            let in_store = slot.is_some_and(|id| unique_present[id]);
+            if !in_store {
+                let p = &locked[index];
+                missing_list.push(format!("{}@{}", p.name, p.version));
+            }
+        }
+        for index in non_sri_indices {
+            let p = &locked[index];
+            let in_store = match p.source_kind() {
                 Ok(lpm_lockfile::Source::Link { .. }) => true,
                 Ok(lpm_lockfile::Source::Directory { .. }) => {
                     p.store_has_source_aware(&store, project_dir)
                 }
-                _ => p.integrity.as_deref().is_some_and(|sri| {
-                    store_v2
-                        .reusable_object_with_timings_in_batch(sri, batch)
-                        .is_ok_and(|(object, _)| object.is_some())
-                }),
-            },
-            // Source-aware lookup prevents registry cache hits from satisfying local/tarball entries.
-            _ => p.store_has_for_install_layout(&store, store_v2.as_ref(), project_dir),
-        };
-        (!in_store).then(|| format!("{}@{}", p.name, p.version))
-    };
-    let missing: Vec<String> = if to_check.len() >= 64 {
-        use rayon::prelude::*;
-        to_check.par_iter().filter_map(check_one).collect()
+                _ => false,
+            };
+            if !in_store {
+                missing_list.push(format!("{}@{}", p.name, p.version));
+            }
+        }
+        missing_list
     } else {
-        to_check.iter().filter_map(check_one).collect()
+        to_check
+            .iter()
+            .filter_map(|&(index, _)| {
+                let p = &locked[index];
+                // Source-aware lookup prevents registry cache hits from satisfying local/tarball entries.
+                let in_store = p.store_has_for_install_layout(&store, None, project_dir);
+                (!in_store).then(|| format!("{}@{}", p.name, p.version))
+            })
+            .collect()
     };
     if !missing.is_empty() {
         return Err(LpmError::NotFound(format!(

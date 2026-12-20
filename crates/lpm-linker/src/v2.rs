@@ -710,16 +710,20 @@ pub fn link_v2_try_warm_hit(
     target: &V2Target,
     store: &Store,
 ) -> Result<Option<(MaterializedPackage, lpm_store::v2::LinkEntryTimings)>, LpmError> {
-    if target.target.materialization == Materialization::LinkedDirectory {
+    if target.target.materialization != Materialization::CasBacked
+        || target.target.patch_fingerprint.is_some()
+    {
         return Ok(None);
     }
     let Some(key) = plan.key_map.get_for(target) else {
         return Ok(None);
     };
+    if !store.has_warm_link_candidate(key) {
+        return Ok(None);
+    }
     let deps = collect_dep_links(target, &plan.key_map)?;
     let start = std::time::Instant::now();
-    let Some((_link_dir, _sidecar_mtime)) = store.try_warm_link_hit(key, &target.source_sri, &deps)
-    else {
+    let Some((_link_dir, pkg_dir)) = store.try_warm_link_hit(key, &target.source_sri, &deps) else {
         return Ok(None);
     };
     #[cfg(target_os = "linux")]
@@ -735,7 +739,7 @@ pub fn link_v2_try_warm_hit(
         name: target.target.name.clone(),
         version: target.target.version.clone(),
         analysis_source: None,
-        destination: store.paths().link_package_dir(key),
+        destination: pkg_dir,
     };
     Ok(Some((
         mat,

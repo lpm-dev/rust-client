@@ -1446,10 +1446,7 @@ pub(super) async fn run_online_fetch_phase(
         && v2_event_driven
         && workspace_coordinator.is_none()
         && let (Some(store_v2), Some(plan)) = (store_v2_handle.as_ref(), v2_plan.as_ref())
-        && store_v2.warm_link_index_enabled()
     {
-        use rayon::prelude::*;
-
         let probe_targets: Vec<Arc<lpm_linker::v2::V2Target>> = packages
             .iter()
             .filter(|p| {
@@ -1467,32 +1464,47 @@ pub(super) async fn run_online_fetch_phase(
                     .and_then(|id| v2_target_by_instance.get(&id).cloned())
             })
             .collect();
-        let probe_one = |target: &Arc<lpm_linker::v2::V2Target>| -> Result<
-            Option<(lpm_common::PackageInstanceId, V2LinkTaskResult)>,
-            LpmError,
-        > {
-            match lpm_linker::v2::link_v2_try_warm_hit(plan, target, store_v2)? {
-                Some((materialized, timings)) => Ok(Some((
-                    target.instance_id,
-                    V2LinkTaskResult {
-                        materialized,
-                        freshly_populated: false,
-                        ms: timings.total_ms,
-                        timings,
-                        waits: LinkTaskWaits::default(),
-                        joined: false,
-                    },
-                ))),
-                None => Ok(None),
+        if !probe_targets.is_empty() {
+            let store_v2_bg = std::sync::Arc::clone(store_v2);
+            let plan_bg = std::sync::Arc::clone(plan);
+            let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> =
+                tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
+                    if !store_v2_bg.warm_link_index_has_entries() {
+                        return Ok(Vec::new());
+                    }
+                    use rayon::prelude::*;
+                    let probe_one = |target: &Arc<lpm_linker::v2::V2Target>| -> Result<
+                        Option<(lpm_common::PackageInstanceId, V2LinkTaskResult)>,
+                        LpmError,
+                    > {
+                        match lpm_linker::v2::link_v2_try_warm_hit(&plan_bg, target, &store_v2_bg)?
+                        {
+                            Some((materialized, timings)) => Ok(Some((
+                                target.instance_id,
+                                V2LinkTaskResult {
+                                    materialized,
+                                    freshly_populated: false,
+                                    ms: timings.total_ms,
+                                    timings,
+                                    waits: LinkTaskWaits::default(),
+                                    joined: false,
+                                },
+                            ))),
+                            None => Ok(None),
+                        }
+                    };
+                    let results: Result<Vec<_>, LpmError> = if probe_targets.len() >= 64 {
+                        probe_targets.par_iter().map(probe_one).collect()
+                    } else {
+                        probe_targets.iter().map(probe_one).collect()
+                    };
+                    Ok(results?.into_iter().flatten().collect())
+                })
+                .await
+                .map_err(|e| LpmError::Store(format!("warm link probe task failed: {e}")))??;
+            for (id, result) in probed {
+                warm_link_hits.insert(id, result);
             }
-        };
-        let probed: Result<Vec<_>, LpmError> = if probe_targets.len() >= 64 {
-            probe_targets.par_iter().map(probe_one).collect()
-        } else {
-            probe_targets.iter().map(probe_one).collect()
-        };
-        for item in probed?.into_iter().flatten() {
-            warm_link_hits.insert(item.0, item.1);
         }
     }
 
