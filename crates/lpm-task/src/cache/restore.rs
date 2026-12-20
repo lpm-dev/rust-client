@@ -85,6 +85,7 @@ fn stage_cache_archive_with_project(
     let mut staged = StagedOutputs::new_with_project(root, project)?;
     let archive_limits = lpm_extractor::TarArchiveLimits {
         max_entry_bytes: MAX_CACHE_ENTRY_BYTES,
+        max_total_entry_bytes: MAX_CACHE_ARCHIVE_BYTES,
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     };
 
@@ -114,6 +115,7 @@ pub(super) fn scan_cache_archive(
     let mut file_count = 0;
     let archive_limits = lpm_extractor::TarArchiveLimits {
         max_entry_bytes: MAX_CACHE_ENTRY_BYTES,
+        max_total_entry_bytes: MAX_CACHE_ARCHIVE_BYTES,
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     };
 
