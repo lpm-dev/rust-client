@@ -353,6 +353,8 @@ struct LoadedAnalysis {
     package_index: usize,
     analysis: Arc<PackageAnalysis>,
     cache_fingerprint: Option<String>,
+    stat_stamp: Option<String>,
+    stat_stamp_upgrade_fingerprint: Option<String>,
     source_path: PathBuf,
 }
 
@@ -951,7 +953,41 @@ fn load_behavioral_analyses_with_index_subset(
             SourceOrigin::LocalDirectory => PackageDirectory::LocalSource,
         };
 
+        let stat_stamp_before = lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
+            &group.representative_dir,
+            contents,
+        )
+        .ok()
+        .flatten();
+
+        let mut fingerprint_hits = Vec::new();
         if let Some(cache) = project_cache_ref {
+            if let Some(stamp) = stat_stamp_before.as_deref() {
+                let mut stamp_hits = Vec::with_capacity(group.members.len());
+                let mut all_hit = true;
+                for &(scan_index, package_index, ref source_path) in &group.members {
+                    let key = &analysis_keys[scan_index];
+                    let package = &discovery.packages[package_index];
+                    if let Some(cached) = cache.get_by_stat_stamp(key, package, stamp) {
+                        stamp_hits.push(LoadedAnalysis {
+                            scan_index,
+                            package_index,
+                            analysis: cached,
+                            cache_fingerprint: None,
+                            stat_stamp: None,
+                            stat_stamp_upgrade_fingerprint: None,
+                            source_path: source_path.clone(),
+                        });
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
+                }
+                if all_hit {
+                    return stamp_hits;
+                }
+            }
+
             let any_candidate = group.members.iter().any(|(scan_index, package_index, _)| {
                 cache.has_candidate(
                     &analysis_keys[*scan_index],
@@ -967,21 +1003,20 @@ fn load_behavioral_analyses_with_index_subset(
             } else {
                 None
             };
-            for member in group.members {
-                let (scan_index, package_index, source_path) = member;
+            for (scan_index, package_index, source_path) in group.members {
                 let key = &analysis_keys[scan_index];
                 let package = &discovery.packages[package_index];
-                if let Some(cached) = fingerprint
+                if let Some((fp, cached)) = fingerprint
                     .as_deref()
-                    .and_then(|fp| cache.get(key, package, fp))
+                    .and_then(|fp| cache.get(key, package, fp).map(|cached| (fp, cached)))
                 {
-                    results.push(LoadedAnalysis {
+                    fingerprint_hits.push((
                         scan_index,
                         package_index,
-                        analysis: cached,
-                        cache_fingerprint: None,
                         source_path,
-                    });
+                        fp.to_owned(),
+                        cached,
+                    ));
                 } else {
                     cache_misses.push((scan_index, package_index, source_path));
                 }
@@ -990,12 +1025,78 @@ fn load_behavioral_analyses_with_index_subset(
             cache_misses = group.members;
         }
 
-        if !cache_misses.is_empty() {
+        let mut verified_post_stamp: Option<Option<String>> = None;
+        let mut verify_post_stamp = || -> Option<String> {
+            verified_post_stamp
+                .get_or_insert_with(|| {
+                    if stat_stamp_before.is_some() {
+                        let stat_stamp_after =
+                            lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
+                                &group.representative_dir,
+                                contents,
+                            )
+                            .ok()
+                            .flatten();
+                        (stat_stamp_after == stat_stamp_before)
+                            .then(|| stat_stamp_before.clone())
+                            .flatten()
+                    } else {
+                        None
+                    }
+                })
+                .clone()
+        };
+
+        if cache_misses.is_empty() {
+            let upgrade_stamp = verify_post_stamp();
+            for (scan_index, package_index, source_path, fp, cached) in fingerprint_hits {
+                results.push(LoadedAnalysis {
+                    scan_index,
+                    package_index,
+                    analysis: cached,
+                    cache_fingerprint: None,
+                    stat_stamp: upgrade_stamp.clone(),
+                    stat_stamp_upgrade_fingerprint: upgrade_stamp.as_ref().map(|_| fp),
+                    source_path,
+                });
+            }
+        } else if let Some((_, _, _, reused_fp, reused_analysis)) = fingerprint_hits.first() {
+            let verified_stat_stamp = verify_post_stamp();
+            let shared_fp = reused_fp.clone();
+            let shared_analysis = Arc::clone(reused_analysis);
+            for (scan_index, package_index, source_path, fp, cached) in fingerprint_hits {
+                results.push(LoadedAnalysis {
+                    scan_index,
+                    package_index,
+                    analysis: cached,
+                    cache_fingerprint: None,
+                    stat_stamp: verified_stat_stamp.clone(),
+                    stat_stamp_upgrade_fingerprint: verified_stat_stamp.as_ref().map(|_| fp),
+                    source_path,
+                });
+            }
+            for (scan_index, package_index, source_path) in cache_misses {
+                results.push(LoadedAnalysis {
+                    scan_index,
+                    package_index,
+                    analysis: Arc::clone(&shared_analysis),
+                    cache_fingerprint: Some(shared_fp.clone()),
+                    stat_stamp: verified_stat_stamp.clone(),
+                    stat_stamp_upgrade_fingerprint: None,
+                    source_path,
+                });
+            }
+        } else {
             let (analysis, cache_fingerprint) =
                 lpm_security::behavioral::analyze_package_from_open_dir_with_fingerprint(
                     &group.representative_dir,
                     contents,
                 );
+            let verified_stat_stamp = if cache_fingerprint.is_some() {
+                verify_post_stamp()
+            } else {
+                None
+            };
             let mut analysis = Arc::new(analysis);
             if let Some(fingerprint) = cache_fingerprint.as_ref() {
                 analysis = match shared_by_fingerprint.entry(fingerprint.clone()) {
@@ -1009,6 +1110,8 @@ fn load_behavioral_analyses_with_index_subset(
                     package_index,
                     analysis: Arc::clone(&analysis),
                     cache_fingerprint: cache_fingerprint.clone(),
+                    stat_stamp: verified_stat_stamp.clone(),
+                    stat_stamp_upgrade_fingerprint: None,
                     source_path,
                 });
             }
@@ -1038,9 +1141,15 @@ fn load_behavioral_analyses_with_index_subset(
                     key,
                     package,
                     fingerprint.clone(),
+                    loaded.stat_stamp,
                     Arc::clone(&loaded.analysis),
                 );
             }
+        } else if let (Some(upgrade_fp), Some(stat_stamp)) =
+            (loaded.stat_stamp_upgrade_fingerprint, loaded.stat_stamp)
+            && let Some(cache) = project_cache.as_mut()
+        {
+            cache.set_stat_stamp(&key, package, &upgrade_fp, stat_stamp);
         }
         let source_path =
             (loaded.source_path != Path::new(&package.path)).then_some(loaded.source_path);
@@ -1652,5 +1761,189 @@ mod tests {
         for other in &loaded.analyses[1..] {
             assert!(Arc::ptr_eq(first, other.as_ref().unwrap()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_audit_stat_stamp_serves_fast_path_hit_and_invalidates_on_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let lpm_home = root.path().join("lpm-home");
+        let _env = crate::test_env::ScopedEnv::set([("LPM_HOME", lpm_home.into_os_string())]);
+        let project_root = root.path().join("project");
+        let pkg_dir = project_root.join("node_modules/stamped-pkg");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"stamped-pkg","version":"1.0.0","license":"MIT"}"#,
+        )
+        .unwrap();
+        let index_path = pkg_dir.join("index.js");
+        std::fs::write(&index_path, "module.exports = 'safe1';\n").unwrap();
+
+        let pkg = DiscoveredPackage {
+            name: "stamped-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            path: "node_modules/stamped-pkg".to_string(),
+            scan_mode: ScanMode::FullLocal,
+            ..discovered_package(None, None)
+        };
+        let discovery = DiscoveryResult {
+            manager: super::super::discovery::ManagerKind::Npm,
+            lockfile_path: None,
+            project_root: project_root.clone(),
+            is_degraded: false,
+            is_yarn_pnp: false,
+            packages: vec![pkg.clone()],
+            lpm_lockfile: None,
+            workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
+        };
+
+        let first = load_behavioral_analyses_with_index(&discovery, None, None);
+        assert!(!first.analyses[0].as_ref().unwrap().source.eval);
+
+        std::thread::sleep(std::time::Duration::from_millis(2150));
+        let open_pkg = open_project_package_directory(
+            open_project_root(&project_root).ok().as_ref(),
+            &pkg.path,
+        )
+        .unwrap();
+        let stamp = lpm_security::behavioral::package_input_stat_stamp_from_open_dir(
+            &open_pkg,
+            PackageDirectory::Installed(&[]),
+        )
+        .unwrap()
+        .expect("package files should be settled past 2s");
+
+        let second = load_behavioral_analyses_with_index(&discovery, None, None);
+        assert!(!second.analyses[0].as_ref().unwrap().source.eval);
+        let mut cached = ProjectAuditCache::read(&project_root, "npm").unwrap();
+        assert!(
+            cached
+                .get_by_stat_stamp(&pkg.analysis_key(), &pkg, &stamp)
+                .is_some(),
+            "settled run must upgrade authenticated cache entry with stat_stamp"
+        );
+
+        let mut sentinel = (*second.analyses[0].as_ref().unwrap()).as_ref().clone();
+        sentinel.source.eval = true;
+        cached.insert(
+            pkg.analysis_key(),
+            &pkg,
+            "sha256-nonmatching-fingerprint".to_string(),
+            Some(stamp),
+            Arc::new(sentinel),
+        );
+        cached.write(&project_root).unwrap();
+
+        let third = load_behavioral_analyses_with_index(&discovery, None, None);
+        assert!(
+            third.analyses[0].as_ref().unwrap().source.eval,
+            "warm lookup with matching stat_stamp must return cached entry without content re-hash"
+        );
+
+        std::fs::write(&index_path, "module.exports = 'safe2';\n").unwrap();
+        let fourth = load_behavioral_analyses_with_index(&discovery, None, None);
+        assert!(
+            !fourth.analyses[0].as_ref().unwrap().source.eval,
+            "file edit must bypass stale stat_stamp entry and re-analyze from disk"
+        );
+    }
+
+    #[test]
+    fn mixed_store_group_reuses_cached_fingerprint_hit_for_uncached_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let lpm_home = root.path().join("lpm-home");
+        let _env = crate::test_env::ScopedEnv::set([("LPM_HOME", lpm_home.into_os_string())]);
+        let lpm_root = lpm_common::LpmRoot::from_dir(root.path().join("lpm"));
+        let project_root = root.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+
+        let store_pkg = lpm_root.store_v1().join("mixed-lib@1.0.0");
+        std::fs::create_dir_all(&store_pkg).unwrap();
+        let integrity = "sha512-mixed-lib-test";
+        std::fs::write(store_pkg.join(".integrity"), integrity).unwrap();
+        std::fs::write(
+            store_pkg.join("package.json"),
+            r#"{"name":"mixed-lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(store_pkg.join("index.js"), "module.exports = 'safe';\n").unwrap();
+
+        let pkg_a = DiscoveredPackage {
+            name: "mixed-lib".to_string(),
+            version: "1.0.0".to_string(),
+            path: "node_modules/a/node_modules/mixed-lib".to_string(),
+            scan_mode: ScanMode::RegistryAndStore,
+            ..discovered_package(Some(integrity), None)
+        };
+        let pkg_b = DiscoveredPackage {
+            name: "mixed-lib".to_string(),
+            version: "1.0.0".to_string(),
+            path: "node_modules/b/node_modules/mixed-lib".to_string(),
+            scan_mode: ScanMode::RegistryAndStore,
+            ..discovered_package(Some(integrity), None)
+        };
+
+        let open_store =
+            cap_std::fs::Dir::open_ambient_dir(&store_pkg, cap_std::ambient_authority()).unwrap();
+        let real_fp = lpm_security::behavioral::package_input_fingerprint_from_open_dir(
+            &open_store,
+            PackageDirectory::Published,
+        )
+        .unwrap();
+        let mut sentinel = lpm_security::behavioral::analyze_package_from_open_dir(
+            &open_store,
+            PackageDirectory::Published,
+        );
+        sentinel.source.eval = true;
+        let mut cache = ProjectAuditCache::new(&project_root, "lpm").unwrap();
+        cache.insert(
+            pkg_a.analysis_key(),
+            &pkg_a,
+            real_fp.clone(),
+            None,
+            Arc::new(sentinel),
+        );
+        cache.write(&project_root).unwrap();
+
+        let discovery = DiscoveryResult {
+            manager: super::super::discovery::ManagerKind::Lpm,
+            lockfile_path: None,
+            project_root: project_root.clone(),
+            is_degraded: false,
+            is_yarn_pnp: false,
+            packages: vec![pkg_a.clone(), pkg_b.clone()],
+            lpm_lockfile: None,
+            workspace_root: None,
+            dev_optional_paths: std::collections::HashSet::new(),
+            pnpm_snapshot_keys: Vec::new(),
+        };
+        let baseline_index = build_project_v2_baseline_index(
+            &project_root,
+            &lpm_root,
+            lpm_store::StoreVersion::V1,
+            None,
+            None,
+        );
+
+        let loaded =
+            load_behavioral_analyses_with_index(&discovery, Some(&lpm_root), Some(&baseline_index));
+        let first = loaded.analyses[0].as_ref().unwrap();
+        let second = loaded.analyses[1].as_ref().unwrap();
+        assert!(
+            first.source.eval && second.source.eval,
+            "uncached sibling must reuse cached hit without re-analyzing from disk"
+        );
+        assert!(Arc::ptr_eq(first, second));
+
+        let persisted = ProjectAuditCache::read(&project_root, "lpm").unwrap();
+        assert!(
+            persisted
+                .get(&pkg_b.analysis_key(), &pkg_b, &real_fp)
+                .is_some(),
+            "uncached sibling must be persisted under the shared fingerprint"
+        );
     }
 }

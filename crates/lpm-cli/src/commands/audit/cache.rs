@@ -2,9 +2,13 @@
 //!
 //! Cache files live below `LPM_HOME/cache/metadata/audit/`, outside the
 //! repository, and carry an HMAC generated from an owner-only local key.
-//! Entries are also bound to the current analyzer-input fingerprint.
+//! Entries are bound to the current analyzer-input fingerprint and, on Unix
+//! once settled past the racily-clean window, an optional filesystem stat-stamp
+//! (covering directory and file identities plus kernel-maintained `ctime`).
 //! The key excludes repository-supplied state and other user accounts from
-//! cache authority; code already running as the same OS user can read it.
+//! cache authority; code already running as the same OS user can read it
+//! (and on macOS, an open `MAP_SHARED` mapping can defer `ctime` updates until
+//! unmap).
 
 use hmac::{Hmac, KeyInit, Mac};
 use lpm_security::behavioral::PackageAnalysis;
@@ -55,6 +59,8 @@ struct CacheEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     patch_sha256: Option<String>,
     input_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stat_stamp: Option<String>,
 }
 
 struct CacheContext {
@@ -102,6 +108,7 @@ impl ProjectAuditCache {
             .any(|analysis| analysis.version != lpm_security::behavioral::SCHEMA_VERSION)
             || cache.entries.values().any(|entry| {
                 entry.input_fingerprint.is_empty()
+                    || entry.stat_stamp.as_deref().is_some_and(str::is_empty)
                     || !cache.analyses.contains_key(&entry.input_fingerprint)
             })
         {
@@ -188,6 +195,51 @@ impl ProjectAuditCache {
         self.analyses.get(&entry.input_fingerprint).map(Arc::clone)
     }
 
+    pub fn get_by_stat_stamp(
+        &self,
+        key: &str,
+        package: &DiscoveredPackage,
+        stat_stamp: &str,
+    ) -> Option<Arc<PackageAnalysis>> {
+        let entry = self.entries.get(key)?;
+        if entry.name != package.name
+            || entry.version != package.version
+            || entry.instance_id != package.instance_id
+            || entry.integrity.as_deref() != package.integrity.as_deref()
+            || entry.patch_sha256.as_deref() != package.patch_sha256.as_deref()
+            || entry.stat_stamp.as_deref() != Some(stat_stamp)
+        {
+            return None;
+        }
+        self.analyses.get(&entry.input_fingerprint).map(Arc::clone)
+    }
+
+    pub fn set_stat_stamp(
+        &mut self,
+        key: &str,
+        package: &DiscoveredPackage,
+        input_fingerprint: &str,
+        stat_stamp: String,
+    ) {
+        if stat_stamp.is_empty() {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if entry.name == package.name
+            && entry.version == package.version
+            && entry.instance_id == package.instance_id
+            && entry.integrity.as_deref() == package.integrity.as_deref()
+            && entry.patch_sha256.as_deref() == package.patch_sha256.as_deref()
+            && entry.input_fingerprint == input_fingerprint
+            && entry.stat_stamp.as_deref() != Some(stat_stamp.as_str())
+        {
+            entry.stat_stamp = Some(stat_stamp);
+            self.dirty = true;
+        }
+    }
+
     pub fn has_candidate(&self, key: &str, package: &DiscoveredPackage) -> bool {
         self.entries.get(key).is_some_and(|entry| {
             entry.name == package.name
@@ -205,6 +257,7 @@ impl ProjectAuditCache {
         key: String,
         package: &DiscoveredPackage,
         input_fingerprint: String,
+        stat_stamp: Option<String>,
         analysis: Arc<PackageAnalysis>,
     ) {
         self.analyses
@@ -219,6 +272,7 @@ impl ProjectAuditCache {
                 integrity: package.integrity.clone(),
                 patch_sha256: package.patch_sha256.clone(),
                 input_fingerprint,
+                stat_stamp: stat_stamp.filter(|stamp| !stamp.is_empty()),
             },
         );
         self.dirty = true;
@@ -527,6 +581,7 @@ mod tests {
             package.analysis_key(),
             package,
             "sha256-input".into(),
+            None,
             Arc::new(empty_analysis()),
         );
         cache
@@ -652,6 +707,7 @@ mod tests {
             second.analysis_key(),
             &second,
             "sha256-input".into(),
+            None,
             Arc::new(empty_analysis()),
         );
 
@@ -729,6 +785,7 @@ mod tests {
             second.analysis_key(),
             &second,
             "sha256-second".into(),
+            None,
             Arc::new(empty_analysis()),
         );
         cache.write(project.path()).unwrap();
@@ -841,11 +898,76 @@ mod tests {
             oversized_package.analysis_key(),
             &oversized_package,
             "sha256-oversized".into(),
+            None,
             Arc::new(analysis),
         );
 
         let result = oversized.write(project.path());
         assert!(result.is_err());
         assert_eq!(std::fs::read(cache_path).unwrap(), previous_bytes);
+    }
+
+    #[test]
+    fn stat_stamp_round_trip_matches_identity_and_ignores_empty_updates() {
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = scoped_lpm_home(lpm_home.path());
+        let project = tempfile::tempdir().unwrap();
+        let pkg = package(Some("sha512-source"), Some("sha256-patch"));
+        let mut cache = populated_cache(project.path(), &pkg);
+        cache.set_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-input", String::new());
+        assert!(
+            cache
+                .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "")
+                .is_none()
+        );
+        cache.set_stat_stamp(
+            &pkg.analysis_key(),
+            &pkg,
+            "sha256-input",
+            "sha256-stamp-1".into(),
+        );
+        cache.set_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-input", String::new());
+        cache.write(project.path()).unwrap();
+
+        let loaded = ProjectAuditCache::read(project.path(), "npm").unwrap();
+        assert!(
+            loaded
+                .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-stamp-1")
+                .is_some()
+        );
+        assert!(
+            loaded
+                .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stat_stamp_lookup_rejects_mismatched_stamp_or_patch_metadata() {
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = scoped_lpm_home(lpm_home.path());
+        let project = tempfile::tempdir().unwrap();
+        let pkg = package(Some("sha512-source"), Some("sha256-patch"));
+        let mut cache = populated_cache(project.path(), &pkg);
+        cache.set_stat_stamp(
+            &pkg.analysis_key(),
+            &pkg,
+            "sha256-input",
+            "sha256-stamp-1".into(),
+        );
+        cache.write(project.path()).unwrap();
+
+        let loaded = ProjectAuditCache::read(project.path(), "npm").unwrap();
+        assert!(
+            loaded
+                .get_by_stat_stamp(&pkg.analysis_key(), &pkg, "sha256-stamp-2")
+                .is_none()
+        );
+        let changed_patch = package(Some("sha512-source"), Some("sha256-other"));
+        assert!(
+            loaded
+                .get_by_stat_stamp(&pkg.analysis_key(), &changed_patch, "sha256-stamp-1")
+                .is_none()
+        );
     }
 }
