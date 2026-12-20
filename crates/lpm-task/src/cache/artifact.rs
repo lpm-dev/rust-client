@@ -239,8 +239,9 @@ fn write_local_entry_from_remote_artifact(
         let (size, mtime_secs, mode, blake3) =
             copy_entry_with_hash(builder, &mut entry, &relative)?;
         if manifest_eligible {
-            if normalize_archive_path(&relative, label)
-                .is_ok_and(|normalized| normalized == relative)
+            if let Some(mtime_secs) = mtime_secs
+                && normalize_archive_path(&relative, label)
+                    .is_ok_and(|normalized| normalized == relative)
             {
                 manifest_entries.push(manifest::OutputManifestEntry {
                     relative,
@@ -352,10 +353,10 @@ fn copy_entry_with_hash<R: Read, W: Write>(
     builder: &mut tar::Builder<W>,
     entry: &mut lpm_extractor::BoundedTarEntry<'_, R>,
     path: &Path,
-) -> Result<(u64, u64, u32, [u8; 32]), LpmError> {
+) -> Result<(u64, Option<u64>, u32, [u8; 32]), LpmError> {
     let mut header = entry.header().clone();
     let size = header.size().unwrap_or(0);
-    let mtime_secs = header.mtime().unwrap_or(0);
+    let mtime_secs = header.mtime().ok();
     let mode = header.mode().unwrap_or(0o644);
     let mut hashing = manifest::HashingReader::new(entry);
     builder

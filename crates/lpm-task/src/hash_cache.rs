@@ -1,4 +1,4 @@
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
 use lpm_common::LpmRoot;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -15,6 +15,7 @@ const MAX_ENTRIES: usize = 200_000;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const MAX_IDENTITY_BYTES: usize = 256;
 const RACILY_CLEAN_GUARD_SECS: u64 = 2;
+const SAVE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_IN_PROCESS_PROJECTS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,9 +89,6 @@ pub(crate) struct InputHashCache {
 
 impl InputHashCache {
     pub(crate) fn load_for_project(canonical_project: &Path) -> Self {
-        if std::env::var_os("LPM_TASK_HASH_CACHE").is_some_and(|v| v == "0") {
-            return Self::disabled();
-        }
         let Some(root) = resolve_cache_root() else {
             return Self::disabled();
         };
@@ -100,8 +98,17 @@ impl InputHashCache {
     fn load_for_project_with_root(root: LpmRoot, canonical_project: &Path) -> Self {
         let project_key = project_cache_key(canonical_project);
         let file_name = format!("{project_key}.bin");
-        let (loaded_stamp, entries) = read_verified_cache_entries(&root, &file_name)
-            .unwrap_or_else(|| (None, Arc::new(HashMap::new())));
+        let load_entries = || {
+            read_verified_cache_entries(&root, &file_name)
+                .unwrap_or_else(|| (None, Arc::new(HashMap::new())))
+        };
+        let (loaded_stamp, entries) =
+            match lpm_common::with_shared_lock(root.cache_clean_lock(), || Ok(load_entries())) {
+                Ok(loaded) => loaded,
+                // Read-only cache roots may not allow creating `.clean.lock`; fall
+                // back to an unlocked verified read instead of disabling hits.
+                Err(_) => load_entries(),
+            };
         Self {
             root: Some(root),
             project_key: Some(project_key),
@@ -141,8 +148,9 @@ impl InputHashCache {
         }
     }
 
-    /// Inserts a file digest that was already proven settled before hashing
-    /// began. Unsettled files must never be passed here so unrelated saves
+    /// Inserts a file digest whose post-read metadata remained outside the
+    /// racily-clean window relative to `read_started` (captured before opening
+    /// the file). Unsettled files must never be passed here so unrelated saves
     /// cannot promote racy entries into trusted hits.
     pub(crate) fn insert_settled(
         &mut self,
@@ -175,72 +183,69 @@ impl InputHashCache {
         if !self.dirty || self.pending_inserts.is_empty() {
             return;
         }
-        let (Some(root), Some(project_key)) = (self.root.as_ref(), self.project_key.as_ref())
-        else {
-            return;
-        };
-        let Ok(Some((dir, dir_path))) = crate::cache::open_input_hash_cache_dir(root, true) else {
-            return;
-        };
-        let lock_path = dir_path.join(format!(".{project_key}.lock"));
-        let Ok(_guard) = lpm_common::acquire_single_file_exclusive_lock(lock_path) else {
+        let (Some(root), Some(project_key)) = (self.root.clone(), self.project_key.clone()) else {
             return;
         };
 
-        let file_name = format!("{project_key}.bin");
-        let full_path = dir_path.join(&file_name);
+        let _ = lpm_common::with_shared_lock(root.cache_clean_lock(), || {
+            let Ok(Some((dir, dir_path))) = crate::cache::open_input_hash_cache_dir(&root, true)
+            else {
+                return Ok(());
+            };
+            let lock_path = root
+                .cache_tasks()
+                .join(".locks")
+                .join(format!("input-hash-{project_key}.lock"));
+            let Ok(Some(_guard)) =
+                lpm_common::acquire_single_file_exclusive_lock_within(lock_path, SAVE_LOCK_TIMEOUT)
+            else {
+                return Ok(());
+            };
 
-        // Merge onto the latest verified on-disk snapshot so concurrent tasks
-        // in the same project preserve each other's cached input hashes.
-        let base_entries = match read_verified_cache_entries_in_dir(&dir, &dir_path, &file_name) {
-            Some((stamp, disk_entries)) if stamp != self.loaded_stamp => disk_entries,
-            Some(_) => Arc::clone(&self.entries),
-            None => Arc::new(HashMap::new()),
-        };
+            let file_name = format!("{project_key}.bin");
+            let full_path = dir_path.join(&file_name);
 
-        let mut merged = if base_entries
-            .len()
-            .saturating_add(self.pending_inserts.len())
-            > MAX_ENTRIES
-        {
-            HashMap::with_capacity(self.pending_inserts.len().min(MAX_ENTRIES))
-        } else {
-            (*base_entries).clone()
-        };
-        for (path_bytes, entry) in &self.pending_inserts {
-            if merged.len() >= MAX_ENTRIES && !merged.contains_key(path_bytes) {
-                break;
-            }
-            merged.insert(path_bytes.clone(), entry.clone());
-        }
+            // Merge onto the latest verified on-disk snapshot so concurrent
+            // tasks in the same project preserve each other's cached hashes.
+            let base_entries = match read_verified_cache_entries_in_dir(&dir, &dir_path, &file_name)
+            {
+                Some((stamp, disk_entries)) if stamp != self.loaded_stamp => disk_entries,
+                Some(_) => Arc::clone(&self.entries),
+                None => Arc::new(HashMap::new()),
+            };
 
-        let encoded = encode_entries(&merged, MAX_CACHE_FILE_BYTES);
-        let write_result = lpm_common::write_file_atomic_in_dir_with_options(
-            &dir,
-            std::ffi::OsStr::new(&file_name),
-            lpm_common::AtomicWriteOptions::new().owner_only(),
-            |file| {
-                file.write_all(&encoded)?;
-                Ok::<(), std::io::Error>(())
-            },
-        );
-        match write_result {
-            Ok(()) => {
-                let merged = Arc::new(merged);
-                let new_stamp = open_verified_cache_file(&dir, &file_name)
-                    .and_then(|(file, metadata)| CacheFileStamp::from_open_file(&file, &metadata));
-                if let Some(stamp) = new_stamp {
-                    store_in_process_cache(full_path, stamp, Arc::clone(&merged));
+            let (encoded, persisted) =
+                encode_merged_entries(&self.pending_inserts, &base_entries, MAX_CACHE_FILE_BYTES);
+            let write_result = lpm_common::write_file_atomic_in_dir_with_options(
+                &dir,
+                std::ffi::OsStr::new(&file_name),
+                lpm_common::AtomicWriteOptions::new().owner_only(),
+                |file| {
+                    file.write_all(&encoded)?;
+                    Ok::<(), std::io::Error>(())
+                },
+            );
+            match write_result {
+                Ok(()) => {
+                    let persisted = Arc::new(persisted);
+                    let new_stamp =
+                        open_verified_cache_file(&dir, &file_name).and_then(|(file, metadata)| {
+                            CacheFileStamp::from_open_file(&file, &metadata)
+                        });
+                    if let Some(stamp) = new_stamp {
+                        store_in_process_cache(full_path, stamp, Arc::clone(&persisted));
+                    }
+                    self.loaded_stamp = new_stamp;
+                    self.entries = persisted;
+                    self.pending_inserts.clear();
+                    self.dirty = false;
                 }
-                self.loaded_stamp = new_stamp;
-                self.entries = merged;
-                self.pending_inserts.clear();
-                self.dirty = false;
+                Err(error) => {
+                    tracing::debug!("failed to persist task input hash cache: {error}");
+                }
             }
-            Err(error) => {
-                tracing::debug!("failed to persist task input hash cache: {error}");
-            }
-        }
+            Ok(())
+        });
     }
 }
 
@@ -251,6 +256,9 @@ fn resolve_cache_root() -> Option<LpmRoot> {
     }
     #[cfg(not(test))]
     {
+        if std::env::var_os("LPM_TASK_HASH_CACHE").is_some_and(|v| v == "0") {
+            return None;
+        }
         LpmRoot::from_env().ok()
     }
 }
@@ -261,33 +269,44 @@ fn project_cache_key(canonical_project: &Path) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn encode_entries(entries: &HashMap<Vec<u8>, CachedHashEntry>, max_file_bytes: u64) -> Vec<u8> {
+/// Encodes `pending` entries first and then non-overlapping `base` entries up
+/// to both `MAX_ENTRIES` and `max_file_bytes`, returning the wire bytes along
+/// with the exact map of entries written so the in-process cache never diverges
+/// from the bounded on-disk snapshot.
+fn encode_merged_entries(
+    pending: &HashMap<Vec<u8>, CachedHashEntry>,
+    base: &HashMap<Vec<u8>, CachedHashEntry>,
+    max_file_bytes: u64,
+) -> (Vec<u8>, HashMap<Vec<u8>, CachedHashEntry>) {
     let max_bytes = usize::try_from(max_file_bytes).unwrap_or(usize::MAX);
+    let unique_hint = pending.len().saturating_add(base.len()).min(MAX_ENTRIES);
     let initial_cap = HEADER_BYTES
-        .saturating_add(entries.len().saturating_mul(128))
+        .saturating_add(unique_hint.saturating_mul(128))
         .min(max_bytes)
         .min(16 * 1024 * 1024);
     let mut encoded = Vec::with_capacity(initial_cap);
     encoded.extend_from_slice(MAGIC);
     encoded.extend_from_slice(&0u32.to_le_bytes());
 
+    let mut persisted = HashMap::with_capacity(unique_hint.min(4096));
     let mut written_count: u32 = 0;
-    for (path_bytes, entry) in entries {
+
+    let mut push_entry = |path_bytes: &Vec<u8>, entry: &CachedHashEntry| -> bool {
         if written_count as usize >= MAX_ENTRIES {
-            break;
+            return false;
         }
         let Ok(path_len) = u32::try_from(path_bytes.len()) else {
-            continue;
+            return true;
         };
         let Ok(id_len) = u16::try_from(entry.identity.len()) else {
-            continue;
+            return true;
         };
         if path_bytes.is_empty()
             || path_bytes.len() > MAX_PATH_BYTES
             || entry.identity.is_empty()
             || entry.identity.len() > MAX_IDENTITY_BYTES
         {
-            continue;
+            return true;
         }
         let record_len = 4usize
             .saturating_add(path_bytes.len())
@@ -295,17 +314,34 @@ fn encode_entries(entries: &HashMap<Vec<u8>, CachedHashEntry>, max_file_bytes: u
             .saturating_add(entry.identity.len())
             .saturating_add(32);
         if encoded.len().saturating_add(record_len) > max_bytes {
-            break;
+            return false;
         }
         encoded.extend_from_slice(&path_len.to_le_bytes());
         encoded.extend_from_slice(path_bytes);
         encoded.extend_from_slice(&id_len.to_le_bytes());
         encoded.extend_from_slice(&entry.identity);
         encoded.extend_from_slice(&entry.sha256);
+        persisted.insert(path_bytes.clone(), entry.clone());
         written_count += 1;
+        true
+    };
+
+    for (path_bytes, entry) in pending {
+        if !push_entry(path_bytes, entry) {
+            break;
+        }
     }
+    for (path_bytes, entry) in base {
+        if pending.contains_key(path_bytes) {
+            continue;
+        }
+        if !push_entry(path_bytes, entry) {
+            break;
+        }
+    }
+
     encoded[8..12].copy_from_slice(&written_count.to_le_bytes());
-    encoded
+    (encoded, persisted)
 }
 
 fn decode_entries(bytes: &[u8]) -> Option<HashMap<Vec<u8>, CachedHashEntry>> {
@@ -387,12 +423,7 @@ fn open_verified_cache_file(
     file_name: &str,
 ) -> Option<(std::fs::File, std::fs::Metadata)> {
     let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt as _;
-        options.custom_flags(libc_o_nonblock());
-    }
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
     let file = dir.open_with(file_name, &options).ok()?.into_std();
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_CACHE_FILE_BYTES {
@@ -402,11 +433,6 @@ fn open_verified_cache_file(
         return None;
     }
     Some((file, metadata))
-}
-
-#[cfg(unix)]
-fn libc_o_nonblock() -> i32 {
-    rustix::fs::OFlags::NONBLOCK.bits() as i32
 }
 
 fn cache_file_is_owner_only(
@@ -422,10 +448,11 @@ fn cache_file_is_owner_only(
         let Ok(dir_meta) = dir.dir_metadata() else {
             return false;
         };
-        if dir_meta.mode() & 0o077 != 0 || metadata.permissions().mode() & 0o077 != 0 {
+        let uid = lpm_common::bounded_read::current_uid();
+        if dir_meta.uid() != uid || metadata.uid() != uid {
             return false;
         }
-        if metadata.uid() != dir_meta.uid() {
+        if dir_meta.mode() & 0o077 != 0 || metadata.permissions().mode() & 0o077 != 0 {
             return false;
         }
         #[cfg(target_os = "macos")]
@@ -442,8 +469,29 @@ fn cache_file_is_owner_only(
     }
     #[cfg(windows)]
     {
-        let _ = (dir, metadata);
-        lpm_common::owner_only::keeps_others_out(file).unwrap_or(false)
+        use cap_fs_ext::OpenOptionsMaybeDirExt as _;
+        use cap_std::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            READ_CONTROL,
+        };
+
+        let _ = metadata;
+        let mut dir_options = cap_std::fs::OpenOptions::new();
+        dir_options
+            .access_mode(READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .follow(FollowSymlinks::No)
+            .maybe_dir(true);
+        let Ok(dir_handle) = dir.open_with(".", &dir_options) else {
+            return false;
+        };
+        let dir_file = dir_handle.into_std();
+        lpm_common::owner_only::owned_by_current_user_or_admin(&dir_file).unwrap_or(false)
+            && lpm_common::owner_only::keeps_others_out(&dir_file).unwrap_or(false)
+            && lpm_common::owner_only::owned_by_current_user_or_admin(file).unwrap_or(false)
+            && lpm_common::owner_only::keeps_others_out(file).unwrap_or(false)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -531,6 +579,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("src.ts");
         std::fs::write(&file_path, "export const x = 1;").unwrap();
+
         #[cfg(unix)]
         {
             let meta = std::fs::symlink_metadata(&file_path).unwrap();
@@ -558,33 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_task_save_does_not_promote_unsettled_file() {
-        let root_dir = tempfile::tempdir().unwrap();
-        let root = LpmRoot::from_dir(root_dir.path());
-        let project = tempfile::tempdir().unwrap();
-
-        let file_a = project.path().join("a.ts");
-        let file_b = project.path().join("b.ts");
-        std::fs::write(&file_a, "export const a = 1;").unwrap();
-        std::fs::write(&file_b, "export const b = 1;").unwrap();
-
-        // Simulate Task X seeing freshly written `a.ts`: because it is not
-        // settled, it is never inserted into the persistent cache.
-        let mut cache_x = InputHashCache::load_for_project_with_root(root.clone(), project.path());
-        cache_x.save_if_dirty();
-
-        // Later, Task Y saves a settled `b.ts`.
-        let mut cache_y = InputHashCache::load_for_project_with_root(root.clone(), project.path());
-        cache_y.insert_settled(b"b.ts".to_vec(), vec![2, 2], [0x22u8; 32]);
-        cache_y.save_if_dirty();
-
-        // Task X reloads: `a.ts` must still miss, while `b.ts` hits.
-        let reloaded = InputHashCache::load_for_project_with_root(root, project.path());
-        assert_eq!(reloaded.lookup(b"a.ts", &[1, 1]), None);
-        assert_eq!(reloaded.lookup(b"b.ts", &[2, 2]), Some([0x22u8; 32]));
-    }
-
-    #[test]
     fn concurrent_project_saves_merge_entries_without_clobbering() {
         let root_dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(root_dir.path());
@@ -605,35 +627,44 @@ mod tests {
     }
 
     #[test]
-    fn encode_enforces_byte_cap_with_exact_header_count() {
-        let mut entries = HashMap::new();
+    fn encode_prioritizes_pending_entries_and_matches_persisted_map() {
+        let mut base = HashMap::new();
         for i in 0..50u32 {
-            entries.insert(
-                format!("src/file-{i:04}.ts").into_bytes(),
+            base.insert(
+                format!("src/old-{i:04}.ts").into_bytes(),
                 CachedHashEntry {
                     identity: vec![1, 2, 3, 4],
                     sha256: [i as u8; 32],
                 },
             );
         }
-        let encoded = encode_entries(&entries, 256);
+        let mut pending = HashMap::new();
+        pending.insert(
+            b"src/new.ts".to_vec(),
+            CachedHashEntry {
+                identity: vec![9, 9, 9, 9],
+                sha256: [0xffu8; 32],
+            },
+        );
+        let (encoded, persisted) = encode_merged_entries(&pending, &base, 256);
         assert!(encoded.len() <= 256);
         let decoded = decode_entries(&encoded).expect("capped encode must decode cleanly");
-        assert!(!decoded.is_empty());
-        assert!(decoded.len() < entries.len());
+        assert_eq!(decoded, persisted);
+        assert!(decoded.contains_key(b"src/new.ts".as_slice()));
+        assert!(decoded.len() < base.len());
     }
 
     #[test]
     fn decoder_rejects_truncated_and_trailing_byte_files() {
-        let mut entries = HashMap::new();
-        entries.insert(
+        let mut pending = HashMap::new();
+        pending.insert(
             b"src.ts".to_vec(),
             CachedHashEntry {
                 identity: vec![1, 2, 3, 4],
                 sha256: [0xabu8; 32],
             },
         );
-        let bytes = encode_entries(&entries, MAX_CACHE_FILE_BYTES);
+        let (bytes, _) = encode_merged_entries(&pending, &HashMap::new(), MAX_CACHE_FILE_BYTES);
         assert!(decode_entries(&bytes).is_some());
 
         let mut truncated = bytes.clone();

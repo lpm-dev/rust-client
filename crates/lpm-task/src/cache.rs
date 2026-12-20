@@ -10,7 +10,7 @@
 //!     outputs.tar.zst ← archived output files
 //! ```
 
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::Dir;
 use lpm_common::{LpmError, LpmRoot};
 use sha2::{Digest, Sha256};
@@ -391,23 +391,33 @@ fn open_cache_root(root: &LpmRoot, create: bool) -> Result<Option<(Dir, PathBuf)
 }
 
 /// Opens the project input-hash cache directory under `cache/tasks/.input-hashes`.
-/// When `create` is false, permissions are left untouched so callers can reject
-/// directories that are accessible to other accounts before trusting cached digests.
+/// When `create` is false, parent and leaf directories are opened read-only
+/// without mutating permissions so callers can reject directories accessible
+/// to other accounts and still read from read-only cache mounts.
 pub(crate) fn open_input_hash_cache_dir(
     root: &LpmRoot,
     create: bool,
 ) -> Result<Option<(Dir, PathBuf)>, LpmError> {
-    let Some(cache) = open_task_cache_raw(root, create)? else {
-        return Ok(None);
-    };
-    let path = cache
-        .path
+    let path = root
+        .cache_tasks()
         .join(crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME);
     if !create {
-        return match cache
-            .tasks
-            .open_dir_nofollow(crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME)
-        {
+        let lpm = match Dir::open_ambient_dir(root.root(), cap_std::ambient_authority()) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let cache = match lpm.open_dir_nofollow("cache") {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let tasks = match cache.open_dir_nofollow("tasks") {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        return match tasks.open_dir_nofollow(crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME) {
             Ok(dir) => Ok(Some((dir, path))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(LpmError::Task(format!(
@@ -415,6 +425,9 @@ pub(crate) fn open_input_hash_cache_dir(
             ))),
         };
     }
+    let Some(cache) = open_task_cache_raw(root, true)? else {
+        return Ok(None);
+    };
     let Some(dir) = open_or_create_directory_with(
         &cache.tasks,
         crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME,
@@ -427,7 +440,11 @@ pub(crate) fn open_input_hash_cache_dir(
     };
     #[cfg(windows)]
     {
-        let _ = lpm_common::owner_only::protect_state_directory(&dir, false);
+        lpm_common::owner_only::protect_state_directory(&dir, false).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to protect task input hash cache directory: {error}"
+            ))
+        })?;
     }
     Ok(Some((dir, path)))
 }
@@ -1412,7 +1429,7 @@ fn open_cache_entry_file(
     label: &str,
 ) -> Result<Option<std::fs::File>, LpmError> {
     let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
     let file = match entry.dir.open_with(name, &options) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2478,12 +2495,7 @@ fn open_project_file_nofollow_cached(
         .expect("cached parent was populated")
         .1;
     let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt as _;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-    }
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
     let file = parent
         .open_with(file_name, &options)
         .map_err(|error| {
@@ -2771,8 +2783,8 @@ const MAX_CACHE_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 /// Hard cap on all restored bytes from one cache archive.
 const MAX_CACHE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Aggregate decompressed stream budget covering `MAX_CACHE_ARCHIVE_BYTES`
-/// payload plus tar headers, padding, and metadata for up to 100k entries.
-const MAX_CACHE_ARCHIVE_DECOMPRESSED_BYTES: u64 = MAX_CACHE_ARCHIVE_BYTES + 256 * 1024 * 1024;
+/// payload plus tar headers, padding, and GNU long-name blocks for up to 100k entries.
+const MAX_CACHE_ARCHIVE_DECOMPRESSED_BYTES: u64 = MAX_CACHE_ARCHIVE_BYTES + 512 * 1024 * 1024;
 
 /// Hard cap on entries from one cache archive.
 const MAX_CACHE_ARCHIVE_ENTRIES: usize = 100_000;

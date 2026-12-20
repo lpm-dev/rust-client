@@ -206,18 +206,20 @@ pub fn compute_cache_key_snapshot_with_workspace_contract(
     for _ in 0..3 {
         let (before, captured_entries) =
             capture_cache_input_validation_with_entries(project_dir, input_globs)?;
-        let key = compute_cache_key_inner(
+        let Some(key) = compute_cache_key_inner(
             project_dir,
             workspace_contract,
             dependency_identities,
             command,
             extra_args,
             runtime_identities,
-            input_globs,
             env_vars,
             package_json,
-            Some((&before.root, &captured_entries)),
-        )?;
+            (&before.root, &captured_entries),
+        )?
+        else {
+            continue;
+        };
         let after = capture_cache_input_validation(project_dir, input_globs)?;
         if before.fingerprint == after.fingerprint {
             return Ok(CacheKeySnapshot {
@@ -249,11 +251,10 @@ fn compute_cache_key_inner(
     command: &str,
     extra_args: &[String],
     runtime_identities: &[(String, String)],
-    input_globs: &[String],
     env_vars: &HashMap<OsString, OsString>,
     package_json: &str,
-    pre_collected: Option<(&Path, &[CapturedInputEntry])>,
-) -> Result<String, LpmError> {
+    pre_collected: (&Path, &[CapturedInputEntry]),
+) -> Result<Option<String>, LpmError> {
     let mut hasher = Sha256::new();
 
     hash_record(&mut hasher, 0, &[KEY_VERSION]);
@@ -320,11 +321,10 @@ fn compute_cache_key_inner(
     }
 
     // 4. Source file contents matching input globs
-    let files = match pre_collected {
-        Some((canonical_project, entries)) => {
-            collect_input_files_from_captured(canonical_project, entries, &mut read_buf)?
-        }
-        None => collect_input_files_with_buf(project_dir, input_globs, &mut read_buf)?,
+    let (canonical_project, entries) = pre_collected;
+    let Some(files) = collect_input_files_from_captured(canonical_project, entries, &mut read_buf)?
+    else {
+        return Ok(None);
     };
     for (path, content_hash) in &files {
         let path_bytes = encode_relative_path(path)?;
@@ -332,7 +332,7 @@ fn compute_cache_key_inner(
     }
 
     let result = hasher.finalize();
-    Ok(hex::encode(result))
+    Ok(Some(hex::encode(result)))
 }
 
 pub fn compute_workspace_contract_fingerprint(
@@ -917,7 +917,7 @@ fn archive_metadata_identity_bytes_with_usn(
     let (bytes, has_usn) = {
         let mut bytes = bytes;
         let identity = windows_handle_identity(file, true);
-        let has_usn = identity.and_then(|id| id.usn).is_some();
+        let has_usn = identity.and_then(|id| id.usn).is_some_and(|usn| usn > 0);
         append_windows_file_identity(&mut bytes, identity);
         (bytes, has_usn)
     };
@@ -935,17 +935,15 @@ struct WindowsFileIdentity {
     volume_serial_number: u32,
     number_of_links: u32,
     file_index: u64,
+    change_time: Option<i64>,
     /// The file's update sequence number in its volume's change journal,
-    /// when asked for and the volume keeps a journal. Every change to the
-    /// file advances it. NTFS stamps write times from a clock that ticks
-    /// every 1-15 ms, so a same-size rewrite within one tick leaves
-    /// everything else a file's identity holds as it was.
+    /// when asked for and the volume keeps an active journal (`usn > 0`).
     usn: Option<i64>,
 }
 
 #[cfg(windows)]
 fn append_windows_file_identity(bytes: &mut Vec<u8>, identity: Option<WindowsFileIdentity>) {
-    bytes.reserve(34);
+    bytes.reserve(43);
     let Some(identity) = identity else {
         bytes.push(0);
         return;
@@ -957,6 +955,13 @@ fn append_windows_file_identity(bytes: &mut Vec<u8>, identity: Option<WindowsFil
         identity.file_index,
     ] {
         bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    match identity.change_time {
+        Some(change_time) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&change_time.to_le_bytes());
+        }
+        None => bytes.push(0),
     }
     match identity.usn {
         Some(usn) => {
@@ -1003,7 +1008,8 @@ fn windows_path_identity(path: &Path, follow: bool, usn: bool) -> Option<Windows
 fn windows_handle_identity(file: &std::fs::File, usn: bool) -> Option<WindowsFileIdentity> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     };
 
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
@@ -1012,11 +1018,31 @@ fn windows_handle_identity(file: &std::fs::File, usn: bool) -> Option<WindowsFil
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
         return None;
     }
+    let change_time = if usn {
+        let mut basic = FILE_BASIC_INFO::default();
+        // SAFETY: the handle is live and `basic` is valid writable storage for `FILE_BASIC_INFO`.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut basic).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } != 0
+        {
+            Some(basic.ChangeTime)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some(WindowsFileIdentity {
         volume_serial_number: information.dwVolumeSerialNumber,
         number_of_links: information.nNumberOfLinks,
         file_index: (u64::from(information.nFileIndexHigh) << 32)
             | u64::from(information.nFileIndexLow),
+        change_time,
         usn: if usn { windows_handle_usn(file) } else { None },
     })
 }
@@ -1069,6 +1095,14 @@ fn windows_handle_usn(file: &std::fs::File) -> Option<i64> {
     Some(i64::from_le_bytes(
         record.get(usn_offset..usn_offset + 8)?.try_into().ok()?,
     ))
+    .filter(|&usn| usn > 0)
+}
+
+#[cfg(all(test, windows))]
+fn windows_path_has_active_usn(path: &Path) -> bool {
+    windows_path_identity(path, false, true)
+        .and_then(|id| id.usn)
+        .is_some_and(|usn| usn > 0)
 }
 
 fn hash_record(hasher: &mut Sha256, kind: u8, fields: &[&[u8]]) {
@@ -1080,16 +1114,17 @@ fn hash_record(hasher: &mut Sha256, kind: u8, fields: &[&[u8]]) {
     }
 }
 
-/// Collect input files matching glob patterns and hash their contents.
-///
-/// Returns sorted (relative_path, content_sha256_hex) pairs.
+/// Collect input files matching glob patterns and hash their contents using
+/// the shipped capture-then-hash pipeline.
 #[cfg(test)]
 fn collect_input_files(
     project_dir: &Path,
     globs: &[String],
 ) -> Result<Vec<(PathBuf, String)>, LpmError> {
+    let (validation, captured) = capture_cache_input_validation_with_entries(project_dir, globs)?;
     let mut read_buf = Vec::new();
-    collect_input_files_with_buf(project_dir, globs, &mut read_buf)
+    collect_input_files_from_captured(&validation.root, &captured, &mut read_buf)?
+        .ok_or_else(|| LpmError::Task("task cache input vanished while hashing".into()))
 }
 
 struct InputHashCandidate {
@@ -1139,15 +1174,20 @@ type CacheLookupKey = (Vec<u8>, Vec<u8>);
 type CacheUpdateEntry = (Vec<u8>, Vec<u8>, [u8; 32]);
 type HashedCandidateResult = (PathBuf, String, Option<CacheUpdateEntry>);
 
+enum OpenInputOutcome {
+    Opened(std::fs::File, std::fs::Metadata),
+    Vanished,
+}
+
 fn hash_input_candidates(
     canonical_project: &Path,
     candidates: Vec<InputHashCandidate>,
     read_buf: &mut Vec<u8>,
-) -> Result<Vec<(PathBuf, String)>, LpmError> {
+) -> Result<Option<Vec<(PathBuf, String)>>, LpmError> {
     use rayon::prelude::*;
 
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     let mut hash_cache = crate::hash_cache::InputHashCache::load_for_project(canonical_project);
@@ -1180,10 +1220,13 @@ fn hash_input_candidates(
                         buf: &mut Vec<u8>,
                         candidate: InputHashCandidate,
                         cache_key: Option<CacheLookupKey>|
-         -> Result<HashedCandidateResult, LpmError> {
+         -> Result<Option<HashedCandidateResult>, LpmError> {
             let read_started = std::time::SystemTime::now();
             let (mut file, file_metadata) =
-                directories.open_file(&project, &candidate.resolved_relative)?;
+                match directories.open_file_or_vanished(&project, &candidate.resolved_relative)? {
+                    OpenInputOutcome::Opened(file, metadata) => (file, metadata),
+                    OpenInputOutcome::Vanished => return Ok(None),
+                };
             let content_hash = file_content_hash_with_metadata(&mut file, &file_metadata, buf)
                 .map_err(|error| {
                     LpmError::Task(format!(
@@ -1226,10 +1269,11 @@ fn hash_input_candidates(
                     &content_hash,
                 )?
             };
-            Ok((candidate.relative, identity_hash, cache_update))
+            Ok(Some((candidate.relative, identity_hash, cache_update)))
         };
 
-        let hashed: Vec<_> = if misses.len() >= PARALLEL_HASH_THRESHOLD {
+        let hashed: Vec<Option<HashedCandidateResult>> = if misses.len() >= PARALLEL_HASH_THRESHOLD
+        {
             misses
                 .into_par_iter()
                 .map_init(
@@ -1249,7 +1293,10 @@ fn hash_input_candidates(
                 .collect::<Result<Vec<_>, LpmError>>()?
         };
 
-        for (relative, identity_hash, cache_update) in hashed {
+        for item in hashed {
+            let Some((relative, identity_hash, cache_update)) = item else {
+                return Ok(None);
+            };
             if let Some((rel_bytes, identity, digest)) = cache_update {
                 hash_cache.insert_settled(rel_bytes, identity, digest);
             }
@@ -1259,14 +1306,14 @@ fn hash_input_candidates(
     }
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(files)
+    Ok(Some(files))
 }
 
 fn collect_input_files_from_captured(
     canonical_project: &Path,
     captured: &[CapturedInputEntry],
     read_buf: &mut Vec<u8>,
-) -> Result<Vec<(PathBuf, String)>, LpmError> {
+) -> Result<Option<Vec<(PathBuf, String)>>, LpmError> {
     let mut candidates = Vec::with_capacity(captured.len());
     for item in captured {
         let entry = canonical_project.join(&item.relative);
@@ -1278,13 +1325,21 @@ fn collect_input_files_from_captured(
                 item.unlinked_identity.clone(),
             ),
             None => {
-                let resolved = canonicalize_input(&entry).map_err(|error| {
-                    LpmError::Task(format!(
-                        "failed to resolve task cache input {}: {error}",
-                        entry.display()
-                    ))
-                })?;
-                let metadata = std::fs::metadata(&resolved)?;
+                let resolved = match canonicalize_input(&entry) {
+                    Ok(resolved) => resolved,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => {
+                        return Err(LpmError::Task(format!(
+                            "failed to resolve task cache input {}: {error}",
+                            entry.display()
+                        )));
+                    }
+                };
+                let metadata = match std::fs::metadata(&resolved) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
                 (false, resolved, metadata, None)
             }
         };
@@ -1318,6 +1373,7 @@ fn collect_input_files_from_captured(
     hash_input_candidates(canonical_project, candidates, read_buf)
 }
 
+#[cfg(test)]
 fn collect_input_files_with_buf(
     project_dir: &Path,
     globs: &[String],
@@ -1395,16 +1451,19 @@ fn collect_input_files_with_buf(
         }
     }
 
-    hash_input_candidates(&canonical_project, candidates, read_buf)
+    hash_input_candidates(&canonical_project, candidates, read_buf)?
+        .ok_or_else(|| LpmError::Task("task cache input vanished while hashing".into()))
 }
 
 /// Whether each directory below the project root is a link, looked up once
 /// per hashing pass.
+#[cfg(test)]
 #[derive(Default)]
 struct ComponentLinks {
     directories: HashMap<PathBuf, bool>,
 }
 
+#[cfg(test)]
 impl ComponentLinks {
     /// The lstat of `relative` when neither it nor a directory above it
     /// (below `root`) is a link; `None` when one is.
@@ -1458,11 +1517,11 @@ struct InputDirectories {
 }
 
 impl InputDirectories {
-    fn open_file(
+    fn open_file_or_vanished(
         &mut self,
         project: &Dir,
         relative: &Path,
-    ) -> Result<(std::fs::File, std::fs::Metadata), LpmError> {
+    ) -> Result<OpenInputOutcome, LpmError> {
         let invalid_path = || {
             LpmError::Task(format!(
                 "invalid task cache input path: {}",
@@ -1492,12 +1551,18 @@ impl InputDirectories {
                 let Component::Normal(component) = component else {
                     return Err(invalid_path());
                 };
-                parent = parent.open_dir_nofollow(component).map_err(|error| {
-                    LpmError::Task(format!(
-                        "task cache input parent is unsafe at {}: {error}",
-                        relative.display()
-                    ))
-                })?;
+                parent = match parent.open_dir_nofollow(component) {
+                    Ok(dir) => dir,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(OpenInputOutcome::Vanished);
+                    }
+                    Err(error) => {
+                        return Err(LpmError::Task(format!(
+                            "task cache input parent is unsafe at {}: {error}",
+                            relative.display()
+                        )));
+                    }
+                };
             }
             self.last_parent = Some((parent_path.to_path_buf(), parent));
         }
@@ -1507,12 +1572,18 @@ impl InputDirectories {
             .expect("input parent directory was opened");
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
-        let file = parent.open_with(name, &options).map_err(|error| {
-            LpmError::Task(format!(
-                "failed to open task cache input {} without following links: {error}",
-                relative.display()
-            ))
-        })?;
+        let file = match parent.open_with(name, &options) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(OpenInputOutcome::Vanished);
+            }
+            Err(error) => {
+                return Err(LpmError::Task(format!(
+                    "failed to open task cache input {} without following links: {error}",
+                    relative.display()
+                )));
+            }
+        };
         let file = file.into_std();
         let metadata = file.metadata()?;
         if !metadata.is_file() {
@@ -1521,7 +1592,7 @@ impl InputDirectories {
                 relative.display()
             )));
         }
-        Ok((file, metadata))
+        Ok(OpenInputOutcome::Opened(file, metadata))
     }
 }
 
@@ -3036,18 +3107,14 @@ mod tests {
         std::os::unix::fs::symlink(src.join("a.ts"), src.join("alias.ts")).unwrap();
 
         let globs = vec!["src/**".to_string()];
-        let direct = super::collect_input_files(project.path(), &globs).unwrap();
-        let (validation, captured) =
-            super::capture_cache_input_validation_with_entries(project.path(), &globs).unwrap();
         let mut buf = Vec::new();
-        let from_captured =
-            super::collect_input_files_from_captured(&validation.root, &captured, &mut buf)
-                .unwrap();
+        let direct = super::collect_input_files_with_buf(project.path(), &globs, &mut buf).unwrap();
+        let from_captured = super::collect_input_files(project.path(), &globs).unwrap();
         assert_eq!(from_captured, direct);
     }
 
     #[test]
-    fn persistent_hash_cache_hits_match_cold_key_on_settled_files() {
+    fn unsettled_input_is_not_persisted_until_outside_racily_clean_window() {
         let root_dir = tempfile::tempdir().unwrap();
         let root = lpm_common::LpmRoot::from_dir(root_dir.path());
         let project = tempfile::tempdir().unwrap();
@@ -3068,13 +3135,9 @@ mod tests {
         )
         .unwrap();
 
-        // Wait until the file is outside the 2-second racily-clean guard so it
-        // qualifies for persistent caching, then verify hit matches cold key.
-        std::thread::sleep(std::time::Duration::from_millis(2200));
-
         crate::hash_cache::with_test_hash_cache_root(&root, || {
             let _ = crate::hash_cache::take_hash_cache_hits();
-            let first = super::compute_cache_key(
+            let r1 = super::compute_cache_key(
                 project.path(),
                 "build",
                 &[],
@@ -3084,10 +3147,40 @@ mod tests {
                 r#"{"name":"pkg"}"#,
             )
             .unwrap();
-            assert_eq!(first, cold_disabled);
+            let r2 = super::compute_cache_key(
+                project.path(),
+                "build",
+                &[],
+                &[],
+                &globs,
+                &HashMap::new(),
+                r#"{"name":"pkg"}"#,
+            )
+            .unwrap();
+            assert_eq!(r1, cold_disabled);
+            assert_eq!(r2, cold_disabled);
+            assert_eq!(
+                crate::hash_cache::take_hash_cache_hits(),
+                0,
+                "unsettled file must not be persisted or hit"
+            );
+
+            std::thread::sleep(std::time::Duration::from_millis(2200));
+
+            let settled_write = super::compute_cache_key(
+                project.path(),
+                "build",
+                &[],
+                &[],
+                &globs,
+                &HashMap::new(),
+                r#"{"name":"pkg"}"#,
+            )
+            .unwrap();
+            assert_eq!(settled_write, cold_disabled);
             assert_eq!(crate::hash_cache::take_hash_cache_hits(), 0);
 
-            let second = super::compute_cache_key(
+            let settled_hit = super::compute_cache_key(
                 project.path(),
                 "build",
                 &[],
@@ -3097,9 +3190,14 @@ mod tests {
                 r#"{"name":"pkg"}"#,
             )
             .unwrap();
-            assert_eq!(second, cold_disabled);
+            assert_eq!(settled_hit, cold_disabled);
             #[cfg(unix)]
             assert_eq!(crate::hash_cache::take_hash_cache_hits(), 1);
+            #[cfg(windows)]
+            {
+                let expected_hits = usize::from(super::windows_path_has_active_usn(&file));
+                assert_eq!(crate::hash_cache::take_hash_cache_hits(), expected_hits);
+            }
         });
     }
 }
