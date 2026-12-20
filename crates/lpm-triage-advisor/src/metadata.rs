@@ -42,9 +42,10 @@ const PROMPT_HASH_CANARY: AmberScript<'static> = AmberScript {
 };
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const VERSION_CACHE_SCHEMA: u32 = 1;
+const VERSION_CACHE_SCHEMA: u32 = 2;
 const VERSION_CACHE_MAX_BYTES: u64 = 128 * 1024;
 const VERSION_CACHE_MAX_ENTRIES: usize = 64;
+const VERSION_CACHE_TTL_SECS: i64 = 3600;
 const RACILY_CLEAN_WINDOW_NANOS: i128 = 2_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +77,17 @@ impl BinaryStamp {
                 meta.ino(),
             )
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let (ctime_secs, ctime_nanos, dev, ino) = {
+            use std::os::windows::fs::MetadataExt;
+            (
+                i64::try_from(meta.creation_time()).unwrap_or(0),
+                0,
+                u64::from(meta.file_attributes()),
+                0,
+            )
+        };
+        #[cfg(not(any(unix, windows)))]
         let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0);
         Some(Self {
             size: meta.len(),
@@ -106,6 +117,8 @@ impl BinaryStamp {
 struct CachedProviderVersion {
     stamp: BinaryStamp,
     version: String,
+    #[serde(default)]
+    cached_at_secs: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,19 +239,37 @@ pub fn binary_path(provider: Provider) -> Option<PathBuf> {
 pub async fn provider_version(provider: Provider) -> Option<String> {
     let binary = binary_path(provider)?;
     let cache_path = default_version_cache_path();
-    provider_version_for_binary(&binary, cache_path.as_deref(), now_unix_nanos()).await
+    provider_version_for_binary(provider, &binary, cache_path.as_deref(), now_unix_nanos()).await
+}
+
+fn is_cacheable_version_output(provider: Provider, version: &str) -> bool {
+    if provider == Provider::Ollama
+        && (version.contains("could not connect") || version.contains("Warning:"))
+    {
+        return false;
+    }
+    true
 }
 
 async fn provider_version_for_binary(
+    provider: Provider,
     binary: &Path,
     cache_path: Option<&Path>,
     now_nanos: i128,
 ) -> Option<String> {
     let canonical = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
-    let key = canonical.to_string_lossy().into_owned();
+    // Key by provider + original binary path + canonical target so multicall
+    // shims dispatching on argv[0] (e.g. volta-shim) never cross-contaminate.
+    let key = format!(
+        "{}\0{}\0{}",
+        provider.slug(),
+        binary.to_string_lossy(),
+        canonical.to_string_lossy()
+    );
     let stamp = std::fs::metadata(&canonical)
         .ok()
         .and_then(|meta| BinaryStamp::from_metadata(&meta));
+    let now_secs = i64::try_from(now_nanos / 1_000_000_000).unwrap_or(0);
 
     if let (Some(cache_path), Some(stamp)) = (cache_path, stamp.as_ref())
         && stamp.is_racily_clean_safe(now_nanos)
@@ -246,6 +277,9 @@ async fn provider_version_for_binary(
         let cache = load_version_cache(cache_path);
         if let Some(entry) = cache.entries.get(&key)
             && entry.stamp == *stamp
+            && now_secs >= entry.cached_at_secs
+            && now_secs.saturating_sub(entry.cached_at_secs) < VERSION_CACHE_TTL_SECS
+            && is_cacheable_version_output(provider, &entry.version)
         {
             return Some(entry.version.clone());
         }
@@ -255,6 +289,7 @@ async fn provider_version_for_binary(
 
     if let (Some(cache_path), Some(stamp)) = (cache_path, stamp)
         && stamp.is_racily_clean_safe(now_nanos)
+        && is_cacheable_version_output(provider, &version)
     {
         let mut cache = load_version_cache(cache_path);
         if cache.entries.len() >= VERSION_CACHE_MAX_ENTRIES && !cache.entries.contains_key(&key) {
@@ -265,6 +300,7 @@ async fn provider_version_for_binary(
             CachedProviderVersion {
                 stamp,
                 version: version.clone(),
+                cached_at_secs: now_secs,
             },
         );
         save_version_cache(cache_path, &cache);
@@ -352,10 +388,22 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let future_now = now_unix_nanos() + 10_000_000_000;
-        let first = provider_version_for_binary(&script, Some(&cache_path), future_now).await;
+        let first = provider_version_for_binary(
+            Provider::ClaudeCli,
+            &script,
+            Some(&cache_path),
+            future_now,
+        )
+        .await;
         assert_eq!(first.as_deref(), Some("fake 1.0.0"));
 
-        let second = provider_version_for_binary(&script, Some(&cache_path), future_now).await;
+        let second = provider_version_for_binary(
+            Provider::ClaudeCli,
+            &script,
+            Some(&cache_path),
+            future_now,
+        )
+        .await;
         assert_eq!(second.as_deref(), Some("fake 1.0.0"));
 
         let hits = std::fs::read_to_string(&counter).unwrap();
@@ -365,21 +413,100 @@ mod tests {
             "second probe should hit disk cache"
         );
 
-        // Replacing the binary must invalidate the cached version.
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho hit >> '{}'\necho 'fake 2.0.0'\n",
+                "#!/bin/sh\necho hit >> '{}'\necho 'fake 2.0.0-upgraded'\n",
                 counter.display()
             ),
         )
         .unwrap();
-        let third =
-            provider_version_for_binary(&script, Some(&cache_path), future_now + 10_000_000_000)
-                .await;
-        assert_eq!(third.as_deref(), Some("fake 2.0.0"));
+        let third = provider_version_for_binary(
+            Provider::ClaudeCli,
+            &script,
+            Some(&cache_path),
+            future_now + 10_000_000_000,
+        )
+        .await;
+        assert_eq!(third.as_deref(), Some("fake 2.0.0-upgraded"));
         let hits = std::fs::read_to_string(&counter).unwrap();
         assert_eq!(hits.lines().count(), 2, "modified binary must miss cache");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_version_cache_isolates_multicall_shims_and_expires_after_ttl() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("volta-shim");
+        let claude_link = dir.path().join("claude");
+        let codex_link = dir.path().join("codex");
+        let counter = dir.path().join("shim.log");
+        let cache_path = dir.path().join("advisor-versions.json");
+
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho \"$(basename \"$0\")\" >> '{}'\necho \"$(basename \"$0\") 1.0\"\n",
+                counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&shim, &claude_link).unwrap();
+        symlink(&shim, &codex_link).unwrap();
+
+        let t0 = now_unix_nanos() + 10_000_000_000;
+        let v_claude =
+            provider_version_for_binary(Provider::ClaudeCli, &claude_link, Some(&cache_path), t0)
+                .await;
+        let v_codex =
+            provider_version_for_binary(Provider::Codex, &codex_link, Some(&cache_path), t0).await;
+        assert_eq!(v_claude.as_deref(), Some("claude 1.0"));
+        assert_eq!(v_codex.as_deref(), Some("codex 1.0"));
+
+        let t_expired = t0 + i128::from(VERSION_CACHE_TTL_SECS + 1) * 1_000_000_000;
+        let v_claude_reprobed = provider_version_for_binary(
+            Provider::ClaudeCli,
+            &claude_link,
+            Some(&cache_path),
+            t_expired,
+        )
+        .await;
+        assert_eq!(v_claude_reprobed.as_deref(), Some("claude 1.0"));
+        let log = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            3,
+            "expired TTL must reprobe unchanged shim binary"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_version_cache_does_not_persist_ollama_daemon_down_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ollama");
+        let cache_path = dir.path().join("advisor-versions.json");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'Warning: could not connect to a running Ollama instance'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let future_now = now_unix_nanos() + 10_000_000_000;
+        let out =
+            provider_version_for_binary(Provider::Ollama, &script, Some(&cache_path), future_now)
+                .await;
+        assert!(out.is_some());
+        assert!(
+            !cache_path.exists(),
+            "ollama daemon-down warning must not be cached on disk"
+        );
     }
 
     #[cfg(unix)]
@@ -403,7 +530,8 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let now = now_unix_nanos();
-        let first = provider_version_for_binary(&script, Some(&cache_path), now).await;
+        let first =
+            provider_version_for_binary(Provider::ClaudeCli, &script, Some(&cache_path), now).await;
         assert_eq!(first.as_deref(), Some("recent 1.0.0"));
         assert!(
             !cache_path.exists(),

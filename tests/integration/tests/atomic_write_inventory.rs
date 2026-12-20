@@ -303,11 +303,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "moves an existing unverified state file to a fresh quarantine name without writing a temporary leaf",
     ),
     (
-        "crates/lpm-cli/src/triage_advisor_session.rs::classify_amber",
-        "the persist method belongs to L4Cache and delegates to the shared secure writer",
-    ),
-    (
-        "crates/lpm-cli/src/triage_advisor_session.rs::classify_lazy_with_parts",
+        "crates/lpm-cli/src/triage_advisor_session.rs::classify_candidates_inner",
         "the persist method belongs to L4Cache and delegates to the shared secure writer",
     ),
     (

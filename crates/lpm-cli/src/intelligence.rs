@@ -73,6 +73,22 @@ pub fn scan_source_imports(project_dir: &Path) -> Vec<SourceImport> {
     scan_source_imports_checked(project_dir).unwrap_or_default()
 }
 
+pub(crate) fn scan_source_imports_cancellable(
+    project_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<SourceImport> {
+    scan_source_imports_with_options(
+        project_dir,
+        SourceScanLimits::default(),
+        SourceScanOptions {
+            cancel: Some(cancel),
+            ..SourceScanOptions::default()
+        },
+    )
+    .map(|(imports, _)| imports)
+    .unwrap_or_default()
+}
+
 const SOURCE_SCAN_MAX_FILES: usize = 10_000;
 const SOURCE_SCAN_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SOURCE_SCAN_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -86,7 +102,8 @@ const SOURCE_SCAN_BATCH_MAX_DIRS: usize = 32;
 const SOURCE_SCAN_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SOURCE_SCAN_MAX_WORKERS: usize = 8;
 const INSTALL_QUALITY_CONCURRENCY: usize = 8;
-const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC01";
+const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC02";
+const SOURCE_IMPORT_SCANNER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SOURCE_IMPORT_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const SOURCE_IMPORT_CACHE_MAX_ENTRIES: usize = 20_000;
 const SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE: usize = 10_000;
@@ -117,7 +134,17 @@ impl SourceFileStamp {
                 meta.ino(),
             )
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let (ctime_secs, ctime_nanos, dev, ino) = {
+            use cap_std::fs::MetadataExt as _;
+            let (c_secs, c_nanos) = meta
+                .created()
+                .ok()
+                .and_then(|t| system_time_parts(t.into_std()))
+                .unwrap_or((0, 0));
+            (c_secs, c_nanos, u64::from(meta.file_attributes()), 0)
+        };
+        #[cfg(not(any(unix, windows)))]
         let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0);
         Some(Self {
             size: meta.len(),
@@ -257,14 +284,55 @@ fn now_unix_nanos() -> i128 {
 }
 
 fn encode_source_import_cache(entries: &HashMap<String, CachedFileEntry>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(entries.len().saturating_mul(96).saturating_add(16));
+    encode_source_import_cache_with_limit(entries, SOURCE_IMPORT_CACHE_MAX_BYTES as usize)
+}
+
+fn encode_source_import_cache_with_limit(
+    entries: &HashMap<String, CachedFileEntry>,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let ver_bytes = SOURCE_IMPORT_SCANNER_VERSION.as_bytes();
+    let ver_len = u16::try_from(ver_bytes.len()).unwrap_or(0);
+    let header_len = SOURCE_IMPORT_CACHE_MAGIC.len() + 2 + usize::from(ver_len) + 4;
+    let mut out = Vec::with_capacity(
+        entries
+            .len()
+            .saturating_mul(96)
+            .saturating_add(header_len)
+            .min(max_bytes),
+    );
     out.extend_from_slice(SOURCE_IMPORT_CACHE_MAGIC);
-    let count = u32::try_from(entries.len().min(SOURCE_IMPORT_CACHE_MAX_ENTRIES)).unwrap_or(0);
-    out.extend_from_slice(&count.to_le_bytes());
-    for (rel_path, entry) in entries.iter().take(count as usize) {
+    out.extend_from_slice(&ver_len.to_le_bytes());
+    out.extend_from_slice(&ver_bytes[..usize::from(ver_len)]);
+    let count_offset = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut written_count = 0u32;
+    for (rel_path, entry) in entries.iter().take(SOURCE_IMPORT_CACHE_MAX_ENTRIES) {
         let Ok(path_len) = u32::try_from(rel_path.len()) else {
             continue;
         };
+        let imp_count = entry
+            .imports
+            .len()
+            .min(SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE);
+        let Ok(imp_count_u32) = u32::try_from(imp_count) else {
+            continue;
+        };
+        // Exact serialized size for this entry so the writer never produces
+        // a file exceeding `max_bytes` (which `load_at` would reject).
+        let mut entry_bytes = 4usize
+            .saturating_add(rel_path.len())
+            .saturating_add(8 + 8 + 4 + 8 + 4 + 8 + 8 + 8 + 8 + 1 + 4);
+        for imp in entry.imports.iter().take(imp_count) {
+            entry_bytes = entry_bytes
+                .saturating_add(4 + 1 + 4)
+                .saturating_add(imp.specifier.len());
+        }
+        if out.len().saturating_add(entry_bytes) > max_bytes {
+            break;
+        }
+
         out.extend_from_slice(&path_len.to_le_bytes());
         out.extend_from_slice(rel_path.as_bytes());
         out.extend_from_slice(&entry.stamp.size.to_le_bytes());
@@ -277,27 +345,22 @@ fn encode_source_import_cache(entries: &HashMap<String, CachedFileEntry>) -> Vec
         out.extend_from_slice(&entry.opened_bytes.to_le_bytes());
         out.extend_from_slice(&entry.content_bytes.to_le_bytes());
         out.push(u8::from(entry.includes_declarations));
-        let imp_count = u32::try_from(
-            entry
-                .imports
-                .len()
-                .min(SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE),
-        )
-        .unwrap_or(0);
-        out.extend_from_slice(&imp_count.to_le_bytes());
-        for imp in entry.imports.iter().take(imp_count as usize) {
+        out.extend_from_slice(&imp_count_u32.to_le_bytes());
+        for imp in entry.imports.iter().take(imp_count) {
             out.extend_from_slice(&imp.line.to_le_bytes());
             out.push(imp.kind as u8);
             let spec_len = u32::try_from(imp.specifier.len()).unwrap_or(0);
             out.extend_from_slice(&spec_len.to_le_bytes());
             out.extend_from_slice(imp.specifier.as_bytes());
         }
+        written_count += 1;
     }
+    out[count_offset..count_offset + 4].copy_from_slice(&written_count.to_le_bytes());
     out
 }
 
 fn decode_source_import_cache(bytes: &[u8]) -> Option<HashMap<String, CachedFileEntry>> {
-    if bytes.len() < 12 || &bytes[..8] != SOURCE_IMPORT_CACHE_MAGIC {
+    if bytes.len() < 14 || &bytes[..8] != SOURCE_IMPORT_CACHE_MAGIC {
         return None;
     }
     let mut pos = 8usize;
@@ -306,6 +369,9 @@ fn decode_source_import_cache(bytes: &[u8]) -> Option<HashMap<String, CachedFile
         let slice = bytes.get(*pos..end)?;
         *pos = end;
         Some(slice)
+    };
+    let read_u16 = |pos: &mut usize| -> Option<u16> {
+        Some(u16::from_le_bytes(take(pos, 2)?.try_into().ok()?))
     };
     let read_u32 = |pos: &mut usize| -> Option<u32> {
         Some(u32::from_le_bytes(take(pos, 4)?.try_into().ok()?))
@@ -316,6 +382,12 @@ fn decode_source_import_cache(bytes: &[u8]) -> Option<HashMap<String, CachedFile
     let read_i64 = |pos: &mut usize| -> Option<i64> {
         Some(i64::from_le_bytes(take(pos, 8)?.try_into().ok()?))
     };
+
+    let ver_len = usize::from(read_u16(&mut pos)?);
+    let ver_bytes = take(&mut pos, ver_len)?;
+    if ver_bytes != SOURCE_IMPORT_SCANNER_VERSION.as_bytes() {
+        return None;
+    }
 
     let count = usize::try_from(read_u32(&mut pos)?).ok()?;
     if count > SOURCE_IMPORT_CACHE_MAX_ENTRIES {
@@ -338,6 +410,9 @@ fn decode_source_import_cache(bytes: &[u8]) -> Option<HashMap<String, CachedFile
         };
         let opened_bytes = read_u64(&mut pos)?;
         let content_bytes = read_u64(&mut pos)?;
+        if opened_bytes != stamp.size || content_bytes != stamp.size {
+            return None;
+        }
         let includes_declarations = *take(&mut pos, 1)?.first()? != 0;
         let imp_count = usize::try_from(read_u32(&mut pos)?).ok()?;
         if imp_count > SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE {
@@ -437,6 +512,7 @@ pub(crate) fn scan_dependency_imports_checked(
             skip_path,
             entrypoints,
             allow_parallel: true,
+            cancel: None,
         },
     )
 }
@@ -449,6 +525,7 @@ struct SourceScanOptions<'a> {
     skip_path: Option<SourcePathFilter<'a>>,
     entrypoints: &'a [String],
     allow_parallel: bool,
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl Default for SourceScanOptions<'_> {
@@ -459,6 +536,7 @@ impl Default for SourceScanOptions<'_> {
             skip_path: None,
             entrypoints: &[],
             allow_parallel: true,
+            cancel: None,
         }
     }
 }
@@ -515,6 +593,7 @@ fn scan_source_imports_with_cache(
     } else {
         (ProjectAliases::load_in_dir(&project, project_dir), None)
     };
+    let track_visited = cache.is_some() && options.skip_path.is_none();
     let mut state = SourceScanState {
         project_dir,
         aliases: &aliases,
@@ -524,64 +603,110 @@ fn scan_source_imports_with_cache(
         entries: 0,
         imports: Vec::with_capacity(128),
         pending: Vec::with_capacity(64),
+        pending_cold: 0,
         pending_dirs: 0,
         pending_bytes: 0,
         batch_generation: 1,
         parser_allocator: Allocator::default(),
         options,
         cache: cache.as_mut(),
+        visited_keys: track_visited.then(HashSet::new),
         now_nanos,
         parsed_files: 0,
     };
-    if state.options.all_sources {
-        scan_dir(Arc::clone(&project), Path::new(""), true, 0, &mut state)?;
-        flush_pending_files(&mut state)?;
-        let parsed_files = state.parsed_files;
-        let imports = state.imports;
-        if let Some(cache) = cache {
-            cache.save_if_dirty();
-        }
-        return Ok((imports, tsconfig_text, parsed_files));
-    }
-    let mut found_source_root = false;
 
-    for candidate in ["src", "app", "pages", "components", "lib"] {
-        let metadata = match project.symlink_metadata(candidate) {
-            Ok(metadata) => metadata,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(scan_io_error(
-                    "inspect source directory",
-                    &project_dir.join(candidate),
-                    source,
+    let mut scanned_full_tree = false;
+    let mut scanned_roots: Vec<&'static str> = Vec::new();
+    let scan_result: io::Result<()> = (|| {
+        if state.options.all_sources {
+            scanned_full_tree = true;
+            scan_dir(Arc::clone(&project), Path::new(""), true, 0, &mut state)?;
+            flush_pending_files(&mut state)?;
+            return Ok(());
+        }
+        let mut found_source_root = false;
+
+        for candidate in ["src", "app", "pages", "components", "lib"] {
+            if state.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "source scan cancelled",
                 ));
             }
-        };
-        if metadata.is_symlink() || !metadata.is_dir() {
-            continue;
+            let metadata = match project.symlink_metadata(candidate) {
+                Ok(metadata) => metadata,
+                Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(scan_io_error(
+                        "inspect source directory",
+                        &project_dir.join(candidate),
+                        source,
+                    ));
+                }
+            };
+            if metadata.is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            let directory = Arc::new(project.open_dir_nofollow(candidate).map_err(|source| {
+                scan_io_error(
+                    "open source directory without following links",
+                    &project_dir.join(candidate),
+                    source,
+                )
+            })?);
+            found_source_root = true;
+            scanned_roots.push(candidate);
+            scan_dir(directory, Path::new(candidate), false, 0, &mut state)?;
         }
-        let directory = Arc::new(project.open_dir_nofollow(candidate).map_err(|source| {
-            scan_io_error(
-                "open source directory without following links",
-                &project_dir.join(candidate),
-                source,
-            )
-        })?);
-        found_source_root = true;
-        scan_dir(directory, Path::new(candidate), false, 0, &mut state)?;
-    }
 
-    if !found_source_root {
-        scan_dir(project, Path::new(""), true, 0, &mut state)?;
-    }
+        if !found_source_root {
+            scanned_full_tree = true;
+            scan_dir(project, Path::new(""), true, 0, &mut state)?;
+        }
 
-    flush_pending_files(&mut state)?;
+        flush_pending_files(&mut state)?;
+        Ok(())
+    })();
+
+    let cancelled = state.is_cancelled();
     let parsed_files = state.parsed_files;
-    let imports = state.imports;
-    if let Some(cache) = cache {
-        cache.save_if_dirty();
+    let imports = std::mem::take(&mut state.imports);
+    let visited_keys = state.visited_keys.take();
+    drop(state);
+
+    match scan_result {
+        Ok(()) => {
+            if let (Some(cache), Some(visited)) = (cache.as_mut(), visited_keys.as_ref()) {
+                let before = cache.entries.len();
+                if scanned_full_tree {
+                    cache.entries.retain(|k, _| visited.contains(k));
+                } else {
+                    cache.entries.retain(|k, _| {
+                        let under_scanned_root = scanned_roots.iter().any(|root| {
+                            k.strip_prefix(root)
+                                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+                        });
+                        !under_scanned_root || visited.contains(k)
+                    });
+                }
+                if cache.entries.len() != before {
+                    cache.dirty = true;
+                }
+            }
+            if let Some(cache) = cache {
+                cache.save_if_dirty();
+            }
+            Ok((imports, tsconfig_text, parsed_files))
+        }
+        Err(err) => {
+            if let Some(cache) = cache
+                && !cancelled
+            {
+                cache.save_if_dirty();
+            }
+            Err(err)
+        }
     }
-    Ok((imports, tsconfig_text, parsed_files))
 }
 
 struct PendingSourceFile {
@@ -589,6 +714,11 @@ struct PendingSourceFile {
     file_name: OsString,
     relative_path: PathBuf,
     display_path: PathBuf,
+}
+
+enum PendingBatchItem {
+    Cold(PendingSourceFile),
+    Cached(io::Result<ParsedSourceFile>),
 }
 
 struct ParsedSourceFile {
@@ -599,6 +729,7 @@ struct ParsedSourceFile {
     content_bytes: u64,
     imports: Vec<SourceImport>,
     raw_imports: Vec<CachedRawImport>,
+    raw_imports_overflowed: bool,
 }
 
 struct SourceScanState<'a> {
@@ -609,15 +740,26 @@ struct SourceScanState<'a> {
     total_bytes: u64,
     entries: usize,
     imports: Vec<SourceImport>,
-    pending: Vec<PendingSourceFile>,
+    pending: Vec<PendingBatchItem>,
+    pending_cold: usize,
     pending_dirs: usize,
     pending_bytes: u64,
     batch_generation: u64,
     parser_allocator: Allocator,
     options: SourceScanOptions<'a>,
     cache: Option<&'a mut SourceImportCache>,
+    visited_keys: Option<HashSet<String>>,
     now_nanos: i128,
     parsed_files: usize,
+}
+
+impl SourceScanState<'_> {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.options
+            .cancel
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 /// Recursively scan a directory for source files.
@@ -646,6 +788,12 @@ fn scan_dir(
         ".svn",
     ];
 
+    if state.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "source scan cancelled",
+        ));
+    }
     let display_dir = state.project_dir.join(relative_dir);
     let contains_entrypoint = state
         .options
@@ -653,6 +801,16 @@ fn scan_dir(
         .iter()
         .any(|entry| Path::new(entry).starts_with(relative_dir));
     let check_nested_package = !is_project_root && !contains_entrypoint;
+    if depth > state.limits.max_depth {
+        if check_nested_package && directory.symlink_metadata("package.json").is_ok() {
+            return Ok(());
+        }
+        return Err(scan_limit_error(
+            "directory depth",
+            state.limits.max_depth,
+            &display_dir,
+        ));
+    }
     let entries = directory
         .entries()
         .map_err(|source| scan_io_error("read source directory", &display_dir, source))?;
@@ -661,8 +819,20 @@ fn scan_dir(
         let entry = entry
             .map_err(|source| scan_io_error("read source directory entry", &display_dir, source))?;
         let file_name = entry.file_name();
-        if check_nested_package && file_name == "package.json" {
-            return Ok(());
+        if check_nested_package {
+            if file_name == "package.json" {
+                return Ok(());
+            }
+            // On case-insensitive volumes (default macOS/Windows), `Package.json`
+            // is also a nested package boundary; verify via `symlink_metadata`
+            // only when a case-variant name actually appears.
+            if file_name
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("package.json"))
+                && directory.symlink_metadata("package.json").is_ok()
+            {
+                return Ok(());
+            }
         }
         if state
             .entries
@@ -680,13 +850,6 @@ fn scan_dir(
         }
         dir_entries.push((file_name, entry.file_type().ok()));
     }
-    if depth > state.limits.max_depth {
-        return Err(scan_limit_error(
-            "directory depth",
-            state.limits.max_depth,
-            &display_dir,
-        ));
-    }
     state.entries = state
         .entries
         .checked_add(dir_entries.len())
@@ -701,19 +864,45 @@ fn scan_dir(
 
     let mut dir_batch_gen: Option<u64> = None;
     for (name, known_type) in dir_entries {
+        if state.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "source scan cancelled",
+            ));
+        }
         let path = relative_dir.join(&name);
         if state.options.skip_path.is_none()
             && let Some(ft) = known_type
-            && ft.is_file()
-            && !ft.is_symlink()
-            && !is_source_file(&path, state.options.include_declarations)
         {
-            continue;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() && !is_source_file(&path, state.options.include_declarations) {
+                continue;
+            }
+            if ft.is_dir() {
+                let name_str = name.to_string_lossy();
+                let published_output = matches!(name_str.as_ref(), "dist" | "build")
+                    && state
+                        .options
+                        .entrypoints
+                        .iter()
+                        .any(|entry| Path::new(entry).starts_with(&path));
+                if (SKIP_DIRS.contains(&name_str.as_ref()) && !published_output)
+                    || name_str.starts_with('.')
+                {
+                    continue;
+                }
+            }
         }
         let display_path = state.project_dir.join(&path);
-        let metadata = directory
-            .symlink_metadata(&name)
-            .map_err(|source| scan_io_error("inspect source entry", &display_path, source))?;
+        let metadata = match directory.symlink_metadata(&name) {
+            Ok(meta) => meta,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(scan_io_error("inspect source entry", &display_path, source));
+            }
+        };
 
         if state
             .options
@@ -809,6 +998,12 @@ fn queue_source_file(
         ));
     }
 
+    if let Some(visited) = state.visited_keys.as_mut()
+        && let Some(rel_key) = relative_path.to_str()
+    {
+        visited.insert(rel_key.to_owned());
+    }
+
     if let Some(cache) = state.cache.as_deref()
         && let Some(stamp) = SourceFileStamp::from_cap_metadata(metadata)
         && stamp.is_racily_clean_safe(state.now_nanos)
@@ -819,31 +1014,30 @@ fn queue_source_file(
     {
         let opened_bytes = entry.opened_bytes;
         let content_bytes = entry.content_bytes;
-        let cached_imports = materialize_cached_imports(
+        let materialized = materialize_cached_imports(
             &entry.imports,
             &display_path,
             state.aliases,
             state.options.include_declarations,
             state.limits.max_imports,
-        )?;
-        // Flush any queued cold files before absorbing a hit so output order
-        // stays deterministic with directory traversal order.
-        if !state.pending.is_empty() {
-            flush_pending_files(state)?;
+        )
+        .map(|imports| ParsedSourceFile {
+            relative_path,
+            display_path,
+            stamp: None,
+            opened_bytes,
+            content_bytes,
+            imports,
+            raw_imports: Vec::new(),
+            raw_imports_overflowed: false,
+        });
+        // Buffer hits alongside pending cold files so interleaved warm/cold
+        // scans preserve parallel Rayon batches without breaking traversal order.
+        if state.pending.is_empty() {
+            absorb_parsed_file(materialized?, state, false)?;
+        } else {
+            state.pending.push(PendingBatchItem::Cached(materialized));
         }
-        absorb_parsed_file(
-            ParsedSourceFile {
-                relative_path,
-                display_path,
-                stamp: None,
-                opened_bytes,
-                content_bytes,
-                imports: cached_imports,
-                raw_imports: Vec::new(),
-            },
-            state,
-            false,
-        )?;
         return Ok(());
     }
 
@@ -853,7 +1047,7 @@ fn queue_source_file(
         .saturating_add(state.pending_bytes)
         .saturating_add(expected_bytes)
         > state.limits.max_total_bytes;
-    let batch_full = state.pending.len() >= SOURCE_SCAN_BATCH_MAX_FILES
+    let batch_full = state.pending_cold >= SOURCE_SCAN_BATCH_MAX_FILES
         || state.pending_bytes.saturating_add(expected_bytes) > SOURCE_SCAN_BATCH_MAX_BYTES
         || (!dir_in_current_batch && state.pending_dirs >= SOURCE_SCAN_BATCH_MAX_DIRS);
 
@@ -873,11 +1067,13 @@ fn queue_source_file(
         .checked_add(expected_bytes)
         .is_none_or(|bytes| bytes > state.limits.max_total_bytes)
     {
+        let collect_raw = state.cache.is_some();
         let parsed = parse_pending_file(
             pending_file,
             state.aliases,
             state.limits,
             state.options.include_declarations,
+            collect_raw,
             &mut state.parser_allocator,
         )?;
         absorb_parsed_file(parsed, state, true)?;
@@ -889,7 +1085,8 @@ fn queue_source_file(
         *dir_batch_gen = Some(state.batch_generation);
     }
     state.pending_bytes = state.pending_bytes.saturating_add(expected_bytes);
-    state.pending.push(pending_file);
+    state.pending_cold += 1;
+    state.pending.push(PendingBatchItem::Cold(pending_file));
     Ok(())
 }
 
@@ -958,37 +1155,58 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
         return Ok(());
     }
     let batch = std::mem::take(&mut state.pending);
+    let cold_count = state.pending_cold;
+    state.pending_cold = 0;
     state.pending_dirs = 0;
     state.pending_bytes = 0;
     state.batch_generation = state.batch_generation.wrapping_add(1);
 
+    if state.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "source scan cancelled",
+        ));
+    }
+
     let include_declarations = state.options.include_declarations;
+    let collect_raw = state.cache.is_some();
     let limits = state.limits;
     let aliases = state.aliases;
 
     if state.options.allow_parallel
-        && batch.len() >= SOURCE_SCAN_PARALLEL_THRESHOLD
+        && cold_count >= SOURCE_SCAN_PARALLEL_THRESHOLD
         && let Some(pool) = source_scan_pool()
     {
+        let mut slots: Vec<Option<(io::Result<ParsedSourceFile>, bool)>> =
+            (0..batch.len()).map(|_| None).collect();
+        let mut cold_jobs: Vec<(usize, PendingSourceFile)> = Vec::with_capacity(cold_count);
+        for (idx, item) in batch.into_iter().enumerate() {
+            match item {
+                PendingBatchItem::Cold(file) => cold_jobs.push((idx, file)),
+                PendingBatchItem::Cached(res) => slots[idx] = Some((res, false)),
+            }
+        }
         let any_oversized = std::sync::atomic::AtomicBool::new(false);
-        let results: Vec<io::Result<ParsedSourceFile>> = pool.install(|| {
-            batch
+        let cold_results: Vec<(usize, io::Result<ParsedSourceFile>)> = pool.install(|| {
+            cold_jobs
                 .into_par_iter()
-                .map(|file| {
-                    WORKER_PARSER_ALLOCATOR.with(|cell| {
+                .map(|(idx, file)| {
+                    let res = WORKER_PARSER_ALLOCATOR.with(|cell| {
                         let mut allocator = cell.borrow_mut();
                         let res = parse_pending_file(
                             file,
                             aliases,
                             limits,
                             include_declarations,
+                            collect_raw,
                             &mut allocator,
                         );
                         if allocator.capacity() > MAX_RETAINED_WORKER_ALLOCATOR_BYTES {
                             any_oversized.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         res
-                    })
+                    });
+                    (idx, res)
                 })
                 .collect()
         });
@@ -1002,21 +1220,32 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
                 });
             });
         }
-        for result in results {
-            absorb_parsed_file(result?, state, true)?;
+        for (idx, res) in cold_results {
+            slots[idx] = Some((res, true));
+        }
+        for (res, was_parsed) in slots.into_iter().flatten() {
+            absorb_parsed_file(res?, state, was_parsed)?;
         }
         return Ok(());
     }
 
-    for file in batch {
-        let parsed = parse_pending_file(
-            file,
-            aliases,
-            limits,
-            include_declarations,
-            &mut state.parser_allocator,
-        )?;
-        absorb_parsed_file(parsed, state, true)?;
+    for item in batch {
+        match item {
+            PendingBatchItem::Cold(file) => {
+                let parsed = parse_pending_file(
+                    file,
+                    aliases,
+                    limits,
+                    include_declarations,
+                    collect_raw,
+                    &mut state.parser_allocator,
+                )?;
+                absorb_parsed_file(parsed, state, true)?;
+            }
+            PendingBatchItem::Cached(res) => {
+                absorb_parsed_file(res?, state, false)?;
+            }
+        }
     }
     Ok(())
 }
@@ -1076,11 +1305,12 @@ fn absorb_parsed_file(
         state.parsed_files = state.parsed_files.saturating_add(1);
         if let Some(cache) = state.cache.as_deref_mut()
             && let Some(stamp) = parsed.stamp
+            && parsed.opened_bytes == parsed.content_bytes
+            && parsed.opened_bytes == stamp.size
+            && !parsed.raw_imports_overflowed
             && stamp.is_racily_clean_safe(state.now_nanos)
             && let Some(rel_key) = parsed.relative_path.to_str()
             && parsed.raw_imports.len() <= SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE
-            && (cache.entries.len() < SOURCE_IMPORT_CACHE_MAX_ENTRIES
-                || cache.entries.contains_key(rel_key))
         {
             cache.entries.insert(
                 rel_key.to_owned(),
@@ -1111,6 +1341,7 @@ fn parse_pending_file(
     aliases: &ProjectAliases,
     limits: SourceScanLimits,
     include_declarations: bool,
+    collect_raw_imports: bool,
     allocator: &mut Allocator,
 ) -> io::Result<ParsedSourceFile> {
     let PendingSourceFile {
@@ -1170,13 +1401,14 @@ fn parse_pending_file(
             ),
         )
     })?;
-    let (imports, raw_imports) = parse_imports_from_source(
+    let (imports, raw_imports, raw_imports_overflowed) = parse_imports_from_source(
         &content,
         source_type,
         &display_path,
         aliases,
         limits.max_imports,
         include_declarations,
+        collect_raw_imports,
         allocator,
     )?;
 
@@ -1188,9 +1420,11 @@ fn parse_pending_file(
         content_bytes,
         imports,
         raw_imports,
+        raw_imports_overflowed,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_imports_from_source(
     content: &str,
     source_type: SourceType,
@@ -1198,8 +1432,9 @@ fn parse_imports_from_source(
     aliases: &ProjectAliases,
     max_imports: usize,
     include_declarations: bool,
+    collect_raw_imports: bool,
     allocator: &mut Allocator,
-) -> io::Result<(Vec<SourceImport>, Vec<CachedRawImport>)> {
+) -> io::Result<(Vec<SourceImport>, Vec<CachedRawImport>, bool)> {
     allocator.reset();
     let parsed = Parser::new(allocator, content, source_type).parse();
     let parse_error = parsed.diagnostics.errors().next().map(|error| {
@@ -1214,14 +1449,15 @@ fn parse_imports_from_source(
         return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
 
-    // Tuple: (byte_offset, specifier, kind). Non-relative specifiers are kept
-    // before alias filtering so cache hits can re-apply alias changes cheaply.
+    // Tuple: (byte_offset, specifier, kind). Non-relative, non-subpath
+    // specifiers are kept before alias filtering so cache hits can re-apply
+    // alias changes without reparsing.
     let mut found: Vec<(u32, Cow<'_, str>, CachedImportKind)> = Vec::with_capacity(
         parsed.module_record.requested_modules.len() + parsed.module_record.dynamic_imports.len(),
     );
     for (specifier, occurrences) in &parsed.module_record.requested_modules {
         let spec = specifier.as_str();
-        if !spec.starts_with('.') && !spec.starts_with('/') {
+        if !spec.starts_with('.') && !spec.starts_with('/') && !spec.starts_with('#') {
             for occurrence in occurrences {
                 found.push((
                     occurrence.statement_span.start,
@@ -1251,6 +1487,7 @@ fn parse_imports_from_source(
                     type_reference_directive(&content[span.start as usize..span.end as usize])
                     && !specifier.starts_with('.')
                     && !specifier.starts_with('/')
+                    && !specifier.starts_with('#')
                 {
                     found.push((
                         span.start,
@@ -1265,7 +1502,7 @@ fn parse_imports_from_source(
     if found.is_empty() {
         drop(parsed);
         allocator.reset();
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), false));
     }
 
     found.sort_unstable_by_key(|(offset, _, _)| *offset);
@@ -1274,7 +1511,12 @@ fn parse_imports_from_source(
     let mut cursor = 0usize;
     let shared_file: Arc<Path> = Arc::from(display_path);
     let mut file_imports = Vec::with_capacity(found.len());
-    let mut raw_imports = Vec::with_capacity(found.len());
+    let mut raw_imports = if collect_raw_imports {
+        Vec::with_capacity(found.len().min(SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE))
+    } else {
+        Vec::new()
+    };
+    let mut raw_imports_overflowed = false;
     for (offset, specifier, kind) in found {
         let end = (offset as usize).min(content_bytes.len());
         if end > cursor {
@@ -1282,12 +1524,17 @@ fn parse_imports_from_source(
             cursor = end;
         }
         let spec_str = specifier.as_ref();
-        if let Ok(line_u32) = u32::try_from(line) {
-            raw_imports.push(CachedRawImport {
-                line: line_u32,
-                specifier: spec_str.to_owned(),
-                kind,
-            });
+        if collect_raw_imports && !raw_imports_overflowed && !spec_str.starts_with('#') {
+            if raw_imports.len() >= SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE {
+                raw_imports_overflowed = true;
+                raw_imports.clear();
+            } else if let Ok(line_u32) = u32::try_from(line) {
+                raw_imports.push(CachedRawImport {
+                    line: line_u32,
+                    specifier: spec_str.to_owned(),
+                    kind,
+                });
+            }
         }
         let type_reference = kind == CachedImportKind::TypeReference;
         if let Some(pkg) =
@@ -1315,7 +1562,7 @@ fn parse_imports_from_source(
 
     drop(parsed);
     allocator.reset();
-    Ok((file_imports, raw_imports))
+    Ok((file_imports, raw_imports, raw_imports_overflowed))
 }
 
 #[inline]
@@ -3180,6 +3427,7 @@ mod tests {
                 skip_path: None,
                 entrypoints: &[],
                 allow_parallel: false,
+                cancel: None,
             },
         )
         .unwrap();
@@ -3192,6 +3440,7 @@ mod tests {
                 skip_path: None,
                 entrypoints: &[],
                 allow_parallel: true,
+                cancel: None,
             },
         )
         .unwrap();
@@ -3388,6 +3637,7 @@ mod tests {
             entries: 0,
             imports: Vec::new(),
             pending: Vec::new(),
+            pending_cold: 0,
             pending_dirs: 0,
             pending_bytes: 0,
             batch_generation: 1,
@@ -3398,8 +3648,10 @@ mod tests {
                 skip_path: None,
                 all_sources: false,
                 allow_parallel: false,
+                cancel: None,
             },
             cache: None,
+            visited_keys: None,
             now_nanos: now_unix_nanos(),
             parsed_files: 0,
         };
@@ -3410,7 +3662,10 @@ mod tests {
         let distinct_dirs: HashSet<usize> = state
             .pending
             .iter()
-            .map(|f| Arc::as_ptr(&f.dir) as usize)
+            .filter_map(|item| match item {
+                PendingBatchItem::Cold(f) => Some(Arc::as_ptr(&f.dir) as usize),
+                PendingBatchItem::Cached(_) => None,
+            })
             .collect();
         assert_eq!(
             state.pending_dirs,
@@ -3712,7 +3967,6 @@ mod tests {
         let first_specs: Vec<&str> = first_imports.iter().map(|i| i.specifier.as_str()).collect();
         assert_eq!(first_specs, vec!["react"]);
 
-        // Second run with identical file stamp must hit cache with 0 OXC parses.
         let (second_imports, _, second_parsed) = scan_source_imports_with_cache(
             &project,
             SourceScanLimits::default(),
@@ -3732,7 +3986,6 @@ mod tests {
             .collect();
         assert_eq!(second_specs, first_specs);
 
-        // Adding a tsconfig path alias for `react` must filter it out on cache hit without reparsing.
         std::fs::write(
             project.join("tsconfig.json"),
             r#"{"compilerOptions":{"paths":{"react":["./src/react-shim.ts"]}}}"#,
@@ -3756,7 +4009,6 @@ mod tests {
             "new tsconfig path alias must filter cached specifier"
         );
 
-        // Modifying the source file must invalidate its cache entry and re-parse it.
         std::fs::write(
             project.join("src").join("index.ts"),
             "import React from 'react';\nimport zod from 'zod';\n",
@@ -3782,14 +4034,105 @@ mod tests {
     #[test]
     fn corrupt_or_truncated_source_import_cache_is_safely_ignored() {
         assert!(decode_source_import_cache(b"").is_none());
-        assert!(decode_source_import_cache(b"BADMAGIC\x01\x00\x00\x00").is_none());
+        assert!(decode_source_import_cache(b"BADMAGIC\x01\x00\x00\x00\x00\x00").is_none());
+        let mut wrong_ver = Vec::from(&SOURCE_IMPORT_CACHE_MAGIC[..]);
+        wrong_ver.extend_from_slice(&5u16.to_le_bytes());
+        wrong_ver.extend_from_slice(b"0.0.0");
+        wrong_ver.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_source_import_cache(&wrong_ver).is_none());
+
+        let ver = SOURCE_IMPORT_SCANNER_VERSION.as_bytes();
         let mut oversized_count = Vec::from(&SOURCE_IMPORT_CACHE_MAGIC[..]);
+        oversized_count.extend_from_slice(&u16::try_from(ver.len()).unwrap().to_le_bytes());
+        oversized_count.extend_from_slice(ver);
         oversized_count.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_source_import_cache(&oversized_count).is_none());
+
         let mut truncated = Vec::from(&SOURCE_IMPORT_CACHE_MAGIC[..]);
+        truncated.extend_from_slice(&u16::try_from(ver.len()).unwrap().to_le_bytes());
+        truncated.extend_from_slice(ver);
         truncated.extend_from_slice(&1u32.to_le_bytes());
         truncated.extend_from_slice(&100u32.to_le_bytes());
         truncated.extend_from_slice(b"short");
         assert!(decode_source_import_cache(&truncated).is_none());
+    }
+
+    #[test]
+    fn source_import_cache_enforces_byte_budget_and_prunes_deleted_files() {
+        let mut entries = HashMap::new();
+        for i in 0..20 {
+            entries.insert(
+                format!("src/file_{i}.ts"),
+                CachedFileEntry {
+                    stamp: SourceFileStamp {
+                        size: 100,
+                        mtime_secs: 1000,
+                        mtime_nanos: 0,
+                        ctime_secs: 1000,
+                        ctime_nanos: 0,
+                        dev: 1,
+                        ino: i as u64,
+                    },
+                    opened_bytes: 100,
+                    content_bytes: 100,
+                    includes_declarations: false,
+                    imports: vec![CachedRawImport {
+                        line: 1,
+                        specifier: "x".repeat(120),
+                        kind: CachedImportKind::Runtime,
+                    }],
+                },
+            );
+        }
+        let encoded = encode_source_import_cache_with_limit(&entries, 1024);
+        assert!(
+            encoded.len() <= 1024,
+            "encoded cache must respect max byte budget"
+        );
+        let decoded =
+            decode_source_import_cache(&encoded).expect("truncated-by-budget cache must decode");
+        assert!(!decoded.is_empty() && decoded.len() < entries.len());
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/a.ts"), "import a from 'pkg-a';\n").unwrap();
+        std::fs::write(project.join("src/b.ts"), "import b from 'pkg-b';\n").unwrap();
+        let cache_path = dir.path().join("cache.bin");
+        let future_now = now_unix_nanos() + 10_000_000_000;
+
+        let (_, _, parsed1) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(parsed1, 2);
+        assert_eq!(
+            SourceImportCache::load_at(cache_path.clone()).entries.len(),
+            2
+        );
+
+        std::fs::remove_file(project.join("src/b.ts")).unwrap();
+        let (_, _, parsed2) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now + 10_000_000_000,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(parsed2, 0);
+        let after = SourceImportCache::load_at(cache_path);
+        assert_eq!(
+            after.entries.len(),
+            1,
+            "deleted file entry must be pruned after successful scan"
+        );
+        assert!(after.entries.contains_key("src/a.ts"));
     }
 }

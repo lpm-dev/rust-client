@@ -128,17 +128,40 @@ pub struct OllamaAdapter {
     pub model: String,
     pub url: String,
     pub timeout: Duration,
+    client: OnceLock<Result<reqwest::Client, String>>,
+}
+
+impl OllamaAdapter {
+    pub fn with_endpoint(
+        model: impl Into<String>,
+        url: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            model: model.into(),
+            url: url.into(),
+            timeout,
+            client: OnceLock::new(),
+        }
+    }
+
+    fn http_client(&self) -> Result<&reqwest::Client, AdvisorFailure> {
+        self.client
+            .get_or_init(|| {
+                lpm_http::client_builder()
+                    .build()
+                    .map_err(|e| format!("ollama client build: {e}"))
+            })
+            .as_ref()
+            .map_err(|e| AdvisorFailure::IntegrationFailure(e.clone()))
+    }
 }
 
 impl Default for OllamaAdapter {
     fn default() -> Self {
         let model = std::env::var("LPM_TRIAGE_OLLAMA_MODEL")
             .unwrap_or_else(|_| OLLAMA_DEFAULT_MODEL.to_string());
-        OllamaAdapter {
-            model,
-            url: OLLAMA_GENERATE_URL.to_string(),
-            timeout: DEFAULT_INVOCATION_TIMEOUT,
-        }
+        Self::with_endpoint(model, OLLAMA_GENERATE_URL, DEFAULT_INVOCATION_TIMEOUT)
     }
 }
 
@@ -155,18 +178,6 @@ struct OllamaGenerateRequest<'a> {
 struct OllamaGenerateResponse {
     #[serde(default)]
     response: String,
-}
-
-fn ollama_http_client() -> Result<&'static reqwest::Client, AdvisorFailure> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            lpm_http::client_builder()
-                .build()
-                .map_err(|e| format!("ollama client build: {e}"))
-        })
-        .as_ref()
-        .map_err(|e| AdvisorFailure::IntegrationFailure(e.clone()))
 }
 
 #[async_trait]
@@ -192,7 +203,7 @@ impl Advisor for OllamaAdapter {
         script: &AmberScript<'_>,
     ) -> Result<AdvisorVerdict, AdvisorFailure> {
         let prompt = build_prompt(script);
-        let client = ollama_http_client()?;
+        let client = self.http_client()?;
         let body = OllamaGenerateRequest {
             model: &self.model,
             prompt: &prompt,

@@ -3587,7 +3587,17 @@ async fn run_with_options_under_store_lock(
         None
     };
 
-    let background_source_scan = {
+    struct BackgroundSourceScanGuard {
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<tokio::task::JoinHandle<Vec<crate::intelligence::SourceImport>>>,
+    }
+    impl Drop for BackgroundSourceScanGuard {
+        fn drop(&mut self) {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let mut background_source_scan = {
         let strict_deps_mode = pkg
             .lpm
             .as_ref()
@@ -3595,9 +3605,15 @@ async fn run_with_options_under_store_lock(
             .unwrap_or("warn");
         if strict_deps_mode != "loose" && !json_output && strict_deps_imports.is_none() {
             let scan_dir = project_dir.to_path_buf();
-            Some(tokio::task::spawn_blocking(move || {
-                crate::intelligence::scan_source_imports(&scan_dir)
-            }))
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_worker = Arc::clone(&cancel);
+            let handle = tokio::task::spawn_blocking(move || {
+                crate::intelligence::scan_source_imports_cancellable(&scan_dir, &cancel_worker)
+            });
+            Some(BackgroundSourceScanGuard {
+                cancel,
+                handle: Some(handle),
+            })
         } else {
             None
         }
@@ -3927,7 +3943,10 @@ async fn run_with_options_under_store_lock(
             .collect();
         let scanned_imports = if let Some(existing) = strict_deps_imports {
             existing
-        } else if let Some(handle) = background_source_scan {
+        } else if let Some(handle) = background_source_scan
+            .as_mut()
+            .and_then(|guard| guard.handle.take())
+        {
             handle
                 .await
                 .unwrap_or_else(|_| crate::intelligence::scan_source_imports(project_dir))
