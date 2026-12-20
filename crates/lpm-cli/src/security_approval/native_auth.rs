@@ -340,12 +340,16 @@ unsafe extern "C" {
 }
 
 /// Anchors a direct Mach-O symbol reference into `LocalAuthentication.framework`
-/// so `-Wl,-dead_strip_dylibs` cannot strip the framework even though
-/// `objc2-local-authentication` resolves `LAContext` via `objc_getClass`.
+/// so `-Wl,-dead_strip_dylibs` keeps it linked, and forces dyld's
+/// `-delay_framework` initializer to run before `objc2-local-authentication`
+/// resolves `LAContext` via `objc_getClass`.
 #[cfg(target_os = "macos")]
 #[inline(never)]
 fn ensure_local_authentication_framework_linked() {
-    let _ = std::hint::black_box(&raw const LAErrorDomain);
+    // SAFETY: `LAErrorDomain` is an immortal framework global; a volatile read
+    // triggers dyld's delay-init helper before `objc_getClass` and prevents
+    // compiler reordering.
+    let _ = unsafe { std::ptr::read_volatile(&raw const LAErrorDomain) };
 }
 
 #[cfg(target_os = "macos")]

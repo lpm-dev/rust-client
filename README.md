@@ -46,7 +46,7 @@ Approval also protects other CLI commands that read the project's secrets. It co
 
 ## Install
 
-LPM supports macOS, Linux glibc 2.28 or newer, Linux x64 musl (including Alpine), and Windows x64 through npm. Homebrew and the standalone installer support macOS and Linux; the standalone installer selects the matching glibc or musl binary automatically on Linux x64.
+LPM supports macOS 15 (Sequoia) or newer, Linux glibc 2.28 or newer, Linux x64 musl (including Alpine), and Windows x64 through npm. Homebrew and the standalone installer support macOS 15+ and Linux; the standalone installer selects the matching glibc or musl binary automatically on Linux x64.
 
 ```bash
 # npm

@@ -18,7 +18,7 @@ fn apple_silicon_binary_links_with_chained_fixups() {
     );
 }
 
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
+#[cfg(all(target_os = "macos", lpm_macos_delay_load))]
 #[test]
 fn macos_release_binary_delay_loads_apple_frameworks() {
     let output = std::process::Command::new("otool")
@@ -27,6 +27,33 @@ fn macos_release_binary_delay_loads_apple_frameworks() {
         .expect("otool runs");
     assert!(output.status.success(), "otool failed: {output:?}");
     let load_commands = String::from_utf8_lossy(&output.stdout);
+
+    // ld still emits `options delay-init` when minos < 15.0, but dyld ignores
+    // it at runtime; require LC_BUILD_VERSION minos >= 15.0 as well.
+    let build_version_blocks: Vec<&str> = load_commands
+        .split("Load command ")
+        .filter(|block| block.contains("cmd LC_BUILD_VERSION"))
+        .collect();
+    assert!(
+        !build_version_blocks.is_empty(),
+        "expected LC_BUILD_VERSION in lpm-rs"
+    );
+    for block in build_version_blocks {
+        let minos = block
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("minos "))
+            .map(str::trim)
+            .expect("LC_BUILD_VERSION must declare minos");
+        let major: u32 = minos
+            .split('.')
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("invalid minos value: {minos}"));
+        assert!(
+            major >= 15,
+            "lpm-rs must declare LC_BUILD_VERSION minos >= 15.0 so dyld honors delay-init, got {minos}"
+        );
+    }
 
     for framework in [
         "CoreFoundation",
@@ -50,4 +77,77 @@ fn macos_release_binary_delay_loads_apple_frameworks() {
             );
         }
     }
+}
+
+#[cfg(all(target_os = "macos", lpm_macos_delay_load))]
+#[test]
+fn macos_release_binary_initializes_delayed_local_authentication_on_keychain_paths() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&project).expect("create project");
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"name":"delay-load-probe","version":"0.1.0"}"#,
+    )
+    .expect("write package.json");
+    std::fs::write(
+        project.join("lpm.json"),
+        r#"{"vault":"delay-load-probe-00000000"}"#,
+    )
+    .expect("write lpm.json");
+
+    // Seed an active shared-keychain authority entry for https://lpm.dev so
+    // `lpm whoami --json` executes a read-only non-interactive Keychain probe
+    // (`lpm-auth/src/macos_keychain.rs` -> `LAContext::new`).
+    // sha256("access\0https://lpm.dev")
+    const DEFAULT_REGISTRY_ACCESS_ID: &str =
+        "41c1b09ae272839b0a1fd749b7a4aa267af0170297f6b5b887c2b1157efb9c93";
+    std::fs::write(
+        home.join(".credential-authority.json"),
+        format!(
+            r#"{{"version":1,"credentials":{{"{DEFAULT_REGISTRY_ACCESS_ID}":{{"state":"active","backend":"shared_keychain","credential_digest":"0000000000000000000000000000000000000000000000000000000000000000","stale_file_cleanup_pending":false,"legacy_keychain_cleanup_pending":false}}}}}}"#
+        ),
+    )
+    .expect("write credential authority");
+
+    let whoami = std::process::Command::new(env!("CARGO_BIN_EXE_lpm-rs"))
+        .args(["whoami", "--json"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LPM_HOME", &home)
+        .env("LPM_NO_UPDATE_CHECK", "1")
+        .env("LPM_DISABLE_TELEMETRY", "1")
+        .output()
+        .expect("run lpm-rs whoami");
+    let whoami_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&whoami.stdout),
+        String::from_utf8_lossy(&whoami.stderr)
+    );
+    assert!(
+        !whoami_out.contains("LAContext") && !whoami_out.contains("keychain access panicked"),
+        "delayed LocalAuthentication crashed lpm-auth Keychain lookup:\n{whoami_out}"
+    );
+
+    // Exercise lpm-vault's read-only Keychain probe (`non_interactive_context` -> `LAContext::new`).
+    let env_list = std::process::Command::new(env!("CARGO_BIN_EXE_lpm-rs"))
+        .args(["env", "list", "--json"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LPM_HOME", &home)
+        .env("LPM_NO_UPDATE_CHECK", "1")
+        .env("LPM_DISABLE_TELEMETRY", "1")
+        .output()
+        .expect("run lpm-rs env list");
+    let env_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&env_list.stdout),
+        String::from_utf8_lossy(&env_list.stderr)
+    );
+    assert!(
+        !env_out.contains("LAContext") && !env_out.contains("panicked"),
+        "delayed LocalAuthentication crashed lpm-vault Keychain lookup:\n{env_out}"
+    );
 }

@@ -646,6 +646,7 @@ jobs:
 
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
+            LPM_DISABLE_MACOS_DELAY_LOAD=1 \
             RUSTFLAGS="$PASS1_RUSTFLAGS" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin
 
@@ -673,6 +674,10 @@ jobs:
           env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} \
             RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
             cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+
+          if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
+            bash scripts/ci/check-macos-ui-frameworks.sh "target/${MATRIX_TARGET}/release/lpm-rs"
+          fi
 
       - name: Preserve app-bundle macOS binary
         id: upload

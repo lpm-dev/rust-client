@@ -13,6 +13,7 @@ import {
   waitThroughConsoleInterrupts,
 } from "../bin/native.js";
 import {
+  UnsupportedMacosError,
   installNativeBinaries,
   isSudoTransition,
 } from "../scripts/install-binary.js";
@@ -643,6 +644,41 @@ function makeRecorderBinary() {
   fs.chmodSync(binaryPath, 0o755);
   return { binaryPath, outputPath };
 }
+
+test("installNativeBinaries refuses macOS older than Sequoia (Darwin 24) before probing the binary", () => {
+  assert.throws(
+    () =>
+      installNativeBinaries({
+        platform: "darwin",
+        arch: "arm64",
+        osRelease: "23.6.0",
+        env: {},
+        geteuid: () => 501,
+        requireFn: createThrowingRequire(),
+      }),
+    (error) =>
+      error instanceof UnsupportedMacosError &&
+      error.message.includes("requires macOS 15 (Sequoia) or newer") &&
+      error.message.includes("Darwin 23.6.0"),
+  );
+});
+
+test("installNativeBinaries allows macOS 15 Sequoia (Darwin 24.0.0) past the OS version check", () => {
+  assert.throws(
+    () =>
+      installNativeBinaries({
+        platform: "darwin",
+        arch: "arm64",
+        osRelease: "24.0.0",
+        env: {},
+        geteuid: () => 501,
+        requireFn: createThrowingRequire(),
+      }),
+    (error) =>
+      !(error instanceof UnsupportedMacosError) &&
+      error instanceof LpmWrapperError,
+  );
+});
 
 test("the wrapper waits through console interrupts on Windows only", () => {
   const before = process.listenerCount("SIGINT");

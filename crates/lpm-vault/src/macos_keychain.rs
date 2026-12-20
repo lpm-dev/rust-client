@@ -269,12 +269,28 @@ thread_local! {
 /// only to "continue with LPM CLI".
 const AUTHENTICATION_REASON: &str = "access LPM env values";
 
+#[link(name = "LocalAuthentication", kind = "framework")]
+unsafe extern "C" {
+    static LAErrorDomain: *const std::ffi::c_void;
+}
+
+/// Forces `LocalAuthentication.framework` to initialize before `objc2` looks up
+/// `LAContext` via `objc_getClass`, which does not trigger `-delay_framework`.
+#[inline(never)]
+fn ensure_local_authentication_loaded() {
+    // SAFETY: `LAErrorDomain` is an immortal framework global; a volatile read
+    // forces dyld's delay-init helper to run before `objc_getClass` and
+    // prevents the optimizer from reordering the lookup ahead of it.
+    let _ = unsafe { std::ptr::read_volatile(&raw const LAErrorDomain) };
+}
+
 /// The invocation's one context. macOS shows its reason only when the
 /// Keychain call gives no prompt of its own.
 fn shared_authentication_context() -> objc2::rc::Retained<objc2_local_authentication::LAContext> {
     AUTHENTICATION_CONTEXT.with_borrow_mut(|stored| {
         stored
             .get_or_insert_with(|| {
+                ensure_local_authentication_loaded();
                 // SAFETY: creating an LAContext has no preconditions.
                 let context = unsafe { objc2_local_authentication::LAContext::new() };
                 let reason = objc2_foundation::NSString::from_str(AUTHENTICATION_REASON);
@@ -515,6 +531,7 @@ fn authentication_error(code: isize) -> KeychainStorageError {
 /// authentication, so a read through it shows whether an item demands user
 /// presence. It's never installed as the thread's context.
 fn non_interactive_context() -> CFType {
+    ensure_local_authentication_loaded();
     // SAFETY: `wrap_under_get_rule` retains the LAContext before its owning reference is released.
     let context = unsafe { objc2_local_authentication::LAContext::new() };
     unsafe {
@@ -2730,6 +2747,7 @@ mod tests {
         }
         let _cleanup = FixtureCleanup(&service);
         let blocked_context = || {
+            ensure_local_authentication_loaded();
             let context = unsafe { objc2_local_authentication::LAContext::new() };
             unsafe { context.setInteractionNotAllowed(true) };
             let pointer = std::ptr::from_ref(&*context).cast::<std::ffi::c_void>();

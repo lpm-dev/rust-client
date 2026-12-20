@@ -17,6 +17,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultWrapperRoot = path.resolve(scriptDir, "..");
 const defaultValidateTimeoutMs = 30_000;
 const commands = ["lpm", "lpx"];
+const minMacosDarwinMajor = 24; // Darwin 24.x == macOS 15 (Sequoia)
 
 export class SudoInstallError extends Error {
   constructor() {
@@ -24,6 +25,15 @@ export class SudoInstallError extends Error {
       "LPM CLI does not support npm installation through sudo. Run the npm install command without sudo.",
     );
     this.name = "SudoInstallError";
+  }
+}
+
+export class UnsupportedMacosError extends Error {
+  constructor(darwinRelease) {
+    super(
+      `LPM CLI requires macOS 15 (Sequoia) or newer (detected Darwin ${darwinRelease}).`,
+    );
+    this.name = "UnsupportedMacosError";
   }
 }
 
@@ -45,6 +55,15 @@ export function installNativeBinaries(options = {}) {
 
   if (isSudoTransition({ geteuid, env })) {
     throw new SudoInstallError();
+  }
+
+  const osRelease =
+    options.osRelease ?? (platform === process.platform ? os.release() : undefined);
+  if (platform === "darwin" && typeof osRelease === "string") {
+    const darwinMajor = Number.parseInt(osRelease.split(".")[0], 10);
+    if (Number.isInteger(darwinMajor) && darwinMajor < minMacosDarwinMajor) {
+      throw new UnsupportedMacosError(osRelease);
+    }
   }
 
   const key = platformKey(platform, arch, libc);
@@ -276,7 +295,7 @@ function unlinkIfExists(filePath, fsModule) {
 }
 
 function printInstallError(error) {
-  if (error instanceof SudoInstallError) {
+  if (error instanceof SudoInstallError || error instanceof UnsupportedMacosError) {
     console.error(`[lpm] ${error.message}`);
     return;
   }
