@@ -12,6 +12,9 @@ name = "lpm-rs"
 path = "src/main.rs"
 
 [dependencies]
+lpm-cli-cache = { workspace = true }
+lpm-cli-mcp = { workspace = true }
+lpm-cli-sessions = { workspace = true }
 lpm-cli-ui = { workspace = true }
 lpm-common = { workspace = true }
 lpm-auth = { workspace = true }
@@ -73,7 +76,6 @@ axum = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 serde_path_to_error = "0.1"
-rmcp = { workspace = true }
 serde_yaml = { workspace = true }
 shlex = { workspace = true }
 miette = { workspace = true }

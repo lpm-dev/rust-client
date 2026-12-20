@@ -3627,6 +3627,9 @@ dependencies = [
  "libc",
  "lpm-auth",
  "lpm-cert",
+ "lpm-cli-cache",
+ "lpm-cli-mcp",
+ "lpm-cli-sessions",
  "lpm-cli-test-support",
  "lpm-cli-ui",
  "lpm-common",
@@ -3681,7 +3684,6 @@ dependencies = [
  "rayon",
  "rcgen",
  "reqwest",
- "rmcp",
  "roxmltree",
  "rusqlite",
  "rustix",
@@ -3722,6 +3724,69 @@ dependencies = [
  "x509-parser",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "lpm-cli-cache"
+version = "0.90.0"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "clap",
+ "console",
+ "flate2",
+ "hex",
+ "lpm-cli-test-support",
+ "lpm-cli-ui",
+ "lpm-common",
+ "lpm-global",
+ "lpm-sandbox",
+ "lpm-sessions",
+ "lpm-store",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "lpm-cli-mcp"
+version = "0.90.0"
+dependencies = [
+ "clap",
+ "dirs",
+ "futures",
+ "libc",
+ "lpm-auth",
+ "lpm-cli-ui",
+ "lpm-common",
+ "lpm-registry",
+ "lpm-runner",
+ "rmcp",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "urlencoding",
+ "wiremock",
+]
+
+[[package]]
+name = "lpm-cli-sessions"
+version = "0.90.0"
+dependencies = [
+ "insta",
+ "lpm-cli-ui",
+ "lpm-common",
+ "lpm-runner",
+ "lpm-sessions",
+ "serde_json",
 ]
 
 [[package]]

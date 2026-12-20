@@ -1,0 +1,35 @@
+[package]
+name = "lpm-cli-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI command implementation for `lpm cache` and `lpm cache prune`"
+
+[dependencies]
+lpm-cli-ui = { workspace = true }
+lpm-common = { workspace = true }
+lpm-global = { workspace = true }
+lpm-sandbox = { workspace = true }
+lpm-sessions = { workspace = true }
+lpm-store = { workspace = true }
+cap-fs-ext = { workspace = true }
+cap-std = "4.0.2"
+clap = { workspace = true }
+console = "0.16"
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+flate2 = { workspace = true }
+lpm-cli-test-support = { workspace = true }
+tar = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

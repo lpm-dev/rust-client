@@ -2534,7 +2534,28 @@ async fn async_main(
         }
         Commands::Cache(args) => {
             let lifecycle_args::CacheArgs { action } = args;
-            commands::cache::run(action, cli.json, client.session().cloned()).await
+            let session = client.session().cloned();
+            let json_output = cli.json;
+            commands::cache::run(action, json_output, || {
+                let cwd = std::env::current_dir()?;
+                let home = dirs::home_dir();
+                let project_dir =
+                    lpm_workspace::find_project_config_root(&cwd, home.as_deref()).unwrap_or(cwd);
+                let status = commands::remote_cache::status_for_project(&project_dir, session)?;
+                if json_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&commands::remote_cache::cache_status_json(
+                            &status
+                        ))
+                        .unwrap()
+                    );
+                } else {
+                    commands::remote_cache::print_cache_status_human(&status);
+                }
+                Ok(())
+            })
+            .await
         }
         Commands::Store(args) => {
             let lifecycle_args::StoreArgs { action } = args;

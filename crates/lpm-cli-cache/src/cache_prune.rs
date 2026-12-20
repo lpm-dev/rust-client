@@ -46,7 +46,7 @@
 //!   would mark every link entry as orphaned and wipe the live store
 //!   on the next apply — the degraded path is the safety contract.
 
-use crate::install_ui;
+use lpm_cli_ui::install_ui;
 use lpm_common::Timestamp;
 use lpm_common::timestamp::Duration as Age;
 use lpm_common::{
@@ -269,7 +269,7 @@ pub async fn run(root: &LpmRoot, json_output: bool, flags: PruneFlags<'_>) -> Re
 
 /// Apply the same locked, safety-checked prune used by
 /// `lpm cache prune --apply` without emitting a nested command response.
-pub(crate) fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError> {
+pub fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError> {
     let flags = PruneFlags {
         apply: true,
         ..PruneFlags::default()
@@ -289,7 +289,7 @@ pub(crate) fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError>
 /// Runs the same recovery preflight as `lpm cache prune`, refuses symlinked
 /// store roots, and returns `Ok(None)` immediately if another process holds the
 /// exclusive store lock.
-pub(crate) fn preview_for_profile(root: &LpmRoot) -> Result<Option<PruneSummary>, LpmError> {
+pub fn preview_for_profile(root: &LpmRoot) -> Result<Option<PruneSummary>, LpmError> {
     if let Ok(meta) = std::fs::symlink_metadata(root.store_root())
         && lpm_common::is_symlink_or_junction(&meta)
     {
@@ -1753,7 +1753,7 @@ fn add_canonical_if_link_descendant(
 
 /// clap `value_parser` for `lpm cache prune --max-age`: a whole number of
 /// days (`7d`) or hours (`24h`).
-pub(crate) fn parse_max_age(s: &str) -> Result<Age, String> {
+pub fn parse_max_age(s: &str) -> Result<Age, String> {
     let (num_str, unit_secs) = if let Some(stripped) = s.strip_suffix('d') {
         (stripped, 86_400)
     } else if let Some(stripped) = s.strip_suffix('h') {

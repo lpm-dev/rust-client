@@ -203,7 +203,7 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "spawn_detached_daemon",
     ),
     // MCP local tool runner `Command::spawn` function pointer (captured & masked via `CaptureSession`).
-    ("crates/lpm-cli/src/commands/mcp/local_tools.rs", "new"),
+    ("crates/lpm-cli-mcp/src/local_tools.rs", "new"),
     // Shared OS service helper (`sudo`/`runas`/`launchctl`/`systemctl`/`schtasks`), no Vault env.
     ("crates/lpm-cli/src/user_service.rs", "run_checked_status"),
     // Privileged `tee` helper writing root config files (`stdout(null)`), no Vault env.
@@ -873,7 +873,10 @@ impl ChildIoAudit {
             in_child_io: relative.starts_with("crates/lpm-runner/src/child_io/"),
             in_sandbox: relative.starts_with("crates/lpm-sandbox/src/"),
             in_runner: relative.starts_with("crates/lpm-runner/src/"),
-            in_cli: relative.starts_with("crates/lpm-cli/src/"),
+            in_cli: relative.starts_with("crates/lpm-cli/src/")
+                || (relative.starts_with("crates/lpm-cli-")
+                    && !relative.starts_with("crates/lpm-cli-test-support/")
+                    && relative.contains("/src/")),
             relative,
             in_stdin_arg_depth: 0,
             current_function: None,

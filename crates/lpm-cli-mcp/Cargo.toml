@@ -1,0 +1,36 @@
+[package]
+name = "lpm-cli-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI command and stdio MCP server implementation for `lpm mcp`"
+
+[dependencies]
+lpm-auth = { workspace = true }
+lpm-cli-ui = { workspace = true }
+lpm-common = { workspace = true }
+lpm-registry = { workspace = true }
+lpm-runner = { workspace = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+futures = { workspace = true }
+rmcp = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+urlencoding = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"
+
+[lints]
+workspace = true

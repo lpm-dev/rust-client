@@ -180,7 +180,7 @@ fn supplemental_references(surface_id: u16) -> &'static [&'static str] {
         10 => &["crates/lpm-cli/src/commands/doctor/mod.rs"],
         17 => &["crates/lpm-cli/src/commands/install/mod.rs"],
         21 => &["crates/lpm-cli/src/commands/uninstall.rs"],
-        48 => &["crates/lpm-cli/src/commands/cache.rs"],
+        48 => &["crates/lpm-cli-cache/src/cache.rs"],
         50 | 52 => &["crates/lpm-cli/src/commands/store.rs"],
         55 | 56 => &["crates/lpm-cli/src/commands/global.rs"],
         60 => &["crates/lpm-cli/src/commands/trust.rs"],

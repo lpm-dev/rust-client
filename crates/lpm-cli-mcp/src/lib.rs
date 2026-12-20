@@ -4,7 +4,7 @@ mod hosted;
 mod local_tools;
 mod serve;
 
-use crate::install_ui;
+use lpm_cli_ui::install_ui;
 use lpm_common::{LpmError, LpmRoot};
 use lpm_registry::RegistryClient;
 use serde_json::{Map, Value};
@@ -12,7 +12,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Subcommand)]
-pub(crate) enum McpAction {
+pub enum McpAction {
     /// Configure the LPM server in existing editor configurations.
     Setup { name: Option<String> },
     /// Run the stdio server for an MCP client.
@@ -538,7 +538,7 @@ async fn status(json_output: bool) -> Result<(), LpmError> {
             };
             println!(
                 "{}",
-                crate::install_ui::terminal_line!(
+                lpm_cli_ui::install_ui::terminal_line!(
                     "  {} {} {}",
                     icon,
                     install_ui::bold(editor),

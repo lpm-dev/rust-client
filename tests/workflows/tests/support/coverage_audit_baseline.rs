@@ -686,7 +686,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/cache.rs",
+            "crates/lpm-cli-cache/src/cache.rs",
             "tests/workflows/tests/cache.rs",
         ],
     },
@@ -732,7 +732,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/cache_prune.rs",
+            "crates/lpm-cli-cache/src/cache_prune.rs",
             "tests/workflows/tests/cache_prune.rs",
         ],
     },
@@ -1633,8 +1633,8 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/mcp/mod.rs",
-            "crates/lpm-cli/src/commands/mcp/serve.rs",
+            "crates/lpm-cli-mcp/src/lib.rs",
+            "crates/lpm-cli-mcp/src/serve.rs",
             "tests/workflows/tests/mcp.rs",
         ],
     },
@@ -2327,7 +2327,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/sessions.rs",
+            "crates/lpm-cli-sessions/src/lib.rs",
             "crates/lpm-sessions/src/model.rs",
             "crates/lpm-runner/src/dev_session.rs",
             "tests/workflows/tests/sessions.rs",
