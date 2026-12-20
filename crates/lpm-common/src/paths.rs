@@ -438,7 +438,7 @@ impl LpmRoot {
     /// Machine-global registry of project directories that have ever
     /// completed an `lpm install`. Lives at
     /// `~/.lpm/known-projects.json`. Used by
-    /// [`lpm cache prune`](../../lpm-cli/src/commands/cache.rs) as the
+    /// [`lpm cache prune`](../../lpm-cli-cache/src/cache.rs) as the
     /// root set when computing v2-store orphan reachability — every
     /// project here contributes its `node_modules/<dep>` symlinks
     /// to the "graph keys still in use" set; entries not reachable

@@ -3,7 +3,7 @@
 //!
 //! Lives at `~/.lpm/known-projects.json` (resolved through
 //! [`crate::LpmRoot::known_projects`]) and feeds
-//! [`lpm cache prune`](../../lpm-cli/src/commands/cache.rs) the root set
+//! [`lpm cache prune`](../../lpm-cli-cache/src/cache.rs) the root set
 //! for v2-store orphan reachability.
 //!
 //! ## On-disk shape

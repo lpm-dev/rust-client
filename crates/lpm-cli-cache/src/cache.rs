@@ -111,7 +111,8 @@ pub struct PruneFlags<'a> {
 pub async fn run(
     action: CacheCmd,
     json_output: bool,
-    on_status: impl FnOnce() -> Result<(), LpmError>,
+    on_status: &mut dyn FnMut() -> Result<(), LpmError>,
+    clear_cached_profile: fn(&LpmRoot),
 ) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
 
@@ -134,6 +135,7 @@ pub async fn run(
                     max_age,
                     project: project.as_deref(),
                 },
+                clear_cached_profile,
             )
             .await
         }
@@ -934,15 +936,23 @@ mod tests {
         // We can't easily capture stdout from inside a tokio test without
         // pulling in a redirect harness; we assert success + sane behavior
         // and trust the emit_* helpers. The JSON path is deterministic.
-        run(CacheCmd::Path { category: None }, true, || Ok(()))
-            .await
-            .unwrap();
+        let mut noop_status = || Ok(());
+        let noop_clear = |_: &LpmRoot| {};
+        run(
+            CacheCmd::Path { category: None },
+            true,
+            &mut noop_status,
+            noop_clear,
+        )
+        .await
+        .unwrap();
         run(
             CacheCmd::Path {
                 category: Some(CacheCategory::Metadata),
             },
             true,
-            || Ok(()),
+            &mut noop_status,
+            noop_clear,
         )
         .await
         .unwrap();
@@ -951,7 +961,8 @@ mod tests {
                 category: Some(CacheCategory::Tasks),
             },
             true,
-            || Ok(()),
+            &mut noop_status,
+            noop_clear,
         )
         .await
         .unwrap();
@@ -960,7 +971,8 @@ mod tests {
                 category: Some(CacheCategory::Dlx),
             },
             true,
-            || Ok(()),
+            &mut noop_status,
+            noop_clear,
         )
         .await
         .unwrap();

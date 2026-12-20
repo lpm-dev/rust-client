@@ -2536,12 +2536,13 @@ async fn async_main(
             let lifecycle_args::CacheArgs { action } = args;
             let session = client.session().cloned();
             let json_output = cli.json;
-            commands::cache::run(action, json_output, || {
+            let mut on_status = || {
                 let cwd = std::env::current_dir()?;
                 let home = dirs::home_dir();
                 let project_dir =
                     lpm_workspace::find_project_config_root(&cwd, home.as_deref()).unwrap_or(cwd);
-                let status = commands::remote_cache::status_for_project(&project_dir, session)?;
+                let status =
+                    commands::remote_cache::status_for_project(&project_dir, session.clone())?;
                 if json_output {
                     println!(
                         "{}",
@@ -2554,7 +2555,13 @@ async fn async_main(
                     commands::remote_cache::print_cache_status_human(&status);
                 }
                 Ok(())
-            })
+            };
+            commands::cache::run(
+                action,
+                json_output,
+                &mut on_status,
+                lpm_sessions::profile::clear_cached_profile,
+            )
             .await
         }
         Commands::Store(args) => {

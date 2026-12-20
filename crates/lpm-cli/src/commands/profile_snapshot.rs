@@ -31,10 +31,11 @@ pub async fn run(
 
     if prune_store {
         let root_clone = root.clone();
-        let summary =
-            tokio::task::spawn_blocking(move || cache_prune::apply_for_doctor(&root_clone))
-                .await
-                .map_err(|e| LpmError::Sessions(format!("store prune worker panicked: {e}")))??;
+        let summary = tokio::task::spawn_blocking(move || {
+            cache_prune::apply_for_doctor(&root_clone, clear_cached_profile)
+        })
+        .await
+        .map_err(|e| LpmError::Sessions(format!("store prune worker panicked: {e}")))??;
         clear_cached_profile(&root);
         let bytes_freed = summary
             .observed_physical_bytes_freed

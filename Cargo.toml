@@ -328,9 +328,6 @@ opt-level = "z"
 [profile.release.package.lpm-cert]
 opt-level = "z"
 
-[profile.release.package.lpm-cli-cache]
-opt-level = "z"
-
 [profile.release.package.lpm-cli-mcp]
 opt-level = "z"
 

@@ -227,7 +227,12 @@ struct StoreDiscovery {
 /// behind in-flight readers and blocks new readers until the apply
 /// finishes. The locking model is documented at
 /// [`lpm store` — Locking model](https://cli.lpm.dev/docs/infra/store#locking-model).
-pub async fn run(root: &LpmRoot, json_output: bool, flags: PruneFlags<'_>) -> Result<(), LpmError> {
+pub async fn run(
+    root: &LpmRoot,
+    json_output: bool,
+    flags: PruneFlags<'_>,
+    clear_cached_profile: fn(&LpmRoot),
+) -> Result<(), LpmError> {
     let start = Instant::now();
     if !flags.apply {
         lpm_global::recover::require_settled(root)?;
@@ -245,7 +250,7 @@ pub async fn run(root: &LpmRoot, json_output: bool, flags: PruneFlags<'_>) -> Re
     let prune_result = execute_prune(root, &flags);
     if flags.apply {
         // Clear even on partial failure because earlier deletions may already have landed.
-        lpm_sessions::profile::clear_cached_profile(root);
+        clear_cached_profile(root);
     }
     let summary = prune_result?;
 
@@ -269,13 +274,16 @@ pub async fn run(root: &LpmRoot, json_output: bool, flags: PruneFlags<'_>) -> Re
 
 /// Apply the same locked, safety-checked prune used by
 /// `lpm cache prune --apply` without emitting a nested command response.
-pub fn apply_for_doctor(root: &LpmRoot) -> Result<PruneSummary, LpmError> {
+pub fn apply_for_doctor(
+    root: &LpmRoot,
+    clear_cached_profile: fn(&LpmRoot),
+) -> Result<PruneSummary, LpmError> {
     let flags = PruneFlags {
         apply: true,
         ..PruneFlags::default()
     };
     let prune_result = execute_prune(root, &flags);
-    lpm_sessions::profile::clear_cached_profile(root);
+    clear_cached_profile(root);
     let summary = prune_result?;
     if prune_had_errors(&summary) {
         return Err(LpmError::Store(
