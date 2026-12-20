@@ -28,8 +28,8 @@ fn macos_release_binary_delay_loads_apple_frameworks() {
     assert!(output.status.success(), "otool failed: {output:?}");
     let load_commands = String::from_utf8_lossy(&output.stdout);
 
-    // ld still emits `options delay-init` when minos < 15.0, but dyld ignores
-    // it at runtime; require LC_BUILD_VERSION minos >= 15.0 as well.
+    // Verify LC_BUILD_VERSION minos >= 15.0 alongside delay-init so the
+    // binary matches the declared macOS 15+ minimum (ld warns when minos < 15).
     let build_version_blocks: Vec<&str> = load_commands
         .split("Load command ")
         .filter(|block| block.contains("cmd LC_BUILD_VERSION"))
@@ -112,42 +112,96 @@ fn macos_release_binary_initializes_delayed_local_authentication_on_keychain_pat
     )
     .expect("write credential authority");
 
+    // Confirm `--version` keeps LocalAuthentication (and its transitive
+    // Foundation.framework) deferred at startup.
+    let version = std::process::Command::new(env!("CARGO_BIN_EXE_lpm-rs"))
+        .arg("--version")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("DYLD_PRINT_INITIALIZERS", "1")
+        .output()
+        .expect("run lpm-rs --version");
+    assert!(
+        version.status.success(),
+        "lpm-rs --version failed: {:?}",
+        version.status
+    );
+    let version_stderr = String::from_utf8_lossy(&version.stderr);
+    assert!(
+        !version_stderr.contains("Foundation.framework"),
+        "expected --version to keep Foundation/LocalAuthentication deferred:\n{version_stderr}"
+    );
+
     let whoami = std::process::Command::new(env!("CARGO_BIN_EXE_lpm-rs"))
         .args(["whoami", "--json"])
         .current_dir(&project)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &home)
         .env("LPM_HOME", &home)
         .env("LPM_NO_UPDATE_CHECK", "1")
         .env("LPM_DISABLE_TELEMETRY", "1")
+        .env("DYLD_PRINT_INITIALIZERS", "1")
         .output()
         .expect("run lpm-rs whoami");
-    let whoami_out = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&whoami.stdout),
-        String::from_utf8_lossy(&whoami.stderr)
+    let whoami_stdout = String::from_utf8_lossy(&whoami.stdout);
+    let whoami_stderr = String::from_utf8_lossy(&whoami.stderr);
+    assert!(
+        whoami.status.code().is_some_and(|code| code != 101),
+        "lpm-rs whoami terminated abnormally ({:?}):\nSTDOUT:\n{whoami_stdout}\nSTDERR:\n{whoami_stderr}",
+        whoami.status
+    );
+    // lpm-rs does not link Foundation directly; seeing its initializer proves
+    // delayed LocalAuthentication.framework actually initialized on this path.
+    assert!(
+        whoami_stderr.contains("Foundation.framework"),
+        "expected whoami to trigger delayed LocalAuthentication/Foundation initialization:\nSTDOUT:\n{whoami_stdout}\nSTDERR:\n{whoami_stderr}"
     );
     assert!(
-        !whoami_out.contains("LAContext") && !whoami_out.contains("keychain access panicked"),
-        "delayed LocalAuthentication crashed lpm-auth Keychain lookup:\n{whoami_out}"
+        !whoami_stdout.contains("LAContext")
+            && !whoami_stderr.contains("LAContext")
+            && !whoami_stdout.contains("keychain access panicked"),
+        "delayed LocalAuthentication crashed lpm-auth Keychain lookup:\nSTDOUT:\n{whoami_stdout}\nSTDERR:\n{whoami_stderr}"
+    );
+    assert!(
+        whoami_stdout.contains(r#""error_code": "credential_storage""#)
+            || whoami_stdout.contains(r#""error_code": "auth_required""#)
+            || whoami_stdout.contains(r#""success": true"#),
+        "expected Keychain-reached JSON response from whoami:\nSTDOUT:\n{whoami_stdout}\nSTDERR:\n{whoami_stderr}"
     );
 
     // Exercise lpm-vault's read-only Keychain probe (`non_interactive_context` -> `LAContext::new`).
     let env_list = std::process::Command::new(env!("CARGO_BIN_EXE_lpm-rs"))
         .args(["env", "list", "--json"])
         .current_dir(&project)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &home)
         .env("LPM_HOME", &home)
         .env("LPM_NO_UPDATE_CHECK", "1")
         .env("LPM_DISABLE_TELEMETRY", "1")
+        .env("DYLD_PRINT_INITIALIZERS", "1")
         .output()
         .expect("run lpm-rs env list");
-    let env_out = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&env_list.stdout),
-        String::from_utf8_lossy(&env_list.stderr)
+    let env_stdout = String::from_utf8_lossy(&env_list.stdout);
+    let env_stderr = String::from_utf8_lossy(&env_list.stderr);
+    assert!(
+        env_list.status.code().is_some_and(|code| code != 101),
+        "lpm-rs env list terminated abnormally ({:?}):\nSTDOUT:\n{env_stdout}\nSTDERR:\n{env_stderr}",
+        env_list.status
     );
     assert!(
-        !env_out.contains("LAContext") && !env_out.contains("panicked"),
-        "delayed LocalAuthentication crashed lpm-vault Keychain lookup:\n{env_out}"
+        env_stderr.contains("Foundation.framework"),
+        "expected env list to trigger delayed LocalAuthentication/Foundation initialization:\nSTDOUT:\n{env_stdout}\nSTDERR:\n{env_stderr}"
+    );
+    assert!(
+        !env_stdout.contains("LAContext")
+            && !env_stderr.contains("LAContext")
+            && !env_stderr.contains("panicked"),
+        "delayed LocalAuthentication crashed lpm-vault Keychain lookup:\nSTDOUT:\n{env_stdout}\nSTDERR:\n{env_stderr}"
+    );
+    assert!(
+        env_stdout.contains(r#""error_code": "env""#) || env_stdout.contains(r#""success": true"#),
+        "expected Keychain-reached JSON response from env list:\nSTDOUT:\n{env_stdout}\nSTDERR:\n{env_stderr}"
     );
 }

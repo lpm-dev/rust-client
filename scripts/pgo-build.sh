@@ -170,6 +170,9 @@ if [[ ! -x "$FINAL_BIN" ]]; then
 	echo "error: Pass 2 binary missing at $FINAL_BIN" >&2
 	exit 1
 fi
+if [[ "$EFFECTIVE_TARGET" == *-apple-darwin ]]; then
+	bash "$REPO_ROOT/scripts/ci/check-macos-ui-frameworks.sh" "$FINAL_BIN"
+fi
 
 mkdir -p "$OUT_DIR/release"
 OUT_BIN="$OUT_DIR/release/$(basename "$FINAL_BIN")"

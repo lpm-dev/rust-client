@@ -677,6 +677,28 @@ jobs:
 
           if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
             bash scripts/ci/check-macos-ui-frameworks.sh "target/${MATRIX_TARGET}/release/lpm-rs"
+            SMOKE_DIR="$(mktemp -d)"
+            mkdir -p "$SMOKE_DIR/home" "$SMOKE_DIR/proj"
+            printf '{"name":"delay-load-smoke","version":"0.1.0"}\n' > "$SMOKE_DIR/proj/package.json"
+            printf '{"vault":"delay-load-probe-00000000"}\n' > "$SMOKE_DIR/proj/lpm.json"
+            printf '{"version":1,"credentials":{"41c1b09ae272839b0a1fd749b7a4aa267af0170297f6b5b887c2b1157efb9c93":{"state":"active","backend":"shared_keychain","credential_digest":"0000000000000000000000000000000000000000000000000000000000000000","stale_file_cleanup_pending":false,"legacy_keychain_cleanup_pending":false}}}\n' > "$SMOKE_DIR/home/.credential-authority.json"
+            for cmd in "whoami --json" "env list --json"; do
+              SMOKE_RC=0
+              SMOKE_OUT="$(cd "$SMOKE_DIR/proj" && env -i PATH="$PATH" HOME="$SMOKE_DIR/home" LPM_HOME="$SMOKE_DIR/home" LPM_NO_UPDATE_CHECK=1 LPM_DISABLE_TELEMETRY=1 DYLD_PRINT_INITIALIZERS=1 "$PWD/target/${MATRIX_TARGET}/release/lpm-rs" $cmd 2>&1)" || SMOKE_RC=$?
+              if [[ "$SMOKE_RC" -eq 101 || "$SMOKE_RC" -ge 128 || "$SMOKE_OUT" == *"LAContext"* || "$SMOKE_OUT" == *"keychain access panicked"* ]]; then
+                echo "error: delayed LocalAuthentication failed during '$cmd' (rc=$SMOKE_RC)" >&2
+                printf '%s\n' "$SMOKE_OUT" >&2
+                rm -rf "$SMOKE_DIR"
+                exit 1
+              fi
+              if [[ "$SMOKE_OUT" != *"Foundation.framework"* ]]; then
+                echo "error: '$cmd' did not initialize delayed LocalAuthentication/Foundation" >&2
+                printf '%s\n' "$SMOKE_OUT" >&2
+                rm -rf "$SMOKE_DIR"
+                exit 1
+              fi
+            done
+            rm -rf "$SMOKE_DIR"
           fi
 
       - name: Preserve app-bundle macOS binary

@@ -680,6 +680,34 @@ test("installNativeBinaries allows macOS 15 Sequoia (Darwin 24.0.0) past the OS 
   );
 });
 
+test("resolveNativeBinary enforces macOS 15 for JS launcher installs while honoring LPM_BINARY_PATH", () => {
+  assert.throws(
+    () =>
+      resolveNativeBinary({
+        command: "lpm",
+        platform: "darwin",
+        arch: "arm64",
+        osRelease: "23.6.0",
+        env: {},
+        requireFn: createThrowingRequire(),
+      }),
+    (error) =>
+      error instanceof UnsupportedMacosError &&
+      error.message.includes("requires macOS 15 (Sequoia) or newer"),
+  );
+
+  const override = resolveNativeBinary({
+    command: "lpm",
+    platform: "darwin",
+    arch: "arm64",
+    osRelease: "23.6.0",
+    env: { LPM_BINARY_PATH: "/custom/lpm" },
+    requireFn: createThrowingRequire(),
+  });
+  assert.equal(override.path, "/custom/lpm");
+  assert.equal(override.source, "env");
+});
+
 test("the wrapper waits through console interrupts on Windows only", () => {
   const before = process.listenerCount("SIGINT");
   assert.equal(waitThroughConsoleInterrupts("linux"), false);

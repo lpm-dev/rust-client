@@ -64,6 +64,7 @@ fn main() {
         }
     }
     println!("cargo:rustc-check-cfg=cfg(lpm_macos_delay_load)");
+    println!("cargo:rustc-check-cfg=cfg(lpm_macos_min_15)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
         println!("cargo:rerun-if-env-changed=LPM_DISABLE_MACOS_DELAY_LOAD");
@@ -71,11 +72,16 @@ fn main() {
         // our LocalAuthentication loader holds a direct `LAErrorDomain` symbol
         // reference so LocalAuthentication stays linked across Apple linkers.
         println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+        let targets_macos_15_or_newer =
+            macos_deployment_target_major().is_some_and(|major| major >= 15);
+        if targets_macos_15_or_newer {
+            println!("cargo:rustc-cfg=lpm_macos_min_15");
+        }
         let delay_load_disabled =
             std::env::var("LPM_DISABLE_MACOS_DELAY_LOAD").as_deref() == Ok("1");
         if !delay_load_disabled
             && std::env::var("PROFILE").as_deref() == Ok("release")
-            && macos_deployment_target_major().is_some_and(|major| major >= 15)
+            && targets_macos_15_or_newer
         {
             println!("cargo:rustc-cfg=lpm_macos_delay_load");
             // Defer Apple frameworks that trigger ~380 dyld initializers (including

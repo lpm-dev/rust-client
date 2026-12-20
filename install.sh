@@ -816,7 +816,7 @@ validate_macos_bundle() {
   if [ -n "$declared_min_macos" ]; then
     case "$declared_min_macos" in
       ''|*[!0-9.]*|.*|*.|*..*)
-        echo "ERROR: $app_label declares an invalid LSMinimumSystemVersion ('$declared_min_macos')." >&2
+        echo "ERROR: $app_label declares an invalid LSMinimumSystemVersion ('$declared_min_macos')."
         return 1
         ;;
     esac
@@ -829,12 +829,12 @@ validate_macos_bundle() {
     fi
     case "$host_macos_version" in
       ''|*[!0-9.]*|.*|*.|*..*)
-        echo "ERROR: could not determine macOS version (got '${host_macos_version:-unknown}'); LPM CLI $VERSION requires macOS $declared_min_macos or newer." >&2
+        echo "ERROR: could not determine macOS version (got '${host_macos_version:-unknown}'); LPM CLI $VERSION requires macOS $declared_min_macos or newer."
         return 1
         ;;
     esac
     if macos_version_lt "$host_macos_version" "$declared_min_macos"; then
-      echo "ERROR: LPM CLI $VERSION requires macOS $declared_min_macos or newer (detected macOS $host_macos_version)." >&2
+      echo "ERROR: LPM CLI $VERSION requires macOS $declared_min_macos or newer (detected macOS $host_macos_version)."
       return 1
     fi
   fi
