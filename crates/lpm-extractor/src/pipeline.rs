@@ -253,6 +253,92 @@ pub(super) fn extract(
     )
 }
 
+pub(super) fn extract_private_staging(
+    reader: impl Read + Send,
+    target_dir: &Path,
+    limits: ExtractionLimits,
+    cancel_input: impl FnOnce(),
+) -> Result<crate::Extraction<ExtractedFileDigest>, LpmError> {
+    with_decoder(
+        reader,
+        StreamFormat::Gzip,
+        limits,
+        cancel_input,
+        |decoded| {
+            let writer_setup = decoded.writer_failure_signal().map_or(
+                crate::writers::WriterSetup::Disabled,
+                |signal| {
+                    crate::writers::WriterSetup::configured()
+                        .with_minimum_files(4)
+                        .with_failure_signal(signal)
+                },
+            );
+            extract_tar_archive_until(
+                decoded,
+                target_dir,
+                limits,
+                true,
+                |_, _| false,
+                |_| {},
+                InspectionMode::PrivateStagingWithoutCallback,
+                |mut reader| {
+                    io::copy(&mut reader, &mut io::sink())
+                        .map(|_| ())
+                        .map_err(LpmError::Io)
+                },
+                writer_setup,
+                ArchiveEnd::FirstZeroBlock,
+            )
+        },
+    )
+}
+
+pub(super) fn extract_private_staging_with_in_memory_inspector<P, I>(
+    reader: impl Read + Send,
+    target_dir: &Path,
+    limits: ExtractionLimits,
+    buffer_predicate: P,
+    inspector: I,
+    cancel_input: impl FnOnce(),
+) -> Result<crate::Extraction<ExtractedFileDigest>, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(super::EntryInfo<'a>),
+{
+    with_decoder(
+        reader,
+        StreamFormat::Gzip,
+        limits,
+        cancel_input,
+        |decoded| {
+            let writer_setup = decoded.writer_failure_signal().map_or(
+                crate::writers::WriterSetup::Disabled,
+                |signal| {
+                    crate::writers::WriterSetup::configured()
+                        .with_minimum_files(4)
+                        .with_failure_signal(signal)
+                },
+            );
+            extract_tar_archive_until(
+                decoded,
+                target_dir,
+                limits,
+                true,
+                buffer_predicate,
+                inspector,
+                InspectionMode::PrivateStagingInMemory,
+                |mut reader| {
+                    io::copy(&mut reader, &mut io::sink())
+                        .map(|_| ())
+                        .map_err(LpmError::Io)
+                },
+                writer_setup,
+                ArchiveEnd::FirstZeroBlock,
+            )
+        },
+    )
+}
+
 pub(super) fn extract_with_inspector<P, I>(
     reader: impl Read + Send,
     target_dir: &Path,

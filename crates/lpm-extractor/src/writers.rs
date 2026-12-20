@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 pub(super) const MAX_ENTRY_BYTES: usize = 512 * 1024;
 pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_ENTRIES: usize = 64;
-const JOB_BATCH_MAX_FILES: usize = 16;
+const JOB_BATCH_MAX_FILES: usize = 8;
 const JOB_BATCH_MAX_BYTES: usize = 128 * 1024;
 const MAX_WRITER_POOLS: usize = 4;
 static ACTIVE_WRITER_POOLS: AtomicUsize = AtomicUsize::new(0);
@@ -148,7 +148,8 @@ pub(super) enum WriterSetup {
 
 impl WriterSetup {
     pub(super) fn configured() -> Self {
-        let default_count = lpm_common::resources::effective_cpu_count().clamp(1, 2);
+        let max_writers = if cfg!(target_os = "macos") { 4 } else { 6 };
+        let default_count = lpm_common::resources::effective_cpu_count().clamp(1, max_writers);
         let count = std::env::var("LPM_INTERNAL_EXTRACT_WRITERS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -191,10 +192,17 @@ impl WriterSetup {
                 #[cfg(test)]
                 hooks,
             } if extracted >= *minimum => {
-                let Some(admission) =
-                    WriterAdmission::acquire(&ACTIVE_WRITER_POOLS, writer_pool_capacity())
-                else {
+                let capacity = writer_pool_capacity();
+                if capacity == 0 {
                     *self = Self::Disabled;
+                    return None;
+                }
+                let Some(admission) = WriterAdmission::acquire(&ACTIVE_WRITER_POOLS, capacity)
+                else {
+                    // Retry after another 64 files instead of permanently
+                    // latching serial mode when a burst of small packages
+                    // temporarily saturates the pool limit.
+                    *minimum = extracted.saturating_add(64);
                     return None;
                 };
                 let pool = WriterPool::new_with_hooks(
@@ -642,16 +650,21 @@ impl WriterPool {
     }
 
     pub(super) fn finish(mut self) -> Result<(), LpmError> {
-        self.join()
+        self.join(true)
     }
 
-    fn join(&mut self) -> Result<(), LpmError> {
+    fn join(&mut self, flush_pending: bool) -> Result<(), LpmError> {
         {
             let mut batch = self
                 .pending_batch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = batch.flush();
+            if flush_pending {
+                let _ = batch.flush();
+            } else {
+                batch.jobs.clear();
+                batch.bytes = 0;
+            }
             batch.sender.take();
         }
         let mut failed = false;
@@ -668,7 +681,7 @@ impl WriterPool {
 
 impl Drop for WriterPool {
     fn drop(&mut self) {
-        let _ = self.join();
+        let _ = self.join(false);
     }
 }
 

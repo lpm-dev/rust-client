@@ -810,3 +810,162 @@ fn an_entry_too_large_for_the_writers_is_written_while_earlier_writes_are_blocke
     assert_eq!(records[2].blake3_digest, *blake3::hash(&large).as_bytes());
     assert_eq!(std::fs::read(target.path().join("large")).unwrap(), large);
 }
+
+#[test]
+fn private_staging_in_memory_inspector_matches_standard_digests_and_buffers_requested_entries() {
+    let mut entries: Vec<(String, Vec<u8>)> = (0..120)
+        .map(|i| {
+            let ext = if i % 3 == 0 { "js" } else { "d.ts" };
+            (
+                format!("dir-{:02}/file-{i:03}.{ext}", i / 10),
+                format!("export const v{i} = {i};\n").into_bytes(),
+            )
+        })
+        .collect();
+    // Place a 600 KiB JS entry (> writers::MAX_ENTRY_BYTES) after the writer
+    // pool is active to verify mid-sized entries still honor buffer_predicate.
+    let mut mid_sized_js = b"require('child_process').exec('echo hi');\n// ".to_vec();
+    mid_sized_js.resize(600 * 1024, b'a');
+    entries.push(("zz-mid-sized.js".to_string(), mid_sized_js));
+
+    let entry_refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    let archive = super::create_test_tarball_with_entries(&entry_refs);
+
+    let baseline_dir = tempfile::tempdir().unwrap();
+    let private_dir = tempfile::tempdir().unwrap();
+    let forced_pool_dir = tempfile::tempdir().unwrap();
+
+    let mut baseline_seen = 0usize;
+    let mut baseline_js_bytes = 0usize;
+    let baseline = crate::extract_tarball_with_entry_digests(
+        &archive,
+        baseline_dir.path(),
+        |path, _| path.extension().and_then(|e| e.to_str()) == Some("js"),
+        |info| {
+            baseline_seen += 1;
+            if let Some(bytes) = info.bytes {
+                baseline_js_bytes += bytes.len();
+            }
+        },
+    )
+    .unwrap();
+
+    let mut private_seen = 0usize;
+    let mut private_js_bytes = 0usize;
+    let private = crate::extract_tarball_private_staging_with_in_memory_inspector(
+        &archive,
+        private_dir.path(),
+        |path, _| path.extension().and_then(|e| e.to_str()) == Some("js"),
+        |info| {
+            private_seen += 1;
+            if let Some(bytes) = info.bytes {
+                private_js_bytes += bytes.len();
+            }
+        },
+    )
+    .unwrap();
+
+    // Force an active writer pool regardless of RLIMIT_NOFILE so the parallel
+    // mid-sized buffering branch is always exercised.
+    let mut forced_seen = 0usize;
+    let mut forced_js_bytes = 0usize;
+    let mut saw_mid_sized_bytes = false;
+    let forced = extract_tar_archive_with_writers::<_, _, _, _, ExtractedFileDigest>(
+        GzDecoder::new(archive.as_slice()),
+        forced_pool_dir.path(),
+        DEFAULT_EXTRACTION_LIMITS,
+        true,
+        |path, _| path.extension().and_then(|e| e.to_str()) == Some("js"),
+        |info| {
+            forced_seen += 1;
+            if let Some(bytes) = info.bytes {
+                forced_js_bytes += bytes.len();
+                if info.relative_path == Path::new("zz-mid-sized.js") {
+                    saw_mid_sized_bytes = bytes.len() == 600 * 1024;
+                }
+            }
+        },
+        InspectionMode::PrivateStagingInMemory,
+        |mut reader| {
+            io::copy(&mut reader, &mut io::sink())
+                .map(|_| ())
+                .map_err(Into::into)
+        },
+        crate::writers::WriterSetup::Ready(WriterPool::new(2).unwrap()),
+    )
+    .unwrap();
+
+    assert_eq!(private_seen, baseline_seen);
+    assert_eq!(private_js_bytes, baseline_js_bytes);
+    assert_eq!(forced_seen, baseline_seen);
+    assert_eq!(forced_js_bytes, baseline_js_bytes);
+    assert!(
+        saw_mid_sized_bytes,
+        "mid-sized (>512 KiB) JS entry must still receive buffered bytes while parallel writers are active"
+    );
+    assert_eq!(
+        digest_summary(&private.files),
+        digest_summary(&baseline.files)
+    );
+    assert_eq!(
+        digest_summary(&forced.records),
+        digest_summary(&baseline.files)
+    );
+    #[cfg(any(unix, windows))]
+    assert!(private.files.iter().all(|f| f.source_stamp.is_some()));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_owner_only_staging_root_falls_back_to_commit_identity_verification() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let entries = [
+        ("a.txt", b"first".as_slice()),
+        ("b.txt", b"second".as_slice()),
+    ];
+    let archive = super::create_test_tarball_with_entries(&entries);
+    let target = tempfile::tempdir().unwrap();
+    // Broaden staging directory permissions beyond 0700 so private_staging
+    // must automatically fall back to full verify_for_commit checks.
+    std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let swapped = std::sync::atomic::AtomicBool::new(false);
+    let hooks = TestHooks {
+        after_write: Some(Arc::new({
+            let root = target.path().to_path_buf();
+            move |_| {
+                let target_file = root.join("a.txt");
+                if target_file.exists() && !swapped.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::fs::remove_file(&target_file).unwrap();
+                    std::fs::write(&target_file, b"tampered").unwrap();
+                }
+                Ok(())
+            }
+        })),
+        ..TestHooks::default()
+    };
+    let result = extract_tar_archive_with_writers::<_, _, _, _, ExtractedFileDigest>(
+        GzDecoder::new(archive.as_slice()),
+        target.path(),
+        DEFAULT_EXTRACTION_LIMITS,
+        true,
+        |_, _| false,
+        |_| {},
+        InspectionMode::PrivateStagingWithoutCallback,
+        |mut reader| {
+            io::copy(&mut reader, &mut io::sink())
+                .map(|_| ())
+                .map_err(Into::into)
+        },
+        crate::writers::WriterSetup::Ready(WriterPool::new_with_hooks(2, hooks, None).unwrap()),
+    );
+    assert!(
+        result.is_err(),
+        "non-0700 staging root must fall back to verify_for_commit and reject a swapped file"
+    );
+}

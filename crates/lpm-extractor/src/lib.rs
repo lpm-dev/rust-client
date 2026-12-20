@@ -971,6 +971,21 @@ pub struct EntryInfo<'a> {
 enum InspectionMode {
     WithCallback,
     WithoutCallback,
+    PrivateStagingWithoutCallback,
+    PrivateStagingInMemory,
+}
+
+impl InspectionMode {
+    const fn is_private_staging(self) -> bool {
+        matches!(
+            self,
+            Self::PrivateStagingWithoutCallback | Self::PrivateStagingInMemory
+        )
+    }
+
+    const fn has_in_memory_callback(self) -> bool {
+        matches!(self, Self::PrivateStagingInMemory)
+    }
 }
 
 /// Handle-bound regular-file identity and timestamp stamp captured when an
@@ -1397,6 +1412,192 @@ pub fn extract_tarball_from_reader_hybrid_digests(
     .map(ExtractedTree::from)
 }
 
+/// Extract an in-memory tarball into a fresh, empty, owner-only staging
+/// directory without a per-file callback, computing one BLAKE3 digest per file.
+///
+/// Caller contract: `target_dir` must be an isolated, owner-only (`0700` on
+/// Unix) directory that no other process mutates while extraction runs. When
+/// the directory is not owner-only on Unix (or on Windows), commit-time
+/// identity re-checks remain enabled automatically.
+pub fn extract_tarball_private_staging_digests(
+    data: &[u8],
+    target_dir: &Path,
+) -> Result<ExtractedTree, LpmError> {
+    extract_tarball_from_slice_with_inspector_with_limits(
+        data,
+        target_dir,
+        DEFAULT_EXTRACTION_LIMITS,
+        true,
+        |_, _| false,
+        |_| {},
+        InspectionMode::PrivateStagingWithoutCallback,
+    )
+    .map(ExtractedTree::from)
+}
+
+/// Extract an in-memory tarball into a fresh, empty, owner-only staging
+/// directory while running an in-memory inspector callback and keeping
+/// parallel writers enabled.
+///
+/// Callback contract: for writer-queued entries (`<= 512 KiB`), `inspector`
+/// runs on buffered bytes before the file is written to disk and receives
+/// `EntryInfo::blake3_digest == None`. Larger or duplicate entries run
+/// in-thread after writing. Callers must not read the extracted file from disk
+/// inside `inspector`.
+pub fn extract_tarball_private_staging_with_in_memory_inspector<P, I>(
+    data: &[u8],
+    target_dir: &Path,
+    buffer_predicate: P,
+    inspector: I,
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
+    extract_tarball_from_slice_with_inspector_with_limits(
+        data,
+        target_dir,
+        DEFAULT_EXTRACTION_LIMITS,
+        true,
+        buffer_predicate,
+        inspector,
+        InspectionMode::PrivateStagingInMemory,
+    )
+    .map(ExtractedTree::from)
+}
+
+/// Streaming gzip extraction into a caller-owned private staging directory.
+pub fn extract_tarball_from_reader_streaming_private_staging_digests(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+) -> Result<ExtractedTree, LpmError> {
+    let limits = ExtractionLimits {
+        max_buffered_compressed_size: 0,
+        ..DEFAULT_EXTRACTION_LIMITS
+    };
+    extract_tarball_from_reader_with_inspector_with_limits(
+        reader,
+        target_dir,
+        limits,
+        true,
+        |_, _| false,
+        |_| {},
+        InspectionMode::PrivateStagingWithoutCallback,
+    )
+    .map(ExtractedTree::from)
+}
+
+/// Streaming gzip extraction into a fresh, empty, owner-only staging directory
+/// with an in-memory inspector callback (sequential writer path).
+pub fn extract_tarball_from_reader_streaming_private_staging_with_in_memory_inspector<P, I>(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+    buffer_predicate: P,
+    inspector: I,
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
+    let limits = ExtractionLimits {
+        max_buffered_compressed_size: 0,
+        ..DEFAULT_EXTRACTION_LIMITS
+    };
+    extract_tarball_from_reader_with_inspector_with_limits(
+        reader,
+        target_dir,
+        limits,
+        true,
+        buffer_predicate,
+        inspector,
+        InspectionMode::PrivateStagingInMemory,
+    )
+    .map(ExtractedTree::from)
+}
+
+/// Hybrid file-backed extraction into a caller-owned private staging directory.
+pub fn extract_tarball_from_reader_hybrid_private_staging_digests(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+) -> Result<ExtractedTree, LpmError> {
+    let limits = ExtractionLimits {
+        max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
+        ..DEFAULT_EXTRACTION_LIMITS
+    };
+    extract_tarball_from_reader_with_inspector_with_limits(
+        reader,
+        target_dir,
+        limits,
+        true,
+        |_, _| false,
+        |_| {},
+        InspectionMode::PrivateStagingWithoutCallback,
+    )
+    .map(ExtractedTree::from)
+}
+
+/// Hybrid file-backed extraction into a caller-owned private staging directory
+/// with an in-memory inspector callback and parallel writers enabled.
+pub fn extract_tarball_from_reader_hybrid_private_staging_with_in_memory_inspector<P, I>(
+    reader: impl std::io::Read,
+    target_dir: &Path,
+    buffer_predicate: P,
+    inspector: I,
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
+    let limits = ExtractionLimits {
+        max_buffered_compressed_size: MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
+        ..DEFAULT_EXTRACTION_LIMITS
+    };
+    extract_tarball_from_reader_with_inspector_with_limits(
+        reader,
+        target_dir,
+        limits,
+        true,
+        buffer_predicate,
+        inspector,
+        InspectionMode::PrivateStagingInMemory,
+    )
+    .map(ExtractedTree::from)
+}
+
+/// Pipelined extraction into a caller-owned private staging directory.
+pub fn extract_tarball_from_reader_pipelined_private_staging_digests(
+    reader: impl Read + Send,
+    target_dir: &Path,
+    cancel_input: impl FnOnce(),
+) -> Result<ExtractedTree, LpmError> {
+    pipeline::extract_private_staging(reader, target_dir, DEFAULT_EXTRACTION_LIMITS, cancel_input)
+        .map(ExtractedTree::from)
+}
+
+/// Pipelined extraction into a caller-owned private staging directory with an
+/// in-memory inspector callback and parallel writers enabled.
+pub fn extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector<P, I>(
+    reader: impl Read + Send,
+    target_dir: &Path,
+    buffer_predicate: P,
+    inspector: I,
+    cancel_input: impl FnOnce(),
+) -> Result<ExtractedTree, LpmError>
+where
+    P: Fn(&Path, u64) -> bool,
+    I: for<'a> FnMut(EntryInfo<'a>),
+{
+    pipeline::extract_private_staging_with_in_memory_inspector(
+        reader,
+        target_dir,
+        DEFAULT_EXTRACTION_LIMITS,
+        buffer_predicate,
+        inspector,
+        cancel_input,
+    )
+    .map(ExtractedTree::from)
+}
+
 /// Extract an in-memory tarball while inspecting regular file entries.
 ///
 /// Unlike [`extract_tarball_from_reader_with_inspector`], this path uses the
@@ -1799,6 +2000,11 @@ where
     D: FnOnce(R) -> Result<(), LpmError>,
     E: ExtractionRecord,
 {
+    let writer_setup = if inspection_mode.is_private_staging() {
+        writers::WriterSetup::configured().with_minimum_files(64)
+    } else {
+        writers::WriterSetup::configured()
+    };
     extract_tar_archive_with_writers(
         reader,
         target_dir,
@@ -1808,7 +2014,7 @@ where
         inspector,
         inspection_mode,
         drain_after_entries,
-        writers::WriterSetup::configured(),
+        writer_setup,
     )
 }
 
@@ -1899,7 +2105,11 @@ where
     std::fs::create_dir_all(target_dir)?;
     let extraction_root = target_dir.canonicalize().map_err(LpmError::Io)?;
     let mut path_ledger_budget = PathLedgerBudget::new(limits.max_path_ledger_bytes);
-    let mut output = OutputTree::new(extraction_root, target_dir.to_path_buf())?;
+    let mut output = OutputTree::new_with_private_staging(
+        extraction_root,
+        target_dir.to_path_buf(),
+        inspection_mode.is_private_staging(),
+    )?;
     let mut seen_archive_paths = CaseFoldPathIndex::new();
 
     let tar_limits = TarArchiveLimits {
@@ -1956,23 +2166,47 @@ where
                     // Too large to buffer for a writer: write it here while
                     // the writers finish the files queued ahead of it.
                     pending.make_room(pool, 0, &mut extracted_files, &mut accepted_identities)?;
+                    let buffered_bytes = if inspection_mode.has_in_memory_callback()
+                        && buffer_predicate(&relative_path, size)
+                    {
+                        let length = usize::try_from(size).map_err(|_| {
+                            std::io::Error::other("tarball entry exceeds address space")
+                        })?;
+                        let mut buf = Vec::with_capacity(length);
+                        entry.read_to_end(&mut buf).map_err(LpmError::Io)?;
+                        Some(buf)
+                    } else {
+                        None
+                    };
                     let (file, digest) = write_entry_here(
                         &output,
                         &relative_path,
                         false,
                         &mut entry,
-                        EntryBytes::Stream {
-                            size,
-                            buffer: &mut copy_buffer,
+                        match &buffered_bytes {
+                            Some(bytes) => EntryBytes::Buffered(bytes),
+                            None => EntryBytes::Stream {
+                                size,
+                                buffer: &mut copy_buffer,
+                            },
                         },
                         exec_bits,
                         compute_blake3,
                     )?;
+                    let completed = file.complete()?;
+                    if inspection_mode.has_in_memory_callback() {
+                        inspector(EntryInfo {
+                            relative_path: &relative_path,
+                            size,
+                            bytes: buffered_bytes.as_deref(),
+                            blake3_digest: digest,
+                        });
+                    }
                     let record_index = extracted_files.len() + pending.len();
                     pending.push_written(
                         relative_path,
                         writers::Written {
-                            output: file.complete()?,
+                            output: completed,
                             size,
                             digest,
                         },
@@ -1993,6 +2227,16 @@ where
                     )?;
                     let mut bytes = vec![0u8; length];
                     entry.read_exact(&mut bytes)?;
+                    if inspection_mode.has_in_memory_callback() {
+                        let inspect_bytes =
+                            buffer_predicate(&relative_path, size).then_some(bytes.as_slice());
+                        inspector(EntryInfo {
+                            relative_path: &relative_path,
+                            size,
+                            bytes: inspect_bytes,
+                            blake3_digest: None,
+                        });
+                    }
                     let capacity = bytes.capacity();
                     if capacity > length {
                         pending.make_room(
@@ -2053,6 +2297,23 @@ where
                         blake3_digest,
                     });
                     (output.accepted_file_identity(&relative_path)?, stamp)
+                }
+                InspectionMode::PrivateStagingInMemory => {
+                    let completed = pending.complete()?;
+                    let stamp = completed.verify_for_commit()?;
+                    let identity = completed.finish_commit();
+                    inspector(EntryInfo {
+                        relative_path: &relative_path,
+                        size,
+                        bytes: buffered_bytes.as_deref(),
+                        blake3_digest,
+                    });
+                    (identity, stamp)
+                }
+                InspectionMode::PrivateStagingWithoutCallback => {
+                    let completed = pending.complete()?;
+                    let stamp = completed.verify_for_commit()?;
+                    (completed.finish_commit(), stamp)
                 }
                 InspectionMode::WithoutCallback => pending.commit_with_stamp()?,
             };

@@ -2669,8 +2669,16 @@ impl Store {
             }
             analyzer.borrow_mut().note_entry(entry.relative_path);
             if let Some(bytes) = entry.bytes {
-                analyzer.borrow_mut().feed(entry.relative_path, bytes);
-            } else {
+                analyzer
+                    .borrow_mut()
+                    .feed_in_memory_entry(entry.relative_path, bytes);
+            } else if lpm_security::behavioral::PackageAnalyzer::needs_deferred_disk_inspection(
+                entry.relative_path,
+                entry.size,
+            ) {
+                // Every unbuffered entry that needs disk inspection exceeds the
+                // 512 KiB writer buffer and is already written and closed on
+                // disk before this callback runs, preserving archive order.
                 analyzer.borrow_mut().feed_oversized_source_file(
                     entry.relative_path,
                     &tmp_dir.join(entry.relative_path),
@@ -2680,29 +2688,33 @@ impl Store {
         };
         let buffer_predicate = |path: &Path, size: u64| {
             source_analysis_enabled
-                && lpm_security::behavioral::PackageAnalyzer::should_buffer_source(path, size)
+                && lpm_security::behavioral::PackageAnalyzer::should_buffer_for_in_memory_inspection(
+                    path, size,
+                )
         };
         let extract_result = if !source_analysis_enabled {
             let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
             match &mut tarball_input {
                 TarballInput::Bytes(bytes) => {
-                    lpm_extractor::extract_tarball_digests(bytes, tmp_dir)
+                    lpm_extractor::extract_tarball_private_staging_digests(bytes, tmp_dir)
                 }
                 TarballInput::File(reader) if pipeline_file => {
-                    lpm_extractor::extract_tarball_from_reader_pipelined_digests(
+                    lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_digests(
                         reader,
                         tmp_dir,
                         || {},
                     )
                 }
                 TarballInput::File(reader) => {
-                    lpm_extractor::extract_tarball_from_reader_hybrid_digests(reader, tmp_dir)
+                    lpm_extractor::extract_tarball_from_reader_hybrid_private_staging_digests(
+                        reader, tmp_dir,
+                    )
                 }
                 TarballInput::LocalFile {
                     reader,
                     use_hybrid_buffered: true,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_hybrid_digests(
+                } => lpm_extractor::extract_tarball_from_reader_hybrid_private_staging_digests(
                     &mut **reader,
                     tmp_dir,
                 ),
@@ -2710,13 +2722,13 @@ impl Store {
                     reader,
                     use_hybrid_buffered: false,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_pipelined_digests(
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_digests(
                     &mut **reader,
                     tmp_dir,
                     || {},
                 ),
                 TarballInput::Streaming { reader, .. } => {
-                    lpm_extractor::extract_tarball_from_reader_streaming_digests(
+                    lpm_extractor::extract_tarball_from_reader_streaming_private_staging_digests(
                         &mut **reader,
                         tmp_dir,
                     )
@@ -2725,7 +2737,7 @@ impl Store {
                     reader,
                     cancel_input,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_pipelined_digests(
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_digests(
                     &mut **reader,
                     tmp_dir,
                     cancel_input,
@@ -2734,14 +2746,16 @@ impl Store {
         } else {
             let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
             match &mut tarball_input {
-                TarballInput::Bytes(bytes) => lpm_extractor::extract_tarball_with_entry_digests(
-                    bytes,
-                    tmp_dir,
-                    buffer_predicate,
-                    inspect_entry,
-                ),
+                TarballInput::Bytes(bytes) => {
+                    lpm_extractor::extract_tarball_private_staging_with_in_memory_inspector(
+                        bytes,
+                        tmp_dir,
+                        buffer_predicate,
+                        inspect_entry,
+                    )
+                }
                 TarballInput::File(reader) if pipeline_file => {
-                    lpm_extractor::extract_tarball_from_reader_pipelined_with_entry_digests(
+                    lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector(
                         reader,
                         tmp_dir,
                         buffer_predicate,
@@ -2750,7 +2764,7 @@ impl Store {
                     )
                 }
                 TarballInput::File(reader) => {
-                    lpm_extractor::extract_tarball_from_reader_hybrid_with_entry_digests(
+                    lpm_extractor::extract_tarball_from_reader_hybrid_private_staging_with_in_memory_inspector(
                         reader,
                         tmp_dir,
                         buffer_predicate,
@@ -2761,7 +2775,7 @@ impl Store {
                     reader,
                     use_hybrid_buffered: true,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_hybrid_with_entry_digests(
+                } => lpm_extractor::extract_tarball_from_reader_hybrid_private_staging_with_in_memory_inspector(
                     &mut **reader,
                     tmp_dir,
                     buffer_predicate,
@@ -2771,7 +2785,7 @@ impl Store {
                     reader,
                     use_hybrid_buffered: false,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_pipelined_with_entry_digests(
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector(
                     &mut **reader,
                     tmp_dir,
                     buffer_predicate,
@@ -2779,7 +2793,7 @@ impl Store {
                     || {},
                 ),
                 TarballInput::Streaming { reader, .. } => {
-                    lpm_extractor::extract_tarball_from_reader_streaming_with_entry_digests(
+                    lpm_extractor::extract_tarball_from_reader_streaming_private_staging_with_in_memory_inspector(
                         &mut **reader,
                         tmp_dir,
                         buffer_predicate,
@@ -2790,7 +2804,7 @@ impl Store {
                     reader,
                     cancel_input,
                     ..
-                } => lpm_extractor::extract_tarball_from_reader_pipelined_with_entry_digests(
+                } => lpm_extractor::extract_tarball_from_reader_pipelined_private_staging_with_in_memory_inspector(
                     &mut **reader,
                     tmp_dir,
                     buffer_predicate,
