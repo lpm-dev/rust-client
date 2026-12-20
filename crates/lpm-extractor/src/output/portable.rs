@@ -146,10 +146,11 @@ struct ParentCache {
 
 impl ParentCache {
     fn with_capacity(capacity: usize) -> Self {
+        let initial = capacity.min(16);
         Self {
-            nodes: Vec::with_capacity(capacity),
+            nodes: Vec::with_capacity(initial),
             free_slots: Vec::new(),
-            index: HashMap::with_capacity(capacity),
+            index: HashMap::with_capacity(initial),
             head: None,
             tail: None,
             capacity,
@@ -257,16 +258,19 @@ impl OutputTree {
         let root_identity = Identity::from_dir(&root)?;
         let mut directory_identities = HashMap::with_capacity(64);
         directory_identities.insert(root_identity, PathBuf::new());
+        // Windows staging directories do not carry owner-only ACLs, so keep
+        // `verify_for_commit` identity checks enabled on Windows.
+        let effective_private_staging = private_staging && !cfg!(windows);
         Ok(Self {
             root_path,
             visible_root_path,
             root: Arc::new(root),
             root_identity,
-            directories: HashMap::with_capacity(64),
+            directories: HashMap::with_capacity(16),
             directory_identities,
             parent: None,
             recent_parents: ParentCache::with_capacity(MAX_CACHED_PARENTS),
-            private_staging,
+            private_staging: effective_private_staging,
         })
     }
 
@@ -649,6 +653,7 @@ impl PendingFile {
             let pin = open_read_pin_nofollow(&pending.directory, &pending.name, identity)?;
             let directory = Arc::clone(&pending.directory);
             let name = std::mem::take(&mut pending.name);
+            let private_staging = pending.private_staging;
             pending.committed = true;
             drop(pending);
             Ok(CompletedFile {
@@ -657,7 +662,7 @@ impl PendingFile {
                 pin: Some(pin),
                 identity,
                 committed: false,
-                private_staging: pending.private_staging,
+                private_staging,
             })
         }
         #[cfg(not(windows))]

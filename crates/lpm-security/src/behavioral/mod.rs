@@ -2652,6 +2652,47 @@ impl PackageAnalyzer {
         Self::should_scan(relative_path, size) && size <= MAX_FILE_SIZE
     }
 
+    /// Should an in-memory extraction callback buffer `relative_path` of `size`
+    /// bytes? Extends [`Self::should_buffer_source`] to nested `package.json`
+    /// manifests and small extensionless shebang candidates (`<= 512 KiB`) so
+    /// parallel extraction inspects them in archive order without post-extract
+    /// disk re-reads.
+    pub fn should_buffer_for_in_memory_inspection(relative_path: &Path, size: u64) -> bool {
+        const INLINE_SHEBANG_BUFFER_CAP: u64 = 512 * 1024;
+        Self::should_buffer_source(relative_path, size)
+            || (is_nested_manifest(relative_path) && size <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            || (may_be_shebang_script(relative_path)
+                && size > 0
+                && size <= INLINE_SHEBANG_BUFFER_CAP)
+    }
+
+    /// True iff an unbuffered archive entry may still need post-extract disk
+    /// inspection by [`Self::feed_oversized_source_file`].
+    pub fn needs_deferred_disk_inspection(relative_path: &Path, size: u64) -> bool {
+        is_nested_manifest(relative_path)
+            || (may_be_shebang_script(relative_path) && size > 0)
+            || Self::should_scan(relative_path, size)
+    }
+
+    /// Feed an entry whose full bytes were buffered during extraction, routing
+    /// nested manifests and shebang candidates identically to disk inspection.
+    pub fn feed_in_memory_entry(&mut self, relative_path: &Path, bytes: &[u8]) {
+        if is_nested_manifest(relative_path) {
+            self.note_nested_manifest(relative_path, bytes);
+            return;
+        }
+        if may_be_shebang_script(relative_path)
+            && !Self::should_scan(relative_path, bytes.len() as u64)
+        {
+            let head = &bytes[..bytes.len().min(SHEBANG_BYTES)];
+            if shebang_script_extension(head).is_some() {
+                self.feed(relative_path, bytes);
+            }
+            return;
+        }
+        self.feed(relative_path, bytes);
+    }
+
     /// Note one entry of the package, of any kind. A native addon among them
     /// sets `nativeBindings`.
     pub fn note_entry(&mut self, relative_path: &Path) {
@@ -2795,6 +2836,14 @@ impl PackageAnalyzer {
                 return;
             }
         } else if !Self::should_scan(relative_path, size) {
+            return;
+        } else if size <= limits.full_file_bytes {
+            // Defense-in-depth: if a scannable file at or below the full-file
+            // limit was not buffered by the extractor, read and feed it from
+            // disk rather than silently skipping analysis.
+            if let Ok(bytes) = lpm_common::read_file_capped(full_path, limits.full_file_bytes) {
+                self.feed(relative_path, &bytes);
+            }
             return;
         }
         if size <= limits.full_file_bytes || !self.admit(relative_path, limits.read_bytes(size)) {

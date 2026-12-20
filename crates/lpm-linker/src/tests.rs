@@ -3482,46 +3482,6 @@ fn detach_is_noop_on_non_linux() {
     assert_eq!(std::fs::read(dir.path().join("file.txt")).unwrap(), b"x");
 }
 
-#[cfg(any(unix, windows))]
-#[test]
-fn detach_package_hardlinks_breaks_readonly_hardlinks_and_restores_writability() {
-    let dir = tempfile::tempdir().unwrap();
-    let obj_dir = dir.path().join("object");
-    let link_dir = dir.path().join("link");
-    std::fs::create_dir_all(&obj_dir).unwrap();
-    std::fs::create_dir_all(&link_dir).unwrap();
-
-    let obj_file = obj_dir.join("index.js");
-    let link_file = link_dir.join("index.js");
-    std::fs::write(&obj_file, b"module.exports = 'orig';\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&obj_file, std::fs::Permissions::from_mode(0o444)).unwrap();
-    }
-    #[cfg(windows)]
-    {
-        let mut perms = std::fs::metadata(&obj_file).unwrap().permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&obj_file, perms).unwrap();
-    }
-    std::fs::hard_link(&obj_file, &link_file).unwrap();
-
-    let detached = detach_package_hardlinks(&link_dir).unwrap();
-    assert_eq!(detached, 1);
-
-    std::fs::write(&link_file, b"module.exports = 'built';\n").unwrap();
-    assert_eq!(
-        std::fs::read(&obj_file).unwrap(),
-        b"module.exports = 'orig';\n",
-        "detaching a read-only hardlink must isolate the object file"
-    );
-    assert_eq!(
-        std::fs::read(&link_file).unwrap(),
-        b"module.exports = 'built';\n"
-    );
-}
-
 // ── wrapper_segment + materialize_directory_source ───────────────
 
 fn make_local_source_dir(root: &Path, name: &str) -> PathBuf {

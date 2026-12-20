@@ -88,10 +88,11 @@ struct ParentCache {
 
 impl ParentCache {
     fn with_capacity(capacity: usize) -> Self {
+        let initial = capacity.min(16);
         Self {
-            nodes: Vec::with_capacity(capacity),
+            nodes: Vec::with_capacity(initial),
             free_slots: Vec::new(),
-            index: HashMap::with_capacity(capacity),
+            index: HashMap::with_capacity(initial),
             head: None,
             tail: None,
             capacity,
@@ -196,21 +197,25 @@ impl OutputTree {
         private_staging: bool,
     ) -> Result<Self, LpmError> {
         let root = open_directory(libc::AT_FDCWD, &c_path(&root_path)?)?;
-        let root_identity = Identity::from_metadata(&root.metadata()?);
-        let mut directory_identities = HashMap::with_capacity(64);
+        let root_meta = root.metadata()?;
+        let root_identity = Identity::from_metadata(&root_meta);
+        // Only trust caller-declared private staging when the staging root is
+        // actually owner-only (no group/other permission bits).
+        let effective_private_staging = private_staging && (root_meta.mode() & 0o077 == 0);
+        let mut directory_identities = HashMap::with_capacity(16);
         directory_identities.insert(root_identity, PathBuf::new());
         Ok(Self {
             root_path,
             visible_root_path,
             root: Arc::new(root),
             root_identity,
-            directories: HashMap::with_capacity(64),
+            directories: HashMap::with_capacity(16),
             directory_identities,
             parent: None,
             recent_parents: Arc::new(Mutex::new(ParentCache::with_capacity(
                 parent_cache_capacity(),
             ))),
-            private_staging,
+            private_staging: effective_private_staging,
         })
     }
 

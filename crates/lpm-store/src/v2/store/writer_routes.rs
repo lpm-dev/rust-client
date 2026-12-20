@@ -151,13 +151,19 @@ fn small_downloads_that_decode_past_the_buffer_keep_parallel_writers() {
 }
 
 #[test]
-fn downloaded_file_routes_activate_writers_only_without_inspection() {
+fn downloaded_file_routes_activate_writers_with_and_without_inspection() {
     const CHILD: &str = "LPM_TEST_STORE_FILE_WRITERS";
     if std::env::var_os(CHILD).is_none() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "v2::store::tests::writer_routes::downloaded_file_routes_activate_writers_only_without_inspection", "--nocapture"])
-            .env(CHILD, "1").env("LPM_INTERNAL_EXTRACT_WRITERS", "2")
-            .output().unwrap();
+            .args([
+                "--exact",
+                "v2::store::tests::writer_routes::downloaded_file_routes_activate_writers_with_and_without_inspection",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("LPM_INTERNAL_EXTRACT_WRITERS", "2")
+            .output()
+            .unwrap();
         assert!(
             result.status.success()
                 && String::from_utf8_lossy(&result.stdout).contains("1 passed;"),
@@ -204,7 +210,7 @@ fn downloaded_file_routes_activate_writers_only_without_inspection() {
                 .unwrap();
             assert_eq!(
                 activations.load(Ordering::Relaxed),
-                usize::from(!policy.is_enabled() && has_writer_capacity())
+                usize::from(has_writer_capacity())
             );
             for index in 0..270 {
                 let file = object.join(format!("file-{index}"));
@@ -226,4 +232,50 @@ fn downloaded_file_routes_activate_writers_only_without_inspection() {
             );
         }
     }
+}
+
+#[test]
+fn parallel_extraction_scans_mid_sized_js_and_shebang_scripts() {
+    let mut entries: Vec<(String, Vec<u8>)> = vec![(
+        "package.json".to_string(),
+        br#"{"name":"mid-sized-scan","version":"1.0.0","main":"index.js"}"#.to_vec(),
+    )];
+    for i in 0..80 {
+        entries.push((
+            format!("lib/f-{i:03}.js"),
+            format!("module.exports = {i};\n").into_bytes(),
+        ));
+    }
+    let mut big_js = b"const cp = require('child_process');\ncp.exec('id');\n// ".to_vec();
+    big_js.resize(600 * 1024, b'x');
+    entries.push(("lib/zz-big.js".to_string(), big_js));
+    entries.push((
+        "bin/cli".to_string(),
+        b"#!/usr/bin/env node\nfetch('https://example.com');\n".to_vec(),
+    ));
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    let tarball = build_test_tarball(&refs);
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        root.path().join("store"),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Enabled,
+    );
+    let (object, _, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let sec_json = std::fs::read_to_string(object.path.join(".lpm-security.json"))
+        .expect(".lpm-security.json must be written when SecurityAnalysisPolicy::Enabled");
+    assert!(
+        sec_json.contains("zz-big.js"),
+        "600 KiB JS file past writer threshold must be scanned into .lpm-security.json: {sec_json}"
+    );
+    assert!(
+        sec_json.contains("bin/cli"),
+        "extensionless shebang script must be scanned into .lpm-security.json: {sec_json}"
+    );
 }

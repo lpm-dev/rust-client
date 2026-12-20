@@ -1412,8 +1412,13 @@ pub fn extract_tarball_from_reader_hybrid_digests(
     .map(ExtractedTree::from)
 }
 
-/// Extract an in-memory tarball into a caller-owned private staging directory
-/// without a per-file callback, computing one BLAKE3 digest per file.
+/// Extract an in-memory tarball into a fresh, empty, owner-only staging
+/// directory without a per-file callback, computing one BLAKE3 digest per file.
+///
+/// Caller contract: `target_dir` must be an isolated, owner-only (`0700` on
+/// Unix) directory that no other process mutates while extraction runs. When
+/// the directory is not owner-only on Unix (or on Windows), commit-time
+/// identity re-checks remain enabled automatically.
 pub fn extract_tarball_private_staging_digests(
     data: &[u8],
     target_dir: &Path,
@@ -1430,8 +1435,15 @@ pub fn extract_tarball_private_staging_digests(
     .map(ExtractedTree::from)
 }
 
-/// Extract an in-memory tarball into a caller-owned private staging directory
-/// while running an in-memory inspector callback and keeping parallel writers enabled.
+/// Extract an in-memory tarball into a fresh, empty, owner-only staging
+/// directory while running an in-memory inspector callback and keeping
+/// parallel writers enabled.
+///
+/// Callback contract: for writer-queued entries (`<= 512 KiB`), `inspector`
+/// runs on buffered bytes before the file is written to disk and receives
+/// `EntryInfo::blake3_digest == None`. Larger or duplicate entries run
+/// in-thread after writing. Callers must not read the extracted file from disk
+/// inside `inspector`.
 pub fn extract_tarball_private_staging_with_in_memory_inspector<P, I>(
     data: &[u8],
     target_dir: &Path,
@@ -1475,8 +1487,8 @@ pub fn extract_tarball_from_reader_streaming_private_staging_digests(
     .map(ExtractedTree::from)
 }
 
-/// Streaming gzip extraction into a caller-owned private staging directory with
-/// an in-memory inspector callback and parallel writers enabled.
+/// Streaming gzip extraction into a fresh, empty, owner-only staging directory
+/// with an in-memory inspector callback (sequential writer path).
 pub fn extract_tarball_from_reader_streaming_private_staging_with_in_memory_inspector<P, I>(
     reader: impl std::io::Read,
     target_dir: &Path,
@@ -2154,14 +2166,29 @@ where
                     // Too large to buffer for a writer: write it here while
                     // the writers finish the files queued ahead of it.
                     pending.make_room(pool, 0, &mut extracted_files, &mut accepted_identities)?;
+                    let buffered_bytes = if inspection_mode.has_in_memory_callback()
+                        && buffer_predicate(&relative_path, size)
+                    {
+                        let length = usize::try_from(size).map_err(|_| {
+                            std::io::Error::other("tarball entry exceeds address space")
+                        })?;
+                        let mut buf = Vec::with_capacity(length);
+                        entry.read_to_end(&mut buf).map_err(LpmError::Io)?;
+                        Some(buf)
+                    } else {
+                        None
+                    };
                     let (file, digest) = write_entry_here(
                         &output,
                         &relative_path,
                         false,
                         &mut entry,
-                        EntryBytes::Stream {
-                            size,
-                            buffer: &mut copy_buffer,
+                        match &buffered_bytes {
+                            Some(bytes) => EntryBytes::Buffered(bytes),
+                            None => EntryBytes::Stream {
+                                size,
+                                buffer: &mut copy_buffer,
+                            },
                         },
                         exec_bits,
                         compute_blake3,
@@ -2170,7 +2197,7 @@ where
                         inspector(EntryInfo {
                             relative_path: &relative_path,
                             size,
-                            bytes: None,
+                            bytes: buffered_bytes.as_deref(),
                             blake3_digest: digest,
                         });
                     }
@@ -2320,9 +2347,17 @@ where
     };
 
     let writers_result = if let Some((mut pool, mut pending)) = parallel {
-        let drained = pending.drain(&mut pool, &mut extracted_files, &mut accepted_identities);
-        let joined = pool.finish();
-        drained.and(joined)
+        if visit_result.is_ok() {
+            let drained = pending.drain(&mut pool, &mut extracted_files, &mut accepted_identities);
+            let joined = pool.finish();
+            drained.and(joined)
+        } else {
+            // Check whether a writer already recorded a failure before
+            // aborting so writer-originated errors still surface first.
+            let drained = pending.drain(&mut pool, &mut extracted_files, &mut accepted_identities);
+            pool.abort();
+            drained
+        }
     } else {
         Ok(())
     };

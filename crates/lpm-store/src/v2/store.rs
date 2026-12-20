@@ -35,7 +35,7 @@ use super::finalize_permits::v2_finalize_limiter;
 use super::fs_util::{
     copy_dir_recursively, create_dir_symlink, create_tmp_dir_locked, ensure_store_tier_dir_locked,
     ensure_store_tier_dir_locked_once, harden_store_tier_once_if_present,
-    invalidate_hardened_store_tier, materialize_into_with_integrity_and_hardlinks, tmp_sibling,
+    invalidate_hardened_store_tier, materialize_into_with_integrity, tmp_sibling,
 };
 use super::integrity::MetadataBasis;
 pub use super::integrity::{
@@ -904,7 +904,6 @@ pub struct Store {
     migration_paths: Option<StoreV2Paths>,
     object_integrity_policy: ObjectIntegrityPolicy,
     security_analysis_policy: SecurityAnalysisPolicy,
-    hardlink_materialization: bool,
     stream_staging_swept: Arc<std::sync::atomic::AtomicBool>,
     warm_index: Arc<WarmIndexCell>,
     bypass_warm_index: bool,
@@ -1120,9 +1119,6 @@ impl Store {
             migration_paths: Some(StoreV2Paths::from_lpm_root_v3(lpm_root)),
             object_integrity_policy,
             security_analysis_policy,
-            hardlink_materialization: default_hardlink_materialization_from_env(
-                object_integrity_policy,
-            ),
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
@@ -1177,9 +1173,6 @@ impl Store {
             migration_paths: Some(StoreV2Paths::from_lpm_root(lpm_root)),
             object_integrity_policy,
             security_analysis_policy,
-            hardlink_materialization: default_hardlink_materialization_from_env(
-                object_integrity_policy,
-            ),
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
@@ -1230,7 +1223,6 @@ impl Store {
             migration_paths: None,
             object_integrity_policy,
             security_analysis_policy,
-            hardlink_materialization: false,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
@@ -1274,7 +1266,6 @@ impl Store {
             migration_paths: None,
             object_integrity_policy,
             security_analysis_policy,
-            hardlink_materialization: false,
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
@@ -1295,13 +1286,6 @@ impl Store {
             #[cfg(test)]
             stream_staging_hooks: StreamStagingHooks::default(),
         }
-    }
-
-    /// Enable or disable read-only hardlink materialization when CoW cloning
-    /// is unavailable.
-    pub fn with_hardlink_materialization(mut self, enabled: bool) -> Self {
-        self.hardlink_materialization = enabled;
-        self
     }
 
     #[inline]
@@ -2679,24 +2663,48 @@ impl Store {
             }
             (None, _) => None,
         };
-        let oversized_sources: std::cell::RefCell<Vec<(PathBuf, u64)>> =
-            std::cell::RefCell::new(Vec::new());
+        type DeferredSourceList = (
+            Vec<Option<(PathBuf, u64)>>,
+            std::collections::HashMap<PathBuf, usize>,
+        );
+        let oversized_sources: std::cell::RefCell<DeferredSourceList> =
+            std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
         let inspect_entry = |entry: lpm_extractor::EntryInfo<'_>| {
             if !source_analysis_enabled {
                 return;
             }
             analyzer.borrow_mut().note_entry(entry.relative_path);
             if let Some(bytes) = entry.bytes {
-                analyzer.borrow_mut().feed(entry.relative_path, bytes);
-            } else {
-                oversized_sources
+                // If an earlier duplicate archive entry was deferred, drop it
+                // now that the newer bytes have been analyzed in memory.
+                let mut deferred = oversized_sources.borrow_mut();
+                if let Some(idx) = deferred.1.remove(entry.relative_path) {
+                    deferred.0[idx] = None;
+                }
+                drop(deferred);
+                analyzer
                     .borrow_mut()
-                    .push((entry.relative_path.to_path_buf(), entry.size));
+                    .feed_in_memory_entry(entry.relative_path, bytes);
+            } else if lpm_security::behavioral::PackageAnalyzer::needs_deferred_disk_inspection(
+                entry.relative_path,
+                entry.size,
+            ) {
+                let mut deferred = oversized_sources.borrow_mut();
+                if let Some(&idx) = deferred.1.get(entry.relative_path) {
+                    deferred.0[idx] = Some((entry.relative_path.to_path_buf(), entry.size));
+                } else {
+                    let idx = deferred.0.len();
+                    let owned = entry.relative_path.to_path_buf();
+                    deferred.0.push(Some((owned.clone(), entry.size)));
+                    deferred.1.insert(owned, idx);
+                }
             }
         };
         let buffer_predicate = |path: &Path, size: u64| {
             source_analysis_enabled
-                && lpm_security::behavioral::PackageAnalyzer::should_buffer_source(path, size)
+                && lpm_security::behavioral::PackageAnalyzer::should_buffer_for_in_memory_inspection(
+                    path, size,
+                )
         };
         let extract_result = if !source_analysis_enabled {
             let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
@@ -2927,7 +2935,7 @@ impl Store {
         if source_analysis_enabled {
             let security_start = std::time::Instant::now();
             let mut analyzer = analyzer.into_inner();
-            for (rel_path, size) in oversized_sources.into_inner() {
+            for (rel_path, size) in oversized_sources.into_inner().0.into_iter().flatten() {
                 analyzer.feed_oversized_source_file(&rel_path, &tmp_dir.join(&rel_path), size);
             }
             timings.source_scan_ns = analyzer.source_scan_ns();
@@ -4073,10 +4081,6 @@ impl Store {
                 fresh_object_integrity: fresh_object_digest,
                 tree_digest: cas_tree_digest.as_deref(),
                 allow_parallel_files: !self.uses_serialized_volume_metadata(),
-                allow_hardlinks: self.hardlink_materialization
-                    && !local_source
-                    && post_stage.is_none()
-                    && policy == ObjectIntegrityPolicy::Source,
                 local_source,
                 records_clone_change_times: self.records_clone_change_times(),
                 // Replacing an edited entry shows something edits this
@@ -5487,17 +5491,6 @@ impl Store {
     }
 }
 
-fn default_hardlink_materialization_from_env(policy: ObjectIntegrityPolicy) -> bool {
-    if policy != ObjectIntegrityPolicy::Source {
-        return false;
-    }
-    match std::env::var("LPM_STORE_HARDLINK").ok().as_deref() {
-        Some("0" | "false" | "FALSE" | "off" | "OFF") => false,
-        Some("1" | "true" | "TRUE" | "on" | "ON") => true,
-        _ => cfg!(any(target_os = "linux", windows)),
-    }
-}
-
 struct PopulateObject<'a> {
     dir: &'a Path,
     materialize_dir: &'a Path,
@@ -5507,7 +5500,6 @@ struct PopulateObject<'a> {
     fresh_object_integrity: Option<&'a FreshObjectIntegrity>,
     tree_digest: Option<&'a str>,
     allow_parallel_files: bool,
-    allow_hardlinks: bool,
     local_source: bool,
     records_clone_change_times: bool,
     records_clone_guard: bool,
@@ -5607,13 +5599,12 @@ fn populate_into(
     let clone_started_nanos = super::integrity::now_nanos();
     let materialized_metadata_integrity = match adopted {
         Some(digests) => Some(digests),
-        None => materialize_into_with_integrity_and_hardlinks(
+        None => materialize_into_with_integrity(
             object.materialize_dir,
             &pkg_dir,
             local_source,
             object.fresh_object_integrity.is_none(),
             object.allow_parallel_files,
-            object.allow_hardlinks,
         )?,
     };
     timings.materialize_ms = materialize_start.elapsed().as_millis();

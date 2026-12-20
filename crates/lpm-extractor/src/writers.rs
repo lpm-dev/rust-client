@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 pub(super) const MAX_ENTRY_BYTES: usize = 512 * 1024;
 pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_ENTRIES: usize = 64;
-const JOB_BATCH_MAX_FILES: usize = 16;
+const JOB_BATCH_MAX_FILES: usize = 8;
 const JOB_BATCH_MAX_BYTES: usize = 128 * 1024;
 const MAX_WRITER_POOLS: usize = 4;
 static ACTIVE_WRITER_POOLS: AtomicUsize = AtomicUsize::new(0);
@@ -195,7 +195,10 @@ impl WriterSetup {
                 let Some(admission) =
                     WriterAdmission::acquire(&ACTIVE_WRITER_POOLS, writer_pool_capacity())
                 else {
-                    *self = Self::Disabled;
+                    // Retry after another 64 files instead of permanently
+                    // latching serial mode when a burst of small packages
+                    // temporarily saturates the pool limit.
+                    *minimum = extracted.saturating_add(64);
                     return None;
                 };
                 let pool = WriterPool::new_with_hooks(
@@ -643,16 +646,27 @@ impl WriterPool {
     }
 
     pub(super) fn finish(mut self) -> Result<(), LpmError> {
-        self.join()
+        self.join(true)
     }
 
-    fn join(&mut self) -> Result<(), LpmError> {
+    /// Discard unsent queued jobs and join workers quickly when extraction
+    /// already failed on the archive reader thread.
+    pub(super) fn abort(mut self) {
+        let _ = self.join(false);
+    }
+
+    fn join(&mut self, flush_pending: bool) -> Result<(), LpmError> {
         {
             let mut batch = self
                 .pending_batch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = batch.flush();
+            if flush_pending {
+                let _ = batch.flush();
+            } else {
+                batch.jobs.clear();
+                batch.bytes = 0;
+            }
             batch.sender.take();
         }
         let mut failed = false;
@@ -669,7 +683,7 @@ impl WriterPool {
 
 impl Drop for WriterPool {
     fn drop(&mut self) {
-        let _ = self.join();
+        let _ = self.join(false);
     }
 }
 

@@ -813,7 +813,7 @@ fn an_entry_too_large_for_the_writers_is_written_while_earlier_writes_are_blocke
 
 #[test]
 fn private_staging_in_memory_inspector_matches_standard_digests_and_buffers_requested_entries() {
-    let entries: Vec<(String, Vec<u8>)> = (0..120)
+    let mut entries: Vec<(String, Vec<u8>)> = (0..120)
         .map(|i| {
             let ext = if i % 3 == 0 { "js" } else { "d.ts" };
             (
@@ -822,6 +822,12 @@ fn private_staging_in_memory_inspector_matches_standard_digests_and_buffers_requ
             )
         })
         .collect();
+    // Place a 600 KiB JS entry (> writers::MAX_ENTRY_BYTES) after the writer
+    // pool is active to verify mid-sized entries still honor buffer_predicate.
+    let mut mid_sized_js = b"require('child_process').exec('echo hi');\n// ".to_vec();
+    mid_sized_js.resize(600 * 1024, b'a');
+    entries.push(("zz-mid-sized.js".to_string(), mid_sized_js));
+
     let entry_refs: Vec<(&str, &[u8])> = entries
         .iter()
         .map(|(p, b)| (p.as_str(), b.as_slice()))
@@ -830,6 +836,7 @@ fn private_staging_in_memory_inspector_matches_standard_digests_and_buffers_requ
 
     let baseline_dir = tempfile::tempdir().unwrap();
     let private_dir = tempfile::tempdir().unwrap();
+    let forced_pool_dir = tempfile::tempdir().unwrap();
 
     let mut baseline_seen = 0usize;
     let mut baseline_js_bytes = 0usize;
@@ -861,10 +868,50 @@ fn private_staging_in_memory_inspector_matches_standard_digests_and_buffers_requ
     )
     .unwrap();
 
+    // Force an active writer pool regardless of RLIMIT_NOFILE so the parallel
+    // mid-sized buffering branch is always exercised.
+    let mut forced_seen = 0usize;
+    let mut forced_js_bytes = 0usize;
+    let mut saw_mid_sized_bytes = false;
+    let forced = extract_tar_archive_with_writers::<_, _, _, _, ExtractedFileDigest>(
+        GzDecoder::new(archive.as_slice()),
+        forced_pool_dir.path(),
+        DEFAULT_EXTRACTION_LIMITS,
+        true,
+        |path, _| path.extension().and_then(|e| e.to_str()) == Some("js"),
+        |info| {
+            forced_seen += 1;
+            if let Some(bytes) = info.bytes {
+                forced_js_bytes += bytes.len();
+                if info.relative_path == Path::new("zz-mid-sized.js") {
+                    saw_mid_sized_bytes = bytes.len() == 600 * 1024;
+                }
+            }
+        },
+        InspectionMode::PrivateStagingInMemory,
+        |mut reader| {
+            io::copy(&mut reader, &mut io::sink())
+                .map(|_| ())
+                .map_err(Into::into)
+        },
+        crate::writers::WriterSetup::Ready(WriterPool::new(2).unwrap()),
+    )
+    .unwrap();
+
     assert_eq!(private_seen, baseline_seen);
     assert_eq!(private_js_bytes, baseline_js_bytes);
+    assert_eq!(forced_seen, baseline_seen);
+    assert_eq!(forced_js_bytes, baseline_js_bytes);
+    assert!(
+        saw_mid_sized_bytes,
+        "mid-sized (>512 KiB) JS entry must still receive buffered bytes while parallel writers are active"
+    );
     assert_eq!(
         digest_summary(&private.files),
+        digest_summary(&baseline.files)
+    );
+    assert_eq!(
+        digest_summary(&forced.records),
         digest_summary(&baseline.files)
     );
     #[cfg(any(unix, windows))]
