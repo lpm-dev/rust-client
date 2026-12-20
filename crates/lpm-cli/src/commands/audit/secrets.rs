@@ -145,94 +145,117 @@ struct PackageRoots {
 }
 
 const PARALLEL_SECRET_SCAN_THRESHOLD: usize = 8;
+const PARALLEL_SECRET_SCAN_MAX_THREADS: usize = 8;
 
 fn scan_installed_packages(
     project_dir: &Path,
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<(usize, Vec<(String, SecretScanResult)>), LpmError> {
     let packages = discover_installed_packages(project_dir, lpm_root)?;
+    scan_packages_with_limits(
+        packages,
+        lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FILES,
+        lpm_security::behavioral::secrets::SECRET_SCAN_MAX_BYTES,
+        lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FINDINGS,
+    )
+}
+
+fn scan_packages_with_limits(
+    packages: Vec<InstalledPackage>,
+    max_files: usize,
+    max_bytes: u64,
+    max_findings: usize,
+) -> Result<(usize, Vec<(String, SecretScanResult)>), LpmError> {
     let total_packages = packages.len();
     if total_packages < PARALLEL_SECRET_SCAN_THRESHOLD {
-        let mut budget = SecretScanBudget::for_operation();
-        let mut packages_with_secrets = Vec::with_capacity(total_packages.min(128));
-        for package in packages {
-            let result = scan_directory_with_budget(&package.directory, &mut budget);
-            if let Some(limit) = result.limit_exceeded.or_else(|| budget.exceeded()) {
-                return Err(secret_scan_limit_error(limit));
-            }
-            if let Some(reason) = &result.incomplete_reason {
-                return Err(LpmError::Audit(format!(
-                    "secret scan incomplete for {}: {reason}; no clean result was reported",
-                    package.name
-                )));
-            }
-            if result.has_secrets() {
-                packages_with_secrets.push((package.name, result));
-            }
-        }
-        return Ok((total_packages, packages_with_secrets));
+        let mut budget = SecretScanBudget::for_limits_shared(max_files, max_bytes, max_findings);
+        return scan_packages_serial(packages, &mut budget);
     }
 
+    let worker_threads = lpm_common::resources::effective_cpu_count()
+        .min(PARALLEL_SECRET_SCAN_MAX_THREADS)
+        .min(total_packages)
+        .max(1);
+    if worker_threads <= 1 {
+        let mut budget = SecretScanBudget::for_limits_shared(max_files, max_bytes, max_findings);
+        return scan_packages_serial(packages, &mut budget);
+    }
+
+    let Ok(pool) = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_threads)
+        .build()
+    else {
+        let mut budget = SecretScanBudget::for_limits_shared(max_files, max_bytes, max_findings);
+        return scan_packages_serial(packages, &mut budget);
+    };
+
     use rayon::prelude::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let files_used = AtomicUsize::new(0);
-    let bytes_used = AtomicU64::new(0);
-    let findings_used = AtomicUsize::new(0);
-    let aborted = AtomicBool::new(false);
+    let shared_budget = SecretScanBudget::for_limits_shared(max_files, max_bytes, max_findings);
+    let earliest_error_idx = AtomicUsize::new(usize::MAX);
 
-    let outcomes: Vec<Result<Option<(String, SecretScanResult)>, LpmError>> = packages
-        .into_par_iter()
-        .map(|package| {
-            if aborted.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            let mut pkg_budget = SecretScanBudget::for_operation();
-            let result = scan_directory_with_budget(&package.directory, &mut pkg_budget);
-            if let Some(limit) = result.limit_exceeded.or_else(|| pkg_budget.exceeded()) {
-                aborted.store(true, Ordering::Relaxed);
-                return Err(secret_scan_limit_error(limit));
-            }
-            if let Some(reason) = &result.incomplete_reason {
-                aborted.store(true, Ordering::Relaxed);
-                return Err(LpmError::Audit(format!(
-                    "secret scan incomplete for {}: {reason}; no clean result was reported",
-                    package.name
-                )));
-            }
-            let total_files = files_used
-                .fetch_add(pkg_budget.consumed_files(), Ordering::Relaxed)
-                .saturating_add(pkg_budget.consumed_files());
-            if total_files > lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FILES {
-                aborted.store(true, Ordering::Relaxed);
-                return Err(secret_scan_limit_error(SecretScanLimit::Files));
-            }
-            let total_bytes = bytes_used
-                .fetch_add(pkg_budget.consumed_bytes(), Ordering::Relaxed)
-                .saturating_add(pkg_budget.consumed_bytes());
-            if total_bytes > lpm_security::behavioral::secrets::SECRET_SCAN_MAX_BYTES {
-                aborted.store(true, Ordering::Relaxed);
-                return Err(secret_scan_limit_error(SecretScanLimit::Bytes));
-            }
-            let new_findings = result.matches.len();
-            if new_findings > 0 {
-                let total_findings = findings_used
-                    .fetch_add(new_findings, Ordering::Relaxed)
-                    .saturating_add(new_findings);
-                if total_findings > lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FINDINGS {
-                    aborted.store(true, Ordering::Relaxed);
-                    return Err(secret_scan_limit_error(SecretScanLimit::Findings));
+    let outcomes: Vec<Result<Option<(String, SecretScanResult)>, LpmError>> = pool.install(|| {
+        packages
+            .into_par_iter()
+            .enumerate()
+            .map(|(idx, package)| {
+                if idx > earliest_error_idx.load(Ordering::Acquire) {
+                    return Ok(None);
                 }
-                return Ok(Some((package.name, result)));
-            }
-            Ok(None)
-        })
-        .collect();
+                if let Some(limit) = shared_budget.exceeded() {
+                    earliest_error_idx.fetch_min(idx, Ordering::AcqRel);
+                    return Err(secret_scan_limit_error(limit));
+                }
+                let mut worker_budget = shared_budget.clone();
+                let result = scan_directory_with_budget(&package.directory, &mut worker_budget);
+                if let Some(limit) = result.limit_exceeded.or_else(|| worker_budget.exceeded()) {
+                    earliest_error_idx.fetch_min(idx, Ordering::AcqRel);
+                    return Err(secret_scan_limit_error(limit));
+                }
+                if let Some(reason) = &result.incomplete_reason {
+                    earliest_error_idx.fetch_min(idx, Ordering::AcqRel);
+                    return Err(LpmError::Audit(format!(
+                        "secret scan incomplete for {}: {reason}; no clean result was reported",
+                        package.name
+                    )));
+                }
+                if result.has_secrets() {
+                    return Ok(Some((package.name, result)));
+                }
+                Ok(None)
+            })
+            .collect()
+    });
 
     let mut packages_with_secrets = Vec::with_capacity(total_packages.min(128));
     for outcome in outcomes {
         if let Some(found) = outcome? {
             packages_with_secrets.push(found);
+        }
+    }
+    Ok((total_packages, packages_with_secrets))
+}
+
+fn scan_packages_serial(
+    packages: Vec<InstalledPackage>,
+    budget: &mut SecretScanBudget,
+) -> Result<(usize, Vec<(String, SecretScanResult)>), LpmError> {
+    let total_packages = packages.len();
+    let mut packages_with_secrets = Vec::with_capacity(total_packages.min(128));
+    for package in packages {
+        let result = scan_directory_with_budget(&package.directory, budget);
+        if let Some(limit) = result.limit_exceeded.or_else(|| budget.exceeded()) {
+            return Err(secret_scan_limit_error(limit));
+        }
+        if let Some(reason) = &result.incomplete_reason {
+            return Err(LpmError::Audit(format!(
+                "secret scan incomplete for {}: {reason}; no clean result was reported",
+                package.name
+            )));
+        }
+        if result.has_secrets() {
+            packages_with_secrets.push((package.name, result));
         }
     }
     Ok((total_packages, packages_with_secrets))
@@ -469,4 +492,130 @@ fn package_display_name(package: &Path) -> Option<String> {
         .get("name")?
         .as_str()
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_stripe_key(seed: usize) -> String {
+        format!("sk_live_{seed:024}")
+    }
+
+    fn build_packages(
+        root: &Path,
+        count: usize,
+        secret_indices: &[usize],
+    ) -> Vec<InstalledPackage> {
+        let mut packages = Vec::with_capacity(count);
+        for idx in 0..count {
+            let dir = root.join(format!("pkg-{idx:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let content = if secret_indices.contains(&idx) {
+                format!("export const KEY = \"{}\";\n", fake_stripe_key(idx))
+            } else {
+                format!("export const ok = {idx};\n")
+            };
+            std::fs::write(dir.join("index.js"), content).unwrap();
+            packages.push(InstalledPackage {
+                name: format!("pkg-{idx:02}"),
+                directory: dir,
+            });
+        }
+        packages
+    }
+
+    #[test]
+    fn parallel_secret_scan_preserves_discovery_order_matching_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = build_packages(dir.path(), 12, &[1, 4, 7, 11]);
+        let serial_packages: Vec<InstalledPackage> = packages
+            .iter()
+            .map(|p| InstalledPackage {
+                name: p.name.clone(),
+                directory: p.directory.clone(),
+            })
+            .collect();
+
+        let (par_total, par_found) = scan_packages_with_limits(
+            packages,
+            lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FILES,
+            lpm_security::behavioral::secrets::SECRET_SCAN_MAX_BYTES,
+            lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FINDINGS,
+        )
+        .unwrap();
+        let mut serial_budget = SecretScanBudget::for_operation();
+        let (ser_total, ser_found) =
+            scan_packages_serial(serial_packages, &mut serial_budget).unwrap();
+
+        assert_eq!(par_total, ser_total);
+        let par_names: Vec<_> = par_found.iter().map(|(name, _)| name.as_str()).collect();
+        let ser_names: Vec<_> = ser_found.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(par_names, vec!["pkg-01", "pkg-04", "pkg-07", "pkg-11"]);
+        assert_eq!(par_names, ser_names);
+    }
+
+    #[test]
+    fn parallel_secret_scan_enforces_shared_file_and_finding_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = build_packages(dir.path(), 12, &(0..12).collect::<Vec<_>>());
+        let err = scan_packages_with_limits(packages, 250_000, 512 * 1024 * 1024, 5).unwrap_err();
+        assert!(
+            err.to_string().contains("finding limit"),
+            "expected finding limit error, got: {err}"
+        );
+
+        let dir_files = tempfile::tempdir().unwrap();
+        let file_packages = build_packages(dir_files.path(), 12, &[]);
+        let err =
+            scan_packages_with_limits(file_packages, 6, 512 * 1024 * 1024, 10_000).unwrap_err();
+        assert!(
+            err.to_string().contains("file limit"),
+            "expected file limit error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_secret_scan_reports_earliest_incomplete_package_deterministically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let packages = build_packages(dir.path(), 12, &[]);
+        for idx in [2usize, 8, 10] {
+            let locked = packages[idx].directory.join("unreadable.js");
+            std::fs::write(&locked, "secret").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        // Skip assertion if running as root where mode 000 is still readable.
+        if std::fs::read(packages[2].directory.join("unreadable.js")).is_ok() {
+            return;
+        }
+
+        for _ in 0..10 {
+            let cloned: Vec<InstalledPackage> = packages
+                .iter()
+                .map(|p| InstalledPackage {
+                    name: p.name.clone(),
+                    directory: p.directory.clone(),
+                })
+                .collect();
+            let err = scan_packages_with_limits(
+                cloned,
+                lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FILES,
+                lpm_security::behavioral::secrets::SECRET_SCAN_MAX_BYTES,
+                lpm_security::behavioral::secrets::SECRET_SCAN_MAX_FINDINGS,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("pkg-02"),
+                "earliest incomplete package in discovery order must be reported, got: {err}"
+            );
+        }
+
+        for idx in [2usize, 8, 10] {
+            let locked = packages[idx].directory.join("unreadable.js");
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600));
+        }
+    }
 }
