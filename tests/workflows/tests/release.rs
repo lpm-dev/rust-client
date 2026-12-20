@@ -4450,6 +4450,112 @@ async fn release_publish_refuses_catalog_drift_between_member_uploads() {
 }
 
 #[tokio::test]
+async fn release_publish_refuses_catalog_drift_on_already_published_member_after_upload() {
+    let project = TempProject::empty(
+        r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"],"catalogs":{"default":{"react":"^18.0.0"}}}"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@lpm.dev/acme.core","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@lpm.dev/acme.app","version":"1.0.0","dependencies":{"@lpm.dev/acme.core":"workspace:^","react":"catalog:"}}"#,
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/package/publish-preflight"))
+        .and(query_param("name", "@lpm.dev/acme.core"))
+        .and(query_param("version", "1.0.0"))
+        .respond_with(AvailableLpmPublishPreflight)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/package/publish-preflight"))
+        .and(query_param("name", "@lpm.dev/acme.app"))
+        .and(query_param("version", "1.0.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "name": "@lpm.dev/acme.app",
+            "version": "1.0.0",
+            "packageExists": true
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/acme.app"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "@lpm.dev/acme.app",
+            "description": "existing package",
+            "latestVersion": "1.0.0",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "@lpm.dev/acme.app",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": "https://example.com/app-1.0.0.tgz",
+                        "integrity": "sha512-test"
+                    },
+                    "dependencies": {}
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "test@example.com",
+            "profile_username": "acme",
+            "email": "test@example.com",
+            "plan_tier": "pro",
+            "mfa_enabled": false,
+            "has_pool_access": true,
+            "usage": { "storage_bytes": 0, "private_packages": 0 },
+            "limits": { "storageBytes": 1_000_000, "privatePackages": 100 },
+            "organizations": []
+        })))
+        .mount(&server)
+        .await;
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    mount_tarball_uploads(&server).await;
+    Mock::given(method("PUT"))
+        .and(path_regex("/api/registry/.*"))
+        .respond_with(RewriteManifestAfterFirstPublish {
+            attempts: std::sync::Arc::clone(&attempts),
+            manifest_path: project.path().join("package.json"),
+            replacement: r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"],"catalogs":{"default":{"react":"^19.0.0"}}}"#.to_string(),
+        })
+        .mount(&server)
+        .await;
+
+    let output = lpm_with_registry(&project, &server.uri())
+        .args(["release", "publish", "--all", "--lpm", "--yes", "--json"])
+        .output()
+        .expect("run release publish across post-upload catalog drift");
+
+    assert!(
+        !output.status.success(),
+        "release publish skipped an already-published member after catalog drift\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(envelope["results"][0]["status"], "published");
+    assert_eq!(envelope["results"][1]["status"], "failed");
+    assert!(
+        envelope["results"][1]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("catalog") && error.contains("changed")),
+        "release publish returned the wrong catalog drift error: {envelope:#}"
+    );
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn release_publish_reuses_one_lpm_whoami_for_shared_auth_members() {
     let project = TempProject::empty(
         r#"{"name":"root","private":true,"version":"0.0.0","workspaces":["packages/*"]}"#,

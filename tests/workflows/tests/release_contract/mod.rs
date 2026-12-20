@@ -718,9 +718,9 @@ async fn release_publish_ships_member_skills_without_rewriting_member_manifests(
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     let scans = stderr.matches("publish workspace name scan").count();
-    assert!(
-        scans <= 1,
-        "expected zero initial name-rescan passes and at most one refresh, got {scans}: {stderr}"
+    assert_eq!(
+        scans, 0,
+        "expected zero workspace name-rescan passes when nothing mutates the workspace, got {scans}: {stderr}"
     );
 }
 

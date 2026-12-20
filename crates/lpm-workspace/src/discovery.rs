@@ -231,16 +231,21 @@ pub fn discover_release_workspace_with_generation_from_open_root(
         root_path,
         root_dir,
         start_dir,
-        read_release_member_from_open_dir_with_generation,
+        |dir, rel, display| {
+            read_release_member_from_open_dir_with_generation(dir, rel, display)
+                .map(|(pkg, generation)| (pkg, Some(generation)))
+        },
         true,
         true,
     )?
     else {
         return Ok(None);
     };
+    let root_generations = discovered.root_generations.ok_or_else(|| {
+        WorkspaceError::Io("missing captured root workspace generations".to_string())
+    })?;
     let root = build_generation_tree_from_captured(
-        root_dir,
-        discovered.root_generations,
+        root_generations,
         discovered.member_scan.directory_paths,
         discovered.member_scan.dir_generations,
         discovered.member_scan.member_paths,
@@ -262,7 +267,7 @@ struct DiscoveredWorkspaceInner {
     workspace: Workspace,
     inclusions: Vec<WorkspaceGlob>,
     exclusions: Vec<WorkspaceGlob>,
-    root_generations: RootManifestGenerations,
+    root_generations: Option<RootManifestGenerations>,
     member_scan: WorkspaceMemberScan,
     member_file_generations: HashMap<PathBuf, WorkspaceMetadataGeneration>,
 }
@@ -280,10 +285,14 @@ where
         &cap_std::fs::Dir,
         &Path,
         &Path,
-    ) -> Result<(PackageJson, WorkspaceMetadataGeneration), WorkspaceError>,
+    ) -> Result<(PackageJson, Option<WorkspaceMetadataGeneration>), WorkspaceError>,
 {
     let (root_package, pnpm_workspace, root_generations) =
-        read_workspace_root_from_open_dir_with_generation(root_path, root_dir)?;
+        read_workspace_root_from_open_dir_with_generation(
+            root_path,
+            root_dir,
+            capture_generations,
+        )?;
     let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
     if globs.is_empty() {
         return Ok(None);
@@ -313,6 +322,12 @@ where
         let (package, manifest_gen) =
             read_member(&directory, Path::new("package.json"), &display_path)?;
         if capture_generations {
+            let manifest_gen = manifest_gen.ok_or_else(|| {
+                WorkspaceError::Io(format!(
+                    "missing captured manifest generation for {}",
+                    relative.display()
+                ))
+            })?;
             member_file_generations.insert(relative.clone(), manifest_gen);
         }
         members.push(WorkspaceMember {
@@ -354,27 +369,11 @@ fn discover_workspace_with_member_reader(
     read_member: fn(&cap_std::fs::Dir, &Path, &Path) -> Result<PackageJson, WorkspaceError>,
     require_unique_names: bool,
 ) -> Result<Option<Workspace>, WorkspaceError> {
-    let dummy_gen = WorkspaceMetadataGeneration {
-        len: 0,
-        modified: cap_std::time::SystemTime::from_std(std::time::UNIX_EPOCH),
-        #[cfg(unix)]
-        device: 0,
-        #[cfg(unix)]
-        inode: 0,
-        #[cfg(unix)]
-        changed_seconds: 0,
-        #[cfg(unix)]
-        changed_nanoseconds: 0,
-        #[cfg(windows)]
-        creation_time: 0,
-        #[cfg(windows)]
-        attributes: 0,
-    };
     Ok(discover_workspace_inner(
         root_path,
         root_dir,
         start_dir,
-        |dir, rel, display| read_member(dir, rel, display).map(|pkg| (pkg, dummy_gen.clone())),
+        |dir, rel, display| read_member(dir, rel, display).map(|pkg| (pkg, None)),
         require_unique_names,
         false,
     )?
@@ -565,7 +564,10 @@ pub fn capture_publish_workspace_generation_from_open_root(
     expected_member_paths: &[PathBuf],
 ) -> Result<PublishWorkspaceGeneration, WorkspaceError> {
     let (root_package, pnpm_workspace, root_generations) =
-        read_workspace_root_from_open_dir_with_generation(root_path, root_dir)?;
+        read_workspace_root_from_open_dir_with_generation(root_path, root_dir, true)?;
+    let root_generations = root_generations.ok_or_else(|| {
+        WorkspaceError::Io("missing captured root workspace generations".to_string())
+    })?;
     let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
     let (inclusions, exclusions) = compile_workspace_globs(root_path, &globs)?;
     let member_scan = discover_member_paths_from_open_root_with_options(
@@ -586,7 +588,6 @@ pub fn capture_publish_workspace_generation_from_open_root(
     )?;
 
     let root = build_generation_tree_from_captured(
-        root_dir,
         root_generations,
         member_scan.directory_paths,
         member_scan.dir_generations,
@@ -622,7 +623,7 @@ impl PublishWorkspaceGeneration {
     }
 
     fn is_current(&self, root_dir: &cap_std::fs::Dir) -> Result<bool, WorkspaceError> {
-        check_generation_dir_node(root_dir, &self.root)
+        check_generation_root(root_dir, &self.root)
     }
 }
 
@@ -761,7 +762,6 @@ fn capture_open_dir_generation(
 }
 
 fn build_generation_tree_from_captured(
-    root_dir: &cap_std::fs::Dir,
     root_generations: RootManifestGenerations,
     directory_paths: Vec<PathBuf>,
     mut dir_generations: HashMap<PathBuf, WorkspaceMetadataGeneration>,
@@ -800,24 +800,19 @@ fn build_generation_tree_from_captured(
         plan.get_or_insert_dir(&member_path)
             .add_file(std::ffi::OsStr::new("package.json"), manifest_gen);
     }
-    finalize_generation_dir_node(root_dir, plan, &mut dir_generations)
+    finalize_generation_dir_node(plan, &mut dir_generations)
 }
 
 fn finalize_generation_dir_node(
-    root_dir: &cap_std::fs::Dir,
     plan: GenerationDirPlan,
     dir_generations: &mut HashMap<PathBuf, WorkspaceMetadataGeneration>,
 ) -> Result<GenerationDirNode, WorkspaceError> {
-    let metadata = match dir_generations.remove(&plan.relative_path) {
-        Some(meta) => meta,
-        None => {
-            let open_dir =
-                open_relative_directory(root_dir, &plan.relative_path)?.ok_or_else(|| {
-                    WorkspaceError::NotFound(plan.relative_path.display().to_string())
-                })?;
-            capture_open_dir_generation(&open_dir, &plan.relative_path)?
-        }
-    };
+    let metadata = dir_generations.remove(&plan.relative_path).ok_or_else(|| {
+        WorkspaceError::Io(format!(
+            "missing captured directory generation for {}",
+            plan.relative_path.display()
+        ))
+    })?;
     let files = plan
         .files
         .into_iter()
@@ -832,11 +827,7 @@ fn finalize_generation_dir_node(
         .collect();
     let mut children = Vec::with_capacity(plan.children.len());
     for child_plan in plan.children {
-        children.push(finalize_generation_dir_node(
-            root_dir,
-            child_plan,
-            dir_generations,
-        )?);
+        children.push(finalize_generation_dir_node(child_plan, dir_generations)?);
     }
     Ok(GenerationDirNode {
         name: plan.name,
@@ -854,57 +845,59 @@ fn is_directory_type_or_link_error(error: &std::io::Error) -> bool {
     ) {
         return true;
     }
+    // Windows ERROR_STOPPED_ON_SYMLINK (681), ERROR_TOO_MANY_LINKS (1142),
+    // and ERROR_DIRECTORY (267).
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(1239 | 267)) {
+    if matches!(error.raw_os_error(), Some(681 | 1142 | 267)) {
         return true;
     }
     false
 }
 
-fn check_generation_child(
+fn check_generation_leaf_dir(
     parent_dir: &cap_std::fs::Dir,
     child: &GenerationDirNode,
 ) -> Result<bool, WorkspaceError> {
-    use cap_fs_ext::DirExt as _;
-
-    if child.files.is_empty() && child.children.is_empty() {
-        let meta = match parent_dir.symlink_metadata(&child.name) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => {
-                return Err(WorkspaceError::Io(format!(
-                    "failed to inspect workspace generation path {}: {error}",
-                    child.relative_path.display()
-                )));
-            }
-        };
-        if !meta.is_dir()
-            || metadata_is_link_or_reparse(&meta)
-            || workspace_metadata_generation(&meta, &child.relative_path)? != child.metadata
-        {
-            return Ok(false);
+    let meta = match parent_dir.symlink_metadata(&child.name) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(WorkspaceError::Io(format!(
+                "failed to inspect workspace generation path {}: {error}",
+                child.relative_path.display()
+            )));
         }
-        return Ok(true);
-    }
-
-    let child_dir = match parent_dir.open_dir_nofollow(&child.name) {
-        Ok(child_dir) => child_dir,
-        Err(error) if is_directory_type_or_link_error(&error) => return Ok(false),
-        Err(error) => match parent_dir.symlink_metadata(&child.name) {
-            Ok(meta) if !meta.is_dir() || metadata_is_link_or_reparse(&meta) => return Ok(false),
-            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            _ => {
-                return Err(WorkspaceError::Io(format!(
-                    "failed to inspect workspace generation path {}: {error}",
-                    child.relative_path.display()
-                )));
-            }
-        },
     };
-    check_generation_dir_node(&child_dir, child)
+    if !meta.is_dir()
+        || metadata_is_link_or_reparse(&meta)
+        || workspace_metadata_generation(&meta, &child.relative_path)? != child.metadata
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
-fn check_generation_dir_node(
+fn open_generation_child_dir(
+    parent_dir: &cap_std::fs::Dir,
+    child: &GenerationDirNode,
+) -> Result<Option<cap_std::fs::Dir>, WorkspaceError> {
+    use cap_fs_ext::DirExt as _;
+
+    match parent_dir.open_dir_nofollow(&child.name) {
+        Ok(child_dir) => Ok(Some(child_dir)),
+        Err(error) if is_directory_type_or_link_error(&error) => Ok(None),
+        Err(error) => match parent_dir.symlink_metadata(&child.name) {
+            Ok(meta) if !meta.is_dir() || metadata_is_link_or_reparse(&meta) => Ok(None),
+            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(WorkspaceError::Io(format!(
+                "failed to inspect workspace generation path {}: {error}",
+                child.relative_path.display()
+            ))),
+        },
+    }
+}
+
+fn check_generation_dir_and_files(
     dir: &cap_std::fs::Dir,
     node: &GenerationDirNode,
 ) -> Result<bool, WorkspaceError> {
@@ -939,13 +932,65 @@ fn check_generation_dir_node(
             return Ok(false);
         }
     }
+    Ok(true)
+}
 
+fn check_generation_child(
+    parent_dir: &cap_std::fs::Dir,
+    child: &GenerationDirNode,
+) -> Result<bool, WorkspaceError> {
+    if child.files.is_empty() && child.children.is_empty() {
+        return check_generation_leaf_dir(parent_dir, child);
+    }
+    let Some(child_dir) = open_generation_child_dir(parent_dir, child)? else {
+        return Ok(false);
+    };
+    check_generation_owned_dir(child_dir, child)
+}
+
+fn check_generation_root(
+    root_dir: &cap_std::fs::Dir,
+    node: &GenerationDirNode,
+) -> Result<bool, WorkspaceError> {
+    if !check_generation_dir_and_files(root_dir, node)? {
+        return Ok(false);
+    }
     for child in &node.children {
-        if !check_generation_child(dir, child)? {
+        if !check_generation_child(root_dir, child)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn check_generation_owned_dir(
+    mut dir: cap_std::fs::Dir,
+    mut node: &GenerationDirNode,
+) -> Result<bool, WorkspaceError> {
+    // Drop the parent handle before descending into the final (or sole) child
+    // so deep directory chains stay in O(1) open descriptors.
+    loop {
+        if !check_generation_dir_and_files(&dir, node)? {
+            return Ok(false);
+        }
+        let Some((last, rest)) = node.children.split_last() else {
+            return Ok(true);
+        };
+        for child in rest {
+            if !check_generation_child(&dir, child)? {
+                return Ok(false);
+            }
+        }
+        if last.files.is_empty() && last.children.is_empty() {
+            return check_generation_leaf_dir(&dir, last);
+        }
+        let Some(next_dir) = open_generation_child_dir(&dir, last)? else {
+            return Ok(false);
+        };
+        drop(dir);
+        dir = next_dir;
+        node = last;
+    }
 }
 
 fn workspace_metadata_generation(
@@ -1713,15 +1758,20 @@ fn read_workspace_root_from_open_dir_unmerged(
 fn read_workspace_root_from_open_dir_with_generation(
     root_path: &Path,
     root_dir: &cap_std::fs::Dir,
+    capture_generations: bool,
 ) -> Result<
     (
         PackageJson,
         Option<PnpmWorkspaceConfig>,
-        RootManifestGenerations,
+        Option<RootManifestGenerations>,
     ),
     WorkspaceError,
 > {
-    let root_dir_gen = capture_open_dir_generation(root_dir, Path::new(""))?;
+    let root_dir_gen = if capture_generations {
+        Some(capture_open_dir_generation(root_dir, Path::new("."))?)
+    } else {
+        None
+    };
     let (mut root_package, package_json_gen) = read_package_json_from_open_dir_with_generation(
         root_dir,
         Path::new("package.json"),
@@ -1747,16 +1797,13 @@ fn read_workspace_root_from_open_dir_with_generation(
     if let Some(yarnrc_catalogs) = yarnrc_catalogs {
         merge_yarnrc_catalogs(&mut root_package, &yarnrc_catalogs);
     }
-    Ok((
-        root_package,
-        pnpm_workspace,
-        RootManifestGenerations {
-            root_dir: root_dir_gen,
-            package_json: package_json_gen,
-            pnpm_workspace: pnpm_gen,
-            yarnrc: yarnrc_gen,
-        },
-    ))
+    let generations = root_dir_gen.map(|root_dir| RootManifestGenerations {
+        root_dir,
+        package_json: package_json_gen,
+        pnpm_workspace: pnpm_gen,
+        yarnrc: yarnrc_gen,
+    });
+    Ok((root_package, pnpm_workspace, generations))
 }
 
 fn read_workspace_root_from_open_dir(
@@ -1764,7 +1811,7 @@ fn read_workspace_root_from_open_dir(
     root_dir: &cap_std::fs::Dir,
 ) -> Result<(PackageJson, Option<PnpmWorkspaceConfig>), WorkspaceError> {
     let (root_package, pnpm_workspace, _) =
-        read_workspace_root_from_open_dir_with_generation(root_path, root_dir)?;
+        read_workspace_root_from_open_dir_with_generation(root_path, root_dir, false)?;
     Ok((root_package, pnpm_workspace))
 }
 
@@ -1816,10 +1863,19 @@ fn read_release_member_from_open_dir_with_generation(
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
             let mut fields = serde_json::Map::new();
-            while let Some(key) = map.next_key::<String>()? {
-                match key.as_str() {
-                    "name"
-                    | "version"
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "name" => {
+                        if fields.contains_key("name") {
+                            return Err(serde::de::Error::custom("duplicate field `name`"));
+                        }
+                        let name: Option<String> = map.next_value()?;
+                        fields.insert(
+                            "name".to_string(),
+                            name.map_or(serde_json::Value::Null, serde_json::Value::String),
+                        );
+                    }
+                    "version"
                     | "dependencies"
                     | "devDependencies"
                     | "peerDependencies"
@@ -1827,12 +1883,12 @@ fn read_release_member_from_open_dir_with_generation(
                     | "catalog"
                     | "catalogs"
                     | "publishConfig" => {
-                        if fields.contains_key(&key) {
+                        if fields.contains_key(key.as_ref()) {
                             return Err(serde::de::Error::custom(format!(
                                 "duplicate field `{key}`"
                             )));
                         }
-                        fields.insert(key, map.next_value()?);
+                        fields.insert(key.into_owned(), map.next_value()?);
                     }
                     _ => {
                         map.next_value::<serde::de::IgnoredAny>()?;
@@ -5898,6 +5954,16 @@ catalogs:
         fs::create_dir_all(root.join("packages/pkg-00")).unwrap();
         fs::create_dir_all(root.join("packages/empty-leaf")).unwrap();
         fs::create_dir_all(root.join("tools")).unwrap();
+        #[cfg(unix)]
+        {
+            let past =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            let times = std::fs::FileTimes::new().set_modified(past);
+            std::fs::File::open(root.join("tools"))
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
         fs::write(
             root.join("packages/pkg-00/package.json"),
             r#"{"name":"@ws/pkg-00","version":"1.0.0"}"#,
@@ -5912,8 +5978,39 @@ catalogs:
                 .unwrap();
         assert!(generation.is_current(&root_dir).unwrap());
 
+        #[cfg(not(unix))]
+        std::thread::sleep(std::time::Duration::from_millis(25));
         fs::create_dir_all(root.join("tools/sub/new-pkg")).unwrap();
         assert!(!generation.is_current(&root_dir).unwrap());
+    }
+
+    #[test]
+    fn release_discovery_rejects_non_string_member_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("packages/bad")).unwrap();
+        fs::write(
+            root.join("packages/bad/package.json"),
+            r#"{"name":42,"version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let root_dir =
+            cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let Err(error) =
+            discover_release_workspace_with_generation_from_open_root(&root, &root_dir, &root)
+        else {
+            panic!("expected parse error for non-string member name");
+        };
+        assert!(
+            matches!(error, WorkspaceError::Parse(_)),
+            "expected parse error for non-string member name, got {error:?}"
+        );
     }
 
     #[cfg(unix)]

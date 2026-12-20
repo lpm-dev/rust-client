@@ -595,11 +595,10 @@ async fn plan_release_publish_under_workspace_lock(
 
 fn should_validate_workspace_generation(
     dry_run: bool,
-    index: usize,
     is_published: bool,
     needs_generation_check: bool,
 ) -> bool {
-    !dry_run && (needs_generation_check || (!is_published && index > 0))
+    !dry_run && (needs_generation_check || !is_published)
 }
 
 async fn publish_intent_members(
@@ -649,7 +648,6 @@ async fn publish_intent_members(
         let version = member.intent.package_version().to_string();
         let validate_workspace_generation = should_validate_workspace_generation(
             options.dry_run,
-            index,
             *is_published,
             needs_generation_check,
         );
@@ -1638,11 +1636,10 @@ mod tests {
     #[test]
     fn release_publish_validates_generation_before_uploads_and_after_publish_but_skips_consecutive_already_published()
      {
-        assert!(!should_validate_workspace_generation(false, 0, true, false));
-        assert!(!should_validate_workspace_generation(false, 1, true, false));
-        assert!(should_validate_workspace_generation(false, 2, false, false));
-        assert!(should_validate_workspace_generation(false, 3, true, true));
-        assert!(!should_validate_workspace_generation(true, 1, false, true));
+        assert!(should_validate_workspace_generation(false, false, false));
+        assert!(!should_validate_workspace_generation(false, true, false));
+        assert!(should_validate_workspace_generation(false, true, true));
+        assert!(!should_validate_workspace_generation(true, false, true));
     }
 }
 
