@@ -1,0 +1,1888 @@
+{
+  "schema": 1,
+  "measuredAt": "2026-12-20T08:23:24.652Z",
+  "harnessSha256": "f135f3f0d4b2af854ec33722376605bdd7ae0da2ebd1079aa624b68e29f13d7c",
+  "samples": 7,
+  "warmups": 2,
+  "orderScheme": "rotate-reverse-pairs-v1",
+  "host": {
+    "platform": "macos",
+    "osPlatform": "darwin",
+    "arch": "arm64",
+    "kernel": "27.2.0",
+    "cpu": "Apple M5 Pro",
+    "cpuCount": 18,
+    "memoryGiB": 48,
+    "filesystem": "apfs",
+    "lpmCommit": "4f91ff251",
+    "versions": {
+      "lpm": "0.90.0",
+      "bun": "1.5.0",
+      "pnpm": "12.23.0",
+      "npm": "12.0.2",
+      "node": "24.22.1"
+    },
+    "toolVersions": {
+      "oxfmt": "0.83.0",
+      "oxlint": "1.98.0",
+      "oxlint-tsgolint": "7.1.2000",
+      "typescript": "7.1.2",
+      "rolldown": "1.5.1",
+      "three": "0.187.0",
+      "esbuild": "0.28.2",
+      "tsx": "4.23.15"
+    }
+  },
+  "pinnedRepos": {
+    "prettier": {
+      "repo": "prettier/prettier",
+      "commit": "505faaa05e184559a406a2adc8597c838d64c2d1"
+    },
+    "vite": {
+      "repo": "vitejs/vite",
+      "commit": "e89f649086e1fe3b5a8fa73185bffafdae01ed41"
+    },
+    "hono": {
+      "repo": "honojs/hono",
+      "commit": "d21b2d8711dc2f88e45d86bf0fdbc0d910288965"
+    },
+    "effect": {
+      "repo": "Effect-TS/effect",
+      "commit": "62009306b802e4cb032a46b8f829e5b2759d0fdc"
+    }
+  },
+  "workloads": {
+    "fmt-prettier": {
+      "id": "fmt-prettier",
+      "meta": {
+        "repo": "prettier/prettier",
+        "commit": "505faaa05e184559a406a2adc8597c838d64c2d1",
+        "files": 7849
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 58,
+            "min": 51.4,
+            "max": 59.7
+          },
+          "memory": {
+            "n": 7,
+            "median": 52.9,
+            "min": 52.6,
+            "max": 54.9
+          },
+          "samplesWallMs": [
+            51.38,
+            56.09,
+            56.32,
+            59.72,
+            59.16,
+            58.04,
+            59.36
+          ],
+          "samplesPeakRssMiB": [
+            52.83,
+            52.77,
+            53.08,
+            52.89,
+            54.59,
+            54.91,
+            52.56
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 65.9,
+            "min": 59.2,
+            "max": 69
+          },
+          "memory": {
+            "n": 7,
+            "median": 44.6,
+            "min": 43.8,
+            "max": 45.9
+          },
+          "samplesWallMs": [
+            60.06,
+            59.2,
+            68.96,
+            65.9,
+            66.91,
+            65.88,
+            67.44
+          ],
+          "samplesPeakRssMiB": [
+            45.03,
+            44.56,
+            45.38,
+            44.5,
+            43.78,
+            44.64,
+            45.92
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 139.4,
+            "min": 138,
+            "max": 146.1
+          },
+          "memory": {
+            "n": 7,
+            "median": 142.4,
+            "min": 141.1,
+            "max": 143.5
+          },
+          "samplesWallMs": [
+            138.33,
+            146.15,
+            143.59,
+            144.46,
+            139.35,
+            138.04,
+            138.62
+          ],
+          "samplesPeakRssMiB": [
+            143.48,
+            141.69,
+            142.78,
+            142.41,
+            141.09,
+            142.39,
+            141.86
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 254.9,
+            "min": 251.6,
+            "max": 256.8
+          },
+          "memory": {
+            "n": 7,
+            "median": 142,
+            "min": 140.1,
+            "max": 142.7
+          },
+          "samplesWallMs": [
+            251.61,
+            256.63,
+            256.84,
+            256.79,
+            253.05,
+            254.67,
+            254.86
+          ],
+          "samplesPeakRssMiB": [
+            142.11,
+            142.02,
+            142.7,
+            140.25,
+            140.09,
+            141.83,
+            142.73
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "fmt-vite": {
+      "id": "fmt-vite",
+      "meta": {
+        "repo": "vitejs/vite",
+        "commit": "e89f649086e1fe3b5a8fa73185bffafdae01ed41",
+        "files": 2705
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 43.4,
+            "min": 40.7,
+            "max": 46.4
+          },
+          "memory": {
+            "n": 7,
+            "median": 62.3,
+            "min": 60,
+            "max": 63.5
+          },
+          "samplesWallMs": [
+            40.74,
+            43.36,
+            43.4,
+            46.42,
+            44.02,
+            43.2,
+            42.52
+          ],
+          "samplesPeakRssMiB": [
+            62.33,
+            62.41,
+            59.97,
+            63.47,
+            61.66,
+            63.48,
+            61.81
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 43.9,
+            "min": 39.9,
+            "max": 44
+          },
+          "memory": {
+            "n": 7,
+            "median": 36.2,
+            "min": 35.3,
+            "max": 37.2
+          },
+          "samplesWallMs": [
+            44.03,
+            39.92,
+            43.95,
+            41.98,
+            43.91,
+            42.43,
+            44.03
+          ],
+          "samplesPeakRssMiB": [
+            36.59,
+            35.78,
+            36.41,
+            35.34,
+            37.16,
+            36.22,
+            36
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 86,
+            "min": 81.2,
+            "max": 89.5
+          },
+          "memory": {
+            "n": 7,
+            "median": 115.5,
+            "min": 114.5,
+            "max": 117.5
+          },
+          "samplesWallMs": [
+            87.77,
+            82.85,
+            87.72,
+            84.48,
+            85.96,
+            81.18,
+            89.47
+          ],
+          "samplesPeakRssMiB": [
+            114.48,
+            114.92,
+            117.52,
+            114.98,
+            116.19,
+            117.55,
+            115.5
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 199,
+            "min": 196.5,
+            "max": 204.8
+          },
+          "memory": {
+            "n": 7,
+            "median": 116,
+            "min": 114.4,
+            "max": 118.5
+          },
+          "samplesWallMs": [
+            199,
+            204.85,
+            198.24,
+            202.5,
+            196.51,
+            201.88,
+            197.01
+          ],
+          "samplesPeakRssMiB": [
+            116.02,
+            114.52,
+            116.92,
+            118.22,
+            114.44,
+            118.55,
+            115.66
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "check-hono-full": {
+      "id": "check-hono-full",
+      "meta": {
+        "repo": "honojs/hono",
+        "commit": "d21b2d8711dc2f88e45d86bf0fdbc0d910288965",
+        "tsconfig": "tsconfig.build.json",
+        "tsFiles": 157
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 54.7,
+            "min": 53.7,
+            "max": 56.9
+          },
+          "memory": {
+            "n": 7,
+            "median": 93.4,
+            "min": 90,
+            "max": 96.4
+          },
+          "samplesWallMs": [
+            54.33,
+            56.93,
+            55.03,
+            53.65,
+            53.96,
+            55.73,
+            54.73
+          ],
+          "samplesPeakRssMiB": [
+            90.05,
+            91.58,
+            94.08,
+            95.09,
+            96.38,
+            93.39,
+            91.69
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 76.6,
+            "min": 74.6,
+            "max": 78.1
+          },
+          "memory": {
+            "n": 7,
+            "median": 123.5,
+            "min": 122.7,
+            "max": 124.4
+          },
+          "samplesWallMs": [
+            77.42,
+            74.57,
+            75.5,
+            75.01,
+            78.14,
+            76.64,
+            77.4
+          ],
+          "samplesPeakRssMiB": [
+            124.38,
+            122.77,
+            124.09,
+            123.2,
+            123.45,
+            122.72,
+            123.91
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 84.1,
+            "min": 81.4,
+            "max": 84.9
+          },
+          "memory": {
+            "n": 7,
+            "median": 91.8,
+            "min": 90.6,
+            "max": 94.8
+          },
+          "samplesWallMs": [
+            84.09,
+            81.64,
+            84.91,
+            83.94,
+            84.82,
+            81.4,
+            84.24
+          ],
+          "samplesPeakRssMiB": [
+            91.83,
+            94.75,
+            91.08,
+            90.59,
+            91.42,
+            92.44,
+            92.58
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 199.9,
+            "min": 194.9,
+            "max": 203
+          },
+          "memory": {
+            "n": 7,
+            "median": 95,
+            "min": 94.6,
+            "max": 95.9
+          },
+          "samplesWallMs": [
+            194.89,
+            201.89,
+            198.05,
+            202.69,
+            195.69,
+            202.98,
+            199.86
+          ],
+          "samplesPeakRssMiB": [
+            95.22,
+            94.8,
+            95.94,
+            95.03,
+            95.78,
+            94.61,
+            95.02
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "check-hono-incremental": {
+      "id": "check-hono-incremental",
+      "meta": {
+        "repo": "honojs/hono",
+        "commit": "d21b2d8711dc2f88e45d86bf0fdbc0d910288965",
+        "tsconfig": "tsconfig.build.json",
+        "tsFiles": 157
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 55,
+            "min": 51.3,
+            "max": 63.3
+          },
+          "memory": {
+            "n": 7,
+            "median": 92.3,
+            "min": 90.4,
+            "max": 94.8
+          },
+          "samplesWallMs": [
+            51.3,
+            51.46,
+            54.98,
+            63.32,
+            55.1,
+            55.43,
+            53.7
+          ],
+          "samplesPeakRssMiB": [
+            90.42,
+            92.33,
+            91.31,
+            93.89,
+            94.75,
+            92.75,
+            91.92
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 18,
+            "min": 17,
+            "max": 18.7
+          },
+          "memory": {
+            "n": 7,
+            "median": 11.3,
+            "min": 11.2,
+            "max": 11.3
+          },
+          "samplesWallMs": [
+            17.99,
+            17.55,
+            17.96,
+            17.56,
+            18.05,
+            16.96,
+            18.71
+          ],
+          "samplesPeakRssMiB": [
+            11.19,
+            11.16,
+            11.34,
+            11.28,
+            11.34,
+            11.27,
+            11.25
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 92.7,
+            "min": 83.7,
+            "max": 98
+          },
+          "memory": {
+            "n": 7,
+            "median": 94.3,
+            "min": 90,
+            "max": 95.5
+          },
+          "samplesWallMs": [
+            95.78,
+            84.74,
+            89.93,
+            94.61,
+            97.96,
+            83.73,
+            92.7
+          ],
+          "samplesPeakRssMiB": [
+            95.5,
+            95.28,
+            91.81,
+            93.75,
+            94.27,
+            94.72,
+            90
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 200.2,
+            "min": 197.7,
+            "max": 205
+          },
+          "memory": {
+            "n": 7,
+            "median": 95.3,
+            "min": 94.6,
+            "max": 95.5
+          },
+          "samplesWallMs": [
+            197.71,
+            204.95,
+            199.12,
+            200.26,
+            201.29,
+            200.07,
+            200.18
+          ],
+          "samplesPeakRssMiB": [
+            95.27,
+            95.34,
+            94.8,
+            95.47,
+            95.53,
+            94.63,
+            94.97
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "lint-effect": {
+      "id": "lint-effect",
+      "meta": {
+        "repo": "Effect-TS/effect",
+        "commit": "62009306b802e4cb032a46b8f829e5b2759d0fdc",
+        "target": "packages/effect/src",
+        "tsFiles": 908
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 43.2,
+            "min": 39.5,
+            "max": 47.3
+          },
+          "memory": {
+            "n": 7,
+            "median": 138.9,
+            "min": 137,
+            "max": 143.5
+          },
+          "samplesWallMs": [
+            39.45,
+            43.77,
+            43.18,
+            47.31,
+            41.63,
+            44.99,
+            41.77
+          ],
+          "samplesPeakRssMiB": [
+            138,
+            143.5,
+            142.36,
+            141.03,
+            138.88,
+            138.53,
+            137
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 37.5,
+            "min": 32.8,
+            "max": 39.7
+          },
+          "memory": {
+            "n": 7,
+            "median": 95.8,
+            "min": 92.2,
+            "max": 96.5
+          },
+          "samplesWallMs": [
+            37.45,
+            32.77,
+            39.74,
+            37.45,
+            39.43,
+            36.35,
+            38.81
+          ],
+          "samplesPeakRssMiB": [
+            94.27,
+            92.28,
+            95.75,
+            96.5,
+            96.48,
+            92.2,
+            96.2
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 77.4,
+            "min": 71.6,
+            "max": 82.2
+          },
+          "memory": {
+            "n": 7,
+            "median": 185.5,
+            "min": 179,
+            "max": 189.4
+          },
+          "samplesWallMs": [
+            77.33,
+            71.62,
+            77.38,
+            79.09,
+            82.21,
+            75.2,
+            78.31
+          ],
+          "samplesPeakRssMiB": [
+            184.33,
+            179.05,
+            189.38,
+            187.13,
+            184.27,
+            186.92,
+            185.52
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 193.8,
+            "min": 188.4,
+            "max": 201
+          },
+          "memory": {
+            "n": 7,
+            "median": 183,
+            "min": 176.1,
+            "max": 189.5
+          },
+          "samplesWallMs": [
+            188.41,
+            193.84,
+            199.76,
+            201.03,
+            193.83,
+            191.21,
+            190.32
+          ],
+          "samplesPeakRssMiB": [
+            189.47,
+            176.14,
+            179.31,
+            189.52,
+            183.03,
+            181.77,
+            187.34
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "lint-effect-type-aware": {
+      "id": "lint-effect-type-aware",
+      "meta": {
+        "repo": "Effect-TS/effect",
+        "commit": "62009306b802e4cb032a46b8f829e5b2759d0fdc",
+        "target": "packages/effect/src",
+        "tsFiles": 908
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 705.5,
+            "min": 689.5,
+            "max": 724
+          },
+          "memory": {
+            "n": 7,
+            "median": 977.8,
+            "min": 960.1,
+            "max": 1018.4
+          },
+          "samplesWallMs": [
+            712.36,
+            702.1,
+            702,
+            707.41,
+            705.51,
+            689.54,
+            724.04
+          ],
+          "samplesPeakRssMiB": [
+            961.27,
+            1017.83,
+            961.38,
+            977.77,
+            1018.44,
+            1007.48,
+            960.13
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 215.9,
+            "min": 208.7,
+            "max": 222.6
+          },
+          "memory": {
+            "n": 7,
+            "median": 515.8,
+            "min": 509.3,
+            "max": 519.7
+          },
+          "samplesWallMs": [
+            208.68,
+            215.89,
+            217.01,
+            218.99,
+            215.59,
+            214.7,
+            222.57
+          ],
+          "samplesPeakRssMiB": [
+            515.84,
+            519.44,
+            519.7,
+            519.66,
+            513.97,
+            511.52,
+            509.28
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 729.8,
+            "min": 716.9,
+            "max": 747.3
+          },
+          "memory": {
+            "n": 7,
+            "median": 973.6,
+            "min": 957.4,
+            "max": 1014.8
+          },
+          "samplesWallMs": [
+            716.89,
+            729.79,
+            721.2,
+            747.32,
+            732.42,
+            732.11,
+            729.51
+          ],
+          "samplesPeakRssMiB": [
+            1009.8,
+            1014.8,
+            957.44,
+            962.11,
+            965.75,
+            973.58,
+            995.73
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 847.7,
+            "min": 837.2,
+            "max": 853.6
+          },
+          "memory": {
+            "n": 7,
+            "median": 997.1,
+            "min": 955,
+            "max": 1017.2
+          },
+          "samplesWallMs": [
+            847.62,
+            837.23,
+            845.27,
+            849.73,
+            853.59,
+            851.7,
+            847.74
+          ],
+          "samplesPeakRssMiB": [
+            997.14,
+            1013.22,
+            955.05,
+            965.19,
+            959.84,
+            999.98,
+            1017.23
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "bundle-three10x": {
+      "id": "bundle-three10x",
+      "meta": {
+        "threeVersion": "0.187.0",
+        "copies": 10
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 436.8,
+            "min": 426.4,
+            "max": 445.9
+          },
+          "memory": {
+            "n": 7,
+            "median": 680.9,
+            "min": 642.6,
+            "max": 703.9
+          },
+          "samplesWallMs": [
+            426.58,
+            431.37,
+            445.76,
+            445.95,
+            436.76,
+            439.61,
+            426.38
+          ],
+          "samplesPeakRssMiB": [
+            662.23,
+            691.3,
+            680.89,
+            703.94,
+            653.98,
+            642.56,
+            692.08
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 60,
+            "min": 51,
+            "max": 76.9
+          },
+          "memory": {
+            "n": 7,
+            "median": 265.7,
+            "min": 264.8,
+            "max": 266.4
+          },
+          "samplesWallMs": [
+            52.34,
+            60,
+            76.88,
+            70.74,
+            67.8,
+            51.01,
+            52.62
+          ],
+          "samplesPeakRssMiB": [
+            265.19,
+            266.06,
+            266.42,
+            264.81,
+            265.52,
+            265.72,
+            265.91
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 439.6,
+            "min": 428.6,
+            "max": 455.1
+          },
+          "memory": {
+            "n": 7,
+            "median": 662.8,
+            "min": 622.7,
+            "max": 708.4
+          },
+          "samplesWallMs": [
+            433.91,
+            439.65,
+            455.12,
+            444.7,
+            440.09,
+            428.64,
+            431.84
+          ],
+          "samplesPeakRssMiB": [
+            685.7,
+            708.42,
+            662.83,
+            660.73,
+            622.66,
+            661.63,
+            671.72
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 559.6,
+            "min": 546,
+            "max": 574.2
+          },
+          "memory": {
+            "n": 7,
+            "median": 673.3,
+            "min": 653.9,
+            "max": 710
+          },
+          "samplesWallMs": [
+            550.84,
+            559.64,
+            562.64,
+            562.89,
+            574.16,
+            555.78,
+            546.03
+          ],
+          "samplesPeakRssMiB": [
+            654.31,
+            710.05,
+            667.89,
+            698.78,
+            653.94,
+            673.25,
+            685.86
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "test-bun": {
+      "id": "test-bun",
+      "meta": {
+        "files": 1,
+        "runner": "bun:test"
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 35.1,
+            "min": 23.8,
+            "max": 36.6
+          },
+          "memory": {
+            "n": 7,
+            "median": 14,
+            "min": 14,
+            "max": 14.1
+          },
+          "samplesWallMs": [
+            33.26,
+            35.15,
+            32.93,
+            23.78,
+            36.19,
+            36.63,
+            35.49
+          ],
+          "samplesPeakRssMiB": [
+            14.02,
+            14.05,
+            14.02,
+            14.09,
+            14,
+            13.98,
+            14.03
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 22.2,
+            "min": 18.5,
+            "max": 23.4
+          },
+          "memory": {
+            "n": 7,
+            "median": 12,
+            "min": 12,
+            "max": 12
+          },
+          "samplesWallMs": [
+            22.4,
+            21.94,
+            22.62,
+            22.15,
+            23.44,
+            18.54,
+            21.67
+          ],
+          "samplesPeakRssMiB": [
+            12,
+            12.02,
+            11.98,
+            12,
+            12.02,
+            12,
+            12.02
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "na",
+          "reason": "Requires a scripts.test entry in package.json."
+        },
+        "npm": {
+          "status": "na",
+          "reason": "Requires a scripts.test entry in package.json."
+        }
+      }
+    },
+    "test-node": {
+      "id": "test-node",
+      "meta": {
+        "files": 1,
+        "runner": "node:test"
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 76.8,
+            "min": 73.6,
+            "max": 78.3
+          },
+          "memory": {
+            "n": 7,
+            "median": 52.5,
+            "min": 52.3,
+            "max": 52.5
+          },
+          "samplesWallMs": [
+            73.59,
+            78.3,
+            74.68,
+            77.95,
+            76.82,
+            74.52,
+            78.31
+          ],
+          "samplesPeakRssMiB": [
+            52.45,
+            52.28,
+            52.45,
+            52.45,
+            52.52,
+            52.53,
+            52.52
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 80,
+            "min": 78.8,
+            "max": 82
+          },
+          "memory": {
+            "n": 7,
+            "median": 52.6,
+            "min": 52.5,
+            "max": 52.6
+          },
+          "samplesWallMs": [
+            79.89,
+            78.82,
+            78.87,
+            80.58,
+            81.45,
+            82,
+            80.01
+          ],
+          "samplesPeakRssMiB": [
+            52.58,
+            52.58,
+            52.48,
+            52.56,
+            52.59,
+            52.53,
+            52.47
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 85.5,
+            "min": 83.6,
+            "max": 87.7
+          },
+          "memory": {
+            "n": 7,
+            "median": 52.5,
+            "min": 52.4,
+            "max": 52.5
+          },
+          "samplesWallMs": [
+            85.82,
+            85.48,
+            85.1,
+            84.87,
+            86.45,
+            83.61,
+            87.66
+          ],
+          "samplesPeakRssMiB": [
+            52.42,
+            52.48,
+            52.53,
+            52.5,
+            52.45,
+            52.53,
+            52.47
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 140.2,
+            "min": 136.2,
+            "max": 141
+          },
+          "memory": {
+            "n": 7,
+            "median": 70,
+            "min": 70,
+            "max": 70
+          },
+          "samplesWallMs": [
+            140.18,
+            140.68,
+            141.02,
+            138.77,
+            136.23,
+            136.72,
+            140.21
+          ],
+          "samplesPeakRssMiB": [
+            70.03,
+            69.98,
+            69.98,
+            69.98,
+            70.05,
+            70.02,
+            70.03
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "run-echo": {
+      "id": "run-echo",
+      "meta": {
+        "script": "echo hi"
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 16.8,
+            "min": 14.7,
+            "max": 23.7
+          },
+          "memory": {
+            "n": 7,
+            "median": 14.8,
+            "min": 14.7,
+            "max": 14.8
+          },
+          "samplesWallMs": [
+            14.71,
+            16.84,
+            17.3,
+            23.67,
+            17.3,
+            16.06,
+            16.76
+          ],
+          "samplesPeakRssMiB": [
+            14.81,
+            14.8,
+            14.8,
+            14.75,
+            14.7,
+            14.69,
+            14.81
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 20.8,
+            "min": 14.3,
+            "max": 23.2
+          },
+          "memory": {
+            "n": 7,
+            "median": 9.2,
+            "min": 9.2,
+            "max": 9.2
+          },
+          "samplesWallMs": [
+            20.83,
+            14.33,
+            22.63,
+            22.95,
+            19.74,
+            19.24,
+            23.17
+          ],
+          "samplesPeakRssMiB": [
+            9.22,
+            9.22,
+            9.22,
+            9.22,
+            9.22,
+            9.22,
+            9.22
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 33.4,
+            "min": 23.2,
+            "max": 38.7
+          },
+          "memory": {
+            "n": 7,
+            "median": 23.6,
+            "min": 23.6,
+            "max": 23.7
+          },
+          "samplesWallMs": [
+            35.17,
+            25.34,
+            28.14,
+            38.71,
+            33.4,
+            23.17,
+            33.99
+          ],
+          "samplesPeakRssMiB": [
+            23.59,
+            23.61,
+            23.61,
+            23.66,
+            23.64,
+            23.63,
+            23.63
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 95.1,
+            "min": 92.1,
+            "max": 96.8
+          },
+          "memory": {
+            "n": 7,
+            "median": 69.5,
+            "min": 69.1,
+            "max": 70.1
+          },
+          "samplesWallMs": [
+            95,
+            92.07,
+            96.59,
+            96.85,
+            93.94,
+            95.1,
+            96.34
+          ],
+          "samplesPeakRssMiB": [
+            69.73,
+            69.25,
+            69.11,
+            69.5,
+            69.95,
+            70.06,
+            69.48
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "run-node": {
+      "id": "run-node",
+      "meta": {
+        "script": "node -e ..."
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 41.6,
+            "min": 40.5,
+            "max": 42.8
+          },
+          "memory": {
+            "n": 7,
+            "median": 44.1,
+            "min": 44.1,
+            "max": 44.2
+          },
+          "samplesWallMs": [
+            40.5,
+            41.58,
+            41.02,
+            42.57,
+            42.78,
+            41.58,
+            41.33
+          ],
+          "samplesPeakRssMiB": [
+            44.13,
+            44.2,
+            44.13,
+            44.09,
+            44.17,
+            44.16,
+            44.14
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 44.9,
+            "min": 43.4,
+            "max": 47.6
+          },
+          "memory": {
+            "n": 7,
+            "median": 44.2,
+            "min": 44.2,
+            "max": 44.3
+          },
+          "samplesWallMs": [
+            43.89,
+            43.36,
+            45.86,
+            44.66,
+            45.68,
+            47.65,
+            44.87
+          ],
+          "samplesPeakRssMiB": [
+            44.17,
+            44.17,
+            44.19,
+            44.2,
+            44.17,
+            44.25,
+            44.22
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 53.1,
+            "min": 49.4,
+            "max": 54.8
+          },
+          "memory": {
+            "n": 7,
+            "median": 44.1,
+            "min": 44,
+            "max": 44.2
+          },
+          "samplesWallMs": [
+            53.12,
+            50.08,
+            53.58,
+            54.8,
+            53.61,
+            49.44,
+            50.33
+          ],
+          "samplesPeakRssMiB": [
+            44.22,
+            44.14,
+            44.16,
+            44.03,
+            44.19,
+            44.08,
+            44.11
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 106.9,
+            "min": 100.6,
+            "max": 110.3
+          },
+          "memory": {
+            "n": 7,
+            "median": 69.8,
+            "min": 69.4,
+            "max": 70
+          },
+          "samplesWallMs": [
+            106.93,
+            108.37,
+            106.5,
+            107.7,
+            106.32,
+            110.28,
+            100.6
+          ],
+          "samplesPeakRssMiB": [
+            69.83,
+            70,
+            69.44,
+            69.38,
+            69.52,
+            69.83,
+            70.05
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "exec-esbuild": {
+      "id": "exec-esbuild",
+      "meta": {
+        "tool": "esbuild@0.28.2"
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 45.8,
+            "min": 44.2,
+            "max": 48.1
+          },
+          "memory": {
+            "n": 7,
+            "median": 47.2,
+            "min": 47.1,
+            "max": 47.3
+          },
+          "samplesWallMs": [
+            44.18,
+            47.05,
+            48.15,
+            45.42,
+            45.36,
+            45.76,
+            46.96
+          ],
+          "samplesPeakRssMiB": [
+            47.19,
+            47.14,
+            47.22,
+            47.3,
+            47.2,
+            47.2,
+            47.19
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 48.7,
+            "min": 39.1,
+            "max": 50.3
+          },
+          "memory": {
+            "n": 7,
+            "median": 47.3,
+            "min": 47.2,
+            "max": 47.3
+          },
+          "samplesWallMs": [
+            50.31,
+            48.12,
+            48.24,
+            39.13,
+            48.95,
+            49.59,
+            48.66
+          ],
+          "samplesPeakRssMiB": [
+            47.27,
+            47.34,
+            47.23,
+            47.31,
+            47.27,
+            47.27,
+            47.3
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 50.4,
+            "min": 48.9,
+            "max": 53.3
+          },
+          "memory": {
+            "n": 7,
+            "median": 47.2,
+            "min": 47.1,
+            "max": 47.3
+          },
+          "samplesWallMs": [
+            48.91,
+            49.5,
+            50.67,
+            50.38,
+            52.64,
+            49.06,
+            53.33
+          ],
+          "samplesPeakRssMiB": [
+            47.25,
+            47.19,
+            47.23,
+            47.14,
+            47.33,
+            47.31,
+            47.17
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 169.8,
+            "min": 167.6,
+            "max": 172.2
+          },
+          "memory": {
+            "n": 7,
+            "median": 95.2,
+            "min": 94.6,
+            "max": 96
+          },
+          "samplesWallMs": [
+            172.15,
+            169.8,
+            169.6,
+            170.09,
+            170.51,
+            169.08,
+            167.63
+          ],
+          "samplesPeakRssMiB": [
+            94.81,
+            95.7,
+            95.75,
+            94.78,
+            94.58,
+            95.19,
+            95.98
+          ],
+          "failedSamples": 0
+        }
+      }
+    },
+    "run-tsx": {
+      "id": "run-tsx",
+      "meta": {
+        "modules": 10,
+        "tool": "tsx@4.23.15"
+      },
+      "results": {
+        "lpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 48.5,
+            "min": 43.2,
+            "max": 60
+          },
+          "memory": {
+            "n": 7,
+            "median": 51.4,
+            "min": 51.3,
+            "max": 51.5
+          },
+          "samplesWallMs": [
+            43.17,
+            49.91,
+            49.14,
+            60,
+            47.6,
+            47.93,
+            48.53
+          ],
+          "samplesPeakRssMiB": [
+            51.44,
+            51.47,
+            51.5,
+            51.39,
+            51.44,
+            51.42,
+            51.28
+          ],
+          "failedSamples": 0
+        },
+        "bun": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 16.4,
+            "min": 14.9,
+            "max": 18
+          },
+          "memory": {
+            "n": 7,
+            "median": 14.5,
+            "min": 14.5,
+            "max": 14.5
+          },
+          "samplesWallMs": [
+            16.9,
+            14.87,
+            18.05,
+            15.8,
+            16.39,
+            16.21,
+            17.34
+          ],
+          "samplesPeakRssMiB": [
+            14.55,
+            14.5,
+            14.55,
+            14.48,
+            14.48,
+            14.5,
+            14.55
+          ],
+          "failedSamples": 0
+        },
+        "pnpm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 104.2,
+            "min": 93.7,
+            "max": 113
+          },
+          "memory": {
+            "n": 7,
+            "median": 59,
+            "min": 58.9,
+            "max": 59
+          },
+          "samplesWallMs": [
+            113.02,
+            93.95,
+            104.23,
+            109.55,
+            105.87,
+            93.66,
+            96.55
+          ],
+          "samplesPeakRssMiB": [
+            58.95,
+            59,
+            58.97,
+            59.03,
+            59.02,
+            58.95,
+            58.91
+          ],
+          "failedSamples": 0
+        },
+        "npm": {
+          "status": "ok",
+          "time": {
+            "n": 7,
+            "median": 211.2,
+            "min": 206.7,
+            "max": 215.4
+          },
+          "memory": {
+            "n": 7,
+            "median": 94.8,
+            "min": 94.5,
+            "max": 94.9
+          },
+          "samplesWallMs": [
+            211.72,
+            210.18,
+            206.89,
+            215.44,
+            215.05,
+            211.25,
+            206.66
+          ],
+          "samplesPeakRssMiB": [
+            94.77,
+            94.67,
+            94.89,
+            94.75,
+            94.64,
+            94.91,
+            94.5
+          ],
+          "failedSamples": 0
+        }
+      }
+    }
+  }
+}
