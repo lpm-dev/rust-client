@@ -56,6 +56,7 @@ pub(super) struct InstallSetupContext {
     pub(super) manifest_deps: HashMap<String, String>,
     pub(super) root_optional_dependency_names: HashSet<String>,
     pub(super) production_dependency_names: HashSet<String>,
+    pub(super) strict_deps_imports: Option<Vec<crate::intelligence::SourceImport>>,
 }
 
 pub(crate) fn validate_dependency_free_dev_config(project_dir: &Path) -> Result<(), LpmError> {
@@ -156,11 +157,14 @@ pub(super) fn prepare_install_setup_context(
         .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
     }
 
-    let crate::npm_firewall_config::RuntimeFirewall {
-        mode: npm_firewall_mode,
-        policy_profile: npm_firewall_policy_profile,
-        bypass: npm_firewall_bypass,
-    } = check_project_policy(
+    let (
+        crate::npm_firewall_config::RuntimeFirewall {
+            mode: npm_firewall_mode,
+            policy_profile: npm_firewall_policy_profile,
+            bypass: npm_firewall_bypass,
+        },
+        strict_deps_imports,
+    ) = check_project_policy_with_strict_imports(
         &global_config,
         input.project_dir,
         input.policy_project_dir,
@@ -326,6 +330,7 @@ pub(super) fn prepare_install_setup_context(
         manifest_deps,
         root_optional_dependency_names,
         production_dependency_names,
+        strict_deps_imports,
     })
 }
 
@@ -338,7 +343,34 @@ pub(super) fn check_project_policy(
     package: &lpm_workspace::PackageJson,
     json_output: bool,
 ) -> Result<crate::npm_firewall_config::RuntimeFirewall, LpmError> {
-    super::strict_deps::check(project_dir, package)?;
+    check_project_policy_with_strict_imports(
+        global_config,
+        project_dir,
+        policy_project_dir,
+        firewall_bypass_root,
+        manifest_path,
+        package,
+        json_output,
+    )
+    .map(|(firewall, _)| firewall)
+}
+
+fn check_project_policy_with_strict_imports(
+    global_config: &crate::commands::config::GlobalConfig,
+    project_dir: &Path,
+    policy_project_dir: &Path,
+    firewall_bypass_root: Option<&Path>,
+    manifest_path: &Path,
+    package: &lpm_workspace::PackageJson,
+    json_output: bool,
+) -> Result<
+    (
+        crate::npm_firewall_config::RuntimeFirewall,
+        Option<Vec<crate::intelligence::SourceImport>>,
+    ),
+    LpmError,
+> {
+    let strict_deps_imports = super::strict_deps::check(project_dir, package)?;
     crate::security_approval::ensure_project_policy_authorized(
         policy_project_dir,
         json_output,
@@ -363,7 +395,7 @@ pub(super) fn check_project_policy(
         package,
         json_output,
     )?;
-    Ok(firewall)
+    Ok((firewall, strict_deps_imports))
 }
 
 /// Whether the install adds missing peers itself: the manifest's

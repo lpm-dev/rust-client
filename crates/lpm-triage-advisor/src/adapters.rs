@@ -10,6 +10,7 @@
 //! live; everything above this layer (audit harness, wizard,
 //! install-time path) speaks only the [`crate::Advisor`] trait.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -156,6 +157,18 @@ struct OllamaGenerateResponse {
     response: String,
 }
 
+fn ollama_http_client() -> Result<&'static reqwest::Client, AdvisorFailure> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            lpm_http::client_builder()
+                .build()
+                .map_err(|e| format!("ollama client build: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| AdvisorFailure::IntegrationFailure(e.clone()))
+}
+
 #[async_trait]
 impl Advisor for OllamaAdapter {
     fn provider(&self) -> Provider {
@@ -179,10 +192,7 @@ impl Advisor for OllamaAdapter {
         script: &AmberScript<'_>,
     ) -> Result<AdvisorVerdict, AdvisorFailure> {
         let prompt = build_prompt(script);
-        let client = lpm_http::client_builder()
-            .timeout(self.timeout)
-            .build()
-            .map_err(|e| AdvisorFailure::IntegrationFailure(format!("ollama client build: {e}")))?;
+        let client = ollama_http_client()?;
         let body = OllamaGenerateRequest {
             model: &self.model,
             prompt: &prompt,
@@ -190,6 +200,7 @@ impl Advisor for OllamaAdapter {
         };
         let resp = client
             .post(&self.url)
+            .timeout(self.timeout)
             .json(&body)
             .send()
             .await

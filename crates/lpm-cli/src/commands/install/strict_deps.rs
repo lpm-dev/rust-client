@@ -4,14 +4,17 @@ use std::path::Path;
 use lpm_common::LpmError;
 use lpm_workspace::PackageJson;
 
-pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), LpmError> {
+pub(super) fn check(
+    project_dir: &Path,
+    package: &PackageJson,
+) -> Result<Option<Vec<crate::intelligence::SourceImport>>, LpmError> {
     let mode = package
         .lpm
         .as_ref()
         .and_then(|config| config.strict_deps.as_deref())
         .unwrap_or("warn");
     match mode {
-        "warn" | "loose" => return Ok(()),
+        "warn" | "loose" => return Ok(None),
         "strict" => {}
         _ => {
             return Err(LpmError::PackageJson(
@@ -51,7 +54,7 @@ pub(super) fn check(project_dir: &Path, package: &PackageJson) -> Result<(), Lpm
         }
     }
     if missing.is_empty() {
-        return Ok(());
+        return Ok(Some(imports));
     }
     let mut message = format!(
         "lpm.strictDeps=strict: {} undeclared package import(s) in {}",

@@ -307,6 +307,10 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "the persist method belongs to L4Cache and delegates to the shared secure writer",
     ),
     (
+        "crates/lpm-cli/src/triage_advisor_session.rs::classify_lazy_with_parts",
+        "the persist method belongs to L4Cache and delegates to the shared secure writer",
+    ),
+    (
         "crates/lpm-common/src/atomic_write.rs::replace_file",
         "this is the platform replacement boundary of the shared secure writer",
     ),

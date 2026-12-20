@@ -12,10 +12,12 @@
 //!   changes. Lets a future comparative study attribute uplift drift
 //!   to template iterations rather than provider behaviour.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
@@ -40,6 +42,137 @@ const PROMPT_HASH_CANARY: AmberScript<'static> = AmberScript {
 };
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const VERSION_CACHE_SCHEMA: u32 = 1;
+const VERSION_CACHE_MAX_BYTES: u64 = 128 * 1024;
+const VERSION_CACHE_MAX_ENTRIES: usize = 64;
+const RACILY_CLEAN_WINDOW_NANOS: i128 = 2_000_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BinaryStamp {
+    size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[serde(default)]
+    ctime_secs: i64,
+    #[serde(default)]
+    ctime_nanos: u32,
+    #[serde(default)]
+    dev: u64,
+    #[serde(default)]
+    ino: u64,
+}
+
+impl BinaryStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let (mtime_secs, mtime_nanos) = system_time_parts(modified)?;
+        #[cfg(unix)]
+        let (ctime_secs, ctime_nanos, dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta.ctime(),
+                u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+                meta.dev(),
+                meta.ino(),
+            )
+        };
+        #[cfg(not(unix))]
+        let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0);
+        Some(Self {
+            size: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            dev,
+            ino,
+        })
+    }
+
+    fn is_racily_clean_safe(&self, now_nanos: i128) -> bool {
+        let mtime_ns = i128::from(self.mtime_secs) * 1_000_000_000 + i128::from(self.mtime_nanos);
+        let latest = if self.ctime_secs != 0 || self.ctime_nanos != 0 {
+            let ctime_ns =
+                i128::from(self.ctime_secs) * 1_000_000_000 + i128::from(self.ctime_nanos);
+            mtime_ns.max(ctime_ns)
+        } else {
+            mtime_ns
+        };
+        now_nanos.saturating_sub(latest) >= RACILY_CLEAN_WINDOW_NANOS
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedProviderVersion {
+    stamp: BinaryStamp,
+    version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProviderVersionCache {
+    version: u32,
+    entries: HashMap<String, CachedProviderVersion>,
+}
+
+impl Default for ProviderVersionCache {
+    fn default() -> Self {
+        Self {
+            version: VERSION_CACHE_SCHEMA,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+fn system_time_parts(time: SystemTime) -> Option<(i64, u32)> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => Some((i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos())),
+        Err(err) => {
+            let dur = err.duration();
+            let secs = i64::try_from(dur.as_secs()).ok()?;
+            if dur.subsec_nanos() == 0 {
+                Some((-secs, 0))
+            } else {
+                Some((-secs - 1, 1_000_000_000 - dur.subsec_nanos()))
+            }
+        }
+    }
+}
+
+fn now_unix_nanos() -> i128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
+        i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos())
+    })
+}
+
+fn default_version_cache_path() -> Option<PathBuf> {
+    lpm_common::LpmRoot::from_env()
+        .ok()
+        .map(|root| root.cache_root().join("advisor-versions.json"))
+}
+
+fn load_version_cache(path: &Path) -> ProviderVersionCache {
+    let Ok(raw) = lpm_common::read_text_file_capped(path, VERSION_CACHE_MAX_BYTES) else {
+        return ProviderVersionCache::default();
+    };
+    match serde_json::from_str::<ProviderVersionCache>(&raw) {
+        Ok(cache) if cache.version == VERSION_CACHE_SCHEMA => cache,
+        _ => ProviderVersionCache::default(),
+    }
+}
+
+fn save_version_cache(path: &Path, cache: &ProviderVersionCache) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(encoded) = serde_json::to_string(cache) else {
+        return;
+    };
+    let _ = lpm_common::write_file_atomic_with_options(
+        path,
+        encoded,
+        lpm_common::AtomicWriteOptions::new().owner_only(),
+    );
+}
 
 /// SHA-256 of the canonical prompt rendering for the canary input,
 /// hex-encoded. Stable iff the prompt template is unchanged.
@@ -92,7 +225,56 @@ pub fn binary_path(provider: Provider) -> Option<PathBuf> {
 /// [`crate::OllamaAdapter::model`].
 pub async fn provider_version(provider: Provider) -> Option<String> {
     let binary = binary_path(provider)?;
-    let mut child = Command::new(&binary)
+    let cache_path = default_version_cache_path();
+    provider_version_for_binary(&binary, cache_path.as_deref(), now_unix_nanos()).await
+}
+
+async fn provider_version_for_binary(
+    binary: &Path,
+    cache_path: Option<&Path>,
+    now_nanos: i128,
+) -> Option<String> {
+    let canonical = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let key = canonical.to_string_lossy().into_owned();
+    let stamp = std::fs::metadata(&canonical)
+        .ok()
+        .and_then(|meta| BinaryStamp::from_metadata(&meta));
+
+    if let (Some(cache_path), Some(stamp)) = (cache_path, stamp.as_ref())
+        && stamp.is_racily_clean_safe(now_nanos)
+    {
+        let cache = load_version_cache(cache_path);
+        if let Some(entry) = cache.entries.get(&key)
+            && entry.stamp == *stamp
+        {
+            return Some(entry.version.clone());
+        }
+    }
+
+    let version = probe_binary_version(binary).await?;
+
+    if let (Some(cache_path), Some(stamp)) = (cache_path, stamp)
+        && stamp.is_racily_clean_safe(now_nanos)
+    {
+        let mut cache = load_version_cache(cache_path);
+        if cache.entries.len() >= VERSION_CACHE_MAX_ENTRIES && !cache.entries.contains_key(&key) {
+            cache.entries.clear();
+        }
+        cache.entries.insert(
+            key,
+            CachedProviderVersion {
+                stamp,
+                version: version.clone(),
+            },
+        );
+        save_version_cache(cache_path, &cache);
+    }
+
+    Some(version)
+}
+
+async fn probe_binary_version(binary: &Path) -> Option<String> {
+    let mut child = Command::new(binary)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -147,5 +329,85 @@ mod tests {
         assert_eq!(h1, h2);
         assert!(h1.starts_with("sha256-"));
         assert_eq!(h1.len(), 7 + 64); // "sha256-" + 32 bytes hex
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_version_cache_skips_respawn_until_binary_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-provider");
+        let counter = dir.path().join("invocations.log");
+        let cache_path = dir.path().join("advisor-versions.json");
+
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho hit >> '{}'\necho 'fake 1.0.0'\n",
+                counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let future_now = now_unix_nanos() + 10_000_000_000;
+        let first = provider_version_for_binary(&script, Some(&cache_path), future_now).await;
+        assert_eq!(first.as_deref(), Some("fake 1.0.0"));
+
+        let second = provider_version_for_binary(&script, Some(&cache_path), future_now).await;
+        assert_eq!(second.as_deref(), Some("fake 1.0.0"));
+
+        let hits = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            hits.lines().count(),
+            1,
+            "second probe should hit disk cache"
+        );
+
+        // Replacing the binary must invalidate the cached version.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho hit >> '{}'\necho 'fake 2.0.0'\n",
+                counter.display()
+            ),
+        )
+        .unwrap();
+        let third =
+            provider_version_for_binary(&script, Some(&cache_path), future_now + 10_000_000_000)
+                .await;
+        assert_eq!(third.as_deref(), Some("fake 2.0.0"));
+        let hits = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(hits.lines().count(), 2, "modified binary must miss cache");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_version_cache_skips_racily_clean_recent_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("recent-provider");
+        let counter = dir.path().join("invocations.log");
+        let cache_path = dir.path().join("advisor-versions.json");
+
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho hit >> '{}'\necho 'recent 1.0.0'\n",
+                counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let now = now_unix_nanos();
+        let first = provider_version_for_binary(&script, Some(&cache_path), now).await;
+        assert_eq!(first.as_deref(), Some("recent 1.0.0"));
+        assert!(
+            !cache_path.exists(),
+            "freshly written binary must not be cached before racily-clean window"
+        );
     }
 }

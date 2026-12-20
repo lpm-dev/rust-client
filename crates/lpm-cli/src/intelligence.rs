@@ -12,6 +12,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use cap_fs_ext::OpenOptionsExt as _;
@@ -32,6 +33,7 @@ use oxc_ast_visit::walk::{
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 
 // ─── Source Scanner ────────────────────────────────────────────────
 
@@ -84,6 +86,293 @@ const SOURCE_SCAN_BATCH_MAX_DIRS: usize = 32;
 const SOURCE_SCAN_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SOURCE_SCAN_MAX_WORKERS: usize = 8;
 const INSTALL_QUALITY_CONCURRENCY: usize = 8;
+const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC01";
+const SOURCE_IMPORT_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const SOURCE_IMPORT_CACHE_MAX_ENTRIES: usize = 20_000;
+const SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE: usize = 10_000;
+const SOURCE_IMPORT_RACILY_CLEAN_NANOS: i128 = 2_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceFileStamp {
+    size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: u32,
+    dev: u64,
+    ino: u64,
+}
+
+impl SourceFileStamp {
+    fn from_cap_metadata(meta: &cap_std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?.into_std();
+        let (mtime_secs, mtime_nanos) = system_time_parts(modified)?;
+        #[cfg(unix)]
+        let (ctime_secs, ctime_nanos, dev, ino) = {
+            use cap_std::fs::MetadataExt as _;
+            (
+                meta.ctime(),
+                u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+                meta.dev(),
+                meta.ino(),
+            )
+        };
+        #[cfg(not(unix))]
+        let (ctime_secs, ctime_nanos, dev, ino) = (0, 0, 0, 0);
+        Some(Self {
+            size: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            dev,
+            ino,
+        })
+    }
+
+    fn is_racily_clean_safe(&self, now_nanos: i128) -> bool {
+        let mtime_ns = i128::from(self.mtime_secs) * 1_000_000_000 + i128::from(self.mtime_nanos);
+        let latest = if self.ctime_secs != 0 || self.ctime_nanos != 0 {
+            let ctime_ns =
+                i128::from(self.ctime_secs) * 1_000_000_000 + i128::from(self.ctime_nanos);
+            mtime_ns.max(ctime_ns)
+        } else {
+            mtime_ns
+        };
+        now_nanos.saturating_sub(latest) >= SOURCE_IMPORT_RACILY_CLEAN_NANOS
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum CachedImportKind {
+    Runtime = 0,
+    TypeOnly = 1,
+    TypeReference = 2,
+}
+
+impl CachedImportKind {
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Runtime),
+            1 => Some(Self::TypeOnly),
+            2 => Some(Self::TypeReference),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedRawImport {
+    line: u32,
+    specifier: String,
+    kind: CachedImportKind,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFileEntry {
+    stamp: SourceFileStamp,
+    opened_bytes: u64,
+    content_bytes: u64,
+    includes_declarations: bool,
+    imports: Vec<CachedRawImport>,
+}
+
+struct SourceImportCache {
+    path: PathBuf,
+    entries: HashMap<String, CachedFileEntry>,
+    dirty: bool,
+}
+
+impl SourceImportCache {
+    fn open_for_project(project_dir: &Path) -> Option<Self> {
+        if let Ok(raw) = std::env::var("LPM_SOURCE_IMPORT_CACHE")
+            && matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        {
+            return None;
+        }
+        let root = lpm_common::LpmRoot::from_env().ok()?;
+        let canonical =
+            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.to_string_lossy().as_bytes());
+        let key = hex::encode(hasher.finalize());
+        let path = root
+            .cache_root()
+            .join("source-imports")
+            .join(format!("{key}.bin"));
+        Some(Self::load_at(path))
+    }
+
+    fn load_at(path: PathBuf) -> Self {
+        let entries = lpm_common::read_file_capped(&path, SOURCE_IMPORT_CACHE_MAX_BYTES)
+            .ok()
+            .and_then(|bytes| decode_source_import_cache(&bytes))
+            .unwrap_or_default();
+        Self {
+            path,
+            entries,
+            dirty: false,
+        }
+    }
+
+    fn save_if_dirty(&self) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let encoded = encode_source_import_cache(&self.entries);
+        let _ = lpm_common::write_file_atomic_with_options(
+            &self.path,
+            encoded,
+            lpm_common::AtomicWriteOptions::new().owner_only(),
+        );
+    }
+}
+
+fn system_time_parts(time: SystemTime) -> Option<(i64, u32)> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => Some((i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos())),
+        Err(err) => {
+            let dur = err.duration();
+            let secs = i64::try_from(dur.as_secs()).ok()?;
+            if dur.subsec_nanos() == 0 {
+                Some((-secs, 0))
+            } else {
+                Some((-secs - 1, 1_000_000_000 - dur.subsec_nanos()))
+            }
+        }
+    }
+}
+
+fn now_unix_nanos() -> i128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
+        i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos())
+    })
+}
+
+fn encode_source_import_cache(entries: &HashMap<String, CachedFileEntry>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len().saturating_mul(96).saturating_add(16));
+    out.extend_from_slice(SOURCE_IMPORT_CACHE_MAGIC);
+    let count = u32::try_from(entries.len().min(SOURCE_IMPORT_CACHE_MAX_ENTRIES)).unwrap_or(0);
+    out.extend_from_slice(&count.to_le_bytes());
+    for (rel_path, entry) in entries.iter().take(count as usize) {
+        let Ok(path_len) = u32::try_from(rel_path.len()) else {
+            continue;
+        };
+        out.extend_from_slice(&path_len.to_le_bytes());
+        out.extend_from_slice(rel_path.as_bytes());
+        out.extend_from_slice(&entry.stamp.size.to_le_bytes());
+        out.extend_from_slice(&entry.stamp.mtime_secs.to_le_bytes());
+        out.extend_from_slice(&entry.stamp.mtime_nanos.to_le_bytes());
+        out.extend_from_slice(&entry.stamp.ctime_secs.to_le_bytes());
+        out.extend_from_slice(&entry.stamp.ctime_nanos.to_le_bytes());
+        out.extend_from_slice(&entry.stamp.dev.to_le_bytes());
+        out.extend_from_slice(&entry.stamp.ino.to_le_bytes());
+        out.extend_from_slice(&entry.opened_bytes.to_le_bytes());
+        out.extend_from_slice(&entry.content_bytes.to_le_bytes());
+        out.push(u8::from(entry.includes_declarations));
+        let imp_count = u32::try_from(
+            entry
+                .imports
+                .len()
+                .min(SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE),
+        )
+        .unwrap_or(0);
+        out.extend_from_slice(&imp_count.to_le_bytes());
+        for imp in entry.imports.iter().take(imp_count as usize) {
+            out.extend_from_slice(&imp.line.to_le_bytes());
+            out.push(imp.kind as u8);
+            let spec_len = u32::try_from(imp.specifier.len()).unwrap_or(0);
+            out.extend_from_slice(&spec_len.to_le_bytes());
+            out.extend_from_slice(imp.specifier.as_bytes());
+        }
+    }
+    out
+}
+
+fn decode_source_import_cache(bytes: &[u8]) -> Option<HashMap<String, CachedFileEntry>> {
+    if bytes.len() < 12 || &bytes[..8] != SOURCE_IMPORT_CACHE_MAGIC {
+        return None;
+    }
+    let mut pos = 8usize;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    let read_u32 = |pos: &mut usize| -> Option<u32> {
+        Some(u32::from_le_bytes(take(pos, 4)?.try_into().ok()?))
+    };
+    let read_u64 = |pos: &mut usize| -> Option<u64> {
+        Some(u64::from_le_bytes(take(pos, 8)?.try_into().ok()?))
+    };
+    let read_i64 = |pos: &mut usize| -> Option<i64> {
+        Some(i64::from_le_bytes(take(pos, 8)?.try_into().ok()?))
+    };
+
+    let count = usize::try_from(read_u32(&mut pos)?).ok()?;
+    if count > SOURCE_IMPORT_CACHE_MAX_ENTRIES {
+        return None;
+    }
+    let mut entries = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let path_len = usize::try_from(read_u32(&mut pos)?).ok()?;
+        let rel_path = std::str::from_utf8(take(&mut pos, path_len)?)
+            .ok()?
+            .to_owned();
+        let stamp = SourceFileStamp {
+            size: read_u64(&mut pos)?,
+            mtime_secs: read_i64(&mut pos)?,
+            mtime_nanos: read_u32(&mut pos)?,
+            ctime_secs: read_i64(&mut pos)?,
+            ctime_nanos: read_u32(&mut pos)?,
+            dev: read_u64(&mut pos)?,
+            ino: read_u64(&mut pos)?,
+        };
+        let opened_bytes = read_u64(&mut pos)?;
+        let content_bytes = read_u64(&mut pos)?;
+        let includes_declarations = *take(&mut pos, 1)?.first()? != 0;
+        let imp_count = usize::try_from(read_u32(&mut pos)?).ok()?;
+        if imp_count > SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE {
+            return None;
+        }
+        let mut imports = Vec::with_capacity(imp_count);
+        for _ in 0..imp_count {
+            let line = read_u32(&mut pos)?;
+            let kind = CachedImportKind::from_byte(*take(&mut pos, 1)?.first()?)?;
+            let spec_len = usize::try_from(read_u32(&mut pos)?).ok()?;
+            let specifier = std::str::from_utf8(take(&mut pos, spec_len)?)
+                .ok()?
+                .to_owned();
+            imports.push(CachedRawImport {
+                line,
+                specifier,
+                kind,
+            });
+        }
+        entries.insert(
+            rel_path,
+            CachedFileEntry {
+                stamp,
+                opened_bytes,
+                content_bytes,
+                includes_declarations,
+                imports,
+            },
+        );
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(entries)
+}
 
 fn source_scan_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
@@ -196,6 +485,26 @@ fn scan_source_imports_with_options_and_hook(
     options: SourceScanOptions<'_>,
     after_project_open: impl FnOnce(),
 ) -> io::Result<(Vec<SourceImport>, Option<String>)> {
+    let cache = SourceImportCache::open_for_project(project_dir);
+    let (imports, tsconfig_text, _parsed_count) = scan_source_imports_with_cache(
+        project_dir,
+        limits,
+        options,
+        cache,
+        now_unix_nanos(),
+        after_project_open,
+    )?;
+    Ok((imports, tsconfig_text))
+}
+
+fn scan_source_imports_with_cache(
+    project_dir: &Path,
+    limits: SourceScanLimits,
+    options: SourceScanOptions<'_>,
+    mut cache: Option<SourceImportCache>,
+    now_nanos: i128,
+    after_project_open: impl FnOnce(),
+) -> io::Result<(Vec<SourceImport>, Option<String>, usize)> {
     let project = Arc::new(
         Dir::open_ambient_dir(project_dir, cap_std::ambient_authority())
             .map_err(|source| scan_io_error("open project directory", project_dir, source))?,
@@ -220,11 +529,19 @@ fn scan_source_imports_with_options_and_hook(
         batch_generation: 1,
         parser_allocator: Allocator::default(),
         options,
+        cache: cache.as_mut(),
+        now_nanos,
+        parsed_files: 0,
     };
     if state.options.all_sources {
         scan_dir(Arc::clone(&project), Path::new(""), true, 0, &mut state)?;
         flush_pending_files(&mut state)?;
-        return Ok((state.imports, tsconfig_text));
+        let parsed_files = state.parsed_files;
+        let imports = state.imports;
+        if let Some(cache) = cache {
+            cache.save_if_dirty();
+        }
+        return Ok((imports, tsconfig_text, parsed_files));
     }
     let mut found_source_root = false;
 
@@ -259,7 +576,12 @@ fn scan_source_imports_with_options_and_hook(
     }
 
     flush_pending_files(&mut state)?;
-    Ok((state.imports, tsconfig_text))
+    let parsed_files = state.parsed_files;
+    let imports = state.imports;
+    if let Some(cache) = cache {
+        cache.save_if_dirty();
+    }
+    Ok((imports, tsconfig_text, parsed_files))
 }
 
 struct PendingSourceFile {
@@ -270,10 +592,13 @@ struct PendingSourceFile {
 }
 
 struct ParsedSourceFile {
+    relative_path: PathBuf,
     display_path: PathBuf,
+    stamp: Option<SourceFileStamp>,
     opened_bytes: u64,
     content_bytes: u64,
     imports: Vec<SourceImport>,
+    raw_imports: Vec<CachedRawImport>,
 }
 
 struct SourceScanState<'a> {
@@ -290,6 +615,9 @@ struct SourceScanState<'a> {
     batch_generation: u64,
     parser_allocator: Allocator,
     options: SourceScanOptions<'a>,
+    cache: Option<&'a mut SourceImportCache>,
+    now_nanos: i128,
+    parsed_files: usize,
 }
 
 /// Recursively scan a directory for source files.
@@ -324,18 +652,33 @@ fn scan_dir(
         .entrypoints
         .iter()
         .any(|entry| Path::new(entry).starts_with(relative_dir));
-    if !is_project_root && !contains_entrypoint {
-        match directory.symlink_metadata("package.json") {
-            Ok(_) => return Ok(()),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(scan_io_error(
-                    "inspect nested package boundary",
-                    &display_dir.join("package.json"),
-                    source,
-                ));
-            }
+    let check_nested_package = !is_project_root && !contains_entrypoint;
+    let entries = directory
+        .entries()
+        .map_err(|source| scan_io_error("read source directory", &display_dir, source))?;
+    let mut dir_entries: Vec<(OsString, Option<cap_std::fs::FileType>)> = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|source| scan_io_error("read source directory entry", &display_dir, source))?;
+        let file_name = entry.file_name();
+        if check_nested_package && file_name == "package.json" {
+            return Ok(());
         }
+        if state
+            .entries
+            .checked_add(dir_entries.len().saturating_add(1))
+            .is_none_or(|total| total > state.limits.max_entries)
+        {
+            if check_nested_package && directory.symlink_metadata("package.json").is_ok() {
+                return Ok(());
+            }
+            return Err(scan_limit_error(
+                "directory entry count",
+                state.limits.max_entries,
+                &display_dir,
+            ));
+        }
+        dir_entries.push((file_name, entry.file_type().ok()));
     }
     if depth > state.limits.max_depth {
         return Err(scan_limit_error(
@@ -344,35 +687,29 @@ fn scan_dir(
             &display_dir,
         ));
     }
-
-    let entries = directory
-        .entries()
-        .map_err(|source| scan_io_error("read source directory", &display_dir, source))?;
-    let mut entry_names = Vec::new();
-    for entry in entries {
-        let entry = entry
-            .map_err(|source| scan_io_error("read source directory entry", &display_dir, source))?;
-        state.entries = state.entries.checked_add(1).ok_or_else(|| {
+    state.entries = state
+        .entries
+        .checked_add(dir_entries.len())
+        .ok_or_else(|| {
             scan_limit_error(
                 "directory entry count",
                 state.limits.max_entries,
                 &display_dir,
             )
         })?;
-        if state.entries > state.limits.max_entries {
-            return Err(scan_limit_error(
-                "directory entry count",
-                state.limits.max_entries,
-                &display_dir,
-            ));
-        }
-        entry_names.push(entry.file_name());
-    }
-    entry_names.sort_unstable();
+    dir_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let mut dir_batch_gen: Option<u64> = None;
-    for name in entry_names {
+    for (name, known_type) in dir_entries {
         let path = relative_dir.join(&name);
+        if state.options.skip_path.is_none()
+            && let Some(ft) = known_type
+            && ft.is_file()
+            && !ft.is_symlink()
+            && !is_source_file(&path, state.options.include_declarations)
+        {
+            continue;
+        }
         let display_path = state.project_dir.join(&path);
         let metadata = directory
             .symlink_metadata(&name)
@@ -415,7 +752,7 @@ fn scan_dir(
                 name,
                 path,
                 display_path,
-                metadata.len(),
+                &metadata,
                 &mut dir_batch_gen,
                 state,
             )?;
@@ -448,10 +785,11 @@ fn queue_source_file(
     file_name: OsString,
     relative_path: PathBuf,
     display_path: PathBuf,
-    expected_bytes: u64,
+    metadata: &cap_std::fs::Metadata,
     dir_batch_gen: &mut Option<u64>,
     state: &mut SourceScanState<'_>,
 ) -> io::Result<()> {
+    let expected_bytes = metadata.len();
     if expected_bytes > state.limits.max_file_bytes {
         return Err(scan_limit_error(
             "per-file byte",
@@ -469,6 +807,44 @@ fn queue_source_file(
             state.limits.max_files,
             &display_path,
         ));
+    }
+
+    if let Some(cache) = state.cache.as_deref()
+        && let Some(stamp) = SourceFileStamp::from_cap_metadata(metadata)
+        && stamp.is_racily_clean_safe(state.now_nanos)
+        && let Some(rel_key) = relative_path.to_str()
+        && let Some(entry) = cache.entries.get(rel_key)
+        && entry.stamp == stamp
+        && (entry.includes_declarations || !state.options.include_declarations)
+    {
+        let opened_bytes = entry.opened_bytes;
+        let content_bytes = entry.content_bytes;
+        let cached_imports = materialize_cached_imports(
+            &entry.imports,
+            &display_path,
+            state.aliases,
+            state.options.include_declarations,
+            state.limits.max_imports,
+        )?;
+        // Flush any queued cold files before absorbing a hit so output order
+        // stays deterministic with directory traversal order.
+        if !state.pending.is_empty() {
+            flush_pending_files(state)?;
+        }
+        absorb_parsed_file(
+            ParsedSourceFile {
+                relative_path,
+                display_path,
+                stamp: None,
+                opened_bytes,
+                content_bytes,
+                imports: cached_imports,
+                raw_imports: Vec::new(),
+            },
+            state,
+            false,
+        )?;
+        return Ok(());
     }
 
     let dir_in_current_batch = *dir_batch_gen == Some(state.batch_generation);
@@ -504,7 +880,7 @@ fn queue_source_file(
             state.options.include_declarations,
             &mut state.parser_allocator,
         )?;
-        absorb_parsed_file(parsed, state)?;
+        absorb_parsed_file(parsed, state, true)?;
         return Ok(());
     }
 
@@ -515,6 +891,59 @@ fn queue_source_file(
     state.pending_bytes = state.pending_bytes.saturating_add(expected_bytes);
     state.pending.push(pending_file);
     Ok(())
+}
+
+fn materialize_cached_imports(
+    raw: &[CachedRawImport],
+    display_path: &Path,
+    aliases: &ProjectAliases,
+    include_declarations: bool,
+    max_imports: usize,
+) -> io::Result<Vec<SourceImport>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shared_file: Arc<Path> = Arc::from(display_path);
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let type_reference = match item.kind {
+            CachedImportKind::Runtime => false,
+            CachedImportKind::TypeOnly => {
+                if !include_declarations {
+                    continue;
+                }
+                false
+            }
+            CachedImportKind::TypeReference => {
+                if !include_declarations {
+                    continue;
+                }
+                true
+            }
+        };
+        let Some(pkg) = filter_external_specifier(
+            &item.specifier,
+            include_declarations || type_reference,
+            aliases,
+        ) else {
+            continue;
+        };
+        if out.len() >= max_imports {
+            return Err(scan_limit_error(
+                "import finding",
+                max_imports,
+                display_path,
+            ));
+        }
+        out.push(SourceImport {
+            specifier: item.specifier.clone(),
+            file: Arc::clone(&shared_file),
+            line: item.line as usize,
+            package_name: pkg.map(str::to_owned),
+            type_reference,
+        });
+    }
+    Ok(out)
 }
 
 thread_local! {
@@ -574,7 +1003,7 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
             });
         }
         for result in results {
-            absorb_parsed_file(result?, state)?;
+            absorb_parsed_file(result?, state, true)?;
         }
         return Ok(());
     }
@@ -587,12 +1016,16 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
             include_declarations,
             &mut state.parser_allocator,
         )?;
-        absorb_parsed_file(parsed, state)?;
+        absorb_parsed_file(parsed, state, true)?;
     }
     Ok(())
 }
 
-fn absorb_parsed_file(parsed: ParsedSourceFile, state: &mut SourceScanState<'_>) -> io::Result<()> {
+fn absorb_parsed_file(
+    parsed: ParsedSourceFile,
+    state: &mut SourceScanState<'_>,
+    was_parsed: bool,
+) -> io::Result<()> {
     if state
         .total_bytes
         .checked_add(parsed.opened_bytes)
@@ -638,6 +1071,29 @@ fn absorb_parsed_file(parsed: ParsedSourceFile, state: &mut SourceScanState<'_>)
             state.limits.max_imports,
             &parsed.display_path,
         ));
+    }
+    if was_parsed {
+        state.parsed_files = state.parsed_files.saturating_add(1);
+        if let Some(cache) = state.cache.as_deref_mut()
+            && let Some(stamp) = parsed.stamp
+            && stamp.is_racily_clean_safe(state.now_nanos)
+            && let Some(rel_key) = parsed.relative_path.to_str()
+            && parsed.raw_imports.len() <= SOURCE_IMPORT_CACHE_MAX_IMPORTS_PER_FILE
+            && (cache.entries.len() < SOURCE_IMPORT_CACHE_MAX_ENTRIES
+                || cache.entries.contains_key(rel_key))
+        {
+            cache.entries.insert(
+                rel_key.to_owned(),
+                CachedFileEntry {
+                    stamp,
+                    opened_bytes: parsed.opened_bytes,
+                    content_bytes: parsed.content_bytes,
+                    includes_declarations: state.options.include_declarations,
+                    imports: parsed.raw_imports,
+                },
+            );
+            cache.dirty = true;
+        }
     }
     state.imports.extend(parsed.imports);
     Ok(())
@@ -687,6 +1143,7 @@ fn parse_pending_file(
             ),
         ));
     }
+    let stamp = SourceFileStamp::from_cap_metadata(&metadata);
     let opened_bytes = metadata.len();
     if opened_bytes > limits.max_file_bytes {
         return Err(scan_limit_error(
@@ -713,7 +1170,7 @@ fn parse_pending_file(
             ),
         )
     })?;
-    let imports = parse_imports_from_source(
+    let (imports, raw_imports) = parse_imports_from_source(
         &content,
         source_type,
         &display_path,
@@ -724,10 +1181,13 @@ fn parse_pending_file(
     )?;
 
     Ok(ParsedSourceFile {
+        relative_path,
         display_path,
+        stamp,
         opened_bytes,
         content_bytes,
         imports,
+        raw_imports,
     })
 }
 
@@ -739,7 +1199,7 @@ fn parse_imports_from_source(
     max_imports: usize,
     include_declarations: bool,
     allocator: &mut Allocator,
-) -> io::Result<Vec<SourceImport>> {
+) -> io::Result<(Vec<SourceImport>, Vec<CachedRawImport>)> {
     allocator.reset();
     let parsed = Parser::new(allocator, content, source_type).parse();
     let parse_error = parsed.diagnostics.errors().next().map(|error| {
@@ -754,21 +1214,19 @@ fn parse_imports_from_source(
         return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
 
-    // Tuple: (byte_offset, specifier, package_name_prefix_len, is_type_reference).
-    // `extract_package_name_str(spec)` always returns a prefix `&spec[..len]`.
-    let mut found: Vec<(u32, Cow<'_, str>, Option<usize>, bool)> = Vec::with_capacity(
+    // Tuple: (byte_offset, specifier, kind). Non-relative specifiers are kept
+    // before alias filtering so cache hits can re-apply alias changes cheaply.
+    let mut found: Vec<(u32, Cow<'_, str>, CachedImportKind)> = Vec::with_capacity(
         parsed.module_record.requested_modules.len() + parsed.module_record.dynamic_imports.len(),
     );
     for (specifier, occurrences) in &parsed.module_record.requested_modules {
         let spec = specifier.as_str();
-        if let Some(pkg) = filter_external_specifier(spec, include_declarations, aliases) {
-            let pkg_len = pkg.map(str::len);
+        if !spec.starts_with('.') && !spec.starts_with('/') {
             for occurrence in occurrences {
                 found.push((
                     occurrence.statement_span.start,
                     Cow::Borrowed(spec),
-                    pkg_len,
-                    false,
+                    CachedImportKind::Runtime,
                 ));
             }
         }
@@ -781,7 +1239,6 @@ fn parse_imports_from_source(
         let mut runtime_imports = RuntimeImportCollector {
             imports: &mut found,
             include_types: include_declarations,
-            aliases,
         };
         runtime_imports.visit_program(&parsed.program);
     }
@@ -792,13 +1249,13 @@ fn parse_imports_from_source(
                 let span = comment.content_span();
                 if let Some(specifier) =
                     type_reference_directive(&content[span.start as usize..span.end as usize])
-                    && let Some(pkg) = filter_external_specifier(specifier, true, aliases)
+                    && !specifier.starts_with('.')
+                    && !specifier.starts_with('/')
                 {
                     found.push((
                         span.start,
                         Cow::Borrowed(specifier),
-                        pkg.map(str::len),
-                        true,
+                        CachedImportKind::TypeReference,
                     ));
                 }
             }
@@ -808,44 +1265,57 @@ fn parse_imports_from_source(
     if found.is_empty() {
         drop(parsed);
         allocator.reset();
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
-    if found.len() > max_imports {
-        drop(parsed);
-        allocator.reset();
-        return Err(scan_limit_error(
-            "import finding",
-            max_imports,
-            display_path,
-        ));
-    }
-
-    found.sort_unstable_by_key(|(offset, _, _, _)| *offset);
+    found.sort_unstable_by_key(|(offset, _, _)| *offset);
 
     let mut line = 1usize;
     let mut cursor = 0usize;
     let shared_file: Arc<Path> = Arc::from(display_path);
     let mut file_imports = Vec::with_capacity(found.len());
-    for (offset, specifier, pkg_len, type_reference) in found {
+    let mut raw_imports = Vec::with_capacity(found.len());
+    for (offset, specifier, kind) in found {
         let end = (offset as usize).min(content_bytes.len());
         if end > cursor {
             line += memchr::memchr_iter(b'\n', &content_bytes[cursor..end]).count();
             cursor = end;
         }
-        let package_name = pkg_len.map(|len| specifier[..len].to_owned());
-        file_imports.push(SourceImport {
-            specifier: specifier.into_owned(),
-            file: Arc::clone(&shared_file),
-            line,
-            package_name,
-            type_reference,
-        });
+        let spec_str = specifier.as_ref();
+        if let Ok(line_u32) = u32::try_from(line) {
+            raw_imports.push(CachedRawImport {
+                line: line_u32,
+                specifier: spec_str.to_owned(),
+                kind,
+            });
+        }
+        let type_reference = kind == CachedImportKind::TypeReference;
+        if let Some(pkg) =
+            filter_external_specifier(spec_str, include_declarations || type_reference, aliases)
+        {
+            if file_imports.len() >= max_imports {
+                drop(parsed);
+                allocator.reset();
+                return Err(scan_limit_error(
+                    "import finding",
+                    max_imports,
+                    display_path,
+                ));
+            }
+            let package_name = pkg.map(str::to_owned);
+            file_imports.push(SourceImport {
+                specifier: specifier.into_owned(),
+                file: Arc::clone(&shared_file),
+                line,
+                package_name,
+                type_reference,
+            });
+        }
     }
 
     drop(parsed);
     allocator.reset();
-    Ok(file_imports)
+    Ok((file_imports, raw_imports))
 }
 
 #[inline]
@@ -980,21 +1450,16 @@ fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> 
 }
 
 struct RuntimeImportCollector<'a, 'b> {
-    imports: &'b mut Vec<(u32, Cow<'a, str>, Option<usize>, bool)>,
+    imports: &'b mut Vec<(u32, Cow<'a, str>, CachedImportKind)>,
     include_types: bool,
-    aliases: &'b ProjectAliases,
 }
 
 impl RuntimeImportCollector<'_, '_> {
     #[inline]
-    fn record(&mut self, offset: u32, source: &str) {
-        if let Some(pkg) = filter_external_specifier(source, self.include_types, self.aliases) {
-            self.imports.push((
-                offset,
-                Cow::Owned(source.to_owned()),
-                pkg.map(str::len),
-                false,
-            ));
+    fn record(&mut self, offset: u32, source: &str, kind: CachedImportKind) {
+        if !source.starts_with('.') && !source.starts_with('/') {
+            self.imports
+                .push((offset, Cow::Owned(source.to_owned()), kind));
         }
     }
 }
@@ -1005,7 +1470,7 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
         if self.include_types
             && let Some(source) = import.source.value.as_str()
         {
-            self.record(import.span.start, source);
+            self.record(import.span.start, source, CachedImportKind::TypeOnly);
         }
         walk_ts_import_type(self, import);
     }
@@ -1015,7 +1480,7 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
             && let TSModuleReference::ExternalModuleReference(reference) = &import.module_reference
             && let Some(source) = reference.expression.value.as_str()
         {
-            self.record(import.span.start, source);
+            self.record(import.span.start, source, CachedImportKind::TypeOnly);
         }
         walk_ts_import_equals_declaration(self, import);
     }
@@ -1024,7 +1489,7 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
         if let Some(specifier) = expression.common_js_require()
             && let Some(source) = specifier.value.as_str()
         {
-            self.record(expression.span.start, source);
+            self.record(expression.span.start, source, CachedImportKind::Runtime);
         }
         walk_call_expression(self, expression);
     }
@@ -1033,7 +1498,7 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
         if let Expression::StringLiteral(specifier) = &expression.source
             && let Some(source) = specifier.value.as_str()
         {
-            self.record(expression.span.start, source);
+            self.record(expression.span.start, source, CachedImportKind::Runtime);
         }
         walk_import_expression(self, expression);
     }
@@ -2934,6 +3399,9 @@ mod tests {
                 all_sources: false,
                 allow_parallel: false,
             },
+            cache: None,
+            now_nanos: now_unix_nanos(),
+            parsed_files: 0,
         };
 
         let root_dir = Arc::new(Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap());
@@ -3039,7 +3507,6 @@ mod tests {
                 "pkg-j",
             ),
         ];
-        let aliases = ProjectAliases::default();
         let mut allocator = Allocator::default();
         for (label, source, _expected) in cases {
             let ext = if label.contains("html") { "cjs" } else { "ts" };
@@ -3054,7 +3521,6 @@ mod tests {
             let mut collector = RuntimeImportCollector {
                 imports: &mut always_walk,
                 include_types: true,
-                aliases: &aliases,
             };
             collector.visit_program(&parsed.program);
 
@@ -3212,5 +3678,118 @@ mod tests {
                 "full source scan must resolve tsconfig and baseUrl modules through the opened project handle (include_declarations={include_declarations})"
             );
         }
+    }
+
+    #[test]
+    fn source_import_cache_skips_reparse_on_unchanged_files_and_reapplies_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let cache_path = dir.path().join("nested").join("source-imports.bin");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("src").join("index.ts"),
+            "import React from 'react';\nimport util from '@/utils';\nimport './local';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src").join("styles.css"),
+            "body { color: red; }\n",
+        )
+        .unwrap();
+
+        let future_now = now_unix_nanos() + 10_000_000_000;
+        let (first_imports, _, first_parsed) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(first_parsed, 1);
+        assert!(cache_path.exists());
+        let first_specs: Vec<&str> = first_imports.iter().map(|i| i.specifier.as_str()).collect();
+        assert_eq!(first_specs, vec!["react"]);
+
+        // Second run with identical file stamp must hit cache with 0 OXC parses.
+        let (second_imports, _, second_parsed) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            second_parsed, 0,
+            "warm scan must not re-parse unchanged source files"
+        );
+        let second_specs: Vec<&str> = second_imports
+            .iter()
+            .map(|i| i.specifier.as_str())
+            .collect();
+        assert_eq!(second_specs, first_specs);
+
+        // Adding a tsconfig path alias for `react` must filter it out on cache hit without reparsing.
+        std::fs::write(
+            project.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"react":["./src/react-shim.ts"]}}}"#,
+        )
+        .unwrap();
+        let (aliased_imports, _, aliased_parsed) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            aliased_parsed, 0,
+            "alias update should still reuse cached raw imports"
+        );
+        assert!(
+            aliased_imports.is_empty(),
+            "new tsconfig path alias must filter cached specifier"
+        );
+
+        // Modifying the source file must invalidate its cache entry and re-parse it.
+        std::fs::write(
+            project.join("src").join("index.ts"),
+            "import React from 'react';\nimport zod from 'zod';\n",
+        )
+        .unwrap();
+        let (modified_imports, _, modified_parsed) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path)),
+            future_now + 10_000_000_000,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(modified_parsed, 1, "modified file must be re-parsed");
+        let modified_specs: Vec<&str> = modified_imports
+            .iter()
+            .map(|i| i.specifier.as_str())
+            .collect();
+        assert_eq!(modified_specs, vec!["zod"]);
+    }
+
+    #[test]
+    fn corrupt_or_truncated_source_import_cache_is_safely_ignored() {
+        assert!(decode_source_import_cache(b"").is_none());
+        assert!(decode_source_import_cache(b"BADMAGIC\x01\x00\x00\x00").is_none());
+        let mut oversized_count = Vec::from(&SOURCE_IMPORT_CACHE_MAGIC[..]);
+        oversized_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_source_import_cache(&oversized_count).is_none());
+        let mut truncated = Vec::from(&SOURCE_IMPORT_CACHE_MAGIC[..]);
+        truncated.extend_from_slice(&1u32.to_le_bytes());
+        truncated.extend_from_slice(&100u32.to_le_bytes());
+        truncated.extend_from_slice(b"short");
+        assert!(decode_source_import_cache(&truncated).is_none());
     }
 }
