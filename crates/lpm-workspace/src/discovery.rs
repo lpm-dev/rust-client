@@ -521,6 +521,69 @@ impl PublishWorkspaceGeneration {
     }
 }
 
+const MAX_CACHED_PARENT_DIRS: usize = 8;
+
+#[derive(Default)]
+struct OpenParentDirCache {
+    entries: Vec<(PathBuf, cap_std::fs::Dir)>,
+}
+
+impl OpenParentDirCache {
+    fn open_dir_cached(
+        &mut self,
+        root_dir: &cap_std::fs::Dir,
+        relative: &Path,
+    ) -> Result<Option<cap_std::fs::Dir>, WorkspaceError> {
+        use cap_fs_ext::DirExt as _;
+
+        if relative.as_os_str().is_empty() {
+            return root_dir.try_clone().map(Some).map_err(|error| {
+                WorkspaceError::Io(format!("failed to clone workspace root handle: {error}"))
+            });
+        }
+        let parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
+        let Some(leaf) = relative.file_name() else {
+            return open_relative_directory(root_dir, relative);
+        };
+        if parent_path.as_os_str().is_empty() {
+            return match root_dir.open_dir_nofollow(leaf) {
+                Ok(child) => Ok(Some(child)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(WorkspaceError::Io(format!(
+                    "failed to open workspace directory {} safely: {error}",
+                    relative.display()
+                ))),
+            };
+        }
+        let pos = self
+            .entries
+            .iter()
+            .position(|(cached, _)| cached == parent_path);
+        let parent_idx = if let Some(idx) = pos {
+            self.entries[idx..].rotate_left(1);
+            self.entries.len() - 1
+        } else {
+            let Some(parent_dir) = open_relative_directory(root_dir, parent_path)? else {
+                return Ok(None);
+            };
+            if self.entries.len() >= MAX_CACHED_PARENT_DIRS {
+                self.entries.remove(0);
+            }
+            self.entries.push((parent_path.to_path_buf(), parent_dir));
+            self.entries.len() - 1
+        };
+        let (_, parent_dir) = &self.entries[parent_idx];
+        match parent_dir.open_dir_nofollow(leaf) {
+            Ok(child) => Ok(Some(child)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(WorkspaceError::Io(format!(
+                "failed to open workspace directory {} safely: {error}",
+                relative.display()
+            ))),
+        }
+    }
+}
+
 fn capture_workspace_generation_entry(
     root_dir: &cap_std::fs::Dir,
     relative_path: PathBuf,
@@ -3058,10 +3121,13 @@ fn discover_members_from_open_root(
     let member_scan =
         discover_member_paths_from_open_root(root_path, root_dir, &inclusions, &exclusions)?;
     let mut members = Vec::with_capacity(member_scan.member_paths.len());
+    let mut parent_cache = OpenParentDirCache::default();
     for relative in member_scan.member_paths {
-        let directory = open_relative_directory(root_dir, &relative)?.ok_or_else(|| {
-            WorkspaceError::NotFound(root_path.join(&relative).display().to_string())
-        })?;
+        let directory = parent_cache
+            .open_dir_cached(root_dir, &relative)?
+            .ok_or_else(|| {
+                WorkspaceError::NotFound(root_path.join(&relative).display().to_string())
+            })?;
         let display_path = root_path.join(&relative).join("package.json");
         let package = read_member(&directory, Path::new("package.json"), &display_path)?;
         members.push(WorkspaceMember {
@@ -3109,13 +3175,21 @@ fn discover_member_paths_from_open_root(
                 ))
             })?
             .to_path_buf();
-        if open_relative_directory(root_dir, &scan_relative)?.is_none() {
+        let Some(scan_dir) = open_relative_directory(root_dir, &scan_relative)? else {
             continue;
-        }
-        let mut pending = vec![(scan_relative, inclusion.scan_root_depth)];
-        while let Some((relative, depth)) = pending.pop() {
-            let Some(directory) = open_relative_directory(root_dir, &relative)? else {
-                continue;
+        };
+        let mut parent_cache = OpenParentDirCache::default();
+        let mut pending: Vec<(PathBuf, usize, Option<cap_std::fs::Dir>)> =
+            vec![(scan_relative, inclusion.scan_root_depth, Some(scan_dir))];
+        while let Some((relative, depth, open_dir)) = pending.pop() {
+            let directory = match open_dir {
+                Some(dir) => dir,
+                None => {
+                    let Some(dir) = parent_cache.open_dir_cached(root_dir, &relative)? else {
+                        continue;
+                    };
+                    dir
+                }
             };
             retain_workspace_scan_path(&relative, &mut retained_path_bytes)?;
             directories.insert(relative.clone());
@@ -3177,20 +3251,34 @@ fn discover_member_paths_from_open_root(
                 if name == "node_modules" {
                     continue;
                 }
-                let metadata = directory
-                    .symlink_metadata(Path::new(&name))
-                    .map_err(|error| {
-                        WorkspaceError::Io(format!(
-                            "failed to inspect {}: {error}",
-                            root_path.join(&relative).join(&name).display()
-                        ))
-                    })?;
-                if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                // Fast-path via readdir `d_type` skips `lstat` on every regular
+                // file; Windows reparse points and unknown d_types still stat.
+                let file_type = entry.file_type().ok();
+                if file_type.is_some_and(|ft| ft.is_file() || ft.is_symlink()) {
                     continue;
+                }
+                #[cfg(not(windows))]
+                let is_known_real_dir = file_type.is_some_and(|ft| ft.is_dir() && !ft.is_symlink());
+                #[cfg(windows)]
+                let is_known_real_dir = false;
+
+                if !is_known_real_dir {
+                    let metadata =
+                        directory
+                            .symlink_metadata(Path::new(&name))
+                            .map_err(|error| {
+                                WorkspaceError::Io(format!(
+                                    "failed to inspect {}: {error}",
+                                    root_path.join(&relative).join(&name).display()
+                                ))
+                            })?;
+                    if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                        continue;
+                    }
                 }
                 let child = relative.join(name);
                 retain_workspace_scan_path(&child, &mut retained_path_bytes)?;
-                pending.push((child, depth + 1));
+                pending.push((child, depth + 1, None));
             }
         }
     }
@@ -5243,5 +5331,48 @@ catalogs:
             discover_workspace(&member),
             Err(WorkspaceError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn open_root_workspace_discovery_skips_regular_files_and_evicts_parent_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["groups/*/sub/*"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("groups")).unwrap();
+        fs::write(dir.path().join("groups/README.md"), "not a dir").unwrap();
+        for idx in 0..10 {
+            let member = dir.path().join(format!("groups/g{idx}/sub/pkg{idx}"));
+            fs::create_dir_all(&member).unwrap();
+            fs::write(
+                dir.path().join(format!("groups/g{idx}/sub/notes.txt")),
+                "regular file",
+            )
+            .unwrap();
+            let name = format!("@ws/pkg{idx}");
+            fs::write(
+                member.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+            expected.push(name);
+        }
+        expected.sort_unstable();
+
+        let root_dir =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        let ws = discover_workspace_from_open_root(dir.path(), &root_dir, dir.path())
+            .unwrap()
+            .unwrap();
+        let mut names: Vec<_> = ws
+            .members
+            .iter()
+            .filter_map(|m| m.package.name.as_deref())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected);
     }
 }

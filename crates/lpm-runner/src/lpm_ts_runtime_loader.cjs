@@ -16,15 +16,26 @@ function workerThreads() {
   return workerThreadsModule;
 }
 
-const RUNTIME_VERSION = "5";
+const RUNTIME_VERSION = "6";
 const TRANSFORM_PROTOCOL_VERSION = 1;
-const CACHE_ENTRY_SCHEMA_VERSION = 1;
+const RAW_CACHE_META_VERSION = 1;
+const RAW_CACHE_TRAILER_PREFIX = "\n//# lpmCacheMeta=";
+const RAW_CACHE_TRAILER_PREFIX_BUF = Buffer.from(RAW_CACHE_TRAILER_PREFIX, "utf8");
+const STAT_INDEX_SCHEMA_VERSION = 1;
+const STAT_INDEX_MAX_BYTES = 4 * 1024 * 1024;
+const STAT_INDEX_MAX_ENTRIES = 4096;
+const STAT_INDEX_FLUSH_DEBOUNCE_MS = 500;
+const RACILY_CLEAN_GUARD_MS = 2500;
+const CACHE_KEY_RE = /^[0-9a-f]{64}$/;
+const STAT_CACHE_ENABLED = process.env.LPM_TS_RUNTIME_STAT_CACHE !== "0";
 const TS_EXT_RE = /\.(?:ts|tsx|mts|cts)$/;
+const TS_URL_EXT_RE = /\.(?:ts|tsx|mts|cts)(?:[?#]|$)/;
 const JS_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"];
 const PROJECT_DIR = path.resolve(process.env.LPM_TS_RUNTIME_PROJECT_DIR || process.cwd());
 const CACHE_DIR =
   process.env.LPM_TS_RUNTIME_CACHE_DIR ||
   path.join(PROJECT_DIR, ".lpm", "exec-ts-runtime-cache");
+const RAW_CACHE_DIR = path.join(CACHE_DIR, "raw");
 const TRANSFORMER = process.env.LPM_TS_RUNTIME_TRANSFORMER;
 const WORKER_PATH = path.join(__dirname, "lpm-ts-runtime-worker.cjs");
 const TRACE_ENABLED = process.env.LPM_TS_RUNTIME_TRACE === "1";
@@ -76,6 +87,366 @@ const BASE_URL_DIR =
 const PATHS_BASE_DIR = BASE_URL_DIR || PROJECT_DIR;
 const COMPILED_PATHS = compileTsconfigPaths(compilerOptions.paths);
 const PACKAGE_TYPE_CACHE = new Map();
+const DIR_ENTRIES_CACHE = new Map();
+const STAT_CONTEXT_FINGERPRINT = hashJson({
+  runtimeVersion: RUNTIME_VERSION,
+  protocolVersion: TRANSFORM_PROTOCOL_VERSION,
+  nodeVersion: process.versions.node,
+  platform: process.platform,
+  arch: process.arch,
+  tsconfigFingerprint,
+});
+const STAT_PROJECT_ID = hashJson({ projectDir: PROJECT_DIR }).slice(0, 12);
+const STAT_CONTEXT_ID = STAT_CONTEXT_FINGERPRINT.slice(0, 12);
+const STAT_INDEX_PROJECT_PREFIX = `stat-index-v1-${STAT_PROJECT_ID}-`;
+const STAT_INDEX_FILENAME = `${STAT_INDEX_PROJECT_PREFIX}${STAT_CONTEXT_ID}.json`;
+const STAT_INDEX_PATH = path.join(CACHE_DIR, STAT_INDEX_FILENAME);
+let statIndexMap = null;
+let dirtyStatEntries = new Map();
+let statIndexExitRegistered = false;
+let statIndexFlushTimer = null;
+
+function isValidCacheKey(key) {
+  return typeof key === "string" && CACHE_KEY_RE.test(key);
+}
+
+function sha256HexBuf(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function isRealDir(dir) {
+  try {
+    const st = fs.lstatSync(dir);
+    return st.isDirectory() && !st.isSymbolicLink();
+  } catch (_error) {
+    return false;
+  }
+}
+
+function assertRealDir(dir) {
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new Error("cache directory is not a real directory");
+  }
+}
+
+function ensurePrivateDir(dir) {
+  if (dir === RAW_CACHE_DIR) {
+    ensurePrivateDir(CACHE_DIR);
+  }
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertRealDir(dir);
+}
+
+function readRegularFileBuffer(filePath, maxBytes) {
+  let fd = null;
+  try {
+    const flags =
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+    fd = fs.openSync(filePath, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) {
+      return null;
+    }
+    if (process.platform === "win32") {
+      const lst = fs.lstatSync(filePath);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        return null;
+      }
+    }
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, null);
+      if (n <= 0) {
+        return null;
+      }
+      offset += n;
+    }
+    return buf;
+  } catch (_error) {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_closeError) {
+        // Ignore close error on read-only cache descriptor.
+      }
+    }
+  }
+}
+
+function readRegularFileUtf8(filePath, maxBytes) {
+  const buf = readRegularFileBuffer(filePath, maxBytes);
+  return buf === null ? null : buf.toString("utf8");
+}
+
+function writeFileAtomicPrivate(dir, targetPath, content) {
+  ensurePrivateDir(dir);
+  try {
+    const existing = fs.lstatSync(targetPath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      return false;
+    }
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") {
+      return false;
+    }
+  }
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const tmp = `${targetPath}.${process.pid}.${nonce}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, targetPath);
+    return true;
+  } catch (_error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch (_unlinkError) {
+      // Ignore best-effort temp cleanup error.
+    }
+    return false;
+  }
+}
+
+function parseStatIndexFromDisk() {
+  const result = new Map();
+  if (!isRealDir(CACHE_DIR)) {
+    return result;
+  }
+  const raw = readRegularFileUtf8(STAT_INDEX_PATH, STAT_INDEX_MAX_BYTES);
+  if (raw === null) {
+    return result;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (_error) {
+    return result;
+  }
+  const maxAllowedWrittenAtMs = Date.now() + 1000;
+  if (
+    parsed &&
+    parsed.schemaVersion === STAT_INDEX_SCHEMA_VERSION &&
+    parsed.context === STAT_CONTEXT_FINGERPRINT &&
+    parsed.entries &&
+    typeof parsed.entries === "object"
+  ) {
+    for (const [file, entry] of Object.entries(parsed.entries)) {
+      if (result.size >= STAT_INDEX_MAX_ENTRIES) {
+        break;
+      }
+      if (
+        typeof file === "string" &&
+        path.isAbsolute(file) &&
+        entry &&
+        typeof entry.size === "number" &&
+        Number.isFinite(entry.size) &&
+        entry.size >= 0 &&
+        typeof entry.mtimeMs === "number" &&
+        Number.isFinite(entry.mtimeMs) &&
+        entry.mtimeMs >= 0 &&
+        typeof entry.ctimeMs === "number" &&
+        Number.isFinite(entry.ctimeMs) &&
+        entry.ctimeMs >= 0 &&
+        typeof entry.dev === "string" &&
+        typeof entry.ino === "string" &&
+        entry.ino !== "0" &&
+        typeof entry.writtenAtMs === "number" &&
+        Number.isFinite(entry.writtenAtMs) &&
+        entry.writtenAtMs >= 0 &&
+        entry.writtenAtMs <= maxAllowedWrittenAtMs &&
+        (entry.format === "module" || entry.format === "commonjs") &&
+        (entry.pkgType === "" || entry.pkgType === "module" || entry.pkgType === "commonjs") &&
+        isValidCacheKey(entry.cacheKey)
+      ) {
+        result.set(file, {
+          size: entry.size,
+          mtimeMs: entry.mtimeMs,
+          ctimeMs: entry.ctimeMs,
+          dev: entry.dev,
+          ino: entry.ino,
+          pkgType: entry.pkgType,
+          format: entry.format,
+          cacheKey: entry.cacheKey,
+          writtenAtMs: entry.writtenAtMs,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+function ensureStatIndexLoaded() {
+  if (statIndexMap !== null) {
+    return statIndexMap;
+  }
+  if (!STAT_CACHE_ENABLED) {
+    statIndexMap = new Map();
+    return statIndexMap;
+  }
+  statIndexMap = parseStatIndexFromDisk();
+  if (!statIndexExitRegistered) {
+    statIndexExitRegistered = true;
+    process.once("beforeExit", saveStatIndex);
+    process.once("exit", saveStatIndex);
+  }
+  return statIndexMap;
+}
+
+function scheduleStatIndexFlush() {
+  if (!STAT_CACHE_ENABLED || statIndexFlushTimer !== null) {
+    return;
+  }
+  statIndexFlushTimer = setTimeout(() => {
+    statIndexFlushTimer = null;
+    saveStatIndex();
+  }, STAT_INDEX_FLUSH_DEBOUNCE_MS);
+  if (typeof statIndexFlushTimer.unref === "function") {
+    statIndexFlushTimer.unref();
+  }
+}
+
+function cleanupStaleStatIndexFiles() {
+  try {
+    if (!isRealDir(CACHE_DIR)) {
+      return;
+    }
+    for (const name of fs.readdirSync(CACHE_DIR)) {
+      if (
+        name !== STAT_INDEX_FILENAME &&
+        name.startsWith(STAT_INDEX_PROJECT_PREFIX) &&
+        name.endsWith(".json")
+      ) {
+        try {
+          fs.unlinkSync(path.join(CACHE_DIR, name));
+        } catch (_unlinkError) {
+          // Ignore best-effort cleanup races.
+        }
+      }
+    }
+  } catch (_error) {
+    // Ignore best-effort cleanup errors.
+  }
+}
+
+function saveStatIndex() {
+  if (statIndexFlushTimer !== null) {
+    clearTimeout(statIndexFlushTimer);
+    statIndexFlushTimer = null;
+  }
+  if (dirtyStatEntries.size === 0 || !STAT_CACHE_ENABLED) {
+    return;
+  }
+  const pending = dirtyStatEntries;
+  dirtyStatEntries = new Map();
+  try {
+    // Best-effort merge onto the latest verified on-disk snapshot.
+    const merged = parseStatIndexFromDisk();
+    for (const [file, entry] of pending.entries()) {
+      merged.delete(file);
+      merged.set(file, entry);
+    }
+    while (merged.size > STAT_INDEX_MAX_ENTRIES) {
+      const oldestKey = merged.keys().next().value;
+      merged.delete(oldestKey);
+    }
+    let payload = null;
+    while (merged.size > 0) {
+      const entries = Object.create(null);
+      for (const [file, entry] of merged.entries()) {
+        entries[file] = entry;
+      }
+      const candidate = JSON.stringify({
+        schemaVersion: STAT_INDEX_SCHEMA_VERSION,
+        context: STAT_CONTEXT_FINGERPRINT,
+        entries,
+      });
+      if (Buffer.byteLength(candidate, "utf8") <= STAT_INDEX_MAX_BYTES) {
+        payload = candidate;
+        break;
+      }
+      const dropCount = Math.max(1, Math.ceil(merged.size * 0.1));
+      for (let i = 0; i < dropCount && merged.size > 0; i += 1) {
+        merged.delete(merged.keys().next().value);
+      }
+    }
+    if (payload !== null && writeFileAtomicPrivate(CACHE_DIR, STAT_INDEX_PATH, payload)) {
+      cleanupStaleStatIndexFiles();
+    }
+    statIndexMap = merged;
+  } catch (_error) {
+    // Best-effort stat index persistence.
+  }
+}
+
+function tryReadRawCache(key) {
+  if (!isValidCacheKey(key) || !isRealDir(CACHE_DIR) || !isRealDir(RAW_CACHE_DIR)) {
+    return null;
+  }
+  const rawPath = path.join(RAW_CACHE_DIR, `${key}.js`);
+  const buf = readRegularFileBuffer(rawPath, MAX_TRANSFORM_OUTPUT_BYTES + 1024);
+  if (buf === null) {
+    return null;
+  }
+  const trailerIdx = buf.lastIndexOf(RAW_CACHE_TRAILER_PREFIX_BUF);
+  if (trailerIdx === -1) {
+    return null;
+  }
+  const metaJson = buf
+    .toString("utf8", trailerIdx + RAW_CACHE_TRAILER_PREFIX_BUF.length)
+    .trim();
+  let meta;
+  try {
+    meta = JSON.parse(metaJson);
+  } catch (_error) {
+    return null;
+  }
+  if (
+    !meta ||
+    meta.v !== RAW_CACHE_META_VERSION ||
+    meta.key !== key ||
+    meta.runtimeVersion !== RUNTIME_VERSION ||
+    meta.protocolVersion !== TRANSFORM_PROTOCOL_VERSION ||
+    meta.len !== trailerIdx ||
+    typeof meta.sha256 !== "string"
+  ) {
+    return null;
+  }
+  const codeSlice = buf.subarray(0, trailerIdx);
+  if (sha256HexBuf(codeSlice) !== meta.sha256) {
+    return null;
+  }
+  return codeSlice.toString("utf8");
+}
+
+function writeRawCache(key, code) {
+  if (!isValidCacheKey(key)) {
+    return false;
+  }
+  const codeBuf = Buffer.from(code, "utf8");
+  const meta = JSON.stringify({
+    v: RAW_CACHE_META_VERSION,
+    key,
+    runtimeVersion: RUNTIME_VERSION,
+    protocolVersion: TRANSFORM_PROTOCOL_VERSION,
+    len: codeBuf.length,
+    sha256: sha256HexBuf(codeBuf),
+  });
+  const trailerBuf = Buffer.from(`${RAW_CACHE_TRAILER_PREFIX}${meta}\n`, "utf8");
+  const payload = Buffer.concat([codeBuf, trailerBuf]);
+  const rawPath = path.join(RAW_CACHE_DIR, `${key}.js`);
+  try {
+    if (writeFileAtomicPrivate(RAW_CACHE_DIR, rawPath, payload)) {
+      return true;
+    }
+    // Retry once in case a concurrent cache clean removed RAW_CACHE_DIR.
+    return writeFileAtomicPrivate(RAW_CACHE_DIR, rawPath, payload);
+  } catch (_error) {
+    return false;
+  }
+}
 
 function compileTsconfigPaths(paths) {
   if (!paths || typeof paths !== "object") {
@@ -107,11 +478,22 @@ function compileTsconfigPaths(paths) {
 moduleApi.registerHooks({
   resolve(specifier, context, nextResolve) {
     const parentURL = context.parentURL;
-    if (
-      !TRACE_ENABLED &&
+    const isNodeModulesParent = Boolean(
       parentURL &&
-      (parentURL.includes("/node_modules/") || parentURL.includes("%5Cnode_modules%5C"))
+        (parentURL.includes("/node_modules/") || parentURL.includes("%5Cnode_modules%5C"))
+    );
+    if (
+      isNodeModulesParent &&
+      (!TS_URL_EXT_RE.test(parentURL) ||
+        !(specifier.startsWith(".") || specifier.startsWith("file:") || path.isAbsolute(specifier)))
     ) {
+      if (TRACE_ENABLED) {
+        traceEvent("resolve", process.hrtime.bigint(), {
+          specifier,
+          parentURL,
+          result: "next",
+        });
+      }
       return nextResolve(specifier, context);
     }
     const traceStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
@@ -139,6 +521,53 @@ moduleApi.registerHooks({
     }
 
     const loadStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
+    const observedAtMs = Date.now();
+    const st = STAT_CACHE_ENABLED ? statBigIntNoThrow(filename) : undefined;
+    const stSize = st ? Number(st.size) : -1;
+    const stMtimeMs = st ? Number(st.mtimeNs) / 1e6 : -1;
+    const stCtimeMs = st ? Number(st.ctimeNs) / 1e6 : -1;
+    const stDev = st ? st.dev.toString() : "";
+    const stIno = st ? st.ino.toString() : "0";
+    const pkgType =
+      filename.endsWith(".mts") || filename.endsWith(".cts")
+        ? ""
+        : nearestPackageType(filename);
+
+    if (st && st.isFile() && st.ino !== 0n) {
+      const index = ensureStatIndexLoaded();
+      const entry = index.get(filename);
+      if (
+        entry &&
+        entry.size === stSize &&
+        entry.mtimeMs === stMtimeMs &&
+        entry.ctimeMs === stCtimeMs &&
+        entry.dev === stDev &&
+        entry.ino === stIno &&
+        entry.pkgType === pkgType &&
+        Math.max(stMtimeMs, stCtimeMs) < entry.writtenAtMs - RACILY_CLEAN_GUARD_MS
+      ) {
+        const cacheLookupStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
+        const rawCached = tryReadRawCache(entry.cacheKey);
+        if (TRACE_ENABLED) {
+          traceEvent("cache_lookup", cacheLookupStart, {
+            filename,
+            cachePath: path.join(RAW_CACHE_DIR, `${entry.cacheKey}.js`),
+            hit: rawCached !== null,
+          });
+        }
+        if (rawCached !== null) {
+          if (TRACE_ENABLED) {
+            traceEvent("load_hook", loadStart, { filename, format: entry.format });
+          }
+          return {
+            format: entry.format,
+            source: rawCached,
+            shortCircuit: true,
+          };
+        }
+      }
+    }
+
     const readStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
     const source = fs.readFileSync(filename, "utf8");
     if (TRACE_ENABLED) {
@@ -149,7 +578,34 @@ moduleApi.registerHooks({
     if (TRACE_ENABLED) {
       traceEvent("module_format", formatStart, { filename, format });
     }
-    const transformedSource = loadTransformedSource(filename, source, format);
+    const { code: transformedSource, key } = loadTransformedSource(filename, source, format);
+    if (st && st.isFile() && st.ino !== 0n && STAT_CACHE_ENABLED) {
+      const postSt = statBigIntNoThrow(filename);
+      if (
+        postSt &&
+        postSt.size === st.size &&
+        postSt.mtimeNs === st.mtimeNs &&
+        postSt.ctimeNs === st.ctimeNs &&
+        postSt.dev === st.dev &&
+        postSt.ino === st.ino
+      ) {
+        const index = ensureStatIndexLoaded();
+        const record = {
+          size: stSize,
+          mtimeMs: stMtimeMs,
+          ctimeMs: stCtimeMs,
+          dev: stDev,
+          ino: stIno,
+          pkgType,
+          format,
+          cacheKey: key,
+          writtenAtMs: observedAtMs,
+        };
+        index.set(filename, record);
+        dirtyStatEntries.set(filename, record);
+        scheduleStatIndexFlush();
+      }
+    }
     if (TRACE_ENABLED) {
       traceEvent("load_hook", loadStart, { filename, format });
     }
@@ -168,18 +624,18 @@ function loadTransformedSource(filename, source, format) {
   if (TRACE_ENABLED) {
     traceEvent("cache_key", cacheKeyStart, { filename, format, key });
   }
-  const cachePath = path.join(CACHE_DIR, `${key}.json`);
+  const rawCachePath = path.join(RAW_CACHE_DIR, `${key}.js`);
   const cacheLookupStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
-  const cached = readCacheEntry(cachePath, key);
+  const cached = tryReadRawCache(key);
   if (TRACE_ENABLED) {
     traceEvent("cache_lookup", cacheLookupStart, {
       filename,
-      cachePath,
+      cachePath: rawCachePath,
       hit: cached !== null,
     });
   }
-  if (cached) {
-    return cached;
+  if (cached !== null) {
+    return { code: cached, key };
   }
 
   const transformStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
@@ -193,57 +649,15 @@ function loadTransformedSource(filename, source, format) {
     });
   }
   const cacheWriteStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
-  fs.mkdirSync(CACHE_DIR, { recursive: true });
-  const tmp = `${cachePath}.${process.pid}.tmp`;
-  const envelope = {
-    schemaVersion: CACHE_ENTRY_SCHEMA_VERSION,
-    cacheKey: key,
-    runtimeVersion: RUNTIME_VERSION,
-    protocolVersion: TRANSFORM_PROTOCOL_VERSION,
-    filename,
-    code: transformed,
-  };
-  fs.writeFileSync(tmp, JSON.stringify(envelope));
-  fs.renameSync(tmp, cachePath);
+  writeRawCache(key, transformed);
   if (TRACE_ENABLED) {
     traceEvent("cache_write", cacheWriteStart, {
       filename,
-      cachePath,
+      cachePath: rawCachePath,
       bytes: Buffer.byteLength(transformed),
     });
   }
-  return transformed;
-}
-
-function readCacheEntry(cachePath, expectedKey) {
-  let raw;
-  try {
-    raw = fs.readFileSync(cachePath, "utf8");
-  } catch (error) {
-    if (error && error.code === "ENOENT") {
-      return null;
-    }
-    throw error;
-  }
-
-  let entry;
-  try {
-    entry = JSON.parse(raw);
-  } catch (_error) {
-    return null;
-  }
-
-  if (
-    entry &&
-    entry.schemaVersion === CACHE_ENTRY_SCHEMA_VERSION &&
-    entry.cacheKey === expectedKey &&
-    entry.runtimeVersion === RUNTIME_VERSION &&
-    entry.protocolVersion === TRANSFORM_PROTOCOL_VERSION &&
-    typeof entry.code === "string"
-  ) {
-    return entry.code;
-  }
-  return null;
+  return { code: transformed, key };
 }
 
 function transformSource(filename, source, format, options) {
@@ -431,7 +845,15 @@ function ensurePersistentTransformClient() {
     sessionRoot,
     `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`
   );
-  fs.mkdirSync(sessionDir, { recursive: true });
+  try {
+    ensurePrivateDir(CACHE_DIR);
+    ensurePrivateDir(sessionRoot);
+    fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    assertRealDir(sessionDir);
+  } catch (_error) {
+    persistentTransformUnavailable = true;
+    return null;
+  }
 
   const sharedBuffer = new SharedArrayBuffer(7 * Int32Array.BYTES_PER_ELEMENT);
   const requestBuffer = new SharedArrayBuffer(INLINE_REQUEST_BUFFER_BYTES);
@@ -539,6 +961,9 @@ function shutdownPersistentTransformClient() {
 
 function cleanupPersistentSession(sessionDir) {
   try {
+    if (!isRealDir(CACHE_DIR) || !isRealDir(path.dirname(sessionDir)) || !isRealDir(sessionDir)) {
+      return;
+    }
     fs.rmSync(sessionDir, { recursive: true, force: true });
   } catch (_error) {
     persistentTransformUnavailable = true;
@@ -699,7 +1124,12 @@ function nearestPackageType(filename) {
   return result;
 }
 
+const ESM_KEYWORD_HINT_RE = /\b(?:import|export|await)\b/;
+
 function hasEsmSyntax(source) {
+  if (!ESM_KEYWORD_HINT_RE.test(source)) {
+    return false;
+  }
   const masked = sourceSyntaxMask(source);
   return (
     hasImportMetaSyntax(masked) ||
@@ -866,45 +1296,73 @@ function allTypeSpecifiers(specifiers) {
 }
 
 function sourceSyntaxMask(source) {
-  let out = "";
+  const parts = [];
+  let copyStart = 0;
   let index = 0;
-  while (index < source.length) {
+  const len = source.length;
+  let regexAllowed = true;
+  const flush = (end) => {
+    if (end > copyStart) {
+      let cursor = end - 1;
+      while (cursor >= copyStart && /\s/.test(source[cursor])) {
+        cursor -= 1;
+      }
+      if (cursor >= copyStart) {
+        const last = source[cursor];
+        if ("({[=,:;?!&|+-*%^~<>".includes(last)) {
+          regexAllowed = true;
+        } else if (/[A-Za-z0-9_$]/.test(last)) {
+          let start = cursor;
+          while (start > copyStart && /[A-Za-z0-9_$]/.test(source[start - 1])) {
+            start -= 1;
+          }
+          regexAllowed = REGEX_PREFIX_KEYWORDS.has(source.slice(start, cursor + 1));
+        } else {
+          regexAllowed = false;
+        }
+      }
+      parts.push(source.slice(copyStart, end));
+    }
+  };
+  while (index < len) {
     const ch = source[index];
     const next = source[index + 1];
     if (ch === "/" && next === "/") {
-      out += "  ";
+      flush(index);
+      const start = index;
       index += 2;
-      while (index < source.length && source[index] !== "\n" && source[index] !== "\r") {
-        out += " ";
+      while (index < len && source[index] !== "\n" && source[index] !== "\r") {
         index += 1;
       }
+      parts.push(" ".repeat(index - start));
+      copyStart = index;
       continue;
     }
     if (ch === "/" && next === "*") {
-      out += "  ";
+      flush(index);
+      const start = index;
       index += 2;
-      while (index < source.length) {
+      while (index < len) {
         if (source[index] === "*" && source[index + 1] === "/") {
-          out += "  ";
           index += 2;
           break;
         }
-        out += source[index] === "\n" || source[index] === "\r" ? source[index] : " ";
         index += 1;
       }
+      parts.push(maskSourceSegment(source, start, index));
+      copyStart = index;
       continue;
     }
     if (ch === "\"" || ch === "'" || ch === "`") {
       const quote = ch;
-      out += " ";
+      flush(index);
+      const start = index;
       index += 1;
-      while (index < source.length) {
+      while (index < len) {
         const current = source[index];
-        out += current === "\n" || current === "\r" ? current : " ";
         index += 1;
         if (current === "\\") {
-          if (index < source.length) {
-            out += source[index] === "\n" || source[index] === "\r" ? source[index] : " ";
+          if (index < len) {
             index += 1;
           }
           continue;
@@ -913,59 +1371,44 @@ function sourceSyntaxMask(source) {
           break;
         }
       }
+      parts.push(maskSourceSegment(source, start, index));
+      copyStart = index;
       continue;
     }
-    if (ch === "/" && next !== ">" && source[index - 1] !== "<" && canStartRegexLiteral(out)) {
-      const regexEnd = regexLiteralEnd(source, index);
-      if (regexEnd !== -1) {
-        out += maskSourceSegment(source, index, regexEnd);
-        index = regexEnd;
-        continue;
+    if (ch === "/" && next !== ">" && source[index - 1] !== "<") {
+      flush(index);
+      copyStart = index;
+      if (regexAllowed) {
+        const regexEnd = regexLiteralEnd(source, index);
+        if (regexEnd !== -1) {
+          parts.push(maskSourceSegment(source, index, regexEnd));
+          index = regexEnd;
+          copyStart = index;
+          continue;
+        }
       }
     }
-    out += ch;
     index += 1;
   }
-  return out;
+  flush(len);
+  return parts.length === 1 ? parts[0] : parts.join("");
 }
 
-function canStartRegexLiteral(maskedPrefix) {
-  let cursor = maskedPrefix.length - 1;
-  while (cursor >= 0 && /\s/.test(maskedPrefix[cursor])) {
-    cursor -= 1;
-  }
-  if (cursor < 0) {
-    return true;
-  }
-
-  const ch = maskedPrefix[cursor];
-  if ("({[=,:;?!&|+-*%^~<>".includes(ch)) {
-    return true;
-  }
-  if (!/[A-Za-z0-9_$]/.test(ch)) {
-    return false;
-  }
-
-  let start = cursor;
-  while (start > 0 && /[A-Za-z0-9_$]/.test(maskedPrefix[start - 1])) {
-    start -= 1;
-  }
-  return [
-    "await",
-    "case",
-    "delete",
-    "do",
-    "else",
-    "in",
-    "instanceof",
-    "of",
-    "return",
-    "throw",
-    "typeof",
-    "void",
-    "yield",
-  ].includes(maskedPrefix.slice(start, cursor + 1));
-}
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "await",
+  "case",
+  "delete",
+  "do",
+  "else",
+  "in",
+  "instanceof",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
 
 function regexLiteralEnd(source, start) {
   let cursor = start + 1;
@@ -1022,7 +1465,7 @@ function resolveSpecifier(specifier, parentURL) {
     return null;
   }
 
-  if (specifier.startsWith(".") || specifier.startsWith("/")) {
+  if (specifier.startsWith(".") || path.isAbsolute(specifier)) {
     const parentDir = parentURL && parentURL.startsWith("file:") ? path.dirname(fileURLToPath(parentURL)) : PROJECT_DIR;
     return resolveCandidate(path.resolve(parentDir, specifier));
   }
@@ -1093,21 +1536,100 @@ function resolveTsconfigPath(specifier) {
   return null;
 }
 
-function resolveCandidate(candidate) {
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const MISSING_DIR_SENTINEL = Object.freeze({ missing: true });
+
+function getDirEntries(dir) {
+  const observedAtMs = Date.now();
+  const dirSt = statBigIntNoThrow(dir);
+  if (!dirSt || !dirSt.isDirectory()) {
+    DIR_ENTRIES_CACHE.delete(dir);
+    return MISSING_DIR_SENTINEL;
+  }
+  const latestChangeMs = Math.max(Number(dirSt.mtimeNs) / 1e6, Number(dirSt.ctimeNs) / 1e6);
+  if (latestChangeMs >= observedAtMs - RACILY_CLEAN_GUARD_MS) {
+    DIR_ENTRIES_CACHE.delete(dir);
+    return null;
+  }
+  const cached = DIR_ENTRIES_CACHE.get(dir);
+  if (
+    cached !== undefined &&
+    cached.mtimeNs === dirSt.mtimeNs &&
+    cached.ctimeNs === dirSt.ctimeNs
+  ) {
+    return cached;
+  }
+  try {
+    const raw = fs.readdirSync(dir, { withFileTypes: true });
+    const exact = new Map();
+    const lower = new Map();
+    for (let i = 0; i < raw.length; i += 1) {
+      const entry = raw[i];
+      const kind = entry.isFile()
+        ? 1
+        : entry.isDirectory()
+          ? 2
+          : entry.isSymbolicLink()
+            ? 3
+            : 0;
+      exact.set(entry.name, kind);
+      const key = entry.name.toLowerCase();
+      if (!lower.has(key)) {
+        lower.set(key, kind);
+      }
+      if (NON_ASCII_RE.test(entry.name)) {
+        const nfcKey = entry.name.normalize("NFC").toLowerCase();
+        if (!lower.has(nfcKey)) {
+          lower.set(nfcKey, kind);
+        }
+      }
+    }
+    const record = {
+      exact,
+      lower,
+      mtimeNs: dirSt.mtimeNs,
+      ctimeNs: dirSt.ctimeNs,
+    };
+    DIR_ENTRIES_CACHE.set(dir, record);
+    return record;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function lookupDirEntry(record, name) {
+  const kind = record.exact.get(name);
+  if (kind !== undefined) {
+    return { kind, exact: true };
+  }
+  const lowerKind = record.lower.get(name.toLowerCase());
+  if (lowerKind !== undefined) {
+    return { kind: lowerKind, exact: false };
+  }
+  if (NON_ASCII_RE.test(name)) {
+    const nfcKind = record.lower.get(name.normalize("NFC").toLowerCase());
+    if (nfcKind !== undefined) {
+      return { kind: nfcKind, exact: false };
+    }
+  }
+  return null;
+}
+
+function resolveCandidateDirect(candidate) {
   const direct = statNoThrow(candidate);
   if (direct && direct.isFile()) {
     return candidate;
   }
-  for (const ext of JS_EXTS) {
-    const withExt = `${candidate}${ext}`;
+  for (let i = 0; i < JS_EXTS.length; i += 1) {
+    const withExt = `${candidate}${JS_EXTS[i]}`;
     const st = statNoThrow(withExt);
     if (st && st.isFile()) {
       return withExt;
     }
   }
   if (direct && direct.isDirectory()) {
-    for (const ext of JS_EXTS) {
-      const index = path.join(candidate, `index${ext}`);
+    for (let i = 0; i < JS_EXTS.length; i += 1) {
+      const index = path.join(candidate, `index${JS_EXTS[i]}`);
       const st = statNoThrow(index);
       if (st && st.isFile()) {
         return index;
@@ -1117,9 +1639,106 @@ function resolveCandidate(candidate) {
   return null;
 }
 
+function resolveCandidate(candidate) {
+  const parent = path.dirname(candidate);
+  const base = path.basename(candidate);
+  const entries = getDirEntries(parent);
+  if (entries === MISSING_DIR_SENTINEL) {
+    return null;
+  }
+  if (entries === null) {
+    return resolveCandidateDirect(candidate);
+  }
+
+  const directMatch = lookupDirEntry(entries, base);
+  let directIsDir = false;
+  if (directMatch !== null) {
+    if (directMatch.exact && directMatch.kind === 1) {
+      return candidate;
+    }
+    if (directMatch.exact && directMatch.kind === 2) {
+      directIsDir = true;
+    } else {
+      // Symlinks (3), DT_UNKNOWN (0), and case-folded hits must verify with stat.
+      const direct = statNoThrow(candidate);
+      if (direct && direct.isFile()) {
+        return candidate;
+      }
+      directIsDir = Boolean(direct && direct.isDirectory());
+    }
+  }
+
+  for (let i = 0; i < JS_EXTS.length; i += 1) {
+    const ext = JS_EXTS[i];
+    const name = `${base}${ext}`;
+    const match = lookupDirEntry(entries, name);
+    if (match === null) {
+      continue;
+    }
+    if (match.exact && match.kind === 1) {
+      return `${candidate}${ext}`;
+    }
+    if (!match.exact || match.kind === 3 || match.kind === 0) {
+      const withExt = `${candidate}${ext}`;
+      const st = statNoThrow(withExt);
+      if (st && st.isFile()) {
+        return withExt;
+      }
+    }
+  }
+
+  if (directIsDir) {
+    const childEntries = getDirEntries(candidate);
+    if (childEntries === null) {
+      for (let i = 0; i < JS_EXTS.length; i += 1) {
+        const index = path.join(candidate, `index${JS_EXTS[i]}`);
+        const st = statNoThrow(index);
+        if (st && st.isFile()) {
+          return index;
+        }
+      }
+    } else if (childEntries !== MISSING_DIR_SENTINEL) {
+      for (let i = 0; i < JS_EXTS.length; i += 1) {
+        const ext = JS_EXTS[i];
+        const name = `index${ext}`;
+        const match = lookupDirEntry(childEntries, name);
+        if (match === null) {
+          continue;
+        }
+        if (match.exact && match.kind === 1) {
+          return path.join(candidate, name);
+        }
+        if (!match.exact || match.kind === 3 || match.kind === 0) {
+          const index = path.join(candidate, name);
+          const st = statNoThrow(index);
+          if (st && st.isFile()) {
+            return index;
+          }
+        }
+      }
+    }
+  }
+
+  // Non-ASCII specifiers may match filesystem Unicode folding rules (e.g.
+  // Greek final sigma on APFS) that JS toLowerCase() + NFC cannot mirror.
+  if (NON_ASCII_RE.test(base)) {
+    return resolveCandidateDirect(candidate);
+  }
+
+  return null;
+}
+
 function statNoThrow(candidate) {
   try {
     return fs.statSync(candidate, { throwIfNoEntry: false });
+  } catch (_error) {
+    return undefined;
+  }
+}
+
+function statBigIntNoThrow(candidate) {
+  try {
+    return fs.statSync(candidate, { bigint: true, throwIfNoEntry: false });
   } catch (_error) {
     return undefined;
   }

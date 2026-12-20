@@ -125,23 +125,76 @@ fn lint_args_need_tsgolint(args: &[String]) -> bool {
     type_aware || type_check || type_check_only
 }
 
-fn oxlint_config_enables_type_aware(dir: &Path) -> bool {
+struct OxlintConfigInspection {
+    type_aware: bool,
+    has_extends: bool,
+}
+
+fn inspect_oxlint_config(dir: &Path) -> Option<OxlintConfigInspection> {
+    let mut found_config = false;
+    let mut type_aware = false;
+    let mut has_extends = false;
     for name in [".oxlintrc.json", ".oxlintrc.jsonc"] {
         let path = dir.join(name);
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > 256 * 1024 {
+        if !meta.is_file() {
+            continue;
+        }
+        found_config = true;
+        if meta.len() > 256 * 1024 {
             continue;
         }
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
             if compact.contains("\"typeAware\":true") || compact.contains("\"typeCheck\":true") {
-                return true;
+                type_aware = true;
+            }
+            if compact.contains("\"extends\":[") || compact.contains("\"extends\":\"") {
+                has_extends = true;
             }
         }
     }
-    false
+    found_config.then_some(OxlintConfigInspection {
+        type_aware,
+        has_extends,
+    })
+}
+
+fn oxlint_config_enables_type_aware(dir: &Path) -> bool {
+    inspect_oxlint_config(dir).is_some_and(|cfg| cfg.type_aware)
+}
+
+fn should_enable_member_type_aware(
+    plugin: &str,
+    member_dir: &Path,
+    workspace_root: &Path,
+    cli_type_aware: bool,
+    root_config_type_aware: bool,
+) -> bool {
+    if plugin != "oxlint" {
+        return false;
+    }
+    if cli_type_aware {
+        return true;
+    }
+    let mut current = Some(member_dir);
+    while let Some(dir) = current {
+        if dir == workspace_root {
+            return root_config_type_aware;
+        }
+        if let Some(cfg) = inspect_oxlint_config(dir) {
+            if cfg.type_aware {
+                return true;
+            }
+            if !cfg.has_extends {
+                return false;
+            }
+        }
+        current = dir.parent().filter(|p| p.starts_with(workspace_root));
+    }
+    root_config_type_aware
 }
 
 fn tsgolint_env_is_set() -> bool {
@@ -1837,7 +1890,7 @@ async fn member_tool_workspace(
                 &workspace.root,
                 &target_set,
                 "oxlint",
-                lint_args_need_tsgolint(args) && !tsgolint_env_is_set(),
+                lint_args_need_tsgolint(args),
                 json_output,
             )
             .await,
@@ -2023,10 +2076,12 @@ async fn prepare_member_plugins(
     root: &Path,
     targets: &HashSet<usize>,
     plugin: &str,
-    needs_tsgolint: bool,
+    cli_type_aware: bool,
     quiet: bool,
 ) -> Result<Vec<Option<PreparedPlugin>>, LpmError> {
     let root_version = read_tool_version(root, plugin)?;
+    let is_oxlint = plugin == "oxlint";
+    let root_config_type_aware = is_oxlint && oxlint_config_enables_type_aware(root);
     let mut resolved = HashMap::new();
     let mut managed_tsgolint: Option<Result<PathBuf, PreparationFailure>> = None;
     let mut members = Vec::with_capacity(graph.len());
@@ -2050,8 +2105,14 @@ async fn prepare_member_plugins(
         }
         let prepared = match resolved[&version].clone() {
             Ok(bin) => {
-                let member_needs_tsgolint = (needs_tsgolint
-                    || oxlint_config_enables_type_aware(&member.path))
+                let type_aware = should_enable_member_type_aware(
+                    plugin,
+                    &member.path,
+                    root,
+                    cli_type_aware,
+                    root_config_type_aware,
+                );
+                let member_needs_tsgolint = type_aware
                     && !tsgolint_env_is_set()
                     && current_platform_has_bundled_tsgolint()
                     && !has_local_tsgolint(&member.path, root);
@@ -2069,11 +2130,13 @@ async fn prepare_member_plugins(
                     tsgolint.map(|tsgolint_bin| PreparedTool {
                         bin,
                         tsgolint_bin: Some(tsgolint_bin),
+                        type_aware,
                     })
                 } else {
                     Ok(PreparedTool {
                         bin,
                         tsgolint_bin: None,
+                        type_aware,
                     })
                 }
             }
@@ -2088,6 +2151,7 @@ async fn prepare_member_plugins(
 struct PreparedTool {
     bin: PathBuf,
     tsgolint_bin: Option<PathBuf>,
+    type_aware: bool,
 }
 
 /// A selected member's managed tool, or why it couldn't be prepared.
@@ -2129,6 +2193,89 @@ struct RunnerTask {
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 }
 
+fn lint_args_mutate_files(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            let opt = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            matches!(opt, "--fix" | "--fix-suggestions" | "--fix-dangerously")
+        })
+}
+
+fn tool_invocation_mutates_files(tool: MemberTool, args: &[String], check: bool) -> bool {
+    match tool {
+        MemberTool::Fmt => !check && !oxfmt_args_specify_check_mode(args),
+        MemberTool::Lint => lint_args_mutate_files(args),
+        MemberTool::Runner(_) => false,
+    }
+}
+
+fn has_overlapping_member_paths(
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    target_set: &HashSet<usize>,
+) -> bool {
+    let mut paths: Vec<&Path> = target_set
+        .iter()
+        .map(|&idx| ws_graph.members[idx].path.as_path())
+        .collect();
+    paths.sort_unstable();
+    for pair in paths.windows(2) {
+        if pair[1].starts_with(pair[0]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn forwarded_args_may_escape_member_dir(args: &[String]) -> bool {
+    let mut after_sep = false;
+    for arg in args {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            continue;
+        }
+        if !after_sep && arg.starts_with('-') {
+            continue;
+        }
+        let path = Path::new(arg);
+        if path.is_absolute()
+            || path.has_root()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_)
+                        | std::path::Component::RootDir
+                        | std::path::Component::ParentDir
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_use_barrier_free_schedule(
+    tool: MemberTool,
+    args: &[String],
+    check: bool,
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    target_set: &HashSet<usize>,
+    lint_uses_type_aware: bool,
+) -> bool {
+    let eligible = tool == MemberTool::Fmt || (tool == MemberTool::Lint && !lint_uses_type_aware);
+    if !eligible {
+        return false;
+    }
+    if tool_invocation_mutates_files(tool, args, check)
+        && (has_overlapping_member_paths(ws_graph, target_set)
+            || forwarded_args_may_escape_member_dir(args))
+    {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_selected_members(
     workspace_root: &Path,
@@ -2143,11 +2290,43 @@ async fn run_selected_members(
     workspace_concurrency: usize,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
 ) -> Result<Vec<MemberResult>, LpmError> {
+    let lint_uses_type_aware = tool == MemberTool::Lint
+        && (lint_args_need_tsgolint(&args)
+            || prepared_plugins.as_ref().is_some_and(|plugins| {
+                plugins
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.as_ref().is_ok_and(|p| p.type_aware))
+            }));
+    let serialize_overlapping = tool_invocation_mutates_files(tool, &args, check)
+        && (has_overlapping_member_paths(ws_graph, target_set)
+            || forwarded_args_may_escape_member_dir(&args));
+    let effective_concurrency = if serialize_overlapping {
+        1
+    } else {
+        workspace_concurrency
+    };
+    let barrier_free = should_use_barrier_free_schedule(
+        tool,
+        &args,
+        check,
+        ws_graph,
+        target_set,
+        lint_uses_type_aware,
+    );
+    // Validate workspace acyclicity consistently across all tools before
+    // releasing barrier-free members simultaneously.
     let (mut unmet, mut ready) = selected_schedule_state(ws_graph, target_set)?;
+    if barrier_free {
+        let mut selected: Vec<usize> = target_set.iter().copied().collect();
+        selected.sort_unstable();
+        unmet.fill(0);
+        ready = std::collections::VecDeque::from(selected);
+    }
     let mut in_flight = FuturesUnordered::new();
     let mut indexed_results = Vec::with_capacity(target_set.len());
     let fmt_thread_budget = if tool == MemberTool::Fmt && target_set.len() > 1 {
-        let active = workspace_concurrency.min(target_set.len()).max(1);
+        let active = effective_concurrency.min(target_set.len()).max(1);
         if active > 1 {
             let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
             Some((cpus / active).max(1))
@@ -2159,7 +2338,7 @@ async fn run_selected_members(
     };
 
     loop {
-        while in_flight.len() < workspace_concurrency {
+        while in_flight.len() < effective_concurrency {
             let Some(index) = ready.pop_front() else {
                 break;
             };
@@ -2182,13 +2361,15 @@ async fn run_selected_members(
             break;
         };
         indexed_results.push((index, result));
-        for &dependent in &ws_graph.reverse_edges[index] {
-            if !target_set.contains(&dependent) {
-                continue;
-            }
-            unmet[dependent] -= 1;
-            if unmet[dependent] == 0 {
-                ready.push_back(dependent);
+        if !barrier_free {
+            for &dependent in &ws_graph.reverse_edges[index] {
+                if !target_set.contains(&dependent) {
+                    continue;
+                }
+                unmet[dependent] -= 1;
+                if unmet[dependent] == 0 {
+                    ready.push_back(dependent);
+                }
             }
         }
     }
@@ -3454,6 +3635,167 @@ mod tests {
         assert!(!runner_implies_watch(
             &node_runner,
             &["--".into(), "--watch".into()]
+        ));
+    }
+
+    #[test]
+    fn member_oxlint_type_aware_respects_plugin_nearest_config_extends_and_cli_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_no_cfg = dir.path().join("packages/a");
+        let member_override = dir.path().join("packages/b");
+        let member_extends = dir.path().join("packages/c");
+        let nested_under_group = dir.path().join("groups/nested/d");
+        std::fs::create_dir_all(&member_no_cfg).unwrap();
+        std::fs::create_dir_all(&member_override).unwrap();
+        std::fs::create_dir_all(&member_extends).unwrap();
+        std::fs::create_dir_all(&nested_under_group).unwrap();
+        std::fs::write(
+            member_override.join(".oxlintrc.json"),
+            r#"{"options":{"typeAware":false}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_extends.join(".oxlintrc.json"),
+            r#"{"extends":["../../.oxlintrc.json"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("groups/.oxlintrc.json"),
+            r#"{"options":{"typeAware":true}}"#,
+        )
+        .unwrap();
+
+        assert!(should_enable_member_type_aware(
+            "oxlint",
+            &member_no_cfg,
+            dir.path(),
+            false,
+            true
+        ));
+        assert!(!should_enable_member_type_aware(
+            "oxlint",
+            &member_override,
+            dir.path(),
+            false,
+            true
+        ));
+        assert!(should_enable_member_type_aware(
+            "oxlint",
+            &member_extends,
+            dir.path(),
+            false,
+            true
+        ));
+        assert!(should_enable_member_type_aware(
+            "oxlint",
+            &nested_under_group,
+            dir.path(),
+            false,
+            false
+        ));
+        assert!(should_enable_member_type_aware(
+            "oxlint",
+            &member_override,
+            dir.path(),
+            true,
+            false
+        ));
+        assert!(!should_enable_member_type_aware(
+            "oxfmt",
+            &member_no_cfg,
+            dir.path(),
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn barrier_free_schedule_disables_on_type_aware_lint_and_overlapping_mutating_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_a = dir.path().join("packages/a");
+        let pkg_a_sub = pkg_a.join("sub");
+        let pkg_b = dir.path().join("packages/b");
+        std::fs::create_dir_all(&pkg_a_sub).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","packages/*/sub"]}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg_a.join("package.json"), r#"{"name":"a"}"#).unwrap();
+        std::fs::write(pkg_a_sub.join("package.json"), r#"{"name":"a-sub"}"#).unwrap();
+        std::fs::write(pkg_b.join("package.json"), r#"{"name":"b"}"#).unwrap();
+
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .unwrap();
+        let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&ws);
+        let idx_a = graph.members.iter().position(|m| m.name == "a").unwrap();
+        let idx_sub = graph
+            .members
+            .iter()
+            .position(|m| m.name == "a-sub")
+            .unwrap();
+        let idx_b = graph.members.iter().position(|m| m.name == "b").unwrap();
+
+        let disjoint: HashSet<usize> = [idx_a, idx_b].into_iter().collect();
+        let overlapping: HashSet<usize> = [idx_a, idx_sub].into_iter().collect();
+
+        assert!(should_use_barrier_free_schedule(
+            MemberTool::Fmt,
+            &[],
+            false,
+            &graph,
+            &disjoint,
+            false,
+        ));
+        assert!(!should_use_barrier_free_schedule(
+            MemberTool::Fmt,
+            &[],
+            false,
+            &graph,
+            &overlapping,
+            false,
+        ));
+        assert!(should_use_barrier_free_schedule(
+            MemberTool::Fmt,
+            &[],
+            true,
+            &graph,
+            &overlapping,
+            false,
+        ));
+        assert!(should_use_barrier_free_schedule(
+            MemberTool::Lint,
+            &[],
+            false,
+            &graph,
+            &overlapping,
+            false,
+        ));
+        assert!(!should_use_barrier_free_schedule(
+            MemberTool::Lint,
+            &["--fix".into()],
+            false,
+            &graph,
+            &overlapping,
+            false,
+        ));
+        assert!(!should_use_barrier_free_schedule(
+            MemberTool::Lint,
+            &["--fix".into(), "/tmp/shared.ts".into()],
+            false,
+            &graph,
+            &disjoint,
+            false,
+        ));
+        assert!(!should_use_barrier_free_schedule(
+            MemberTool::Lint,
+            &[],
+            false,
+            &graph,
+            &disjoint,
+            true,
         ));
     }
 }
