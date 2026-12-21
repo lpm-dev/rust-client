@@ -7692,12 +7692,14 @@ mod tests {
 
     #[test]
     fn needs_install_no_package_json() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let dir = TempDir::new().unwrap();
         assert!(!needs_install(dir.path()).0);
     }
 
     #[test]
     fn needs_install_no_hash_file() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("package.json"), r#"{"name":"test"}"#).unwrap();
         assert!(needs_install(dir.path()).0);
@@ -7705,6 +7707,7 @@ mod tests {
 
     #[test]
     fn needs_install_hash_matches_but_no_node_modules() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -7719,6 +7722,7 @@ mod tests {
 
     #[test]
     fn needs_install_hash_matches_with_node_modules() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -7743,6 +7747,7 @@ mod tests {
 
     #[test]
     fn needs_install_hash_mismatch() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let dir = TempDir::new().unwrap();
         fs::write(
             dir.path().join("package.json"),
@@ -7760,6 +7765,7 @@ mod tests {
 
     #[test]
     fn needs_install_missing_lockfile() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         // the unified predicate now requires lockfile existence
         // (stronger semantics from install.rs). A missing lockfile means
         // deps aren't properly installed, so needs_install returns true.
@@ -7777,6 +7783,7 @@ mod tests {
 
     #[test]
     fn needs_install_lockfile_changed() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -7808,6 +7815,7 @@ mod tests {
 
     #[test]
     fn needs_install_returns_hash() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -7823,6 +7831,7 @@ mod tests {
 
     #[test]
     fn needs_install_no_package_json_returns_none_hash() {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let dir = TempDir::new().unwrap();
         let (stale, hash) = needs_install(dir.path());
         assert!(!stale);

@@ -1,0 +1,1845 @@
+use lpm_linker::{LinkResult, MaterializedPackage};
+
+use super::*;
+
+#[derive(Debug, Clone)]
+pub(super) struct LinkDependencyTarget {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) wrapper_id: String,
+}
+
+pub(super) fn looks_like_source_dependency_key(value: &str) -> bool {
+    matches!(value.as_bytes(), [b'f' | b'l' | b't' | b'g', b'-', ..])
+}
+
+pub(super) fn source_dependency_index(
+    packages: &[InstallPackage],
+) -> HashMap<String, LinkDependencyTarget> {
+    let mut index = HashMap::with_capacity(packages.len());
+    for package in packages {
+        if let Some(wrapper_id) = package.wrapper_id_for_source() {
+            index
+                .entry(wrapper_id.clone())
+                .or_insert(LinkDependencyTarget {
+                    name: package.name.clone(),
+                    version: package.version.clone(),
+                    wrapper_id,
+                });
+        }
+    }
+    index
+}
+
+pub(super) fn link_dependencies_for_package(
+    package: &InstallPackage,
+    source_index: &HashMap<String, LinkDependencyTarget>,
+) -> Result<Vec<lpm_linker::LinkDependency>, LpmError> {
+    let mut deps = Vec::with_capacity(package.dependencies.len());
+    for (local, value) in &package.dependencies {
+        if let Some(target) = source_index.get(value) {
+            deps.push(lpm_linker::LinkDependency::new(
+                local.clone(),
+                target.name.clone(),
+                target.version.clone(),
+                Some(target.wrapper_id.clone()),
+            ));
+            continue;
+        }
+        if looks_like_source_dependency_key(value) {
+            return Err(LpmError::Internal(format!(
+                "source dependency edge {local}@{value} of {}@{} has no matching package identity",
+                package.name, package.version
+            )));
+        }
+        let target_name = package
+            .aliases
+            .get(local)
+            .cloned()
+            .unwrap_or_else(|| local.clone());
+        deps.push(lpm_linker::LinkDependency::new(
+            local.clone(),
+            target_name,
+            value.clone(),
+            None,
+        ));
+    }
+    Ok(deps)
+}
+
+pub(super) fn link_target_lookup_key(name: &str, version: &str) -> String {
+    let mut k = String::with_capacity(name.len() + 1 + version.len());
+    k.push_str(name);
+    k.push('\x00');
+    k.push_str(version);
+    k
+}
+
+/// The identity of the store entry for a local folder `target`: a copy of
+/// the folder's files and a link to the folder get different identities, so
+/// one never stands in for the other.
+pub(super) fn local_source_sri_for_target(target: &LinkTarget) -> String {
+    let domain = match target.materialization {
+        lpm_linker::Materialization::LinkedDirectory => LINKED_DIRECTORY_DOMAIN,
+        lpm_linker::Materialization::DirectorySource | lpm_linker::Materialization::CasBacked => {
+            LOCAL_SOURCE_DOMAIN
+        }
+    };
+    local_directory_sri(
+        domain,
+        &target.name,
+        &target.version,
+        target.wrapper_id.as_deref(),
+        &target.store_path,
+    )
+}
+
+/// Refreshes the store object of every target linked from a copy of a local
+/// folder from the folder's files as they are now, sharing each population
+/// with the other targets of a recursive install. A refresh of injected
+/// copies makes only its member's copies again and links every other copy
+/// as the store holds it. Returns how many populations this install
+/// performed.
+pub(super) async fn populate_local_folder_objects(
+    project_dir: &Path,
+    link_targets: &[Arc<LinkTarget>],
+    store_v2: &Arc<lpm_store::v2::Store>,
+) -> Result<u64, LpmError> {
+    let coordinator = super::workspace_materialization::current();
+    let refresh = super::replay::refresh_replay();
+    let mut performed = 0u64;
+    for target in link_targets.iter().filter(|target| {
+        matches!(
+            target.materialization,
+            lpm_linker::Materialization::DirectorySource
+        )
+    }) {
+        let sri = local_source_sri_for_target(target);
+        let held = match refresh.as_ref() {
+            Some(refresh)
+                if !refresh.copies_again(
+                    &crate::workspace_discovery_cache::canonicalize_or_original(&target.store_path),
+                ) =>
+            {
+                let store = Arc::clone(store_v2);
+                let sri = sri.clone();
+                tokio::task::spawn_blocking(move || store.existing_local_source_object(&sri))
+                    .await
+                    .map_err(|error| {
+                        LpmError::Internal(format!(
+                            "virtual-store local-source task panicked: {error}"
+                        ))
+                    })??
+            }
+            _ => None,
+        };
+        let population = if let Some(held) = held {
+            held
+        } else if let Some(coordinator) = coordinator.as_ref() {
+            let population = coordinator
+                .populate_local_source(target.store_path.clone(), sri, Arc::clone(store_v2))
+                .await?;
+            performed += u64::from(population.performed);
+            population.value
+        } else {
+            let store = Arc::clone(store_v2);
+            let source = target.store_path.clone();
+            let population = tokio::task::spawn_blocking(move || {
+                store.populate_local_source_object(&source, &sri)
+            })
+            .await
+            .map_err(|error| {
+                LpmError::Internal(format!("virtual-store local-source task panicked: {error}"))
+            })??;
+            performed += 1;
+            population
+        };
+        crate::install_state::note_copied_local_folder(
+            project_dir,
+            &target.store_path,
+            population.fingerprint,
+        );
+    }
+    Ok(performed)
+}
+
+const LOCAL_SOURCE_DOMAIN: &str = "lpm-v2-local-source";
+const LINKED_DIRECTORY_DOMAIN: &str = "lpm-v2-linked-directory";
+
+/// The identity of the store object copied from the local folder
+/// `store_path`.
+pub(super) fn local_source_sri(
+    name: &str,
+    version: &str,
+    wrapper_id: Option<&str>,
+    store_path: &Path,
+) -> String {
+    local_directory_sri(LOCAL_SOURCE_DOMAIN, name, version, wrapper_id, store_path)
+}
+
+fn local_directory_sri(
+    domain: &str,
+    name: &str,
+    version: &str,
+    wrapper_id: Option<&str>,
+    store_path: &Path,
+) -> String {
+    // The path goes in as the platform wrote it: its display form would give
+    // two directories one identity when their names differ only in bytes
+    // that aren't valid UTF-8.
+    let mut seed = format!(
+        "{domain}\0{}\0{}\0{}\0",
+        name,
+        version,
+        wrapper_id.unwrap_or(""),
+    )
+    .into_bytes();
+    seed.extend_from_slice(store_path.as_os_str().as_encoded_bytes());
+    lpm_store::compute_sri_hash(&seed)
+}
+
+/// Whether every package unpacked from the store already carries the
+/// integrity its object is stored under. A fetch stores an object under the
+/// sha512 it computes and records that for the package, and a store key
+/// covers each package's source, so a link plan made from a declared sha1 or
+/// sha256 would name other entries than the links after the fetch look for.
+pub(super) fn stored_integrities_known(
+    packages: &[InstallPackage],
+    link_targets: &[Arc<LinkTarget>],
+) -> bool {
+    packages.iter().zip(link_targets).all(|(package, target)| {
+        target.materialization.is_local_directory()
+            || package
+                .integrity
+                .as_deref()
+                .is_some_and(names_stored_object)
+    })
+}
+
+/// Whether `sri` is the one a fetched package's object is stored under.
+pub(super) fn names_stored_object(sri: &str) -> bool {
+    let mut scratch = [0u8; 64];
+    lpm_common::integrity::Integrity::decode_into(sri, &mut scratch)
+        .is_some_and(|(algorithm, _)| algorithm == lpm_common::integrity::HashAlgorithm::Sha512)
+}
+
+/// The integrity the store keeps a package's object under, by package
+/// key, for each package pinned by an integrity that names no object
+/// itself and that an earlier fetch checked against the object's bytes. A
+/// lockfile that can't take the sha512 keeps such a pin: a frozen one, or
+/// a row whose registry signature covers it.
+pub(super) fn checked_pins_in_store(
+    packages: &[InstallPackage],
+    store: &lpm_store::v2::Store,
+) -> HashMap<String, String> {
+    let mut stored = HashMap::new();
+    let mut asked = HashSet::new();
+    for package in packages {
+        let Some(pin) = package.integrity.as_deref() else {
+            continue;
+        };
+        if pin.starts_with("sha512-") {
+            continue;
+        }
+        let key = install_pkg_key(package);
+        if asked.contains(&key) {
+            continue;
+        }
+        if let Some(object) = store.checked_pin(&package.name, &package.version, pin) {
+            stored.insert(key.clone(), object);
+        }
+        asked.insert(key);
+    }
+    stored
+}
+
+pub(super) fn build_v2_targets(
+    packages: &[InstallPackage],
+    link_targets: &[Arc<LinkTarget>],
+) -> Result<Vec<lpm_linker::v2::V2Target>, LpmError> {
+    if packages.len() != link_targets.len() {
+        return Err(LpmError::Internal(format!(
+            "virtual-store install: package/link-target cardinality mismatch ({} != {})",
+            packages.len(),
+            link_targets.len(),
+        )));
+    }
+
+    let mut v2_targets: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
+    for (package, target) in packages.iter().zip(link_targets) {
+        if package.name != target.name || package.version != target.version {
+            return Err(LpmError::Internal(format!(
+                "virtual-store install: package/link-target order mismatch for {}@{} and {}@{}",
+                package.name, package.version, target.name, target.version,
+            )));
+        }
+        let instance_id = package.instance_id.ok_or_else(|| {
+            LpmError::Internal(format!(
+                "virtual-store install: missing exact instance ID for {}@{}",
+                package.name, package.version
+            ))
+        })?;
+        let sri = match target.materialization {
+            lpm_linker::Materialization::CasBacked => package.integrity.clone(),
+            lpm_linker::Materialization::DirectorySource
+            | lpm_linker::Materialization::LinkedDirectory => {
+                Some(local_source_sri_for_target(target))
+            }
+        }
+        .ok_or_else(|| {
+            LpmError::Internal(format!(
+                "virtual-store install: missing source SRI for {}@{}",
+                target.name, target.version
+            ))
+        })?;
+        v2_targets.push(lpm_linker::v2::V2Target {
+            instance_id,
+            target: Arc::clone(target),
+            dependency_targets: package.dependency_targets.clone(),
+            peer_targets: package.peer_targets.clone(),
+            source_sri: sri,
+            verified_object_integrity: None,
+            fresh_object: None,
+        });
+    }
+
+    Ok(v2_targets)
+}
+
+pub(super) fn validate_store_graph_compatibility(
+    packages: &[InstallPackage],
+    store_version: lpm_store::StoreVersion,
+) -> Result<(), LpmError> {
+    if store_version.uses_virtual_store() {
+        return Ok(());
+    }
+
+    let mut instance_by_coordinate: HashMap<(&str, &str), lpm_common::PackageInstanceId> =
+        HashMap::with_capacity(packages.len());
+    for package in packages {
+        let Some(instance_id) = package.instance_id else {
+            continue;
+        };
+        if let Some(existing) = instance_by_coordinate.insert(
+            (package.name.as_str(), package.version.as_str()),
+            instance_id,
+        ) && existing != instance_id
+        {
+            return Err(LpmError::Config(format!(
+                "legacy store v1 cannot safely link multiple dependency contexts for {}@{}; unset LPM_STORE_VERSION or set LPM_STORE_VERSION=v2",
+                package.name, package.version
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn build_materialized_baseline_index(
+    packages: &[InstallPackage],
+    materialized: &[MaterializedPackage],
+    store_v2: Option<&lpm_store::v2::Store>,
+) -> lpm_store::V2BaselineIndex {
+    let pkg_by_instance: HashMap<&lpm_common::PackageInstanceId, &InstallPackage> = packages
+        .iter()
+        .filter_map(|pkg| pkg.instance_id.as_ref().map(|id| (id, pkg)))
+        .collect();
+    let mut pkg_by_coords: HashMap<(&str, &str), &InstallPackage> =
+        HashMap::with_capacity(packages.len());
+    for pkg in packages {
+        let key = (pkg.name.as_str(), pkg.version.as_str());
+        pkg_by_coords
+            .entry(key)
+            .and_modify(|existing| {
+                if pkg.is_direct && !existing.is_direct {
+                    *existing = pkg;
+                }
+            })
+            .or_insert(pkg);
+    }
+    let coordinator = workspace_materialization::current();
+    let mut object_dir_exists: HashMap<&str, Option<PathBuf>> = HashMap::new();
+    let mut ordered: Vec<(bool, String, String, PathBuf, PathBuf, String)> =
+        Vec::with_capacity(materialized.len());
+    for entry in materialized {
+        let matched_pkg = entry
+            .instance_id
+            .as_ref()
+            .and_then(|id| pkg_by_instance.get(id).copied())
+            .or_else(|| {
+                pkg_by_coords
+                    .get(&(entry.name.as_str(), entry.version.as_str()))
+                    .copied()
+            });
+        // A linked folder (a `link:` folder or a linked workspace member)
+        // is a link to the folder, not a store package with a baseline, as
+        // `V2BaselineIndex::for_project` finds too; indexed, it would stand
+        // in for a store package of the same name and version. Only a local
+        // folder's entry can be one.
+        let linked_folder = match matched_pkg {
+            Some(pkg) if pkg.is_link_source() => true,
+            Some(pkg) if pkg.local_folder_source_path().is_none() => false,
+            _ => !std::fs::symlink_metadata(&entry.destination)
+                .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink()),
+        };
+        if linked_folder {
+            continue;
+        }
+        let is_direct = matched_pkg.is_some_and(|pkg| pkg.is_direct);
+        let integrity_ref = matched_pkg
+            .and_then(|pkg| pkg.integrity.as_deref())
+            .unwrap_or("");
+        let pristine_dir = if !integrity_ref.is_empty()
+            && let Some(store_v2) = store_v2
+        {
+            if let Some(path) = coordinator
+                .as_deref()
+                .and_then(|c| c.known_reusable_object_dir(integrity_ref))
+            {
+                path
+            } else {
+                object_dir_exists
+                    .entry(integrity_ref)
+                    .or_insert_with(|| {
+                        store_v2
+                            .paths()
+                            .object_dir(integrity_ref)
+                            .ok()
+                            .filter(|dir| dir.is_dir())
+                    })
+                    .clone()
+                    .unwrap_or_else(|| entry.destination.clone())
+            }
+        } else {
+            entry.destination.clone()
+        };
+        ordered.push((
+            is_direct,
+            entry.name.clone(),
+            entry.version.clone(),
+            entry.destination.clone(),
+            pristine_dir,
+            integrity_ref.to_owned(),
+        ));
+    }
+    ordered.sort_by_key(|(is_direct, ..)| !*is_direct);
+    lpm_store::V2BaselineIndex::from_materialized_coords(ordered.into_iter().map(
+        |(_, name, version, package_dir, pristine_dir, integrity)| {
+            (name, version, package_dir, pristine_dir, integrity)
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refresh_links_after_patches(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    targets: &[Arc<LinkTarget>],
+    store: &lpm_store::v2::Store,
+    linker_mode: lpm_linker::LinkerMode,
+    compatibility_bin_names: &[String],
+    plan: Option<&lpm_linker::v2::LinkPlanV2>,
+    authoritative_peer_context: bool,
+    applied_patches: &[patch_engine::AppliedPatch],
+) -> Result<Option<usize>, LpmError> {
+    let mutated_dirs: HashSet<&Path> = applied_patches
+        .iter()
+        .filter(|applied| applied.touched_anything())
+        .flat_map(|applied| applied.locations_patched.iter().map(PathBuf::as_path))
+        .collect();
+    if mutated_dirs.is_empty() {
+        return Ok(None);
+    }
+
+    let prepared;
+    let plan = if let Some(plan) = plan {
+        plan
+    } else {
+        prepared = if authoritative_peer_context {
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+                project_dir,
+                build_v2_targets(packages, targets)?,
+                store,
+                linker_mode,
+                compatibility_bin_names,
+            )?
+        } else {
+            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+                project_dir,
+                build_v2_targets(packages, targets)?,
+                store,
+                linker_mode,
+                compatibility_bin_names,
+            )?
+        };
+        &prepared
+    };
+    lpm_linker::v2::refresh_links_after_mutated_packages(project_dir, plan, store, &mutated_dirs)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn relink_bins_after_lifecycle_build(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    link_targets: &[Arc<LinkTarget>],
+    linker_mode: lpm_linker::LinkerMode,
+    lpm_root: &lpm_common::LpmRoot,
+    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    self_package_name: Option<&str>,
+    compatibility_bin_names: &[String],
+    store_version: lpm_store::StoreVersion,
+    authoritative_peer_context: bool,
+) -> Result<usize, LpmError> {
+    let result = if store_version.uses_virtual_store() {
+        let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
+            lpm_root,
+            store_version,
+            object_integrity_policy,
+        );
+        let v2_targets = build_v2_targets(packages, link_targets)?;
+        if authoritative_peer_context {
+            lpm_linker::v2::finalize_existing_link_entries_with_authoritative_peer_context_and_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                self_package_name,
+                compatibility_bin_names,
+            )?
+        } else {
+            lpm_linker::v2::finalize_existing_link_entries_with_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                self_package_name,
+                compatibility_bin_names,
+            )?
+        }
+    } else {
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        match linker_mode {
+            lpm_linker::LinkerMode::Hoisted => lpm_linker::link_packages_hoisted(
+                project_dir,
+                &v1_targets,
+                false,
+                self_package_name,
+            )?,
+            lpm_linker::LinkerMode::Isolated => {
+                lpm_linker::link_packages(project_dir, &v1_targets, false, self_package_name)?
+            }
+        }
+    };
+    Ok(result.bin_linked)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pnpm_hoist_glob_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let p = pattern.as_bytes();
+    let s = name.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_pnpm_public_hoist_patterns(positives: &[&str], negatives: &[&str], name: &str) -> bool {
+    if positives.is_empty() {
+        return false;
+    }
+    let positive_matched = positives
+        .iter()
+        .any(|pat| *pat == "*" || pnpm_hoist_glob_matches(pat, name));
+    if !positive_matched {
+        return false;
+    }
+    !negatives
+        .iter()
+        .any(|pat| *pat == "*" || pnpm_hoist_glob_matches(pat, name))
+}
+
+struct PublicHoistPatterns(Vec<String>);
+struct WorkspaceDeniedBuilds(HashSet<String>);
+
+fn cached_workspace_denied_builds(
+    ws: &Arc<lpm_workspace::Workspace>,
+) -> Arc<WorkspaceDeniedBuilds> {
+    crate::workspace_discovery_cache::memoized(ws, || {
+        Ok::<_, std::convert::Infallible>(WorkspaceDeniedBuilds(
+            lpm_workspace::read_pnpm_workspace_denied_builds(&ws.root),
+        ))
+    })
+    .unwrap_or_else(|_| {
+        Arc::new(WorkspaceDeniedBuilds(
+            lpm_workspace::read_pnpm_workspace_denied_builds(&ws.root),
+        ))
+    })
+}
+
+pub(super) fn cached_security_policy(policy_dir: &Path) -> Arc<lpm_security::SecurityPolicy> {
+    if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_dir) {
+        if ws.root == policy_dir
+            && let Ok(policy) = crate::workspace_discovery_cache::memoized(&ws, || {
+                // Read from disk rather than `ws.root_package` so cache invalidation
+                // after a `pnpm:devPreinstall` hook picks up mutated approvals.
+                Ok::<_, std::convert::Infallible>(lpm_security::SecurityPolicy::from_package_json(
+                    &ws.root.join("package.json"),
+                ))
+            })
+        {
+            return policy;
+        }
+        let mut policy =
+            lpm_security::SecurityPolicy::from_package_json(&policy_dir.join("package.json"));
+        let denied = cached_workspace_denied_builds(&ws);
+        if !denied.0.is_empty() {
+            policy
+                .denied_build_packages
+                .extend(denied.0.iter().cloned());
+        }
+        return Arc::new(policy);
+    }
+    Arc::new(lpm_security::SecurityPolicy::from_package_json(
+        &policy_dir.join("package.json"),
+    ))
+}
+
+pub fn security_policy_with_workspace_denials(
+    policy_project_dir: &Path,
+) -> lpm_security::SecurityPolicy {
+    (*cached_security_policy(policy_project_dir)).clone()
+}
+
+fn cached_public_hoist_patterns(policy_dir: &Path) -> Arc<PublicHoistPatterns> {
+    if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_dir)
+        && let Ok(patterns) = crate::workspace_discovery_cache::memoized(&ws, || {
+            Ok::<_, std::convert::Infallible>(PublicHoistPatterns(
+                lpm_workspace::read_pnpm_workspace_public_hoist_patterns(&ws.root),
+            ))
+        })
+    {
+        return patterns;
+    }
+    Arc::new(PublicHoistPatterns(
+        lpm_workspace::read_pnpm_workspace_public_hoist_patterns(policy_dir),
+    ))
+}
+
+pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
+    policy_dir: &Path,
+    link_targets: &mut [Arc<LinkTarget>],
+    package_name: Option<&str>,
+) {
+    let raw_patterns = cached_public_hoist_patterns(policy_dir);
+    if raw_patterns.0.is_empty() {
+        return;
+    }
+    let mut positives: Vec<&str> = Vec::with_capacity(raw_patterns.0.len());
+    let mut negatives: Vec<&str> = Vec::new();
+    for raw in &raw_patterns.0 {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            let neg = neg.trim();
+            if !neg.is_empty() {
+                negatives.push(neg);
+            }
+        } else {
+            positives.push(trimmed);
+        }
+    }
+    if positives.is_empty() {
+        return;
+    }
+
+    let mut claimed: HashSet<&str> = HashSet::new();
+    if let Some(self_name) = package_name {
+        claimed.insert(self_name);
+    }
+    for lt in link_targets.iter() {
+        if let Some(names) = &lt.root_link_names {
+            for name in names {
+                claimed.insert(name.as_str());
+            }
+        } else if lt.is_direct {
+            claimed.insert(lt.name.as_str());
+        }
+    }
+
+    // Defer semver parsing until two candidates actually collide on the same name.
+    let mut best_by_name: HashMap<&str, (usize, Option<Option<lpm_semver::Version>>)> =
+        HashMap::new();
+    for (idx, lt) in link_targets.iter().enumerate() {
+        let name = lt.name.as_str();
+        if claimed.contains(name)
+            || !matches_pnpm_public_hoist_patterns(&positives, &negatives, name)
+        {
+            continue;
+        }
+        match best_by_name.entry(name) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((idx, None));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (best_idx, cached_best_ver) = slot.get_mut();
+                let best_ver = cached_best_ver.get_or_insert_with(|| {
+                    lpm_semver::Version::parse(&link_targets[*best_idx].version).ok()
+                });
+                let candidate_ver = lpm_semver::Version::parse(&lt.version).ok();
+                let replace = match (&candidate_ver, best_ver.as_ref()) {
+                    (Some(a), Some(b)) => a > b,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => lt.version > link_targets[*best_idx].version,
+                };
+                if replace {
+                    *best_idx = idx;
+                    *cached_best_ver = Some(candidate_ver);
+                }
+            }
+        }
+    }
+
+    let winners: Vec<(usize, String)> = best_by_name
+        .into_iter()
+        .map(|(name, (idx, _))| (idx, name.to_string()))
+        .collect();
+    for (idx, name) in winners {
+        let target = Arc::make_mut(&mut link_targets[idx]);
+        match &mut target.root_link_names {
+            Some(names) => {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            None => {
+                target.root_link_names = Some(vec![name]);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn link_v2_packages_with_patched_entries_sealed(
+    project_dir: &Path,
+    v2_targets: Vec<lpm_linker::v2::V2Target>,
+    store_v2: &lpm_store::v2::Store,
+    lpm_root: &lpm_common::LpmRoot,
+    linker_mode: lpm_linker::LinkerMode,
+    package_name: Option<&str>,
+    compatibility_bin_names: &[String],
+    authoritative_peer_context: bool,
+    current_patches: &HashMap<String, PatchedDependencyEntry>,
+    current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    require_locked_applied: bool,
+) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
+    if current_patches.is_empty()
+        || !v2_targets
+            .iter()
+            .any(|t| t.target.patch_fingerprint.is_some())
+    {
+        let link_result = if authoritative_peer_context {
+            lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                store_v2,
+                linker_mode,
+                package_name,
+                compatibility_bin_names,
+            )?
+        } else {
+            lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                store_v2,
+                linker_mode,
+                package_name,
+                compatibility_bin_names,
+            )?
+        };
+        return Ok((link_result, SealedV2PatchCounts::new()));
+    }
+
+    let mut sealer = V2PatchSealer::prepare(
+        project_dir,
+        current_patches,
+        current_lockfile_patches,
+        require_locked_applied,
+        store_v2,
+        &v2_targets,
+    )?;
+    let plan = if authoritative_peer_context {
+        lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+            project_dir,
+            v2_targets,
+            store_v2,
+            linker_mode,
+            compatibility_bin_names,
+        )?
+    } else {
+        lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+            project_dir,
+            v2_targets,
+            store_v2,
+            linker_mode,
+            compatibility_bin_names,
+        )?
+    };
+
+    let target_total = plan.augmented_targets.len();
+    let unpatched_targets: Vec<&lpm_linker::v2::V2Target> = plan
+        .augmented_targets
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|v2t| v2t.target.patch_fingerprint.is_none())
+        .collect();
+    let patched_targets: Vec<&lpm_linker::v2::V2Target> = plan
+        .augmented_targets
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|v2t| v2t.target.patch_fingerprint.is_some())
+        .collect();
+
+    // Materialize unpatched entries first (in parallel above the same
+    // threshold as `link_packages_v2_with_plan`) so a failure on an unpatched
+    // package never touches any shared patched v2 link entry.
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let linked_count_atomic = AtomicUsize::new(0);
+    let materialize_unpatched =
+        |v2t: &&lpm_linker::v2::V2Target| -> Result<MaterializedPackage, LpmError> {
+            if let Some((mat, _)) = lpm_linker::v2::link_v2_try_warm_hit(&plan, v2t, store_v2)? {
+                return Ok(mat);
+            }
+            let (mat, fresh) = lpm_linker::v2::link_v2_one(&plan, v2t, store_v2)?;
+            if fresh {
+                linked_count_atomic.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(mat)
+        };
+    let unpatched_results: Vec<Result<MaterializedPackage, LpmError>> =
+        if unpatched_targets.len() > lpm_linker::v2::V2_LINK_PARALLEL_THRESHOLD {
+            unpatched_targets
+                .par_iter()
+                .map(materialize_unpatched)
+                .collect()
+        } else {
+            unpatched_targets
+                .iter()
+                .map(materialize_unpatched)
+                .collect()
+        };
+    let mut materialized = Vec::with_capacity(target_total);
+    for result in unpatched_results {
+        materialized.push(result?);
+    }
+    let mut linked_count = linked_count_atomic.into_inner();
+
+    // Materialize each patched entry atomically: any fresh populate/heal
+    // applies the patch and records its layout-content snapshot inside the
+    // store's private staging directory BEFORE the atomic swap into
+    // `v2/links/<graph_key>`. If staging fails (e.g. `EFBIG`/`ENOSPC`), the
+    // existing shared entry is left untouched. Reused entries are verified and
+    // sealed before `link_v2_finalize`.
+    for v2t in patched_targets {
+        let mut staged_counts: Option<(usize, usize, usize)> = None;
+        let (mat, fresh) = lpm_linker::v2::link_v2_one_with_post_stage(
+            &plan,
+            v2t,
+            store_v2,
+            |staging_pkg_dir, pristine_object_dir| {
+                let applied = sealer.apply_in_staging(
+                    &v2t.target.name,
+                    &v2t.target.version,
+                    &v2t.source_sri,
+                    staging_pkg_dir,
+                    pristine_object_dir,
+                )?;
+                let modified = applied.is_some();
+                staged_counts = applied;
+                Ok(modified)
+            },
+        )?;
+        if fresh {
+            linked_count += 1;
+            if let Some(counts) = staged_counts {
+                sealer.record_staged_seal(mat.destination.clone(), counts);
+            }
+        } else if !sealer.seal_reused_location(&mat, store_v2, lpm_root)? {
+            let mut restaged_counts: Option<(usize, usize, usize)> = None;
+            let (restaged_mat, _) = lpm_linker::v2::link_v2_one_with_post_stage_force_restage(
+                &plan,
+                v2t,
+                store_v2,
+                |staging_pkg_dir, pristine_object_dir| {
+                    let applied = sealer.apply_in_staging(
+                        &v2t.target.name,
+                        &v2t.target.version,
+                        &v2t.source_sri,
+                        staging_pkg_dir,
+                        pristine_object_dir,
+                    )?;
+                    let modified = applied.is_some();
+                    restaged_counts = applied;
+                    Ok(modified)
+                },
+            )?;
+            linked_count += 1;
+            if let Some(counts) = restaged_counts {
+                sealer.record_staged_seal(restaged_mat.destination.clone(), counts);
+            }
+            materialized.push(restaged_mat);
+            continue;
+        }
+        materialized.push(mat);
+    }
+
+    let finalize = lpm_linker::v2::link_v2_finalize(project_dir, &plan, store_v2, package_name)?;
+    let link_result = LinkResult {
+        linked: linked_count,
+        symlinked: finalize.symlinked,
+        bin_linked: finalize.bin_count,
+        skipped: target_total.saturating_sub(linked_count),
+        self_referenced: finalize.self_referenced,
+        materialized,
+    };
+    Ok((link_result, sealer.into_sealed_counts()))
+}
+
+pub(super) struct OnlineLinkPhaseInput<'a> {
+    pub(super) start: Instant,
+    pub(super) project_dir: &'a Path,
+    pub(super) lpm_root: &'a lpm_common::LpmRoot,
+    pub(super) package_name: Option<&'a str>,
+    pub(super) packages: &'a [InstallPackage],
+    pub(super) link_targets: &'a [Arc<LinkTarget>],
+    pub(super) event_driven_link: bool,
+    pub(super) event_link_handles: Vec<LinkHandle>,
+    pub(super) v2_mode: bool,
+    pub(super) store_v2: Option<&'a lpm_store::v2::Store>,
+    pub(super) v2_event_driven: bool,
+    pub(super) v2_plan: Option<&'a lpm_linker::v2::LinkPlanV2>,
+    pub(super) v2_event_link_handles: Vec<V2LinkHandle>,
+    pub(super) prepared_v2_link_tasks: Option<PreparedV2LinkTasks>,
+    pub(super) v2_link_task_timings: &'a mut V2LinkTaskTimings,
+    pub(super) slow_package_timings: &'a mut SlowPackageTimings,
+    pub(super) timing_detail_mode: TimingDetailMode,
+    pub(super) linker_mode: lpm_linker::LinkerMode,
+    pub(super) force: bool,
+    pub(super) compatibility_bin_names: &'a [String],
+    pub(super) store_version: lpm_store::StoreVersion,
+    pub(super) authoritative_peer_context: bool,
+    pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
+    pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
+    pub(super) require_locked_applied_patches: bool,
+}
+
+pub(super) struct OnlineLinkPhaseResult {
+    pub(super) link_result: LinkResult,
+    pub(super) pre_sealed_patch_counts: SealedV2PatchCounts,
+    pub(super) link_ms: u128,
+    pub(super) waterfall_start_ms: u128,
+    pub(super) waterfall_end_ms: u128,
+    pub(super) await_ms: u128,
+    pub(super) finalize_ms: u128,
+    pub(super) reconcile_ms: u128,
+    pub(super) root_symlinks_ms: u128,
+    pub(super) compatibility_ms: u128,
+    pub(super) bin_shims_ms: u128,
+}
+
+pub(super) struct PreparedV2LinkTasks {
+    materialized: Vec<MaterializedPackage>,
+    linked_count: usize,
+    await_ms: u128,
+}
+
+pub(super) async fn prepare_v2_link_tasks(
+    handles: Vec<V2LinkHandle>,
+    v2_link_task_timings: &mut V2LinkTaskTimings,
+    slow_package_timings: &mut SlowPackageTimings,
+    timing_detail_mode: TimingDetailMode,
+) -> Result<PreparedV2LinkTasks, LpmError> {
+    let mut materialized = Vec::with_capacity(handles.len());
+    let mut linked_count = 0usize;
+    let started = Instant::now();
+    for handle in handles {
+        let task = handle.wait().await?;
+        let package_display = timing_detail_mode
+            .trace()
+            .then(|| format!("{}@{}", task.materialized.name, task.materialized.version));
+        v2_link_task_timings.record(
+            task.ms,
+            task.freshly_populated,
+            task.timings,
+            task.waits,
+            task.joined,
+        );
+        if let Some(package_display) = package_display.as_deref() {
+            slow_package_timings.record_link_v2_one(
+                package_display,
+                task.ms,
+                task.timings,
+                task.waits,
+            );
+        }
+        if task.freshly_populated {
+            linked_count += 1;
+        }
+        materialized.push(task.materialized);
+    }
+    Ok(PreparedV2LinkTasks {
+        materialized,
+        linked_count,
+        await_ms: started.elapsed().as_millis(),
+    })
+}
+
+pub(super) async fn run_online_link_phase(
+    input: OnlineLinkPhaseInput<'_>,
+) -> Result<OnlineLinkPhaseResult, LpmError> {
+    let OnlineLinkPhaseInput {
+        start,
+        project_dir,
+        lpm_root,
+        package_name,
+        packages,
+        link_targets,
+        event_driven_link,
+        mut event_link_handles,
+        v2_mode,
+        store_v2,
+        v2_event_driven,
+        v2_plan,
+        v2_event_link_handles,
+        prepared_v2_link_tasks,
+        v2_link_task_timings,
+        slow_package_timings,
+        timing_detail_mode,
+        linker_mode,
+        force,
+        compatibility_bin_names,
+        store_version,
+        authoritative_peer_context,
+        current_patches,
+        current_lockfile_patches,
+        require_locked_applied_patches,
+    } = input;
+
+    validate_store_graph_compatibility(packages, store_version)?;
+
+    let waterfall_start_ms = start.elapsed().as_millis();
+    let link_start = Instant::now();
+    let mut await_ms = 0u128;
+    let mut finalize_ms = 0u128;
+    let mut reconcile_ms = 0u128;
+    let mut root_symlinks_ms = 0u128;
+    let mut compatibility_ms = 0u128;
+    let mut bin_shims_ms = 0u128;
+    let mut pre_sealed_patch_counts = SealedV2PatchCounts::new();
+
+    let link_result = if event_driven_link {
+        let mut linked_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut symlinked_count = 0usize;
+        let mut materialized_all: Vec<MaterializedPackage> =
+            Vec::with_capacity(event_link_handles.len());
+
+        for handle in event_link_handles.drain(..) {
+            let (materialized, result) = handle
+                .await
+                .map_err(|e| LpmError::Internal(format!("link task panicked: {e}")))??;
+            materialized_all.push(materialized);
+            if result.linked {
+                linked_count += 1;
+            } else {
+                skipped_count += 1;
+            }
+            symlinked_count += result.symlinks_created;
+        }
+
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        let finalize = lpm_linker::link_finalize(project_dir, &v1_targets, package_name)?;
+        symlinked_count += finalize.symlinks_created;
+
+        LinkResult {
+            linked: linked_count,
+            symlinked: symlinked_count,
+            bin_linked: finalize.bin_count,
+            skipped: skipped_count,
+            self_referenced: finalize.self_referenced,
+            materialized: materialized_all,
+        }
+    } else if v2_mode {
+        let store_v2 = store_v2.expect("v2_mode implies virtual-store store handle is available");
+
+        if v2_event_driven {
+            let plan = v2_plan.expect("v2_event_driven implies v2_plan is Some");
+            let prepared = match prepared_v2_link_tasks {
+                Some(prepared) => prepared,
+                None => {
+                    prepare_v2_link_tasks(
+                        v2_event_link_handles,
+                        v2_link_task_timings,
+                        slow_package_timings,
+                        timing_detail_mode,
+                    )
+                    .await?
+                }
+            };
+            await_ms = prepared.await_ms;
+            let link_finalize_start = Instant::now();
+            let finalize =
+                lpm_linker::v2::link_v2_finalize(project_dir, plan, store_v2, package_name)?;
+            finalize_ms = link_finalize_start.elapsed().as_millis();
+            reconcile_ms = finalize.reconcile_ms;
+            root_symlinks_ms = finalize.root_symlinks_ms;
+            compatibility_ms = finalize.compatibility_ms;
+            bin_shims_ms = finalize.bin_shims_ms;
+            let target_total = plan.augmented_targets.len();
+            LinkResult {
+                linked: prepared.linked_count,
+                symlinked: finalize.symlinked,
+                bin_linked: finalize.bin_count,
+                skipped: target_total.saturating_sub(prepared.linked_count),
+                self_referenced: finalize.self_referenced,
+                materialized: prepared.materialized,
+            }
+        } else {
+            let v2_targets = build_v2_targets(packages, link_targets)?;
+            let store_for_link = store_v2.clone().with_warm_link_index_bypassed(force);
+            let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
+                project_dir,
+                v2_targets,
+                &store_for_link,
+                lpm_root,
+                linker_mode,
+                package_name,
+                compatibility_bin_names,
+                authoritative_peer_context,
+                current_patches,
+                current_lockfile_patches,
+                require_locked_applied_patches,
+            )?;
+            pre_sealed_patch_counts = sealed;
+            result
+        }
+    } else {
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        match linker_mode {
+            lpm_linker::LinkerMode::Hoisted => {
+                lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, package_name)?
+            }
+            lpm_linker::LinkerMode::Isolated => {
+                lpm_linker::link_packages(project_dir, &v1_targets, force, package_name)?
+            }
+        }
+    };
+
+    Ok(OnlineLinkPhaseResult {
+        link_result,
+        pre_sealed_patch_counts,
+        link_ms: link_start.elapsed().as_millis(),
+        waterfall_start_ms,
+        waterfall_end_ms: start.elapsed().as_millis(),
+        await_ms,
+        finalize_ms,
+        reconcile_ms,
+        root_symlinks_ms,
+        compatibility_ms,
+        bin_shims_ms,
+    })
+}
+
+/// Offline/shared path: link packages from store, write lockfile, print output.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_link_and_finish(
+    client: &RegistryClient,
+    project_dir: &Path,
+    _deps: &HashMap<String, String>,
+    pkg: &lpm_workspace::PackageJson,
+    packages: Vec<InstallPackage>,
+    downloaded: usize,
+    cached: usize,
+    used_lockfile: bool,
+    npm_firewall_stats: NpmFirewallPreflightStats,
+    socket_verdicts: super::socket_firewall::SocketVerdicts,
+    policy_extension_stats: PolicyExtensionStats,
+    json_output: bool,
+    start: Instant,
+    linker_mode: lpm_linker::LinkerMode,
+    force: bool,
+    workspace_member_deps: &[WorkspaceMemberLink],
+    own_workspace_peers: &OwnWorkspacePeers,
+    current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    omitted_patch_targets: &HashMap<(String, String), Option<String>>,
+    allow_unused_patches: bool,
+    // same CLI-side policy override as
+    // [`run_with_options`]. Reached via the lockfile fast path when
+    // `run_with_options` short-circuits resolution; both paths must
+    // render the same triage summary line when the effective policy
+    // is `triage`.
+    script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
+    lpm_root: &lpm_common::LpmRoot,
+    global_config: &lpm_cli_config::GlobalConfig,
+    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
+    auto_build: bool,
+    no_sandbox: bool,
+    strict_sandbox: bool,
+    emit_timing: bool,
+    compatibility_bin_names: &[String],
+    store_version: lpm_store::StoreVersion,
+    emit_install_report: bool,
+    strict_peer_dependencies: bool,
+    package_extensions: &lpm_resolver::PackageExtensionSet,
+    overrides: &OverrideSet,
+    removed_peers: &std::collections::BTreeMap<lpm_common::PackageInstanceId, Vec<String>>,
+    lockfile_peer_context_authoritative: bool,
+    route_table: &RouteTable,
+) -> Result<(), LpmError> {
+    crate::security_floor::clear_recorded_suppressions();
+    let force_security_floor = crate::security_floor::force_security_floor_enabled(global_config);
+    validate_store_graph_compatibility(&packages, store_version)?;
+    if strict_peer_dependencies {
+        enforce_replayed_peer_dependencies(
+            &packages,
+            pkg,
+            PeerReplayContext {
+                client,
+                route_table,
+                offline: true,
+                project_dir,
+                lpm_root,
+                store_version,
+                package_extensions,
+                overrides,
+                removed_peers,
+            },
+        )
+        .await?;
+    }
+    let store = PackageStore::from_root(lpm_root);
+
+    // Mirror of the online-arm
+    // hoist: pre-resolve the per-target patch fingerprint map before
+    // building LinkTargets so v2's GraphKey can fold patch identity
+    // into the link-entry directory. The drift gate in
+    // `run_with_options` already validated that `current_patches`
+    // matches the persisted fingerprint by the time we reach here, so
+    // any read failures are an integrity bug rather than user-visible
+    // drift.
+    let current_patches_for_link: HashMap<String, PatchedDependencyEntry> = pkg
+        .lpm
+        .as_ref()
+        .map(|l| l.patched_dependencies.clone())
+        .unwrap_or_default();
+    let patch_fingerprints = compute_patch_fingerprints(
+        &current_patches_for_link,
+        current_lockfile_patches,
+        Some(project_dir),
+        true,
+        packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.integrity.as_deref())),
+    )?;
+
+    let source_index = source_dependency_index(&packages);
+    let linked_member_dirs = workspace::linked_member_dirs_for_packages(project_dir, &packages);
+    let virtual_store = store_version.uses_virtual_store();
+    let mut graph_linked_members = Vec::new();
+    let mut link_targets: Vec<Arc<LinkTarget>> = packages
+        .iter()
+        .map(|p| -> Result<Arc<LinkTarget>, LpmError> {
+            let linked_member_dir = p.linked_member_dir(project_dir, &linked_member_dirs);
+            let materialization =
+                p.link_materialization(linked_member_dir.is_some(), virtual_store);
+            graph_linked_members.extend(linked_member_dir);
+            let store_path = if virtual_store
+                && matches!(materialization, lpm_linker::Materialization::CasBacked)
+                && matches!(p.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }))
+            {
+                PathBuf::new()
+            } else {
+                p.store_path_or_err(&store, project_dir, None)?
+            };
+            let patch_fingerprint = (!patch_fingerprints.is_empty())
+                .then(|| {
+                    patch_fingerprints
+                        .get(&(p.name.clone(), p.version.clone()))
+                        .cloned()
+                })
+                .flatten();
+            Ok(Arc::new(LinkTarget {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                store_path,
+                dependencies: link_dependencies_for_package(p, &source_index)?,
+                aliases: p.aliases.clone(),
+                is_direct: p.is_direct,
+                root_link_names: p.root_link_names.clone(),
+                wrapper_id: p.wrapper_id_for_source(),
+                materialization,
+                peers: p.peers.clone(),
+                patch_fingerprint,
+            }))
+        })
+        .collect::<Result<_, _>>()?;
+    workspace::note_graph_linked_members(graph_linked_members);
+    if store_version.uses_virtual_store() {
+        apply_pnpm_public_hoist_patterns_to_link_targets(
+            project_dir,
+            &mut link_targets,
+            pkg.name.as_deref(),
+        );
+    }
+
+    let authoritative_peer_context = !used_lockfile || lockfile_peer_context_authoritative;
+    let link_start = Instant::now();
+    let mut pre_sealed_patch_counts = SealedV2PatchCounts::new();
+    let store_v2_for_offline = store_version.uses_virtual_store().then(|| {
+        Arc::new(
+            lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
+                lpm_root,
+                store_version,
+                object_integrity_policy,
+                security_analysis_policy,
+            )
+            .with_warm_link_index_bypassed(force),
+        )
+    });
+    let mut link_result = if let Some(store_v2) = store_v2_for_offline.as_ref() {
+        // A replay links copies of local folders as the folders are now,
+        // and makes a copy no earlier install left in the store.
+        populate_local_folder_objects(project_dir, &link_targets, store_v2).await?;
+        let v2_targets = build_v2_targets(&packages, &link_targets)?;
+        let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
+            project_dir,
+            v2_targets,
+            store_v2,
+            lpm_root,
+            linker_mode,
+            pkg.name.as_deref(),
+            compatibility_bin_names,
+            authoritative_peer_context,
+            &current_patches_for_link,
+            current_lockfile_patches,
+            true,
+        )?;
+        pre_sealed_patch_counts = sealed;
+        result
+    } else {
+        let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        match linker_mode {
+            lpm_linker::LinkerMode::Hoisted => lpm_linker::link_packages_hoisted(
+                project_dir,
+                &v1_targets,
+                force,
+                pkg.name.as_deref(),
+            )?,
+            lpm_linker::LinkerMode::Isolated => {
+                lpm_linker::link_packages(project_dir, &v1_targets, force, pkg.name.as_deref())?
+            }
+        }
+    };
+    let link_ms = link_start.elapsed().as_millis();
+
+    // invariant: link workspace member dependencies AFTER
+    // the regular linker run. Same rationale as the online path — see
+    // `run_with_options`. Offline mode does not write a lockfile entry for
+    // workspace members because they're never resolved through the registry.
+    let workspace_links =
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peers)?;
+    workspace_links.report(pkg.name.as_deref(), project_dir, json_output);
+    if workspace_links.linked > 0 && !json_output {
+        output::info_line(crate::install_ui::terminal_line!(
+            "Linked {} workspace member(s)",
+            install_ui::bold(&workspace_links.linked.to_string())
+        ));
+    }
+
+    //
+    // Mirror of the online path. The drift gate already ran in
+    // `run_with_options` BEFORE this function was reached, so any
+    // declared patch is guaranteed to match the previously-recorded
+    // fingerprint at this point. The apply pass enforces store
+    // integrity binding per-package and is safe to run offline because
+    // the store baseline is local-only and the linker has just
+    // materialized everything.
+    //
+    // ** follow-up:** the `current_patches` map was already read
+    // above into `current_patches_for_link` to feed
+    // `compute_patch_fingerprints`. Re-bind here under the original
+    // name so the rest of the function (state-file persist, JSON
+    // envelope writes) keeps the symmetric naming with the online
+    // path; the underlying clone is one HashMap and patches are rare,
+    // so the cost is negligible.
+    let current_patches = current_patches_for_link;
+    let ApplyPatchesOutcome {
+        applied: applied_patches,
+        unused: unused_patches,
+    } = apply_patches_for_install(
+        &current_patches,
+        current_lockfile_patches,
+        &link_result,
+        &pre_sealed_patch_counts,
+        &store,
+        project_dir,
+        omitted_patch_targets,
+        store_version.uses_virtual_store(),
+        object_integrity_policy,
+        lpm_root,
+        true,
+        allow_unused_patches,
+        json_output,
+    )?;
+
+    if !applied_patches.is_empty()
+        && let Some(store_v2) = store_v2_for_offline.as_deref()
+        && let Some(bin_linked) = refresh_links_after_patches(
+            project_dir,
+            &packages,
+            &link_targets,
+            store_v2,
+            linker_mode,
+            compatibility_bin_names,
+            None,
+            authoritative_peer_context,
+            &applied_patches,
+        )?
+    {
+        link_result.bin_linked = bin_linked;
+        // Refreshing the patched packages' links can relink the root
+        // symlinks the workspace links replaced.
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peers)?;
+    }
+    let baseline_index = store_version.uses_virtual_store().then(|| {
+        build_materialized_baseline_index(
+            &packages,
+            &link_result.materialized,
+            store_v2_for_offline.as_deref(),
+        )
+    });
+
+    let policy = security_policy_with_workspace_denials(project_dir);
+    let script_policy_cfg =
+        crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(project_dir)?;
+    let effective_policy = crate::script_policy_config::resolve_script_policy_with_security(
+        project_dir,
+        script_policy_override,
+        &script_policy_cfg,
+        json_output,
+    )?;
+
+    // capture the install-time blocked set into
+    // build-state.json. Same wiring as the online path — see comment there.
+    let installed_with_integrity =
+        super::lifecycle::script_owner_coordinates(project_dir, &packages);
+    let registry_packages = super::lifecycle::registry_packages(&packages);
+    // Parse the project
+    // capability request + user bound so the offline / lockfile-
+    // fast-path install also catches capability-widening packages.
+    // The online path above does the same at install.rs:2369;
+    // without this, the shared `run_link_and_finish` path would
+    // silently omit capability-widened packages from build-state.json
+    // and leave approve-scripts with nothing actionable.
+    let offline_requested_capabilities =
+        crate::capability::CapabilitySet::from_project(&project_dir.join("package.json"))
+            .map_err(|e| LpmError::PackageJson(format!("{e}")))?;
+    let offline_user_bound = crate::security_approval::authorized_capability_user_bound();
+    let no_trusted_entries = match &policy.trusted_dependencies {
+        lpm_workspace::TrustedDependencies::Legacy(entries) => entries.is_empty(),
+        lpm_workspace::TrustedDependencies::Rich(entries) => entries.is_empty(),
+    };
+    let all_trusted_for_auto_build = if auto_build
+        || script_policy_cfg.auto_build
+        || effective_policy == crate::script_policy_config::ScriptPolicy::Allow
+        || force_security_floor
+        || (effective_policy == crate::script_policy_config::ScriptPolicy::Deny
+            && no_trusted_entries
+            && script_policy_cfg.trusted_scopes.is_empty())
+    {
+        false
+    } else {
+        crate::commands::rebuild::all_scripted_packages_trusted_in_context(
+            lpm_root,
+            &installed_with_integrity,
+            &policy,
+            project_dir,
+            project_dir,
+            effective_policy,
+            force_security_floor,
+            &offline_requested_capabilities,
+            &offline_user_bound,
+            None,
+            baseline_index.as_ref(),
+            Some(&registry_packages),
+        )
+    };
+    let auto_build_attempted = should_auto_build(
+        auto_build,
+        script_policy_cfg.auto_build,
+        all_trusted_for_auto_build,
+        effective_policy,
+    );
+
+    let verified_scriptless_pkg_dirs = if applied_patches.is_empty() {
+        store_v2_for_offline
+            .as_deref()
+            .map(lpm_store::v2::Store::verified_scriptless_pkg_dirs)
+            .filter(|set| !set.is_empty())
+    } else {
+        None
+    };
+
+    let capture_packages = resolve_blocked_capture_packages(
+        project_dir,
+        &store,
+        &packages,
+        &link_result.materialized,
+        store_version.uses_virtual_store(),
+    )?;
+    let mut blocked_capture = crate::build_state::capture_blocked_set_after_install_with_options(
+        project_dir,
+        &capture_packages,
+        &policy,
+        &crate::build_state::BlockedSetMetadata::default(),
+        &offline_requested_capabilities,
+        &offline_user_bound,
+        crate::build_state::BlockedSetCaptureOptions {
+            advisor_approvals: None,
+            execution_exclusions: None,
+            registry_packages: Some(&registry_packages),
+            scriptless_pkg_dirs: verified_scriptless_pkg_dirs.as_ref(),
+        },
+    )?;
+
+    let mut auto_build_report = crate::commands::rebuild::RebuildRunReport::default();
+    if auto_build_attempted {
+        super::workspace_lockfile::validate_active_frozen_preflight()?;
+        match crate::commands::rebuild::run_with_report(
+            project_dir,
+            &[],
+            false,
+            false,
+            false,
+            None,
+            json_output,
+            false,
+            no_sandbox,
+            strict_sandbox,
+            false,
+            effective_policy,
+            None,
+            false,
+            None,
+            // Only the offline install links here, and it checks no
+            // provenance, so its builds check the lockfile's.
+            crate::commands::rebuild::ProvenanceCheck::Lockfile,
+        )
+        .await
+        {
+            Ok(report) => {
+                auto_build_report = report;
+            }
+            Err(e) => {
+                if !json_output {
+                    output::warn(&format!(
+                        "Auto-build failed: {}",
+                        lpm_common::sanitize_terminal_inline(&e.to_string())
+                    ));
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    if auto_build_report.covered_any_packages() || auto_build_report.built_any_packages() {
+        let execution_exclusions = auto_build_report
+            .covered_packages
+            .iter()
+            .cloned()
+            .collect::<HashSet<_>>();
+        blocked_capture = crate::build_state::capture_blocked_set_after_install_with_options(
+            project_dir,
+            &capture_packages,
+            &policy,
+            &crate::build_state::BlockedSetMetadata::default(),
+            &offline_requested_capabilities,
+            &offline_user_bound,
+            crate::build_state::BlockedSetCaptureOptions {
+                advisor_approvals: None,
+                execution_exclusions: Some(&execution_exclusions),
+                registry_packages: Some(&registry_packages),
+                scriptless_pkg_dirs: None,
+            },
+        )?;
+
+        let relinked_bins = relink_bins_after_lifecycle_build(
+            project_dir,
+            &packages,
+            &link_targets,
+            linker_mode,
+            lpm_root,
+            object_integrity_policy,
+            pkg.name.as_deref(),
+            compatibility_bin_names,
+            store_version,
+            authoritative_peer_context,
+        )?;
+        link_result.bin_linked = relinked_bins;
+        // The relink after the build reconciled node_modules, which drops
+        // the links made after linking.
+        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peers)?;
+    }
+
+    maybe_emit_post_auto_build_triage_pointer(
+        auto_build_attempted,
+        effective_policy,
+        &blocked_capture,
+        json_output,
+    );
+
+    //: snapshot write on the fast path too — a warm
+    // install that only changed `trustedDependencies` (not deps)
+    // would otherwise skip the update and leave the next install
+    // comparing against stale state. Non-fatal on failure.
+    {
+        let trust_snap_start = std::time::Instant::now();
+        let snap = crate::trust_snapshot::TrustSnapshot::capture_current(pkg.lpm.as_ref().map_or(
+            &lpm_workspace::TrustedDependencies::Legacy(Vec::new()),
+            |l| &l.trusted_dependencies,
+        ));
+        if let Err(e) = crate::trust_snapshot::stage_install_snapshot(project_dir, snap) {
+            tracing::warn!("failed to write trust-snapshot.json: {e}");
+        }
+        tracing::debug!(
+            "perf.trust_snapshot ms={}",
+            trust_snap_start.elapsed().as_millis()
+        );
+    }
+
+    let elapsed = start.elapsed();
+
+    // persist patch state in offline mode too.
+    // The drift gate already ran in `run_with_options`, so reaching
+    // this point means the on-disk state file (if any) matches the
+    // current parsed map fingerprint, OR both sides are empty.
+    //
+    // **invariant :** re-read the prior state here so the
+    // persist helper can preserve the prior `applied` trace on
+    // idempotent reruns (the alternative — passing it down from
+    // `run_with_options` — would require threading the value through
+    // the offline early-return). The cost is one extra `read` of a
+    // ~few-KB JSON file.
+    let prior_patch_state_for_offline = patch_state::read_state(project_dir);
+    persist_patch_state(
+        project_dir,
+        &current_patches,
+        &prior_patch_state_for_offline,
+        &applied_patches,
+    );
+
+    // Compute the filtered summary once; reuse for JSON + human output.
+    let applied_patches_summary: Vec<&patch_engine::AppliedPatch> = applied_patches
+        .iter()
+        .filter(|a| a.touched_anything())
+        .collect();
+
+    if emit_install_report && json_output {
+        let pkg_list: Vec<serde_json::Value> = packages
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "name": p.name,
+                    "version": p.version,
+                    "source": p.source,
+                    "direct": p.is_direct,
+                })
+            })
+            .collect();
+
+        let mut json = serde_json::json!({
+            "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
+            "success": true,
+            "packages": pkg_list,
+            "count": packages.len(),
+            "downloaded": downloaded,
+            "cached": cached,
+            "linked": link_result.linked,
+            "symlinked": link_result.symlinked,
+            "counts": InstallCountSemantics {
+                resolved_package_row_count: packages.len(),
+                authoritative_fetch_candidate_count: downloaded,
+                store_reuse_observation_count: cached,
+                linker_entry_created_count: link_result.linked,
+                linker_entry_reused_count: link_result.skipped,
+                project_root_symlink_created_count: link_result.symlinked,
+                bin_link_created_count: link_result.bin_linked,
+            }.to_json(),
+            "used_lockfile": used_lockfile,
+            "offline": true,
+            "duration_ms": elapsed.as_millis() as u64,
+            "timing": {
+                "firewall_batch_ms": npm_firewall_stats.batch_ms,
+                "firewall": npm_firewall_stats.to_json(),
+                "policy_extensions": policy_extension_stats.to_json(),
+                "link_ms": link_ms,
+                "total_ms": elapsed.as_millis(),
+            },
+            "security": {
+                "firewall": npm_firewall_stats.to_security_json(),
+                "socket_firewall": socket_verdicts.to_json(),
+                "policy_extensions": policy_extension_stats.to_json(),
+            },
+            "warnings": [],
+            "errors": [],
+        });
+        attach_target_timing_semantics(&mut json["timing"]);
+        if !emit_timing && let Some(obj) = json.as_object_mut() {
+            obj.remove("timing");
+        }
+        // invariant: surface workspace member deps that
+        // were linked locally instead of going through the registry.
+        let mut linked_members = workspace_member_deps
+            .iter()
+            .filter(|member| !own_workspace_peers.holds_name_against(member))
+            .peekable();
+        if linked_members.peek().is_some() {
+            json["workspace_members"] = serde_json::Value::Array(
+                linked_members
+                    .map(|m| {
+                        serde_json::json!({
+                            "name": m.name,
+                            "version": m.version,
+                            "source_dir": m.source_dir.display().to_string(),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        // surface applied_patches in offline mode.
+        // invariant : use the filtered summary so a no-op
+        // idempotent rerun reports an empty array.
+        json["applied_patches"] = applied_patches_to_json(&applied_patches_summary, project_dir);
+        json["patches_count"] = serde_json::json!(current_patches.len());
+        json["patches_fingerprint"] = fingerprint_json_value(
+            current_patches.len(),
+            patch_state::compute_fingerprint(&current_patches),
+        );
+        if !unused_patches.is_empty() {
+            json["unused_patches"] = serde_json::json!(unused_patches);
+        }
+        // surface the install-time blocked set so
+        // agents and CI can drive `lpm approve-scripts` without re-scanning.
+        // Mirrors the online path.
+        json["blocked_count"] = serde_json::json!(blocked_capture.state.blocked_packages.len());
+        json["blocked_set_changed"] = serde_json::json!(blocked_capture.should_emit_warning);
+        json["blocked_set_fingerprint"] = fingerprint_json_value(
+            blocked_capture.state.blocked_packages.len(),
+            blocked_capture.state.blocked_set_fingerprint.clone(),
+        );
+        // + per-entry shape now
+        // includes `static_tier` () and `version_diff` () via
+        // the shared `version_diff::blocked_to_json` helper —
+        // mirrors the run_with_options site above. See that site's
+        // comment block for the wire-shape rationale.
+        let trusted_for_json = read_trusted_deps_from_manifest(project_dir).unwrap_or_default();
+        json["blocked_packages"] = serde_json::Value::Array(
+            blocked_capture
+                .state
+                .blocked_packages
+                .iter()
+                .map(|bp| crate::version_diff::blocked_to_json(bp, &trusted_for_json))
+                .collect(),
+        );
+        crate::security_floor::attach_security_posture(&mut json, force_security_floor);
+        report_capture::emit_install_json(&json);
+    } else if emit_install_report {
+        // patch summary in human mode.
+        // invariant : use the filtered summary so a no-op
+        // idempotent rerun does NOT print "Applied 1 patch" with zero
+        // files.
+        if !applied_patches_summary.is_empty() {
+            println!();
+            output::info_line(crate::install_ui::terminal_line!(
+                "Applied {} patch{}:",
+                install_ui::bold(&applied_patches_summary.len().to_string()),
+                if applied_patches_summary.len() == 1 {
+                    ""
+                } else {
+                    "es"
+                }
+            ));
+            for a in &applied_patches_summary {
+                let rel_patch = a
+                    .patch_path
+                    .strip_prefix(project_dir)
+                    .unwrap_or(&a.patch_path);
+                let total = a.files_modified + a.files_added + a.files_deleted;
+                println!(
+                    "{}",
+                    crate::install_ui::terminal_line!(
+                        "   {}@{} ({}, {} file{})",
+                        install_ui::bold(&a.name),
+                        install_ui::dim(&a.version),
+                        install_ui::dim(&rel_patch.display().to_string()),
+                        total,
+                        if total == 1 { "" } else { "s" },
+                    )
+                );
+            }
+        }
+        println!();
+        output::success_line(crate::install_ui::terminal_line!(
+            "{} packages installed in {}s",
+            install_ui::bold(&packages.len().to_string()),
+            format!("{:.1}", elapsed.as_secs_f64())
+        ));
+        println!(
+            "  {} linked, {} symlinked",
+            link_result.linked.to_string().dimmed(),
+            link_result.symlinked.to_string().dimmed(),
+        );
+        println!();
+    }
+
+    maybe_emit_post_install_lifecycle_hint(
+        lpm_root,
+        &packages,
+        &policy,
+        project_dir,
+        script_policy_override,
+        &offline_requested_capabilities,
+        &offline_user_bound,
+        &blocked_capture,
+        baseline_index.as_ref(),
+        json_output,
+    )?;
+
+    Ok(())
+}

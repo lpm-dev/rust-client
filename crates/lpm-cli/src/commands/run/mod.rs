@@ -4,7 +4,7 @@ mod dlx_policy;
 mod format;
 pub(crate) mod nested_pm;
 mod parallel;
-mod runtime;
+pub(crate) use lpm_cli_install::run_runtime as runtime;
 mod sequential;
 mod single;
 pub(crate) use single::run_with_reserved_stdout;
@@ -24,9 +24,7 @@ pub use dlx::{DlxOptions, dlx, initializer_package};
 pub(crate) use runtime::{
     dev_engine_constraints_require_probe, enforce_dev_engine_runtime_checks,
     ensure_detected_runtimes_for_project, ensure_member_runtimes_with_root, ensure_runtime_bounded,
-    has_explicit_node_runtime_selector, load_locked_runtimes_for_project,
-    prepare_node_runtime_for_engine_fallback, prepare_root_lifecycle_runtime_sync,
-    try_prepare_root_lifecycle_runtime_sync, validate_dev_engine_runtime_constraints,
+    load_locked_runtimes_for_project, validate_dev_engine_runtime_constraints,
     validate_runtime_with_cache_and_bun, verify_runtime_hint_against_locked,
 };
 pub use runtime::{ensure_runtime, prepare_runtime, try_prepare_runtime_sync};

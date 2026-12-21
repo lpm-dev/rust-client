@@ -64,7 +64,7 @@ const AUDITED_SANDBOX_STDIN_INHERIT_EXCEPTIONS: &[(&str, &str)] = &[
     // Lifecycle script sandbox uses `SandboxStdio::Piped` for stdout/stderr and
     // inherits stdin only when running interactively.
     (
-        "crates/lpm-cli/src/commands/rebuild/script_execution.rs",
+        "crates/lpm-cli-install/src/rebuild/script_execution.rs",
         "execute_phase",
     ),
 ];
@@ -174,12 +174,12 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Toolchain version probe with piped stdout and timeout, no Vault env.
     (
-        "crates/lpm-cli/src/commands/rebuild/build_cache.rs",
+        "crates/lpm-cli-install/src/rebuild/build_cache.rs",
         "run_bounded_toolchain_probe",
     ),
     // Policy extension subprocess (piped stdio), no Vault env.
     (
-        "crates/lpm-cli/src/commands/install/policy_extensions.rs",
+        "crates/lpm-cli-install/src/install/policy_extensions.rs",
         "run_policy_extension",
     ),
     // `swift package-registry login`, no project Vault env.
@@ -1539,7 +1539,7 @@ fn guard_audits_extracted_cli_crates_and_skips_cli_test_support() {
 #[test]
 fn guard_catches_sandbox_output_inherit_and_aliases() {
     let execute_phase_output = audit_snippet(
-        "crates/lpm-cli/src/commands/rebuild/script_execution.rs",
+        "crates/lpm-cli-install/src/rebuild/script_execution.rs",
         r#"
         use lpm_sandbox::{SandboxStdio, SandboxedCommand};
         fn execute_phase(sbcmd: &mut SandboxedCommand) {

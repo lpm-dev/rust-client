@@ -512,7 +512,7 @@ bench_up_to_date() {
 	# the MEASURED command must be bare `lpm install` so the
 	# top-of-main fast lane engages. `--allow-new` is in the fast-lane
 	# disqualifier list at
-	# [install_state.rs::argv_qualifies_for_fast_lane](../crates/lpm-cli/src/install_state.rs)
+	# [install_state.rs::argv_qualifies_for_fast_lane](../crates/lpm-cli-install/src/install_state.rs)
 	# so including it here forces the full install pipeline even when
 	# everything is up to date — turning a ~10 ms fast-lane path into a
 	# ~50-70 ms full-pipeline run. The seed still needs `--allow-new`

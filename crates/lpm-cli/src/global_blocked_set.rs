@@ -299,6 +299,7 @@ mod tests {
         version: &str,
         blocked: Vec<BlockedPackage>,
     ) -> String {
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         let rel_root = format!("installs/{pkg_name}@{version}");
         let install_root = root.global_root().join(&rel_root);
         std::fs::create_dir_all(&install_root).unwrap();

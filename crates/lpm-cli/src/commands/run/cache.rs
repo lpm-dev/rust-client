@@ -13,8 +13,16 @@ use lpm_runner::override_marker::Unkeyed;
 
 /// Runtime versions probed for task-cache keys, shared by every task of this
 /// process.
-static TASK_RUNTIME_VERSIONS: LazyLock<TaskRuntimeVersions> =
-    LazyLock::new(|| TaskRuntimeVersions::new(crate::engine_check::recorded_node_versions()));
+static TASK_RUNTIME_VERSIONS: LazyLock<TaskRuntimeVersions> = LazyLock::new(|| {
+    #[cfg(test)]
+    {
+        TaskRuntimeVersions::new(None)
+    }
+    #[cfg(not(test))]
+    {
+        TaskRuntimeVersions::new(crate::engine_check::recorded_node_versions())
+    }
+});
 
 #[derive(Clone)]
 pub(super) struct WorkspaceCacheContract {

@@ -203,11 +203,11 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "restores paths recorded by the source-removal transaction after an incomplete mutation",
     ),
     (
-        "crates/lpm-cli/src/commands/install/workspace_project_state.rs::move_to_backup",
+        "crates/lpm-cli-install/src/install/workspace_project_state.rs::move_to_backup",
         "moves project-owned install state into an exclusively created rollback directory before replacement",
     ),
     (
-        "crates/lpm-cli/src/commands/install/workspace_project_state.rs::rollback_inner",
+        "crates/lpm-cli-install/src/install/workspace_project_state.rs::rollback_inner",
         "restores complete project-owned paths from the transaction's exclusively created rollback directory",
     ),
     (
@@ -219,7 +219,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "syncs an exclusively created sibling NamedTempFile, publishes with persist_noclobber, and guards rollback so existing or concurrent manifests are preserved",
     ),
     (
-        "crates/lpm-cli/src/commands/rebuild/build_cache/toolchain_snapshot.rs::write_snapshot",
+        "crates/lpm-cli-install/src/rebuild/build_cache/toolchain_snapshot.rs::write_snapshot",
         "NamedTempFile exclusively creates a randomized sibling before persist",
     ),
     (
@@ -303,7 +303,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "moves an existing unverified state file to a fresh quarantine name without writing a temporary leaf",
     ),
     (
-        "crates/lpm-cli/src/triage_advisor_session.rs::classify_candidates_inner",
+        "crates/lpm-cli-install/src/triage_advisor_session.rs::classify_candidates_inner",
         "the persist method belongs to L4Cache and delegates to the shared secure writer",
     ),
     (

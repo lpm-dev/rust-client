@@ -275,7 +275,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/install/mod.rs",
+            "crates/lpm-cli-install/src/install/mod.rs",
             "tests/workflows/tests/install.rs",
             "tests/workflows/tests/install_overrides.rs",
             "tests/workflows/tests/install_patches.rs",
@@ -918,7 +918,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/rebuild/mod.rs",
+            "crates/lpm-cli-install/src/rebuild/mod.rs",
             "tests/workflows/tests/approve_scripts.rs",
             "tests/workflows/tests/cross_command_flows.rs",
             "tests/workflows/tests/rebuild.rs",

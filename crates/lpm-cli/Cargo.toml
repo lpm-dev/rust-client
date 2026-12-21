@@ -17,6 +17,7 @@ lpm-cli-cache = { workspace = true }
 lpm-cli-config = { workspace = true }
 lpm-cli-env = { workspace = true }
 lpm-cli-infra = { workspace = true }
+lpm-cli-install = { workspace = true }
 lpm-cli-mcp = { workspace = true }
 lpm-cli-self-update = { workspace = true }
 lpm-cli-sessions = { workspace = true }
@@ -60,11 +61,6 @@ lpm-dashboard = { workspace = true }
 lpm-migrate = { workspace = true }
 cap-fs-ext = { workspace = true }
 cap-std = "4.0.2"
-oxc_allocator = "=0.161.0"
-oxc_ast = "=0.161.0"
-oxc_ast_visit = "=0.161.0"
-oxc_parser = "=0.161.0"
-oxc_span = "=0.161.0"
 clap = { workspace = true, features = ["string"] }
 time = { workspace = true, features = ["local-offset"] }
 jiff = { workspace = true }
@@ -81,7 +77,6 @@ serde_path_to_error = "0.1"
 serde_yaml = { workspace = true }
 shlex = { workspace = true }
 miette = { workspace = true }
-indicatif = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
@@ -108,7 +103,6 @@ zeroize = "1"
 
 # Config
 toml = { workspace = true }
-toml_edit = { workspace = true }
 
 # Tarball creation
 tar = { workspace = true }
@@ -144,9 +138,7 @@ x509-parser = "0.18"
 roxmltree = "=0.21.2"
 spdx = { version = "0.13.5", default-features = false }
 
-# Unix process group management (build.rs timeout kill)
 [target.'cfg(unix)'.dependencies]
-signal-hook = "0.4"
 libc = "0.2"
 rustix = { version = "1.1", features = ["fs"] }
 
@@ -219,6 +211,7 @@ lpm-cli-test-support = { workspace = true }
 lpm-cli-approval = { workspace = true, features = ["test-support"] }
 lpm-cli-config = { workspace = true, features = ["test-support"] }
 lpm-cli-infra = { workspace = true, features = ["test-support"] }
+lpm-cli-install = { workspace = true, features = ["test-support"] }
 lpm-cli-self-update = { workspace = true, features = ["test-support"] }
 lpm-cli-ui = { workspace = true, features = ["test-support"] }
 lpm-sigstore = { workspace = true, features = ["test-support"] }
@@ -239,7 +232,6 @@ lpm-vault = { workspace = true, features = ["acceptance-test-hooks"] }
 # Damages a test project's capture database to exercise disk failures.
 rusqlite = { version = "0.43", features = ["bundled"] }
 aes-gcm = { workspace = true }
-async-trait = "0.1"
 
 # Synthetic X.509 certificates with URI SANs, so unit tests exercise the SAN
 # extractor against deterministic inputs, and issuers built from those
