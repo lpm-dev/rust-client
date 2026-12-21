@@ -53,11 +53,6 @@ fn test_support_feature_keeps_security_overrides_disabled_until_opted_in() {
     let override_dir = temp.path().join("override-security");
     let managed_policy = temp.path().join("managed-security-policy.toml");
     std::fs::create_dir_all(&project_dir).unwrap();
-    std::fs::write(
-        &managed_policy,
-        "[policy]\nname = \"override\"\n\n[firewall]\nmode = \"enforce\"\n",
-    )
-    .unwrap();
 
     // Put a posture signed with TEST_SECRET_HEX in the real LPM_HOME security
     // directory and a different file signing secret beside it. In debug builds
@@ -136,6 +131,9 @@ fn test_support_feature_keeps_security_overrides_disabled_until_opted_in() {
     );
 
     // Before opt-in in release builds: LPM_SECURITY_POLICY_PATH must be ignored.
+    // `managed_policy` does not exist on disk yet, so if `LPM_SECURITY_POLICY_PATH`
+    // leaked before opt-in `load_managed_protection_status()` would return
+    // `Ok(status)` with `status.path == managed_policy_str` and trip `assert_ne!`.
     #[cfg(not(debug_assertions))]
     {
         let managed_policy_str = managed_policy.display().to_string();
@@ -144,14 +142,27 @@ fn test_support_feature_keeps_security_overrides_disabled_until_opted_in() {
                 status.path, managed_policy_str,
                 "release build without opt-in must not honor LPM_SECURITY_POLICY_PATH"
             ),
-            Err(err) => assert!(
-                !err.to_string().contains(&managed_policy_str),
-                "release build without opt-in must not inspect LPM_SECURITY_POLICY_PATH (got {err})"
-            ),
+            Err(err) => {
+                #[cfg(not(windows))]
+                let default_policy = std::path::Path::new("/etc/lpm/security-policy.toml");
+                #[cfg(windows)]
+                let default_policy =
+                    std::path::Path::new(r"C:\ProgramData\lpm\security-policy.toml");
+                assert!(
+                    default_policy.exists(),
+                    "release build without opt-in hit unexpected managed policy error with no host policy: {err}"
+                );
+            }
         }
     }
 
-    // Now opt in (as `lpm-cli`'s `#[cfg(test)]` harness does).
+    // Write the override managed policy now and opt in (as `lpm-cli`'s
+    // `#[cfg(test)]` harness does).
+    std::fs::write(
+        &managed_policy,
+        "[policy]\nname = \"override\"\n\n[firewall]\nmode = \"enforce\"\n",
+    )
+    .unwrap();
     lpm_cli_approval::enable_test_overrides_for_cli_tests();
 
     assert_eq!(

@@ -752,19 +752,50 @@ test("Linux runs the lpm-rs and lpm-sigstore unit tests built as they ship, with
     );
   }
 
+  const rootManifest = fs.readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8");
+  const workspaceDepSections = rootManifest
+    .split(/\r?\n(?=\[)/)
+    .filter((section) => /^\[workspace\.dependencies(?:\.|\])/.test(section));
+  for (const section of workspaceDepSections) {
+    assert.doesNotMatch(
+      section,
+      /["']test-support["']/,
+      "Cargo.toml [workspace.dependencies] must not enable test-support by default",
+    );
+  }
+
   for (const dir of fs.readdirSync(path.join(repoRoot, "crates"))) {
     const manifest = path.join(repoRoot, "crates", dir, "Cargo.toml");
     if (!fs.existsSync(manifest) || dir === "lpm-cli-test-support") continue;
     const text = fs.readFileSync(manifest, "utf8");
-    const nonDevDepSections = text
-      .split(/\n(?=\[)/)
-      .filter((section) => /^\[(?:target\.[^\]]+\.)?dependencies(?:\.|\])/.test(section));
-    for (const section of nonDevDepSections) {
-      assert.doesNotMatch(
-        section,
-        /["']test-support["']/,
-        `crates/${dir}/Cargo.toml must keep test-support features strictly in [dev-dependencies]`,
-      );
+    const sections = text.split(/\r?\n(?=\[)/);
+    for (const section of sections) {
+      if (/^\[(?:target\.[^\]]+\.)?dependencies(?:\.|\])/.test(section)) {
+        assert.doesNotMatch(
+          section,
+          /["']test-support["']/,
+          `crates/${dir}/Cargo.toml must keep test-support features strictly in [dev-dependencies]`,
+        );
+        for (const line of section.split(/\r?\n/)) {
+          if (/^\s*lpm-cli-test-support\s*=/.test(line)) {
+            assert.match(
+              line,
+              /optional\s*=\s*true/,
+              `crates/${dir}/Cargo.toml may depend on lpm-cli-test-support in [dependencies] only as optional = true`,
+            );
+          }
+        }
+      } else if (/^\[features\]/.test(section)) {
+        for (const line of section.split(/\r?\n/).slice(1)) {
+          const trimmed = line.replace(/#.*$/, "").trim();
+          if (!trimmed || /^test-support\s*=/.test(trimmed)) continue;
+          assert.doesNotMatch(
+            trimmed,
+            /["'](?:[^"']*\/)?test-support["']/,
+            `crates/${dir}/Cargo.toml [features] must not forward test-support in non-test feature (${trimmed})`,
+          );
+        }
+      }
     }
   }
 });
