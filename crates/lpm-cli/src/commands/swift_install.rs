@@ -1188,7 +1188,7 @@ async fn validate_swift_resolved_before_cutoff(
     Ok(())
 }
 
-/// Computes the [`SwiftRequirement`] recorded in `Package.swift` / Xcode for a
+/// Computes the [`crate::swift_manifest::SwiftRequirement`] recorded in `Package.swift` / Xcode for a
 /// resolved `@lpm.dev/*` Swift package, pinning exact versions when a
 /// `--before` cutoff or exact save flag applies.
 pub(crate) fn swift_requirement_for_install(

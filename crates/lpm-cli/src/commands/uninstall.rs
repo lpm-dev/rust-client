@@ -2130,6 +2130,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_uninstall_in_standalone_project_targets_cwd_manifest() {
+        crate::commands::install_host::register();
         // Standalone project (no workspace) — dispatch falls through
         // to the legacy single-target path via resolve_install_targets.
         let dir = tempfile::tempdir().unwrap();
@@ -2210,6 +2211,7 @@ mod tests {
     /// something to remove.
     #[allow(clippy::type_complexity)] // test fixture builder; tuple shape mirrors caller usage
     fn write_workspace_fixture(root: &std::path::Path, members: &[(&str, &str, &[(&str, &str)])]) {
+        crate::commands::install_host::register();
         std::fs::create_dir_all(root).unwrap();
         let workspace_globs: Vec<String> =
             members.iter().map(|(_, p, _)| (*p).to_string()).collect();
@@ -2286,7 +2288,6 @@ mod tests {
         union
             .write_all(&root.join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
-        crate::commands::install_host::register();
     }
 
     #[tokio::test]

@@ -305,19 +305,22 @@ impl InstallHost for NoopInstallHost {
 }
 
 static NOOP_INSTALL_HOST: NoopInstallHost = NoopInstallHost;
-static INSTALL_HOST: OnceLock<&'static dyn InstallHost> = OnceLock::new();
+static INSTALL_HOST: OnceLock<(&'static dyn InstallHost, std::any::TypeId)> = OnceLock::new();
 
-pub fn register_install_host(host: &'static dyn InstallHost) {
-    if INSTALL_HOST.set(host).is_err()
-        && let Some(existing) = INSTALL_HOST.get().copied()
+pub fn register_install_host<H: InstallHost + 'static>(host: &'static H) {
+    let type_id = std::any::TypeId::of::<H>();
+    if INSTALL_HOST.set((host, type_id)).is_err()
+        && let Some((existing, existing_type)) = INSTALL_HOST.get().copied()
     {
         debug_assert!(
-            std::ptr::addr_eq(existing, host),
+            existing_type == type_id && std::ptr::addr_eq(existing, host),
             "conflicting InstallHost registered"
         );
     }
 }
 
 pub fn install_host() -> &'static dyn InstallHost {
-    INSTALL_HOST.get().copied().unwrap_or(&NOOP_INSTALL_HOST)
+    INSTALL_HOST
+        .get()
+        .map_or(&NOOP_INSTALL_HOST, |(host, _)| *host)
 }
