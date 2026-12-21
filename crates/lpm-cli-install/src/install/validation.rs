@@ -391,6 +391,12 @@ pub(super) fn unreadable_frozen_lockfile(
     lockfile_path: &Path,
     error: &lpm_lockfile::LockfileError,
 ) -> LpmError {
+    if lpm_lockfile::file_has_git_conflict_markers(lockfile_path) {
+        return LpmError::Lockfile(format!(
+            "Frozen lockfile error\n  lockfile    {}\n  error       lpm.lock contains unresolved git merge conflict markers\n  hint        run `lpm install` locally to repair and re-resolve lpm.lock, then commit the result",
+            lockfile_path.display(),
+        ));
+    }
     LpmError::Lockfile(format!(
         "Frozen lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
         lockfile_path.display(),
@@ -414,6 +420,7 @@ pub(super) fn validate_install_lockfile_state(
         input.resolution_mode,
         input.auto_install_peers,
     )?;
+    let mut repaired_conflict = false;
     let lockfile_for_validation = if workspace_lockfile::exists(input.lockfile_path)
         || input.frozen_lockfile_active
     {
@@ -422,14 +429,30 @@ pub(super) fn validate_install_lockfile_state(
             Err(e) if input.frozen_lockfile_active => {
                 return Err(unreadable_frozen_lockfile(input.lockfile_path, &e));
             }
-            Err(e) if !current.lockfile_patches.is_empty() => {
-                return Err(LpmError::Lockfile(format!(
-                    "Patch lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` after restoring a readable lpm.lock",
-                    input.lockfile_path.display(),
-                    e,
-                )));
+            Err(e) => {
+                if let Ok(raw) = lpm_common::read_text_file_capped(
+                    input.lockfile_path,
+                    lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+                ) && lpm_lockfile::has_git_conflict_markers(&raw)
+                    && let Ok(repaired) = lpm_lockfile::repair_conflicted_lockfile(&raw)
+                {
+                    repaired_conflict = true;
+                    crate::output::info(&format!(
+                        "Detected {} git merge conflict hunk(s) in {}; repairing from both sides and re-resolving.",
+                        repaired.hunk_count,
+                        input.lockfile_path.display()
+                    ));
+                    Some(repaired.merged_lockfile.as_arc())
+                } else if !current.lockfile_patches.is_empty() {
+                    return Err(LpmError::Lockfile(format!(
+                        "Patch lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` after restoring a readable lpm.lock",
+                        input.lockfile_path.display(),
+                        e,
+                    )));
+                } else {
+                    None
+                }
             }
-            Err(_) => None,
         }
     } else {
         None
@@ -458,6 +481,8 @@ pub(super) fn validate_install_lockfile_state(
         let lockfile = lockfile_for_validation
             .as_ref()
             .expect("frozen lockfile validation loaded lockfile or returned");
+        lpm_lockfile::verify_frozen_fixed_point(lockfile)
+            .map_err(|e| LpmError::Lockfile(e.to_string()))?;
         validate_frozen_importer_snapshot(
             input.lockfile_path,
             lockfile,
@@ -482,7 +507,8 @@ pub(super) fn validate_install_lockfile_state(
     let locked_importer = lockfile_for_validation
         .as_ref()
         .and_then(|lockfile| lockfile.importers.get("."));
-    let importer_snapshot_changed = locked_importer != Some(&current_importer_snapshot);
+    let importer_snapshot_changed =
+        repaired_conflict || locked_importer != Some(&current_importer_snapshot);
     let overrides_match_lockfile = locked_importer
         .filter(|locked| importer_snapshot_is_authoritative(locked))
         .map(|locked| importer_overrides_match(locked, &current_importer_snapshot));

@@ -836,7 +836,9 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
                     || message.contains("in frozen mode")
                     || message.contains("--frozen-lockfile")
                     || message.contains("out of sync")
-                    || message.contains("out of date")) =>
+                    || message.contains("out of date")
+                    || message.contains("conflict markers")
+                    || message.contains("fixed-point")) =>
         {
             Some(entry(
                 "agent",

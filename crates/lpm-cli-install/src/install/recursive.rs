@@ -472,16 +472,6 @@ async fn run_selected_workspace_install(
         )
         .await;
         let lockfile_coordinator_started = Instant::now();
-        let enclosing_mutation_coordinator =
-            workspace_lockfile::active_mutation_coordinator(&workspace.root);
-        let commits_lockfile = enclosing_mutation_coordinator.is_none();
-        let workspace_lockfile_coordinator = match enclosing_mutation_coordinator {
-            Some(coordinator) => coordinator,
-            None => Arc::new(workspace_lockfile::WorkspaceLockfileCoordinator::new(
-                &workspace.root,
-                &legacy_importers,
-            )?),
-        };
         let has_any_lockfile = || workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file()
             || legacy_importers
                 .iter()
@@ -493,6 +483,19 @@ async fn run_selected_workspace_install(
             || (options.frozen_lockfile == super::FrozenLockfileMode::Auto
                 && super::install_running_in_ci()
                 && workspace_lockfile::decide_auto_frozen(&workspace.root, has_any_lockfile()));
+        let enclosing_mutation_coordinator =
+            workspace_lockfile::active_mutation_coordinator(&workspace.root);
+        let commits_lockfile = enclosing_mutation_coordinator.is_none();
+        let workspace_lockfile_coordinator = match enclosing_mutation_coordinator {
+            Some(coordinator) => coordinator,
+            None => Arc::new(
+                workspace_lockfile::WorkspaceLockfileCoordinator::new_with_conflict_repair(
+                    &workspace.root,
+                    &legacy_importers,
+                    !workspace_frozen,
+                )?,
+            ),
+        };
         if workspace_frozen {
             // Before any target's hooks, as the install would refuse it.
             if options.force {

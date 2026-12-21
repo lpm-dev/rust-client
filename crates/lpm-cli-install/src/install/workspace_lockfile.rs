@@ -45,20 +45,102 @@ pub(super) struct WorkspaceLockfileCoordinator {
     projection_materializations: AtomicUsize,
 }
 
+fn importer_side_prefers_theirs(
+    workspace_root: &Path,
+    importer: &str,
+    ours: &lpm_lockfile::ImporterSnapshot,
+    theirs: &lpm_lockfile::ImporterSnapshot,
+) -> bool {
+    let dir = if importer == "." {
+        workspace_root.to_path_buf()
+    } else {
+        workspace_root.join(importer)
+    };
+    let Ok(pkg) = lpm_workspace::read_package_json(&dir.join("package.json")) else {
+        return false;
+    };
+    let deps_match = |snap: &lpm_lockfile::ImporterSnapshot| {
+        snap.dependencies.len() == pkg.dependencies.len()
+            && snap
+                .dependencies
+                .iter()
+                .all(|(k, v)| pkg.dependencies.get(k) == Some(v))
+            && snap.dev_dependencies.len() == pkg.dev_dependencies.len()
+            && snap
+                .dev_dependencies
+                .iter()
+                .all(|(k, v)| pkg.dev_dependencies.get(k) == Some(v))
+            && snap.optional_dependencies.len() == pkg.optional_dependencies.len()
+            && snap
+                .optional_dependencies
+                .iter()
+                .all(|(k, v)| pkg.optional_dependencies.get(k) == Some(v))
+            && snap.peer_dependencies.len() == pkg.peer_dependencies.len()
+            && snap
+                .peer_dependencies
+                .iter()
+                .all(|(k, v)| pkg.peer_dependencies.get(k) == Some(v))
+    };
+    deps_match(theirs) && !deps_match(ours)
+}
+
 impl WorkspaceLockfileCoordinator {
     pub(super) fn new(
         root: &Path,
         legacy_importers: &[(String, PathBuf)],
     ) -> Result<Self, LpmError> {
+        Self::new_with_conflict_repair(root, legacy_importers, false)
+    }
+
+    pub(super) fn new_with_conflict_repair(
+        root: &Path,
+        legacy_importers: &[(String, PathBuf)],
+        allow_conflict_repair: bool,
+    ) -> Result<Self, LpmError> {
         let path = root.join(lpm_lockfile::LOCKFILE_NAME);
+        let mut repaired_conflict = false;
         let root_lockfile = if path.exists() {
-            let lockfile = lpm_lockfile::ValidatedLockfile::read_fast(&path).map_err(|error| {
-                LpmError::Lockfile(format!(
-                    "failed to read workspace lockfile {}: {error}",
-                    path.display()
-                ))
-            })?;
-            Some(lockfile)
+            match lpm_lockfile::ValidatedLockfile::read_fast(&path) {
+                Ok(lockfile) => Some(lockfile),
+                Err(error) => {
+                    if let Ok(raw) = lpm_common::read_text_file_capped(
+                        &path,
+                        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+                    ) && lpm_lockfile::has_git_conflict_markers(&raw)
+                    {
+                        if !allow_conflict_repair {
+                            return Err(LpmError::Lockfile(format!(
+                                "Frozen lockfile error: {} contains unresolved git merge conflict markers. Run `lpm install` locally to repair and re-resolve lpm.lock, then commit the result.",
+                                path.display()
+                            )));
+                        }
+                        let repaired = lpm_lockfile::repair_conflicted_lockfile_with_selector(
+                            &raw,
+                            |importer, ours_snap, theirs_snap| {
+                                importer_side_prefers_theirs(root, importer, ours_snap, theirs_snap)
+                            },
+                        )
+                        .map_err(|repair_err| {
+                            LpmError::Lockfile(format!(
+                                "failed to repair git merge conflicts in {}: {repair_err}",
+                                path.display()
+                            ))
+                        })?;
+                        repaired_conflict = true;
+                        crate::output::info(&format!(
+                            "Detected {} git merge conflict hunk(s) in {}; repairing from both sides and re-resolving.",
+                            repaired.hunk_count,
+                            path.display()
+                        ));
+                        Some(repaired.merged_lockfile)
+                    } else {
+                        return Err(LpmError::Lockfile(format!(
+                            "failed to read workspace lockfile {}: {error}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
         } else {
             None
         };
@@ -75,20 +157,21 @@ impl WorkspaceLockfileCoordinator {
             lockfile.as_lockfile().metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         });
-        let mut migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
-            let lockfile = lockfile.as_lockfile();
-            lockfile.metadata.lockfile_version
-                < lpm_lockfile::LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
-                || lockfile.metadata.lockfile_version
-                    < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
-                || lockfile.metadata.lockfile_version
-                    < lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
-                    && lockfile
-                        .packages
-                        .iter()
-                        .chain(lockfile.workspace_packages.values())
-                        .any(|package| !package.peers.is_empty())
-        });
+        let mut migration_pending = repaired_conflict
+            || root_lockfile.as_ref().is_some_and(|lockfile| {
+                let lockfile = lockfile.as_lockfile();
+                lockfile.metadata.lockfile_version
+                    < lpm_lockfile::LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
+                    || lockfile.metadata.lockfile_version
+                        < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+                    || lockfile.metadata.lockfile_version
+                        < lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+                        && lockfile
+                            .packages
+                            .iter()
+                            .chain(lockfile.workspace_packages.values())
+                            .any(|package| !package.peers.is_empty())
+            });
         let resolver_of = |lockfile: &lpm_lockfile::ValidatedLockfile| {
             lockfile
                 .as_lockfile()
@@ -765,6 +848,8 @@ impl WorkspaceLockfileCoordinator {
             ));
         }
         if let Some(existing) = &self.existing {
+            lpm_lockfile::verify_frozen_fixed_point(existing.as_lockfile())
+                .map_err(|err| LpmError::Lockfile(err.to_string()))?;
             if let Some(obsolete) = existing
                 .as_lockfile()
                 .importers

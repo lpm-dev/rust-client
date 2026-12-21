@@ -1740,7 +1740,7 @@ impl Lockfile {
         Ok(self.project_importer_metadata_from_snapshot(&ImporterSnapshot::default()))
     }
 
-    fn project_validated_importer(&self, importer: &str) -> Result<Self, LockfileError> {
+    pub(crate) fn project_validated_importer(&self, importer: &str) -> Result<Self, LockfileError> {
         self.project_importer_impl(importer, false)
     }
 
@@ -3110,6 +3110,10 @@ impl ValidatedLockfile {
             Arc::make_mut(&mut self.0).upgrade_version()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn set_runtimes(&mut self, runtimes: LockfileRuntimes) {
+        Arc::make_mut(&mut self.0).runtimes = runtimes;
     }
 
     /// Materialize an importer after reusing validation performed at load time.
