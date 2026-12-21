@@ -1165,6 +1165,7 @@ fn verify_json_failure_caps_tail_writes_full_log_and_provides_agent_remediation(
     let envelope = parse_json_output(&output.stdout);
     assert_eq!(envelope["success"], false);
     assert_eq!(envelope["error_code"], "verify_failed");
+    assert_eq!(envelope["error"], "verification failed in test");
     assert_eq!(envelope["remediation"]["actor"], "agent");
     assert_eq!(
         envelope["remediation"]["command"],
@@ -1175,17 +1176,32 @@ fn verify_json_failure_caps_tail_writes_full_log_and_provides_agent_remediation(
     assert_eq!(failure["step"], "test");
     assert_eq!(failure["package"], "@ws/app");
     assert_eq!(failure["exit_code"], 2);
+    assert_eq!(
+        failure["rerun_argv"],
+        serde_json::json!(["lpm", "run", "--filter", "@ws/app", "test"])
+    );
     let tail = failure["failure_tail"].as_str().unwrap();
     assert!(tail.lines().count() <= 30, "tail must be capped: {tail}");
     assert!(tail.contains("err-line-60"), "{tail}");
     assert!(!tail.contains("err-line-1\n"), "{tail}");
 
-    let log_rel = envelope["log_path"].as_str().expect("log_path set");
-    assert!(log_rel.starts_with(".lpm/logs/verify-"), "{log_rel}");
-    let full_log = project.read_file(log_rel);
+    let log_path = envelope["log_path"].as_str().expect("log_path set");
+    assert!(
+        std::path::Path::new(log_path).is_absolute(),
+        "log_path must be absolute so it resolves from subdirectories: {log_path}"
+    );
+    assert!(log_path.ends_with(".log"), "{log_path}");
+    let full_log = std::fs::read_to_string(log_path).expect("read verify log");
     assert!(
         full_log.contains("err-line-1\n") && full_log.contains("err-line-60"),
         "full log must preserve all lines"
+    );
+    assert!(
+        project
+            .read_file(".lpm/.gitignore")
+            .lines()
+            .any(|line| line.trim() == "*"),
+        ".lpm/.gitignore should keep verify logs out of git"
     );
 }
 
@@ -1393,4 +1409,351 @@ fn workspace_context_json_reports_graph_tasks_and_sibling_worktree_overlaps() {
       ]
     }
     "###);
+}
+
+#[tokio::test]
+async fn verify_install_freshness_fails_when_dependency_added_or_member_node_modules_deleted() {
+    let mock = MockRegistry::start().await;
+    let foo_tgz = support::mock_registry::make_tarball("foo-verify", "1.0.0");
+    let bar_tgz = support::mock_registry::make_tarball("bar-verify", "1.0.0");
+    mock.with_package("foo-verify", "1.0.0", &foo_tgz).await;
+    mock.with_package("bar-verify", "1.0.0", &bar_tgz).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-fresh-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    let pkg_a_initial = r#"{
+        "name": "@ws/a",
+        "version": "1.0.0",
+        "dependencies": { "foo-verify": "1.0.0" },
+        "scripts": { "test": "echo a-ok" }
+    }"#;
+    project.write_file("packages/a/package.json", pkg_a_initial);
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+            "name": "@ws/b",
+            "version": "1.0.0",
+            "dependencies": { "bar-verify": "1.0.0" },
+            "scripts": { "test": "echo b-ok" }
+        }"#,
+    );
+
+    let install_out = lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .output()
+        .expect("run lpm install");
+    assert!(
+        install_out.status.success(),
+        "initial install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install_out.stdout),
+        String::from_utf8_lossy(&install_out.stderr),
+    );
+
+    let clean_verify = lpm_with_registry(&project, &mock.url())
+        .args(["verify", "--json"])
+        .output()
+        .expect("run clean verify");
+    assert!(
+        clean_verify.status.success(),
+        "clean verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&clean_verify.stdout),
+        String::from_utf8_lossy(&clean_verify.stderr),
+    );
+
+    // 1. Add an uninstalled dependency to member A -> install_freshness must fail.
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "@ws/a",
+            "version": "1.0.0",
+            "dependencies": { "foo-verify": "1.0.0", "bar-verify": "1.0.0" },
+            "scripts": { "test": "echo a-ok" }
+        }"#,
+    );
+    let stale_dep_verify = lpm_with_registry(&project, &mock.url())
+        .args(["verify", "--json"])
+        .output()
+        .expect("run verify with stale manifest");
+    assert!(!stale_dep_verify.status.success());
+    let stale_env = parse_json_output(&stale_dep_verify.stdout);
+    assert_eq!(stale_env["success"], false);
+    assert_eq!(stale_env["steps"][0]["name"], "install_freshness");
+    assert_eq!(stale_env["steps"][0]["status"], "failed");
+
+    // 2. Restore member A, reinstall cleanly, then delete member B's node_modules.
+    project.write_file("packages/a/package.json", pkg_a_initial);
+    let reinstall_out = lpm_with_registry(&project, &mock.url())
+        .args(["install"])
+        .output()
+        .expect("reinstall");
+    assert!(reinstall_out.status.success());
+
+    let member_b_nm = project.path().join("packages/b/node_modules");
+    assert!(
+        member_b_nm.exists(),
+        "isolated workspace member B should have its own node_modules"
+    );
+    std::fs::remove_dir_all(&member_b_nm).expect("remove member B node_modules");
+
+    let missing_nm_verify = lpm_with_registry(&project, &mock.url())
+        .args(["verify", "--json"])
+        .output()
+        .expect("run verify with deleted member node_modules");
+    assert!(
+        !missing_nm_verify.status.success(),
+        "verify must fail when a required member's node_modules is missing:\n{}",
+        String::from_utf8_lossy(&missing_nm_verify.stdout),
+    );
+    let missing_env = parse_json_output(&missing_nm_verify.stdout);
+    assert_eq!(missing_env["steps"][0]["name"], "install_freshness");
+    assert_eq!(missing_env["steps"][0]["status"], "failed");
+}
+
+#[test]
+fn verify_affected_includes_untracked_files_supports_base_flag_and_intersects_filters() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-untracked-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/changed/package.json",
+        r#"{"name":"@ws/changed","version":"1.0.0","scripts":{"test":"echo changed-ok"}}"#,
+    );
+    project.write_file("packages/changed/index.js", "module.exports = 1;\n");
+    project.write_file(
+        "packages/untouched/package.json",
+        r#"{"name":"@ws/untouched","version":"1.0.0","scripts":{"test":"exit 99"}}"#,
+    );
+    project.write_file("packages/untouched/index.js", "module.exports = 1;\n");
+    init_git_repo(project.path());
+
+    // Create a brand-new untracked file inside packages/changed.
+    project.write_file("packages/changed/new-file.js", "module.exports = 42;\n");
+
+    let output = lpm(&project)
+        .args(["verify", "--affected", "--base", "HEAD", "--json"])
+        .output()
+        .expect("run verify --affected --base HEAD");
+    assert!(
+        output.status.success(),
+        "verify --affected --base HEAD failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let env = parse_json_output(&output.stdout);
+    assert_eq!(env["scope"]["mode"], "affected");
+    assert_eq!(env["scope"]["base_ref"], "HEAD");
+    assert_eq!(env["scope"]["targets"], serde_json::json!(["@ws/changed"]));
+
+    // Intersecting --affected with a disjoint --filter yields zero targets.
+    let intersected = lpm(&project)
+        .args([
+            "verify",
+            "--affected",
+            "--base",
+            "HEAD",
+            "--filter",
+            "@ws/untouched",
+            "--json",
+        ])
+        .output()
+        .expect("run verify --affected --filter disjoint");
+    assert!(intersected.status.success());
+    let inter_env = parse_json_output(&intersected.stdout);
+    assert_eq!(inter_env["scope"]["mode"], "affected+filter");
+    assert_eq!(inter_env["scope"]["targets"], serde_json::json!([]));
+    assert_eq!(inter_env["steps"][1]["reason"], "no targets selected");
+}
+
+#[test]
+fn verify_executes_lpm_json_task_commands_and_honors_task_cache_and_no_cache() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-cache-project",
+            "version": "1.0.0"
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "test": {
+                    "command": "node -e \"const fs=require('fs');fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/ok.txt','ok')\"",
+                    "cache": true,
+                    "outputs": ["out/**"]
+                }
+            }
+        }"#,
+    );
+
+    let first = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("first verify run");
+    assert!(
+        first.status.success(),
+        "first verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+    );
+    let first_env = parse_json_output(&first.stdout);
+    let test_step_1 = first_env["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "test")
+        .unwrap();
+    assert_eq!(test_step_1["status"], "passed");
+    assert_eq!(test_step_1["targets_run"], 1);
+    assert!(test_step_1.get("cached").is_none());
+
+    let second = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("second verify run");
+    assert!(second.status.success());
+    let second_env = parse_json_output(&second.stdout);
+    let test_step_2 = second_env["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "test")
+        .unwrap();
+    assert_eq!(test_step_2["status"], "passed");
+    assert_eq!(test_step_2["cached"], 1);
+
+    let third = lpm(&project)
+        .args(["verify", "--no-cache", "--json"])
+        .output()
+        .expect("third verify run with --no-cache");
+    assert!(third.status.success());
+    let third_env = parse_json_output(&third.stdout);
+    let test_step_3 = third_env["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "test")
+        .unwrap();
+    assert_eq!(test_step_3["status"], "passed");
+    assert!(test_step_3.get("cached").is_none());
+}
+
+#[test]
+fn workspace_context_supports_single_package_and_detects_committed_branch_overlaps() {
+    // 1. Single-package graceful fallback.
+    let single = TempProject::empty(
+        r#"{
+            "name": "solo-app",
+            "version": "1.2.3",
+            "exports": { "import": "./dist/index.mjs", "require": "./dist/index.cjs" },
+            "scripts": { "test": "echo ok" }
+        }"#,
+    );
+    let single_out = lpm(&single)
+        .args(["workspace", "context", "--json"])
+        .output()
+        .expect("run single-package workspace context");
+    assert!(
+        single_out.status.success(),
+        "single-package workspace context failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&single_out.stdout),
+        String::from_utf8_lossy(&single_out.stderr),
+    );
+    let single_env = parse_json_output(&single_out.stdout);
+    assert_eq!(single_env["root"]["workspace_kind"], "single-package");
+    assert_eq!(single_env["member_count"], 1);
+    assert_eq!(single_env["verify_command"], "lpm verify --json");
+    assert_eq!(
+        single_env["members"][0]["entrypoints"],
+        serde_json::json!(["exports:."])
+    );
+
+    // 2. Committed branch overlap across clean sibling worktrees.
+    let ws = TempProject::empty(
+        r#"{
+            "name": "committed-overlap-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    ws.write_file(
+        "packages/shared/package.json",
+        r#"{"name":"@ws/shared","version":"1.0.0"}"#,
+    );
+    ws.write_file("packages/shared/index.js", "module.exports = 1;\n");
+    init_git_repo(ws.path());
+
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_dir = wt_parent.path().join("agent-committed");
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "agent-committed",
+                wt_dir.to_str().unwrap(),
+            ])
+            .current_dir(ws.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Commit an edit to packages/shared in sibling worktree (leaving it clean).
+    std::fs::write(
+        wt_dir.join("packages/shared/index.js"),
+        "module.exports = 99;\n",
+    )
+    .unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "sibling edit"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&wt_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // Commit a competing edit to packages/shared in current worktree (also clean).
+    ws.write_file("packages/shared/index.js", "module.exports = 2;\n");
+    for args in [&["add", "."][..], &["commit", "-m", "current edit"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(ws.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let ws_out = lpm(&ws)
+        .args(["workspace", "context", "--json"])
+        .output()
+        .expect("run workspace context with committed overlap");
+    assert!(ws_out.status.success());
+    let ws_env = parse_json_output(&ws_out.stdout);
+    assert_eq!(
+        ws_env["overlapping_packages"],
+        serde_json::json!(["@ws/shared"])
+    );
+    assert_eq!(
+        ws_env["current_modified_packages"],
+        serde_json::json!(["@ws/shared"])
+    );
+    assert_eq!(
+        ws_env["sibling_worktrees"][0]["modified_packages"],
+        serde_json::json!(["@ws/shared"])
+    );
 }

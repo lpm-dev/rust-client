@@ -1,7 +1,7 @@
-mod cache;
+pub(crate) mod cache;
 mod dlx;
 mod dlx_policy;
-mod format;
+pub(crate) mod format;
 pub(crate) mod nested_pm;
 mod parallel;
 pub(crate) use lpm_cli_install::run_runtime as runtime;
@@ -10,7 +10,7 @@ mod single;
 pub(crate) use single::run_with_reserved_stdout;
 mod sync_injected;
 pub(crate) use sync_injected::refresh_left_by_installs;
-mod task;
+pub(crate) mod task;
 mod workspace;
 
 use lpm_common::LpmError;

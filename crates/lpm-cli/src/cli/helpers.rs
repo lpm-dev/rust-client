@@ -908,6 +908,7 @@ pub(super) fn command_enforces_package_manager_check(command: &Commands) -> bool
         | Commands::RunFile(_)
         | Commands::Dev(_)
         | Commands::Test(_)
+        | Commands::Verify(_)
         | Commands::Bench(_)
         | Commands::External(_) => true,
         Commands::Info(_)
@@ -943,7 +944,6 @@ pub(super) fn command_enforces_package_manager_check(command: &Commands) -> bool
         | Commands::Dlx(_)
         | Commands::Create(_)
         | Commands::Filter(_)
-        | Commands::Verify(_)
         | Commands::Workspace(_)
         | Commands::Plugin(_)
         | Commands::Lint(_)

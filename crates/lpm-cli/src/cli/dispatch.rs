@@ -4411,6 +4411,7 @@ async fn async_main(
                 &cwd,
                 commands::verify::VerifyOptions {
                     affected: args.affected.clone(),
+                    base: args.base.clone(),
                     filters: args.filter.clone(),
                     no_cache: args.no_cache,
                     json: cli.json,

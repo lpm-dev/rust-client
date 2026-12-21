@@ -712,11 +712,14 @@ pub(crate) struct SchemaArgs {
 
 #[derive(Args)]
 pub(crate) struct VerifyArgs {
-    /// Verify only workspace packages affected relative to `<REF>` (defaults to merge-base with `origin/HEAD` / `origin/main`).
-    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "REF")]
+    /// Verify only workspace packages affected relative to `--base` or `<REF>` (defaults to merge-base with `origin/HEAD` / `origin/main`).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "REF")]
     pub(crate) affected: Option<String>,
+    /// Git base ref for `--affected` (alternative to `--affected=<REF>`).
+    #[arg(long, value_name = "REF")]
+    pub(crate) base: Option<String>,
     /// Filter workspace packages to verify (repeatable).
-    #[arg(long, short = 'F', value_name = "EXPR")]
+    #[arg(long, short = 'F', value_name = "EXPR", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
     /// Bypass task cache during verification.
     #[arg(long)]

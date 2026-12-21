@@ -1,13 +1,16 @@
 //! `lpm workspace` subcommands — currently `lpm workspace context`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lpm_common::LpmError;
+use lpm_common::{LpmError, sanitize_terminal_inline};
 use lpm_task::graph::WorkspaceGraph;
 
 use crate::install_ui;
+
+const MAX_WORKTREE_PROBE_THREADS: usize = 8;
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct WorkspaceContextReport {
@@ -53,16 +56,47 @@ struct SiblingWorktreeSummary {
     overlapping_packages: Vec<String>,
 }
 
-pub fn run_context(cwd: &Path, json_output: bool) -> Result<(), LpmError> {
-    let workspace = lpm_workspace::discover_workspace(cwd)
-        .map_err(|error| LpmError::Workspace(error.to_string()))?
-        .ok_or_else(|| {
-            LpmError::Workspace(
-                "no workspace found. `lpm workspace context` requires a monorepo".to_string(),
-            )
-        })?;
+#[derive(Debug, Default, serde::Deserialize)]
+struct PackageEntrypointFields {
+    #[serde(default)]
+    private: Option<bool>,
+    #[serde(default)]
+    main: Option<String>,
+    #[serde(default)]
+    module: Option<String>,
+    #[serde(default)]
+    types: Option<String>,
+    #[serde(default)]
+    typings: Option<String>,
+    #[serde(default)]
+    exports: Option<serde_json::Value>,
+}
 
-    let report = build_workspace_context(&workspace)?;
+#[derive(Debug, Clone)]
+struct DiscoveredWorktree {
+    path: PathBuf,
+    head: Option<String>,
+    branch: String,
+    bare: bool,
+    prunable: bool,
+}
+
+pub fn run_context(cwd: &Path, json_output: bool) -> Result<(), LpmError> {
+    let report = match lpm_workspace::discover_workspace(cwd)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    {
+        Some(workspace) => build_workspace_context(&workspace)?,
+        None => {
+            let project_dir = lpm_workspace::find_project_root(cwd).ok_or_else(|| {
+                LpmError::Workspace(
+                    "no workspace or package.json found. Run `lpm workspace context` inside a project or monorepo."
+                        .to_string(),
+                )
+            })?;
+            build_single_package_context(&project_dir)?
+        }
+    };
+
     if json_output {
         let mut value = serde_json::to_value(&report)?;
         lpm_common::secret_mask::mask_json_values_only(&mut value);
@@ -72,6 +106,63 @@ pub fn run_context(cwd: &Path, json_output: bool) -> Result<(), LpmError> {
 
     print_human_context(&report);
     Ok(())
+}
+
+fn build_single_package_context(project_dir: &Path) -> Result<WorkspaceContextReport, LpmError> {
+    let pkg_path = project_dir.join("package.json");
+    let pkg = lpm_workspace::read_package_json(&pkg_path).map_err(|error| {
+        LpmError::PackageJson(format!("failed to read {}: {error}", pkg_path.display()))
+    })?;
+    let lpm_json = lpm_runner::lpm_json::read_lpm_json(project_dir)
+        .map_err(|error| LpmError::Task(format!("failed to read lpm.json: {error}")))?;
+
+    let mut scripts: Vec<String> = pkg.scripts.keys().cloned().collect();
+    scripts.sort();
+
+    let mut tasks: Vec<String> = lpm_json
+        .as_ref()
+        .map(|cfg| cfg.tasks.keys().cloned().collect())
+        .unwrap_or_default();
+    tasks.sort();
+
+    let name = pkg.name.clone().unwrap_or_else(|| "project".to_string());
+    let (private, entrypoints) = read_package_metadata(project_dir, pkg.bin.as_ref());
+
+    let member_rel_paths = vec![(".".to_string(), name.clone())];
+    let (current_modified_packages, sibling_worktrees, overlapping_packages) =
+        inspect_worktree_overlaps(project_dir, &member_rel_paths);
+
+    let root = WorkspaceRootSummary {
+        name: name.clone(),
+        workspace_kind: "single-package",
+        has_lpm_toml: project_dir.join("lpm.toml").is_file(),
+        has_lpm_json: project_dir.join("lpm.json").is_file(),
+        has_lockfile: project_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file(),
+    };
+
+    let member = WorkspaceMemberSummary {
+        name,
+        path: ".".to_string(),
+        version: pkg.version,
+        private,
+        entrypoints,
+        internal_dependencies: Vec::new(),
+        internal_dependents: Vec::new(),
+        scripts,
+        tasks: tasks.clone(),
+    };
+
+    Ok(WorkspaceContextReport {
+        success: true,
+        root,
+        member_count: 1,
+        members: vec![member],
+        root_tasks: tasks,
+        verify_command: "lpm verify --json",
+        current_modified_packages,
+        sibling_worktrees,
+        overlapping_packages,
+    })
 }
 
 fn build_workspace_context(
@@ -111,15 +202,22 @@ fn build_workspace_context(
         let mut scripts: Vec<String> = member.package.scripts.keys().cloned().collect();
         scripts.sort();
 
-        let member_lpm_json = lpm_runner::lpm_json::read_lpm_json(&member.path).unwrap_or_default();
+        let member_lpm_json = lpm_runner::lpm_json::read_lpm_json(&member.path).map_err(|err| {
+            LpmError::Task(format!(
+                "failed to read {}: {err}",
+                member.path.join("lpm.json").display()
+            ))
+        })?;
         let effective_lpm_json = match root_lpm_json.as_ref() {
-            Some(root_cfg) => lpm_runner::lpm_json::inherit_workspace_root_tasks(
-                &workspace.root,
-                root_cfg,
-                member_lpm_json,
-                &member.package.scripts,
-            ),
-            None => member_lpm_json,
+            Some(root_cfg) if !lpm_workspace::is_same_directory(&workspace.root, &member.path) => {
+                lpm_runner::lpm_json::inherit_workspace_root_tasks(
+                    &workspace.root,
+                    root_cfg,
+                    member_lpm_json,
+                    &member.package.scripts,
+                )
+            }
+            _ => member_lpm_json,
         };
         let mut tasks: Vec<String> = effective_lpm_json
             .as_ref()
@@ -127,7 +225,8 @@ fn build_workspace_context(
             .unwrap_or_default();
         tasks.sort();
 
-        let (private, entrypoints) = read_package_metadata(&member.path);
+        let (private, entrypoints) =
+            read_package_metadata(&member.path, member.package.bin.as_ref());
 
         members.push(WorkspaceMemberSummary {
             name: member_name,
@@ -143,11 +242,16 @@ fn build_workspace_context(
     }
 
     members.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.name.cmp(&b.name)));
-    // Longest relative paths first so nested workspace members match before ancestors.
-    member_rel_paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
     let (current_modified_packages, sibling_worktrees, overlapping_packages) =
         inspect_worktree_overlaps(&workspace.root, &member_rel_paths);
+
+    let workspace_kind =
+        if lpm_workspace::pnpm_workspace_has_packages(&workspace.root).unwrap_or(false) {
+            "pnpm-workspace.yaml"
+        } else {
+            "package.json"
+        };
 
     let root = WorkspaceRootSummary {
         name: workspace
@@ -155,11 +259,7 @@ fn build_workspace_context(
             .name
             .clone()
             .unwrap_or_else(|| "workspace".to_string()),
-        workspace_kind: if workspace.root.join("pnpm-workspace.yaml").is_file() {
-            "pnpm-workspace.yaml"
-        } else {
-            "package.json"
-        },
+        workspace_kind,
         has_lpm_toml: workspace.root.join("lpm.toml").is_file(),
         has_lpm_json: workspace.root.join("lpm.json").is_file(),
         has_lockfile: workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file(),
@@ -178,58 +278,78 @@ fn build_workspace_context(
     })
 }
 
-fn read_package_metadata(member_dir: &Path) -> (bool, Vec<String>) {
-    let Ok(raw) = lpm_common::read_text_file_capped(
+fn read_package_metadata(
+    member_dir: &Path,
+    bin: Option<&lpm_workspace::BinConfig>,
+) -> (bool, Vec<String>) {
+    let mut entrypoints = BTreeSet::new();
+    let private = match lpm_common::read_text_file_capped(
         &member_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) else {
-        return (false, Vec::new());
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
-    else {
-        return (false, Vec::new());
-    };
-    let private = json
-        .get("private")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let mut entrypoints = BTreeSet::new();
-    for field in ["main", "module", "types", "typings"] {
-        if let Some(val) = json.get(field).and_then(serde_json::Value::as_str)
-            && !val.trim().is_empty()
-        {
-            entrypoints.insert(val.to_string());
-        }
-    }
-    if let Some(exports) = json.get("exports") {
-        match exports {
-            serde_json::Value::String(s) if !s.trim().is_empty() => {
-                entrypoints.insert(s.clone());
+    )
+    .ok()
+    .and_then(|raw| {
+        serde_json::from_str::<PackageEntrypointFields>(lpm_common::strip_utf8_bom_str(&raw)).ok()
+    }) {
+        Some(fields) => {
+            for candidate in [fields.main, fields.module, fields.types, fields.typings] {
+                if let Some(val) = candidate
+                    && !val.trim().is_empty()
+                {
+                    entrypoints.insert(val);
+                }
             }
-            serde_json::Value::Object(map) => {
+            if let Some(exports) = &fields.exports {
+                collect_exports_entrypoints(exports, &mut entrypoints);
+            }
+            fields.private.unwrap_or(false)
+        }
+        None => false,
+    };
+
+    if let Some(bin) = bin {
+        match bin {
+            lpm_workspace::BinConfig::Single(path) if !path.trim().is_empty() => {
+                entrypoints.insert(format!("bin:{path}"));
+            }
+            lpm_workspace::BinConfig::Map(map) => {
                 for key in map.keys() {
-                    if key.starts_with('.') {
-                        entrypoints.insert(format!("exports:{key}"));
+                    if !key.trim().is_empty() {
+                        entrypoints.insert(format!("bin:{key}"));
                     }
                 }
             }
-            _ => {}
+            lpm_workspace::BinConfig::Single(_) => {}
         }
     }
-    if let Some(bin) = json.get("bin") {
-        match bin {
-            serde_json::Value::String(s) if !s.trim().is_empty() => {
-                entrypoints.insert(format!("bin:{s}"));
+
+    (private, entrypoints.into_iter().collect())
+}
+
+fn collect_exports_entrypoints(value: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match value {
+        serde_json::Value::String(s) if !s.trim().is_empty() => {
+            out.insert(s.clone());
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_exports_entrypoints(item, out);
             }
-            serde_json::Value::Object(map) => {
-                for key in map.keys() {
-                    entrypoints.insert(format!("bin:{key}"));
+        }
+        serde_json::Value::Object(map) => {
+            let mut found_subpath = false;
+            for key in map.keys() {
+                if key.starts_with('.') {
+                    out.insert(format!("exports:{key}"));
+                    found_subpath = true;
                 }
             }
-            _ => {}
+            if !found_subpath && !map.is_empty() {
+                out.insert("exports:.".to_string());
+            }
         }
+        _ => {}
     }
-    (private, entrypoints.into_iter().collect())
 }
 
 fn relative_posix_path(root: &Path, path: &Path) -> String {
@@ -245,200 +365,407 @@ fn relative_posix_path(root: &Path, path: &Path) -> String {
     }
 }
 
+fn normalize_worktree_path(path: &Path) -> PathBuf {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let text = canon.to_string_lossy();
+    if let Some(plain) = lpm_common::paths::plain_drive_path(&text) {
+        PathBuf::from(plain)
+    } else {
+        canon
+    }
+}
+
+struct MemberPathIndex<'a> {
+    by_rel_path: HashMap<&'a str, Vec<&'a str>>,
+    all_entries: &'a [(String, String)],
+    root_members: Vec<&'a str>,
+}
+
+impl<'a> MemberPathIndex<'a> {
+    fn new(entries: &'a [(String, String)]) -> Self {
+        let mut by_rel_path: HashMap<&'a str, Vec<&'a str>> = HashMap::with_capacity(entries.len());
+        let mut root_members = Vec::new();
+        for (rel_path, name) in entries {
+            if rel_path == "." {
+                root_members.push(name.as_str());
+            } else {
+                by_rel_path
+                    .entry(rel_path.as_str())
+                    .or_default()
+                    .push(name.as_str());
+            }
+        }
+        Self {
+            by_rel_path,
+            all_entries: entries,
+            root_members,
+        }
+    }
+
+    fn record_path(
+        &self,
+        raw_repo_path: &str,
+        ws_prefix: Option<&str>,
+        out: &mut BTreeSet<String>,
+    ) {
+        let normalized = raw_repo_path.replace('\\', "/");
+        let is_dir_entry = normalized.ends_with('/');
+        let trimmed = normalized.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let rel_to_ws = match ws_prefix {
+            Some(prefix) => {
+                if trimmed == prefix {
+                    ""
+                } else {
+                    let with_slash = format!("{prefix}/");
+                    match trimmed.strip_prefix(&with_slash) {
+                        Some(rest) => rest,
+                        None => return,
+                    }
+                }
+            }
+            None => trimmed,
+        };
+
+        // Untracked directory entries from `git status -unormal` end with `/`.
+        // If the directory is an ancestor of one or more workspace members,
+        // mark all members nested inside it as modified.
+        if is_dir_entry {
+            if rel_to_ws.is_empty() {
+                for (_, name) in self.all_entries {
+                    out.insert(name.clone());
+                }
+                return;
+            }
+            let dir_prefix = format!("{rel_to_ws}/");
+            let mut matched_nested = false;
+            for (member_path, member_name) in self.all_entries {
+                if member_path == rel_to_ws || member_path.starts_with(&dir_prefix) {
+                    out.insert(member_name.clone());
+                    matched_nested = true;
+                }
+            }
+            if matched_nested {
+                return;
+            }
+        }
+
+        if !rel_to_ws.is_empty() {
+            let mut candidate = rel_to_ws;
+            loop {
+                if let Some(names) = self.by_rel_path.get(candidate) {
+                    for name in names {
+                        out.insert((*name).to_string());
+                    }
+                    return;
+                }
+                match candidate.rsplit_once('/') {
+                    Some((parent, _)) => candidate = parent,
+                    None => break,
+                }
+            }
+        }
+
+        for root_name in &self.root_members {
+            out.insert((*root_name).to_string());
+        }
+    }
+}
+
 /// Zero-daemon cross-worktree overlap radar.
 ///
-/// Discovers sibling git worktrees directly from `<git-common-dir>/worktrees/*/gitdir`
-/// (plus the primary checkout when running inside a linked worktree) and compares
-/// modified workspace packages without any background daemon or network calls.
+/// Discovers sibling git worktrees via `git --no-optional-locks worktree list --porcelain -z`
+/// and compares uncommitted + branch-committed workspace package modifications in bounded
+/// parallel without acquiring optional git locks or running any daemon.
 fn inspect_worktree_overlaps(
     workspace_root: &Path,
     member_rel_paths: &[(String, String)],
 ) -> (Vec<String>, Vec<SiblingWorktreeSummary>, Vec<String>) {
-    let Some(current_toplevel) = git_stdout(workspace_root, &["rev-parse", "--show-toplevel"])
-        .map(PathBuf::from)
-        .and_then(|p| p.canonicalize().ok().or(Some(p)))
+    let Some(current_toplevel_raw) = git_stdout(workspace_root, &["rev-parse", "--show-toplevel"])
     else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
-    let Some(common_dir_raw) = git_stdout(workspace_root, &["rev-parse", "--git-common-dir"])
-    else {
-        return (Vec::new(), Vec::new(), Vec::new());
-    };
-    let common_dir = {
-        let p = PathBuf::from(&common_dir_raw);
-        let abs = if p.is_absolute() {
-            p
-        } else {
-            workspace_root.join(p)
-        };
-        abs.canonicalize().unwrap_or(abs)
-    };
-
-    let ws_prefix_in_repo = workspace_root
-        .canonicalize()
+    let current_toplevel = normalize_worktree_path(Path::new(&current_toplevel_raw));
+    let canon_ws = normalize_worktree_path(workspace_root);
+    let ws_prefix_in_repo = canon_ws
+        .strip_prefix(&current_toplevel)
         .ok()
-        .and_then(|canon_ws| {
-            canon_ws
-                .strip_prefix(&current_toplevel)
-                .ok()
-                .map(|rel| relative_posix_path(Path::new(""), rel))
-        })
+        .map(|rel| relative_posix_path(Path::new(""), rel))
         .filter(|prefix| prefix != ".");
 
-    let current_modified_set = modified_packages_in_worktree(
-        &current_toplevel,
-        ws_prefix_in_repo.as_deref(),
-        member_rel_paths,
-    );
+    let index = MemberPathIndex::new(member_rel_paths);
+    let discovered = list_git_worktrees(workspace_root);
 
-    let mut candidate_roots: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    // Main worktree sits directly above `.git` common dir (for non-bare repos).
-    if let Some(main_root) = common_dir.parent()
-        && main_root.join(".git").exists()
-    {
-        let canon = main_root
-            .canonicalize()
-            .unwrap_or_else(|_| main_root.to_path_buf());
-        if canon != current_toplevel {
-            candidate_roots.insert(canon.clone(), canon);
+    let mut current_head: Option<String> = None;
+    let mut sibling_entries: Vec<DiscoveredWorktree> = Vec::new();
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    seen_paths.insert(current_toplevel.clone());
+
+    for wt in discovered {
+        if wt.bare || wt.prunable || !wt.path.is_dir() {
+            continue;
+        }
+        let norm = normalize_worktree_path(&wt.path);
+        if norm == current_toplevel {
+            current_head = wt.head;
+            continue;
+        }
+        if seen_paths.insert(norm.clone()) {
+            sibling_entries.push(DiscoveredWorktree { path: norm, ..wt });
         }
     }
+    sibling_entries.sort_by(|a, b| a.path.cmp(&b.path));
 
-    // Linked worktrees recorded under `<git-common-dir>/worktrees/*/gitdir`.
-    let worktrees_dir = common_dir.join("worktrees");
-    if let Ok(entries) = std::fs::read_dir(&worktrees_dir) {
-        for entry in entries.flatten() {
-            let gitdir_file = entry.path().join("gitdir");
-            let Ok(content) = std::fs::read_to_string(&gitdir_file) else {
-                continue;
-            };
-            let trimmed = content.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let gitfile_path = PathBuf::from(trimmed);
-            let worktree_root = gitfile_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or(gitfile_path);
-            if !worktree_root.is_dir() {
-                continue;
-            }
-            let canon = worktree_root
-                .canonicalize()
-                .unwrap_or_else(|_| worktree_root.clone());
-            if canon != current_toplevel {
-                candidate_roots.insert(canon, worktree_root);
-            }
-        }
-    }
+    let current_uncommitted =
+        uncommitted_packages_in_worktree(&current_toplevel, ws_prefix_in_repo.as_deref(), &index);
 
-    let mut siblings = Vec::new();
-    let mut all_overlaps = BTreeSet::new();
-    for (canon_path, _) in candidate_roots {
-        let branch = git_stdout(&canon_path, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .unwrap_or_else(|| "detached".to_string());
-        let sibling_modified = modified_packages_in_worktree(
-            &canon_path,
-            ws_prefix_in_repo.as_deref(),
-            member_rel_paths,
+    if sibling_entries.is_empty() {
+        return (
+            current_uncommitted.into_iter().collect(),
+            Vec::new(),
+            Vec::new(),
         );
-        let overlap: Vec<String> = sibling_modified
-            .intersection(&current_modified_set)
-            .cloned()
-            .collect();
-        for pkg in &overlap {
-            all_overlaps.insert(pkg.clone());
+    }
+
+    let worker_count = sibling_entries.len().clamp(1, MAX_WORKTREE_PROBE_THREADS);
+    let next_idx = AtomicUsize::new(0);
+    let mut results: Vec<Option<(SiblingWorktreeSummary, BTreeSet<String>)>> =
+        vec![None; sibling_entries.len()];
+    let results_mutex = std::sync::Mutex::new(&mut results);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= sibling_entries.len() {
+                        break;
+                    }
+                    let wt = &sibling_entries[idx];
+                    let mut sibling_modified = uncommitted_packages_in_worktree(
+                        &wt.path,
+                        ws_prefix_in_repo.as_deref(),
+                        &index,
+                    );
+                    let mut current_effective = current_uncommitted.clone();
+
+                    if let (Some(cur_head), Some(sib_head)) = (&current_head, &wt.head)
+                        && cur_head != sib_head
+                        && let Some(merge_base) =
+                            git_stdout(&current_toplevel, &["merge-base", cur_head, sib_head])
+                    {
+                        record_git_diff_packages(
+                            &current_toplevel,
+                            &merge_base,
+                            sib_head,
+                            ws_prefix_in_repo.as_deref(),
+                            &index,
+                            &mut sibling_modified,
+                        );
+                        record_git_diff_packages(
+                            &current_toplevel,
+                            &merge_base,
+                            cur_head,
+                            ws_prefix_in_repo.as_deref(),
+                            &index,
+                            &mut current_effective,
+                        );
+                    }
+
+                    let overlap: Vec<String> = sibling_modified
+                        .intersection(&current_effective)
+                        .cloned()
+                        .collect();
+                    let summary = SiblingWorktreeSummary {
+                        path: wt.path.display().to_string(),
+                        branch: wt.branch.clone(),
+                        modified_packages: sibling_modified.into_iter().collect(),
+                        overlapping_packages: overlap,
+                    };
+                    if let Ok(mut guard) = results_mutex.lock() {
+                        guard[idx] = Some((summary, current_effective));
+                    }
+                }
+            });
         }
-        siblings.push(SiblingWorktreeSummary {
-            path: canon_path.display().to_string(),
-            branch,
-            modified_packages: sibling_modified.into_iter().collect(),
-            overlapping_packages: overlap,
-        });
+    });
+
+    let mut current_modified_all = current_uncommitted;
+    let mut siblings = Vec::with_capacity(sibling_entries.len());
+    let mut all_overlaps = BTreeSet::new();
+
+    for entry in results.into_iter().flatten() {
+        let (summary, current_effective) = entry;
+        for pkg in &summary.overlapping_packages {
+            all_overlaps.insert(pkg.clone());
+            if current_effective.contains(pkg) {
+                current_modified_all.insert(pkg.clone());
+            }
+        }
+        siblings.push(summary);
     }
 
     (
-        current_modified_set.into_iter().collect(),
+        current_modified_all.into_iter().collect(),
         siblings,
         all_overlaps.into_iter().collect(),
     )
 }
 
-fn modified_packages_in_worktree(
+fn list_git_worktrees(dir: &Path) -> Vec<DiscoveredWorktree> {
+    let Some(bytes) = git_stdout_bytes(dir, &["worktree", "list", "--porcelain", "-z"]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut current: Option<DiscoveredWorktree> = None;
+
+    for token in bytes.split(|&b| b == 0) {
+        if token.is_empty() {
+            if let Some(entry) = current.take() {
+                out.push(entry);
+            }
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix(b"worktree ") {
+            if let Some(entry) = current.take() {
+                out.push(entry);
+            }
+            let path = decode_git_path_buf(rest);
+            current = Some(DiscoveredWorktree {
+                path,
+                head: None,
+                branch: "detached".to_string(),
+                bare: false,
+                prunable: false,
+            });
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(rest) = token.strip_prefix(b"HEAD ") {
+                let sha = String::from_utf8_lossy(rest).trim().to_string();
+                if !sha.is_empty() {
+                    entry.head = Some(sha);
+                }
+            } else if let Some(rest) = token.strip_prefix(b"branch ") {
+                let raw_ref = String::from_utf8_lossy(rest).trim().to_string();
+                entry.branch = raw_ref
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&raw_ref)
+                    .to_string();
+            } else if token == b"detached" {
+                entry.branch = "detached".to_string();
+            } else if token == b"bare" {
+                entry.bare = true;
+            } else if token == b"prunable" || token.starts_with(b"prunable ") {
+                entry.prunable = true;
+            }
+        }
+    }
+    if let Some(entry) = current.take() {
+        out.push(entry);
+    }
+    out
+}
+
+fn uncommitted_packages_in_worktree(
     repo_root: &Path,
     ws_prefix_in_repo: Option<&str>,
-    member_rel_paths: &[(String, String)],
+    index: &MemberPathIndex<'_>,
 ) -> BTreeSet<String> {
-    let Some(status) = git_stdout_raw(repo_root, &["status", "--porcelain=v1", "-uall"]) else {
+    let Some(bytes) = git_stdout_bytes(repo_root, &["status", "--porcelain=v1", "-z", "-unormal"])
+    else {
         return BTreeSet::new();
     };
     let mut modified = BTreeSet::new();
-    for line in status.lines() {
-        if line.len() < 4 {
+    let mut tokens = bytes.split(|&b| b == 0);
+    while let Some(entry) = tokens.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
             continue;
         }
-        let path_part = line[3..].trim();
-        let file_path = path_part
-            .rsplit_once(" -> ")
-            .map_or(path_part, |(_, dst)| dst)
-            .trim_matches('"');
-        let normalized = file_path.replace('\\', "/");
-        let rel_to_ws = match ws_prefix_in_repo {
-            Some(prefix) => {
-                let with_slash = format!("{prefix}/");
-                match normalized.strip_prefix(&with_slash) {
-                    Some(rest) => rest,
-                    None => continue,
-                }
-            }
-            None => normalized.as_str(),
-        };
-        for (member_path, member_name) in member_rel_paths {
-            if rel_to_ws == member_path
-                || rel_to_ws
-                    .strip_prefix(member_path.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-            {
-                modified.insert(member_name.clone());
-                break;
-            }
+        let x = entry[0];
+        let y = entry[1];
+        let dst = String::from_utf8_lossy(&entry[3..]);
+        index.record_path(&dst, ws_prefix_in_repo, &mut modified);
+        if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C'))
+            && let Some(src_bytes) = tokens.next()
+        {
+            let src = String::from_utf8_lossy(src_bytes);
+            index.record_path(&src, ws_prefix_in_repo, &mut modified);
         }
     }
     modified
 }
 
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    git_stdout_raw(dir, args)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+fn record_git_diff_packages(
+    repo_root: &Path,
+    base: &str,
+    tip: &str,
+    ws_prefix_in_repo: Option<&str>,
+    index: &MemberPathIndex<'_>,
+    out: &mut BTreeSet<String>,
+) {
+    let Some(bytes) = git_stdout_bytes(repo_root, &["diff", "--name-only", "-z", base, tip]) else {
+        return;
+    };
+    for token in bytes.split(|&b| b == 0) {
+        if token.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(token);
+        index.record_path(&path, ws_prefix_in_repo, out);
+    }
 }
 
-fn git_stdout_raw(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
+#[cfg(unix)]
+fn decode_git_path_buf(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn decode_git_path_buf(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-optional-locks")
         .current_dir(dir)
-        .output()
-        .ok()?;
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+    let bytes = git_stdout_bytes(dir, args)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn git_stdout_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = git_command(dir).args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
-    String::from_utf8(output.stdout).ok()
+    Some(output.stdout)
 }
 
 fn print_human_context(report: &WorkspaceContextReport) {
     println!(
         "{} ({}, {} packages)",
-        install_ui::section(&report.root.name),
+        install_ui::section(&sanitize_terminal_inline(&report.root.name)),
         report.root.workspace_kind,
         report.member_count
     );
     if !report.root_tasks.is_empty() {
-        println!(
-            "  {} {}",
-            install_ui::dim("root tasks:"),
-            report.root_tasks.join(", ")
-        );
+        let tasks: Vec<String> = report
+            .root_tasks
+            .iter()
+            .map(|t| sanitize_terminal_inline(t).into_owned())
+            .collect();
+        println!("  {} {}", install_ui::dim("root tasks:"), tasks.join(", "));
     }
     println!(
         "  {} {}",
@@ -452,16 +779,26 @@ fn print_human_context(report: &WorkspaceContextReport) {
         let deps = if member.internal_dependencies.is_empty() {
             "-".to_string()
         } else {
-            member.internal_dependencies.join(", ")
+            member
+                .internal_dependencies
+                .iter()
+                .map(|d| sanitize_terminal_inline(d))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let scripts = if member.scripts.is_empty() {
             "-".to_string()
         } else {
-            member.scripts.join(", ")
+            member
+                .scripts
+                .iter()
+                .map(|s| sanitize_terminal_inline(s))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         table.row([
-            install_ui::cyan(&member.name),
-            install_ui::dim(&member.path),
+            install_ui::cyan(&sanitize_terminal_inline(&member.name)),
+            install_ui::dim(&sanitize_terminal_inline(&member.path)),
             install_ui::dim(&format!("deps: {deps}")),
             install_ui::dim(&format!("scripts: {scripts}")),
         ]);
@@ -476,23 +813,33 @@ fn print_human_context(report: &WorkspaceContextReport) {
             report.sibling_worktrees.len()
         );
         for sibling in &report.sibling_worktrees {
-            let status = if sibling.overlapping_packages.is_empty() {
-                if sibling.modified_packages.is_empty() {
+            let modified_sanitized: Vec<String> = sibling
+                .modified_packages
+                .iter()
+                .map(|p| sanitize_terminal_inline(p).into_owned())
+                .collect();
+            let overlap_sanitized: Vec<String> = sibling
+                .overlapping_packages
+                .iter()
+                .map(|p| sanitize_terminal_inline(p).into_owned())
+                .collect();
+            let status = if overlap_sanitized.is_empty() {
+                if modified_sanitized.is_empty() {
                     "clean".to_string()
                 } else {
-                    format!("editing {}", sibling.modified_packages.join(", "))
+                    format!("editing {}", modified_sanitized.join(", "))
                 }
             } else {
                 format!(
                     "OVERLAP on {} (editing {})",
-                    sibling.overlapping_packages.join(", "),
-                    sibling.modified_packages.join(", ")
+                    overlap_sanitized.join(", "),
+                    modified_sanitized.join(", ")
                 )
             };
             println!(
                 "  {} [{}] — {}",
-                install_ui::cyan(&sibling.branch),
-                install_ui::dim(&sibling.path),
+                install_ui::cyan(&sanitize_terminal_inline(&sibling.branch)),
+                install_ui::dim(&sanitize_terminal_inline(&sibling.path)),
                 status
             );
         }

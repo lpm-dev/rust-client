@@ -237,8 +237,8 @@ pub(crate) enum Commands {
     ///
     /// Publishes `@<npm user>/lpm-verify` with your npm login, waits for
     /// LPM.dev to find it, then unpublishes it. Needs `lpm login` and an
-    /// npm login (`lpm login --npm`, NPM_TOKEN or .npmrc). A hyphenated name
-    /// keeps `lpm verify` free for a project's own `verify` script.
+    /// npm login (`lpm login --npm`, NPM_TOKEN or .npmrc). Kept distinct from
+    /// the built-in `lpm verify` pipeline command.
     VerifyNpm,
 
     /// Log in to a package registry.
