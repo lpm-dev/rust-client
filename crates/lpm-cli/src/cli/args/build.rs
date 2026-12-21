@@ -709,3 +709,28 @@ pub(crate) struct SchemaArgs {
     #[arg(long, short = 'o')]
     pub(crate) out: Option<String>,
 }
+
+#[derive(Args)]
+pub(crate) struct VerifyArgs {
+    /// Verify only workspace packages affected relative to `<REF>` (defaults to merge-base with `origin/HEAD` / `origin/main`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "REF")]
+    pub(crate) affected: Option<String>,
+    /// Filter workspace packages to verify (repeatable).
+    #[arg(long, short = 'F', value_name = "EXPR")]
+    pub(crate) filter: Vec<String>,
+    /// Bypass task cache during verification.
+    #[arg(long)]
+    pub(crate) no_cache: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct WorkspaceArgs {
+    #[command(subcommand)]
+    pub(crate) command: WorkspaceSubcommand,
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum WorkspaceSubcommand {
+    /// Print a compact workspace map (members, graph edges, scripts, tasks, and sibling worktree overlaps).
+    Context,
+}

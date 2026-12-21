@@ -943,6 +943,8 @@ pub(super) fn command_enforces_package_manager_check(command: &Commands) -> bool
         | Commands::Dlx(_)
         | Commands::Create(_)
         | Commands::Filter(_)
+        | Commands::Verify(_)
+        | Commands::Workspace(_)
         | Commands::Plugin(_)
         | Commands::Lint(_)
         | Commands::Fmt(_)

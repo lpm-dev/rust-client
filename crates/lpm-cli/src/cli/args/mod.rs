@@ -714,6 +714,12 @@ pub(crate) enum Commands {
     /// ```
     Schema(build::SchemaArgs),
 
+    /// Run install freshness, typecheck, lint, and test verification in one command.
+    Verify(build::VerifyArgs),
+
+    /// Workspace inspection and coordination commands (e.g. `lpm workspace context`).
+    Workspace(build::WorkspaceArgs),
+
     /// Catch-all: unknown subcommands are tried as package.json scripts.
     /// e.g., `lpm dev` runs the "dev" script if no built-in command matches.
     #[command(external_subcommand)]
