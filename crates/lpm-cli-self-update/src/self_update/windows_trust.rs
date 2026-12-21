@@ -553,15 +553,27 @@ mod tests {
     #[test]
     fn hostile_systemroot_does_not_expand_trusted_install_roots() {
         let hostile_root = tempfile::tempdir().unwrap();
-        let helper = format!("{}::hostile_systemroot_helper", module_path!());
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let helper = format!("{module}::hostile_systemroot_helper");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &helper, "--nocapture"])
             .env("SYSTEMROOT", hostile_root.path())
             .env("LPM_TEST_HOSTILE_SYSTEMROOT", hostile_root.path())
-            .status()
+            .output()
             .unwrap();
 
-        assert!(status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "helper failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "helper filter `{helper}` did not execute:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 
     #[test]

@@ -15,6 +15,8 @@ on:
     paths:
       - 'crates/lpm-cli-ui/src/json_contract.rs'
       - 'crates/lpm-cli-self-update/**'
+      - 'crates/lpm-sandbox/src/output_wait.rs'
+      - 'crates/lpm-sandbox/src/process_tree.rs'
       - 'crates/lpm-sigstore/src/sigstore*'
       - 'crates/lpm-sigstore/src/sigstore_verify/**'
       - 'crates/lpm-common/src/process_output*'

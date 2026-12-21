@@ -59,13 +59,20 @@ mod tests {
         let result = verify_sigstore_bundle_refreshing(
             fixture,
             &IdentityExpectations::none(),
-            VerifyOptions::strict(),
-            TrustRefresh::WhenMissing,
+            VerifyOptions::npm_attestation(),
+            TrustRefresh::BeforeVerifying,
         )
         .await;
         assert!(
             result.is_ok(),
             "built-in root verification must succeed without hitting mock TUF: {result:?}"
+        );
+        assert!(
+            !lpm_home
+                .path()
+                .join("cache/metadata/sigstore-trust.json")
+                .exists(),
+            "unit tests must not read or write the trust store cache file"
         );
     }
 }

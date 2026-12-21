@@ -3930,7 +3930,7 @@ fn self_update_channel_argument_parses() {
 }
 
 #[test]
-fn hidden_subcommand_parses() {
+fn internal_update_check_hidden_subcommand_parses() {
     let cli = Cli::try_parse_from(["lpm", "internal-update-check"]);
     assert!(
         cli.is_ok(),
@@ -3944,7 +3944,7 @@ fn hidden_subcommand_parses() {
 }
 
 #[test]
-fn hidden_subcommand_not_in_help() {
+fn internal_update_check_hidden_subcommand_not_in_help() {
     use clap::CommandFactory;
     let mut buf = Vec::new();
     Cli::command().write_help(&mut buf).unwrap();

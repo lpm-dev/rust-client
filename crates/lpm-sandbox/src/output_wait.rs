@@ -11,7 +11,6 @@ pub enum Looked {
     /// Nothing more will come.
     Closed,
     /// The look was cut short and found out nothing.
-    #[cfg(any(unix, test))]
     Interrupted,
 }
 
@@ -32,7 +31,6 @@ pub fn wait_for_output<E>(
             Looked::Closed => return Ok(false),
             Looked::Nothing if finished => return Ok(false),
             Looked::Nothing => {}
-            #[cfg(any(unix, test))]
             Looked::Interrupted => {}
         }
     }

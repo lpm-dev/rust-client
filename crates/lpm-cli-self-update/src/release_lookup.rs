@@ -2,7 +2,7 @@
 //!
 //! Two consumers share this module:
 //! - `update_check` — background banner refresh (24h success TTL).
-//! - `commands::self_update` — user-facing update command (10m success TTL).
+//! - `self_update` — user-facing update command (10m success TTL).
 //!
 //! Both read and write the same file (`~/.lpm/update-check.json`) so an
 //! explicit `lpm self-update` doubles as a banner refresh.

@@ -20,7 +20,6 @@ fn time_limit_error(timeout: &Duration, script_started: bool) -> String {
 
 /// Returns `true` when `error` describes a timeout that expired after the
 /// script itself started running.
-#[cfg(any(windows, test))]
 pub fn is_of_a_script_out_of_time(error: &str) -> bool {
     error.starts_with(TIMEOUT_ERROR) && !error.contains(BEFORE_THE_SCRIPT)
 }

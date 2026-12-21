@@ -102,6 +102,7 @@ pub(crate) mod test_env {
 
     pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
         lpm_cli_approval::enable_test_overrides_for_cli_tests();
+        lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
         let (dir, _inner) = lpm_cli_test_support::test_env::isolated_lpm_home();
         (dir, ScopedEnv { _inner })
     }
@@ -116,6 +117,7 @@ pub(crate) mod test_env {
             I: IntoIterator<Item = (&'static str, OsString)>,
         {
             lpm_cli_approval::enable_test_overrides_for_cli_tests();
+            lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
             Self {
                 _inner: lpm_cli_test_support::test_env::ScopedEnv::set(vars),
             }
@@ -126,6 +128,7 @@ pub(crate) mod test_env {
             I: IntoIterator<Item = (&'static str, Option<OsString>)>,
         {
             lpm_cli_approval::enable_test_overrides_for_cli_tests();
+            lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
             Self {
                 _inner: lpm_cli_test_support::test_env::ScopedEnv::update(vars),
             }

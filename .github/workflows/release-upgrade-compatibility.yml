@@ -6,6 +6,8 @@ on:
     paths:
       - 'crates/lpm-auth/**'
       - 'crates/lpm-cli-self-update/**'
+      - 'crates/lpm-sandbox/src/output_wait.rs'
+      - 'crates/lpm-sandbox/src/process_tree.rs'
       - 'crates/lpm-http/src/lib.rs'
       - 'crates/lpm-cli/tests/fixtures/release_manifests/**'
       - 'crates/lpm-sigstore/tests/fixtures/sigstore_bundles/21-real-lpm-release-*'
@@ -62,7 +64,9 @@ jobs:
           cargo test --locked -p lpm-auth --lib lone_wrong_auth_key_does_not_claim_the_credential_store
       - name: Native updater tests
         if: always()
-        run: cargo test --locked -p lpm-cli-self-update --lib self_update -- --test-threads=1
+        run: |
+          cargo test --locked -p lpm-cli-self-update --lib -- --test-threads=1
+          cargo test --locked -p lpm-cli --bin lpm-rs self_update -- --test-threads=1
       - name: Shell installer regressions
         if: always() && runner.os != 'Windows'
         run: sh tests/install-sh/run.sh
