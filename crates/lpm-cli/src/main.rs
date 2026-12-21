@@ -9,64 +9,32 @@ use miette::Result;
 mod added_sources_state;
 mod auth;
 mod auth_storage_notice;
-mod before_config;
-pub mod build_state;
 mod cli;
 mod commands;
 mod dependency_skills;
 pub mod doctor_catalog;
 pub mod editor_skills;
-pub mod engine_check;
-pub mod engine_strict_config;
 mod global_blocked_set;
 mod graph_render;
 mod import_rewriter;
-mod install_recovery;
-pub mod install_state;
-pub mod intelligence;
-mod linker_config;
 mod lpm_config;
-mod manifest_dependency;
-mod manifest_tx;
-mod npm_public_source;
 mod oidc;
 mod open_file_limit;
 mod outbound_http;
-pub mod overrides_state;
 mod package_manager_policy;
 mod package_manager_switch;
-pub mod patch_engine;
-mod patch_fs;
-pub mod patch_state;
 pub mod path_onboarding;
 mod prefer_offline_config;
-mod private_cache_dir;
 mod privilege;
 mod project_fs;
 mod provenance_fetch;
-mod registry_signatures;
-mod release_age_config;
-mod release_age_selection;
 mod release_plan;
-mod resolution_mode_config;
-mod resolver_error;
-mod save_config;
-mod save_spec;
-pub mod security_check;
 mod sigstore_verify;
-mod socket_dev;
-mod source_analysis_config;
 mod swift_manifest;
 mod tool_pin_validation;
-pub mod triage_advisor_session;
-mod trust_policy_config;
 mod tsc_status;
-mod typosquat_guard;
 pub mod upgrade_engine;
 mod verify_deps;
-pub mod version_diff;
-mod workspace_discovery_cache;
-pub mod workspace_select;
 mod xcode_project;
 
 #[cfg(all(target_os = "macos", not(feature = "dhat-heap")))]
@@ -83,6 +51,17 @@ pub(crate) use lpm_cli_config::{
 };
 pub use lpm_cli_config::{migration_warnings, precedence};
 pub(crate) use lpm_cli_infra::{relay_trust, tunnel_session_auth, vercel};
+pub(crate) use lpm_cli_install::{
+    before_config, install_recovery, linker_config, manifest_dependency, manifest_tx,
+    npm_public_source, patch_fs, registry_signatures, release_age_config, release_age_selection,
+    resolution_mode_config, resolver_error, save_config, save_spec, socket_dev,
+    source_analysis_config, trust_policy_config, typosquat_guard, workspace_discovery_cache,
+};
+pub use lpm_cli_install::{
+    build_state, engine_check, engine_strict_config, install_state, intelligence, overrides_state,
+    patch_engine, patch_state, security_check, triage_advisor_session, version_diff,
+    workspace_select,
+};
 pub(crate) use lpm_cli_self_update::{
     build_version, release_channel, release_lookup, update_check,
 };
@@ -99,6 +78,7 @@ pub(crate) mod test_env {
     pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
         crate::commands::install_host::register();
         lpm_cli_approval::enable_test_overrides_for_cli_tests();
+        lpm_cli_install::enable_test_overrides_for_cli_tests();
         lpm_cli_infra::vercel::disable_client_pooling_for_tests();
         lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
         let (dir, _inner) = lpm_cli_test_support::test_env::isolated_lpm_home();
@@ -116,6 +96,7 @@ pub(crate) mod test_env {
         {
             crate::commands::install_host::register();
             lpm_cli_approval::enable_test_overrides_for_cli_tests();
+            lpm_cli_install::enable_test_overrides_for_cli_tests();
             lpm_cli_infra::vercel::disable_client_pooling_for_tests();
             lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
             Self {
@@ -129,6 +110,7 @@ pub(crate) mod test_env {
         {
             crate::commands::install_host::register();
             lpm_cli_approval::enable_test_overrides_for_cli_tests();
+            lpm_cli_install::enable_test_overrides_for_cli_tests();
             lpm_cli_infra::vercel::disable_client_pooling_for_tests();
             lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
             Self {

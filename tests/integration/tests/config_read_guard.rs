@@ -18,7 +18,7 @@ const AUDITED_CONFIGURATION_LOADERS: &[&str] = &[
     "crates/lpm-cert/src/rotate.rs",
     "crates/lpm-cert/src/trust.rs",
     "crates/lpm-cli/src/added_sources_state.rs",
-    "crates/lpm-cli/src/build_state.rs",
+    "crates/lpm-cli-install/src/build_state.rs",
     "crates/lpm-cli-approval/src/capability.rs",
     "crates/lpm-cli/src/cli/dispatch.rs",
     "crates/lpm-cli/src/commands/add/dependencies.rs",
@@ -52,12 +52,12 @@ const AUDITED_CONFIGURATION_LOADERS: &[&str] = &[
     "crates/lpm-cli/src/commands/global_util.rs",
     "crates/lpm-cli/src/commands/graph.rs",
     "crates/lpm-cli/src/commands/init.rs",
-    "crates/lpm-cli/src/commands/install/gitignore.rs",
-    "crates/lpm-cli/src/commands/install/lifecycle.rs",
-    "crates/lpm-cli/src/commands/install/manifest.rs",
-    "crates/lpm-cli/src/commands/install/source_resolution.rs",
-    "crates/lpm-cli/src/commands/install/state.rs",
-    "crates/lpm-cli/src/commands/install/workspace.rs",
+    "crates/lpm-cli-install/src/install/gitignore.rs",
+    "crates/lpm-cli-install/src/install/lifecycle.rs",
+    "crates/lpm-cli-install/src/install/manifest.rs",
+    "crates/lpm-cli-install/src/install/source_resolution.rs",
+    "crates/lpm-cli-install/src/install/state.rs",
+    "crates/lpm-cli-install/src/install/workspace.rs",
     "crates/lpm-cli/src/commands/manifest_metadata.rs",
     "crates/lpm-cli-mcp/src/lib.rs",
     "crates/lpm-cli/src/commands/migrate.rs",
@@ -71,8 +71,8 @@ const AUDITED_CONFIGURATION_LOADERS: &[&str] = &[
     "crates/lpm-cli/src/commands/publish/skills.rs",
     "crates/lpm-cli/src/commands/publish/upload_lpm.rs",
     "crates/lpm-cli/src/commands/query.rs",
-    "crates/lpm-cli/src/commands/rebuild/scripts.rs",
-    "crates/lpm-cli/src/commands/rebuild/trust.rs",
+    "crates/lpm-cli-install/src/rebuild/scripts.rs",
+    "crates/lpm-cli-install/src/rebuild/trust.rs",
     "crates/lpm-cli/src/commands/run/cache.rs",
     "crates/lpm-cli/src/commands/run/nested_pm.rs",
     "crates/lpm-cli/src/commands/run/single.rs",
@@ -86,10 +86,10 @@ const AUDITED_CONFIGURATION_LOADERS: &[&str] = &[
     "crates/lpm-cli/src/commands/uninstall.rs",
     "crates/lpm-cli/src/commands/upgrade.rs",
     "crates/lpm-cli/src/commands/use.rs",
-    "crates/lpm-cli/src/install_state.rs",
-    "crates/lpm-cli/src/intelligence.rs",
-    "crates/lpm-cli/src/manifest_tx.rs",
-    "crates/lpm-cli/src/release_age_config.rs",
+    "crates/lpm-cli-install/src/install_state.rs",
+    "crates/lpm-cli-install/src/intelligence.rs",
+    "crates/lpm-cli-install/src/manifest_tx.rs",
+    "crates/lpm-cli-install/src/release_age_config.rs",
     "crates/lpm-cli-self-update/src/release_lookup.rs",
     "crates/lpm-cli/src/release_plan/mod.rs",
     "crates/lpm-cli/src/release_plan/planning.rs",
@@ -97,13 +97,13 @@ const AUDITED_CONFIGURATION_LOADERS: &[&str] = &[
     "crates/lpm-cli/src/release_plan/transaction/mod.rs",
     "crates/lpm-cli/src/release_plan/version_git.rs",
     "crates/lpm-cli-approval/src/sandbox_config.rs",
-    "crates/lpm-cli/src/save_config.rs",
+    "crates/lpm-cli-install/src/save_config.rs",
     "crates/lpm-cli-approval/src/script_policy_config.rs",
     "crates/lpm-cli-approval/src/security_approval/managed_policy.rs",
     "crates/lpm-cli-approval/src/security_approval/project_state.rs",
     "crates/lpm-cli-approval/src/security_approval/signed_store.rs",
     "crates/lpm-cli-approval/src/trust_snapshot.rs",
-    "crates/lpm-cli/src/typosquat_guard.rs",
+    "crates/lpm-cli-install/src/typosquat_guard.rs",
     "crates/lpm-linker/src/v1_hoisted.rs",
     "crates/lpm-linker/src/v1_isolated.rs",
     "crates/lpm-linker/src/v2.rs",
@@ -212,7 +212,7 @@ impl RawReadAudit {
                 "ensure_agents_snippet",
                 "std::fs::read_to_string"
             ) | (
-                "crates/lpm-cli/src/commands/install/source_resolution.rs",
+                "crates/lpm-cli-install/src/install/source_resolution.rs",
                 "read_local_tarball_bounded",
                 ".read_to_end"
             ) | (
@@ -224,7 +224,7 @@ impl RawReadAudit {
                 "read_manifest_target",
                 ".read_to_end"
             ) | (
-                "crates/lpm-cli/src/commands/install/state.rs",
+                "crates/lpm-cli-install/src/install/state.rs",
                 "dependency_engine_freshness_key_for_state",
                 "std::fs::read_to_string"
             ) | (
@@ -236,11 +236,11 @@ impl RawReadAudit {
                 "read_optional_file",
                 "std::fs::read"
             ) | (
-                "crates/lpm-cli/src/intelligence.rs",
+                "crates/lpm-cli-install/src/intelligence.rs",
                 "scan_file",
                 "std::fs::read_to_string"
             ) | (
-                "crates/lpm-cli/src/manifest_tx.rs",
+                "crates/lpm-cli-install/src/manifest_tx.rs",
                 "snapshot_optional_paths",
                 "std::fs::read"
             ) | (
@@ -256,15 +256,15 @@ impl RawReadAudit {
                 "materialized_directory_complete",
                 "std::fs::read"
             ) | (
-                "crates/lpm-cli/src/install_state.rs",
+                "crates/lpm-cli-install/src/install_state.rs",
                 "invalid_linker_state",
                 "std::fs::read_to_string"
             ) | (
-                "crates/lpm-cli/src/install_state.rs",
+                "crates/lpm-cli-install/src/install_state.rs",
                 "invalid_integrity_state",
                 "std::fs::read_to_string"
             ) | (
-                "crates/lpm-cli/src/install_state.rs",
+                "crates/lpm-cli-install/src/install_state.rs",
                 "check_install_state_with_linker_integrity_and_dependency_engine",
                 "std::fs::read_to_string"
             ) | (

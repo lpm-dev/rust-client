@@ -1,0 +1,800 @@
+use super::diff_util::{
+    MapDiff, btree_from_hash_map, compare_nested_string_maps, compare_option, compare_string_maps,
+    nested_btree_from_hash_map,
+};
+use super::*;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FrozenLockfileMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl FrozenLockfileMode {
+    /// Whether the install of the project whose lockfile is `lockfile_path`
+    /// runs frozen. In CI, `Auto` freezes a workspace project whenever the
+    /// workspace had a lockfile when the command decided it, as a recursive
+    /// install does, so a member missing from `lpm.lock` is refused rather
+    /// than written in.
+    pub(super) fn is_active(self, lockfile_path: &Path) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => {
+                install_running_in_ci()
+                    && workspace_lockfile::active_workspace_freezes_auto()
+                        .unwrap_or_else(|| workspace_lockfile::exists(lockfile_path))
+            }
+        }
+    }
+}
+
+/// The oldest lockfile a frozen install replays. Version 14 only adds verified
+/// `libc` on Linux native rows, which the install recovers in memory for a
+/// version-13 lockfile without writing it.
+pub(super) const MIN_FROZEN_LOCKFILE_VERSION: u32 =
+    lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+
+pub fn install_running_in_ci() -> bool {
+    crate::install_state::ci_env_is_truthy()
+}
+
+pub(super) fn validate_project_layout(project_dir: &Path) -> Result<(), LpmError> {
+    lpm_linker::validate_project_node_modules(project_dir)
+}
+
+pub(super) struct LockfileValidationInput<'a> {
+    pub(super) project_dir: &'a Path,
+    pub(super) lockfile_path: &'a Path,
+    pub(super) package: &'a lpm_workspace::PackageJson,
+    pub(super) workspace_root_package: Option<&'a lpm_workspace::PackageJson>,
+    pub(super) lpm_overrides: &'a HashMap<String, String>,
+    pub(super) overrides: &'a HashMap<String, String>,
+    pub(super) resolutions: &'a HashMap<String, String>,
+    pub(super) pnpm_overrides: &'a HashMap<String, String>,
+    pub(super) catalogs: &'a HashMap<String, HashMap<String, String>>,
+    pub(super) package_extensions_fingerprint: Option<&'a str>,
+    pub(super) resolution_mode: Option<&'a str>,
+    pub(super) auto_install_peers: bool,
+    pub(super) frozen_lockfile_active: bool,
+    pub(super) force: bool,
+}
+
+pub(super) struct LockfileValidationState {
+    pub(super) current_patches: HashMap<String, PatchedDependencyEntry>,
+    pub(super) allow_unused_patches: bool,
+    pub(super) current_patch_fingerprint: String,
+    pub(super) current_lockfile_patches: lpm_lockfile::LockfilePatches,
+    pub(super) current_importer_snapshot: lpm_lockfile::ImporterSnapshot,
+    pub(super) prior_verified_provenance:
+        std::collections::BTreeMap<String, lpm_lockfile::LockedProvenance>,
+    pub(super) workspace_root_provider_state_changed: bool,
+    pub(super) importer_snapshot_changed: bool,
+    /// Whether `lpm.lock` was resolved with the current overrides; `None`
+    /// when the lockfile holds no authoritative importer record.
+    pub(super) overrides_match_lockfile: Option<bool>,
+}
+
+pub(super) fn peer_rules_fingerprint(pkg: &lpm_workspace::PackageJson) -> Option<String> {
+    let rules = pkg.lpm.as_ref().map(|lpm| &lpm.peer_dependency_rules)?;
+    if rules == &lpm_workspace::PeerDependencyRules::default() {
+        return None;
+    }
+    Some(peer_rules_fingerprint_for_rules(rules))
+}
+
+fn peer_rules_fingerprint_for_rules(rules: &lpm_workspace::PeerDependencyRules) -> String {
+    #[derive(serde::Serialize)]
+    struct CanonicalPeerDependencyRules<'a> {
+        ignore_missing: Vec<&'a str>,
+        allowed_versions: BTreeMap<&'a str, &'a str>,
+        allow_any: Vec<&'a str>,
+    }
+
+    let mut ignore_missing = rules
+        .ignore_missing
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    ignore_missing.sort_unstable();
+    ignore_missing.dedup();
+    let allowed_versions = rules
+        .allowed_versions
+        .iter()
+        .map(|(selector, range)| (selector.as_str(), range.as_str()))
+        .collect();
+    let mut allow_any = rules
+        .allow_any
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    allow_any.sort_unstable();
+    allow_any.dedup();
+    let bytes = serde_json::to_vec(&CanonicalPeerDependencyRules {
+        ignore_missing,
+        allowed_versions,
+        allow_any,
+    })
+    .expect("canonical peer dependency rules must serialize");
+    use sha2::{Digest, Sha256};
+    format!("sha256-{}", hex::encode(Sha256::digest(bytes)))
+}
+
+pub(super) fn resolve_allow_unused_patches(
+    package: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+) -> bool {
+    if let Some(allow) = package.lpm.as_ref().and_then(|l| l.allow_unused_patches) {
+        return allow;
+    }
+    workspace_root
+        .and_then(|root| root.lpm.as_ref())
+        .and_then(|l| l.allow_unused_patches)
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn importer_snapshot_for_current_manifest(
+    pkg: &lpm_workspace::PackageJson,
+    lpm_overrides: &HashMap<String, String>,
+    overrides: &HashMap<String, String>,
+    resolutions: &HashMap<String, String>,
+    pnpm_overrides: &HashMap<String, String>,
+    catalogs: &HashMap<String, HashMap<String, String>>,
+    patches_fingerprint: Option<&str>,
+    allow_unused_patches: bool,
+    package_extensions_fingerprint: Option<&str>,
+    resolution_mode: Option<&str>,
+    auto_install_peers: bool,
+) -> lpm_lockfile::ImporterSnapshot {
+    lpm_lockfile::ImporterSnapshot {
+        dependencies: btree_from_hash_map(&pkg.dependencies),
+        dev_dependencies: btree_from_hash_map(&pkg.dev_dependencies),
+        optional_dependencies: btree_from_hash_map(&pkg.optional_dependencies),
+        peer_dependencies: btree_from_hash_map(&pkg.peer_dependencies),
+        lpm_overrides: btree_from_hash_map(lpm_overrides),
+        overrides: btree_from_hash_map(overrides),
+        resolutions: btree_from_hash_map(resolutions),
+        pnpm_overrides: btree_from_hash_map(pnpm_overrides),
+        catalogs: nested_btree_from_hash_map(catalogs),
+        patches_fingerprint: patches_fingerprint.map(str::to_string),
+        allow_unused_patches: (allow_unused_patches && patches_fingerprint.is_some())
+            .then_some(true),
+        peer_dependency_rules_fingerprint: peer_rules_fingerprint(pkg),
+        package_extensions_fingerprint: package_extensions_fingerprint.map(str::to_string),
+        resolution_mode: resolution_mode.map(str::to_string),
+        auto_install_peers: Some(auto_install_peers),
+        workspace_root_peer_providers_fingerprint: None,
+        ..lpm_lockfile::ImporterSnapshot::default()
+    }
+}
+
+/// What the project's root importer is now, for checking its lockfile: the
+/// patches the manifest declares, the patch records they make, and the
+/// importer snapshot of the manifest as it stands.
+struct CurrentImporterState {
+    patches: HashMap<String, PatchedDependencyEntry>,
+    allow_unused_patches: bool,
+    patch_fingerprint: String,
+    lockfile_patches: lpm_lockfile::LockfilePatches,
+    importer_snapshot: lpm_lockfile::ImporterSnapshot,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn current_importer_state(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+    lpm_overrides: &HashMap<String, String>,
+    overrides: &HashMap<String, String>,
+    resolutions: &HashMap<String, String>,
+    pnpm_overrides: &HashMap<String, String>,
+    catalogs: &HashMap<String, HashMap<String, String>>,
+    package_extensions_fingerprint: Option<&str>,
+    resolution_mode: Option<&str>,
+    auto_install_peers: bool,
+) -> Result<CurrentImporterState, LpmError> {
+    let patches: HashMap<String, PatchedDependencyEntry> = package
+        .lpm
+        .as_ref()
+        .map(|l| l.patched_dependencies.clone())
+        .unwrap_or_default();
+    let allow_unused_patches = resolve_allow_unused_patches(package, workspace_root);
+    let patch_fingerprint = patch_state::compute_fingerprint(&patches);
+    let importer_patch_fingerprint = (!patches.is_empty()).then_some(patch_fingerprint.as_str());
+    let lockfile_patches = patch_state::lockfile_patches_from_manifest(project_dir, &patches)?;
+    let importer_snapshot = importer_snapshot_for_current_manifest(
+        package,
+        lpm_overrides,
+        overrides,
+        resolutions,
+        pnpm_overrides,
+        catalogs,
+        importer_patch_fingerprint,
+        allow_unused_patches,
+        package_extensions_fingerprint,
+        resolution_mode,
+        auto_install_peers,
+    );
+    Ok(CurrentImporterState {
+        patches,
+        allow_unused_patches,
+        patch_fingerprint,
+        lockfile_patches,
+        importer_snapshot,
+    })
+}
+
+impl CurrentImporterState {
+    /// Records the workspace root's peer providers as `lockfile` locks them,
+    /// which the snapshot compares only once a lockfile is read.
+    fn with_locked_root_providers(
+        mut self,
+        project_dir: &Path,
+        lockfile: Option<&lpm_lockfile::Lockfile>,
+    ) -> Self {
+        let locked_root_providers = lockfile
+            .and_then(|lockfile| lockfile.importers.get("."))
+            .and_then(|importer| {
+                importer
+                    .workspace_root_peer_providers_fingerprint
+                    .as_deref()
+            });
+        self.importer_snapshot
+            .workspace_root_peer_providers_fingerprint =
+            crate::workspace_discovery_cache::root_provider_fingerprint_for_locked_member(
+                project_dir,
+                locked_root_providers,
+            )
+            .map(|fingerprint| fingerprint.to_string());
+        self
+    }
+}
+
+/// Whether a frozen install would accept `lockfile` for the project as it
+/// stands: the checks a frozen install makes before it resolves, for an
+/// up-to-date answer that would otherwise skip them. `workspace` is the
+/// workspace the project belongs to, whose root overrides and catalogs it
+/// inherits.
+pub(super) fn frozen_install_accepts_lockfile(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    package: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
+    lockfile: &lpm_lockfile::Lockfile,
+    auto_install_peers: bool,
+    resolution_mode: lpm_resolver::ResolutionMode,
+) -> Result<(), LpmError> {
+    frozen_install_accepts_lockfile_and_force(
+        project_dir,
+        lockfile_path,
+        package,
+        workspace,
+        lockfile,
+        auto_install_peers,
+        resolution_mode,
+        false,
+    )
+}
+
+/// [`frozen_install_accepts_lockfile`] for an install given `force`, which
+/// it refuses where the install does: after the patch records, before the
+/// importer snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn frozen_install_accepts_lockfile_and_force(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    package: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
+    lockfile: &lpm_lockfile::Lockfile,
+    auto_install_peers: bool,
+    resolution_mode: lpm_resolver::ResolutionMode,
+    force: bool,
+) -> Result<(), LpmError> {
+    let mut catalog_resolutions = Vec::new();
+    let overrides = prepare_override_resolution_state(OverrideResolutionInput {
+        package,
+        workspace_root: workspace.map(|workspace| &workspace.root_package),
+        workspace,
+        catalog_resolutions: &mut catalog_resolutions,
+    })?;
+    let current = current_importer_state(
+        project_dir,
+        package,
+        workspace.map(|workspace| &workspace.root_package),
+        &overrides.lpm_overrides,
+        overrides.overrides.as_ref(),
+        overrides.resolutions.as_ref(),
+        overrides.pnpm_overrides.as_ref(),
+        overrides.override_catalogs,
+        overrides.package_extensions.fingerprint(),
+        crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
+        auto_install_peers,
+    )?
+    .with_locked_root_providers(project_dir, Some(lockfile));
+    validate_lockfile_patch_records(lockfile_path, lockfile, &current.lockfile_patches)?;
+    if force {
+        return Err(frozen_force_refusal());
+    }
+    validate_frozen_importer_snapshot(lockfile_path, lockfile, &current.importer_snapshot)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_frozen_importer_manifest_preflight(
+    importer: &str,
+    package: &lpm_workspace::PackageJson,
+    workspace_root: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
+    locked: &lpm_lockfile::ImporterSnapshot,
+    global_auto_install_peers: Option<bool>,
+    resolution_mode: lpm_resolver::ResolutionMode,
+) -> Result<(), LpmError> {
+    let mut catalog_resolutions = Vec::new();
+    let overrides = prepare_override_resolution_state(OverrideResolutionInput {
+        package,
+        workspace_root: Some(workspace_root),
+        workspace,
+        catalog_resolutions: &mut catalog_resolutions,
+    })?;
+    let patches: HashMap<String, PatchedDependencyEntry> = package
+        .lpm
+        .as_ref()
+        .map(|l| l.patched_dependencies.clone())
+        .unwrap_or_default();
+    let patch_fingerprint = patch_state::compute_fingerprint(&patches);
+    let importer_patch_fingerprint = (!patches.is_empty()).then_some(patch_fingerprint.as_str());
+    let auto_install_peers = package
+        .lpm
+        .as_ref()
+        .and_then(|lpm| lpm.auto_install_peers)
+        .or(global_auto_install_peers)
+        .unwrap_or(true);
+    let allow_unused_patches = resolve_allow_unused_patches(package, Some(workspace_root));
+    let mut current = importer_snapshot_for_current_manifest(
+        package,
+        &overrides.lpm_overrides,
+        overrides.overrides.as_ref(),
+        overrides.resolutions.as_ref(),
+        overrides.pnpm_overrides.as_ref(),
+        overrides.override_catalogs,
+        importer_patch_fingerprint,
+        allow_unused_patches,
+        overrides.package_extensions.fingerprint(),
+        crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
+        auto_install_peers,
+    );
+    // Root-provider fingerprint is resolved per member from the projected lockfile later.
+    current.workspace_root_peer_providers_fingerprint =
+        locked.workspace_root_peer_providers_fingerprint.clone();
+    if let Some(diff) = first_importer_snapshot_diff(&current, locked) {
+        return Err(LpmError::Lockfile(format!(
+            "Frozen lockfile mismatch\n  importer    {importer}\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile",
+            diff.kind, diff.name, diff.manifest, diff.lockfile,
+        )));
+    }
+    Ok(())
+}
+
+/// The error of a frozen install given `--force`.
+pub(super) fn frozen_force_refusal() -> LpmError {
+    LpmError::Lockfile(
+        "Frozen lockfile mismatch\n  flag        --force\n  hint        frozen installs cannot force fresh resolution; pass --no-frozen-lockfile for a mutable install"
+            .into(),
+    )
+}
+
+/// The error of a frozen install whose `lpm.lock` at `lockfile_path` is
+/// missing or can't be read.
+pub(super) fn unreadable_frozen_lockfile(
+    lockfile_path: &Path,
+    error: &lpm_lockfile::LockfileError,
+) -> LpmError {
+    LpmError::Lockfile(format!(
+        "Frozen lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
+        lockfile_path.display(),
+        error,
+    ))
+}
+
+pub(super) fn validate_install_lockfile_state(
+    input: LockfileValidationInput<'_>,
+) -> Result<LockfileValidationState, LpmError> {
+    let current = current_importer_state(
+        input.project_dir,
+        input.package,
+        input.workspace_root_package,
+        input.lpm_overrides,
+        input.overrides,
+        input.resolutions,
+        input.pnpm_overrides,
+        input.catalogs,
+        input.package_extensions_fingerprint,
+        input.resolution_mode,
+        input.auto_install_peers,
+    )?;
+    let lockfile_for_validation = if workspace_lockfile::exists(input.lockfile_path)
+        || input.frozen_lockfile_active
+    {
+        match workspace_lockfile::read_metadata_shared(input.lockfile_path) {
+            Ok(lockfile) => Some(lockfile),
+            Err(e) if input.frozen_lockfile_active => {
+                return Err(unreadable_frozen_lockfile(input.lockfile_path, &e));
+            }
+            Err(e) if !current.lockfile_patches.is_empty() => {
+                return Err(LpmError::Lockfile(format!(
+                    "Patch lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` after restoring a readable lpm.lock",
+                    input.lockfile_path.display(),
+                    e,
+                )));
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let CurrentImporterState {
+        patches: current_patches,
+        allow_unused_patches,
+        patch_fingerprint: current_patch_fingerprint,
+        lockfile_patches: mut current_lockfile_patches,
+        importer_snapshot: current_importer_snapshot,
+    } = current.with_locked_root_providers(input.project_dir, lockfile_for_validation.as_deref());
+    if let Some(lockfile) = lockfile_for_validation.as_ref() {
+        validate_lockfile_patch_records(input.lockfile_path, lockfile, &current_lockfile_patches)?;
+        for (selector, record) in &mut current_lockfile_patches {
+            if record.original_integrity.is_none()
+                && let Some(locked) = lockfile.patches.get(selector)
+            {
+                record.applied = locked.applied.clone();
+            }
+        }
+    }
+    if input.frozen_lockfile_active {
+        if input.force {
+            return Err(frozen_force_refusal());
+        }
+        let lockfile = lockfile_for_validation
+            .as_ref()
+            .expect("frozen lockfile validation loaded lockfile or returned");
+        validate_frozen_importer_snapshot(
+            input.lockfile_path,
+            lockfile,
+            &current_importer_snapshot,
+        )?;
+    }
+
+    let workspace_root_provider_state_changed = current_importer_snapshot
+        .workspace_root_peer_providers_fingerprint
+        .as_deref()
+        .is_some_and(|current| {
+            lockfile_for_validation
+                .as_ref()
+                .and_then(|lockfile| lockfile.importers.get("."))
+                .and_then(|importer| {
+                    importer
+                        .workspace_root_peer_providers_fingerprint
+                        .as_deref()
+                })
+                != Some(current)
+        });
+    let locked_importer = lockfile_for_validation
+        .as_ref()
+        .and_then(|lockfile| lockfile.importers.get("."));
+    let importer_snapshot_changed = locked_importer != Some(&current_importer_snapshot);
+    let overrides_match_lockfile = locked_importer
+        .filter(|locked| importer_snapshot_is_authoritative(locked))
+        .map(|locked| importer_overrides_match(locked, &current_importer_snapshot));
+    let prior_verified_provenance = lockfile_for_validation
+        .map(|lockfile| lockfile.provenance.clone())
+        .unwrap_or_default();
+
+    Ok(LockfileValidationState {
+        current_patches,
+        allow_unused_patches,
+        current_patch_fingerprint,
+        current_lockfile_patches,
+        current_importer_snapshot,
+        prior_verified_provenance,
+        workspace_root_provider_state_changed,
+        importer_snapshot_changed,
+        overrides_match_lockfile,
+    })
+}
+
+fn importer_overrides_match(
+    locked: &lpm_lockfile::ImporterSnapshot,
+    current: &lpm_lockfile::ImporterSnapshot,
+) -> bool {
+    locked.lpm_overrides == current.lpm_overrides
+        && locked.overrides == current.overrides
+        && locked.resolutions == current.resolutions
+        && locked.pnpm_overrides == current.pnpm_overrides
+}
+
+fn validate_frozen_importer_snapshot(
+    lockfile_path: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    current: &lpm_lockfile::ImporterSnapshot,
+) -> Result<(), LpmError> {
+    if lockfile.metadata.lockfile_version < MIN_FROZEN_LOCKFILE_VERSION {
+        return Err(LpmError::Lockfile(format!(
+            "Frozen lockfile mismatch\n  lockfile    {}\n  found       v{}\n  required    v{}\n  reason      lockfile has no exact package-instance graph\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
+            lockfile_path.display(),
+            lockfile.metadata.lockfile_version,
+            MIN_FROZEN_LOCKFILE_VERSION,
+        )));
+    }
+    let Some(locked) = lockfile.importers.get(".") else {
+        if legacy_empty_lockfile_matches_importer(lockfile, current) {
+            return Ok(());
+        }
+        return Err(LpmError::Lockfile(format!(
+            "Frozen lockfile mismatch\n  lockfile    {}\n  importer    .\n  hint        run `lpm install` locally and commit lpm.lock",
+            lockfile_path.display()
+        )));
+    };
+
+    if let Some(diff) = first_importer_snapshot_diff(current, locked) {
+        return Err(LpmError::Lockfile(format!(
+            "Frozen lockfile mismatch\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile",
+            diff.kind, diff.name, diff.manifest, diff.lockfile,
+        )));
+    }
+
+    Ok(())
+}
+
+fn legacy_empty_lockfile_matches_importer(
+    lockfile: &lpm_lockfile::Lockfile,
+    current: &lpm_lockfile::ImporterSnapshot,
+) -> bool {
+    let empty_importer = lpm_lockfile::ImporterSnapshot {
+        auto_install_peers: current.auto_install_peers,
+        ..Default::default()
+    };
+    current == &empty_importer
+        && lockfile.importers.is_empty()
+        && lockfile.patches.is_empty()
+        && lockfile.catalogs.is_empty()
+        && lockfile.provenance.is_empty()
+        && lockfile.packages.is_empty()
+        && lockfile.root_aliases.is_empty()
+        && lockfile.ambient_peer_installs.is_empty()
+        && !lockfile.metadata.auto_isolated_peer_conflicts
+}
+
+fn validate_lockfile_patch_records(
+    lockfile_path: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    current: &lpm_lockfile::LockfilePatches,
+) -> Result<(), LpmError> {
+    let Some(diff) = first_lockfile_patch_diff(current, &lockfile.patches) else {
+        return Ok(());
+    };
+    Err(LpmError::Lockfile(format!(
+        "Patch lockfile mismatch\n  patch       {}\n  field       {}\n  current     {}\n  lockfile    {}\n  file        {}\n  hint        restore the patch file recorded in lpm.lock, or re-run `lpm patch` and `lpm patch-commit`",
+        diff.selector,
+        diff.field,
+        diff.current,
+        diff.lockfile,
+        lockfile_path.display(),
+    )))
+}
+
+struct LockfilePatchDiff {
+    selector: String,
+    field: &'static str,
+    current: String,
+    lockfile: String,
+}
+
+fn first_lockfile_patch_diff(
+    current: &lpm_lockfile::LockfilePatches,
+    locked: &lpm_lockfile::LockfilePatches,
+) -> Option<LockfilePatchDiff> {
+    if current.len() == locked.len()
+        && current
+            .iter()
+            .zip(locked.iter())
+            .all(|((ck, cv), (lk, lv))| {
+                ck == lk
+                    && cv.path == lv.path
+                    && cv.sha256 == lv.sha256
+                    && cv.original_integrity == lv.original_integrity
+            })
+    {
+        return None;
+    }
+    let selectors: BTreeSet<&String> = current.keys().chain(locked.keys()).collect();
+    for selector in selectors {
+        match (current.get(selector), locked.get(selector)) {
+            (Some(current), Some(locked)) => {
+                if current.path != locked.path {
+                    return Some(LockfilePatchDiff {
+                        selector: selector.clone(),
+                        field: "path",
+                        current: current.path.clone(),
+                        lockfile: locked.path.clone(),
+                    });
+                }
+                if current.sha256 != locked.sha256 {
+                    return Some(LockfilePatchDiff {
+                        selector: selector.clone(),
+                        field: "sha256",
+                        current: current.sha256.clone(),
+                        lockfile: locked.sha256.clone(),
+                    });
+                }
+                if current.original_integrity != locked.original_integrity {
+                    return Some(LockfilePatchDiff {
+                        selector: selector.clone(),
+                        field: "original-integrity",
+                        current: current
+                            .original_integrity
+                            .clone()
+                            .unwrap_or_else(|| "<absent>".to_string()),
+                        lockfile: locked
+                            .original_integrity
+                            .clone()
+                            .unwrap_or_else(|| "<absent>".to_string()),
+                    });
+                }
+            }
+            (Some(current), None) => {
+                return Some(LockfilePatchDiff {
+                    selector: selector.clone(),
+                    field: "record",
+                    current: format!(
+                        "{} {} {}",
+                        current.path,
+                        current.sha256,
+                        current.original_integrity.as_deref().unwrap_or("<range>")
+                    ),
+                    lockfile: "<absent>".to_string(),
+                });
+            }
+            (None, Some(locked)) => {
+                return Some(LockfilePatchDiff {
+                    selector: selector.clone(),
+                    field: "record",
+                    current: "<absent>".to_string(),
+                    lockfile: format!(
+                        "{} {} {}",
+                        locked.path,
+                        locked.sha256,
+                        locked.original_integrity.as_deref().unwrap_or("<range>")
+                    ),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+    None
+}
+
+fn first_importer_snapshot_diff(
+    current: &lpm_lockfile::ImporterSnapshot,
+    locked: &lpm_lockfile::ImporterSnapshot,
+) -> Option<MapDiff> {
+    compare_string_maps("dependency", &current.dependencies, &locked.dependencies)
+        .or_else(|| {
+            compare_string_maps(
+                "dev dependency",
+                &current.dev_dependencies,
+                &locked.dev_dependencies,
+            )
+        })
+        .or_else(|| {
+            compare_string_maps(
+                "optional dependency",
+                &current.optional_dependencies,
+                &locked.optional_dependencies,
+            )
+        })
+        .or_else(|| {
+            compare_string_maps(
+                "peer dependency",
+                &current.peer_dependencies,
+                &locked.peer_dependencies,
+            )
+        })
+        .or_else(|| {
+            compare_string_maps(
+                "lpm override",
+                &current.lpm_overrides,
+                &locked.lpm_overrides,
+            )
+        })
+        .or_else(|| compare_string_maps("override", &current.overrides, &locked.overrides))
+        .or_else(|| compare_string_maps("resolution", &current.resolutions, &locked.resolutions))
+        .or_else(|| {
+            compare_string_maps(
+                "pnpm override",
+                &current.pnpm_overrides,
+                &locked.pnpm_overrides,
+            )
+        })
+        .or_else(|| compare_nested_string_maps("catalog", &current.catalogs, &locked.catalogs))
+        .or_else(|| {
+            compare_option(
+                "patches",
+                &current.patches_fingerprint,
+                &locked.patches_fingerprint,
+            )
+        })
+        .or_else(|| {
+            let cur = current.allow_unused_patches.unwrap_or(false);
+            let lck = locked.allow_unused_patches.unwrap_or(false);
+            (cur != lck).then(|| MapDiff {
+                kind: "patch policy",
+                name: "allowUnusedPatches".to_string(),
+                manifest: cur.to_string(),
+                lockfile: lck.to_string(),
+            })
+        })
+        .or_else(|| {
+            compare_option(
+                "peer dependency rules",
+                &current.peer_dependency_rules_fingerprint,
+                &locked.peer_dependency_rules_fingerprint,
+            )
+        })
+        .or_else(|| {
+            compare_option(
+                "package extensions",
+                &current.package_extensions_fingerprint,
+                &locked.package_extensions_fingerprint,
+            )
+        })
+        .or_else(|| {
+            compare_option(
+                "resolution mode",
+                &current.resolution_mode,
+                &locked.resolution_mode,
+            )
+        })
+        .or_else(|| {
+            let manifest = current.auto_install_peers.map(|value| value.to_string());
+            let lockfile = locked.auto_install_peers.map(|value| value.to_string());
+            compare_option("auto install peers", &manifest, &lockfile)
+        })
+        .or_else(|| {
+            compare_option(
+                "workspace root peer providers",
+                &current.workspace_root_peer_providers_fingerprint,
+                &locked.workspace_root_peer_providers_fingerprint,
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_rule_fingerprint_is_independent_of_semantically_irrelevant_order() {
+        let first = lpm_workspace::PeerDependencyRules {
+            ignore_missing: vec!["vite".to_string(), "rollup".to_string()],
+            allowed_versions: HashMap::from([
+                ("vitest>vite".to_string(), "^8.0.0".to_string()),
+                ("plugin>rollup".to_string(), "^4.0.0".to_string()),
+            ]),
+            allow_any: vec!["typescript".to_string(), "eslint".to_string()],
+        };
+        let second = lpm_workspace::PeerDependencyRules {
+            ignore_missing: vec!["rollup".to_string(), "vite".to_string()],
+            allowed_versions: HashMap::from([
+                ("plugin>rollup".to_string(), "^4.0.0".to_string()),
+                ("vitest>vite".to_string(), "^8.0.0".to_string()),
+            ]),
+            allow_any: vec!["eslint".to_string(), "typescript".to_string()],
+        };
+
+        assert_eq!(
+            peer_rules_fingerprint_for_rules(&first),
+            peer_rules_fingerprint_for_rules(&second)
+        );
+    }
+}

@@ -593,6 +593,7 @@ fn write_state(project_dir: &Path, blocked: Vec<BlockedPackage>) {
         authentication_tag: None,
         drift_ignore_override: None,
     };
+    lpm_cli_install::enable_test_overrides_for_cli_tests();
     crate::build_state::write_build_state(project_dir, &state).unwrap();
 }
 
@@ -1983,6 +1984,7 @@ async fn e2e_yes_refuses_when_static_tier_is_none() {
 
 #[tokio::test]
 async fn e2e_install_with_no_scriptable_packages_no_state_no_warning() {
+    lpm_cli_install::enable_test_overrides_for_cli_tests();
     // Defensive: a project that installs only packages with no install
     // scripts must not emit any banner.
     let project = tempdir().unwrap();
@@ -2512,6 +2514,7 @@ fn seed_global_manifest_with_blocked(
         authentication_tag: None,
         drift_ignore_override: None,
     };
+    lpm_cli_install::enable_test_overrides_for_cli_tests();
     crate::build_state::write_build_state(&install_root, &state).unwrap();
 
     let mut manifest = GlobalManifest::default();

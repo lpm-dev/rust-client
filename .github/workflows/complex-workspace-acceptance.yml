@@ -6,9 +6,9 @@ on:
     paths:
       - '.github/workflows/complex-workspace-acceptance.yml'
       - 'Cargo.lock'
-      - 'crates/lpm-cli/src/commands/install/**'
-      - 'crates/lpm-cli/src/install_state.rs'
-      - 'crates/lpm-cli/src/workspace*.rs'
+      - 'crates/lpm-cli-install/**'
+      - 'crates/lpm-cli/src/commands/install.rs'
+      - 'crates/lpm-cli/src/commands/install_host.rs'
       - 'crates/lpm-cli-config/src/workspace*.rs'
       - 'crates/lpm-resolver/**'
       - 'crates/lpm-linker/**'

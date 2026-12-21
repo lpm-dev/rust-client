@@ -1,0 +1,3769 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use lpm_common::LpmError;
+use rayon::prelude::*;
+
+struct CachedProjectionContent {
+    revision: u64,
+    content: Option<Arc<String>>,
+}
+
+pub(super) struct WorkspaceLockfileCoordinator {
+    root: PathBuf,
+    existing: Option<lpm_lockfile::ValidatedLockfile>,
+    /// The union as the root lockfile held it, before members' own older
+    /// lockfiles joined `existing` at their versions. A migration projects
+    /// the root's importers from it, so a member's older lockfile that a
+    /// fresh resolution replaces doesn't take their rows down to its schema.
+    union_before_legacy_importers: Option<lpm_lockfile::ValidatedLockfile>,
+    migration_pending: bool,
+    exact_graph_migration_pending: bool,
+    /// Whether the root lockfile is one `lpm migrate` wrote, whose recorded
+    /// integrities every member's install must be checked against before a
+    /// new lockfile replaces it.
+    migrated_lockfile: bool,
+    pub(super) locked_integrities: Option<Arc<super::LockedIntegrities>>,
+    valid_importers: BTreeSet<String>,
+    existing_projection_metadata: Mutex<BTreeMap<String, Arc<lpm_lockfile::Lockfile>>>,
+    projection_content: Mutex<BTreeMap<String, CachedProjectionContent>>,
+    staged: Mutex<BTreeMap<String, Arc<lpm_lockfile::Lockfile>>>,
+    non_persisting_importers: Mutex<BTreeSet<String>>,
+    /// An install in this transaction runs with a frozen lockfile, so a
+    /// commit that stages nothing doesn't rewrite it to drop URLs it no
+    /// longer keeps.
+    frozen: std::sync::atomic::AtomicBool,
+    committed_sync_noop_flags: Mutex<Option<(bool, bool)>>,
+    /// Whether `Auto` freezes installs in this transaction in CI, decided
+    /// on first use (see [`active_workspace_freezes_auto`]).
+    auto_frozen: std::sync::OnceLock<bool>,
+    #[cfg(test)]
+    projection_materializations: AtomicUsize,
+}
+
+impl WorkspaceLockfileCoordinator {
+    pub(super) fn new(
+        root: &Path,
+        legacy_importers: &[(String, PathBuf)],
+    ) -> Result<Self, LpmError> {
+        let path = root.join(lpm_lockfile::LOCKFILE_NAME);
+        let root_lockfile = if path.exists() {
+            let lockfile = lpm_lockfile::ValidatedLockfile::read_fast(&path).map_err(|error| {
+                LpmError::Lockfile(format!(
+                    "failed to read workspace lockfile {}: {error}",
+                    path.display()
+                ))
+            })?;
+            Some(lockfile)
+        } else {
+            None
+        };
+        let migrated_lockfile = root_lockfile.as_ref().is_some_and(|lockfile| {
+            lockfile.as_lockfile().metadata.resolved_with.as_deref()
+                == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
+        });
+        // Keep the original rows before a standalone lockfile is folded into the workspace union.
+        let locked_integrities = root_lockfile
+            .as_ref()
+            .filter(|_| migrated_lockfile)
+            .and_then(|lockfile| super::LockedIntegrities::recorded(lockfile.as_lockfile()));
+        let exact_graph_migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
+            lockfile.as_lockfile().metadata.lockfile_version
+                < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+        });
+        let mut migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
+            let lockfile = lockfile.as_lockfile();
+            lockfile.metadata.lockfile_version
+                < lpm_lockfile::LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
+                || lockfile.metadata.lockfile_version
+                    < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+                || lockfile.metadata.lockfile_version
+                    < lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS
+                    && lockfile
+                        .packages
+                        .iter()
+                        .chain(lockfile.workspace_packages.values())
+                        .any(|package| !package.peers.is_empty())
+        });
+        let resolver_of = |lockfile: &lpm_lockfile::ValidatedLockfile| {
+            lockfile
+                .as_lockfile()
+                .metadata
+                .resolved_with
+                .clone()
+                .unwrap_or_else(|| lpm_lockfile::DEFAULT_RESOLVED_WITH.to_string())
+        };
+        let mut union = match root_lockfile {
+            // A project's own lockfile that a new workspace inherits holds its
+            // rows as a standalone project does; the union takes them in as
+            // the root importer's projection. A lockfile that absorbing leaves
+            // as it is already has the union's layout.
+            Some(lockfile)
+                if lockfile.as_lockfile().metadata.lockfile_version
+                    >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+                    && !lockfile.as_lockfile().has_workspace_projections() =>
+            {
+                let mut layout =
+                    lpm_lockfile::ValidatedLockfile::new_with_resolver(&resolver_of(&lockfile));
+                layout
+                    .absorb_importer(".", lockfile.clone())
+                    .map_err(lockfile_error)?;
+                if layout.as_lockfile() == lockfile.as_lockfile() {
+                    lockfile
+                } else {
+                    migration_pending = true;
+                    let mut standalone = lockfile;
+                    standalone.upgrade_version().map_err(lockfile_error)?;
+                    let mut union = lpm_lockfile::ValidatedLockfile::new_with_resolver(
+                        &resolver_of(&standalone),
+                    );
+                    union
+                        .absorb_importer(".", standalone)
+                        .map_err(lockfile_error)?;
+                    union
+                }
+            }
+            Some(lockfile)
+                if lockfile.as_lockfile().metadata.lockfile_version
+                    >= lpm_lockfile::LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS =>
+            {
+                lockfile
+            }
+            // Older layouts migrate through fresh projections.
+            Some(lockfile) => {
+                let mut union =
+                    lpm_lockfile::ValidatedLockfile::new_with_resolver(&resolver_of(&lockfile));
+                union
+                    .absorb_importer(".", lockfile)
+                    .map_err(lockfile_error)?;
+                union
+            }
+            None => lpm_lockfile::ValidatedLockfile::new(),
+        };
+        let mut union_before_legacy_importers: Option<lpm_lockfile::ValidatedLockfile> = None;
+        for (importer, importer_root) in legacy_importers {
+            if union.as_lockfile().importers.contains_key(importer) {
+                continue;
+            }
+            let importer_path = importer_root.join(lpm_lockfile::LOCKFILE_NAME);
+            if !importer_path.exists() {
+                continue;
+            }
+            let mut lockfile =
+                lpm_lockfile::ValidatedLockfile::read_fast(&importer_path).map_err(|error| {
+                    LpmError::Lockfile(format!(
+                        "failed to read importer lockfile {}: {error}",
+                        importer_path.display()
+                    ))
+                })?;
+            union_before_legacy_importers.get_or_insert_with(|| union.clone());
+            // The union takes the older of the two versions, so a member's
+            // own lockfile moves to the newest its rows allow first.
+            lockfile.upgrade_version().map_err(lockfile_error)?;
+            union
+                .absorb_importer(importer, lockfile)
+                .map_err(lockfile_error)?;
+            migration_pending = true;
+        }
+        let existing = (!union.as_lockfile().importers.is_empty()).then_some(union);
+        let mut valid_importers = BTreeSet::from([".".to_string()]);
+        valid_importers.extend(
+            legacy_importers
+                .iter()
+                .map(|(importer, _)| importer.clone()),
+        );
+        Ok(Self {
+            root: root.to_path_buf(),
+            existing,
+            union_before_legacy_importers,
+            migration_pending,
+            exact_graph_migration_pending,
+            migrated_lockfile,
+            locked_integrities,
+            valid_importers,
+            existing_projection_metadata: Mutex::new(BTreeMap::new()),
+            projection_content: Mutex::new(BTreeMap::new()),
+            staged: Mutex::new(BTreeMap::new()),
+            non_persisting_importers: Mutex::new(BTreeSet::new()),
+            frozen: std::sync::atomic::AtomicBool::new(false),
+            committed_sync_noop_flags: Mutex::new(None),
+            auto_frozen: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            projection_materializations: AtomicUsize::new(0),
+        })
+    }
+
+    pub(super) fn sync_noop_lockfile_flags(&self) -> Option<(bool, bool)> {
+        if let Some(flags) = *self
+            .committed_sync_noop_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return Some(flags);
+        }
+        self.existing
+            .as_ref()
+            .map(|existing| lockfile_sync_noop_flags(existing.as_lockfile()))
+    }
+
+    /// Refuse a partial replacement before any member runs its install scripts.
+    /// Commit checks what was actually staged, even after this check succeeds.
+    pub(super) fn validate_migration_targets<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> Result<(), LpmError> {
+        if !self.migrated_lockfile {
+            return Ok(());
+        }
+        let selected: std::collections::HashSet<_> = targets.collect();
+        self.validate_migration_coverage(|importer| selected.contains(importer))
+    }
+
+    fn validate_migration_coverage(&self, covered: impl Fn(&str) -> bool) -> Result<(), LpmError> {
+        if self.migrated_lockfile
+            && let Some(importer) = self
+                .valid_importers
+                .iter()
+                .find(|importer| !covered(importer))
+        {
+            return Err(LpmError::Lockfile(format!(
+                "{} was written by `lpm migrate`, and this install doesn't cover workspace \
+                 importer {importer:?}, so replacing the lockfile now would drop the integrities \
+                 recorded for it before it's checked. Run `lpm install --recursive` from the \
+                 workspace root. No lockfile changes were committed.",
+                self.root.join(lpm_lockfile::LOCKFILE_NAME).display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_multi_importer(&self) -> bool {
+        self.valid_importers.len() > 1
+            || self
+                .existing
+                .as_ref()
+                .is_some_and(|existing| existing.as_lockfile().importers.len() > 1)
+    }
+
+    pub(super) fn projection_shared(
+        &self,
+        importer: &str,
+    ) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
+        if let Some(lockfile) = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(importer)
+        {
+            return Ok(Arc::clone(lockfile));
+        }
+        let existing = self.existing.as_ref().ok_or_else(|| {
+            lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
+        })?;
+        #[cfg(test)]
+        self.projection_materializations
+            .fetch_add(1, Ordering::Relaxed);
+        existing.project_importer(importer).map(Arc::new)
+    }
+
+    pub(super) fn projection(
+        &self,
+        importer: &str,
+    ) -> Result<lpm_lockfile::Lockfile, lpm_lockfile::LockfileError> {
+        if let Some(lockfile) = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(importer)
+        {
+            return Ok(lockfile.as_ref().clone());
+        }
+        let existing = self.existing.as_ref().ok_or_else(|| {
+            lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
+        })?;
+        #[cfg(test)]
+        self.projection_materializations
+            .fetch_add(1, Ordering::Relaxed);
+        existing.project_importer(importer)
+    }
+
+    fn projection_content(
+        &self,
+        importer: &str,
+    ) -> Result<Arc<String>, lpm_lockfile::LockfileError> {
+        loop {
+            let revision = {
+                let cache = self
+                    .projection_content
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = cache.get(importer) {
+                    if let Some(content) = &entry.content {
+                        return Ok(Arc::clone(content));
+                    }
+                    entry.revision
+                } else {
+                    0
+                }
+            };
+
+            let staged = self
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(importer)
+                .map(Arc::clone);
+            let content = if let Some(lockfile) = staged {
+                let mut toml = lockfile.to_toml()?;
+                if toml.capacity() > toml.len() + (toml.len() / 4).max(4096) {
+                    toml.shrink_to_fit();
+                }
+                Arc::new(toml)
+            } else {
+                let existing = self.existing.as_ref().ok_or_else(|| {
+                    lpm_lockfile::LockfileError::NotFound(
+                        "workspace lockfile does not exist".to_string(),
+                    )
+                })?;
+                #[cfg(test)]
+                self.projection_materializations
+                    .fetch_add(1, Ordering::Relaxed);
+                let mut toml = existing.project_importer_to_toml(importer)?;
+                if toml.capacity() > toml.len() + (toml.len() / 4).max(4096) {
+                    toml.shrink_to_fit();
+                }
+                Arc::new(toml)
+            };
+
+            let mut cache = self
+                .projection_content
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current_revision = cache.get(importer).map_or(0, |entry| entry.revision);
+            if current_revision == revision {
+                cache.insert(
+                    importer.to_string(),
+                    CachedProjectionContent {
+                        revision,
+                        content: Some(Arc::clone(&content)),
+                    },
+                );
+                return Ok(content);
+            }
+        }
+    }
+
+    pub(super) fn importer_package_count(&self, importer: &str) -> Option<usize> {
+        let lockfile = self.existing.as_ref()?.as_lockfile();
+        if let Some(snapshot) = lockfile.importers.get(importer) {
+            return Some(snapshot.locked_packages.len());
+        }
+        (importer == "." && lockfile.workspace_packages.is_empty())
+            .then_some(lockfile.packages.len())
+    }
+
+    pub(super) fn unique_source_integrities(&self) -> Vec<String> {
+        let Some(existing) = self.existing.as_ref() else {
+            return Vec::new();
+        };
+        let lockfile = existing.as_lockfile();
+        let packages_iter = if lockfile.workspace_packages.is_empty() {
+            lockfile.packages.iter().collect::<Vec<_>>()
+        } else {
+            lockfile.workspace_packages.values().collect::<Vec<_>>()
+        };
+        let mut seen = std::collections::HashSet::with_capacity(packages_iter.len());
+        let mut result = Vec::with_capacity(packages_iter.len());
+        for package in packages_iter {
+            if matches!(
+                package.source_kind(),
+                Some(Ok(
+                    lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. }
+                ))
+            ) {
+                continue;
+            }
+            if let Some(integrity) = package.integrity.as_deref()
+                && !integrity.is_empty()
+                && seen.insert(integrity)
+            {
+                result.push(integrity.to_owned());
+            }
+        }
+        result
+    }
+
+    pub(super) fn probe_top_replay_candidates_present_in_store_v2(
+        &self,
+        store_paths: &lpm_store::v2::StoreV2Paths,
+    ) -> bool {
+        let Some(existing) = self.existing.as_ref() else {
+            return true;
+        };
+        let lockfile = existing.as_lockfile();
+        let packages_iter: Box<dyn Iterator<Item = &lpm_lockfile::LockedPackage> + '_> =
+            if lockfile.workspace_packages.is_empty() {
+                Box::new(lockfile.packages.iter())
+            } else {
+                Box::new(lockfile.workspace_packages.values())
+            };
+        const TOP_PROBE_LIMIT: usize = 3;
+        const SPREAD_PROBE_LIMIT: usize = 5;
+        let mut top: [Option<&lpm_lockfile::LockedPackage>; TOP_PROBE_LIMIT] =
+            [None; TOP_PROBE_LIMIT];
+        let mut top_len = 0usize;
+        let mut eligible: Vec<&lpm_lockfile::LockedPackage> = Vec::new();
+        let mut saw_unprobed_registry = false;
+        let candidate_order = |a: &lpm_lockfile::LockedPackage, b: &lpm_lockfile::LockedPackage| {
+            let bucket = |lp: &lpm_lockfile::LockedPackage| {
+                lp.unpacked_size
+                    .map(std::num::NonZeroU64::get)
+                    .filter(|&size| size >= super::resolve::LARGE_FETCH_SCHEDULE_BYTES)
+                    .unwrap_or(0)
+            };
+            bucket(b)
+                .cmp(&bucket(a))
+                .then_with(|| b.dependencies.len().cmp(&a.dependencies.len()))
+                .then_with(|| b.peers.len().cmp(&a.peers.len()))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.source.cmp(&b.source))
+        };
+        for lp in packages_iter {
+            if !matches!(
+                lp.source_kind(),
+                None | Some(Ok(lpm_lockfile::Source::Registry { .. }))
+            ) {
+                continue;
+            }
+            if lp.optional && lp.node_engine.is_some() {
+                continue;
+            }
+            if super::lockfile::platform_meta_from_lockfile(lp)
+                .as_ref()
+                .is_some_and(|platform| !lpm_resolver::is_platform_compatible(platform))
+            {
+                continue;
+            }
+            if !lp
+                .integrity
+                .as_deref()
+                .is_some_and(|sri| sri.starts_with("sha512-"))
+            {
+                saw_unprobed_registry = true;
+                continue;
+            }
+            eligible.push(lp);
+            if top[..top_len].iter().flatten().any(|existing| {
+                existing.name == lp.name
+                    && existing.version == lp.version
+                    && existing.source == lp.source
+                    && existing.integrity == lp.integrity
+            }) {
+                continue;
+            }
+            if top_len < TOP_PROBE_LIMIT {
+                top[top_len] = Some(lp);
+                top_len += 1;
+                top[..top_len].sort_by(|left, right| {
+                    candidate_order(
+                        left.expect("filled top slot"),
+                        right.expect("filled top slot"),
+                    )
+                });
+            } else if let Some(worst) = top[TOP_PROBE_LIMIT - 1]
+                && candidate_order(lp, worst) == std::cmp::Ordering::Less
+            {
+                top[TOP_PROBE_LIMIT - 1] = Some(lp);
+                top.sort_by(|left, right| {
+                    candidate_order(
+                        left.expect("filled top slot"),
+                        right.expect("filled top slot"),
+                    )
+                });
+            }
+        }
+        if top_len == 0 {
+            return !saw_unprobed_registry;
+        }
+        let is_present = |lp: &lpm_lockfile::LockedPackage| {
+            lp.integrity
+                .as_deref()
+                .is_some_and(|sri| store_paths.object_dir(sri).is_ok_and(|dir| dir.exists()))
+        };
+        if !top[..top_len].iter().flatten().all(|lp| is_present(lp)) {
+            return false;
+        }
+        if eligible.len() > TOP_PROBE_LIMIT {
+            let step = (eligible.len() / SPREAD_PROBE_LIMIT).max(1);
+            for lp in eligible.iter().step_by(step).take(SPREAD_PROBE_LIMIT) {
+                if !is_present(lp) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn unique_replay_packages_for_prefetch(
+        &self,
+        client: &lpm_registry::RegistryClient,
+        route_table: &lpm_registry::route::RouteTable,
+        gate_stats: &super::GateStats,
+        dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
+    ) -> Vec<super::InstallPackage> {
+        let Some(existing) = self.existing.as_ref() else {
+            return Vec::new();
+        };
+        let lockfile = existing.as_lockfile();
+        let packages_iter = if lockfile.workspace_packages.is_empty() {
+            lockfile.packages.iter().collect::<Vec<_>>()
+        } else {
+            lockfile.workspace_packages.values().collect::<Vec<_>>()
+        };
+        let empty_root_links = std::collections::HashMap::new();
+        let empty_deps = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::with_capacity(packages_iter.len());
+        let mut result = Vec::with_capacity(packages_iter.len());
+        for lp in packages_iter {
+            if !matches!(
+                lp.source_kind(),
+                None | Some(Ok(lpm_lockfile::Source::Registry { .. }))
+            ) {
+                continue;
+            }
+            // Only prefetch entries already indexed by SHA-512; weaker hashes
+            // must go through the importer's pin-upgrading fetch so they aren't
+            // downloaded twice.
+            if !lp
+                .integrity
+                .as_deref()
+                .is_some_and(|sri| sri.starts_with("sha512-"))
+            {
+                continue;
+            }
+            if lp.optional && dependency_engine_policy.skips_optional_mismatches() {
+                continue;
+            }
+            if !dependency_engine_policy
+                .allows_dependency_materialization_on_runtime(lp.node_engine.as_deref())
+            {
+                continue;
+            }
+            let package = super::lockfile::locked_package_to_install_package(
+                lp,
+                lockfile.metadata.lockfile_version,
+                &empty_root_links,
+                &empty_deps,
+                &[],
+                super::lockfile::RegistrySourceContext::new(route_table, client),
+                gate_stats,
+            );
+            if package.tarball_url.as_deref().is_none_or(str::is_empty)
+                || !super::package_platform_compatible(&package)
+            {
+                continue;
+            }
+            if seen.insert(super::install_pkg_key(&package)) {
+                result.push(package);
+            }
+        }
+        super::resolve::prioritize_fetch_schedule(&mut result);
+        result
+    }
+
+    pub(super) fn projection_metadata_shared(
+        &self,
+        importer: &str,
+    ) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
+        if let Some(lockfile) = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(importer)
+            .map(Arc::clone)
+        {
+            return Ok(lockfile);
+        }
+        let mut existing_projection_metadata = self
+            .existing_projection_metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lockfile) = existing_projection_metadata.get(importer) {
+            return Ok(Arc::clone(lockfile));
+        }
+        let existing = self.existing.as_ref().ok_or_else(|| {
+            lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
+        })?;
+        #[cfg(test)]
+        self.projection_materializations
+            .fetch_add(1, Ordering::Relaxed);
+        let lockfile = Arc::new(existing.project_importer_metadata(importer)?);
+        existing_projection_metadata.insert(importer.to_string(), Arc::clone(&lockfile));
+        Ok(lockfile)
+    }
+
+    pub(super) fn with_projection_packages<R>(
+        &self,
+        importer: &str,
+        inspect: impl FnOnce(Arc<lpm_lockfile::Lockfile>, &[&lpm_lockfile::LockedPackage]) -> R,
+    ) -> Result<R, lpm_lockfile::LockfileError> {
+        if let Some(lockfile) = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(importer)
+            .map(Arc::clone)
+        {
+            let packages = lockfile.packages.iter().collect::<Vec<_>>();
+            return Ok(inspect(Arc::clone(&lockfile), &packages));
+        }
+        let metadata = self.projection_metadata_shared(importer)?;
+        let packages = self
+            .existing
+            .as_ref()
+            .ok_or_else(|| {
+                lpm_lockfile::LockfileError::NotFound(
+                    "workspace lockfile does not exist".to_string(),
+                )
+            })?
+            .importer_packages(importer)?;
+        Ok(inspect(metadata, &packages))
+    }
+
+    pub(super) fn preload_existing_projection_metadata(
+        &self,
+        importers: &[&str],
+    ) -> Result<(), lpm_lockfile::LockfileError> {
+        let existing = self.existing.as_ref().ok_or_else(|| {
+            lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
+        })?;
+        let missing = {
+            let existing_projection_metadata = self
+                .existing_projection_metadata
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            importers
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|importer| !existing_projection_metadata.contains_key(*importer))
+                .collect::<Vec<_>>()
+        };
+        let projections = if missing.len() >= 16 {
+            missing
+                .into_par_iter()
+                .map(|importer| {
+                    #[cfg(test)]
+                    self.projection_materializations
+                        .fetch_add(1, Ordering::Relaxed);
+                    existing
+                        .project_importer_metadata(importer)
+                        .map(|lockfile| (importer.to_string(), Arc::new(lockfile)))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            missing
+                .into_iter()
+                .map(|importer| {
+                    #[cfg(test)]
+                    self.projection_materializations
+                        .fetch_add(1, Ordering::Relaxed);
+                    existing
+                        .project_importer_metadata(importer)
+                        .map(|lockfile| (importer.to_string(), Arc::new(lockfile)))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        self.existing_projection_metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(projections);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn projection_materialization_count(&self) -> usize {
+        self.projection_materializations.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn release_projection_content(&self, importer: &str) {
+        let mut cache = self
+            .projection_content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get_mut(importer) {
+            entry.revision = entry.revision.wrapping_add(1);
+            entry.content = None;
+        }
+    }
+
+    fn stage(&self, importer: &str, lockfile: lpm_lockfile::Lockfile) {
+        self.staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(importer.to_string(), Arc::new(lockfile));
+        let mut cache = self
+            .projection_content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache
+            .entry(importer.to_string())
+            .or_insert(CachedProjectionContent {
+                revision: 0,
+                content: None,
+            });
+        entry.revision = entry.revision.wrapping_add(1);
+        entry.content = None;
+    }
+
+    fn mark_non_persisting(&self, importer: &str) {
+        self.non_persisting_importers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(importer.to_string());
+    }
+
+    pub(super) fn mark_frozen(&self) {
+        self.frozen
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn is_frozen(&self) -> bool {
+        self.frozen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Reject structural workspace lockfile states that can never pass a frozen
+    /// commit (legacy migrations, schema upgrades, or obsolete importers) before
+    /// scheduling member installs or running lifecycle hooks.
+    pub(super) fn validate_frozen_preflight(&self) -> Result<(), LpmError> {
+        self.validate_frozen_preflight_for_importer(None)
+    }
+
+    /// Like [`Self::validate_frozen_preflight`], and when `importer` is given
+    /// also rejects a newly added importer missing from `lpm.lock` (unless
+    /// marked non-persisting) before running member hooks or auto-builds.
+    pub(super) fn validate_frozen_preflight_for_importer(
+        &self,
+        importer: Option<&str>,
+    ) -> Result<(), LpmError> {
+        if self.exact_graph_migration_pending {
+            return Err(LpmError::Lockfile(
+                "workspace lockfile requires an exact-graph upgrade; cannot modify lpm.lock in frozen mode. Run `lpm install` first."
+                    .to_string(),
+            ));
+        }
+        if self.migration_pending {
+            return Err(LpmError::Lockfile(
+                "workspace lockfile requires migration (legacy member lockfiles or older schema version); cannot modify lockfiles in frozen mode. Run `lpm install` first."
+                    .to_string(),
+            ));
+        }
+        if let Some(existing) = &self.existing {
+            if let Some(obsolete) = existing
+                .as_lockfile()
+                .importers
+                .keys()
+                .find(|existing_importer| !self.valid_importers.contains(*existing_importer))
+            {
+                return Err(LpmError::Lockfile(format!(
+                    "workspace lockfile contains removed importer {obsolete:?} and cannot be modified in frozen mode. Run `lpm install` to update lpm.lock."
+                )));
+            }
+            if let Some(importer) = importer
+                && !existing.as_lockfile().importers.contains_key(importer)
+                && !self
+                    .non_persisting_importers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(importer)
+            {
+                return Err(LpmError::Lockfile(format!(
+                    "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
+                )));
+            }
+        } else if let Some(importer) = importer
+            && !self
+                .non_persisting_importers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(importer)
+        {
+            return Err(LpmError::Lockfile(
+                "workspace lockfile is missing and cannot be created in frozen mode. Run `lpm install` first."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run structural frozen-lockfile preflight once and verify that every
+    /// selected workspace target is present in `lpm.lock` with a matching
+    /// manifest importer snapshot before scheduling any member or root hooks.
+    pub(super) fn validate_frozen_preflight_for_targets(
+        &self,
+        workspace: &lpm_workspace::Workspace,
+        targets: &[(&str, &lpm_workspace::PackageJson)],
+        global_auto_install_peers: Option<bool>,
+        resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+        global_config: Option<&lpm_cli_config::GlobalConfig>,
+    ) -> Result<(), LpmError> {
+        let workspace_root_dir = &workspace.root;
+        let workspace_root = &workspace.root_package;
+        self.validate_frozen_preflight()?;
+        let non_persisting = self
+            .non_persisting_importers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(existing) = &self.existing else {
+            if targets
+                .iter()
+                .any(|(importer, _)| !non_persisting.contains(*importer))
+            {
+                return Err(LpmError::Lockfile(
+                    "workspace lockfile is missing and cannot be created in frozen mode. Run `lpm install` first."
+                        .to_string(),
+                ));
+            }
+            return Ok(());
+        };
+        let lockfile = existing.as_lockfile();
+        let resolution_mode_base =
+            crate::resolution_mode_config::WorkspaceResolutionModeBase::load(
+                workspace_root_dir,
+                Some(workspace_root),
+                resolution_mode_override,
+                global_config,
+            )?;
+        for &(importer, package) in targets {
+            if non_persisting.contains(importer) {
+                continue;
+            }
+            let Some(locked) = lockfile.importers.get(importer) else {
+                return Err(LpmError::Lockfile(format!(
+                    "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
+                )));
+            };
+            let target_dir = if importer == "." {
+                workspace_root_dir.to_path_buf()
+            } else {
+                workspace_root_dir.join(importer)
+            };
+            let resolution_mode =
+                resolution_mode_base.resolve_for_member(&target_dir, Some(package))?;
+            super::validation::validate_frozen_importer_manifest_preflight(
+                importer,
+                package,
+                workspace_root,
+                Some(workspace),
+                locked,
+                global_auto_install_peers,
+                resolution_mode,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_frozen_commit_locked(
+        &self,
+        required_importers: &[String],
+        staged: &BTreeMap<String, Arc<lpm_lockfile::Lockfile>>,
+        non_persisting_importers: &BTreeSet<String>,
+    ) -> Result<(), LpmError> {
+        self.validate_frozen_preflight()?;
+        let Some(existing) = &self.existing else {
+            if staged.is_empty()
+                && required_importers
+                    .iter()
+                    .all(|importer| non_persisting_importers.contains(importer))
+            {
+                return Ok(());
+            }
+            return Err(LpmError::Lockfile(
+                "workspace lockfile is missing and cannot be created in frozen mode. Run `lpm install` first."
+                    .to_string(),
+            ));
+        };
+        for importer in required_importers {
+            if !existing.as_lockfile().importers.contains_key(importer)
+                && !non_persisting_importers.contains(importer)
+            {
+                return Err(LpmError::Lockfile(format!(
+                    "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
+                )));
+            }
+        }
+        if !staged.is_empty() {
+            for importer in staged.keys() {
+                if !self.valid_importers.contains(importer) {
+                    return Err(LpmError::Lockfile(format!(
+                        "workspace importer {importer:?} is no longer a member and cannot be modified in frozen mode. Run `lpm install` to update lpm.lock."
+                    )));
+                }
+            }
+            // The preflight above already refused importers that are no longer
+            // members, so every staged projection matching what the lockfile
+            // already projects leaves the union as it is; only otherwise is
+            // the union rebuilt to compare. Building it clones the whole
+            // lockfile.
+            if staged_projections_unchanged(existing, staged) {
+                return Ok(());
+            }
+            let replacements = staged
+                .iter()
+                .map(|(importer, lockfile)| (importer.clone(), lockfile.as_ref().clone()))
+                .collect();
+            // Compare before any mutable cleanup (such as dropping legacy
+            // tarball hints) so an unchanged staged projection keeps an
+            // older lockfile byte-for-byte intact in frozen mode.
+            let union = existing
+                .update_workspace_importers(&self.valid_importers, replacements)
+                .map_err(lockfile_error)?;
+            if existing.as_lockfile() != &union {
+                return Err(LpmError::Lockfile(
+                    "workspace lockfile is out of date and cannot be modified in frozen mode. Run `lpm install` to update lpm.lock."
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit(&self, required_importers: &[String]) -> Result<bool, LpmError> {
+        self.commit_with_capture(required_importers, WorkspaceCommitMode::WriteOnly)
+            .map(|outcome| outcome.committed)
+    }
+
+    pub(super) fn commit_with_capture(
+        &self,
+        required_importers: &[String],
+        mode: WorkspaceCommitMode,
+    ) -> Result<WorkspaceCommitOutcome, LpmError> {
+        let write_to_disk = mode != WorkspaceCommitMode::CaptureOnly;
+        let capture = mode != WorkspaceCommitMode::WriteOnly;
+        let staged = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let non_persisting_importers = self
+            .non_persisting_importers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.frozen.load(std::sync::atomic::Ordering::Relaxed) {
+            self.validate_frozen_commit_locked(
+                required_importers,
+                &staged,
+                &non_persisting_importers,
+            )?;
+            return Ok(WorkspaceCommitOutcome {
+                committed: false,
+                wrote_lockfile: false,
+                captured: None,
+            });
+        }
+        // Read at commit, once this install's libc answers are in.
+        let relabel = self.existing.as_ref().is_some_and(|existing| {
+            let lockfile = existing.as_lockfile();
+            lockfile.upgradable_version() > lockfile.metadata.lockfile_version
+        });
+        if staged.is_empty()
+            && !self.migration_pending
+            && !relabel
+            && let Some(existing) = &self.existing
+            && !holds_unrecordable_tarball_hint(existing.as_lockfile())
+            && existing
+                .as_lockfile()
+                .importers
+                .keys()
+                .all(|importer| self.valid_importers.contains(importer))
+            && required_importers.iter().all(|importer| {
+                existing.as_lockfile().importers.contains_key(importer)
+                    || non_persisting_importers.contains(importer)
+            })
+        {
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: capture.then(|| existing.as_arc()),
+            });
+        }
+        for importer in staged.keys() {
+            if !self.valid_importers.contains(importer) {
+                return Err(LpmError::Workspace(format!(
+                    "workspace importer {importer:?} is no longer a member; no lockfile changes were committed"
+                )));
+            }
+        }
+        for importer in required_importers {
+            let has_projection = staged.contains_key(importer)
+                || self.existing.as_ref().is_some_and(|existing| {
+                    self.valid_importers.contains(importer)
+                        && existing.as_lockfile().importers.contains_key(importer)
+                });
+            if !has_projection && !non_persisting_importers.contains(importer) {
+                return Err(LpmError::Internal(format!(
+                    "workspace importer {importer:?} completed without producing a lockfile projection"
+                )));
+            }
+        }
+        if !staged.is_empty() {
+            self.validate_migration_coverage(|importer| {
+                staged.contains_key(importer) || non_persisting_importers.contains(importer)
+            })?;
+        }
+        if self.exact_graph_migration_pending
+            && let Some(existing) = &self.existing
+            && let Some(importer) = existing
+                .as_lockfile()
+                .importers
+                .keys()
+                .filter(|importer| self.valid_importers.contains(*importer))
+                .find(|importer| {
+                    !staged.contains_key(*importer) && !non_persisting_importers.contains(*importer)
+                })
+        {
+            return Err(LpmError::Lockfile(format!(
+                "workspace lockfile upgrade requires a fresh projection for importer {importer:?}; run `lpm install --recursive` from the workspace root"
+            )));
+        }
+
+        // With nothing to migrate, upgrade, drop or prune, staged projections
+        // that match the lockfile's own would rebuild it unchanged; take the
+        // unchanged outcome directly instead of cloning the union to find out.
+        if !self.migration_pending
+            && !relabel
+            && !self.exact_graph_migration_pending
+            && let Some(existing) = &self.existing
+            && !holds_unrecordable_tarball_hint(existing.as_lockfile())
+            && existing
+                .as_lockfile()
+                .importers
+                .keys()
+                .all(|importer| self.valid_importers.contains(importer))
+            && staged_projections_unchanged(existing, &staged)
+        {
+            if write_to_disk {
+                let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
+                lpm_lockfile::remove_obsolete_binary_lockfile(&path).map_err(lockfile_error)?;
+                *self
+                    .committed_sync_noop_flags
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(lockfile_sync_noop_flags(existing.as_lockfile()));
+            }
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: capture.then(|| existing.as_arc()),
+            });
+        }
+
+        let union = if let Some(existing) = &self.existing
+            && !self.migration_pending
+        {
+            let replacements = staged
+                .iter()
+                .map(|(importer, lockfile)| (importer.clone(), lockfile.as_ref().clone()))
+                .collect();
+            existing
+                .upgrade_workspace_importers(&self.valid_importers, replacements)
+                .map_err(lockfile_error)?
+        } else {
+            let mut projections = BTreeMap::new();
+            if let Some(existing) = &self.existing
+                && !self.exact_graph_migration_pending
+            {
+                for importer in existing
+                    .as_lockfile()
+                    .importers
+                    .keys()
+                    .filter(|importer| self.valid_importers.contains(*importer))
+                {
+                    #[cfg(test)]
+                    self.projection_materializations
+                        .fetch_add(1, Ordering::Relaxed);
+                    let source = self
+                        .union_before_legacy_importers
+                        .as_ref()
+                        .filter(|union| union.as_lockfile().importers.contains_key(importer))
+                        .unwrap_or(existing);
+                    projections.insert(
+                        importer.clone(),
+                        source.project_importer(importer).map_err(lockfile_error)?,
+                    );
+                }
+            }
+            for (importer, lockfile) in staged.iter() {
+                projections.insert(importer.clone(), lockfile.as_ref().clone());
+            }
+            if projections.is_empty() {
+                return Ok(WorkspaceCommitOutcome {
+                    committed: false,
+                    wrote_lockfile: false,
+                    captured: None,
+                });
+            }
+            let resolver = projections
+                .values()
+                .find_map(|lockfile| lockfile.metadata.resolved_with.as_deref())
+                .unwrap_or(lpm_lockfile::DEFAULT_RESOLVED_WITH);
+            let mut union = lpm_lockfile::Lockfile::new_with_resolver(resolver);
+            for (importer, mut projection) in projections {
+                projection.upgrade_version().map_err(lockfile_error)?;
+                union
+                    .absorb_importer(&importer, projection)
+                    .map_err(lockfile_error)?;
+            }
+            union
+        };
+
+        let mut union = union;
+        drop_unrecordable_tarball_hints(&mut union).map_err(lockfile_error)?;
+        let flags = lockfile_sync_noop_flags(&union);
+        let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
+        if !write_to_disk {
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: capture.then(|| Arc::new(union)),
+            });
+        }
+        if !self.migration_pending
+            && self
+                .existing
+                .as_ref()
+                .is_some_and(|existing| existing.as_lockfile() == &union)
+        {
+            lpm_lockfile::remove_obsolete_binary_lockfile(&path).map_err(lockfile_error)?;
+            *self
+                .committed_sync_noop_flags
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: capture.then(|| Arc::new(union)),
+            });
+        }
+        union.write_all(&path).map_err(lockfile_error)?;
+        *self
+            .committed_sync_noop_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
+        Ok(WorkspaceCommitOutcome {
+            committed: true,
+            wrote_lockfile: true,
+            captured: capture.then(|| Arc::new(union)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorkspaceCommitMode {
+    WriteOnly,
+    WriteAndCapture,
+    CaptureOnly,
+}
+
+pub(super) struct WorkspaceCommitOutcome {
+    pub(super) committed: bool,
+    pub(super) wrote_lockfile: bool,
+    pub(super) captured: Option<Arc<lpm_lockfile::Lockfile>>,
+}
+
+/// Whether every staged projection is exactly what `existing` already
+/// projects for its importer, so absorbing them would leave it unchanged.
+fn staged_projections_unchanged(
+    existing: &lpm_lockfile::ValidatedLockfile,
+    staged: &BTreeMap<String, Arc<lpm_lockfile::Lockfile>>,
+) -> bool {
+    staged
+        .iter()
+        .all(|(importer, lockfile)| existing.projects_importer_as(importer, lockfile))
+}
+
+fn lockfile_sync_noop_flags(lockfile: &lpm_lockfile::Lockfile) -> (bool, bool) {
+    let mut mentions_lpm_scope = false;
+    let mut has_node_engines = false;
+    for package in lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+    {
+        if !has_node_engines && package.node_engine.is_some() {
+            has_node_engines = true;
+        }
+        if !mentions_lpm_scope
+            && (package.name.contains("@lpm.dev/")
+                || package
+                    .source
+                    .as_deref()
+                    .is_some_and(|s| s.contains("@lpm.dev/"))
+                || package
+                    .tarball
+                    .as_deref()
+                    .is_some_and(|s| s.contains("@lpm.dev/"))
+                || package
+                    .dependencies
+                    .iter()
+                    .any(|dep| dep.contains("@lpm.dev/"))
+                || package.peers.iter().any(|peer| peer.contains("@lpm.dev/")))
+        {
+            mentions_lpm_scope = true;
+        }
+        if mentions_lpm_scope && has_node_engines {
+            return (true, true);
+        }
+    }
+    if !mentions_lpm_scope {
+        mentions_lpm_scope = lockfile.root_resolutions.iter().any(|(k, v)| {
+            k.contains("@lpm.dev/")
+                || v.package.contains("@lpm.dev/")
+                || v.source.as_deref().is_some_and(|s| s.contains("@lpm.dev/"))
+        }) || lockfile.importers.values().any(|snapshot| {
+            snapshot
+                .dependencies
+                .iter()
+                .chain(snapshot.dev_dependencies.iter())
+                .chain(snapshot.optional_dependencies.iter())
+                .any(|(k, v)| k.contains("@lpm.dev/") || v.contains("@lpm.dev/"))
+                || snapshot.root_resolutions.iter().any(|(k, v)| {
+                    k.contains("@lpm.dev/")
+                        || v.package.contains("@lpm.dev/")
+                        || v.source.as_deref().is_some_and(|s| s.contains("@lpm.dev/"))
+                })
+        });
+    }
+    (mentions_lpm_scope, has_node_engines)
+}
+
+fn is_unrecordable_tarball_hint(row: &lpm_lockfile::LockedPackage) -> bool {
+    row.tarball
+        .as_deref()
+        .is_some_and(|url| !lpm_lockfile::is_recordable_tarball_hint(url))
+}
+
+fn holds_unrecordable_tarball_hint(lockfile: &lpm_lockfile::Lockfile) -> bool {
+    lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .any(is_unrecordable_tarball_hint)
+}
+
+/// Drops, from every importer's rows, the tarball URLs a lockfile no longer
+/// keeps. An install rewrites only the importers it covers; this keeps the
+/// others from carrying such a URL on until they are installed.
+fn drop_unrecordable_tarball_hints(
+    union: &mut lpm_lockfile::Lockfile,
+) -> Result<(), lpm_lockfile::LockfileError> {
+    if !holds_unrecordable_tarball_hint(union) {
+        return Ok(());
+    }
+    let importers: Vec<String> = union.importers.keys().cloned().collect();
+    for importer in importers {
+        let mut projection = union.project_importer(&importer)?;
+        let mut changed = false;
+        for row in projection
+            .packages
+            .iter_mut()
+            .filter(|row| is_unrecordable_tarball_hint(row))
+        {
+            row.tarball = None;
+            changed = true;
+        }
+        if changed {
+            union.replace_importer(&importer, projection)?;
+        }
+    }
+    Ok(())
+}
+
+fn lockfile_error(error: lpm_lockfile::LockfileError) -> LpmError {
+    LpmError::Lockfile(format!("workspace lockfile transaction failed: {error}"))
+}
+
+struct WorkspaceLockfileTarget {
+    coordinator: Arc<WorkspaceLockfileCoordinator>,
+    importer: Arc<str>,
+}
+
+struct WorkspaceLockfileTransaction {
+    root: PathBuf,
+    coordinator: Arc<WorkspaceLockfileCoordinator>,
+    manifest_transactions: Mutex<Vec<crate::manifest_tx::ManifestTransaction>>,
+}
+
+fn legacy_lockfile_paths(legacy_importers: &[(String, PathBuf)]) -> Vec<PathBuf> {
+    legacy_importers
+        .iter()
+        .map(|(_, path)| path.join(lpm_lockfile::LOCKFILE_NAME))
+        .collect()
+}
+
+tokio::task_local! {
+    static ACTIVE_TARGET: WorkspaceLockfileTarget;
+    static ACTIVE_TRANSACTION: WorkspaceLockfileTransaction;
+    static ACTIVE_PROJECT_INSTALL_ROOT: PathBuf;
+    static NEVER_WAIT_FOR_INSTALL_LOCK: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Runs the install `future` so it never waits for another install to
+/// release the project: when one holds it, the install fails at once and
+/// `held` is set.
+pub async fn without_waiting_for_install_lock<F: Future>(
+    held: Arc<std::sync::atomic::AtomicBool>,
+    future: F,
+) -> F::Output {
+    NEVER_WAIT_FOR_INSTALL_LOCK.scope(held, future).await
+}
+
+/// The root of the workspace whose lockfile this install runs under, a
+/// member's or the root's own, as the install discovered it.
+pub fn active_workspace_root() -> Option<PathBuf> {
+    ACTIVE_TARGET
+        .try_with(|target| target.coordinator.root.clone())
+        .ok()
+        .or_else(|| {
+            ACTIVE_TRANSACTION
+                .try_with(|transaction| transaction.root.clone())
+                .ok()
+        })
+}
+
+/// The lockfile coordinator of the workspace mutation this task runs inside,
+/// when that mutation is of the workspace at `root`: a recursive install
+/// nested in it stages its importers there, for the mutation to commit with
+/// its own, rather than committing a lockfile the mutation would replace.
+/// A member install the mutation spawned onto its own task carries only the
+/// target, whose coordinator is the mutation's.
+pub(super) fn active_mutation_coordinator(
+    root: &Path,
+) -> Option<Arc<WorkspaceLockfileCoordinator>> {
+    let same_root = |coordinator: &Arc<WorkspaceLockfileCoordinator>| {
+        lpm_workspace::is_same_directory(&coordinator.root, root).then(|| Arc::clone(coordinator))
+    };
+    ACTIVE_TRANSACTION
+        .try_with(|transaction| same_root(&transaction.coordinator))
+        .ok()
+        .flatten()
+        .or_else(|| {
+            ACTIVE_TARGET
+                .try_with(|target| same_root(&target.coordinator))
+                .ok()
+                .flatten()
+        })
+}
+
+pub fn active_install_root() -> Option<PathBuf> {
+    ACTIVE_TARGET
+        .try_with(|target| target.coordinator.root.clone())
+        .ok()
+        .or_else(|| ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone).ok())
+        .or_else(|| {
+            ACTIVE_TRANSACTION
+                .try_with(|transaction| transaction.root.clone())
+                .ok()
+        })
+}
+
+/// Run a read-only command (such as `lpm dedupe --check` / `--dry-run`) scoped
+/// to `project_root` without creating `.lpm/` or `.install.lock` on disk.
+pub async fn with_read_only_project_scope<F, T>(
+    project_root: &Path,
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    let canonical_root = project_root.canonicalize().map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to resolve project scope root {}: {error}",
+                project_root.display()
+            ),
+        ))
+    })?;
+    ACTIVE_PROJECT_INSTALL_ROOT
+        .scope(canonical_root, future)
+        .await
+}
+
+pub async fn with_project_install_lock<F, T>(project_root: &Path, future: F) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    let canonical_root = project_root.canonicalize().map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to resolve project lock root {}: {error}",
+                project_root.display()
+            ),
+        ))
+    })?;
+    if let Ok(active_root) = ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone) {
+        if active_root != canonical_root {
+            return Err(LpmError::Workspace(format!(
+                "nested install transaction changed project root ({} -> {}); retry the command",
+                active_root.display(),
+                canonical_root.display(),
+            )));
+        }
+        return future.await;
+    }
+
+    let project_directory =
+        cap_std::fs::Dir::open_ambient_dir(&canonical_root, cap_std::ambient_authority()).map_err(
+            |error| {
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to open project lock root {}: {error}",
+                        canonical_root.display()
+                    ),
+                ))
+            },
+        )?;
+    let lock_directory =
+        lpm_common::ProjectLockDirectory::open_or_create(&project_directory, &canonical_root)?;
+    // The trust snapshots an install stages are written only once everything
+    // the locked transaction holds, such as a workspace's lockfile, commits.
+    let transaction = crate::trust_snapshot::scope_install(ACTIVE_PROJECT_INSTALL_ROOT.scope(
+        canonical_root.clone(),
+        async {
+            super::host::install_host().ensure_no_pending_release_transaction(&canonical_root)?;
+            crate::install_recovery::scope(&canonical_root, project_directory, future).await
+        },
+    ));
+    if let Ok(held) = NEVER_WAIT_FOR_INSTALL_LOCK.try_with(Arc::clone) {
+        return lpm_common::try_with_project_exclusive_lock_async(
+            lock_directory,
+            lpm_common::ProjectLockKind::Install,
+            transaction,
+        )
+        .await?
+        .ok_or_else(|| {
+            held.store(true, std::sync::atomic::Ordering::Release);
+            LpmError::Workspace(format!(
+                "another install holds {}",
+                canonical_root.display()
+            ))
+        });
+    }
+    lpm_common::with_project_exclusive_lock_async(
+        lock_directory,
+        lpm_common::ProjectLockKind::Install,
+        transaction,
+    )
+    .await
+}
+
+pub(super) async fn scope<F, T>(
+    coordinator: Arc<WorkspaceLockfileCoordinator>,
+    importer: Arc<str>,
+    future: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let future = Box::pin(future);
+    ACTIVE_TARGET
+        .scope(
+            WorkspaceLockfileTarget {
+                coordinator,
+                importer,
+            },
+            future,
+        )
+        .await
+}
+
+/// Captured workspace-lockfile task-local state so spawned multi-member worker
+/// tasks inherit the active transaction/importer scope without re-acquiring
+/// `.install.lock`.
+pub(super) struct SpawnedMemberScope {
+    target: Option<(Arc<WorkspaceLockfileCoordinator>, Arc<str>)>,
+    project_install_root: Option<PathBuf>,
+}
+
+pub(super) fn capture_spawned_member_scope(
+    project_dir: &Path,
+) -> Result<SpawnedMemberScope, LpmError> {
+    let target = if let Ok((coordinator, importer)) = ACTIVE_TARGET.try_with(|target| {
+        (
+            Arc::clone(&target.coordinator),
+            Arc::clone(&target.importer),
+        )
+    }) {
+        Some((coordinator, importer))
+    } else if let Ok((root, coordinator)) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        (
+            transaction.root.clone(),
+            Arc::clone(&transaction.coordinator),
+        )
+    }) {
+        let importer = importer_key(&root, project_dir)?;
+        Some((coordinator, Arc::<str>::from(importer)))
+    } else {
+        None
+    };
+    let project_install_root = ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone).ok();
+    Ok(SpawnedMemberScope {
+        target,
+        project_install_root,
+    })
+}
+
+pub(super) async fn with_spawned_member_scope<F, T>(scope_ctx: SpawnedMemberScope, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    let inner = async move {
+        match scope_ctx.target {
+            Some((coordinator, importer)) => scope(coordinator, importer, future).await,
+            None => future.await,
+        }
+    };
+    match scope_ctx.project_install_root {
+        Some(root) => ACTIVE_PROJECT_INSTALL_ROOT.scope(root, inner).await,
+        None => inner.await,
+    }
+}
+
+pub async fn scope_member_install<F, T>(project_dir: &Path, future: F) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    scope_member_install_with_projection_requirement(project_dir, future, true).await
+}
+
+pub async fn scope_member_source_delivery<F, T>(
+    project_dir: &Path,
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    scope_member_install_with_projection_requirement(project_dir, future, false).await
+}
+
+async fn scope_member_install_with_projection_requirement<F, T>(
+    project_dir: &Path,
+    future: F,
+    require_projection: bool,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    let future = Box::pin(future);
+    if active() {
+        return future.await;
+    }
+    // The command that opened this transaction verified what it loaded, if it
+    // runs inside `scope_verification`. Verifying now would fill rows the
+    // coordinator already snapshotted unfilled, so the install would build its
+    // tree from those while its write recorded the answers; unverified rows
+    // keep the older lockfile version instead, and the next install repairs.
+    if let Ok((root, coordinator)) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        (
+            transaction.root.clone(),
+            Arc::clone(&transaction.coordinator),
+        )
+    }) {
+        let importer = importer_key(&root, project_dir)?;
+        return scope(coordinator, Arc::<str>::from(importer), future).await;
+    }
+    if let Ok(root) = ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone) {
+        // A caller already holds the project lock, so verify under it before
+        // the install reads the lockfile.
+        super::lockfile_libc::verify_in_transaction(&root, &[]).await;
+        return future.await;
+    }
+    let workspace_root = match find_workspace_root(project_dir)? {
+        Some(root)
+            if lpm_workspace::is_same_directory(&root, project_dir)
+                || lpm_workspace::workspace_declares_member(&root, project_dir)
+                    .map_err(|error| LpmError::Workspace(error.to_string()))? =>
+        {
+            Some(root)
+        }
+        _ => None,
+    };
+    let Some(workspace_root) = workspace_root else {
+        let transaction = async {
+            if let Some(root) = find_workspace_root(project_dir)?
+                && (lpm_workspace::is_same_directory(&root, project_dir)
+                    || lpm_workspace::workspace_declares_member(&root, project_dir)
+                        .map_err(|error| LpmError::Workspace(error.to_string()))?)
+            {
+                return Err(LpmError::Workspace(format!(
+                    "a workspace rooted at {} appeared while waiting for the install transaction; retry the command",
+                    root.display(),
+                )));
+            }
+            super::lockfile_libc::verify_in_transaction(project_dir, &[]).await;
+            future.await
+        };
+        return with_project_install_lock(project_dir, transaction).await;
+    };
+    let transaction = async {
+        let workspace = discover_workspace(project_dir)?
+            .ok_or_else(|| workspace_changed_while_waiting(&workspace_root, None))?;
+        if workspace.root != workspace_root {
+            return Err(workspace_changed_while_waiting(
+                &workspace_root,
+                Some(&workspace.root),
+            ));
+        }
+        let importer = importer_key(&workspace.root, project_dir)?;
+        let legacy_importers = workspace
+            .members
+            .iter()
+            .map(|member| {
+                importer_key(&workspace.root, &member.path).map(|key| (key, member.path.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
+        super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
+        let coordinator = Arc::new(WorkspaceLockfileCoordinator::new(
+            &workspace.root,
+            &legacy_importers,
+        )?);
+        let transaction_root = workspace.root.clone();
+        let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
+            .scope(
+                WorkspaceLockfileTransaction {
+                    root: transaction_root,
+                    coordinator: Arc::clone(&coordinator),
+                    manifest_transactions: Mutex::new(Vec::new()),
+                },
+                async {
+                    let result = scope(
+                        Arc::clone(&coordinator),
+                        Arc::<str>::from(importer.as_str()),
+                        future,
+                    )
+                    .await?;
+                    let has_staged_projection = !coordinator
+                        .staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty();
+                    let remove_legacy_importers = if require_projection || has_staged_projection {
+                        coordinator.commit(std::slice::from_ref(&importer))?
+                    } else {
+                        false
+                    };
+                    commit_pending_manifest_transactions()?;
+                    Ok::<_, LpmError>((result, remove_legacy_importers))
+                },
+            )
+            .await?;
+        if remove_legacy_importers {
+            remove_member_lockfiles(&legacy_importers);
+        }
+        Ok(result)
+    };
+    with_project_install_lock(&workspace_root, transaction).await
+}
+
+pub async fn scope_member_project_mutation<F, T>(
+    project_dir: &Path,
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    let future = Box::pin(future);
+    if ACTIVE_TRANSACTION.try_with(|_| ()).is_ok()
+        || ACTIVE_PROJECT_INSTALL_ROOT.try_with(|_| ()).is_ok()
+    {
+        return future.await;
+    }
+
+    let expected_workspace_root = find_workspace_root(project_dir)?;
+    let lock_root = expected_workspace_root
+        .as_deref()
+        .unwrap_or(project_dir)
+        .to_path_buf();
+    let transaction = async {
+        let current_workspace_root = find_workspace_root(project_dir)?;
+        if current_workspace_root != expected_workspace_root {
+            return Err(workspace_changed_while_waiting(
+                expected_workspace_root.as_deref().unwrap_or(project_dir),
+                current_workspace_root.as_deref(),
+            ));
+        }
+        future.await
+    };
+    with_project_install_lock(&lock_root, transaction).await
+}
+
+pub async fn scope_workspace_mutation<F, T>(
+    cwd: &Path,
+    project_dirs: &[PathBuf],
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    scope_workspace_transaction(cwd, project_dirs, true, future).await
+}
+
+pub async fn scope_workspace_mutation_if_present<F, T>(
+    cwd: &Path,
+    project_dirs: &[PathBuf],
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    scope_workspace_transaction(cwd, project_dirs, false, future).await
+}
+
+async fn scope_workspace_transaction<F, T>(
+    cwd: &Path,
+    project_dirs: &[PathBuf],
+    require_projections: bool,
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    let future = Box::pin(future);
+    if ACTIVE_TRANSACTION.try_with(|_| ()).is_ok()
+        || ACTIVE_PROJECT_INSTALL_ROOT.try_with(|_| ()).is_ok()
+    {
+        return future.await;
+    }
+
+    let Some(workspace_root) = find_workspace_root(cwd)? else {
+        let transaction = async {
+            if let Some(root) = find_workspace_root(cwd)? {
+                return Err(LpmError::Workspace(format!(
+                    "a workspace rooted at {} appeared while waiting for the install transaction; retry the command",
+                    root.display(),
+                )));
+            }
+            super::lockfile_libc::verify_in_transaction(cwd, &[]).await;
+            future.await
+        };
+        return with_project_install_lock(cwd, transaction).await;
+    };
+
+    let transaction = async {
+        let workspace = discover_workspace(cwd)?
+            .ok_or_else(|| workspace_changed_while_waiting(&workspace_root, None))?;
+        if workspace.root != workspace_root {
+            return Err(workspace_changed_while_waiting(
+                &workspace_root,
+                Some(&workspace.root),
+            ));
+        }
+        let required_importers = if require_projections {
+            project_dirs
+                .iter()
+                .map(|project_dir| importer_key(&workspace.root, project_dir))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        let legacy_importers = workspace
+            .members
+            .iter()
+            .map(|member| {
+                importer_key(&workspace.root, &member.path).map(|key| (key, member.path.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
+        super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
+        let coordinator = Arc::new(WorkspaceLockfileCoordinator::new(
+            &workspace.root,
+            &legacy_importers,
+        )?);
+        let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
+            .scope(
+                WorkspaceLockfileTransaction {
+                    root: workspace.root.clone(),
+                    coordinator: Arc::clone(&coordinator),
+                    manifest_transactions: Mutex::new(Vec::new()),
+                },
+                async {
+                    let result = future.await?;
+                    let remove_legacy_importers = coordinator.commit(&required_importers)?;
+                    commit_pending_manifest_transactions()?;
+                    Ok::<(T, bool), LpmError>((result, remove_legacy_importers))
+                },
+            )
+            .await?;
+        if remove_legacy_importers {
+            remove_member_lockfiles(&legacy_importers);
+        }
+        Ok(result)
+    };
+    with_project_install_lock(&workspace_root, transaction).await
+}
+
+fn find_workspace_root(project_dir: &Path) -> Result<Option<PathBuf>, LpmError> {
+    lpm_workspace::find_workspace_root(project_dir)
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))
+}
+
+fn discover_workspace(project_dir: &Path) -> Result<Option<lpm_workspace::Workspace>, LpmError> {
+    lpm_workspace::discover_workspace(project_dir)
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))
+}
+
+fn workspace_changed_while_waiting(expected: &Path, actual: Option<&Path>) -> LpmError {
+    let actual = actual.map_or_else(|| "none".to_string(), |root| root.display().to_string());
+    LpmError::Workspace(format!(
+        "workspace root changed while waiting for the install transaction ({} -> {actual}); retry the command",
+        expected.display(),
+    ))
+}
+
+pub fn commit_manifest_transaction(transaction: crate::manifest_tx::ManifestTransaction) {
+    let mut transaction = Some(transaction);
+    let staged = ACTIVE_TRANSACTION
+        .try_with(|workspace| {
+            if let Some(transaction) = transaction.take() {
+                workspace
+                    .manifest_transactions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(transaction);
+            }
+        })
+        .is_ok();
+    if !staged && let Some(transaction) = transaction {
+        transaction.commit();
+    }
+}
+
+pub fn commit_manifest_transaction_checked(
+    transaction: crate::manifest_tx::ManifestTransaction,
+) -> Result<(), LpmError> {
+    let mut transaction = Some(transaction);
+    let staged = ACTIVE_TRANSACTION
+        .try_with(|workspace| {
+            if let Some(transaction) = transaction.take() {
+                workspace
+                    .manifest_transactions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(transaction);
+            }
+        })
+        .is_ok();
+    if !staged && let Some(transaction) = transaction {
+        transaction.verify_guarded_paths().map_err(|error| {
+            LpmError::ProjectFile(format!(
+                "project files changed during the transaction: {error}"
+            ))
+        })?;
+        transaction.commit();
+    }
+    Ok(())
+}
+
+fn commit_pending_manifest_transactions() -> Result<(), LpmError> {
+    ACTIVE_TRANSACTION.with(|workspace| {
+        let transactions = std::mem::take(
+            &mut *workspace
+                .manifest_transactions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for transaction in &transactions {
+            transaction.verify_guarded_paths().map_err(|error| {
+                LpmError::ProjectFile(format!(
+                    "project files changed during the transaction: {error}"
+                ))
+            })?;
+        }
+        for transaction in transactions {
+            transaction.commit();
+        }
+        Ok(())
+    })
+}
+
+/// The frozen preflight a recursive install runs before any hook, for the
+/// workspace projects `targets` names by directory, as the workspace
+/// discovered it, and manifest: `lpm.lock` needs no migration, holds no
+/// removed importer, and holds each target with a manifest that matches.
+pub(super) fn validate_frozen_preflight_for_projects(
+    workspace: &lpm_workspace::Workspace,
+    targets: &[(&Path, &lpm_workspace::PackageJson)],
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+) -> Result<(), LpmError> {
+    let legacy_importers = workspace
+        .members
+        .iter()
+        .map(|member| {
+            importer_key(&workspace.root, &member.path).map(|key| (key, member.path.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let coordinator = WorkspaceLockfileCoordinator::new(&workspace.root, &legacy_importers)?;
+    let importers = targets
+        .iter()
+        .map(|(dir, package)| importer_key(&workspace.root, dir).map(|key| (key, *package)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let importers: Vec<(&str, &lpm_workspace::PackageJson)> = importers
+        .iter()
+        .map(|(key, package)| (key.as_str(), *package))
+        .collect();
+    let global_config = lpm_cli_config::GlobalConfig::load_checked().ok();
+    let global_auto_install_peers = global_config
+        .as_ref()
+        .and_then(|config| config.get_bool("auto-install-peers"));
+    coordinator.validate_frozen_preflight_for_targets(
+        workspace,
+        &importers,
+        global_auto_install_peers,
+        resolution_mode_override,
+        global_config.as_ref(),
+    )
+}
+
+/// Whether `Auto` freezes this command's installs in each workspace, by
+/// root, as the command decided before any of its installs could write the
+/// workspace's first lockfile.
+static AUTO_FROZEN_DECISIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, bool>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Records, the first time this command asks for the workspace at `root`,
+/// whether `Auto` freezes its installs (`has_lockfile`), and returns the
+/// decision the command keeps: a member install that writes the workspace's
+/// first lockfile doesn't freeze the installs after it.
+pub(super) fn decide_auto_frozen(root: &Path, has_lockfile: bool) -> bool {
+    *AUTO_FROZEN_DECISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(crate::workspace_discovery_cache::canonicalize_or_original(
+            root,
+        ))
+        .or_insert(has_lockfile)
+}
+
+/// The decision [`decide_auto_frozen`] recorded for the workspace at
+/// `root`, if this command made one.
+pub(super) fn recorded_auto_frozen(root: &Path) -> Option<bool> {
+    AUTO_FROZEN_DECISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&crate::workspace_discovery_cache::canonicalize_or_original(
+            root,
+        ))
+        .copied()
+}
+
+/// Whether `Auto` freezes the member install running here in CI: the
+/// command's decision for its workspace, or else whether the workspace had
+/// a lockfile when its transaction began, as a recursive install decides.
+/// `None` outside a member install.
+pub(super) fn active_workspace_freezes_auto() -> Option<bool> {
+    ACTIVE_TARGET
+        .try_with(|target| {
+            let coordinator = &target.coordinator;
+            // Once per transaction, shared by all its targets.
+            *coordinator.auto_frozen.get_or_init(|| {
+                let root =
+                    crate::workspace_discovery_cache::canonicalize_or_original(&coordinator.root);
+                AUTO_FROZEN_DECISIONS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&root)
+                    .copied()
+                    .unwrap_or_else(|| coordinator.existing.is_some())
+            })
+        })
+        .ok()
+}
+
+pub(super) fn importer_key(root: &Path, target: &Path) -> Result<String, LpmError> {
+    let relative = target.strip_prefix(root).map_err(|_| {
+        LpmError::Internal(format!(
+            "workspace target {} is outside root {}",
+            target.display(),
+            root.display()
+        ))
+    })?;
+    let mut importer = String::new();
+    for component in relative.components() {
+        let value = component.as_os_str().to_str().ok_or_else(|| {
+            LpmError::Workspace(format!(
+                "workspace target {} is not valid UTF-8",
+                target.display()
+            ))
+        })?;
+        if !importer.is_empty() {
+            importer.push('/');
+        }
+        importer.push_str(value);
+    }
+    if importer.is_empty() {
+        importer.push('.');
+    }
+    Ok(importer)
+}
+
+pub(super) fn remove_member_lockfiles(importers: &[(String, PathBuf)]) {
+    for (_, member_path) in importers {
+        for name in [
+            lpm_lockfile::LOCKFILE_NAME,
+            lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME,
+        ] {
+            let path = member_path.join(name);
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %path.display(), %error, "failed to remove obsolete member lockfile");
+            }
+        }
+    }
+}
+
+pub(super) fn active() -> bool {
+    ACTIVE_TARGET.try_with(|_| ()).is_ok()
+}
+
+pub fn read_metadata_shared(
+    fallback_path: &Path,
+) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
+    ACTIVE_TARGET
+        .try_with(|target| {
+            target
+                .coordinator
+                .projection_metadata_shared(&target.importer)
+        })
+        .unwrap_or_else(|_| lpm_lockfile::Lockfile::read_shared(fallback_path))
+}
+
+pub fn read_full_shared(
+    fallback_path: &Path,
+) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
+    ACTIVE_TARGET
+        .try_with(|target| target.coordinator.projection_shared(&target.importer))
+        .unwrap_or_else(|_| lpm_lockfile::Lockfile::read_shared(fallback_path))
+}
+
+pub fn with_package_rows<R>(
+    fallback_path: &Path,
+    inspect: impl FnOnce(Arc<lpm_lockfile::Lockfile>, &[&lpm_lockfile::LockedPackage]) -> R,
+) -> Result<R, lpm_lockfile::LockfileError> {
+    if ACTIVE_TARGET.try_with(|_| ()).is_ok() {
+        return ACTIVE_TARGET.with(|target| {
+            target
+                .coordinator
+                .with_projection_packages(&target.importer, inspect)
+        });
+    }
+    let lockfile = lpm_lockfile::Lockfile::read_shared(fallback_path)?;
+    let packages = lockfile.packages.iter().collect::<Vec<_>>();
+    Ok(inspect(Arc::clone(&lockfile), &packages))
+}
+
+pub fn package_count(fallback_path: &Path) -> Result<usize, lpm_lockfile::LockfileError> {
+    with_package_rows(fallback_path, |_, packages| packages.len())
+}
+
+pub fn read_project(
+    project_dir: &Path,
+) -> Result<lpm_lockfile::Lockfile, lpm_lockfile::LockfileError> {
+    if let Ok(lockfile) =
+        ACTIVE_TARGET.try_with(|target| target.coordinator.projection(&target.importer))
+    {
+        return lockfile;
+    }
+    if let Ok(result) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        let importer = importer_key(&transaction.root, project_dir)
+            .map_err(|error| lpm_lockfile::LockfileError::Io(error.to_string()))?;
+        transaction.coordinator.projection(&importer)
+    }) {
+        return result;
+    }
+    lpm_lockfile::Lockfile::read_project_view(project_dir)
+}
+
+pub fn read_project_metadata_shared(
+    project_dir: &Path,
+) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
+    if let Ok(lockfile) = ACTIVE_TARGET.try_with(|target| {
+        target
+            .coordinator
+            .projection_metadata_shared(&target.importer)
+    }) {
+        return lockfile;
+    }
+    if let Ok(result) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        let importer = importer_key(&transaction.root, project_dir)
+            .map_err(|error| lpm_lockfile::LockfileError::Io(error.to_string()))?;
+        transaction
+            .coordinator
+            .projection_metadata_shared(&importer)
+    }) {
+        return result;
+    }
+    lpm_lockfile::Lockfile::read_project_metadata_view(project_dir).map(Arc::new)
+}
+
+fn lockfiles_equal_ignoring_version(
+    left: &lpm_lockfile::Lockfile,
+    right: &lpm_lockfile::Lockfile,
+) -> bool {
+    let lpm_lockfile::Lockfile {
+        metadata:
+            lpm_lockfile::LockfileMetadata {
+                lockfile_version: _,
+                resolved_with: left_resolved_with,
+                auto_isolated_peer_conflicts: left_auto_isolated,
+            },
+        importers: left_importers,
+        patches: left_patches,
+        catalogs: left_catalogs,
+        provenance: left_provenance,
+        packages: left_packages,
+        workspace_packages: left_workspace_packages,
+        root_aliases: left_root_aliases,
+        root_resolutions: left_root_resolutions,
+        ambient_peer_installs: left_ambient_peer_installs,
+        removed_peers: left_removed_peers,
+        runtimes: left_runtimes,
+    } = left;
+    let lpm_lockfile::Lockfile {
+        metadata:
+            lpm_lockfile::LockfileMetadata {
+                lockfile_version: _,
+                resolved_with: right_resolved_with,
+                auto_isolated_peer_conflicts: right_auto_isolated,
+            },
+        importers: right_importers,
+        patches: right_patches,
+        catalogs: right_catalogs,
+        provenance: right_provenance,
+        packages: right_packages,
+        workspace_packages: right_workspace_packages,
+        root_aliases: right_root_aliases,
+        root_resolutions: right_root_resolutions,
+        ambient_peer_installs: right_ambient_peer_installs,
+        removed_peers: right_removed_peers,
+        runtimes: right_runtimes,
+    } = right;
+    left_resolved_with == right_resolved_with
+        && left_auto_isolated == right_auto_isolated
+        && left_importers == right_importers
+        && left_patches == right_patches
+        && left_catalogs == right_catalogs
+        && left_provenance == right_provenance
+        && left_packages == right_packages
+        && left_workspace_packages == right_workspace_packages
+        && left_root_aliases == right_root_aliases
+        && left_root_resolutions == right_root_resolutions
+        && left_ambient_peer_installs == right_ambient_peer_installs
+        && left_removed_peers == right_removed_peers
+        && left_runtimes == right_runtimes
+}
+
+pub fn project_lockfile_unchanged(
+    project_dir: &Path,
+    expected: Option<&lpm_lockfile::Lockfile>,
+) -> Result<bool, lpm_lockfile::LockfileError> {
+    let current = match read_project(project_dir) {
+        Ok(lockfile) => Some(lockfile),
+        Err(lpm_lockfile::LockfileError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    match (current.as_ref(), expected) {
+        (Some(current), Some(expected)) => Ok(lockfiles_equal_ignoring_version(current, expected)),
+        (None, None) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+pub fn mutation_active() -> bool {
+    ACTIVE_TRANSACTION.try_with(|_| ()).is_ok()
+}
+
+pub fn exists(fallback_path: &Path) -> bool {
+    ACTIVE_TARGET
+        .try_with(|target| {
+            target
+                .coordinator
+                .projection_metadata_shared(&target.importer)
+                .is_ok()
+        })
+        .unwrap_or_else(|_| lpm_lockfile::Lockfile::exists(fallback_path))
+}
+
+pub(super) fn with_existing_projection_packages<R>(
+    fallback_path: &Path,
+    inspect: impl FnOnce(&lpm_lockfile::Lockfile, &[&lpm_lockfile::LockedPackage]) -> R,
+) -> Option<R> {
+    let mut inspect = Some(inspect);
+    if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
+        let inspect = inspect.take().expect("inspect closure available");
+        target
+            .coordinator
+            .with_projection_packages(&target.importer, |metadata, packages| {
+                inspect(&metadata, packages)
+            })
+            .ok()
+    }) {
+        return result;
+    }
+    let inspect = inspect.take().expect("inspect closure available");
+    let lockfile = lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?;
+    let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile.packages.iter().collect();
+    Some(inspect(&lockfile, &packages))
+}
+
+/// Inspect all previously locked packages across the active workspace union (or
+/// standalone lockfile) without materializing a per-importer projection.
+pub(super) fn with_existing_workspace_packages<R>(
+    fallback_path: &Path,
+    inspect: impl FnOnce(&[&lpm_lockfile::LockedPackage]) -> R,
+) -> Option<R> {
+    let mut inspect = Some(inspect);
+    if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
+        let existing = target.coordinator.existing.as_ref()?;
+        let lockfile = existing.as_lockfile();
+        let inspect = inspect.take().expect("inspect closure available");
+        let packages: Vec<&lpm_lockfile::LockedPackage> = if !lockfile.workspace_packages.is_empty()
+        {
+            lockfile.workspace_packages.values().collect()
+        } else {
+            lockfile.packages.iter().collect()
+        };
+        Some(inspect(&packages))
+    }) {
+        return result;
+    }
+    let inspect = inspect.take().expect("inspect closure available");
+    let lockfile = lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?;
+    let packages: Vec<&lpm_lockfile::LockedPackage> = if !lockfile.workspace_packages.is_empty() {
+        lockfile.workspace_packages.values().collect()
+    } else {
+        lockfile.packages.iter().collect()
+    };
+    Some(inspect(&packages))
+}
+
+pub(super) fn stage(lockfile: &lpm_lockfile::Lockfile) -> bool {
+    ACTIVE_TARGET
+        .try_with(|target| {
+            target.coordinator.stage(&target.importer, lockfile.clone());
+        })
+        .is_ok()
+}
+
+pub(super) fn mark_active_importer_non_persisting() {
+    let _ = ACTIVE_TARGET.try_with(|target| {
+        target.coordinator.mark_non_persisting(&target.importer);
+    });
+}
+
+/// Keeps the workspace lockfile this install shares as it is, as a frozen
+/// install must, even where a commit would otherwise drop URLs it no longer
+/// keeps.
+pub(super) fn mark_active_install_frozen() {
+    if ACTIVE_TARGET
+        .try_with(|target| target.coordinator.mark_frozen())
+        .is_err()
+    {
+        let _ = ACTIVE_TRANSACTION.try_with(|transaction| transaction.coordinator.mark_frozen());
+    }
+}
+
+pub(super) fn validate_active_frozen_preflight() -> Result<(), LpmError> {
+    if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
+        if target.coordinator.is_frozen() {
+            target
+                .coordinator
+                .validate_frozen_preflight_for_importer(Some(&target.importer))
+        } else {
+            Ok(())
+        }
+    }) {
+        return result;
+    }
+    if let Ok(result) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        if transaction.coordinator.is_frozen() {
+            transaction.coordinator.validate_frozen_preflight()
+        } else {
+            Ok(())
+        }
+    }) {
+        return result;
+    }
+    Ok(())
+}
+
+pub fn write(
+    project_dir: &Path,
+    lockfile: lpm_lockfile::Lockfile,
+) -> Result<PathBuf, lpm_lockfile::LockfileError> {
+    if stage(&lockfile) {
+        return Ok(active_lockfile_path(project_dir));
+    }
+    if let Ok(result) = ACTIVE_TRANSACTION.try_with(|transaction| {
+        let importer = importer_key(&transaction.root, project_dir)
+            .map_err(|error| lpm_lockfile::LockfileError::Io(error.to_string()))?;
+        transaction.coordinator.stage(&importer, lockfile.clone());
+        Ok(transaction.root.join(lpm_lockfile::LOCKFILE_NAME))
+    }) {
+        return result;
+    }
+    lpm_lockfile::Lockfile::write_for_project(project_dir, lockfile)
+}
+
+pub fn active_lockfile_path(project_dir: &Path) -> PathBuf {
+    if let Ok(path) =
+        ACTIVE_TARGET.try_with(|target| target.coordinator.root.join(lpm_lockfile::LOCKFILE_NAME))
+    {
+        return path;
+    }
+    if let Ok(path) = ACTIVE_TRANSACTION
+        .try_with(|transaction| transaction.root.join(lpm_lockfile::LOCKFILE_NAME))
+    {
+        return path;
+    }
+    lpm_lockfile::Lockfile::locate_for_project(project_dir)
+        .unwrap_or_else(|_| project_dir.join(lpm_lockfile::LOCKFILE_NAME))
+}
+
+fn read_standalone_lockfile_snapshot(project_dir: &Path) -> Option<ActiveLockfileSnapshot> {
+    let local_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
+    let (raw, stamp) = crate::install_state::read_text_regular_file_capped_with_stamp(
+        &local_path,
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES.max(64 * 1024 * 1024),
+    )
+    .ok()?;
+    let Ok(lockfile) = lpm_lockfile::Lockfile::from_toml_shared(&raw) else {
+        return Some(ActiveLockfileSnapshot {
+            path: local_path,
+            content: Arc::new(String::new()),
+            is_workspace_projection: false,
+            disk_stamp: None,
+        });
+    };
+    if lockfile.workspace_packages.is_empty() && lockfile.importers.keys().all(|key| key == ".") {
+        return Some(ActiveLockfileSnapshot {
+            path: local_path,
+            content: Arc::new(raw),
+            is_workspace_projection: false,
+            disk_stamp: Some(stamp),
+        });
+    }
+    None
+}
+
+pub fn active_lockfile_content(project_dir: &Path) -> Arc<String> {
+    ACTIVE_TARGET
+        .try_with(|target| {
+            target
+                .coordinator
+                .projection_content(&target.importer)
+                .unwrap_or_default()
+        })
+        .unwrap_or_else(|_| {
+            if let Some(snapshot) = read_standalone_lockfile_snapshot(project_dir) {
+                return snapshot.content;
+            }
+            Arc::new(
+                lpm_lockfile::Lockfile::read_for_project(project_dir)
+                    .and_then(|project| project.lockfile.to_toml())
+                    .unwrap_or_default(),
+            )
+        })
+}
+
+pub(super) struct ActiveLockfileSnapshot {
+    pub(super) path: PathBuf,
+    pub(super) content: Arc<String>,
+    pub(super) is_workspace_projection: bool,
+    pub(super) disk_stamp: Option<Option<crate::install_state::SyncNoopFileStamp>>,
+}
+
+pub(super) fn release_active_projection_content() {
+    let _ = ACTIVE_TARGET.try_with(|target| {
+        target
+            .coordinator
+            .release_projection_content(&target.importer);
+    });
+}
+
+pub(super) fn active_lockfile_snapshot(project_dir: &Path) -> ActiveLockfileSnapshot {
+    if let Ok(snapshot) = ACTIVE_TARGET.try_with(|target| ActiveLockfileSnapshot {
+        path: target.coordinator.root.join(lpm_lockfile::LOCKFILE_NAME),
+        content: target
+            .coordinator
+            .projection_content(&target.importer)
+            .unwrap_or_default(),
+        is_workspace_projection: target.coordinator.is_multi_importer(),
+        disk_stamp: None,
+    }) {
+        return snapshot;
+    }
+    let transaction_path = ACTIVE_TRANSACTION
+        .try_with(|transaction| transaction.root.join(lpm_lockfile::LOCKFILE_NAME))
+        .ok();
+    if transaction_path.is_none()
+        && let Some(snapshot) = read_standalone_lockfile_snapshot(project_dir)
+    {
+        return snapshot;
+    }
+    let project = lpm_lockfile::Lockfile::read_for_project(project_dir);
+    let path = transaction_path.unwrap_or_else(|| {
+        project.as_ref().map_or_else(
+            |_| project_dir.join(lpm_lockfile::LOCKFILE_NAME),
+            |project| project.path.clone(),
+        )
+    });
+    let content = project
+        .and_then(|project| project.lockfile.to_toml())
+        .unwrap_or_default();
+    ActiveLockfileSnapshot {
+        path,
+        content: Arc::new(content),
+        is_workspace_projection: false,
+        disk_stamp: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_REGISTRY_SOURCE: &str = "registry+https://registry.npmjs.org";
+
+    fn exact_package(name: &str, version: &str, graph_path: &str) -> lpm_lockfile::LockedPackage {
+        lpm_lockfile::LockedPackage {
+            instance_id: Some(lpm_common::PackageInstanceId::derive(
+                name,
+                version,
+                TEST_REGISTRY_SOURCE,
+                graph_path,
+            )),
+            name: name.to_string(),
+            version: version.to_string(),
+            source: Some(TEST_REGISTRY_SOURCE.to_string()),
+            ..lpm_lockfile::LockedPackage::default()
+        }
+    }
+
+    fn add_exact_root(
+        lockfile: &mut lpm_lockfile::Lockfile,
+        local_name: &str,
+        requested: &str,
+        package: lpm_lockfile::LockedPackage,
+    ) {
+        let instance_id = package.instance_id.expect("exact fixture package id");
+        let package_name = package.name.clone();
+        let version = package.version.clone();
+        let source = package.source.clone();
+        lockfile.add_package(package);
+        lockfile
+            .importers
+            .entry(".".to_string())
+            .or_default()
+            .dependencies
+            .insert(local_name.to_string(), requested.to_string());
+        lockfile.root_resolutions.insert(
+            local_name.to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(instance_id),
+                package: package_name,
+                version,
+                source,
+            },
+        );
+    }
+
+    fn coordinator_with_existing_projection() -> (tempfile::TempDir, WorkspaceLockfileCoordinator) {
+        let directory = tempfile::tempdir().expect("create workspace directory");
+        let mut standalone = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut standalone,
+            "axois",
+            "^1.0.0",
+            exact_package("dependency", "1.0.0", "root/dependency"),
+        );
+        let mut union = lpm_lockfile::Lockfile::new();
+        union
+            .absorb_importer(".", standalone)
+            .expect("build workspace union");
+        union
+            .write_to_file(&directory.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("write workspace union");
+        let coordinator =
+            WorkspaceLockfileCoordinator::new(directory.path(), &[]).expect("load workspace union");
+        (directory, coordinator)
+    }
+
+    #[test]
+    fn lockfile_snapshot_refreshes_standalone_content_after_rewrite() {
+        let (directory, _coordinator) = coordinator_with_existing_projection();
+        let first = active_lockfile_snapshot(directory.path());
+        let mut replacement = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut replacement,
+            "replacement",
+            "2.0.0",
+            exact_package("replacement", "2.0.0", "root/replacement"),
+        );
+        replacement.write_to_file(&first.path).unwrap();
+
+        let next = active_lockfile_snapshot(directory.path());
+        assert_eq!(next.path, first.path);
+        assert_ne!(next.content, first.content);
+        assert_eq!(
+            lpm_lockfile::Lockfile::from_toml(&next.content)
+                .unwrap()
+                .packages[0]
+                .name,
+            "replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_installs_trust_snapshot_is_written_only_once_its_workspace_transaction_succeeds() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let member = root.join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let snapshot = member.join(".lpm").join("trust-snapshot.json");
+        let install = || {
+            crate::trust_snapshot::scope_install(async {
+                crate::trust_snapshot::stage_install_snapshot(
+                    &member,
+                    crate::trust_snapshot::TrustSnapshot::capture_current(
+                        &lpm_workspace::TrustedDependencies::default(),
+                    ),
+                )
+            })
+        };
+
+        let failed =
+            scope_workspace_mutation_if_present(&root, std::slice::from_ref(&member), async {
+                install().await?;
+                Err::<(), _>(LpmError::Workspace("a later step failed".into()))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert!(!snapshot.exists(), "a failed transaction writes nothing");
+
+        scope_workspace_mutation_if_present(&root, std::slice::from_ref(&member), install())
+            .await
+            .unwrap();
+        assert!(snapshot.exists());
+    }
+
+    #[tokio::test]
+    async fn lockfile_snapshot_uses_staged_workspace_projection_and_root_path() {
+        let (directory, coordinator) = coordinator_with_existing_projection();
+        let mut staged = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut staged,
+            "replacement",
+            "2.0.0",
+            exact_package("replacement", "2.0.0", "root/replacement"),
+        );
+        coordinator.stage(".", staged.clone());
+        let snapshot = scope(Arc::new(coordinator), Arc::from("."), async {
+            active_lockfile_snapshot(&directory.path().join("member"))
+        })
+        .await;
+
+        assert_eq!(
+            snapshot.path,
+            directory.path().join(lpm_lockfile::LOCKFILE_NAME)
+        );
+        assert_eq!(
+            lpm_lockfile::Lockfile::from_toml(&snapshot.content).unwrap(),
+            staged
+        );
+    }
+
+    #[tokio::test]
+    async fn lockfile_snapshot_uses_transaction_path_with_fresh_project_content() {
+        let (directory, _) = coordinator_with_existing_projection();
+        let (transaction_root, coordinator) = coordinator_with_existing_projection();
+        let expected = active_lockfile_content(directory.path());
+        let snapshot = ACTIVE_TRANSACTION
+            .scope(
+                WorkspaceLockfileTransaction {
+                    root: transaction_root.path().to_path_buf(),
+                    coordinator: Arc::new(coordinator),
+                    manifest_transactions: Mutex::new(Vec::new()),
+                },
+                async { active_lockfile_snapshot(directory.path()) },
+            )
+            .await;
+        assert_eq!(snapshot.content, expected);
+        assert_eq!(
+            snapshot.path,
+            transaction_root.path().join(lpm_lockfile::LOCKFILE_NAME)
+        );
+    }
+
+    #[tokio::test]
+    async fn lockfile_snapshot_target_takes_precedence_over_transaction() {
+        let (target_root, target) = coordinator_with_existing_projection();
+        let (transaction_root, transaction) = coordinator_with_existing_projection();
+        let snapshot = ACTIVE_TRANSACTION
+            .scope(
+                WorkspaceLockfileTransaction {
+                    root: transaction_root.path().to_path_buf(),
+                    coordinator: Arc::new(transaction),
+                    manifest_transactions: Mutex::new(Vec::new()),
+                },
+                scope(Arc::new(target), Arc::from("."), async {
+                    active_lockfile_snapshot(transaction_root.path())
+                }),
+            )
+            .await;
+        assert_eq!(
+            snapshot.path,
+            target_root.path().join(lpm_lockfile::LOCKFILE_NAME)
+        );
+        assert_eq!(
+            snapshot.content,
+            active_lockfile_content(target_root.path())
+        );
+    }
+
+    #[test]
+    fn lockfile_snapshot_uses_owning_workspace_path_and_member_projection() {
+        let directory = tempfile::tempdir().unwrap();
+        let member = directory.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        let mut projection = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut projection,
+            "member-dep",
+            "1.0.0",
+            exact_package("member-dep", "1.0.0", "root/member-dep"),
+        );
+        let mut union = lpm_lockfile::Lockfile::new();
+        union
+            .absorb_importer("packages/app", projection.clone())
+            .unwrap();
+        let path = directory.path().join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&path).unwrap();
+        let snapshot = active_lockfile_snapshot(&member);
+        assert_eq!(snapshot.path, path);
+        assert_eq!(
+            lpm_lockfile::Lockfile::from_toml(&snapshot.content).unwrap(),
+            projection
+        );
+    }
+
+    #[test]
+    fn lockfile_snapshot_missing_lock_uses_empty_content_and_project_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = active_lockfile_snapshot(directory.path());
+        assert!(snapshot.content.is_empty());
+        assert_eq!(
+            snapshot.path,
+            directory.path().join(lpm_lockfile::LOCKFILE_NAME)
+        );
+    }
+
+    #[test]
+    fn lockfile_snapshot_malformed_lock_uses_empty_content_and_project_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(lpm_lockfile::LOCKFILE_NAME);
+        std::fs::write(&path, "invalid = [").unwrap();
+        let snapshot = active_lockfile_snapshot(directory.path());
+        assert!(snapshot.content.is_empty());
+        assert_eq!(snapshot.path, path);
+    }
+
+    #[test]
+    fn coordinator_reuses_immutable_projection_metadata_after_first_materialization() {
+        let (_directory, coordinator) = coordinator_with_existing_projection();
+
+        coordinator
+            .projection_metadata_shared(".")
+            .expect("first projection");
+        coordinator
+            .projection_metadata_shared(".")
+            .expect("second projection");
+
+        assert_eq!(coordinator.projection_materialization_count(), 1);
+    }
+
+    #[test]
+    fn preloaded_projection_metadata_is_reused_by_subsequent_readers() {
+        let (_directory, coordinator) = coordinator_with_existing_projection();
+
+        coordinator
+            .preload_existing_projection_metadata(&["."])
+            .expect("preload projection");
+        coordinator
+            .projection_metadata_shared(".")
+            .expect("first shared reader");
+        coordinator
+            .projection_metadata_shared(".")
+            .expect("second shared reader");
+
+        assert_eq!(coordinator.projection_materialization_count(), 1);
+    }
+
+    #[test]
+    fn package_row_view_uses_metadata_projection_without_owned_package_clones() {
+        let (_directory, coordinator) = coordinator_with_existing_projection();
+
+        let observed = coordinator
+            .with_projection_packages(".", |metadata, packages| {
+                (metadata.packages.len(), packages[0].name.clone())
+            })
+            .expect("inspect package rows");
+
+        assert_eq!(observed, (0, "dependency".to_string()));
+    }
+
+    #[test]
+    fn owned_projection_remains_complete_after_metadata_is_cached() {
+        let (_directory, coordinator) = coordinator_with_existing_projection();
+        coordinator
+            .projection_metadata_shared(".")
+            .expect("cache projection metadata");
+
+        let projection = coordinator.projection(".").expect("materialize projection");
+
+        assert_eq!(projection.packages[0].name, "dependency");
+    }
+
+    #[test]
+    fn staged_projection_takes_precedence_over_cached_existing_projection() {
+        let (_directory, coordinator) = coordinator_with_existing_projection();
+        coordinator
+            .projection(".")
+            .expect("cache existing projection");
+        let mut staged = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut staged,
+            "replacement",
+            "2.0.0",
+            exact_package("replacement", "2.0.0", "root/replacement"),
+        );
+        coordinator.stage(".", staged.clone());
+
+        assert_eq!(coordinator.projection(".").unwrap(), staged);
+    }
+
+    fn migrated_workspace(directory: &std::path::Path) -> WorkspaceLockfileCoordinator {
+        let (lockfile, _) =
+            lpm_migrate::normalize::to_lockfile(vec![lpm_migrate::MigratedPackage {
+                lockfile_key: None,
+                name: "corp-utils".to_owned(),
+                version: "1.0.0".to_owned(),
+                resolved: Some(
+                    "https://registry.npmjs.org/corp-utils/-/corp-utils-1.0.0.tgz".to_owned(),
+                ),
+                integrity: None,
+                dependencies: Vec::new(),
+                is_optional: false,
+                is_dev: false,
+                published_as: None,
+                fetched_from: lpm_migrate::FetchedFrom::Registry,
+            }])
+            .unwrap();
+        lockfile
+            .write_all(&directory.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+        WorkspaceLockfileCoordinator::new(
+            directory,
+            &[("packages/app".to_owned(), directory.join("packages/app"))],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_commit_that_stages_nothing_leaves_a_migrated_lockfile_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let coordinator = migrated_workspace(directory.path());
+        assert!(!coordinator.commit(&[]).unwrap());
+    }
+
+    #[test]
+    fn a_commit_that_skips_a_member_does_not_replace_a_migrated_lockfile() {
+        let directory = tempfile::tempdir().unwrap();
+        let coordinator = migrated_workspace(directory.path());
+        coordinator.stage(
+            ".",
+            lpm_lockfile::Lockfile::new_with_resolver("greedy-fusion"),
+        );
+        let error = coordinator
+            .commit(&[".".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("packages/app") && error.contains("--recursive"),
+            "{error}"
+        );
+        assert!(
+            std::fs::read_to_string(directory.path().join(lpm_lockfile::LOCKFILE_NAME))
+                .unwrap()
+                .contains("resolved-with = \"migrate\"")
+        );
+    }
+
+    #[test]
+    fn a_commit_that_stages_nothing_still_drops_a_locked_url_with_a_query() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut standalone = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut standalone,
+            "dependency",
+            "^1.0.0",
+            lpm_lockfile::LockedPackage {
+                tarball: Some(
+                    "https://registry.example/dependency/-/dependency-1.0.0.tgz?sig=abc".to_owned(),
+                ),
+                ..exact_package("dependency", "1.0.0", "root/dependency")
+            },
+        );
+        let mut union = lpm_lockfile::Lockfile::new();
+        union.absorb_importer(".", standalone).unwrap();
+        let path = directory.path().join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("sig=abc"));
+        let coordinator = WorkspaceLockfileCoordinator::new(directory.path(), &[]).unwrap();
+
+        assert!(coordinator.commit(&[".".to_owned()]).unwrap());
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("sig=abc"), "{written}");
+    }
+
+    #[test]
+    fn unchanged_commit_reuses_validated_union_without_materializing_importers() {
+        let (_directory, coordinator) = coordinator_with_existing_projection();
+
+        assert!(coordinator.commit(&[".".to_string()]).unwrap());
+
+        assert_eq!(coordinator.projection_materialization_count(), 0);
+    }
+
+    #[test]
+    fn unchanged_commit_rejects_a_required_importer_missing_from_the_union() {
+        let (_directory, coordinator) = coordinator_with_existing_projection();
+
+        let error = coordinator
+            .commit(&["packages/missing".to_string()])
+            .expect_err("missing required importer must fail");
+
+        assert!(
+            error
+                .to_string()
+                .contains("without producing a lockfile projection")
+        );
+        assert_eq!(error.error_code(), "internal", "{error}");
+    }
+
+    #[test]
+    fn unchanged_commit_prunes_importers_that_are_no_longer_workspace_members() {
+        let directory = tempfile::tempdir().expect("create workspace directory");
+        let mut union = lpm_lockfile::Lockfile::new();
+        for importer in [".", "packages/removed"] {
+            let mut standalone = lpm_lockfile::Lockfile::new();
+            let name = if importer == "." {
+                "dependency-root"
+            } else {
+                "dependency-removed"
+            };
+            add_exact_root(
+                &mut standalone,
+                name,
+                "1.0.0",
+                exact_package(name, "1.0.0", &format!("{importer}/{name}")),
+            );
+            union
+                .absorb_importer(importer, standalone)
+                .expect("build workspace union");
+        }
+        union
+            .write_to_file(&directory.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("write workspace union");
+        let coordinator =
+            WorkspaceLockfileCoordinator::new(directory.path(), &[]).expect("load workspace union");
+
+        assert!(coordinator.commit(&[".".to_string()]).unwrap());
+
+        let committed = lpm_lockfile::ValidatedLockfile::read_fast(
+            &directory.path().join(lpm_lockfile::LOCKFILE_NAME),
+        )
+        .expect("read committed workspace union");
+        assert!(
+            !committed
+                .as_lockfile()
+                .importers
+                .contains_key("packages/removed")
+        );
+    }
+
+    #[test]
+    fn changed_commit_reuses_untouched_union_rows_without_materializing_importers() {
+        let directory = tempfile::tempdir().expect("create workspace directory");
+        let importers = ["packages/first", "packages/second"];
+        let mut union = lpm_lockfile::Lockfile::new();
+        for (index, importer) in importers.iter().enumerate() {
+            let mut standalone = lpm_lockfile::Lockfile::new();
+            let name = format!("dependency-{index}");
+            add_exact_root(
+                &mut standalone,
+                &name,
+                "1.0.0",
+                exact_package(&name, "1.0.0", &format!("{importer}/{name}")),
+            );
+            union
+                .absorb_importer(importer, standalone)
+                .expect("build workspace union");
+        }
+        union
+            .write_to_file(&directory.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("write workspace union");
+        let legacy_importers = importers
+            .iter()
+            .map(|importer| (importer.to_string(), directory.path().join(importer)))
+            .collect::<Vec<_>>();
+        let coordinator = WorkspaceLockfileCoordinator::new(directory.path(), &legacy_importers)
+            .expect("load workspace union");
+        let mut replacement = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut replacement,
+            "replacement",
+            "2.0.0",
+            exact_package("replacement", "2.0.0", "packages/first/replacement"),
+        );
+        coordinator.stage("packages/first", replacement);
+
+        coordinator
+            .commit(&["packages/first".to_string()])
+            .expect("commit changed importer");
+
+        assert_eq!(coordinator.projection_materialization_count(), 0);
+    }
+
+    #[test]
+    fn current_projections_upgrade_v12_workspace_union_to_exact_instance_graph() {
+        let directory = tempfile::tempdir().expect("create workspace directory");
+        let importers = [".", "packages/app"];
+        let source = "registry+https://registry.npmjs.org";
+        let mut union = lpm_lockfile::Lockfile::new();
+        for (index, importer) in importers.iter().enumerate() {
+            let mut legacy = lpm_lockfile::Lockfile::new();
+            legacy.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS;
+            legacy
+                .importers
+                .insert(".".to_string(), lpm_lockfile::ImporterSnapshot::default());
+            legacy.add_package(lpm_lockfile::LockedPackage {
+                name: format!("legacy-{index}"),
+                version: "1.0.0".to_string(),
+                source: Some(source.to_string()),
+                ..lpm_lockfile::LockedPackage::default()
+            });
+            union
+                .absorb_importer(importer, legacy)
+                .expect("build legacy workspace union");
+        }
+        union
+            .write_to_file(&directory.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("write legacy workspace union");
+
+        let legacy_importers = vec![(
+            "packages/app".to_string(),
+            directory.path().join("packages/app"),
+        )];
+        let coordinator = WorkspaceLockfileCoordinator::new(directory.path(), &legacy_importers)
+            .expect("load legacy workspace union");
+        for (index, importer) in importers.iter().enumerate() {
+            let parent_name = format!("parent-{index}");
+            let child_name = format!("child-{index}");
+            let parent_id = lpm_common::PackageInstanceId::derive(
+                &parent_name,
+                "1.0.0",
+                source,
+                &format!("{importer}/parent"),
+            );
+            let child_id = lpm_common::PackageInstanceId::derive(
+                &child_name,
+                "1.0.0",
+                source,
+                &format!("{importer}/parent/child"),
+            );
+            let mut projection = lpm_lockfile::Lockfile::new();
+            add_exact_root(
+                &mut projection,
+                &parent_name,
+                "1.0.0",
+                lpm_lockfile::LockedPackage {
+                    instance_id: Some(parent_id),
+                    name: parent_name.clone(),
+                    version: "1.0.0".to_string(),
+                    source: Some(source.to_string()),
+                    dependencies: vec![format!("{child_name}@1.0.0")],
+                    dependency_targets: [(child_name.clone(), child_id)].into(),
+                    ..lpm_lockfile::LockedPackage::default()
+                },
+            );
+            projection.add_package(lpm_lockfile::LockedPackage {
+                instance_id: Some(child_id),
+                name: child_name.clone(),
+                version: "1.0.0".to_string(),
+                source: Some(source.to_string()),
+                ..lpm_lockfile::LockedPackage::default()
+            });
+            coordinator.stage(importer, projection);
+        }
+
+        coordinator
+            .commit(&importers.map(str::to_string))
+            .expect("commit exact workspace projections");
+
+        let committed = lpm_lockfile::ValidatedLockfile::read_fast(
+            &directory.path().join(lpm_lockfile::LOCKFILE_NAME),
+        )
+        .expect("read upgraded workspace union");
+        assert_eq!(
+            committed.as_lockfile().metadata.lockfile_version,
+            lpm_lockfile::LOCKFILE_VERSION,
+        );
+        for importer in importers {
+            let projection = committed.project_importer(importer).unwrap();
+            assert!(
+                projection
+                    .packages
+                    .iter()
+                    .all(|package| package.instance_id.is_some())
+            );
+            assert!(
+                projection
+                    .packages
+                    .iter()
+                    .any(|package| !package.dependency_targets.is_empty())
+            );
+            assert!(
+                projection
+                    .root_resolutions
+                    .values()
+                    .all(|root| root.instance_id.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn partial_v13_workspace_upgrade_fails_without_rewriting_v12_union() {
+        let directory = tempfile::tempdir().expect("create workspace directory");
+        let source = "registry+https://registry.npmjs.org";
+        let mut union = lpm_lockfile::Lockfile::new();
+        for importer in [".", "packages/app"] {
+            let mut legacy = lpm_lockfile::Lockfile::new();
+            legacy.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS;
+            legacy
+                .importers
+                .insert(".".to_string(), lpm_lockfile::ImporterSnapshot::default());
+            legacy.add_package(lpm_lockfile::LockedPackage {
+                name: format!("legacy-{}", importer.replace(['.', '/'], "root")),
+                version: "1.0.0".to_string(),
+                source: Some(source.to_string()),
+                ..lpm_lockfile::LockedPackage::default()
+            });
+            union.absorb_importer(importer, legacy).unwrap();
+        }
+        let lockfile_path = directory.path().join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&lockfile_path).unwrap();
+        let before = std::fs::read(&lockfile_path).unwrap();
+
+        let legacy_importers = vec![(
+            "packages/app".to_string(),
+            directory.path().join("packages/app"),
+        )];
+        let coordinator =
+            WorkspaceLockfileCoordinator::new(directory.path(), &legacy_importers).unwrap();
+        let instance_id = lpm_common::PackageInstanceId::derive(
+            "current-root",
+            "1.0.0",
+            source,
+            "root/current-root",
+        );
+        let mut current = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut current,
+            "current-root",
+            "1.0.0",
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(instance_id),
+                name: "current-root".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(source.to_string()),
+                ..lpm_lockfile::LockedPackage::default()
+            },
+        );
+        coordinator.stage(".", current);
+
+        let error = coordinator
+            .commit(&[".".to_string()])
+            .expect_err("partial exact-graph migration must fail");
+
+        assert!(error.to_string().contains("packages/app"));
+        assert!(error.to_string().contains("--recursive"));
+        assert_eq!(std::fs::read(&lockfile_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn active_lockfile_content_materializes_each_importer_once() {
+        let (directory, coordinator) = coordinator_with_existing_projection();
+        let coordinator = Arc::new(coordinator);
+
+        scope(Arc::clone(&coordinator), Arc::<str>::from("."), async {
+            for _ in 0..3 {
+                assert!(!active_lockfile_content(directory.path()).is_empty());
+            }
+        })
+        .await;
+
+        assert_eq!(coordinator.projection_materialization_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn staging_an_importer_invalidates_its_cached_lockfile_content() {
+        let (directory, coordinator) = coordinator_with_existing_projection();
+        let coordinator = Arc::new(coordinator);
+        let before = scope(Arc::clone(&coordinator), Arc::<str>::from("."), async {
+            active_lockfile_content(directory.path())
+        })
+        .await;
+        let mut staged = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut staged,
+            "replacement",
+            "2.0.0",
+            exact_package("replacement", "2.0.0", "root/replacement"),
+        );
+        coordinator.stage(".", staged);
+
+        let after = scope(Arc::clone(&coordinator), Arc::<str>::from("."), async {
+            active_lockfile_content(directory.path())
+        })
+        .await;
+
+        assert_ne!(after, before);
+        assert!(after.contains("replacement"));
+    }
+
+    #[tokio::test]
+    async fn typosquat_guard_reuses_active_projection_after_union_lockfile_changes() {
+        let (directory, coordinator) = coordinator_with_existing_projection();
+        coordinator
+            .projection_metadata_shared(".")
+            .expect("preload importer metadata");
+        std::fs::write(
+            directory.path().join(lpm_lockfile::LOCKFILE_NAME),
+            "invalid lockfile",
+        )
+        .expect("replace union lockfile after coordinator load");
+        let coordinator = Arc::new(coordinator);
+
+        let locked = scope(Arc::clone(&coordinator), Arc::<str>::from("."), async {
+            crate::typosquat_guard::locked_direct_names(directory.path())
+        })
+        .await;
+
+        assert!(locked.contains("axois"));
+        assert_eq!(coordinator.projection_materialization_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn staging_one_importer_keeps_other_importers_cached_lockfile_content_warm() {
+        let directory = tempfile::tempdir().expect("create workspace directory");
+        let mut union = lpm_lockfile::Lockfile::new();
+        for (importer, dep) in [(".", "root-dep"), ("packages/app", "app-dep")] {
+            let mut standalone = lpm_lockfile::Lockfile::new();
+            add_exact_root(
+                &mut standalone,
+                dep,
+                "1.0.0",
+                exact_package(dep, "1.0.0", &format!("{importer}/{dep}")),
+            );
+            union.absorb_importer(importer, standalone).unwrap();
+        }
+        union
+            .write_to_file(&directory.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+        let legacy_importers = vec![(
+            "packages/app".to_string(),
+            directory.path().join("packages/app"),
+        )];
+        let coordinator = Arc::new(
+            WorkspaceLockfileCoordinator::new(directory.path(), &legacy_importers).unwrap(),
+        );
+
+        let root_before = scope(Arc::clone(&coordinator), Arc::<str>::from("."), async {
+            active_lockfile_content(directory.path())
+        })
+        .await;
+        let app_before = scope(
+            Arc::clone(&coordinator),
+            Arc::<str>::from("packages/app"),
+            async { active_lockfile_content(&directory.path().join("packages/app")) },
+        )
+        .await;
+        assert_eq!(coordinator.projection_materialization_count(), 2);
+
+        let mut replacement = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut replacement,
+            "app-dep",
+            "2.0.0",
+            exact_package("app-dep", "2.0.0", "packages/app/app-dep@2"),
+        );
+        coordinator.stage("packages/app", replacement);
+
+        let root_after = scope(Arc::clone(&coordinator), Arc::<str>::from("."), async {
+            active_lockfile_content(directory.path())
+        })
+        .await;
+        let app_after = scope(
+            Arc::clone(&coordinator),
+            Arc::<str>::from("packages/app"),
+            async { active_lockfile_content(&directory.path().join("packages/app")) },
+        )
+        .await;
+
+        assert!(Arc::ptr_eq(&root_before, &root_after));
+        assert_eq!(coordinator.projection_materialization_count(), 2);
+        assert_ne!(app_before, app_after);
+        assert!(app_after.contains("2.0.0"));
+    }
+
+    #[test]
+    fn frozen_workspace_commit_refuses_legacy_migration_and_obsolete_importers_without_mutating_lockfile()
+     {
+        // Case 1: obsolete importer present in frozen root lpm.lock must error without rewriting.
+        let dir = tempfile::tempdir().unwrap();
+        let mut union = lpm_lockfile::Lockfile::new();
+        for (importer, dep) in [(".", "root-dep"), ("packages/removed", "old-dep")] {
+            let mut standalone = lpm_lockfile::Lockfile::new();
+            add_exact_root(
+                &mut standalone,
+                dep,
+                "1.0.0",
+                exact_package(dep, "1.0.0", &format!("{importer}/{dep}")),
+            );
+            union.absorb_importer(importer, standalone).unwrap();
+        }
+        let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&lockfile_path).unwrap();
+        let bytes_before = std::fs::read(&lockfile_path).unwrap();
+
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &[]).unwrap();
+        coordinator.mark_frozen();
+        let err = coordinator
+            .commit(&[".".to_string()])
+            .expect_err("frozen commit must refuse obsolete importer pruning");
+        assert!(
+            err.to_string().contains("removed importer"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&lockfile_path).unwrap(),
+            bytes_before,
+            "frozen commit must leave lpm.lock byte-for-byte intact"
+        );
+
+        // Case 2: legacy member lockfile requiring migration must error without touching files.
+        let dir2 = tempfile::tempdir().unwrap();
+        let member_dir = dir2.path().join("packages/app");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut member_lock,
+            "app-dep",
+            "1.0.0",
+            exact_package("app-dep", "1.0.0", "app-dep@1"),
+        );
+        let member_lock_path = member_dir.join(lpm_lockfile::LOCKFILE_NAME);
+        member_lock.write_to_file(&member_lock_path).unwrap();
+        let legacy_importers = vec![("packages/app".to_string(), member_dir)];
+        let coord2 = WorkspaceLockfileCoordinator::new(dir2.path(), &legacy_importers).unwrap();
+        coord2.mark_frozen();
+        let err2 = coord2
+            .commit(&[".".to_string(), "packages/app".to_string()])
+            .expect_err("frozen commit must refuse legacy lockfile migration");
+        assert!(
+            err2.to_string().contains("legacy member lockfiles"),
+            "unexpected error: {err2}"
+        );
+        assert!(
+            member_lock_path.exists(),
+            "frozen mode must never delete legacy member lockfile"
+        );
+        assert!(
+            !dir2.path().join(lpm_lockfile::LOCKFILE_NAME).exists(),
+            "frozen mode must never create a root lockfile during migration refusal"
+        );
+    }
+
+    #[test]
+    fn frozen_commit_accepts_unchanged_staged_projection_with_legacy_tarball_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/a");
+        std::fs::create_dir_all(&member_dir).unwrap();
+
+        let mut pkg_with_query = exact_package("private-pkg", "1.0.0", "private-pkg@1");
+        pkg_with_query.tarball =
+            Some("https://registry.example.test/private-pkg.tgz?sig=legacy-token".to_string());
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(&mut member_lock, "private-pkg", "1.0.0", pkg_with_query);
+
+        let root_lock = lpm_lockfile::Lockfile::new();
+        let mut union = lpm_lockfile::Lockfile::new();
+        union.absorb_importer(".", root_lock.clone()).unwrap();
+        union.absorb_importer("packages/a", member_lock).unwrap();
+        let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&lockfile_path).unwrap();
+        let bytes_before = std::fs::read(&lockfile_path).unwrap();
+
+        let legacy_importers = vec![("packages/a".to_string(), member_dir)];
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &legacy_importers).unwrap();
+        coordinator.mark_frozen();
+        coordinator.validate_frozen_preflight().unwrap();
+        // Stage an unchanged dependency-free root projection while `packages/a` holds a legacy URL hint.
+        coordinator.stage(".", root_lock);
+        let written = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect("frozen commit must accept unchanged staged projection alongside legacy hints");
+        assert!(!written, "frozen commit must not rewrite lpm.lock");
+        assert_eq!(
+            std::fs::read(&lockfile_path).unwrap(),
+            bytes_before,
+            "frozen commit must preserve lpm.lock byte-for-byte"
+        );
+    }
+
+    /// A union lockfile with a root and `packages/a`, frozen, with `packages/a`
+    /// as a legacy importer; returns the coordinator, the lockfile path and
+    /// its bytes.
+    fn frozen_union_with_one_member(
+        dir: &std::path::Path,
+    ) -> (WorkspaceLockfileCoordinator, std::path::PathBuf, Vec<u8>) {
+        union_with_one_member(dir, true)
+    }
+
+    fn union_with_one_member(
+        dir: &std::path::Path,
+        frozen: bool,
+    ) -> (WorkspaceLockfileCoordinator, std::path::PathBuf, Vec<u8>) {
+        let member_dir = dir.join("packages/a");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut member_lock,
+            "member-pkg",
+            "1.0.0",
+            exact_package("member-pkg", "1.0.0", "member-pkg@1"),
+        );
+        let mut union = lpm_lockfile::Lockfile::new();
+        union
+            .absorb_importer(".", lpm_lockfile::Lockfile::new())
+            .unwrap();
+        union.absorb_importer("packages/a", member_lock).unwrap();
+        let lockfile_path = dir.join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&lockfile_path).unwrap();
+        let bytes = std::fs::read(&lockfile_path).unwrap();
+        let legacy_importers = vec![("packages/a".to_string(), member_dir)];
+        let coordinator = WorkspaceLockfileCoordinator::new(dir, &legacy_importers).unwrap();
+        if frozen {
+            coordinator.mark_frozen();
+            coordinator.validate_frozen_preflight().unwrap();
+        }
+        (coordinator, lockfile_path, bytes)
+    }
+
+    fn projection_on_disk(
+        lockfile_path: &std::path::Path,
+        importer: &str,
+    ) -> lpm_lockfile::Lockfile {
+        lpm_lockfile::ValidatedLockfile::read_fast(lockfile_path)
+            .unwrap()
+            .project_importer(importer)
+            .unwrap()
+    }
+
+    fn changed_projection(
+        lockfile_path: &std::path::Path,
+        importer: &str,
+    ) -> lpm_lockfile::Lockfile {
+        let mut changed = projection_on_disk(lockfile_path, importer);
+        changed.packages[0].tarball =
+            Some("https://registry.example.test/member-pkg-elsewhere.tgz".to_string());
+        changed
+    }
+
+    #[test]
+    fn frozen_commit_accepts_a_member_staged_as_the_lockfile_already_projects_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, bytes_before) = frozen_union_with_one_member(dir.path());
+
+        coordinator.stage(
+            "packages/a",
+            projection_on_disk(&lockfile_path, "packages/a"),
+        );
+        let written = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect("an unchanged projection passes frozen mode");
+
+        assert!(!written);
+        assert_eq!(std::fs::read(&lockfile_path).unwrap(), bytes_before);
+    }
+
+    #[test]
+    fn frozen_commit_rejects_a_member_staged_with_a_changed_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, bytes_before) = frozen_union_with_one_member(dir.path());
+
+        coordinator.stage(
+            "packages/a",
+            changed_projection(&lockfile_path, "packages/a"),
+        );
+        let error = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect_err("a changed projection can't pass frozen mode");
+
+        assert!(error.to_string().contains("out of date"), "{error}");
+        assert_eq!(std::fs::read(&lockfile_path).unwrap(), bytes_before);
+    }
+
+    #[test]
+    fn frozen_commit_rejects_a_changed_member_staged_beside_an_unchanged_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, _) = frozen_union_with_one_member(dir.path());
+
+        coordinator.stage(".", projection_on_disk(&lockfile_path, "."));
+        coordinator.stage(
+            "packages/a",
+            changed_projection(&lockfile_path, "packages/a"),
+        );
+        let error = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect_err("one changed projection is enough to fail frozen mode");
+
+        assert!(error.to_string().contains("out of date"), "{error}");
+    }
+
+    #[test]
+    fn commit_of_an_unchanged_member_keeps_the_lockfile_and_records_its_sync_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, bytes_before) = union_with_one_member(dir.path(), false);
+
+        coordinator.stage(
+            "packages/a",
+            projection_on_disk(&lockfile_path, "packages/a"),
+        );
+        let committed = coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect("an unchanged projection commits");
+
+        assert!(committed);
+        assert_eq!(std::fs::read(&lockfile_path).unwrap(), bytes_before);
+        assert!(
+            coordinator
+                .committed_sync_noop_flags
+                .lock()
+                .unwrap()
+                .is_some(),
+            "the unchanged lockfile's sync flags are recorded as if it had been rebuilt"
+        );
+    }
+
+    #[test]
+    fn commit_of_a_changed_member_rewrites_the_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coordinator, lockfile_path, bytes_before) = union_with_one_member(dir.path(), false);
+
+        coordinator.stage(
+            "packages/a",
+            changed_projection(&lockfile_path, "packages/a"),
+        );
+        coordinator
+            .commit(&[".".to_string(), "packages/a".to_string()])
+            .expect("a changed projection commits");
+
+        assert_ne!(std::fs::read(&lockfile_path).unwrap(), bytes_before);
+    }
+
+    #[test]
+    fn a_frozen_install_refuses_to_turn_a_standalone_lockfile_into_a_union() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut standalone = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut standalone,
+            "root-pkg",
+            "1.0.0",
+            exact_package("root-pkg", "1.0.0", "root-pkg@1"),
+        );
+        let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        standalone.write_to_file(&lockfile_path).unwrap();
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &[]).unwrap();
+        coordinator.mark_frozen();
+        let on_disk = lpm_lockfile::ValidatedLockfile::read_fast(&lockfile_path).unwrap();
+
+        coordinator.stage(".", on_disk.as_lockfile().clone());
+        let staged = coordinator.staged.lock().unwrap().clone();
+        let exact = coordinator.validate_frozen_commit_locked(
+            &[".".to_string()],
+            &staged,
+            &std::collections::BTreeSet::new(),
+        );
+
+        assert!(
+            !on_disk.projects_importer_as(".", on_disk.as_lockfile()),
+            "a standalone layout never takes the shortcut"
+        );
+        let error =
+            exact.expect_err("a frozen install can't turn a standalone layout into a union");
+        assert!(error.to_string().contains("migration"), "{error}");
+    }
+
+    #[test]
+    fn unique_replay_packages_for_prefetch_deduplicates_and_orders_large_packages_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut union = lpm_lockfile::Lockfile::new();
+
+        let sri = |seed: &[u8]| {
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha512,
+                seed,
+            )
+            .to_string()
+        };
+
+        let mut small = exact_package("small-pkg", "1.0.0", "small-pkg@1");
+        small.integrity = Some(sri(b"small"));
+        small.tarball = Some("https://registry.npmjs.org/small-pkg/-/small-pkg-1.0.0.tgz".into());
+        small.unpacked_size = std::num::NonZeroU64::new(4096);
+
+        let mut huge = exact_package("huge-pkg", "2.0.0", "huge-pkg@2");
+        huge.integrity = Some(sri(b"huge"));
+        huge.tarball = Some("https://registry.npmjs.org/huge-pkg/-/huge-pkg-2.0.0.tgz".into());
+        huge.unpacked_size = std::num::NonZeroU64::new(90 * 1024 * 1024);
+
+        let mut engine_gated = exact_package("engine-pkg", "1.0.0", "engine-pkg@1");
+        engine_gated.integrity = Some(sri(b"engine"));
+        engine_gated.tarball =
+            Some("https://registry.npmjs.org/engine-pkg/-/engine-pkg-1.0.0.tgz".into());
+        engine_gated.unpacked_size = std::num::NonZeroU64::new(40 * 1024 * 1024);
+        engine_gated.node_engine = Some(">=18".into());
+
+        let mut sha1_only = exact_package("sha1-pkg", "1.0.0", "sha1-pkg@1");
+        sha1_only.integrity = Some(
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha1,
+                b"sha1",
+            )
+            .to_string(),
+        );
+        sha1_only.tarball = Some("https://registry.npmjs.org/sha1-pkg/-/sha1-pkg-1.0.0.tgz".into());
+
+        let mut app_a = lpm_lockfile::Lockfile::new();
+        add_exact_root(&mut app_a, "small-pkg", "1.0.0", small.clone());
+        add_exact_root(&mut app_a, "huge-pkg", "2.0.0", huge.clone());
+        add_exact_root(&mut app_a, "engine-pkg", "1.0.0", engine_gated);
+        add_exact_root(&mut app_a, "sha1-pkg", "1.0.0", sha1_only);
+
+        let mut app_b = lpm_lockfile::Lockfile::new();
+        add_exact_root(&mut app_b, "small-pkg", "1.0.0", small);
+        add_exact_root(&mut app_b, "huge-pkg", "2.0.0", huge);
+
+        union.absorb_importer("apps/a", app_a).unwrap();
+        union.absorb_importer("apps/b", app_b).unwrap();
+        union
+            .write_to_file(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &[]).unwrap();
+        let client = lpm_registry::RegistryClient::new();
+        let routes =
+            lpm_registry::route::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let gate_stats = super::super::GateStats::default();
+        let dependency_engine_policy = crate::engine_check::prepare_dependency_policy_in_context(
+            dir.path(),
+            dir.path(),
+            true,
+            true,
+            crate::engine_check::NodeVersionReuse::recorded(None),
+        )
+        .unwrap();
+        let prefetched = coordinator.unique_replay_packages_for_prefetch(
+            &client,
+            &routes,
+            &gate_stats,
+            &dependency_engine_policy,
+        );
+        let names: Vec<&str> = prefetched.iter().map(|pkg| pkg.name.as_str()).collect();
+        assert_eq!(names, vec!["huge-pkg", "engine-pkg", "small-pkg"]);
+    }
+
+    #[test]
+    fn staged_projection_shared_reuses_arc_and_release_evicts_cached_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/a");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut member_lock,
+            "demo",
+            "1.0.0",
+            exact_package("demo", "1.0.0", "demo@1"),
+        );
+
+        let legacy_importers = vec![("packages/a".to_string(), member_dir)];
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &legacy_importers).unwrap();
+        coordinator.stage("packages/a", member_lock);
+
+        let first = coordinator.projection_shared("packages/a").unwrap();
+        let second = coordinator.projection_shared("packages/a").unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated staged projection_shared reads must reuse the same Arc without cloning"
+        );
+
+        let toml_before = coordinator.projection_content("packages/a").unwrap();
+        assert!(
+            coordinator
+                .projection_content
+                .lock()
+                .unwrap()
+                .get("packages/a")
+                .and_then(|entry| entry.content.as_ref())
+                .is_some()
+        );
+        coordinator.release_projection_content("packages/a");
+        assert!(
+            coordinator
+                .projection_content
+                .lock()
+                .unwrap()
+                .get("packages/a")
+                .and_then(|entry| entry.content.as_ref())
+                .is_none(),
+            "release_projection_content must drop cached TOML bytes"
+        );
+        let toml_after = coordinator.projection_content("packages/a").unwrap();
+        assert_eq!(toml_before.as_ref(), toml_after.as_ref());
+    }
+
+    #[tokio::test]
+    async fn release_active_projection_content_evicts_cached_toml_for_scoped_importer() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/a");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut member_lock,
+            "demo",
+            "1.0.0",
+            exact_package("demo", "1.0.0", "demo@1"),
+        );
+
+        let legacy_importers = vec![("packages/a".to_string(), member_dir.clone())];
+        let coordinator =
+            Arc::new(WorkspaceLockfileCoordinator::new(dir.path(), &legacy_importers).unwrap());
+        coordinator.stage("packages/a", member_lock);
+
+        scope(Arc::clone(&coordinator), Arc::from("packages/a"), async {
+            let snapshot = active_lockfile_snapshot(&member_dir);
+            assert!(!snapshot.content.is_empty());
+            drop(snapshot);
+            release_active_projection_content();
+        })
+        .await;
+
+        assert!(
+            coordinator
+                .projection_content
+                .lock()
+                .unwrap()
+                .get("packages/a")
+                .and_then(|entry| entry.content.as_ref())
+                .is_none(),
+            "release_active_projection_content must clear cached projection bytes"
+        );
+    }
+
+    #[test]
+    fn workspace_warm_probe_skips_engine_constrained_optional_and_detects_missing_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_dir = tempfile::tempdir().unwrap();
+        let store_paths = lpm_store::v2::StoreV2Paths::from_lpm_root(
+            &lpm_common::LpmRoot::from_dir(lpm_dir.path()),
+        );
+        let sri = |tag: &[u8]| {
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha512,
+                tag,
+            )
+            .to_string()
+        };
+        let sri_opt = sri(b"optional-engine");
+        let sri_req = sri(b"required-dep");
+        let sri_extra = sri(b"extra-dep");
+        std::fs::create_dir_all(store_paths.object_dir(&sri_opt).unwrap()).unwrap();
+
+        let mut opt_pkg = exact_package("opt-big", "1.0.0", "opt-big@1");
+        opt_pkg.integrity = Some(sri_opt);
+        opt_pkg.optional = true;
+        opt_pkg.node_engine = Some(">=99".to_string());
+        opt_pkg.unpacked_size = std::num::NonZeroU64::new(16 * 1024 * 1024);
+
+        let mut req_pkg = exact_package("req-dep", "1.0.0", "req-dep@1");
+        req_pkg.integrity = Some(sri_req.clone());
+
+        let mut extra_pkg = exact_package("extra-dep", "1.0.0", "extra-dep@1");
+        extra_pkg.integrity = Some(sri_extra.clone());
+
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        add_exact_root(&mut lockfile, "opt-big", "1.0.0", opt_pkg);
+        add_exact_root(&mut lockfile, "req-dep", "1.0.0", req_pkg);
+        add_exact_root(&mut lockfile, "extra-dep", "1.0.0", extra_pkg);
+        lockfile
+            .write_all(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let coordinator = WorkspaceLockfileCoordinator::new(dir.path(), &[]).unwrap();
+        assert!(
+            !coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths),
+            "cached optional engine-constrained package must not mask uncached required packages"
+        );
+
+        std::fs::create_dir_all(store_paths.object_dir(&sri_req).unwrap()).unwrap();
+        assert!(
+            !coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths),
+            "missing eligible package must still return false"
+        );
+
+        std::fs::create_dir_all(store_paths.object_dir(&sri_extra).unwrap()).unwrap();
+        assert!(coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths));
+    }
+}

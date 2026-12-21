@@ -109,7 +109,7 @@ if ! printf '%s\n' "$err" | grep -qF "required focused macOS crate 'lpm-cli' was
 fi
 
 real_got="$(bash "$script" "$repo_root")"
-for must_have in lpm-cli lpm-cli-approval lpm-cli-cache lpm-cli-config lpm-cli-env lpm-cli-infra lpm-cli-mcp lpm-cli-self-update lpm-cli-sessions lpm-cli-ui lpm-cli-test-support lpm-sigstore lpm-integration-tests lpm-workspace lpm-store lpm-linker lpm-sandbox lpm-keyring lpm-cert lpm-sessions lpm-runner; do
+for must_have in lpm-cli lpm-cli-approval lpm-cli-cache lpm-cli-config lpm-cli-env lpm-cli-infra lpm-cli-install lpm-cli-mcp lpm-cli-self-update lpm-cli-sessions lpm-cli-ui lpm-cli-test-support lpm-sigstore lpm-integration-tests lpm-workspace lpm-store lpm-linker lpm-sandbox lpm-keyring lpm-cert lpm-sessions lpm-runner; do
 	if ! printf '%s\n' "$real_got" | grep -qxF "$must_have"; then
 		echo "missing expected macOS crate: $must_have" >&2
 		exit 1
