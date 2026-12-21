@@ -20705,7 +20705,7 @@ async fn install_invalidates_freshness_cache_on_lpm_linker_flip() {
 /// exited 0 — the user never learned their env was broken.
 ///
 /// The fast lane is gated by `argv_qualifies_for_fast_lane()`
-/// ([install_state.rs:681](../../crates/lpm-cli/src/install_state.rs)).
+/// ([install_state.rs:681](../../crates/lpm-cli-install/src/install_state.rs)).
 /// `--registry`, `--insecure`, `--no-skills`, `--no-security-summary`,
 /// and any other install flag disqualify it,
 /// so the bad-env repro MUST be a plain bare `lpm install` to actually

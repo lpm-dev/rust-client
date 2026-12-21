@@ -14,7 +14,10 @@ const CREDENTIAL_CRATES: [&str; 3] = [
     "crates/lpm-cli-approval/Cargo.toml",
 ];
 
-const NO_DIRECT_KEYRING_CRATES: [&str; 1] = ["crates/lpm-cli/Cargo.toml"];
+const NO_DIRECT_KEYRING_CRATES: [&str; 2] = [
+    "crates/lpm-cli/Cargo.toml",
+    "crates/lpm-cli-install/Cargo.toml",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

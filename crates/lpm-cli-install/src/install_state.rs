@@ -3134,7 +3134,8 @@ pub struct KnownInstallHashRuntimeState<'a> {
     pub libc_answers_key: Option<&'a str>,
 }
 
-pub fn write_install_hash_with_known_runtime_state(
+#[cfg(test)]
+pub(crate) fn write_install_hash_with_known_runtime_state(
     project_dir: &Path,
     hash: &str,
     linker_mode: lpm_linker::LinkerMode,

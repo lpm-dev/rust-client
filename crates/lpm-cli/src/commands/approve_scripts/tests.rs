@@ -1722,6 +1722,7 @@ async fn e2e_install_block_approve_then_script_drift_re_blocks() {
 
 #[tokio::test]
 async fn e2e_install_with_legacy_array_form_does_not_break_install() {
+    let _security_backend = ensure_security_test_backend();
     // Backwards-compat: a project with the pre-existing legacy array
     // form must still install. The strict gate sees LegacyNameOnly
     // for the listed package and treats it as approved (with a

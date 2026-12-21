@@ -145,7 +145,7 @@ pub(crate) async fn enrich_advisor_in_place(
     // happens serially after collection — single-thread, no locks.
     //
     // Concurrency cap matches the install-pipeline session's cap
-    // (`crates/lpm-cli/src/triage_advisor_session.rs::CLASSIFY_CONCURRENCY`)
+    // (`crates/lpm-cli-install/src/triage_advisor_session.rs::CLASSIFY_CONCURRENCY`)
     // so a future audit run that exhausts the user's provider's
     // rate limit fails the same way the live install would, not
     // earlier or later.

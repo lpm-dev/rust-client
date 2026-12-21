@@ -348,6 +348,9 @@ opt-level = "z"
 [profile.release.package.lpm-cli-infra]
 opt-level = "z"
 
+[profile.release.package.lpm-cli-install]
+opt-level = 3
+
 [profile.release.package.lpm-cli-mcp]
 opt-level = "z"
 

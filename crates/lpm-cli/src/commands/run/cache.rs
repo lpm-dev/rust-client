@@ -15,8 +15,13 @@ use lpm_runner::override_marker::Unkeyed;
 /// process.
 static TASK_RUNTIME_VERSIONS: LazyLock<TaskRuntimeVersions> = LazyLock::new(|| {
     #[cfg(test)]
-    lpm_cli_install::enable_test_overrides_for_cli_tests();
-    TaskRuntimeVersions::new(crate::engine_check::recorded_node_versions())
+    {
+        TaskRuntimeVersions::new(None)
+    }
+    #[cfg(not(test))]
+    {
+        TaskRuntimeVersions::new(crate::engine_check::recorded_node_versions())
+    }
 });
 
 #[derive(Clone)]

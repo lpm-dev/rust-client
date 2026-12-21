@@ -15,7 +15,6 @@ lpm-cli-self-update = { workspace = true }
 lpm-cli-ui = { workspace = true }
 lpm-common = { workspace = true }
 lpm-extractor = { workspace = true }
-lpm-global = { workspace = true }
 lpm-http = { workspace = true }
 lpm-linker = { workspace = true }
 lpm-lockfile = { workspace = true }
@@ -34,23 +33,17 @@ lpm-task = { workspace = true }
 lpm-triage-advisor = { path = "../lpm-triage-advisor" }
 lpm-vault = { workspace = true }
 lpm-workspace = { workspace = true }
-base64 = { workspace = true }
 cap-fs-ext = { workspace = true }
 cap-std = "4.0.2"
 cliclack = { workspace = true }
-console = "0.16"
 dashmap = { workspace = true }
 diffy = { workspace = true }
 dirs = { workspace = true }
-flate2 = { workspace = true }
 futures = { workspace = true }
-glob = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
-ignore = { workspace = true }
 indicatif = { workspace = true }
 memchr = "2"
-miette = { workspace = true }
 oxc_allocator = "=0.161.0"
 oxc_ast = "=0.161.0"
 oxc_ast_visit = "=0.161.0"
@@ -60,24 +53,18 @@ pathdiff = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true }
-same-file = "1"
 secrecy = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-sha1 = { workspace = true }
 sha2 = { workspace = true }
 shlex = { workspace = true }
-subtle = { workspace = true }
-tar = { workspace = true }
 tempfile = "3"
-time = { workspace = true, features = ["local-offset"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }
-url = "2"
 urlencoding = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -86,12 +73,8 @@ signal-hook = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
-    "Win32_Foundation",
-    "Win32_Security",
     "Win32_Storage_FileSystem",
-    "Win32_System_Console",
     "Win32_System_Pipes",
-    "Win32_System_Threading",
 ] }
 
 [features]
@@ -102,13 +85,15 @@ test-support = []
 
 [dev-dependencies]
 async-trait = "0.1"
+console = "0.16"
+flate2 = { workspace = true }
 lpm-cli-approval = { workspace = true, features = ["test-support"] }
 lpm-cli-config = { workspace = true, features = ["test-support"] }
+lpm-cli-install = { path = ".", features = ["test-support"] }
 lpm-cli-test-support = { workspace = true }
 lpm-common = { workspace = true, features = ["test-support"] }
 lpm-sigstore = { workspace = true, features = ["test-support"] }
-p256 = { workspace = true }
-rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
+tar = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 wiremock = "0.6"

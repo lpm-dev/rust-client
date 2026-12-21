@@ -10,7 +10,7 @@
 //!
 //! - **Category B — interruption recovery.** `Child::kill()` mid-install
 //!   (SIGKILL on Unix, `TerminateProcess` on Windows). The
-//!   [`ManifestTransaction`](../../../crates/lpm-cli/src/manifest_tx.rs)
+//!   [`ManifestTransaction`](../../../crates/lpm-cli-install/src/manifest_tx.rs)
 //!   Drop guard does NOT run on SIGKILL — the contract is that the
 //!   next `lpm install` converges via the invalidated
 //!   `.lpm/install-hash`.
@@ -994,7 +994,7 @@ async fn two_concurrent_global_installs_serialize_via_global_tx_lock() {
 /// **B.1 — SIGKILL mid-install leaves no `.lpm/install-hash`.**
 ///
 /// `ManifestTransaction`'s Drop guard does NOT run on SIGKILL (per
-/// [manifest_tx.rs:32-43](../../../crates/lpm-cli/src/manifest_tx.rs)),
+/// [manifest_tx.rs:32-43](../../../crates/lpm-cli-install/src/manifest_tx.rs)),
 /// so the contract isn't "rollback fires" — it's "the install-hash
 /// freshness cache wasn't written yet". The hash is the LAST file the
 /// pipeline writes (post-`run_with_options` success), so a kill
@@ -1315,7 +1315,7 @@ fn assert_lockfile_well_formed_or_absent(project_dir: &std::path::Path, context:
 /// SIGKILL bypasses Drop entirely (unkillable rollback); panic does
 /// NOT — Rust's default `panic = "unwind"` runs every Drop on the
 /// stack during the unwind. The
-/// [`ManifestTransaction`](../../../crates/lpm-cli/src/manifest_tx.rs)
+/// [`ManifestTransaction`](../../../crates/lpm-cli-install/src/manifest_tx.rs)
 /// guard at [install.rs:10863](../../../crates/lpm-cli/src/commands/install.rs#L10863)
 /// snapshots `package.json` + `lpm.lock` + `lpm.lockb` at construction
 /// and restores them in its `Drop` impl unless `tx.commit()` ran. A
@@ -3243,7 +3243,7 @@ async fn malformed_registry_json_fails_without_manifest_or_lockfile_mutation() {
 /// hash (which matches a `*`-placeholder manifest the user never
 /// wrote) and skip the resolve — a silent data-loss path.
 /// `.lpm/install-hash` lives in the transaction's invalidate-set
-/// (per [`manifest_tx.rs`](../../../crates/lpm-cli/src/manifest_tx.rs))
+/// (per [`manifest_tx.rs`](../../../crates/lpm-cli-install/src/manifest_tx.rs))
 /// precisely to foreclose this.
 ///
 /// Note this is the **panic** variant of the row (`after-install`

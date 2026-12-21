@@ -1,13 +1,14 @@
-#![cfg(feature = "test-support")]
-
 use lpm_cli_install::build_state::{
     BUILD_STATE_VERSION, BuildState, read_build_state, write_build_state,
 };
 use lpm_cli_install::engine_check::recorded_node_versions;
+use lpm_cli_install::install_state::check_install_state_with_content;
 
 #[test]
 fn test_support_overrides_stay_inactive_until_explicit_opt_in() {
     let home = tempfile::tempdir().expect("isolated LPM_HOME tempdir");
+    std::fs::write(home.path().join("config.toml"), "linker = \"isolated\"\n")
+        .expect("write isolated global config.toml");
     let _env = lpm_cli_test_support::test_env::ScopedEnv::update([(
         "LPM_HOME",
         Some(home.path().as_os_str().to_owned()),
@@ -19,6 +20,25 @@ fn test_support_overrides_stay_inactive_until_explicit_opt_in() {
     );
 
     let project_before = tempfile::tempdir().expect("project tempdir before opt-in");
+    let pkg_json = r#"{"name":"isolation-check"}"#;
+    std::fs::write(project_before.path().join("package.json"), pkg_json).unwrap();
+    std::fs::write(project_before.path().join("lpm.lock"), "").unwrap();
+    std::fs::create_dir_all(project_before.path().join("node_modules")).unwrap();
+    let hoisted_hash = lpm_cli_install::install_state::compute_install_hash(pkg_json, "");
+    let hash_file = format!(
+        "{hoisted_hash}\ns:{}\nk:{}\nr:{}\nw:{}\n",
+        lpm_linker::BIN_SHIM_FORMAT,
+        lpm_store::v2::GraphKey::SCHEMA_VERSION,
+        lpm_security::INSTALL_SCRIPT_RULES,
+        lpm_cli_install::install_state::WORKSPACE_LINK_LAYOUT,
+    );
+    std::fs::create_dir_all(project_before.path().join(".lpm")).unwrap();
+    std::fs::write(project_before.path().join(".lpm/install-hash"), &hash_file).unwrap();
+    assert!(
+        !check_install_state_with_content(project_before.path(), pkg_json).up_to_date,
+        "without opt-in, check_install_state_with_content must honor LPM_HOME/config.toml linker = isolated"
+    );
+
     let state = BuildState {
         state_version: BUILD_STATE_VERSION,
         blocked_set_fingerprint: "sha256-before".to_string(),
@@ -41,6 +61,10 @@ fn test_support_overrides_stay_inactive_until_explicit_opt_in() {
     assert!(
         recorded_node_versions().is_none(),
         "after explicit opt-in, recorded_node_versions must return None for unit-test isolation"
+    );
+    assert!(
+        check_install_state_with_content(project_before.path(), pkg_json).up_to_date,
+        "after explicit opt-in, check_install_state_with_content must ignore LPM_HOME/config.toml and use GlobalConfig::empty()"
     );
     assert!(
         read_build_state(project_before.path()).is_none(),
