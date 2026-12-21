@@ -751,6 +751,14 @@ test("Linux runs the lpm-rs and lpm-sigstore unit tests built as they ship, with
       `only lpm-cli may forward lpm-sigstore/internal-test-sigstore-mock (found in crates/${dir}/Cargo.toml)`,
     );
   }
+
+  const cliManifest = fs.readFileSync(path.join(repoRoot, "crates/lpm-cli/Cargo.toml"), "utf8");
+  const cliNormalDeps = cliManifest.split(/^\[dev-dependencies\]$/m)[0];
+  assert.doesNotMatch(
+    cliNormalDeps,
+    /test-support/,
+    "crates/lpm-cli/Cargo.toml must keep test-support features strictly in [dev-dependencies]",
+  );
 });
 
 test("each cargo build cache belongs to one job, so one job's first save can't freeze another's build", () => {

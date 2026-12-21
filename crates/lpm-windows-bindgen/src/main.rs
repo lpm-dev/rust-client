@@ -1,4 +1,4 @@
-//! Regenerates the Windows API bindings that `lpm-cli` commits.
+//! Regenerates the Windows API bindings that `lpm-cli-approval` commits.
 //!
 //! Run `cargo run --locked -p lpm-windows-bindgen` after changing a filter
 //! file or bumping `windows-bindgen`. The metadata comes bundled with

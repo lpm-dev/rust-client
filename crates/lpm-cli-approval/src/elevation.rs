@@ -84,7 +84,7 @@ pub fn run_current_exe_helper(
 }
 
 /// Runs `exe`, an LPM executable, elevated as the privileged `helper`.
-pub(crate) fn run_exe_helper(
+pub fn run_exe_helper(
     exe: &Path,
     args: &[String],
     prompt: &str,
@@ -288,7 +288,7 @@ fn wide_str(value: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-pub(crate) fn quote_windows_args(args: &[String]) -> String {
+pub fn quote_windows_args(args: &[String]) -> String {
     args.iter()
         .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()

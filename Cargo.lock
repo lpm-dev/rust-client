@@ -3729,6 +3729,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "libc",
+ "lpm-cli-approval",
  "lpm-cli-config",
  "lpm-cli-test-support",
  "lpm-cli-ui",

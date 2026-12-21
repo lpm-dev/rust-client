@@ -877,7 +877,6 @@ impl ChildIoAudit {
             in_sandbox: relative.starts_with("crates/lpm-sandbox/src/"),
             in_runner: relative.starts_with("crates/lpm-runner/src/"),
             in_cli: relative.starts_with("crates/lpm-cli/src/")
-                || relative.starts_with("crates/lpm-cli-approval/src/")
                 || relative.starts_with("crates/lpm-sigstore/src/")
                 || (relative.starts_with("crates/lpm-cli-")
                     && !relative.starts_with("crates/lpm-cli-test-support/")),

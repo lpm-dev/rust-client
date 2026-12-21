@@ -108,6 +108,9 @@ fn canonical_policy_parent(path: &Path, default_path: &Path) -> Result<PathBuf, 
 
 #[cfg(all(unix, not(any(debug_assertions, test))))]
 fn validate_managed_policy_parent_authority(path: &Path) -> Result<(), LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(());
+    }
     let default_path = Path::new(DEFAULT_SECURITY_POLICY_PATH);
     let parent = canonical_policy_parent(path, default_path)?;
     let mut current = Some(parent.as_path());
@@ -120,6 +123,9 @@ fn validate_managed_policy_parent_authority(path: &Path) -> Result<(), LpmError>
 
 #[cfg(all(windows, not(any(debug_assertions, test))))]
 fn validate_managed_policy_parent_authority(path: &Path) -> Result<(), LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(());
+    }
     let default_path = PathBuf::from(DEFAULT_SECURITY_POLICY_PATH);
     if path != default_path {
         return Err(managed_policy_error(
@@ -163,25 +169,25 @@ const WINDOWS_POLICY_DIRECTORY_SECURITY: &str =
 
 fn ensure_policy_parent_for_write(path: &Path) -> Result<(), LpmError> {
     #[cfg(all(windows, not(any(debug_assertions, test))))]
-    reclaim_windows_policy_location(path, true)?;
-    #[cfg(not(all(windows, not(any(debug_assertions, test)))))]
-    {
-        let Some(parent) = path.parent() else {
-            return Err(managed_policy_error(
-                path,
-                "must have a managed parent directory",
-            ));
-        };
-        #[cfg(unix)]
-        let parent_existed = parent.exists();
-        std::fs::create_dir_all(parent)
-            .map_err(|err| privileged_policy_io_error(path, "prepare", err))?;
-        #[cfg(unix)]
-        if !parent_existed {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
-                .map_err(|err| privileged_policy_io_error(path, "secure parent for", err))?;
-        }
+    if !crate::test_overrides_enabled() {
+        reclaim_windows_policy_location(path, true)?;
+        return validate_managed_policy_parent_authority(path);
+    }
+    let Some(parent) = path.parent() else {
+        return Err(managed_policy_error(
+            path,
+            "must have a managed parent directory",
+        ));
+    };
+    #[cfg(unix)]
+    let parent_existed = parent.exists();
+    std::fs::create_dir_all(parent)
+        .map_err(|err| privileged_policy_io_error(path, "prepare", err))?;
+    #[cfg(unix)]
+    if !parent_existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
+            .map_err(|err| privileged_policy_io_error(path, "secure parent for", err))?;
     }
     validate_managed_policy_parent_authority(path)
 }
@@ -441,7 +447,9 @@ fn give_windows_policy_to_administrators(path: &Path) -> Result<(), LpmError> {
 )]
 fn prepare_policy_location(path: &Path) -> Result<(), LpmError> {
     #[cfg(all(windows, not(any(debug_assertions, test))))]
-    reclaim_windows_policy_location(path, false)?;
+    if !crate::test_overrides_enabled() {
+        reclaim_windows_policy_location(path, false)?;
+    }
     #[cfg(not(all(windows, not(any(debug_assertions, test)))))]
     let _ = path;
     Ok(())
@@ -596,7 +604,9 @@ fn write_managed_policy_value(path: &Path, value: &toml::Value) -> Result<(), Lp
     )
     .map_err(|err| privileged_policy_io_error(path, "write", err))?;
     #[cfg(all(windows, not(any(debug_assertions, test))))]
-    give_windows_policy_to_administrators(path)?;
+    if !crate::test_overrides_enabled() {
+        give_windows_policy_to_administrators(path)?;
+    }
     validate_managed_policy_authority(path)
 }
 
@@ -887,6 +897,9 @@ fn validate_root_owned_path(path: &Path, expect_dir: bool) -> Result<(), LpmErro
 
 #[cfg(all(unix, not(any(debug_assertions, test))))]
 fn validate_managed_policy_authority(path: &Path) -> Result<(), LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(());
+    }
     let default_path = Path::new(DEFAULT_SECURITY_POLICY_PATH);
     let canonical = canonical_policy_path(path, default_path)?;
 
@@ -1093,6 +1106,9 @@ fn validate_windows_admin_owned_path(path: &Path, expect_dir: bool) -> Result<()
 
 #[cfg(all(windows, not(any(debug_assertions, test))))]
 fn validate_managed_policy_authority(path: &Path) -> Result<(), LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(());
+    }
     let canonical = std::fs::canonicalize(path)?;
     let default_path = PathBuf::from(DEFAULT_SECURITY_POLICY_PATH);
     let canonical_default = std::fs::canonicalize(&default_path)?;

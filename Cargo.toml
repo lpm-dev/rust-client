@@ -340,9 +340,6 @@ opt-level = "z"
 [profile.release.package.lpm-cli-sessions]
 opt-level = "z"
 
-[profile.release.package.lpm-cli-approval]
-opt-level = "z"
-
 [profile.release.package.lpm-cli-ui]
 opt-level = "z"
 

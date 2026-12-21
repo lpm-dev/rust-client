@@ -47,6 +47,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Shell",
@@ -62,6 +63,7 @@ portable-linux = ["lpm-keyring/vendored"]
 test-support = ["dep:lpm-cli-test-support", "lpm-cli-config/test-support"]
 
 [dev-dependencies]
+lpm-cli-approval = { path = ".", features = ["test-support"] }
 lpm-cli-config = { workspace = true, features = ["test-support"] }
 lpm-cli-test-support = { workspace = true }
 tempfile = "3"

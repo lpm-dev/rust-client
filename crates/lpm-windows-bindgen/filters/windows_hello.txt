@@ -1,4 +1,4 @@
-// Windows Hello approval in crates/lpm-cli/src/security_approval/native_auth.rs.
+// Windows Hello approval in crates/lpm-cli-approval/src/security_approval/native_auth.rs.
 
 Windows.Security.Credentials.UI.UserConsentVerifier
 Windows.Security.Credentials.UI.UserConsentVerifierAvailability
