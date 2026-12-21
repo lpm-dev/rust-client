@@ -200,7 +200,7 @@ pub async fn run(
     // The install tidy runs does no skill work, so the skills of the
     // packages it removed are unlinked here.
     let dependency_skills = (!removed.is_empty()).then(|| {
-        crate::commands::install::reconcile_dependency_skills(
+        crate::commands::install_host::reconcile_dependency_skills(
             project_dir,
             crate::lpm_skills_config::LpmSkillsPreference::Config,
             InstallOmitPolicy::default(),

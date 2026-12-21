@@ -1441,7 +1441,7 @@ where
     let transaction = crate::trust_snapshot::scope_install(ACTIVE_PROJECT_INSTALL_ROOT.scope(
         canonical_root.clone(),
         async {
-            crate::release_plan::ensure_no_pending_release_transaction(&canonical_root)?;
+            super::host::install_host().ensure_no_pending_release_transaction(&canonical_root)?;
             crate::install_recovery::scope(&canonical_root, project_directory, future).await
         },
     ));

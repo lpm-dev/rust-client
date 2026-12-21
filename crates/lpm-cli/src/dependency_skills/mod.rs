@@ -1181,7 +1181,7 @@ pub(crate) async fn fetch_global_lpm_dev_skills(
     client: &lpm_registry::RegistryClient,
 ) -> Vec<(
     global::GlobalPackage,
-    crate::commands::install::FetchedPackageSkills,
+    crate::commands::install_host::FetchedPackageSkills,
 )> {
     let wanted: Vec<global::GlobalPackage> = global
         .lpm_dev_sets_to_fetch(policy, settings)
@@ -1195,7 +1195,7 @@ pub(crate) async fn fetch_global_lpm_dev_skills(
         .iter()
         .map(|package| (package.name.as_str(), package.version.as_str()))
         .collect();
-    let fetched = crate::commands::install::fetch_published_skills(client, &packages).await;
+    let fetched = crate::commands::install_host::fetch_published_skills(client, &packages).await;
     drop(packages);
     wanted.into_iter().zip(fetched).collect()
 }

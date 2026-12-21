@@ -350,7 +350,7 @@ async fn run_selected_workspace_install(
                 emit_workspace_install_report(
                     &workspace.root,
                     &[],
-                    &crate::dependency_skills::ReconcileReport::default(),
+                    &super::host::InstallDependencySkillsReport::default(),
                     options.json_output,
                     options.timing,
                     timing_detail_mode,
@@ -1310,9 +1310,9 @@ async fn run_selected_workspace_install(
         }
 
         let dependency_skills = if super::dependency_skills_deferred() {
-            crate::dependency_skills::ReconcileReport::default()
+            super::host::InstallDependencySkillsReport::default()
         } else {
-            super::reconcile_dependency_skills(
+            super::host::install_host().reconcile_dependency_skills(
                 &workspace_root,
                 options.lpm_skills_preference,
                 options.omit_policy,
@@ -1333,7 +1333,7 @@ async fn run_selected_workspace_install(
                     duration_ms(command_started.elapsed()),
                 );
             } else if !options.json_output {
-                crate::dependency_skills::print_report(&dependency_skills);
+                dependency_skills.print();
             }
         }
         let _ = tokio::time::timeout(
@@ -3118,7 +3118,7 @@ const TARGET_REPORT_FIELDS: &[&str] = &[
 fn emit_workspace_install_report(
     workspace_root: &Path,
     outcomes: &[WorkspaceInstallOutcome],
-    dependency_skills: &crate::dependency_skills::ReconcileReport,
+    dependency_skills: &super::host::InstallDependencySkillsReport,
     json_output: bool,
     emit_timing: bool,
     timing_detail_mode: TimingDetailMode,
@@ -3167,12 +3167,7 @@ fn emit_workspace_install_report(
                 "failed": 0,
             },
         });
-        if !dependency_skills.is_quiet() || dependency_skills.unchanged > 0 {
-            report["dependency_skills"] = crate::dependency_skills::report_json(dependency_skills);
-        }
-        if !dependency_skills.warnings.is_empty() {
-            report["warnings"] = serde_json::json!(dependency_skills.warnings);
-        }
+        dependency_skills.attach_to_json(&mut report);
         super::lockfile_libc::attach_to_report(&mut report);
         lpm_cli_ui::oidc_warnings::attach_spent_by_the_firewall_warning(&mut report);
         attach_aggregate_telemetry(
@@ -3192,7 +3187,7 @@ fn emit_workspace_install_report(
             outcomes.len(),
             if outcomes.len() == 1 { "" } else { "s" },
         ));
-        crate::dependency_skills::print_report(dependency_skills);
+        dependency_skills.print();
     }
 }
 

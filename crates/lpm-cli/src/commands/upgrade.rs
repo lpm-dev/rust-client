@@ -944,7 +944,7 @@ pub async fn run(
 
     let completion = install_result?;
     let dependency_skills = reconciles_skills.then(|| {
-        crate::commands::install::reconcile_dependency_skills(
+        crate::commands::install_host::reconcile_dependency_skills(
             project_dir,
             crate::lpm_skills_config::LpmSkillsPreference::Config,
             crate::commands::install::InstallOmitPolicy::default(),
@@ -1386,7 +1386,7 @@ fn emit_upgrade_json(
         json["security"] = security;
     }
     if let Some(reconciled) = dependency_skills {
-        crate::commands::install::attach_dependency_skills(&mut json, reconciled);
+        crate::commands::install_host::attach_dependency_skills(&mut json, reconciled);
     }
     crate::commands::install::attach_lockfile_libc_report(&mut json);
     let encoded = serde_json::to_string_pretty(&json).map_err(|error| {

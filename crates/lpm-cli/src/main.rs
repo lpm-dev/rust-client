@@ -91,9 +91,13 @@ pub(crate) use lpm_common::directory_transaction;
 pub(crate) mod test_env {
     use std::ffi::OsString;
 
-    pub(crate) use lpm_cli_test_support::test_env::alone_in_a_process;
+    pub(crate) fn alone_in_a_process(path: &str) -> bool {
+        crate::commands::install_host::register();
+        lpm_cli_test_support::test_env::alone_in_a_process(path)
+    }
 
     pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
+        crate::commands::install_host::register();
         lpm_cli_approval::enable_test_overrides_for_cli_tests();
         lpm_cli_infra::vercel::disable_client_pooling_for_tests();
         lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
@@ -110,6 +114,7 @@ pub(crate) mod test_env {
         where
             I: IntoIterator<Item = (&'static str, OsString)>,
         {
+            crate::commands::install_host::register();
             lpm_cli_approval::enable_test_overrides_for_cli_tests();
             lpm_cli_infra::vercel::disable_client_pooling_for_tests();
             lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
@@ -122,6 +127,7 @@ pub(crate) mod test_env {
         where
             I: IntoIterator<Item = (&'static str, Option<OsString>)>,
         {
+            crate::commands::install_host::register();
             lpm_cli_approval::enable_test_overrides_for_cli_tests();
             lpm_cli_infra::vercel::disable_client_pooling_for_tests();
             lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
@@ -472,6 +478,7 @@ fn main() -> Result<()> {
     enforce_macos_minimum_version();
     configure_process_allocator();
     commands::install::register_allocator_trimmer(trim_allocator_after_phase);
+    commands::install_host::register();
     install_masking_panic_hook();
 
     // dhat profiler must be the first live value because it instruments the

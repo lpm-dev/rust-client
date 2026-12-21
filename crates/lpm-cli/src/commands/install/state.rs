@@ -819,7 +819,7 @@ pub(super) async fn run_install_freshness_phase(
                     || selected_package_skills(&packages)?
                         .iter()
                         .all(|(name, version)| {
-                            crate::commands::skills::package::version_is_materialized(
+                            super::host::install_host().package_skill_version_is_materialized(
                                 input.project_dir,
                                 name,
                                 version,

@@ -427,7 +427,7 @@ fn strict_ssl_warning_is_pending(routes: &lpm_registry::RouteTable) -> bool {
 #[tokio::test]
 async fn an_up_to_date_install_that_sends_nothing_builds_no_client_and_warns_about_no_npmrc_setting()
  {
-    let (_home, _env, routes) = routes_under_user_npmrc(|_| "strict-ssl=false\n".to_string());
+    let (home, _env, routes) = routes_under_user_npmrc(|_| "strict-ssl=false\n".to_string());
     let base = lpm_registry::RegistryClient::new();
     let client = crate::commands::install::state::UpToDateRequestClient::new(&base, Some(&routes));
 
@@ -442,6 +442,21 @@ async fn an_up_to_date_install_that_sends_nothing_builds_no_client_and_warns_abo
         true,
     )
     .await;
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let direct = std::collections::BTreeSet::new();
+    let skill_warnings = crate::commands::install::skills::install_project_skills(
+        crate::commands::install::skills::ProjectSkills {
+            client: &client,
+            project_dir: &project,
+            dependencies: &[],
+            direct: &direct,
+            package_skills: true,
+            managed_skills: false,
+            json_output: true,
+        },
+    )
+    .await;
 
     attribution
         .completion
@@ -450,6 +465,7 @@ async fn an_up_to_date_install_that_sends_nothing_builds_no_client_and_warns_abo
     assert_eq!(attribution.warning, None);
 
     assert!(warnings.is_empty());
+    assert!(skill_warnings.is_empty());
     assert!(strict_ssl_warning_is_pending(&routes));
 }
 

@@ -107,7 +107,7 @@ pub(super) fn build_managed_install_graph(
 
 /// Where an install's LPM.dev requests get their client. Each request asks
 /// for it only once it knows it has something to send.
-pub(super) trait InstallRequestClient {
+pub trait InstallRequestClient {
     fn request_client(&self) -> Result<&RegistryClient, LpmError>;
 }
 
@@ -179,10 +179,10 @@ impl InstallCompletion {
 }
 
 /// What reporting a finished install's Pool use came to.
-pub(super) struct PoolAttribution {
+pub struct PoolAttribution {
     /// The accounting-limit warning, for a JSON report to list.
-    pub(super) warning: Option<String>,
-    pub(super) completion: InstallCompletion,
+    pub warning: Option<String>,
+    pub completion: InstallCompletion,
 }
 
 impl PoolAttribution {
@@ -190,7 +190,7 @@ impl PoolAttribution {
     /// accounting limit comes back as a warning for a JSON report to list
     /// when `listed`, and is printed otherwise, as [`pool_limit_warning`]
     /// does; any failure leaves the attribution unconfirmed.
-    pub(super) fn from_report(
+    pub fn from_report(
         reported: Result<lpm_registry::PoolInstallReport, LpmError>,
         listed: bool,
     ) -> Self {
