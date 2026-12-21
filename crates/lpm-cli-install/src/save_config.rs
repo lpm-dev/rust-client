@@ -70,18 +70,18 @@ impl SaveConfigLoader {
     pub fn load_for_project(project_dir: &Path) -> Result<SaveConfig, LpmError> {
         let project_path = project_dir.join("lpm.toml");
         let project = read_save_keys_from_project_file(&project_path)?;
-        let workspace = match lpm_workspace::find_workspace_location(project_dir) {
-            Ok(Some(location))
-                if location.undeclared_project.is_none()
-                    && !lpm_workspace::is_same_directory(&location.root, project_dir) =>
+        let workspace = match crate::workspace_discovery_cache::find_project_workspace(project_dir)
+        {
+            Ok(Some(ws))
+                if ws.declared && !lpm_workspace::is_same_directory(&ws.root, project_dir) =>
             {
                 if project.save_prefix.is_some() || project.save_exact.is_some() {
                     lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
                         &project_path,
-                        &location.root,
+                        &ws.root,
                     );
                 }
-                read_save_keys_from_project_file(&location.root.join("lpm.toml"))?
+                read_save_keys_from_project_file(&ws.root.join("lpm.toml"))?
             }
             _ => RawSaveKeys::default(),
         };

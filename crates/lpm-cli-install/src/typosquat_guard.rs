@@ -486,7 +486,10 @@ fn error_context(
                 source: finding.source,
             })
             .collect(),
-        config_path: project_dir.join("lpm.toml").display().to_string(),
+        config_path: typosquat_policy_target_dir(project_dir)
+            .join("lpm.toml")
+            .display()
+            .to_string(),
         allow_example,
         suggested_command,
         cancelled,
@@ -537,21 +540,49 @@ pub fn locked_direct_names(project_dir: &Path) -> BTreeSet<String> {
     names
 }
 
+fn workspace_root_respects_home_boundary(project_dir: &Path, workspace_root: &Path) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return true;
+    };
+    let canon_home = home.canonicalize().unwrap_or(home);
+    let canon_ws = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canon_proj = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    if canon_proj == canon_home {
+        return true;
+    }
+    !canon_home.starts_with(&canon_ws)
+}
+
+fn owning_workspace_root_for_policy(project_dir: &Path) -> Option<PathBuf> {
+    let ws = crate::workspace_discovery_cache::find_project_workspace(project_dir)
+        .ok()
+        .flatten()?;
+    if !ws.declared
+        || lpm_workspace::is_same_directory(&ws.root, project_dir)
+        || !workspace_root_respects_home_boundary(project_dir, &ws.root)
+    {
+        return None;
+    }
+    Some(ws.root)
+}
+
+fn typosquat_policy_target_dir(project_dir: &Path) -> PathBuf {
+    owning_workspace_root_for_policy(project_dir).unwrap_or_else(|| project_dir.to_path_buf())
+}
+
 impl TyposquatPolicy {
     fn load(project_dir: &Path) -> Result<Self, LpmError> {
         let path = project_dir.join("lpm.toml");
         let mut policy = Self::load_from_file(&path)?;
-        if let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir)
-            && location.undeclared_project.is_none()
-            && !lpm_workspace::is_same_directory(&location.root, project_dir)
-        {
+        if let Some(ws_root) = owning_workspace_root_for_policy(project_dir) {
             if !policy.allow.is_empty() {
-                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
-                    &path,
-                    &location.root,
-                );
+                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(&path, &ws_root);
             }
-            let ws_policy = Self::load_from_file(&location.root.join("lpm.toml"))?;
+            let ws_policy = Self::load_from_file(&ws_root.join("lpm.toml"))?;
             policy.allow.extend(ws_policy.allow);
         }
         Ok(policy)
@@ -660,7 +691,8 @@ fn append_allow_entry(
     similar_to: &str,
     reason: &str,
 ) -> Result<(), LpmError> {
-    let path = project_dir.join("lpm.toml");
+    let target_dir = typosquat_policy_target_dir(project_dir);
+    let path = target_dir.join("lpm.toml");
     let raw = match lpm_common::read_text_file_capped_nofollow(
         &path,
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,

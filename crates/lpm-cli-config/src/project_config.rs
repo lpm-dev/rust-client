@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use lpm_common::LpmError;
 use schemars::JsonSchema;
@@ -104,7 +104,7 @@ impl JsonSchema for ResolutionModeSetting {
     fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "pattern": "^(?i)(highest|lowest-direct)$",
+            "pattern": "^\\s*([Hh][Ii][Gg][Hh][Ee][Ss][Tt]|[Ll][Oo][Ww][Ee][Ss][Tt]-[Dd][Ii][Rr][Ee][Cc][Tt])\\s*$",
             "examples": ["highest", "lowest-direct"]
         })
     }
@@ -126,7 +126,7 @@ impl JsonSchema for ProjectPmOnFailSetting {
     fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "pattern": "^(?i)(ignore|warn|error)$",
+            "pattern": "^\\s*([Ii][Gg][Nn][Oo][Rr][Ee]|[Ww][Aa][Rr][Nn]|[Ee][Rr][Rr][Oo][Rr])\\s*$",
             "examples": ["ignore", "warn", "error"]
         })
     }
@@ -148,7 +148,10 @@ impl JsonSchema for PreferOfflineBoolOrString {
         schemars::json_schema!({
             "anyOf": [
                 { "type": "boolean" },
-                { "type": "string", "pattern": "^(?i)\\s*(true|false|1|0|yes|no|on|off|enabled|disabled)\\s*$" }
+                {
+                    "type": "string",
+                    "pattern": "^\\s*([Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|1|0|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]|[Dd][Ii][Ss][Aa][Bb][Ll][Ee][Dd])\\s*$"
+                }
             ]
         })
     }
@@ -192,7 +195,7 @@ impl JsonSchema for PositiveIntOrString {
         schemars::json_schema!({
             "anyOf": [
                 { "type": "integer", "minimum": 1 },
-                { "type": "string", "pattern": "^[1-9][0-9]*$" }
+                { "type": "string", "pattern": "^0*[1-9][0-9]*$" }
             ]
         })
     }
@@ -248,8 +251,7 @@ impl JsonSchema for SandboxModeSetting {
     fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "pattern": "^(?i)(default|strict|none)$",
-            "examples": ["default", "strict", "none"]
+            "enum": ["default", "strict", "none"]
         })
     }
 }
@@ -331,45 +333,147 @@ pub fn generate_schema() -> serde_json::Value {
     serde_json::to_value(&schema).expect("schema serializes to JSON")
 }
 
+const RACY_CACHE_WINDOW: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileCacheStamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
     ctime: i64,
     #[cfg(unix)]
     ctime_nsec: i64,
+    #[cfg(windows)]
+    created: Option<SystemTime>,
+    #[cfg(windows)]
+    file_attributes: u32,
 }
 
 impl FileCacheStamp {
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
 
         Self {
             len: meta.len(),
             modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
             #[cfg(unix)]
             ino: meta.ino(),
             #[cfg(unix)]
             ctime: meta.ctime(),
             #[cfg(unix)]
             ctime_nsec: meta.ctime_nsec(),
+            #[cfg(windows)]
+            created: meta.created().ok(),
+            #[cfg(windows)]
+            file_attributes: meta.file_attributes(),
         }
+    }
+
+    fn is_outside_racy_window(&self) -> bool {
+        let Some(modified) = self.modified else {
+            return false;
+        };
+        SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= RACY_CACHE_WINDOW)
     }
 }
 
 #[derive(Clone)]
 struct CachedProjectToml {
     stamp: FileCacheStamp,
-    table: toml::map::Map<String, toml::Value>,
+    table: Arc<toml::map::Map<String, toml::Value>>,
 }
 
 fn project_toml_cache() -> &'static Mutex<HashMap<PathBuf, CachedProjectToml>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedProjectToml>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_project_toml_table_shared(
+    path: &Path,
+) -> Result<Option<Arc<toml::map::Map<String, toml::Value>>>, LpmError> {
+    let cached_entry = project_toml_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(path).cloned());
+
+    if let Some(cached) = cached_entry {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                let stamp = FileCacheStamp::from_metadata(&meta);
+                if cached.stamp == stamp && stamp.is_outside_racy_window() {
+                    return Ok(Some(cached.table));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(mut cache) = project_toml_cache().lock() {
+                    cache.remove(path);
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+
+    let (raw, meta) = match lpm_common::read_text_regular_file_capped_with_metadata(
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(result) => result,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+            if let Ok(mut cache) = project_toml_cache().lock()
+                && !cache.is_empty()
+            {
+                cache.remove(path);
+            }
+            return Ok(None);
+        }
+        Err(error) => {
+            if let Ok(mut cache) = project_toml_cache().lock()
+                && !cache.is_empty()
+            {
+                cache.remove(path);
+            }
+            return Err(LpmError::Config(error.to_string()));
+        }
+    };
+    let table = match parse_and_validate_project_toml_str(&raw, path) {
+        Ok(table) => Arc::new(table),
+        Err(error) => {
+            if let Ok(mut cache) = project_toml_cache().lock()
+                && !cache.is_empty()
+            {
+                cache.remove(path);
+            }
+            return Err(error);
+        }
+    };
+    let stamp = FileCacheStamp::from_metadata(&meta);
+    if stamp.is_outside_racy_window()
+        && let Ok(mut cache) = project_toml_cache().lock()
+    {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedProjectToml {
+                stamp,
+                table: Arc::clone(&table),
+            },
+        );
+    }
+    Ok(Some(table))
 }
 
 /// Load and strictly validate a repository `lpm.toml` file.
@@ -381,61 +485,12 @@ fn project_toml_cache() -> &'static Mutex<HashMap<PathBuf, CachedProjectToml>> {
 pub fn load_project_toml_table(
     path: &Path,
 ) -> Result<Option<toml::map::Map<String, toml::Value>>, LpmError> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            let stamp = FileCacheStamp::from_metadata(&meta);
-            if let Ok(cache) = project_toml_cache().lock()
-                && let Some(cached) = cache.get(path)
-                && cached.stamp == stamp
-            {
-                return Ok(Some(cached.table.clone()));
-            }
-        }
-        Ok(_) => {
-            // Non-regular file (FIFO, socket, dir): let the bounded regular-file
-            // reader return its structured error without blocking on `open`.
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Ok(mut cache) = project_toml_cache().lock() {
-                cache.remove(path);
-            }
-            return Ok(None);
-        }
-        Err(_) => {}
-    }
-
-    let (raw, meta) = match lpm_common::read_text_regular_file_capped_with_metadata(
-        path,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) {
-        Ok(result) => result,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
-            if let Ok(mut cache) = project_toml_cache().lock() {
-                cache.remove(path);
-            }
-            return Ok(None);
-        }
-        Err(error) => return Err(LpmError::Config(error.to_string())),
-    };
-    let table = parse_and_validate_project_toml_str(&raw, path)?;
-    if let Ok(mut cache) = project_toml_cache().lock() {
-        if cache.len() >= 128 {
-            cache.clear();
-        }
-        cache.insert(
-            path.to_path_buf(),
-            CachedProjectToml {
-                stamp: FileCacheStamp::from_metadata(&meta),
-                table: table.clone(),
-            },
-        );
-    }
-    Ok(Some(table))
+    Ok(load_project_toml_table_shared(path)?.map(|arc| (*arc).clone()))
 }
 
 /// Load and strictly validate `<dir>/lpm.toml` if present.
 pub fn validate_project_toml_dir(dir: &Path) -> Result<(), LpmError> {
-    let _ = load_project_toml_table(&dir.join("lpm.toml"))?;
+    let _ = load_project_toml_table_shared(&dir.join("lpm.toml"))?;
     Ok(())
 }
 
@@ -512,11 +567,14 @@ pub fn validate_project_toml_table(
                         value.type_str()
                     ))
                 })?;
-                if !s.eq_ignore_ascii_case("highest") && !s.eq_ignore_ascii_case("lowest-direct") {
+                let trimmed = s.trim();
+                if !trimmed.eq_ignore_ascii_case("highest")
+                    && !trimmed.eq_ignore_ascii_case("lowest-direct")
+                {
                     return Err(LpmError::Config(format!(
                         "{}: invalid `resolution-mode` `{}`; expected \"highest\" or \"lowest-direct\"",
                         path.display(),
-                        truncate_key_for_display(s)
+                        truncate_key_for_display(trimmed)
                     )));
                 }
             }
@@ -528,21 +586,21 @@ pub fn validate_project_toml_table(
                         value.type_str()
                     ))
                 })?;
-                if s.eq_ignore_ascii_case("download") {
+                let trimmed = s.trim();
+                if trimmed.eq_ignore_ascii_case("download") {
                     return Err(LpmError::Config(format!(
-                        "{}: `pm-on-fail = \"download\"` is not allowed in repository lpm.toml; \
-                         set it in `~/.lpm/config.toml` instead",
+                        "{}: `pm-on-fail = \"download\"` is a machine-global opt-in and cannot be enabled from a repository lpm.toml; set it in ~/.lpm/config.toml (`lpm config set pm-on-fail download`) or `LPM_PM_ON_FAIL=download`",
                         path.display()
                     )));
                 }
-                if !s.eq_ignore_ascii_case("ignore")
-                    && !s.eq_ignore_ascii_case("warn")
-                    && !s.eq_ignore_ascii_case("error")
+                if !trimmed.eq_ignore_ascii_case("ignore")
+                    && !trimmed.eq_ignore_ascii_case("warn")
+                    && !trimmed.eq_ignore_ascii_case("error")
                 {
                     return Err(LpmError::Config(format!(
                         "{}: invalid `pm-on-fail` `{}`; expected \"ignore\", \"warn\", or \"error\"",
                         path.display(),
-                        truncate_key_for_display(s)
+                        truncate_key_for_display(trimmed)
                     )));
                 }
             }
@@ -573,10 +631,7 @@ pub fn validate_project_toml_table(
                             mode.type_str()
                         ))
                     })?;
-                    if !s.eq_ignore_ascii_case("default")
-                        && !s.eq_ignore_ascii_case("strict")
-                        && !s.eq_ignore_ascii_case("none")
-                    {
+                    if !matches!(s, "default" | "strict" | "none") {
                         return Err(LpmError::Config(format!(
                             "{}: invalid `sandbox.mode` `{}`; expected \"default\", \"strict\", or \"none\"",
                             path.display(),
@@ -648,8 +703,9 @@ pub fn validate_project_toml_table(
                                 .filter(|s| !s.is_empty())
                                 .ok_or_else(|| {
                                     LpmError::Config(format!(
-                                        "{}: `policy.typosquat.allow` entry for `{package}` requires a non-empty string `reason`",
-                                        path.display()
+                                        "{}: `policy.typosquat.allow` entry for `{}` requires a non-empty string `reason`",
+                                        path.display(),
+                                        truncate_key_for_display(package)
                                     ))
                                 })?;
                             if entry_table.contains_key("similar-to")
@@ -734,21 +790,25 @@ fn validate_prefer_offline_bool(
     key: &str,
     value: &toml::Value,
 ) -> Result<(), LpmError> {
-    let valid = match value {
-        toml::Value::Boolean(_) => true,
+    match value {
+        toml::Value::Boolean(_) => Ok(()),
         toml::Value::String(s) => {
-            crate::prefer_offline_config::parse_prefer_offline_bool(s).is_some()
+            if crate::prefer_offline_config::parse_prefer_offline_bool(s).is_some() {
+                Ok(())
+            } else {
+                Err(LpmError::Config(format!(
+                    "{}: invalid `{key}` `{}`; expected a boolean or one of \"true\", \"false\", \"1\", \"0\", \"yes\", \"no\", \"on\", \"off\", \"enabled\", \"disabled\"",
+                    path.display(),
+                    truncate_key_for_display(s)
+                )))
+            }
         }
-        _ => false,
-    };
-    if !valid {
-        return Err(LpmError::Config(format!(
+        _ => Err(LpmError::Config(format!(
             "{}: `{key}` must be a boolean (`true` or `false`), got {}",
             path.display(),
             value.type_str()
-        )));
+        ))),
     }
-    Ok(())
 }
 
 fn validate_bool_or_string(path: &Path, key: &str, value: &toml::Value) -> Result<(), LpmError> {
@@ -773,8 +833,13 @@ fn validate_positive_int_or_string(
     value: &toml::Value,
 ) -> Result<(), LpmError> {
     let valid = match value {
-        toml::Value::Integer(n) => *n >= 1,
-        toml::Value::String(s) => s.trim().parse::<usize>().is_ok_and(|n| n >= 1),
+        toml::Value::Integer(n) => usize::try_from(*n)
+            .ok()
+            .and_then(std::num::NonZeroUsize::new)
+            .is_some(),
+        toml::Value::String(s) => {
+            crate::workspace_concurrency_config::parse_workspace_concurrency(s).is_ok()
+        }
         _ => false,
     };
     if !valid {
@@ -825,14 +890,15 @@ fn validate_section_keys(
 }
 
 fn truncate_key_for_display(key: &str) -> String {
-    if key.len() <= MAX_ECHOED_KEY_LEN {
-        return key.to_string();
+    let sanitized = lpm_common::sanitize_terminal_inline(key);
+    if sanitized.len() <= MAX_ECHOED_KEY_LEN {
+        return sanitized.into_owned();
     }
     let mut end = MAX_ECHOED_KEY_LEN;
-    while !key.is_char_boundary(end) {
+    while !sanitized.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &key[..end])
+    format!("{}…", &sanitized[..end])
 }
 
 fn unknown_key_error(path: &Path, section: Option<&str>, key: &str, allowed: &[&str]) -> LpmError {
@@ -1229,6 +1295,69 @@ similar-to = "axios"
             resolve_schema_props(&schema, &allow_items),
             POLICY_TYPOSQUAT_ALLOW_KEYS,
             "policy.typosquat.allow[]",
+        );
+    }
+
+    fn collect_schema_patterns(node: &serde_json::Value, out: &mut Vec<String>) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if let Some(p) = map.get("pattern").and_then(serde_json::Value::as_str) {
+                    out.push(p.to_string());
+                }
+                for val in map.values() {
+                    collect_schema_patterns(val, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for val in items {
+                    collect_schema_patterns(val, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn generated_schema_patterns_are_ecma262_portable() {
+        let schema = generate_schema();
+        let mut patterns = Vec::new();
+        collect_schema_patterns(&schema, &mut patterns);
+        assert!(!patterns.is_empty());
+        for pattern in patterns {
+            assert!(
+                !pattern.contains("(?"),
+                "non-ECMA-262 regex construct in generated lpm.toml schema pattern: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn validator_preserves_machine_global_opt_in_and_consumer_parser_parity() {
+        let p = Path::new("lpm.toml");
+        let download_err =
+            parse_and_validate_project_toml_str("pm-on-fail = \"download\"\n", p).unwrap_err();
+        assert!(
+            download_err.to_string().contains("machine-global opt-in"),
+            "{download_err}"
+        );
+
+        parse_and_validate_project_toml_str(
+            "resolution-mode = \" highest \"\npm-on-fail = \" warn \"\n[workspace]\nconcurrency = \"04\"\n",
+            p,
+        )
+        .expect("padded resolution-mode/pm-on-fail and leading-zero concurrency should pass");
+
+        assert!(
+            parse_and_validate_project_toml_str("[sandbox]\nmode = \"STRICT\"\n", p).is_err(),
+            "uppercase sandbox.mode must be rejected to match SandboxModeKey::parse"
+        );
+        assert!(
+            parse_and_validate_project_toml_str("[workspace]\nconcurrency = \"+4\"\n", p).is_err(),
+            "signed concurrency string must be rejected to match parse_workspace_concurrency"
+        );
+        assert!(
+            parse_and_validate_project_toml_str("[workspace]\nconcurrency = \" 4 \"\n", p).is_err(),
+            "padded concurrency string must be rejected to match parse_workspace_concurrency"
         );
     }
 }

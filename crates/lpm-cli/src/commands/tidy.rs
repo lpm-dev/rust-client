@@ -1541,47 +1541,50 @@ async fn reconcile_install(
     Ok((firewall_bypass_report.take(), completion))
 }
 
+#[derive(Default)]
+struct RawTidyConfig {
+    has_tidy_section: bool,
+    ignore_unused: Option<Vec<CompiledPattern>>,
+    ignore_phantom: Option<Vec<CompiledPattern>>,
+    ignore_paths: Option<Vec<CompiledPattern>>,
+}
+
 impl TidyConfig {
     fn load(project_dir: &Path) -> Result<Self, LpmError> {
         let path = project_dir.join("lpm.toml");
-        let mut config = Self::load_from_file(&path)?;
-        if let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir)
-            && location.undeclared_project.is_none()
-            && !lpm_workspace::is_same_directory(&location.root, project_dir)
+        let mut member = Self::load_raw_from_file(&path)?;
+        if let Ok(Some(ws)) = crate::workspace_discovery_cache::find_project_workspace(project_dir)
+            && ws.declared
+            && !lpm_workspace::is_same_directory(&ws.root, project_dir)
         {
-            let member_has_tidy = !config.ignore_unused.is_empty()
-                || !config.ignore_phantom.is_empty()
-                || !config.ignore_paths.is_empty();
-            if member_has_tidy {
-                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
-                    &path,
-                    &location.root,
-                );
+            if member.has_tidy_section {
+                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(&path, &ws.root);
             }
-            let ws_config = Self::load_from_file(&location.root.join("lpm.toml"))?;
-            if config.ignore_unused.is_empty() {
-                config.ignore_unused = ws_config.ignore_unused;
+            let root = Self::load_raw_from_file(&ws.root.join("lpm.toml"))?;
+            if member.ignore_unused.is_none() {
+                member.ignore_unused = root.ignore_unused;
             }
-            if config.ignore_phantom.is_empty() {
-                config.ignore_phantom = ws_config.ignore_phantom;
+            if member.ignore_phantom.is_none() {
+                member.ignore_phantom = root.ignore_phantom;
             }
-            if config.ignore_paths.is_empty() {
-                config.ignore_paths = ws_config.ignore_paths;
+            if member.ignore_paths.is_none() {
+                member.ignore_paths = root.ignore_paths;
             }
         }
-        Ok(config)
+        Ok(Self {
+            ignore_unused: member.ignore_unused.unwrap_or_default(),
+            ignore_phantom: member.ignore_phantom.unwrap_or_default(),
+            ignore_paths: member.ignore_paths.unwrap_or_default(),
+        })
     }
 
-    fn load_from_file(path: &Path) -> Result<Self, LpmError> {
-        let content = match read_tidy_text(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(Self::default()),
-            Err(error) => return Err(error.into()),
+    fn load_raw_from_file(path: &Path) -> Result<RawTidyConfig, LpmError> {
+        let Some(root_table) = lpm_cli_config::project_config::load_project_toml_table(path)?
+        else {
+            return Ok(RawTidyConfig::default());
         };
-        let root_table =
-            lpm_cli_config::project_config::parse_and_validate_project_toml_str(&content, path)?;
         let Some(tidy) = root_table.get("tidy") else {
-            return Ok(Self::default());
+            return Ok(RawTidyConfig::default());
         };
         let table = tidy.as_table().ok_or_else(|| {
             LpmError::Config(format!(
@@ -1590,10 +1593,20 @@ impl TidyConfig {
             ))
         })?;
 
-        Ok(Self {
-            ignore_unused: read_pattern_list(table, "ignore-unused", path)?,
-            ignore_phantom: read_pattern_list(table, "ignore-phantom", path)?,
-            ignore_paths: read_pattern_list(table, "ignore-paths", path)?,
+        Ok(RawTidyConfig {
+            has_tidy_section: true,
+            ignore_unused: table
+                .contains_key("ignore-unused")
+                .then(|| read_pattern_list(table, "ignore-unused", path))
+                .transpose()?,
+            ignore_phantom: table
+                .contains_key("ignore-phantom")
+                .then(|| read_pattern_list(table, "ignore-phantom", path))
+                .transpose()?,
+            ignore_paths: table
+                .contains_key("ignore-paths")
+                .then(|| read_pattern_list(table, "ignore-paths", path))
+                .transpose()?,
         })
     }
 

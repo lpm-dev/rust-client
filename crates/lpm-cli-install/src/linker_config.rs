@@ -122,26 +122,45 @@ pub fn resolve_effective_linker_with_source(
     cfg: &GlobalConfig,
     project_dir: &Path,
 ) -> Result<(LinkerMode, LinkerModeSource), String> {
-    let owned_root_pkg = match lpm_workspace::find_workspace_location_with_package(project_dir) {
-        Ok(Some((location, root_pkg))) => {
-            let distinct_owned_root = location.undeclared_project.is_none()
-                && !lpm_workspace::is_same_directory(&location.root, project_dir);
-            Some((true, distinct_owned_root.then_some(root_pkg)))
-        }
-        Ok(None) | Err(_) => None,
-    };
-    let (workspace_detected, root_pkg) = match owned_root_pkg {
-        Some((detected, root_pkg)) => (detected, root_pkg),
-        None => (
-            matches!(
-                crate::workspace_discovery_cache::discover_workspace(project_dir),
-                Ok(Some(_))
-            ),
+    if let Some(mode) = cli_override {
+        return Ok((mode, LinkerModeSource::CliFlag));
+    }
+    if let Ok(s) = std::env::var("LPM_LINKER")
+        && !s.is_empty()
+    {
+        let mode =
+            LinkerMode::parse_str(&s).map_err(|e| format!("invalid LPM_LINKER value: {e}"))?;
+        return Ok((mode, LinkerModeSource::EnvVar));
+    }
+    if let Some(s) = pkg.lpm.as_ref().and_then(|l| l.linker.as_deref()) {
+        let mode = LinkerMode::parse_str(s)
+            .map_err(|e| format!("invalid `lpm.linker` in package.json: {e}"))?;
+        return Ok((mode, LinkerModeSource::PackageJson));
+    }
+
+    if let Some((workspace_detected, distinct_workspace)) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+    {
+        return resolve_effective_linker_with_source_and_workspace_root(
             None,
-        ),
-    };
+            pkg,
+            distinct_workspace.as_ref().map(|ws| &ws.root_package),
+            cfg,
+            workspace_detected,
+        );
+    }
+
+    let (workspace_detected, root_pkg) =
+        match lpm_workspace::find_workspace_location_with_package(project_dir) {
+            Ok(Some((location, root_pkg))) => {
+                let distinct_owned_root = location.undeclared_project.is_none()
+                    && !lpm_workspace::is_same_directory(&location.root, project_dir);
+                (true, distinct_owned_root.then_some(root_pkg))
+            }
+            Ok(None) | Err(_) => (false, None),
+        };
     resolve_effective_linker_with_source_and_workspace_root(
-        cli_override,
+        None,
         pkg,
         root_pkg.as_ref(),
         cfg,

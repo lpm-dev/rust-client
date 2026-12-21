@@ -1774,7 +1774,9 @@ pub fn try_workspace_up_to_date(
     if current_root_lpm_toml != state.root_lpm_toml {
         return Ok(None);
     }
-    lpm_cli_config::project_config::validate_project_toml_dir(workspace_root)?;
+    if current_root_lpm_toml.is_some() {
+        lpm_cli_config::project_config::validate_project_toml_dir(workspace_root)?;
+    }
     for dir_stamp in &state.glob_parent_dirs {
         if DirStamp::from_path(workspace_root, Path::new(&dir_stamp.rel_path)).as_ref()
             != Some(dir_stamp)
