@@ -91,7 +91,10 @@ pub(crate) use lpm_common::directory_transaction;
 pub(crate) mod test_env {
     use std::ffi::OsString;
 
-    pub(crate) use lpm_cli_test_support::test_env::alone_in_a_process;
+    pub(crate) fn alone_in_a_process(path: &str) -> bool {
+        crate::commands::install_host::register();
+        lpm_cli_test_support::test_env::alone_in_a_process(path)
+    }
 
     pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
         crate::commands::install_host::register();

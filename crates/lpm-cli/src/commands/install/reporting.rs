@@ -688,7 +688,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
             }
         }
         if let Some(summary) = audit_summary_for_envelope {
-            json["audit_summary"] = summary.json.clone();
+            json["audit_summary"] = summary.to_json();
         }
         crate::security_floor::attach_security_posture(&mut json, force_security_floor);
         report_capture::emit_install_json(&json);

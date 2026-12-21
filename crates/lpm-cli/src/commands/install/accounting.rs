@@ -107,7 +107,7 @@ pub(super) fn build_managed_install_graph(
 
 /// Where an install's LPM.dev requests get their client. Each request asks
 /// for it only once it knows it has something to send.
-pub(super) trait InstallRequestClient {
+pub trait InstallRequestClient {
     fn request_client(&self) -> Result<&RegistryClient, LpmError>;
 }
 

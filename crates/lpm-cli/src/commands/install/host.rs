@@ -2,6 +2,7 @@
 //! audit-after-install summaries, release-transaction guards, skills/dependency
 //! skills reconciliation, and Swift/Xcode package installation.
 
+use super::accounting::InstallRequestClient;
 use super::{InstallCompletion, InstallOmitPolicy};
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
@@ -11,28 +12,37 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::OnceLock;
 
+/// Trait-object backing for [`InstallAuditSummary`] so JSON serialization is
+/// deferred until JSON output is requested.
+pub trait AuditSummaryOps: Send + Sync {
+    fn to_json(&self) -> serde_json::Value;
+    fn print(&self, show_audit_follow_up: bool);
+}
+
 /// Opaque audit-after-install summary returned by [`InstallHost::run_audit_install_summary`].
 pub struct InstallAuditSummary {
-    pub json: serde_json::Value,
-    print_fn: Box<dyn Fn(bool) + Send + Sync>,
+    inner: Box<dyn AuditSummaryOps>,
 }
 
 impl InstallAuditSummary {
-    pub fn new(json: serde_json::Value, print_fn: impl Fn(bool) + Send + Sync + 'static) -> Self {
+    pub fn new(inner: impl AuditSummaryOps + 'static) -> Self {
         Self {
-            json,
-            print_fn: Box::new(print_fn),
+            inner: Box::new(inner),
         }
     }
 
+    pub fn to_json(&self) -> serde_json::Value {
+        self.inner.to_json()
+    }
+
     pub fn print(&self, show_audit_follow_up: bool) {
-        (self.print_fn)(show_audit_follow_up);
+        self.inner.print(show_audit_follow_up);
     }
 }
 
 /// Request payload for [`InstallHost::install_project_skills`].
 pub struct ProjectSkillsRequest<'a> {
-    pub client: Result<&'a RegistryClient, String>,
+    pub client: &'a (dyn InstallRequestClient + Sync),
     pub project_dir: &'a Path,
     pub dependencies: &'a [(&'a str, &'a str)],
     pub direct: &'a BTreeSet<&'a str>,
@@ -41,51 +51,37 @@ pub struct ProjectSkillsRequest<'a> {
     pub json_output: bool,
 }
 
+/// Trait-object backing for [`InstallDependencySkillsReport`] so JSON block
+/// construction and warning merging stay single-sourced and deferred until
+/// JSON output is emitted.
+pub trait DependencySkillsReportOps: Send + Sync {
+    fn attach_to_json(&self, report: &mut serde_json::Value);
+    fn print(&self);
+}
+
 /// Opaque dependency-skills reconciliation report returned by
 /// [`InstallHost::reconcile_dependency_skills`].
 #[derive(Default)]
 pub struct InstallDependencySkillsReport {
-    pub json_block: Option<serde_json::Value>,
-    pub warnings: Vec<String>,
-    print_fn: Option<Box<dyn Fn() + Send + Sync>>,
+    inner: Option<Box<dyn DependencySkillsReportOps>>,
 }
 
 impl InstallDependencySkillsReport {
-    pub fn new(
-        json_block: Option<serde_json::Value>,
-        warnings: Vec<String>,
-        print_fn: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new(inner: impl DependencySkillsReportOps + 'static) -> Self {
         Self {
-            json_block,
-            warnings,
-            print_fn: Some(Box::new(print_fn)),
+            inner: Some(Box::new(inner)),
         }
     }
 
     pub fn attach_to_json(&self, report: &mut serde_json::Value) {
-        if let Some(block) = &self.json_block {
-            report["dependency_skills"] = block.clone();
-        }
-        if self.warnings.is_empty() {
-            return;
-        }
-        let warnings = self
-            .warnings
-            .iter()
-            .map(|warning| serde_json::Value::String(warning.clone()));
-        match report
-            .get_mut("warnings")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            Some(existing) => existing.extend(warnings),
-            None => report["warnings"] = serde_json::Value::Array(warnings.collect()),
+        if let Some(inner) = &self.inner {
+            inner.attach_to_json(report);
         }
     }
 
     pub fn print(&self) {
-        if let Some(print_fn) = &self.print_fn {
-            print_fn();
+        if let Some(inner) = &self.inner {
+            inner.print();
         }
     }
 }
@@ -109,12 +105,14 @@ pub struct SwiftBatchInstallOptions<'a> {
     pub before_cutoff_nanos: Option<i128>,
 }
 
+#[must_use = "commit the Swift manifest edits once the install succeeds"]
 pub struct SwiftSingleInstallOutcome {
     pub transaction: crate::manifest_tx::ManifestTransaction,
     pub report: serde_json::Value,
     pub completion: InstallCompletion,
 }
 
+#[must_use = "commit the Swift manifest edits once the install succeeds"]
 pub struct SwiftWorkspaceInstallOutcome {
     pub transaction: crate::manifest_tx::ManifestTransaction,
     pub reports: Vec<serde_json::Value>,
@@ -207,7 +205,17 @@ impl InstallHost for NoopInstallHost {
         &self,
         _workspace_root: &Path,
     ) -> Result<(), LpmError> {
-        Ok(())
+        #[cfg(test)]
+        {
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            Err(LpmError::Config(
+                "install host is not registered: cannot verify pending release transactions"
+                    .to_string(),
+            ))
+        }
     }
 
     fn skills_ready_for_sync_noop(
@@ -217,7 +225,7 @@ impl InstallHost for NoopInstallHost {
         _global: &lpm_cli_config::GlobalConfig,
         _importers: &[PathBuf],
     ) -> bool {
-        true
+        cfg!(test)
     }
 
     fn package_skill_version_is_materialized(
@@ -226,7 +234,7 @@ impl InstallHost for NoopInstallHost {
         _name: &str,
         _version: &str,
     ) -> bool {
-        true
+        cfg!(test)
     }
 
     fn install_project_skills<'a>(
@@ -300,7 +308,14 @@ static NOOP_INSTALL_HOST: NoopInstallHost = NoopInstallHost;
 static INSTALL_HOST: OnceLock<&'static dyn InstallHost> = OnceLock::new();
 
 pub fn register_install_host(host: &'static dyn InstallHost) {
-    let _ = INSTALL_HOST.set(host);
+    if INSTALL_HOST.set(host).is_err()
+        && let Some(existing) = INSTALL_HOST.get().copied()
+    {
+        debug_assert!(
+            std::ptr::addr_eq(existing, host),
+            "conflicting InstallHost registered"
+        );
+    }
 }
 
 pub fn install_host() -> &'static dyn InstallHost {

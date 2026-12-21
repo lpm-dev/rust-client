@@ -1188,19 +1188,9 @@ async fn validate_swift_resolved_before_cutoff(
     Ok(())
 }
 
-// the legacy `parse_package_spec` was deleted. Its replacement
-// is `crate::save_spec::parse_user_save_intent`, which returns a strongly
-// typed `UserSaveIntent` instead of `(String, String)`. The Swift routing
-// site in `run_add_packages` calls `intent_to_range_string` directly to get
-// a range string for metadata fetching.
-//
-// See `crate::save_spec` for the parser tests; the old in-file
-// `parse_spec_*` tests were superseded by `save_spec::tests::parse_*`
-// which cover the same matrix without the legacy `*`-default behavior.
-
-/// Render a [`UserSaveIntent`] back to a string range for the legacy
-/// metadata-fetch path. Used at the Swift ecosystem routing site only;
-/// the manifest-write path uses [`SaveSpecDecision`] directly.
+/// Computes the [`SwiftRequirement`] recorded in `Package.swift` / Xcode for a
+/// resolved `@lpm.dev/*` Swift package, pinning exact versions when a
+/// `--before` cutoff or exact save flag applies.
 pub(crate) fn swift_requirement_for_install(
     intent: &crate::save_spec::UserSaveIntent,
     resolved_version: &str,

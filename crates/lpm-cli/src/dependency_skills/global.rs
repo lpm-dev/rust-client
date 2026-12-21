@@ -7,7 +7,7 @@
 use super::Settings;
 use super::policy::{ParsedPolicy, SkillsPolicy};
 use super::state::{FileStamp, Site};
-use crate::commands::install::FetchedPackageSkills;
+use crate::commands::install_host::FetchedPackageSkills;
 use cap_fs_ext::DirExt as _;
 use lpm_common::{LpmError, LpmRoot};
 use sha2::{Digest as _, Sha256};

@@ -1332,7 +1332,7 @@ fn emit_results(
             }),
             result_failures(results),
         );
-        crate::commands::install::attach_dependency_skills(&mut envelope, skills);
+        crate::commands::install_host::attach_dependency_skills(&mut envelope, skills);
         println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
         return;
     }

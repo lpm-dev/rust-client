@@ -556,7 +556,7 @@ async fn add_package_skills(
             "installed": result.installed,
             "directory": result.directory,
         });
-        crate::commands::install::attach_dependency_skills(&mut output, &linked);
+        crate::commands::install_host::attach_dependency_skills(&mut output, &linked);
         println!("{}", serde_json::to_string_pretty(&output).unwrap());
     } else {
         crate::dependency_skills::print_report(&linked);
@@ -576,7 +576,7 @@ async fn add_package_skills(
 /// Links or unlinks the LPM.dev package skills a command changed, as an
 /// install would.
 fn reconcile_package_skill_links(project_dir: &Path) -> crate::dependency_skills::ReconcileReport {
-    crate::commands::install::reconcile_dependency_skills(
+    crate::commands::install_host::reconcile_dependency_skills(
         project_dir,
         crate::lpm_skills_config::LpmSkillsPreference::Config,
         crate::commands::install::InstallOmitPolicy::default(),
@@ -1624,7 +1624,7 @@ fn print_clean_json(
         "skipped": plan.skipped,
     });
     if let Some(reconciled) = dependency_skills {
-        crate::commands::install::attach_dependency_skills(&mut output, reconciled);
+        crate::commands::install_host::attach_dependency_skills(&mut output, reconciled);
     }
     println!(
         "{}",

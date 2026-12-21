@@ -36,7 +36,7 @@ pub(super) fn print_success(
         if let Some(security) = firewall_bypassed.security_json() {
             body["security"] = security;
         }
-        crate::commands::install::attach_dependency_skills(&mut body, skills);
+        crate::commands::install_host::attach_dependency_skills(&mut body, skills);
         println!("{}", serde_json::to_string_pretty(&body).unwrap());
         return;
     }

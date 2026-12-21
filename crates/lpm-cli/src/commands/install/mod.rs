@@ -59,10 +59,6 @@ pub(crate) mod root_versions;
 mod setup;
 mod skills;
 pub(crate) mod socket_firewall;
-pub(crate) use crate::commands::install_host::{
-    FetchedPackageSkills, attach_dependency_skills, fetch_published_skills,
-    reconcile_dependency_skills,
-};
 mod source_resolution;
 pub(crate) use source_resolution::{LinkFolder, link_target};
 mod state;
@@ -321,7 +317,7 @@ pub async fn run_with_options(
     verbose: bool,
     // Resolved audit-after-install precedence (CLI > env > config >
     // default false). When true, the install pipeline runs the silent
-    // [`crate::commands::audit::run_install_summary`] after the Done
+    // [`host::InstallHost::run_audit_install_summary`] after the Done
     // block and emits a one-line advisory (or attaches `audit_summary`
     // to the JSON envelope). Audit results NEVER fail the install.
     audit_after_install: bool,
@@ -1415,7 +1411,7 @@ tokio::task_local! {
 /// Runs `future`, which installs, with reconciling dependency skills left
 /// to the caller: a command that commits manifests after installing, or
 /// installs workspace members one by one, reconciles once when it has
-/// committed, through [`reconcile_dependency_skills`].
+/// committed, through [`host::InstallHost::reconcile_dependency_skills`].
 pub(crate) async fn defer_dependency_skills<F: std::future::Future>(future: F) -> F::Output {
     DEPENDENCY_SKILLS_DEFERRED.scope((), future).await
 }

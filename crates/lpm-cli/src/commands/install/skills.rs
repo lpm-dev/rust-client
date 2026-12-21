@@ -36,13 +36,9 @@ pub(super) struct ProjectSkills<'a> {
 
 /// Materializes a project's skills via the registered [`super::host::InstallHost`].
 pub(super) async fn install_project_skills(input: ProjectSkills<'_>) -> Vec<String> {
-    let client = input
-        .client
-        .request_client()
-        .map_err(|error| error.to_string());
     super::host::install_host()
         .install_project_skills(super::host::ProjectSkillsRequest {
-            client,
+            client: input.client,
             project_dir: input.project_dir,
             dependencies: input.dependencies,
             direct: input.direct,

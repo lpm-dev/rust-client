@@ -15,6 +15,7 @@ mod scan;
 mod secrets;
 mod signatures;
 mod types;
+pub(crate) use types::AuditCounts;
 
 #[cfg(test)]
 mod tests;

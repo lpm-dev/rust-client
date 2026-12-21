@@ -3026,7 +3026,7 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
     )
     .await?;
     let dependency_skills = result.removed_package_skills.then(|| {
-        crate::commands::install::reconcile_dependency_skills(
+        crate::commands::install_host::reconcile_dependency_skills(
             project_dir,
             crate::lpm_skills_config::LpmSkillsPreference::Config,
             crate::commands::install::InstallOmitPolicy::default(),
@@ -3373,7 +3373,7 @@ fn render_result(
             crate::output::json_output_error(error, "failed to serialize remove output")
         })?;
         if let Some(reconciled) = dependency_skills {
-            crate::commands::install::attach_dependency_skills(&mut output, reconciled);
+            crate::commands::install_host::attach_dependency_skills(&mut output, reconciled);
         }
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();

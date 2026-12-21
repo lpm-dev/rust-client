@@ -2211,7 +2211,7 @@ async fn run_locked(
         && (installed_with_lpm || materialized_package_skills)
         && !crate::commands::install::dependency_skills_deferred())
     .then(|| {
-        crate::commands::install::reconcile_dependency_skills(
+        crate::commands::install_host::reconcile_dependency_skills(
             project_dir,
             skills,
             crate::commands::install::InstallOmitPolicy::default(),

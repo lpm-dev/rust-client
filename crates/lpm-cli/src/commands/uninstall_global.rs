@@ -628,7 +628,7 @@ fn print_success(
             // prose.
             "trust_entries_pruned": out.trust_entries_pruned,
         });
-        crate::commands::install::attach_dependency_skills(&mut body, skills);
+        crate::commands::install_host::attach_dependency_skills(&mut body, skills);
         println!("{}", serde_json::to_string_pretty(&body).unwrap());
         return;
     }

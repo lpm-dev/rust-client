@@ -1435,7 +1435,7 @@ fn reconcile_dependency_skills(
     nothing_removed: bool,
 ) -> crate::dependency_skills::ReconcileReport {
     match member_roots.first().filter(|_| !nothing_removed) {
-        Some(root) => crate::commands::install::reconcile_dependency_skills(
+        Some(root) => crate::commands::install_host::reconcile_dependency_skills(
             root,
             crate::lpm_skills_config::LpmSkillsPreference::Config,
             crate::commands::install::InstallOmitPolicy::default(),
@@ -2286,6 +2286,7 @@ mod tests {
         union
             .write_all(&root.join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
+        crate::commands::install_host::register();
     }
 
     #[tokio::test]

@@ -4,9 +4,9 @@
 
 use crate::commands::install::InstallOmitPolicy;
 use crate::commands::install::host::{
-    InstallAuditSummary, InstallDependencySkillsReport, InstallHost, ProjectSkillsRequest,
-    RoutedSwiftPackage, SwiftBatchInstallOptions, SwiftSingleInstallOutcome,
-    SwiftWorkspaceInstallOutcome,
+    AuditSummaryOps, DependencySkillsReportOps, InstallAuditSummary, InstallDependencySkillsReport,
+    InstallHost, ProjectSkillsRequest, RoutedSwiftPackage, SwiftBatchInstallOptions,
+    SwiftSingleInstallOutcome, SwiftWorkspaceInstallOutcome,
 };
 use crate::output;
 use lpm_common::LpmError;
@@ -24,6 +24,30 @@ pub(crate) fn register() {
     crate::commands::install::register_install_host(&CLI_INSTALL_HOST);
 }
 
+struct CliAuditSummary(crate::commands::audit::AuditCounts);
+
+impl AuditSummaryOps for CliAuditSummary {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(&self.0).unwrap_or(serde_json::Value::Null)
+    }
+
+    fn print(&self, show_audit_follow_up: bool) {
+        crate::commands::audit::print_install_summary(&self.0, show_audit_follow_up);
+    }
+}
+
+struct CliDependencySkillsReport(crate::dependency_skills::ReconcileReport);
+
+impl DependencySkillsReportOps for CliDependencySkillsReport {
+    fn attach_to_json(&self, report: &mut serde_json::Value) {
+        attach_dependency_skills(report, &self.0);
+    }
+
+    fn print(&self) {
+        crate::dependency_skills::print_report(&self.0);
+    }
+}
+
 impl InstallHost for CliInstallHost {
     fn run_audit_install_summary<'a>(
         &'a self,
@@ -39,13 +63,7 @@ impl InstallHost for CliInstallHost {
             else {
                 return Ok(None);
             };
-            let json = serde_json::to_value(&counts).unwrap_or(serde_json::Value::Null);
-            Ok(Some(InstallAuditSummary::new(
-                json,
-                move |show_audit_follow_up| {
-                    crate::commands::audit::print_install_summary(&counts, show_audit_follow_up);
-                },
-            )))
+            Ok(Some(InstallAuditSummary::new(CliAuditSummary(counts))))
         })
     }
 
@@ -110,12 +128,7 @@ impl InstallHost for CliInstallHost {
         offline: bool,
     ) -> InstallDependencySkillsReport {
         let reconciled = reconcile_dependency_skills(project_dir, preference, omitted, offline);
-        let json_block = (!reconciled.is_quiet() || reconciled.unchanged > 0)
-            .then(|| crate::dependency_skills::report_json(&reconciled));
-        let warnings = reconciled.warnings.clone();
-        InstallDependencySkillsReport::new(json_block, warnings, move || {
-            crate::dependency_skills::print_report(&reconciled);
-        })
+        InstallDependencySkillsReport::new(CliDependencySkillsReport(reconciled))
     }
 
     fn print_unlinked_skill_hints(
@@ -252,7 +265,7 @@ async fn install_project_skills_impl(input: ProjectSkillsRequest<'_>) -> Vec<Str
                 .map(|(name, version)| (name.as_str(), version.as_str())),
         );
         if !packages.is_empty() {
-            match input.client {
+            match input.client.request_client() {
                 Ok(client) => warnings.extend(
                     install_skills_for_packages(
                         client,
@@ -263,7 +276,10 @@ async fn install_project_skills_impl(input: ProjectSkillsRequest<'_>) -> Vec<Str
                     .await,
                 ),
                 Err(error) => {
-                    let warning = format!("package skills were not installed: {error}");
+                    let warning = format!(
+                        "package skills were not installed: {}",
+                        crate::commands::skills::warning_detail(&error)
+                    );
                     if !input.json_output {
                         output::warn(&lpm_common::sanitize_terminal_inline(&warning));
                     }
