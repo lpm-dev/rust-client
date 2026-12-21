@@ -527,8 +527,7 @@ pub fn discard_private_directory(directory: Dir) -> std::io::Result<()> {
 }
 
 #[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
+    target_vendor = "apple",
     target_os = "linux",
     target_os = "android",
     target_os = "redox"
@@ -576,8 +575,7 @@ pub fn publish_entry_noreplace(
 }
 
 #[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
+    target_vendor = "apple",
     target_os = "linux",
     target_os = "android",
     target_os = "redox",
@@ -596,8 +594,7 @@ pub fn publish_entry_noreplace(
 }
 
 #[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
+    target_vendor = "apple",
     target_os = "linux",
     target_os = "android",
     target_os = "redox"
@@ -643,8 +640,7 @@ pub fn publish_directory_noreplace(
 }
 
 #[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
+    target_vendor = "apple",
     target_os = "linux",
     target_os = "android",
     target_os = "redox",
@@ -664,8 +660,7 @@ pub fn publish_directory_noreplace(
 }
 
 #[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
+    target_vendor = "apple",
     target_os = "linux",
     target_os = "android",
     target_os = "redox",
@@ -746,20 +741,6 @@ fn publish_windows_handle_noreplace(
         let code = unsafe { RtlNtStatusToDosError(status) };
         Err(std::io::Error::from_raw_os_error(code as i32))
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn publish_directory_noreplace(
-    _source_parent: &Dir,
-    _directory: &Dir,
-    _private_name: &OsStr,
-    _destination_parent: &Dir,
-    _final_name: &OsStr,
-) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "atomic no-replace directory publication is unavailable on this platform",
-    ))
 }
 
 #[cfg(test)]
@@ -903,7 +884,12 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    ))]
     #[test]
     fn directory_publication_rejects_a_replaced_source_path() {
         let root = tempfile::tempdir().unwrap();
