@@ -18,6 +18,153 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Operator posture for the install-time and approve-time
+/// Sigstore-provenance verifier.
+///
+/// Resolved via the env > config > default precedence chain in
+/// [`Self::resolve_from_chain`] (the env var
+/// `LPM_PROVENANCE_ENFORCE`, then `[sigstore] verify` in
+/// `~/.lpm/config.toml`, then the fail-closed default).
+///
+/// Honored end-to-end at:
+/// - **Approval-capture path**: under `Warn`, a `VerificationRejected`
+///   records the binding with `provenance_at_approval: None` instead of
+///   refusing the approval; under `Deny`, the typed error refuses the
+///   binding so the prior `provenance_at_approval` stays intact.
+/// - **Install-time drift gate**: under `Warn`, a verifier rejection logs
+///   a warning and degrades the per-package status to `NoDrift` so the
+///   install proceeds; under `Deny`, the typed error propagates and the
+///   install fails. The per-package opt-out (`--unverified-provenance`) is
+///   orthogonal to this global mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EnforceMode {
+    /// Fail-closed: a verifier rejection refuses the approval.
+    #[default]
+    Deny,
+    /// A verifier rejection logs loudly via `output::warn` +
+    /// `tracing::warn` but does not block the approval. The trust binding's
+    /// `provenance_at_approval` is recorded as `None` (same effect as a
+    /// transport-degraded fetch). Operators who set this must monitor the
+    /// warn log line and either remediate the registry compromise or
+    /// re-approve once the verifier accepts the bundle.
+    Warn,
+    /// Operator opt-out, fleet-wide: skip the verification path entirely
+    /// (don't fetch, parse, or verify bundles) and fall back to registry
+    /// metadata identity. Persists via `[sigstore] verify = "off"` or
+    /// `LPM_PROVENANCE_ENFORCE=off`. Emits one loud warning per run naming
+    /// the source and re-enable command; `lpm doctor` flags the degraded
+    /// posture; JSON output reports `verified: "disabled"` per package.
+    Off,
+}
+
+/// Cryptographically verified, artifact-bound provenance evidence persisted
+/// in lockfiles and validated offline or online against package integrity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedProvenance {
+    pub snapshot: ProvenanceSnapshot,
+    #[serde(rename = "subject-name")]
+    pub subject_name: String,
+    #[serde(rename = "subject-sha512")]
+    pub subject_sha512: String,
+    #[serde(rename = "integrated-time-secs")]
+    pub integrated_time_secs: u64,
+    #[serde(rename = "log-id")]
+    pub log_id: String,
+    #[serde(rename = "log-index")]
+    pub log_index: i64,
+    /// Deterministic digest of the verified, artifact-bound bundle evidence.
+    /// The serialized key retains its original name for lockfile compatibility.
+    #[serde(rename = "bundle-sha256")]
+    pub bundle_sha256: String,
+}
+
+impl EnforceMode {
+    /// Env-only resolver for callers that don't load `GlobalConfig`.
+    /// See [`Self::resolve_from_chain`] for the full env > config > default
+    /// precedence. Unknown values fall back to `Deny` with a `tracing::warn`.
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var("LPM_PROVENANCE_ENFORCE").ok().as_deref())
+    }
+
+    /// Pure parser exposed for callers and tests without mutating env state.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        Self::parse_str_with_source(value, "LPM_PROVENANCE_ENFORCE env var").unwrap_or(Self::Deny)
+    }
+
+    fn parse_str_with_source(value: Option<&str>, source: &'static str) -> Option<Self> {
+        match value {
+            None => None,
+            Some("deny") => Some(Self::Deny),
+            Some("warn") => Some(Self::Warn),
+            Some("off") => Some(Self::Off),
+            Some(other) => {
+                tracing::warn!(
+                    target = "lpm::provenance",
+                    value = %other,
+                    source = source,
+                    "ignoring unknown sigstore verify mode (expected 'deny', 'warn', or 'off'); falling back to default"
+                );
+                None
+            }
+        }
+    }
+
+    /// Startup gate for `LPM_PROVENANCE_ENFORCE`: unknown values fail with
+    /// `LpmError::Config` listing the valid modes.
+    pub fn validate_env_value(value: Option<&str>) -> Result<(), crate::LpmError> {
+        match value {
+            None | Some("deny") | Some("warn") | Some("off") => Ok(()),
+            Some(other) => Err(crate::LpmError::Config(format!(
+                "LPM_PROVENANCE_ENFORCE has unknown value `{other}`; \
+                 must be one of: deny | warn | off"
+            ))),
+        }
+    }
+
+    /// Read and validate `LPM_PROVENANCE_ENFORCE` from the process environment.
+    pub fn validate_from_env() -> Result<(), crate::LpmError> {
+        Self::validate_env_value(std::env::var("LPM_PROVENANCE_ENFORCE").ok().as_deref())
+    }
+
+    /// Walk the precedence chain: env > config > default.
+    pub fn resolve_from_chain(
+        env_value: Option<&str>,
+        config_reader: impl FnOnce() -> Option<String>,
+    ) -> (Self, EnforceModeSource) {
+        if let Some(mode) = Self::parse_str_with_source(env_value, "LPM_PROVENANCE_ENFORCE env var")
+        {
+            return (mode, EnforceModeSource::Env);
+        }
+        let config_value = config_reader();
+        if let Some(mode) = Self::parse_str_with_source(
+            config_value.as_deref(),
+            "[sigstore] verify in ~/.lpm/config.toml",
+        ) {
+            return (mode, EnforceModeSource::Config);
+        }
+        (Self::default(), EnforceModeSource::Default)
+    }
+}
+
+/// Where the resolved [`EnforceMode`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnforceModeSource {
+    Env,
+    Config,
+    Default,
+}
+
+impl EnforceModeSource {
+    /// Human-readable suffix for the loud-when-degraded warn line.
+    pub fn re_enable_hint(&self) -> &'static str {
+        match self {
+            Self::Env => "unset LPM_PROVENANCE_ENFORCE or set it to 'deny'",
+            Self::Config => "run `lpm config sigstore --set deny`",
+            Self::Default => "set LPM_PROVENANCE_ENFORCE=deny",
+        }
+    }
+}
+
 /// Outcome of fetching a single package's provenance bundle.
 ///
 /// Distinguishes the outcomes the install-time and approve-time

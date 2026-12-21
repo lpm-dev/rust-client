@@ -15,20 +15,22 @@ pub use client::{
     CachedPlatformVersion, CachedVersionManifestSummary, CiReadExchange, CiReadPurpose,
     CiReadToken, CiRefusedReads, CompressedTarballSpoolReservation,
     DEFAULT_PREFER_OFFLINE_MAX_STALENESS, DownloadedTarball, FanOutStats, GateDecision,
-    HostedMcpAnswer, HostedMcpRequest, InstallCheckError, MANAGED_INSTALL_ACCOUNTING_HEADER,
-    MANAGED_INSTALL_ACCOUNTING_VERSION, MAX_COMPRESSED_TARBALL_SIZE,
-    MAX_COMPRESSED_TARBALL_SPOOL_BYTES, MAX_HOSTED_MCP_RESPONSE_BYTES, MAX_IN_MEMORY_TARBALL_BYTES,
-    MAX_MANAGED_POOL_INSTALL_EDGES, MAX_MANAGED_POOL_INSTALL_LPM_NODES,
-    MAX_MANAGED_POOL_INSTALL_NODES, ManagedInstallAccounting, ManagedInstallGraph,
-    ManagedInstallNode, ManagedInstallRoot, MetadataFreshness, MetadataProjection, NoProjection,
-    PackageMetadataFetchTimings, PoolInstallReport, ProjectionSlot, PublicNpmAccess, RefusedAnswer,
-    RegistryClient, ReleaseTimeSuffixHint, ResolutionMetadata, SecondFactorProof, SentCredentials,
-    StaleResolverView, TARBALL_BODY_ATTEMPTS, TarballBodyError, TarballBodyRetry,
+    HostedMcpAnswer, HostedMcpRequest, InstallCheckError, KnownSecrets,
+    MANAGED_INSTALL_ACCOUNTING_HEADER, MANAGED_INSTALL_ACCOUNTING_VERSION,
+    MAX_COMPRESSED_TARBALL_SIZE, MAX_COMPRESSED_TARBALL_SPOOL_BYTES, MAX_HOSTED_MCP_RESPONSE_BYTES,
+    MAX_IN_MEMORY_TARBALL_BYTES, MAX_MANAGED_POOL_INSTALL_EDGES,
+    MAX_MANAGED_POOL_INSTALL_LPM_NODES, MAX_MANAGED_POOL_INSTALL_NODES, ManagedInstallAccounting,
+    ManagedInstallGraph, ManagedInstallNode, ManagedInstallRoot, MetadataFreshness,
+    MetadataProjection, NoProjection, PackageMetadataFetchTimings, PoolInstallReport,
+    ProjectionSlot, PublicNpmAccess, RefusedAnswer, RegistryClient, ReleaseTimeSuffixHint,
+    ResolutionMetadata, SERVER_TEXT_SCANNED_BYTES, SERVER_TEXT_SHOWN_CHARS, SecondFactorProof,
+    SentCredentials, StaleResolverView, TARBALL_BODY_ATTEMPTS, TarballBodyError, TarballBodyRetry,
     TimedDirectResolution, TimedPackageMetadata, TimedPreferredMetadata, TimedPreferredResolution,
     TimedReleaseTimeMetadata, ensure_private_metadata_cache_dir, evaluate_cached_url,
     evaluate_cached_url_for_package, is_https_url, is_localhost_url, json_error_without_values,
     parse_capped_api_json, registry_error_message, registry_text_without_secrets,
-    reserve_compressed_tarball_spool, set_metadata_cache_validation_time,
+    reserve_compressed_tarball_spool, scanned_text, server_text,
+    set_metadata_cache_validation_time,
 };
 pub use npmrc::{
     NpmrcConfig, OriginKey, OriginTlsOverrides, RegistryAuth, RegistryKind, RegistryTarget,
@@ -40,3 +42,18 @@ pub use tls_identity::{
     load_identity,
 };
 pub use types::*;
+
+/// Resolve the authoritative registry URL for `name` under `route_table` and `client`.
+pub fn registry_source_url_for(
+    name: &str,
+    route_table: &RouteTable,
+    client: &RegistryClient,
+) -> String {
+    match route_table.route_for_package(name) {
+        UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => client.base_url().to_string(),
+        UpstreamRoute::LpmWorker | UpstreamRoute::NpmDirect => {
+            client.npm_registry_url().to_string()
+        }
+        UpstreamRoute::Custom { target, .. } => target.base_url.as_ref().to_string(),
+    }
+}

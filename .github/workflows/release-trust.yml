@@ -20,8 +20,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
-      - 'crates/lpm-cli/assets/sigstore_*'
-      - 'crates/lpm-cli/src/sigstore_verify/**'
+      - 'crates/lpm-sigstore/assets/sigstore_*'
+      - 'crates/lpm-sigstore/src/sigstore_verify/**'
       - 'scripts/ci/previous-stable-update-gate.sh'
       - 'scripts/ci/semver-newer.py'
       - 'scripts/ci/sigstore-rekor-v2-signing-config.py'
@@ -173,7 +173,7 @@ jobs:
       - name: Refresh from Sigstore's live repository
         run: |
           set -euo pipefail
-          cargo test --locked -p lpm-cli --bin lpm-rs -- --ignored --exact \
+          cargo test --locked -p lpm-sigstore --lib -- --ignored --exact \
             sigstore_verify::trust_store::tests::sigstores_live_repository_serves_the_built_in_trust_root \
             | tee "$RUNNER_TEMP/sigstore-live.log"
           # A renamed test would match nothing, and cargo passes an empty run.
@@ -193,7 +193,7 @@ jobs:
           signed="$RUNNER_TEMP/rekor-v2"
           LPM_LIVE_REKOR_V2_BUNDLE="$signed/bundle.sigstore.json" \
           LPM_LIVE_REKOR_V2_SUBJECT_SHA256=$(sha256sum "$signed/subject.txt" | cut -d' ' -f1) \
-            cargo test --locked -p lpm-cli --bin lpm-rs -- --ignored --exact \
+            cargo test --locked -p lpm-sigstore --lib -- --ignored --exact \
             sigstore_verify::tests::rekor_v2::a_bundle_signed_through_sigstores_live_rekor_v2_log_verifies \
             | tee "$RUNNER_TEMP/rekor-v2-live.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/rekor-v2-live.log"

@@ -1520,7 +1520,7 @@ async fn reconcile_install(
         None,
         &[],
         crate::provenance_fetch::DriftIgnorePolicy::default(),
-        crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+        crate::provenance_fetch::resolve_verify_policy_no_cli(),
         InstallOmitPolicy::default(),
         false,
         false,

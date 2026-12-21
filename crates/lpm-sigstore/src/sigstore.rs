@@ -36,8 +36,7 @@ const SIGSTORE_HTTP_TIMEOUT_SECS: u64 = 30;
 /// the cap in [`crate::provenance_bundle`] for consistency.
 const SIGSTORE_RESPONSE_CAP_BYTES: usize = 1024 * 1024;
 
-pub(crate) const SIGSTORE_BUNDLE_MEDIA_TYPE: &str =
-    "application/vnd.dev.sigstore.bundle+json;version=0.2";
+pub const SIGSTORE_BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle+json;version=0.2";
 
 const INTERNAL_TEST_SIGSTORE_FULCIO_URL_ENV: &str = "LPM_INTERNAL_TEST_SIGSTORE_FULCIO_URL";
 const INTERNAL_TEST_SIGSTORE_REKOR_URL_ENV: &str = "LPM_INTERNAL_TEST_SIGSTORE_REKOR_URL";
@@ -706,7 +705,7 @@ async fn fulcio_get_certificate(
             .unwrap_or_default();
         return Err(LpmError::ProvenanceSigning(format!(
             "Fulcio certificate exchange failed ({status}): {}",
-            crate::outbound_http::server_text(&text, &[oidc_token])
+            lpm_registry::server_text(&text, &[oidc_token])
         )));
     }
 
@@ -787,7 +786,7 @@ async fn fulcio_get_certificate(
             .ok_or_else(|| {
                 LpmError::ProvenanceSigning(format!(
                     "Fulcio response missing certificate chain: {}",
-                    crate::outbound_http::server_text(&response_text, &[oidc_token])
+                    lpm_registry::server_text(&response_text, &[oidc_token])
                 ))
             })?;
 
@@ -821,7 +820,7 @@ async fn fulcio_get_certificate(
 /// described it. The parser quotes the lines it refused, which came from
 /// Fulcio, so they're shown as any server text is.
 fn fulcio_chain_refused(error: &str, oidc_token: &str) -> LpmError {
-    LpmError::ProvenanceSigning(crate::outbound_http::server_text(error, &[oidc_token]))
+    LpmError::ProvenanceSigning(lpm_registry::server_text(error, &[oidc_token]))
 }
 
 /// Upload a signed DSSE envelope to Rekor transparency log.
@@ -908,7 +907,7 @@ async fn rekor_upload(
             .unwrap_or_default();
         return Err(LpmError::ProvenanceSigning(format!(
             "Rekor transparency log upload failed ({status}): {}",
-            crate::outbound_http::server_text(&text, &[])
+            lpm_registry::server_text(&text, &[])
         )));
     }
 
@@ -1454,7 +1453,7 @@ mod tests {
     #[cfg(feature = "internal-test-sigstore-mock")]
     #[test]
     fn internal_test_sigstore_endpoints_must_be_set_together() {
-        let _env = crate::test_env::ScopedEnv::update([
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
             (
                 INTERNAL_TEST_SIGSTORE_FULCIO_URL_ENV,
                 Some("http://localhost:1234".into()),
@@ -1474,7 +1473,7 @@ mod tests {
     #[cfg(not(feature = "internal-test-sigstore-mock"))]
     #[tokio::test]
     async fn default_build_rejects_reserved_fulcio_endpoint_before_token_parsing() {
-        let _env = crate::test_env::ScopedEnv::update([
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
             (
                 "LPM_INTERNAL_TEST_SIGSTORE_FULCIO_URL",
                 Some("http://127.0.0.1:1234".into()),
@@ -1494,7 +1493,7 @@ mod tests {
     #[cfg(not(feature = "internal-test-sigstore-mock"))]
     #[tokio::test]
     async fn default_build_rejects_reserved_rekor_endpoint_before_token_parsing() {
-        let _env = crate::test_env::ScopedEnv::update([
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
             ("LPM_INTERNAL_TEST_SIGSTORE_FULCIO_URL", None),
             (
                 "LPM_INTERNAL_TEST_SIGSTORE_REKOR_URL",
@@ -1546,7 +1545,7 @@ mod tests {
     async fn numeric_loopback_sigstore_request_bypasses_proxy_environment() {
         // Every HTTP client this process builds while the proxy variables
         // are set would send its requests to the proxy.
-        if !crate::test_env::alone_in_a_process(
+        if !lpm_cli_test_support::test_env::alone_in_a_process(
             "sigstore::tests::numeric_loopback_sigstore_request_bypasses_proxy_environment",
         ) {
             return;
@@ -1563,7 +1562,7 @@ mod tests {
             .await;
         let proxy = MockServer::start().await;
         let proxy_url = std::ffi::OsString::from(proxy.uri());
-        let _env = crate::test_env::ScopedEnv::update([
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
             ("HTTP_PROXY", Some(proxy_url.clone())),
             ("HTTPS_PROXY", Some(proxy_url.clone())),
             ("ALL_PROXY", Some(proxy_url.clone())),
@@ -2621,14 +2620,17 @@ mod tests {
                 .mount(&server),
         );
 
-        let (chain, logs) = crate::test_tracing::captured_logs(|| {
-            runtime.block_on(fulcio_get_certificate(
-                &server.uri(),
-                "tok",
-                "key-pem",
-                "proof",
-            ))
-        });
+        let (chain, logs) = lpm_cli_test_support::test_tracing::captured_logs_for_target(
+            env!("CARGO_CRATE_NAME"),
+            || {
+                runtime.block_on(fulcio_get_certificate(
+                    &server.uri(),
+                    "tok",
+                    "key-pem",
+                    "proof",
+                ))
+            },
+        );
 
         chain.expect("a PEM chain is read");
         assert!(!logs.contains("npm_ContentTypeSecret"), "{logs}");

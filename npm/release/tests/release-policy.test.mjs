@@ -35,6 +35,7 @@ test("release verification reruns every release-critical CI policy gate", () => 
     /scripts\/ci\/with-hermetic-workflow-cli\.sh --prebuilt python3 scripts\/ci\/nextest-run\.py --locked --workspace --features lpm-cli\/internal-test-sigstore-mock --ignore-default-filter/,
     /cargo build --locked -p lpm-cli --bin lpm-rs/,
     /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast/,
+    /python3 scripts\/ci\/nextest-run\.py --locked -p lpm-sigstore --lib --no-fail-fast/,
   ]) {
     assert.match(verify, required);
   }
@@ -44,6 +45,9 @@ test("release verification reruns every release-critical CI policy gate", () => 
   const plainCliUnitTests = verify.indexOf(
     "python3 scripts/ci/nextest-run.py --locked -p lpm-cli --bin lpm-rs",
   );
+  const plainSigstoreUnitTests = verify.indexOf(
+    "python3 scripts/ci/nextest-run.py --locked -p lpm-sigstore --lib",
+  );
   const auditFixtures = verify.indexOf("Audit-scale workflow fixtures");
   assert.ok(
     fullNextest < shippedBuild && shippedBuild < auditFixtures,
@@ -52,5 +56,9 @@ test("release verification reruns every release-critical CI policy gate", () => 
   assert.ok(
     fullNextest < plainCliUnitTests && plainCliUnitTests < auditFixtures,
     "feature-free lpm-cli unit tests must run in release verification",
+  );
+  assert.ok(
+    fullNextest < plainSigstoreUnitTests && plainSigstoreUnitTests < auditFixtures,
+    "feature-free lpm-sigstore unit tests must run in release verification",
   );
 });

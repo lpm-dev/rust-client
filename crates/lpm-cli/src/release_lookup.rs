@@ -144,37 +144,7 @@ fn resolve_release_url(env_var: &str, default_url: &str) -> String {
 /// a loopback address (tests + local dev mirrors). Anything else
 /// (HTTP non-loopback, unsupported scheme, malformed URL) is refused.
 pub(crate) fn accept_override(url: &str) -> bool {
-    let parsed = match reqwest::Url::parse(url) {
-        Ok(u) => u,
-        Err(_) => return false,
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    match parsed.scheme() {
-        "https" => true,
-        "http" => parsed.host_str().is_some_and(is_loopback_host),
-        _ => false,
-    }
-}
-
-/// Loopback host detection covering the cases we actually see in tests
-/// and on dev machines: `localhost`, the IPv4 loopback block
-/// `127.0.0.0/8`, and the IPv6 loopback `::1`.
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    if let Ok(addr) = host.parse::<std::net::IpAddr>() {
-        return addr.is_loopback();
-    }
-    // `[::1]` shape — strip brackets and retry.
-    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-        && let Ok(addr) = inner.parse::<std::net::IpAddr>()
-    {
-        return addr.is_loopback();
-    }
-    false
+    lpm_http::accept_https_or_loopback_http_override(url)
 }
 
 /// Cache file shape. All fields beyond `latest` / `last_check` are

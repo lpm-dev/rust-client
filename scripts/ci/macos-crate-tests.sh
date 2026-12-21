@@ -14,6 +14,7 @@ cd "$root"
 REQUIRED_CRATES=(
 	lpm-cli
 	lpm-integration-tests
+	lpm-sigstore
 	lpm-workspace
 )
 markers=(-e 'target_os = "macos"' -e 'target_vendor = "apple"' -e 'not(target_os = "linux")')

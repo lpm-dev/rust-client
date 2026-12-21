@@ -1,5 +1,5 @@
 ---
-source: crates/lpm-cli/src/provenance.rs
+source: crates/lpm-sigstore/src/provenance.rs
 expression: json
 ---
 {

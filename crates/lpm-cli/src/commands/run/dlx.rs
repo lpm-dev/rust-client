@@ -299,7 +299,7 @@ async fn install_dlx_target(
         options.min_release_age_override,                        // min_release_age_override
         options.min_release_age_exclude,                         // min_release_age_exclude
         crate::provenance_fetch::DriftIgnorePolicy::default(),   // drift_ignore_policy
-        crate::provenance_fetch::VerifyPolicy::resolve_no_cli(), // verify_policy
+        crate::provenance_fetch::resolve_verify_policy_no_cli(), // verify_policy
         crate::commands::install::InstallOmitPolicy::default(),  // omit_policy
         false,                                                   // strict_sandbox
         false,                                                   // no_sandbox

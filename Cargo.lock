@@ -3607,8 +3607,6 @@ dependencies = [
  "dhat",
  "diffy",
  "dirs",
- "ecdsa",
- "ed25519-dalek",
  "fd-lock",
  "ferralk-glob",
  "flate2",
@@ -3657,6 +3655,7 @@ dependencies = [
  "lpm-security",
  "lpm-semver",
  "lpm-sessions",
+ "lpm-sigstore",
  "lpm-skill",
  "lpm-source-config",
  "lpm-store",
@@ -3678,7 +3677,6 @@ dependencies = [
  "oxc_parser",
  "oxc_span",
  "p256",
- "p384",
  "pathdiff",
  "rand 0.10.5",
  "rayon",
@@ -4586,6 +4584,37 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "lpm-sigstore"
+version = "0.90.0"
+dependencies = [
+ "base64 0.23.1",
+ "ecdsa",
+ "ed25519-dalek",
+ "futures",
+ "hex",
+ "insta",
+ "lpm-cli-test-support",
+ "lpm-common",
+ "lpm-http",
+ "lpm-registry",
+ "p256",
+ "p384",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wiremock",
+ "x509-parser",
 ]
 
 [[package]]

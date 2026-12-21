@@ -907,7 +907,7 @@ pub(super) async fn refresh_dependency_install(
                     // operator-persistent posture chain (env +
                     // `[sigstore] verify` config) for uniformity with
                     // `lpm install`.
-                    crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+                    crate::provenance_fetch::resolve_verify_policy_no_cli(),
                     crate::commands::install::InstallOmitPolicy::default(),
                     // `lpm add` does not surface its
                     // own sandbox-mode flags. The env / config / default

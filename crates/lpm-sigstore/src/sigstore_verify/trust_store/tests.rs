@@ -833,7 +833,7 @@ async fn sigstores_live_repository_serves_the_built_in_trust_root() {
     assert!(
         metadata.roots.is_empty(),
         "Sigstore published {} TUF root version(s) newer than the built-in one. Replace \
-         crates/lpm-cli/assets/sigstore_tuf_root.json with the newest root.",
+         crates/lpm-sigstore/assets/sigstore_tuf_root.json with the newest root.",
         metadata.roots.len()
     );
     for (role, supported, threshold) in metadata.key_support(EMBEDDED_TUF_ROOT).unwrap() {
@@ -847,9 +847,9 @@ async fn sigstores_live_repository_serves_the_built_in_trust_root() {
     assert!(
         verified.bytes == EMBEDDED_TRUST_ROOT_JSON,
         "Sigstore published a new trust root under targets version {}. Replace \
-         crates/lpm-cli/assets/sigstore_trusted_root.json with it, set \
+         crates/lpm-sigstore/assets/sigstore_trusted_root.json with it, set \
          EMBEDDED_TRUSTED_ROOT_TARGETS_VERSION to that version, and replace \
-         assets/sigstore_tuf_root.json with Sigstore's newest root ({} newer than the \
+         crates/lpm-sigstore/assets/sigstore_tuf_root.json with Sigstore's newest root ({} newer than the \
          built-in one).",
         verified.targets_version,
         metadata.roots.len()
