@@ -593,7 +593,7 @@ pub static LINKER_MODE_RESOLVED: CheckEntry = CheckEntry {
     name: "Linker mode",
     category: Category::ProjectState,
     tier: Tier::Fast,
-    description: "Reports the LinkerMode the install pipeline would resolve to plus which surface in the precedence chain produced it (CLI flag / global config / env var / package.json / workspace auto-detected / default).",
+    description: "Reports the LinkerMode the install pipeline would resolve to plus which surface in the precedence chain produced it (CLI flag / env var / package.json / global config / workspace auto-detected / default).",
     when_fires: "Always — runs after `package.json` is read so the resolution chain reflects the manifest's `lpm.linker` setting.",
     remediation: "No action — informational. To change the result, set one of the higher-precedence surfaces (e.g. `--linker=isolated`, `LPM_LINKER`, `package.json > lpm > linker`).",
     possible_severities: &[Severity::Pass],

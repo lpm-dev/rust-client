@@ -1544,13 +1544,42 @@ async fn reconcile_install(
 impl TidyConfig {
     fn load(project_dir: &Path) -> Result<Self, LpmError> {
         let path = project_dir.join("lpm.toml");
-        let content = match read_tidy_text(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
+        let mut config = Self::load_from_file(&path)?;
+        if let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir)
+            && location.undeclared_project.is_none()
+            && !lpm_workspace::is_same_directory(&location.root, project_dir)
+        {
+            let member_has_tidy = !config.ignore_unused.is_empty()
+                || !config.ignore_phantom.is_empty()
+                || !config.ignore_paths.is_empty();
+            if member_has_tidy {
+                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                    &path,
+                    &location.root,
+                );
+            }
+            let ws_config = Self::load_from_file(&location.root.join("lpm.toml"))?;
+            if config.ignore_unused.is_empty() {
+                config.ignore_unused = ws_config.ignore_unused;
+            }
+            if config.ignore_phantom.is_empty() {
+                config.ignore_phantom = ws_config.ignore_phantom;
+            }
+            if config.ignore_paths.is_empty() {
+                config.ignore_paths = ws_config.ignore_paths;
+            }
+        }
+        Ok(config)
+    }
+
+    fn load_from_file(path: &Path) -> Result<Self, LpmError> {
+        let content = match read_tidy_text(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
             Ok(content) => content,
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(Self::default()),
             Err(error) => return Err(error.into()),
         };
         let root_table =
-            lpm_cli_config::project_config::parse_and_validate_project_toml_str(&content, &path)?;
+            lpm_cli_config::project_config::parse_and_validate_project_toml_str(&content, path)?;
         let Some(tidy) = root_table.get("tidy") else {
             return Ok(Self::default());
         };
@@ -1562,9 +1591,9 @@ impl TidyConfig {
         })?;
 
         Ok(Self {
-            ignore_unused: read_pattern_list(table, "ignore-unused", &path)?,
-            ignore_phantom: read_pattern_list(table, "ignore-phantom", &path)?,
-            ignore_paths: read_pattern_list(table, "ignore-paths", &path)?,
+            ignore_unused: read_pattern_list(table, "ignore-unused", path)?,
+            ignore_phantom: read_pattern_list(table, "ignore-phantom", path)?,
+            ignore_paths: read_pattern_list(table, "ignore-paths", path)?,
         })
     }
 

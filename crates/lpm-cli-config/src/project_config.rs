@@ -1,8 +1,9 @@
 //! Typed schema, strict validation, and loader for repository-level `lpm.toml`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use lpm_common::LpmError;
 use schemars::JsonSchema;
@@ -10,7 +11,11 @@ use serde::{Deserialize, Serialize};
 
 pub const LPM_TOML_SCHEMA_URL: &str = "https://cli.lpm.dev/schemas/lpm.toml.json";
 
+const MAX_TYPO_MATCH_KEY_LEN: usize = 64;
+const MAX_ECHOED_KEY_LEN: usize = 64;
+
 const TOP_LEVEL_KEYS: &[&str] = &[
+    "$schema",
     "save-prefix",
     "save-exact",
     "prefer-offline",
@@ -42,6 +47,9 @@ const POLICY_TYPOSQUAT_ALLOW_KEYS: &[&str] = &["package", "reason", "similar-to"
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ProjectConfig {
+    /// Optional JSON Schema URI for editor validation.
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     /// Default version range prefix written by `lpm install <pkg>` (`"^"`, `"~"`, or `""`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_prefix: Option<SavePrefixSetting>,
@@ -50,7 +58,7 @@ pub struct ProjectConfig {
     pub save_exact: Option<BoolOrString>,
     /// Prefer cached registry metadata before revalidating over the network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefer_offline: Option<BoolOrString>,
+    pub prefer_offline: Option<PreferOfflineBoolOrString>,
     /// Default dependency resolution strategy (`"highest"` or `"lowest-direct"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_mode: Option<ResolutionModeSetting>,
@@ -81,14 +89,28 @@ pub enum SavePrefixSetting {
     Exact,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ResolutionModeSetting {
     Highest,
     LowestDirect,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+impl JsonSchema for ResolutionModeSetting {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ResolutionModeSetting")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^(?i)(highest|lowest-direct)$",
+            "examples": ["highest", "lowest-direct"]
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProjectPmOnFailSetting {
     Ignore,
@@ -96,18 +118,84 @@ pub enum ProjectPmOnFailSetting {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+impl JsonSchema for ProjectPmOnFailSetting {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ProjectPmOnFailSetting")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^(?i)(ignore|warn|error)$",
+            "examples": ["ignore", "warn", "error"]
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PreferOfflineBoolOrString {
+    Bool(bool),
+    String(String),
+}
+
+impl JsonSchema for PreferOfflineBoolOrString {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PreferOfflineBoolOrString")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [
+                { "type": "boolean" },
+                { "type": "string", "pattern": "^(?i)\\s*(true|false|1|0|yes|no|on|off|enabled|disabled)\\s*$" }
+            ]
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BoolOrString {
     Bool(bool),
     String(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+impl JsonSchema for BoolOrString {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("BoolOrString")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [
+                { "type": "boolean" },
+                { "type": "string", "enum": ["true", "false", "1", "0", "yes", "no"] }
+            ]
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PositiveIntOrString {
     Integer(std::num::NonZeroUsize),
     String(String),
+}
+
+impl JsonSchema for PositiveIntOrString {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PositiveIntOrString")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [
+                { "type": "integer", "minimum": 1 },
+                { "type": "string", "pattern": "^[1-9][0-9]*$" }
+            ]
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -144,12 +232,26 @@ pub struct SandboxProjectConfig {
     pub allow_degraded: Option<BoolOrString>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxModeSetting {
     Default,
     Strict,
     None,
+}
+
+impl JsonSchema for SandboxModeSetting {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("SandboxModeSetting")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^(?i)(default|strict|none)$",
+            "examples": ["default", "strict", "none"]
+        })
+    }
 }
 
 /// `[tidy]` table in `lpm.toml`.
@@ -194,8 +296,15 @@ pub struct TyposquatAllowProjectEntry {
     /// Human-readable rationale for allowing this package.
     pub reason: String,
     /// Optional target package name this exception is scoped to.
-    #[serde(default, alias = "similar_to", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similar_to: Option<String>,
+    /// Compatibility alias for `similar-to`.
+    #[serde(
+        rename = "similar_to",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub similar_to_alias: Option<String>,
 }
 
 /// Generate the JSON Schema for repository-level `lpm.toml`.
@@ -222,22 +331,106 @@ pub fn generate_schema() -> serde_json::Value {
     serde_json::to_value(&schema).expect("schema serializes to JSON")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileCacheStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileCacheStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedProjectToml {
+    stamp: FileCacheStamp,
+    table: toml::map::Map<String, toml::Value>,
+}
+
+fn project_toml_cache() -> &'static Mutex<HashMap<PathBuf, CachedProjectToml>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedProjectToml>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Load and strictly validate a repository `lpm.toml` file.
 ///
 /// Returns `Ok(None)` when the file does not exist.
-/// Returns `Err(LpmError::Config)` when the file cannot be read, fails TOML
-/// parsing, is not a top-level table, or contains unknown keys or wrong
-/// section container types.
+/// Returns `Err(LpmError::Config)` when the file is not a regular file (e.g. a
+/// FIFO), cannot be read, fails TOML parsing, is not a top-level table, or
+/// violates the typed `lpm.toml` schema.
 pub fn load_project_toml_table(
     path: &Path,
 ) -> Result<Option<toml::map::Map<String, toml::Value>>, LpmError> {
-    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let stamp = FileCacheStamp::from_metadata(&meta);
+            if let Ok(cache) = project_toml_cache().lock()
+                && let Some(cached) = cache.get(path)
+                && cached.stamp == stamp
+            {
+                return Ok(Some(cached.table.clone()));
+            }
+        }
+        Ok(_) => {
+            // Non-regular file (FIFO, socket, dir): let the bounded regular-file
+            // reader return its structured error without blocking on `open`.
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut cache) = project_toml_cache().lock() {
+                cache.remove(path);
+            }
+            return Ok(None);
+        }
+        Err(_) => {}
+    }
+
+    let (raw, meta) = match lpm_common::read_text_regular_file_capped_with_metadata(
+        path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(result) => result,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+            if let Ok(mut cache) = project_toml_cache().lock() {
+                cache.remove(path);
+            }
+            return Ok(None);
+        }
         Err(error) => return Err(LpmError::Config(error.to_string())),
     };
-    parse_and_validate_project_toml_str(&raw, path).map(Some)
+    let table = parse_and_validate_project_toml_str(&raw, path)?;
+    if let Ok(mut cache) = project_toml_cache().lock() {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedProjectToml {
+                stamp: FileCacheStamp::from_metadata(&meta),
+                table: table.clone(),
+            },
+        );
+    }
+    Ok(Some(table))
 }
 
 /// Load and strictly validate `<dir>/lpm.toml` if present.
@@ -263,8 +456,8 @@ pub fn parse_and_validate_project_toml_str(
     Ok(table)
 }
 
-/// Validate that every key and section shape in a repository `lpm.toml` table
-/// conforms to the typed `lpm.toml` schema.
+/// Validate that every key, section container, and leaf value in a repository
+/// `lpm.toml` table conforms to the typed `lpm.toml` schema.
 pub fn validate_project_toml_table(
     table: &toml::map::Map<String, toml::Value>,
     path: &Path,
@@ -274,17 +467,135 @@ pub fn validate_project_toml_table(
             return Err(unknown_key_error(path, None, key, TOP_LEVEL_KEYS));
         }
         match key.as_str() {
+            "$schema" => {
+                if !value.is_str() {
+                    return Err(LpmError::Config(format!(
+                        "{}: `$schema` must be a string, got {}",
+                        path.display(),
+                        value.type_str()
+                    )));
+                }
+            }
+            "save-prefix" => {
+                let s = value.as_str().ok_or_else(|| {
+                    LpmError::Config(format!(
+                        "{}: `save-prefix` must be a string (\"^\", \"~\", or \"\"), got {}",
+                        path.display(),
+                        value.type_str()
+                    ))
+                })?;
+                if s == "*" {
+                    return Err(LpmError::Config(format!(
+                        "{}: wildcard `save-prefix` '*' is not allowed; expected \"^\", \"~\", or \"\"",
+                        path.display()
+                    )));
+                }
+                if !matches!(s, "^" | "~" | "") {
+                    return Err(LpmError::Config(format!(
+                        "{}: invalid `save-prefix` `{}`; expected \"^\", \"~\", or \"\"",
+                        path.display(),
+                        truncate_key_for_display(s)
+                    )));
+                }
+            }
+            "save-exact" => {
+                validate_bool_or_string(path, key, value)?;
+            }
+            "prefer-offline" => {
+                validate_prefer_offline_bool(path, key, value)?;
+            }
+            "resolution-mode" => {
+                let s = value.as_str().ok_or_else(|| {
+                    LpmError::Config(format!(
+                        "{}: `resolution-mode` must be a string (\"highest\" or \"lowest-direct\"), got {}",
+                        path.display(),
+                        value.type_str()
+                    ))
+                })?;
+                if !s.eq_ignore_ascii_case("highest") && !s.eq_ignore_ascii_case("lowest-direct") {
+                    return Err(LpmError::Config(format!(
+                        "{}: invalid `resolution-mode` `{}`; expected \"highest\" or \"lowest-direct\"",
+                        path.display(),
+                        truncate_key_for_display(s)
+                    )));
+                }
+            }
+            "pm-on-fail" => {
+                let s = value.as_str().ok_or_else(|| {
+                    LpmError::Config(format!(
+                        "{}: `pm-on-fail` must be a string (\"ignore\", \"warn\", or \"error\"), got {}",
+                        path.display(),
+                        value.type_str()
+                    ))
+                })?;
+                if s.eq_ignore_ascii_case("download") {
+                    return Err(LpmError::Config(format!(
+                        "{}: `pm-on-fail = \"download\"` is not allowed in repository lpm.toml; \
+                         set it in `~/.lpm/config.toml` instead",
+                        path.display()
+                    )));
+                }
+                if !s.eq_ignore_ascii_case("ignore")
+                    && !s.eq_ignore_ascii_case("warn")
+                    && !s.eq_ignore_ascii_case("error")
+                {
+                    return Err(LpmError::Config(format!(
+                        "{}: invalid `pm-on-fail` `{}`; expected \"ignore\", \"warn\", or \"error\"",
+                        path.display(),
+                        truncate_key_for_display(s)
+                    )));
+                }
+            }
             "workspace" => {
                 let section = require_table(path, "workspace", value)?;
                 validate_section_keys(path, "workspace", section, WORKSPACE_KEYS)?;
+                if let Some(concurrency) = section.get("concurrency") {
+                    validate_positive_int_or_string(path, "workspace.concurrency", concurrency)?;
+                }
+                for list_key in ["changed-files-ignore-pattern", "test-pattern"] {
+                    if let Some(patterns) = section.get(list_key) {
+                        validate_string_or_strings(
+                            path,
+                            &format!("workspace.{list_key}"),
+                            patterns,
+                        )?;
+                    }
+                }
             }
             "sandbox" => {
                 let section = require_table(path, "sandbox", value)?;
                 validate_section_keys(path, "sandbox", section, SANDBOX_KEYS)?;
+                if let Some(mode) = section.get("mode") {
+                    let s = mode.as_str().ok_or_else(|| {
+                        LpmError::Config(format!(
+                            "{}: `sandbox.mode` must be a string (\"default\", \"strict\", or \"none\"), got {}",
+                            path.display(),
+                            mode.type_str()
+                        ))
+                    })?;
+                    if !s.eq_ignore_ascii_case("default")
+                        && !s.eq_ignore_ascii_case("strict")
+                        && !s.eq_ignore_ascii_case("none")
+                    {
+                        return Err(LpmError::Config(format!(
+                            "{}: invalid `sandbox.mode` `{}`; expected \"default\", \"strict\", or \"none\"",
+                            path.display(),
+                            truncate_key_for_display(s)
+                        )));
+                    }
+                }
+                if let Some(allow_degraded) = section.get("allow-degraded") {
+                    validate_bool_or_string(path, "sandbox.allow-degraded", allow_degraded)?;
+                }
             }
             "tidy" => {
                 let section = require_table(path, "tidy", value)?;
                 validate_section_keys(path, "tidy", section, TIDY_KEYS)?;
+                for list_key in TIDY_KEYS {
+                    if let Some(patterns) = section.get(*list_key) {
+                        validate_string_or_strings(path, &format!("tidy.{list_key}"), patterns)?;
+                    }
+                }
             }
             "policy" => {
                 let section = require_table(path, "policy", value)?;
@@ -300,15 +611,17 @@ pub fn validate_project_toml_table(
                     if let Some(allow_value) = typosquat.get("allow") {
                         let entries = allow_value.as_array().ok_or_else(|| {
                             LpmError::Config(format!(
-                                "{}: `policy.typosquat.allow` must be an array of tables",
-                                path.display()
+                                "{}: `policy.typosquat.allow` must be an array of tables, got {}",
+                                path.display(),
+                                allow_value.type_str()
                             ))
                         })?;
                         for (index, entry) in entries.iter().enumerate() {
                             let entry_table = entry.as_table().ok_or_else(|| {
                                 LpmError::Config(format!(
-                                    "{}: `policy.typosquat.allow[{index}]` must be a TOML table",
-                                    path.display()
+                                    "{}: `policy.typosquat.allow[{index}]` must be a TOML table, got {}",
+                                    path.display(),
+                                    entry.type_str()
                                 ))
                             })?;
                             validate_section_keys(
@@ -317,6 +630,47 @@ pub fn validate_project_toml_table(
                                 entry_table,
                                 POLICY_TYPOSQUAT_ALLOW_KEYS,
                             )?;
+                            let package = entry_table
+                                .get("package")
+                                .and_then(toml::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    LpmError::Config(format!(
+                                        "{}: `policy.typosquat.allow[{index}]` requires a non-empty string `package`",
+                                        path.display()
+                                    ))
+                                })?;
+                            let _ = entry_table
+                                .get("reason")
+                                .and_then(toml::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    LpmError::Config(format!(
+                                        "{}: `policy.typosquat.allow` entry for `{package}` requires a non-empty string `reason`",
+                                        path.display()
+                                    ))
+                                })?;
+                            if entry_table.contains_key("similar-to")
+                                && entry_table.contains_key("similar_to")
+                            {
+                                return Err(LpmError::Config(format!(
+                                    "{}: use only one of `similar-to` or `similar_to` in `policy.typosquat.allow[{index}]`",
+                                    path.display()
+                                )));
+                            }
+                            if let Some(sim) = entry_table
+                                .get("similar-to")
+                                .or_else(|| entry_table.get("similar_to"))
+                                && !sim.is_str()
+                            {
+                                return Err(LpmError::Config(format!(
+                                    "{}: `policy.typosquat.allow[{index}].similar-to` must be a string, got {}",
+                                    path.display(),
+                                    sim.type_str()
+                                )));
+                            }
                         }
                     }
                 }
@@ -332,18 +686,31 @@ pub fn validate_project_toml_table(
 pub fn warn_deprecated_member_lpm_toml(member_lpm_toml: &Path, workspace_root: &Path) {
     static WARNED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     let seen = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(guard) = seen.lock()
+        && guard.contains(member_lpm_toml)
+    {
+        return;
+    }
     let canonical = member_lpm_toml
         .canonicalize()
         .unwrap_or_else(|_| member_lpm_toml.to_path_buf());
-    let should_warn = seen
-        .lock()
-        .map_or(true, |mut guard| guard.insert(canonical));
+    let should_warn = seen.lock().map_or(true, |mut guard| {
+        if guard.contains(&canonical) {
+            guard.insert(member_lpm_toml.to_path_buf());
+            return false;
+        }
+        guard.insert(member_lpm_toml.to_path_buf());
+        guard.insert(canonical);
+        true
+    });
     if should_warn {
+        let member_raw = member_lpm_toml.display().to_string();
+        let root_raw = workspace_root.join("lpm.toml").display().to_string();
+        let member_display = lpm_common::sanitize_terminal_inline(&member_raw);
+        let root_display = lpm_common::sanitize_terminal_inline(&root_raw);
         eprintln!(
-            "warning: member-level `{}` is deprecated and will be ignored in a future release; \
-             move repository defaults to the workspace root `{}`.",
-            member_lpm_toml.display(),
-            workspace_root.join("lpm.toml").display(),
+            "warning: member-level `{member_display}` is deprecated and will be ignored in a \
+             future release; move repository defaults to the workspace root `{root_display}`."
         );
     }
 }
@@ -355,10 +722,92 @@ fn require_table<'a>(
 ) -> Result<&'a toml::map::Map<String, toml::Value>, LpmError> {
     value.as_table().ok_or_else(|| {
         LpmError::Config(format!(
-            "{}: `[{section}]` must be a TOML table, got {value}",
-            path.display()
+            "{}: `[{section}]` must be a TOML table, got {}",
+            path.display(),
+            value.type_str()
         ))
     })
+}
+
+fn validate_prefer_offline_bool(
+    path: &Path,
+    key: &str,
+    value: &toml::Value,
+) -> Result<(), LpmError> {
+    let valid = match value {
+        toml::Value::Boolean(_) => true,
+        toml::Value::String(s) => {
+            crate::prefer_offline_config::parse_prefer_offline_bool(s).is_some()
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(LpmError::Config(format!(
+            "{}: `{key}` must be a boolean (`true` or `false`), got {}",
+            path.display(),
+            value.type_str()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_bool_or_string(path: &Path, key: &str, value: &toml::Value) -> Result<(), LpmError> {
+    let valid = match value {
+        toml::Value::Boolean(_) => true,
+        toml::Value::String(s) => matches!(s.as_str(), "true" | "false" | "1" | "0" | "yes" | "no"),
+        _ => false,
+    };
+    if !valid {
+        return Err(LpmError::Config(format!(
+            "{}: `{key}` must be a boolean or one of \"true\", \"false\", \"1\", \"0\", \"yes\", \"no\", got {}",
+            path.display(),
+            value.type_str()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_positive_int_or_string(
+    path: &Path,
+    key: &str,
+    value: &toml::Value,
+) -> Result<(), LpmError> {
+    let valid = match value {
+        toml::Value::Integer(n) => *n >= 1,
+        toml::Value::String(s) => s.trim().parse::<usize>().is_ok_and(|n| n >= 1),
+        _ => false,
+    };
+    if !valid {
+        return Err(LpmError::Config(format!(
+            "{}: `{key}` must be a positive integer (>= 1), got {}",
+            path.display(),
+            value.type_str()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_string_or_strings(path: &Path, key: &str, value: &toml::Value) -> Result<(), LpmError> {
+    match value {
+        toml::Value::String(_) => Ok(()),
+        toml::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_str() {
+                    return Err(LpmError::Config(format!(
+                        "{}: `{key}[{idx}]` must be a string, got {}",
+                        path.display(),
+                        item.type_str()
+                    )));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(LpmError::Config(format!(
+            "{}: `{key}` must be a string or array of strings, got {}",
+            path.display(),
+            value.type_str()
+        ))),
+    }
 }
 
 fn validate_section_keys(
@@ -375,10 +824,22 @@ fn validate_section_keys(
     Ok(())
 }
 
+fn truncate_key_for_display(key: &str) -> String {
+    if key.len() <= MAX_ECHOED_KEY_LEN {
+        return key.to_string();
+    }
+    let mut end = MAX_ECHOED_KEY_LEN;
+    while !key.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &key[..end])
+}
+
 fn unknown_key_error(path: &Path, section: Option<&str>, key: &str, allowed: &[&str]) -> LpmError {
+    let display_key = truncate_key_for_display(key);
     let qualified = match section {
-        Some(section) => format!("{section}.{key}"),
-        None => key.to_string(),
+        Some(section) => format!("{section}.{display_key}"),
+        None => display_key,
     };
     let hint = wrong_home_hint(section, key).or_else(|| nearest_key_hint(key, allowed));
     let valid_list = allowed.join(", ");
@@ -412,13 +873,42 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
     }
 
     match key {
+        "concurrency" | "workspace-concurrency" => Some(
+            "Use `[workspace] concurrency = ...` in `lpm.toml`, or `workspace-concurrency` in `~/.lpm/config.toml`."
+                .to_string(),
+        ),
+        "changed-files-ignore-pattern" | "test-pattern" => Some(format!(
+            "Place `{key}` inside the `[workspace]` table in `lpm.toml`."
+        )),
+        "mode" | "allow-degraded" => Some(format!(
+            "Place `{key}` inside the `[sandbox]` table in `lpm.toml`."
+        )),
+        "ignore-unused" | "ignore-phantom" | "ignore-paths" => Some(format!(
+            "Place `{key}` inside the `[tidy]` table in `lpm.toml`."
+        )),
+        "typosquat" => Some(
+            "Place typosquat allowlist entries under `[[policy.typosquat.allow]]` in `lpm.toml`."
+                .to_string(),
+        ),
         "tasks" | "runtime" | "tools" | "env" | "envSchema" | "env-schema" | "services"
         | "proxy" | "tunnel" | "cert" | "publish" | "remoteCache" | "remote-cache"
-        | "environments" | "vault" | "vaultSync" | "vault-sync" | "$schema" => Some(format!(
+        | "environments" | "vault" | "vaultSync" | "vault-sync" => Some(format!(
             "`{key}` belongs in `lpm.json`, not `lpm.toml`."
         )),
         "resolutionMode" => Some(
             "Use `resolution-mode` in `lpm.toml`, or `resolutionMode` under `\"lpm\"` in `package.json`."
+                .to_string(),
+        ),
+        "minimumReleaseAgePolicy" | "minimum-release-age-policy" => Some(
+            "Use `\"lpm\": { \"minimumReleaseAgePolicy\": ... }` in `package.json` or `release-age-policy` in `~/.lpm/config.toml`, not `lpm.toml`."
+                .to_string(),
+        ),
+        "minimumReleaseAge" | "minimum-release-age" | "minimum-release-age-secs" => Some(
+            "Use `\"lpm\": { \"minimumReleaseAge\": ... }` in `package.json` or `minimum-release-age` in `~/.lpm/config.toml`, not `lpm.toml`."
+                .to_string(),
+        ),
+        "minimumReleaseAgeExclude" | "minimum-release-age-exclude" => Some(
+            "Use `\"lpm\": { \"minimumReleaseAgeExclude\": [...] }` in `package.json` or `minimum-release-age-exclude` in `~/.lpm/config.toml`, not `lpm.toml`."
                 .to_string(),
         ),
         "linker"
@@ -437,13 +927,6 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
         | "script-policy"
         | "trustedDependencies"
         | "trusted-dependencies"
-        | "minimumReleaseAge"
-        | "minimum-release-age"
-        | "minimum-release-age-secs"
-        | "minimumReleaseAgePolicy"
-        | "minimum-release-age-policy"
-        | "minimumReleaseAgeExclude"
-        | "minimum-release-age-exclude"
         | "triageAdvisor"
         | "triage-advisor"
         | "autoInstallPeers"
@@ -461,7 +944,7 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
         | "queries"
         | "audit"
         | "skills" => Some(format!(
-            "`{key}` belongs in `package.json` under `\"lpm\"` (or `~/.lpm/config.toml` for machine-global defaults), not `lpm.toml`."
+            "`{key}` belongs in `package.json` under `\"lpm\"`, not `lpm.toml`."
         )),
         "workspaces" | "members" | "packages" | "catalog" | "catalogs" | "pnpm" => Some(
             "Workspace membership and catalogs belong in `package.json` or \
@@ -471,10 +954,6 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
         "components" | "aliases" | "registry" | "source" => Some(format!(
             "`{key}` belongs in `lpm.config.json` (for `lpm add` source packages), not `lpm.toml`."
         )),
-        "workspace-concurrency" => Some(
-            "Use `[workspace] concurrency = ...` in `lpm.toml`, or `workspace-concurrency` in `~/.lpm/config.toml`."
-                .to_string(),
-        ),
         "force-security-floor"
         | "max-sandbox-write-roots"
         | "script-read-allow"
@@ -500,6 +979,9 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
 }
 
 fn nearest_key_hint(key: &str, allowed: &[&str]) -> Option<String> {
+    if key.len() > MAX_TYPO_MATCH_KEY_LEN {
+        return None;
+    }
     let max_distance = if key.len() <= 6 { 2 } else { 3 };
     let mut best: Option<(&str, usize)> = None;
     for candidate in allowed {
@@ -518,6 +1000,7 @@ mod tests {
     #[test]
     fn valid_full_project_config_passes_validation() {
         let toml = r#"
+"$schema" = "https://cli.lpm.dev/schemas/lpm.toml.json"
 save-prefix = "~"
 save-exact = false
 prefer-offline = true
@@ -617,14 +1100,135 @@ similar-to = "axios"
     }
 
     #[test]
-    fn generated_schema_declares_public_id_and_denies_additional_properties() {
+    fn leaf_value_type_errors_are_rejected_at_validation_time() {
+        for bad in [
+            "[tidy]\nignore-unused = 42\n",
+            "[[policy.typosquat.allow]]\npackage = \"axois\"\n",
+            "save-prefix = \"*\"\n",
+            "save-exact = \"maybe\"\n",
+            "pm-on-fail = \"download\"\n",
+            "[workspace]\nconcurrency = 0\n",
+            "[sandbox]\nmode = \"bogus\"\n",
+        ] {
+            assert!(
+                parse_and_validate_project_toml_str(bad, Path::new("lpm.toml")).is_err(),
+                "expected invalid value to fail validation: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_table_section_error_reports_type_name_without_echoing_payload() {
+        let huge = format!("workspace = \"{}\"\n", "x".repeat(2048));
+        let err = parse_and_validate_project_toml_str(&huge, Path::new("lpm.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("got string"), "{err}");
+        assert!(err.len() < 512, "error echoed payload: len={}", err.len());
+    }
+
+    #[test]
+    fn oversized_unknown_key_truncates_and_skips_levenshtein() {
+        let huge_key = "k".repeat(2048);
+        let toml = format!("\"{huge_key}\" = 1\n");
+        let err = parse_and_validate_project_toml_str(&toml, Path::new("lpm.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown key"), "{err}");
+        assert!(err.len() < 512, "error echoed full key: len={}", err.len());
+    }
+
+    #[test]
+    fn minimum_release_age_policy_hint_names_actual_target_keys() {
+        let err = parse_and_validate_project_toml_str(
+            "minimum-release-age-policy = \"strict\"\n",
+            Path::new("lpm.toml"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("minimumReleaseAgePolicy"), "{err}");
+        assert!(err.contains("release-age-policy"), "{err}");
+    }
+
+    fn resolve_schema_props<'a>(
+        root: &'a serde_json::Value,
+        node: &'a serde_json::Value,
+    ) -> &'a serde_json::Map<String, serde_json::Value> {
+        if let Some(props) = node.get("properties").and_then(|v| v.as_object()) {
+            return props;
+        }
+        if let Some(ref_path) = node.get("$ref").and_then(|v| v.as_str()) {
+            let def_name = ref_path.strip_prefix("#/$defs/").expect("local $defs ref");
+            return resolve_schema_props(root, &root["$defs"][def_name]);
+        }
+        if let Some(any_of) = node.get("anyOf").and_then(|v| v.as_array()) {
+            for arm in any_of {
+                if arm.get("type").and_then(|v| v.as_str()) == Some("null") {
+                    continue;
+                }
+                return resolve_schema_props(root, arm);
+            }
+        }
+        panic!("could not resolve object properties in schema node: {node}");
+    }
+
+    #[test]
+    fn generated_schema_matches_validator_key_lists_bidirectionally_at_every_level() {
         let schema = generate_schema();
         assert_eq!(schema["$id"].as_str(), Some(LPM_TOML_SCHEMA_URL));
         assert_eq!(schema["title"].as_str(), Some("lpm.toml"));
         assert_eq!(schema["additionalProperties"].as_bool(), Some(false));
-        let props = schema["properties"].as_object().expect("schema properties");
-        for key in TOP_LEVEL_KEYS {
-            assert!(props.contains_key(*key), "schema missing key `{key}`");
-        }
+
+        let assert_keys_match =
+            |props: &serde_json::Map<String, serde_json::Value>, allowed: &[&str], label: &str| {
+                let schema_keys: HashSet<&str> = props.keys().map(String::as_str).collect();
+                let validator_keys: HashSet<&str> = allowed.iter().copied().collect();
+                assert_eq!(
+                    schema_keys, validator_keys,
+                    "schema/validator key mismatch at {label}"
+                );
+            };
+
+        let top = resolve_schema_props(&schema, &schema);
+        assert_keys_match(top, TOP_LEVEL_KEYS, "root");
+        assert_keys_match(
+            resolve_schema_props(&schema, &top["workspace"]),
+            WORKSPACE_KEYS,
+            "workspace",
+        );
+        assert_keys_match(
+            resolve_schema_props(&schema, &top["sandbox"]),
+            SANDBOX_KEYS,
+            "sandbox",
+        );
+        assert_keys_match(
+            resolve_schema_props(&schema, &top["tidy"]),
+            TIDY_KEYS,
+            "tidy",
+        );
+        let policy = resolve_schema_props(&schema, &top["policy"]);
+        assert_keys_match(policy, POLICY_KEYS, "policy");
+        let typosquat = resolve_schema_props(&schema, &policy["typosquat"]);
+        assert_keys_match(typosquat, POLICY_TYPOSQUAT_KEYS, "policy.typosquat");
+        let allow_items = typosquat["allow"]
+            .get("items")
+            .cloned()
+            .or_else(|| {
+                typosquat["allow"]
+                    .get("anyOf")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|arm| arm.get("type").and_then(|v| v.as_str()) == Some("array"))
+                            .and_then(|arm| arm.get("items"))
+                            .cloned()
+                    })
+            })
+            .expect("policy.typosquat.allow array items");
+        assert_keys_match(
+            resolve_schema_props(&schema, &allow_items),
+            POLICY_TYPOSQUAT_ALLOW_KEYS,
+            "policy.typosquat.allow[]",
+        );
     }
 }

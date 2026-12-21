@@ -151,7 +151,7 @@ fn render_canonical(kind: &str) -> String {
         .unwrap_or_else(|e| panic!("`lpm schema {kind}` produced non-UTF8 stdout: {e}"))
 }
 
-fn assert_in_sync(kind: &str) {
+fn assert_in_sync_with_public_filename(kind: &str, public_filename: &str) {
     let dirs = match locate_public_schemas_dirs() {
         Located::Found(dirs) => dirs,
         Located::Skipped(reason) => {
@@ -168,7 +168,7 @@ fn assert_in_sync(kind: &str) {
     };
     let canonical = render_canonical(kind);
     for dir in dirs {
-        let public_path = dir.join(kind);
+        let public_path = dir.join(public_filename);
         let public = std::fs::read_to_string(&public_path).unwrap_or_else(|e| {
             panic!(
                 "could not read {}: {e}\nExpected the synced copy to live next to a public schema repo. \
@@ -200,6 +200,10 @@ fn assert_in_sync(kind: &str) {
     }
 }
 
+fn assert_in_sync(kind: &str) {
+    assert_in_sync_with_public_filename(kind, kind);
+}
+
 #[test]
 fn lpm_json_schema_in_sync_with_public_copy() {
     assert_in_sync("lpm.json");
@@ -211,16 +215,22 @@ fn lpm_config_schema_in_sync_with_public_copy() {
 }
 
 #[test]
+fn lpm_toml_schema_in_sync_with_public_copy() {
+    assert_in_sync_with_public_filename("lpm.toml", "lpm.toml.json");
+}
+
+#[test]
 fn lpm_toml_schema_accepts_valid_config_and_rejects_unknown_keys() {
     let schema = lpm_cli_config::project_config::generate_schema();
     let validator = Validator::new(&schema).expect("generated lpm.toml schema must compile");
 
     let valid = serde_json::json!({
+        "$schema": "https://cli.lpm.dev/schemas/lpm.toml.json",
         "save-prefix": "~",
         "save-exact": false,
         "prefer-offline": true,
-        "resolution-mode": "lowest-direct",
-        "pm-on-fail": "warn",
+        "resolution-mode": "HIGHEST",
+        "pm-on-fail": "WARN",
         "workspace": {
             "concurrency": 4,
             "changed-files-ignore-pattern": ["**/README.md"],
@@ -242,6 +252,11 @@ fn lpm_toml_schema_accepts_valid_config_and_rejects_unknown_keys() {
                         "package": "axois",
                         "reason": "intentional internal mirror",
                         "similar-to": "axios"
+                    },
+                    {
+                        "package": "lodsh",
+                        "reason": "legacy alias",
+                        "similar_to": "lodash"
                     }
                 ]
             }
@@ -249,7 +264,15 @@ fn lpm_toml_schema_accepts_valid_config_and_rejects_unknown_keys() {
     });
     assert!(
         validator.is_valid(&valid),
-        "generated lpm.toml schema rejected valid config: {valid}"
+        "valid lpm.toml must pass schema"
+    );
+    assert!(
+        !validator.is_valid(&serde_json::json!({ "save-exact": "maybe" })),
+        "invalid bool string must fail schema"
+    );
+    assert!(
+        !validator.is_valid(&serde_json::json!({ "workspace": { "concurrency": "0" } })),
+        "zero concurrency string must fail schema"
     );
 
     for invalid in [

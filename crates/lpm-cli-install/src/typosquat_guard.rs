@@ -540,7 +540,25 @@ pub fn locked_direct_names(project_dir: &Path) -> BTreeSet<String> {
 impl TyposquatPolicy {
     fn load(project_dir: &Path) -> Result<Self, LpmError> {
         let path = project_dir.join("lpm.toml");
-        let Some(table) = lpm_cli_config::project_config::load_project_toml_table(&path)? else {
+        let mut policy = Self::load_from_file(&path)?;
+        if let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir)
+            && location.undeclared_project.is_none()
+            && !lpm_workspace::is_same_directory(&location.root, project_dir)
+        {
+            if !policy.allow.is_empty() {
+                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                    &path,
+                    &location.root,
+                );
+            }
+            let ws_policy = Self::load_from_file(&location.root.join("lpm.toml"))?;
+            policy.allow.extend(ws_policy.allow);
+        }
+        Ok(policy)
+    }
+
+    fn load_from_file(path: &Path) -> Result<Self, LpmError> {
+        let Some(table) = lpm_cli_config::project_config::load_project_toml_table(path)? else {
             return Ok(Self::default());
         };
         let parsed = toml::Value::Table(table);

@@ -70,13 +70,28 @@ impl SaveConfigLoader {
     pub fn load_for_project(project_dir: &Path) -> Result<SaveConfig, LpmError> {
         let project_path = project_dir.join("lpm.toml");
         let project = read_save_keys_from_project_file(&project_path)?;
+        let workspace = match lpm_workspace::find_workspace_location(project_dir) {
+            Ok(Some(location))
+                if location.undeclared_project.is_none()
+                    && !lpm_workspace::is_same_directory(&location.root, project_dir) =>
+            {
+                if project.save_prefix.is_some() || project.save_exact.is_some() {
+                    lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                        &project_path,
+                        &location.root,
+                    );
+                }
+                read_save_keys_from_project_file(&location.root.join("lpm.toml"))?
+            }
+            _ => RawSaveKeys::default(),
+        };
 
         let global = match global_config_path() {
             Some(ref p) => read_save_keys_from_global_file(p)?,
             None => RawSaveKeys::default(),
         };
 
-        Ok(merge(project, global))
+        Ok(merge_layers(project, workspace, global))
     }
 }
 
@@ -192,10 +207,22 @@ pub fn coerce_bool(value: &toml::Value) -> Option<bool> {
 /// Merge per-project and per-global key snapshots into a final
 /// `SaveConfig`. Per-project always wins over global; either may
 /// contribute partially.
+#[cfg(test)]
 fn merge(project: RawSaveKeys, global: RawSaveKeys) -> SaveConfig {
+    merge_layers(project, RawSaveKeys::default(), global)
+}
+
+fn merge_layers(project: RawSaveKeys, workspace: RawSaveKeys, global: RawSaveKeys) -> SaveConfig {
     SaveConfig {
-        save_prefix: project.save_prefix.or(global.save_prefix),
-        save_exact: project.save_exact.or(global.save_exact).unwrap_or(false),
+        save_prefix: project
+            .save_prefix
+            .or(workspace.save_prefix)
+            .or(global.save_prefix),
+        save_exact: project
+            .save_exact
+            .or(workspace.save_exact)
+            .or(global.save_exact)
+            .unwrap_or(false),
     }
 }
 
@@ -589,6 +616,28 @@ some-future-key = 42
         let _home_lock = scoped_home_dir();
         let err = SaveConfigLoader::load_for_project(project_dir.path()).unwrap_err();
         assert!(err.to_string().contains("lpm.toml"));
+    }
+
+    #[test]
+    fn load_for_project_inherits_save_policy_from_owning_workspace_root_lpm_toml() {
+        let root = tempfile::tempdir().unwrap();
+        write_config(
+            &root.path().join("package.json"),
+            r#"{"name":"mono","private":true,"workspaces":["packages/*"]}"#,
+        );
+        write_config(
+            &root.path().join("lpm.toml"),
+            "save-prefix = \"~\"\nsave-exact = true\n",
+        );
+        let member = root.path().join("packages").join("app");
+        write_config(
+            &member.join("package.json"),
+            r#"{"name":"@mono/app","version":"1.0.0"}"#,
+        );
+        let _home_lock = scoped_home_dir();
+        let cfg = SaveConfigLoader::load_for_project(&member).unwrap();
+        assert_eq!(cfg.save_prefix, Some(SavePrefix::Tilde));
+        assert!(cfg.save_exact);
     }
 
     #[test]

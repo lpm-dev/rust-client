@@ -47,19 +47,21 @@ use lpm_workspace::PackageJson;
 pub enum LinkerModeSource {
     /// Set by `--linker` on the CLI.
     CliFlag,
-    /// Set by `~/.lpm/config.toml > linker`.
-    GlobalConfig,
     /// Set by the `LPM_LINKER` env var.
     EnvVar,
     /// Set by `package.json > lpm > linker`.
     PackageJson,
+    /// Inherited from the owning workspace root's `package.json > lpm > linker`.
+    WorkspacePackageJson,
+    /// Set by `~/.lpm/config.toml > linker`.
+    GlobalConfig,
     /// No explicit override; auto-resolved to `Isolated` because
     /// [`lpm_workspace::discover_workspace`] found a workspace root
     /// (npm/yarn `workspaces` field or `pnpm-workspace.yaml`) at the
     /// project dir or any ancestor.
     WorkspaceAutoDetected,
     /// No explicit override and not a workspace project — fell through
-    /// to [`LinkerMode::default`] (Hoisted, 4f).
+    /// to [`LinkerMode::default`] (Hoisted).
     Default,
 }
 
@@ -70,9 +72,10 @@ impl LinkerModeSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CliFlag => "--linker flag",
-            Self::GlobalConfig => "~/.lpm/config.toml",
             Self::EnvVar => "LPM_LINKER env",
             Self::PackageJson => "package.json > lpm > linker",
+            Self::WorkspacePackageJson => "workspace package.json > lpm > linker",
+            Self::GlobalConfig => "~/.lpm/config.toml",
             Self::WorkspaceAutoDetected => "workspace auto-detected",
             Self::Default => "default",
         }
@@ -119,16 +122,52 @@ pub fn resolve_effective_linker_with_source(
     cfg: &GlobalConfig,
     project_dir: &Path,
 ) -> Result<(LinkerMode, LinkerModeSource), String> {
-    let workspace_detected = matches!(
-        crate::workspace_discovery_cache::discover_workspace(project_dir),
-        Ok(Some(_))
-    );
-    resolve_effective_linker_with_source_and_workspace(cli_override, pkg, cfg, workspace_detected)
+    let owned_root_pkg = match lpm_workspace::find_workspace_location_with_package(project_dir) {
+        Ok(Some((location, root_pkg))) => {
+            let distinct_owned_root = location.undeclared_project.is_none()
+                && !lpm_workspace::is_same_directory(&location.root, project_dir);
+            Some((true, distinct_owned_root.then_some(root_pkg)))
+        }
+        Ok(None) | Err(_) => None,
+    };
+    let (workspace_detected, root_pkg) = match owned_root_pkg {
+        Some((detected, root_pkg)) => (detected, root_pkg),
+        None => (
+            matches!(
+                crate::workspace_discovery_cache::discover_workspace(project_dir),
+                Ok(Some(_))
+            ),
+            None,
+        ),
+    };
+    resolve_effective_linker_with_source_and_workspace_root(
+        cli_override,
+        pkg,
+        root_pkg.as_ref(),
+        cfg,
+        workspace_detected,
+    )
 }
 
 pub fn resolve_effective_linker_with_source_and_workspace(
     cli_override: Option<LinkerMode>,
     pkg: &PackageJson,
+    cfg: &GlobalConfig,
+    workspace_detected: bool,
+) -> Result<(LinkerMode, LinkerModeSource), String> {
+    resolve_effective_linker_with_source_and_workspace_root(
+        cli_override,
+        pkg,
+        None,
+        cfg,
+        workspace_detected,
+    )
+}
+
+pub fn resolve_effective_linker_with_source_and_workspace_root(
+    cli_override: Option<LinkerMode>,
+    pkg: &PackageJson,
+    workspace_root_pkg: Option<&PackageJson>,
     cfg: &GlobalConfig,
     workspace_detected: bool,
 ) -> Result<(LinkerMode, LinkerModeSource), String> {
@@ -147,18 +186,25 @@ pub fn resolve_effective_linker_with_source_and_workspace(
             .map_err(|e| format!("invalid `lpm.linker` in package.json: {e}"))?;
         return Ok((mode, LinkerModeSource::PackageJson));
     }
-    if let Some(s) = cfg.get_str("linker") {
+    if let Some(s) = workspace_root_pkg
+        .and_then(|root| root.lpm.as_ref())
+        .and_then(|l| l.linker.as_deref())
+    {
+        let mode = LinkerMode::parse_str(s)
+            .map_err(|e| format!("invalid `lpm.linker` in workspace root package.json: {e}"))?;
+        return Ok((mode, LinkerModeSource::WorkspacePackageJson));
+    }
+    if let Some(value) = cfg.get_value("linker") {
+        let s = value.as_str().ok_or_else(|| {
+            format!(
+                "invalid `linker` in ~/.lpm/config.toml: expected string (\"isolated\" or \"hoisted\"), got {}",
+                value.type_str()
+            )
+        })?;
         let mode = LinkerMode::parse_str(s)
             .map_err(|e| format!("invalid `linker` in ~/.lpm/config.toml: {e}"))?;
         return Ok((mode, LinkerModeSource::GlobalConfig));
     }
-    // Workspace-aware default. `discover_workspace`
-    // walks up from `project_dir` looking for a root manifest with a
-    // `workspaces` glob OR a `pnpm-workspace.yaml`; either signal flips
-    // us to `Isolated`. On I/O failure (permission denied, broken parent
-    // chain) we fall through silently to the default rather than fail
-    // the install — the install pipeline still works under Hoisted, so
-    // the cost of a recoverable I/O blip should not be a hard error.
     if workspace_detected {
         return Ok((
             LinkerMode::Isolated,
@@ -481,5 +527,39 @@ mod tests {
             resolve_effective_linker_with_source(None, &pkg, &global, &project).unwrap();
         assert_eq!(mode, LinkerMode::Hoisted);
         assert_eq!(source, LinkerModeSource::GlobalConfig);
+    }
+
+    #[test]
+    fn workspace_member_inherits_root_package_json_linker_over_global_config() {
+        let _env = ScopedEnv::update([("LPM_LINKER", None)]);
+        let root_pkg = r#"{
+            "name":"mono",
+            "version":"1.0.0",
+            "workspaces":["packages/*"],
+            "lpm":{"linker":"hoisted"}
+        }"#;
+        let (_dir, project) = temp_project(root_pkg);
+        let member = project.join("packages").join("app");
+        std::fs::create_dir_all(&member).unwrap();
+        let member_pkg_str = r#"{"name":"@mono/app","version":"1.0.0"}"#;
+        std::fs::write(member.join("package.json"), member_pkg_str).unwrap();
+        let member_pkg = parse_pkg(member_pkg_str);
+        let global = cfg_with_linker("isolated");
+
+        let (mode, source) =
+            resolve_effective_linker_with_source(None, &member_pkg, &global, &member).unwrap();
+        assert_eq!(mode, LinkerMode::Hoisted);
+        assert_eq!(source, LinkerModeSource::WorkspacePackageJson);
+    }
+
+    #[test]
+    fn non_string_global_linker_errors_when_global_tier_is_reached() {
+        let _env = ScopedEnv::update([("LPM_LINKER", None)]);
+        let (_dir, project, pkg) = empty_single_package();
+        let value: toml::Value = toml::from_str("linker = 123\n").unwrap();
+        let global = GlobalConfig::from_value(value).unwrap();
+
+        let err = resolve_effective_linker_with_source(None, &pkg, &global, &project).unwrap_err();
+        assert!(err.contains("expected string"), "{err}");
     }
 }

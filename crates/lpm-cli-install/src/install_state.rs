@@ -1284,12 +1284,22 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile(
     lazy_lock_content: Option<&mut dyn FnMut() -> Option<String>>,
     allow_mtime_fast_path: bool,
 ) -> InstallState {
-    let linker_mode = match crate::linker_config::resolve_effective_linker_with_source_and_workspace(
-        None,
-        package,
-        cfg,
-        workspace_detected,
-    ) {
+    let linker_mode = match if workspace_detected
+        && package
+            .lpm
+            .as_ref()
+            .and_then(|l| l.linker.as_deref())
+            .is_none()
+    {
+        crate::linker_config::resolve_effective_linker_with_source(None, package, cfg, project_dir)
+    } else {
+        crate::linker_config::resolve_effective_linker_with_source_and_workspace(
+            None,
+            package,
+            cfg,
+            workspace_detected,
+        )
+    } {
         Ok((mode, _)) => mode,
         Err(_) => return invalid_linker_state(project_dir, pkg_content),
     };

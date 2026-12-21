@@ -7,6 +7,7 @@ pub fn is_up_to_date(
     package_json: &str,
     mode: &crate::install_state::FastLaneMode,
 ) -> Result<bool, LpmError> {
+    lpm_cli_config::project_config::validate_project_toml_dir(project_dir)?;
     let json_output = mode.json;
     let suppression_warnings = crate::security_floor::defer_suppression_warnings();
     let package_json = lpm_common::strip_utf8_bom_str(package_json);
@@ -717,7 +718,7 @@ fn requires_install_access(lockfile: &lpm_lockfile::Lockfile) -> bool {
 }
 
 const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
-const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 6;
+const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 7;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct FileStamp {
@@ -1773,6 +1774,7 @@ pub fn try_workspace_up_to_date(
     if current_root_lpm_toml != state.root_lpm_toml {
         return Ok(None);
     }
+    lpm_cli_config::project_config::validate_project_toml_dir(workspace_root)?;
     for dir_stamp in &state.glob_parent_dirs {
         if DirStamp::from_path(workspace_root, Path::new(&dir_stamp.rel_path)).as_ref()
             != Some(dir_stamp)
