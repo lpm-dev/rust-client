@@ -1700,6 +1700,8 @@ async fn run_install_pipeline(
     );
     // The transaction verifies the libc rows of the lockfiles it loads, under
     // its lock and before its coordinator snapshots them.
+    let allow_member_conflict_repair = frozen_lockfile != FrozenLockfileMode::Always
+        && !(frozen_lockfile == FrozenLockfileMode::Auto && validation::install_running_in_ci());
     let verified: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<InstallCompletion, LpmError>> + Send + '_>,
     > = Box::pin(lockfile_libc::scope_verification(
@@ -1707,10 +1709,15 @@ async fn run_install_pipeline(
         verification_route_table.as_ref(),
         offline,
         json_output,
-        crate::trust_snapshot::scope_install(workspace_lockfile::scope_member_install(
-            project_dir,
-            install,
-        )),
+        crate::trust_snapshot::scope_install(
+            workspace_lockfile::scope_member_install_with_options(
+                project_dir,
+                install,
+                true,
+                allow_member_conflict_repair,
+                json_output,
+            ),
+        ),
     ));
     replay::with_install_options(recorded_options, verified).await
 }
@@ -2430,6 +2437,7 @@ async fn run_with_options_under_store_lock(
         auto_install_peers,
         frozen_lockfile_active,
         force,
+        json_output,
     })?;
 
     if !omit_policy.is_default() {

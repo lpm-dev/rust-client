@@ -485,8 +485,11 @@ impl Lockfile {
     }
 
     pub(crate) fn parse_uncached(input: &str) -> Result<Self, LockfileError> {
-        let mut lockfile: Lockfile = crate::toml_reader::deserialize_lockfile_from_toml(input)?;
+        let lockfile: Lockfile = crate::toml_reader::deserialize_lockfile_from_toml(input)?;
+        Self::validate_deserialized(lockfile)
+    }
 
+    pub(crate) fn validate_deserialized(mut lockfile: Lockfile) -> Result<Self, LockfileError> {
         let lockfile_version = lockfile.metadata.lockfile_version;
         if lockfile_version > LOCKFILE_VERSION {
             return Err(LockfileError::UnsupportedVersion {

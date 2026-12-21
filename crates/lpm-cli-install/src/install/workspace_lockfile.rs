@@ -37,6 +37,7 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// commit that stages nothing doesn't rewrite it to drop URLs it no
     /// longer keeps.
     frozen: std::sync::atomic::AtomicBool,
+    fixed_point_verified: std::sync::atomic::AtomicBool,
     committed_sync_noop_flags: Mutex<Option<(bool, bool)>>,
     /// Whether `Auto` freezes installs in this transaction in CI, decided
     /// on first use (see [`active_workspace_freezes_auto`]).
@@ -59,8 +60,8 @@ fn importer_side_prefers_theirs(
     let Ok(pkg) = lpm_workspace::read_package_json(&dir.join("package.json")) else {
         return false;
     };
-    let deps_match = |snap: &lpm_lockfile::ImporterSnapshot| {
-        snap.dependencies.len() == pkg.dependencies.len()
+    let deps_and_policy_match = |snap: &lpm_lockfile::ImporterSnapshot| {
+        let deps_ok = snap.dependencies.len() == pkg.dependencies.len()
             && snap
                 .dependencies
                 .iter()
@@ -79,9 +80,57 @@ fn importer_side_prefers_theirs(
             && snap
                 .peer_dependencies
                 .iter()
-                .all(|(k, v)| pkg.peer_dependencies.get(k) == Some(v))
+                .all(|(k, v)| pkg.peer_dependencies.get(k) == Some(v));
+        if !deps_ok {
+            return false;
+        }
+        let lpm_overrides_ok = pkg
+            .lpm
+            .as_ref()
+            .map_or(snap.lpm_overrides.is_empty(), |lpm| {
+                snap.lpm_overrides.len() == lpm.overrides.len()
+                    && snap
+                        .lpm_overrides
+                        .iter()
+                        .all(|(k, v)| lpm.overrides.get(k) == Some(v))
+            });
+        let overrides_ok = snap.overrides.len() == pkg.overrides.len()
+            && snap
+                .overrides
+                .iter()
+                .all(|(k, v)| pkg.overrides.get(k) == Some(v));
+        let resolutions_ok = snap.resolutions.len() == pkg.resolutions.len()
+            && snap
+                .resolutions
+                .iter()
+                .all(|(k, v)| pkg.resolutions.get(k) == Some(v));
+        let pnpm_overrides_ok = pkg
+            .pnpm
+            .as_ref()
+            .and_then(|pnpm| pnpm.overrides.as_object())
+            .map_or(snap.pnpm_overrides.is_empty(), |overrides| {
+                snap.pnpm_overrides.len() == overrides.len()
+                    && snap
+                        .pnpm_overrides
+                        .iter()
+                        .all(|(k, v)| overrides.get(k).and_then(|val| val.as_str()) == Some(v))
+            });
+        let resolution_mode_ok = match pkg
+            .lpm
+            .as_ref()
+            .and_then(|lpm| lpm.resolution_mode.as_ref())
+            .and_then(|v| v.as_str())
+        {
+            Some(mode) => snap.resolution_mode.as_deref() == Some(mode),
+            None => true,
+        };
+        lpm_overrides_ok
+            && overrides_ok
+            && resolutions_ok
+            && pnpm_overrides_ok
+            && resolution_mode_ok
     };
-    deps_match(theirs) && !deps_match(ours)
+    deps_and_policy_match(theirs) && !deps_and_policy_match(ours)
 }
 
 impl WorkspaceLockfileCoordinator {
@@ -89,13 +138,14 @@ impl WorkspaceLockfileCoordinator {
         root: &Path,
         legacy_importers: &[(String, PathBuf)],
     ) -> Result<Self, LpmError> {
-        Self::new_with_conflict_repair(root, legacy_importers, false)
+        Self::new_with_conflict_repair(root, legacy_importers, false, false)
     }
 
     pub(super) fn new_with_conflict_repair(
         root: &Path,
         legacy_importers: &[(String, PathBuf)],
         allow_conflict_repair: bool,
+        json_output: bool,
     ) -> Result<Self, LpmError> {
         let path = root.join(lpm_lockfile::LOCKFILE_NAME);
         let mut repaired_conflict = false;
@@ -103,10 +153,8 @@ impl WorkspaceLockfileCoordinator {
             match lpm_lockfile::ValidatedLockfile::read_fast(&path) {
                 Ok(lockfile) => Some(lockfile),
                 Err(error) => {
-                    if let Ok(raw) = lpm_common::read_text_file_capped(
-                        &path,
-                        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
-                    ) && lpm_lockfile::has_git_conflict_markers(&raw)
+                    if let Ok(raw) = lpm_lockfile::read_conflicted_lockfile_text(&path)
+                        && lpm_lockfile::has_git_conflict_markers(&raw)
                     {
                         if !allow_conflict_repair {
                             return Err(LpmError::Lockfile(format!(
@@ -127,11 +175,21 @@ impl WorkspaceLockfileCoordinator {
                             ))
                         })?;
                         repaired_conflict = true;
-                        crate::output::info(&format!(
-                            "Detected {} git merge conflict hunk(s) in {}; repairing from both sides and re-resolving.",
-                            repaired.hunk_count,
-                            path.display()
-                        ));
+                        if !json_output {
+                            if let Some(note) = &repaired.dropped_side_note {
+                                crate::output::warn(&format!(
+                                    "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving.",
+                                    repaired.hunk_count,
+                                    path.display()
+                                ));
+                            } else {
+                                crate::output::info(&format!(
+                                    "Detected {} git merge conflict hunk(s) in {}; repairing from both sides and re-resolving.",
+                                    repaired.hunk_count,
+                                    path.display()
+                                ));
+                            }
+                        }
                         Some(repaired.merged_lockfile)
                     } else {
                         return Err(LpmError::Lockfile(format!(
@@ -273,6 +331,7 @@ impl WorkspaceLockfileCoordinator {
             staged: Mutex::new(BTreeMap::new()),
             non_persisting_importers: Mutex::new(BTreeSet::new()),
             frozen: std::sync::atomic::AtomicBool::new(false),
+            fixed_point_verified: std::sync::atomic::AtomicBool::new(false),
             committed_sync_noop_flags: Mutex::new(None),
             auto_frozen: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -848,8 +907,18 @@ impl WorkspaceLockfileCoordinator {
             ));
         }
         if let Some(existing) = &self.existing {
-            lpm_lockfile::verify_frozen_fixed_point(existing.as_lockfile())
+            if !self
+                .fixed_point_verified
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                lpm_lockfile::verify_frozen_fixed_point_for_layout(
+                    existing.as_lockfile(),
+                    Some(true),
+                )
                 .map_err(|err| LpmError::Lockfile(err.to_string()))?;
+                self.fixed_point_verified
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             if let Some(obsolete) = existing
                 .as_lockfile()
                 .importers
@@ -1626,7 +1695,27 @@ pub async fn scope_member_install<F, T>(project_dir: &Path, future: F) -> Result
 where
     F: Future<Output = Result<T, LpmError>>,
 {
-    scope_member_install_with_projection_requirement(project_dir, future, true).await
+    scope_member_install_with_options(project_dir, future, true, false, false).await
+}
+
+pub async fn scope_member_install_with_options<F, T>(
+    project_dir: &Path,
+    future: F,
+    require_projection: bool,
+    allow_conflict_repair: bool,
+    json_output: bool,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    scope_member_install_with_projection_requirement(
+        project_dir,
+        future,
+        require_projection,
+        allow_conflict_repair,
+        json_output,
+    )
+    .await
 }
 
 pub async fn scope_member_source_delivery<F, T>(
@@ -1636,13 +1725,15 @@ pub async fn scope_member_source_delivery<F, T>(
 where
     F: Future<Output = Result<T, LpmError>>,
 {
-    scope_member_install_with_projection_requirement(project_dir, future, false).await
+    scope_member_install_with_projection_requirement(project_dir, future, false, true, false).await
 }
 
 async fn scope_member_install_with_projection_requirement<F, T>(
     project_dir: &Path,
     future: F,
     require_projection: bool,
+    allow_conflict_repair: bool,
+    json_output: bool,
 ) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -1717,9 +1808,11 @@ where
             .collect::<Result<Vec<_>, _>>()?;
         let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
         super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
-        let coordinator = Arc::new(WorkspaceLockfileCoordinator::new(
+        let coordinator = Arc::new(WorkspaceLockfileCoordinator::new_with_conflict_repair(
             &workspace.root,
             &legacy_importers,
+            allow_conflict_repair,
+            json_output,
         )?);
         let transaction_root = workspace.root.clone();
         let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
@@ -1869,9 +1962,11 @@ where
             .collect::<Result<Vec<_>, _>>()?;
         let legacy_lockfiles = legacy_lockfile_paths(&legacy_importers);
         super::lockfile_libc::verify_in_transaction(&workspace.root, &legacy_lockfiles).await;
-        let coordinator = Arc::new(WorkspaceLockfileCoordinator::new(
+        let coordinator = Arc::new(WorkspaceLockfileCoordinator::new_with_conflict_repair(
             &workspace.root,
             &legacy_importers,
+            true,
+            false,
         )?);
         let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
             .scope(

@@ -385,7 +385,7 @@ pub struct ImporterSnapshot {
 }
 
 impl ImporterSnapshot {
-    fn without_projection(&self) -> Self {
+    pub(crate) fn without_projection(&self) -> Self {
         let Self {
             dependencies,
             dev_dependencies,
@@ -444,7 +444,7 @@ impl ImporterSnapshot {
     }
 }
 
-fn validate_importer_path(importer: &str) -> Result<(), LockfileError> {
+pub(crate) fn validate_importer_path(importer: &str) -> Result<(), LockfileError> {
     if importer == "." {
         return Ok(());
     }
@@ -627,7 +627,7 @@ pub(crate) fn workspace_package_id_for_version(
     id
 }
 
-fn workspace_package_id_matches_for_version(
+pub(crate) fn workspace_package_id_matches_for_version(
     package: &LockedPackage,
     lockfile_version: u32,
     expected: &str,
@@ -3110,10 +3110,6 @@ impl ValidatedLockfile {
             Arc::make_mut(&mut self.0).upgrade_version()?;
         }
         Ok(())
-    }
-
-    pub(crate) fn set_runtimes(&mut self, runtimes: LockfileRuntimes) {
-        Arc::make_mut(&mut self.0).runtimes = runtimes;
     }
 
     /// Materialize an importer after reusing validation performed at load time.

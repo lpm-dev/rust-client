@@ -60,6 +60,7 @@ pub(super) struct LockfileValidationInput<'a> {
     pub(super) auto_install_peers: bool,
     pub(super) frozen_lockfile_active: bool,
     pub(super) force: bool,
+    pub(super) json_output: bool,
 }
 
 pub(super) struct LockfileValidationState {
@@ -430,18 +431,51 @@ pub(super) fn validate_install_lockfile_state(
                 return Err(unreadable_frozen_lockfile(input.lockfile_path, &e));
             }
             Err(e) => {
-                if let Ok(raw) = lpm_common::read_text_file_capped(
-                    input.lockfile_path,
-                    lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
-                ) && lpm_lockfile::has_git_conflict_markers(&raw)
-                    && let Ok(repaired) = lpm_lockfile::repair_conflicted_lockfile(&raw)
+                if let Ok(raw) = lpm_lockfile::read_conflicted_lockfile_text(input.lockfile_path)
+                    && lpm_lockfile::has_git_conflict_markers(&raw)
                 {
+                    let repaired = lpm_lockfile::repair_conflicted_lockfile_with_selector(
+                        &raw,
+                        |_, ours_snap, theirs_snap| {
+                            *theirs_snap == current.importer_snapshot
+                                && *ours_snap != current.importer_snapshot
+                        },
+                    )
+                    .map_err(|repair_err| {
+                        LpmError::Lockfile(format!(
+                            "failed to repair git merge conflicts in {}: {repair_err}",
+                            input.lockfile_path.display()
+                        ))
+                    })?;
+                    // Persist the conflict-free merged lockfile so downstream
+                    // resolution and integrity checks reuse the surviving pins
+                    // instead of re-reading conflict markers from disk.
+                    repaired
+                        .merged_lockfile
+                        .as_lockfile()
+                        .write_to_file(input.lockfile_path)
+                        .map_err(|write_err| {
+                            LpmError::Lockfile(format!(
+                                "failed to write repaired lockfile {}: {write_err}",
+                                input.lockfile_path.display()
+                            ))
+                        })?;
                     repaired_conflict = true;
-                    crate::output::info(&format!(
-                        "Detected {} git merge conflict hunk(s) in {}; repairing from both sides and re-resolving.",
-                        repaired.hunk_count,
-                        input.lockfile_path.display()
-                    ));
+                    if !input.json_output {
+                        if let Some(note) = &repaired.dropped_side_note {
+                            crate::output::warn(&format!(
+                                "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving.",
+                                repaired.hunk_count,
+                                input.lockfile_path.display()
+                            ));
+                        } else {
+                            crate::output::info(&format!(
+                                "Detected {} git merge conflict hunk(s) in {}; repaired from both sides and re-resolving.",
+                                repaired.hunk_count,
+                                input.lockfile_path.display()
+                            ));
+                        }
+                    }
                     Some(repaired.merged_lockfile.as_arc())
                 } else if !current.lockfile_patches.is_empty() {
                     return Err(LpmError::Lockfile(format!(
@@ -481,8 +515,13 @@ pub(super) fn validate_install_lockfile_state(
         let lockfile = lockfile_for_validation
             .as_ref()
             .expect("frozen lockfile validation loaded lockfile or returned");
-        lpm_lockfile::verify_frozen_fixed_point(lockfile)
-            .map_err(|e| LpmError::Lockfile(e.to_string()))?;
+        // Workspace targets receive a package-stripped metadata projection here;
+        // the enclosing WorkspaceLockfileCoordinator already verifies the
+        // complete union once in `validate_frozen_preflight`.
+        if !workspace_lockfile::active() {
+            lpm_lockfile::verify_frozen_fixed_point_for_layout(lockfile, Some(false))
+                .map_err(|e| LpmError::Lockfile(e.to_string()))?;
+        }
         validate_frozen_importer_snapshot(
             input.lockfile_path,
             lockfile,

@@ -19,11 +19,11 @@ mod toml_writer;
 
 pub use conflict::{
     ConflictedLockfileRepair, SplitConflictedLockfile, file_has_git_conflict_markers,
-    has_git_conflict_markers, repair_conflicted_lockfile, repair_conflicted_lockfile_with_selector,
-    split_git_conflict_sides,
+    has_git_conflict_markers, read_conflicted_lockfile_text, repair_conflicted_lockfile,
+    repair_conflicted_lockfile_with_selector, split_git_conflict_sides,
 };
 pub use error::LockfileError;
-pub use fixed_point::verify_frozen_fixed_point;
+pub use fixed_point::{verify_frozen_fixed_point, verify_frozen_fixed_point_for_layout};
 pub use io::{
     ProjectLockfile, ProjectLockfileView, lockfile_version_from_header,
     read_lockfile_version_from_header, remove_obsolete_binary_lockfile,

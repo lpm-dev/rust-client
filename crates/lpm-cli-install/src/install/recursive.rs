@@ -493,6 +493,7 @@ async fn run_selected_workspace_install(
                     &workspace.root,
                     &legacy_importers,
                     !workspace_frozen,
+                    options.json_output,
                 )?,
             ),
         };
