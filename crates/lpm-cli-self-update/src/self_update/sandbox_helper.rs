@@ -13,7 +13,7 @@ use super::{
     fetch_verified_release_manifest, release_http_client, update_site,
     validate_standalone_install_location, windows_trust,
 };
-use crate::install_ui;
+use lpm_cli_ui::install_ui;
 use lpm_common::LpmError;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]

@@ -90,7 +90,7 @@ const AUDITED_CONFIGURATION_LOADERS: &[&str] = &[
     "crates/lpm-cli/src/intelligence.rs",
     "crates/lpm-cli/src/manifest_tx.rs",
     "crates/lpm-cli/src/release_age_config.rs",
-    "crates/lpm-cli/src/release_lookup.rs",
+    "crates/lpm-cli-self-update/src/release_lookup.rs",
     "crates/lpm-cli/src/release_plan/mod.rs",
     "crates/lpm-cli/src/release_plan/planning.rs",
     "crates/lpm-cli/src/release_plan/transaction/fs.rs",

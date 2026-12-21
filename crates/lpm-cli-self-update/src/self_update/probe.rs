@@ -10,7 +10,7 @@ use std::time::Duration;
 use lpm_common::LpmError;
 
 #[cfg(any(unix, windows))]
-use crate::commands::rebuild::output_wait::{Looked, wait_for_output};
+use lpm_sandbox::output_wait::{Looked, wait_for_output};
 
 #[cfg(not(debug_assertions))]
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -784,11 +784,9 @@ impl BoundUpdateCommand {
         let child = lpm_sandbox::spawn_tracked_command(&mut command).map_err(|error| {
             LpmError::SelfUpdate(format!("failed to run {}: {error}", self.logical_name))
         })?;
-        let status = crate::commands::rebuild::process_tree::wait_with_timeout(
-            child,
-            &MANAGER_UPDATE_TIMEOUT,
-        )
-        .map_err(|error| LpmError::SelfUpdate(format!("{} {error}", self.logical_name)))?;
+        let status =
+            lpm_sandbox::process_tree::wait_with_timeout(child, &MANAGER_UPDATE_TIMEOUT)
+                .map_err(|error| LpmError::SelfUpdate(format!("{} {error}", self.logical_name)))?;
         if !status.success() {
             return Err(LpmError::SelfUpdate(format!(
                 "{} exited with code {}",
@@ -1417,7 +1415,7 @@ fn run_bounded(
         ));
     };
     let readers = spawn_output_readers(&mut child, stdout, stderr)?;
-    let status = crate::commands::rebuild::process_tree::wait_with_timeout_or_cancel(
+    let status = lpm_sandbox::process_tree::wait_with_timeout_or_cancel(
         child,
         &timeout,
         &readers.limit_exceeded,
@@ -1435,7 +1433,7 @@ fn run_bounded(
 fn terminate_started_child(child: &mut std::process::Child) {
     // The probe runs outside any Seatbelt profile, so no sweep can report
     // survivors for it.
-    let _ = crate::commands::rebuild::process_tree::kill_process_tree(child);
+    let _ = lpm_sandbox::process_tree::kill_process_tree(child);
     let _ = child.wait();
 }
 
@@ -2753,7 +2751,7 @@ mod tests {
         let pid_file = directory.path().join("detached-writer.pid");
         let test_binary = std::env::current_exe().unwrap();
         let body = format!(
-            "LPM_TEST_DETACHED_WRITER_PID='{}' '{}' --exact 'commands::self_update::probe::tests::detached_writer_helper' --nocapture &\nwhile [ ! -s '{}' ]; do :; done\nprintf 'lpm 1.2.3\\n'",
+            "LPM_TEST_DETACHED_WRITER_PID='{}' '{}' --exact 'self_update::probe::tests::detached_writer_helper' --nocapture &\nwhile [ ! -s '{}' ]; do :; done\nprintf 'lpm 1.2.3\\n'",
             pid_file.display(),
             test_binary.display(),
             pid_file.display(),

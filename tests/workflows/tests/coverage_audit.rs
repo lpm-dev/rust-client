@@ -216,7 +216,7 @@ fn supplemental_references(surface_id: u16) -> &'static [&'static str] {
             "crates/lpm-cli/src/commands/migrate_overrides.rs",
             "crates/lpm-cli/src/commands/migrate_patches.rs",
         ],
-        128 => &["crates/lpm-cli/src/update_check.rs"],
+        128 => &["crates/lpm-cli-self-update/src/update_check.rs"],
         132 => &["crates/lpm-cli/src/commands/use.rs"],
         _ => &[],
     }

@@ -1597,7 +1597,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/self_update.rs",
+            "crates/lpm-cli-self-update/src/self_update.rs",
             "tests/workflows/tests/self_update.rs",
         ],
     },

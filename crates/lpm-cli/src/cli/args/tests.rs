@@ -3914,3 +3914,43 @@ fn before_flag_parses_on_install_ci_upgrade_and_resolve() {
     };
     assert_eq!(args.before.as_deref(), Some("2026-01-01"));
 }
+
+#[test]
+fn self_update_channel_argument_parses() {
+    for (argument, expected) in [
+        ("stable", crate::release_channel::ReleaseChannel::Stable),
+        ("nightly", crate::release_channel::ReleaseChannel::Nightly),
+    ] {
+        let cli = Cli::try_parse_from(["lpm", "self-update", "--channel", argument]).unwrap();
+        let Some(Commands::SelfUpdate(args)) = cli.command else {
+            panic!("expected self-update command")
+        };
+        assert_eq!(args.channel, Some(expected));
+    }
+}
+
+#[test]
+fn internal_update_check_hidden_subcommand_parses() {
+    let cli = Cli::try_parse_from(["lpm", "internal-update-check"]);
+    assert!(
+        cli.is_ok(),
+        "internal-update-check must parse: {:?}",
+        cli.err()
+    );
+    assert!(
+        matches!(cli.unwrap().command, Some(Commands::InternalUpdateCheck)),
+        "expected InternalUpdateCheck variant"
+    );
+}
+
+#[test]
+fn internal_update_check_hidden_subcommand_not_in_help() {
+    use clap::CommandFactory;
+    let mut buf = Vec::new();
+    Cli::command().write_help(&mut buf).unwrap();
+    let help = String::from_utf8(buf).unwrap();
+    assert!(
+        !help.contains("internal-update-check"),
+        "hidden subcommand must not appear in --help output"
+    );
+}

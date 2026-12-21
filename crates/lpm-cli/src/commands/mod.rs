@@ -76,7 +76,7 @@ pub mod sbom;
 pub mod schema;
 pub mod search;
 pub mod security;
-pub mod self_update;
+pub use lpm_cli_self_update::self_update;
 pub use lpm_cli_sessions as sessions;
 pub mod setup;
 pub mod skills;

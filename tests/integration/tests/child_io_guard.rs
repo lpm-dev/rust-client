@@ -172,7 +172,7 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Fire-and-forget OS `ps` probe for process tree cleanup (stdout piped), no Vault env.
     (
-        "crates/lpm-cli/src/commands/rebuild/process_tree.rs",
+        "crates/lpm-sandbox/src/process_tree.rs",
         "collect_unix_descendants",
     ),
     // Toolchain version probe with piped stdout and timeout, no Vault env.
@@ -874,10 +874,12 @@ impl ChildIoAudit {
     fn new(relative: String) -> Self {
         Self {
             in_child_io: relative.starts_with("crates/lpm-runner/src/child_io/"),
-            in_sandbox: relative.starts_with("crates/lpm-sandbox/src/"),
+            in_sandbox: relative.starts_with("crates/lpm-sandbox/src/")
+                && relative != "crates/lpm-sandbox/src/process_tree.rs",
             in_runner: relative.starts_with("crates/lpm-runner/src/"),
             in_cli: relative.starts_with("crates/lpm-cli/src/")
                 || relative.starts_with("crates/lpm-sigstore/src/")
+                || relative == "crates/lpm-sandbox/src/process_tree.rs"
                 || (relative.starts_with("crates/lpm-cli-")
                     && !relative.starts_with("crates/lpm-cli-test-support/")),
             relative,

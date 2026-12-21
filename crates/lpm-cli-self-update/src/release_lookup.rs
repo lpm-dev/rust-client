@@ -2,7 +2,7 @@
 //!
 //! Two consumers share this module:
 //! - `update_check` — background banner refresh (24h success TTL).
-//! - `commands::self_update` — user-facing update command (10m success TTL).
+//! - `self_update` — user-facing update command (10m success TTL).
 //!
 //! Both read and write the same file (`~/.lpm/update-check.json`) so an
 //! explicit `lpm self-update` doubles as a banner refresh.
@@ -122,7 +122,7 @@ fn resolve_release_url(env_var: &str, default_url: &str) -> String {
         Some(v) => v,
         None => return default_url.to_string(),
     };
-    let safe_url = crate::install_ui::safe_url_origin(&raw);
+    let safe_url = lpm_cli_ui::install_ui::safe_url_origin(&raw);
     if accept_override(&raw) {
         tracing::warn!(
             env_var = env_var,
@@ -143,7 +143,7 @@ fn resolve_release_url(env_var: &str, default_url: &str) -> String {
 /// Accept an override URL if it's HTTPS (any host) or HTTP pointed at
 /// a loopback address (tests + local dev mirrors). Anything else
 /// (HTTP non-loopback, unsupported scheme, malformed URL) is refused.
-pub(crate) fn accept_override(url: &str) -> bool {
+pub fn accept_override(url: &str) -> bool {
     lpm_http::accept_https_or_loopback_http_override(url)
 }
 
@@ -446,7 +446,7 @@ pub fn default_cache_path() -> Option<PathBuf> {
 /// `{latest, lastCheck}` JSON that pre-refactor `update_check.rs` wrote.
 const UPDATE_CACHE_SIZE_CAP_BYTES: u64 = 64 * 1024;
 
-pub fn read_cache_at(path: &Path) -> Option<UpdateCache> {
+pub(crate) fn read_cache_at(path: &Path) -> Option<UpdateCache> {
     let bytes = lpm_common::read_capped_state_file(path, UPDATE_CACHE_SIZE_CAP_BYTES)
         .ok()
         .flatten()?;
@@ -456,7 +456,7 @@ pub fn read_cache_at(path: &Path) -> Option<UpdateCache> {
 /// Atomic replacement with best-effort directory creation. Errors are
 /// returned so the caller can decide whether to surface them — banner path
 /// swallows, self-update path may want to log on failure.
-pub fn write_cache_at(path: &Path, cache: &UpdateCache) -> std::io::Result<()> {
+pub(crate) fn write_cache_at(path: &Path, cache: &UpdateCache) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -488,7 +488,7 @@ pub fn clear_cache_at(path: &Path) {
 /// `jitter_seed` is XORed into the failure_ttl bucket per call. Pass
 /// the cache `last_failure_check` value (or `0`) — we only need the
 /// fanout property, not cryptographic randomness.
-pub fn is_stale(
+pub(crate) fn is_stale(
     cache: Option<&UpdateCache>,
     channel: ReleaseChannel,
     now_secs: u64,
@@ -685,7 +685,7 @@ fn extract_version(
 ///   defaults to the npm error since npm is the primary path.
 /// - npm `MalformedResponse` → also fall back to GitHub. A malformed
 ///   primary shouldn't block updates if the fallback works.
-pub async fn probe_release(
+pub(crate) async fn probe_release(
     channel: ReleaseChannel,
     cache: &mut UpdateCache,
 ) -> Result<FetchOutcome, LookupError> {
@@ -1064,7 +1064,7 @@ mod tests {
     fn default_cache_path_uses_the_operating_system_account_home() {
         let account_home = tempdir().unwrap();
         let redirected_home = tempdir().unwrap();
-        let _environment = crate::test_env::ScopedEnv::set([
+        let _environment = lpm_cli_test_support::test_env::ScopedEnv::set([
             (
                 "LPM_TEST_SELF_UPDATE_ACCOUNT_HOME",
                 account_home.path().as_os_str().to_owned(),
@@ -1637,7 +1637,7 @@ mod tests {
     #[test]
     fn npm_registry_url_respects_override_env_var() {
         {
-            let _env = crate::test_env::ScopedEnv::set([(
+            let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
                 NPM_OVERRIDE_KEY,
                 "http://localhost:9999/foo".into(),
             )]);
@@ -1647,8 +1647,10 @@ mod tests {
             );
         }
         {
-            let _env =
-                crate::test_env::ScopedEnv::set([(NPM_OVERRIDE_KEY, std::ffi::OsString::new())]);
+            let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
+                NPM_OVERRIDE_KEY,
+                std::ffi::OsString::new(),
+            )]);
             assert_eq!(
                 npm_registry_url(ReleaseChannel::Stable),
                 NPM_STABLE_REGISTRY_URL_DEFAULT,
@@ -2015,7 +2017,7 @@ mod tests {
     where
         F: std::future::Future<Output = ()>,
     {
-        let _env = crate::test_env::ScopedEnv::set([
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([
             (NPM_OVERRIDE_KEY, npm_url.into()),
             (GH_OVERRIDE_KEY, gh_url.into()),
         ]);
@@ -2026,7 +2028,7 @@ mod tests {
     where
         F: std::future::Future<Output = ()>,
     {
-        let _env = crate::test_env::ScopedEnv::set([
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([
             (NPM_NIGHTLY_OVERRIDE_KEY, npm_url.into()),
             (GH_NIGHTLY_OVERRIDE_KEY, gh_url.into()),
         ]);
@@ -2102,7 +2104,7 @@ mod tests {
     /// proves the fallback path is taken).
     #[test]
     fn resolve_release_url_falls_back_to_default_on_rejected_override() {
-        let _env = crate::test_env::ScopedEnv::set([(
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
             NPM_OVERRIDE_KEY,
             "http://attacker.example/x".into(),
         )]);
@@ -2116,7 +2118,7 @@ mod tests {
     /// And the positive path: an accepted override IS used.
     #[test]
     fn resolve_release_url_honors_accepted_override() {
-        let _env = crate::test_env::ScopedEnv::set([(
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
             NPM_OVERRIDE_KEY,
             "https://npm.internal.example.com/x".into(),
         )]);
@@ -2135,8 +2137,10 @@ mod tests {
     where
         F: std::future::Future<Output = ()>,
     {
-        let _env =
-            crate::test_env::ScopedEnv::set([(RELEASE_BY_TAG_OVERRIDE_KEY, template.into())]);
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
+            RELEASE_BY_TAG_OVERRIDE_KEY,
+            template.into(),
+        )]);
         fut.await;
     }
 
@@ -2150,8 +2154,10 @@ mod tests {
             .mount(&server)
             .await;
         let template = format!("{}/releases/tags/v{{tag}}", server.uri());
-        let _env =
-            crate::test_env::ScopedEnv::set([(RELEASE_BY_TAG_OVERRIDE_KEY, template.into())]);
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
+            RELEASE_BY_TAG_OVERRIDE_KEY,
+            template.into(),
+        )]);
         fetch_github_release("0.42.0").await
     }
 
@@ -2278,7 +2284,7 @@ mod tests {
             .await;
 
         let template = format!("{}/releases/tags/v{{tag}}", server.uri());
-        let _env = crate::test_env::ScopedEnv::set([
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([
             (RELEASE_BY_TAG_OVERRIDE_KEY, template.into()),
             ("GITHUB_TOKEN", "must-not-leave-github".into()),
         ]);
@@ -2390,7 +2396,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(304))
                 .mount(&github)
                 .await;
-            let _environment = crate::test_env::ScopedEnv::set([
+            let _environment = lpm_cli_test_support::test_env::ScopedEnv::set([
                 (NPM_OVERRIDE_KEY, npm.uri().into()),
                 (GH_OVERRIDE_KEY, github.uri().into()),
                 (NPM_NIGHTLY_OVERRIDE_KEY, npm.uri().into()),
@@ -2420,7 +2426,7 @@ mod tests {
     #[test]
     fn blank_github_token_uses_nonblank_release_alias() {
         for blank in ["", " \t "] {
-            let _env = crate::test_env::ScopedEnv::set([
+            let _env = lpm_cli_test_support::test_env::ScopedEnv::set([
                 ("GITHUB_TOKEN", blank.into()),
                 ("GH_TOKEN", "alias-token".into()),
             ]);

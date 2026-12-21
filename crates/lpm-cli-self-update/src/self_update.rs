@@ -1,4 +1,3 @@
-use crate::install_ui;
 use crate::release_channel::ReleaseChannel;
 use crate::release_lookup::{
     FetchOutcome, GithubRelease, LookupError, fetch_github_release, github_release_download_url,
@@ -9,6 +8,7 @@ use crate::sigstore_verify::{
     VerifyOptions, extract_subject_digest_from_statement, verify_sigstore_bundle_refreshing,
     verify_sigstore_bundle_with_built_in_trust_root,
 };
+use lpm_cli_ui::install_ui;
 use lpm_common::LpmError;
 use lpm_common::color::Painted;
 use sha2::{Digest, Sha256};
@@ -26,7 +26,7 @@ mod probe;
 mod sandbox_helper;
 #[cfg(target_os = "macos")]
 mod validation;
-pub(crate) mod verify_release;
+pub mod verify_release;
 #[cfg(windows)]
 mod windows_trust;
 
@@ -44,9 +44,7 @@ use self::sandbox_helper::{
     refresh_stale_sandbox_helper, sandbox_helper_named_elsewhere, stage_sandbox_helper,
 };
 #[cfg(windows)]
-pub(crate) use self::windows_trust::{
-    administrators_only_path, path_entry_is_private_to_current_user,
-};
+pub use self::windows_trust::{administrators_only_path, path_entry_is_private_to_current_user};
 
 /// User-facing self-update reuses the banner cache file but with a much
 /// shorter success TTL: a second `lpm self-update` within 10 minutes
@@ -200,13 +198,13 @@ pub async fn run(
             }
             println!("{}", serde_json::to_string_pretty(&json)?);
         } else if latest == current {
-            install_ui::done_line(crate::install_ui::terminal_line!(
+            install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
                 "Done · already on {} version {}",
                 install_ui::status_ok("latest"),
                 install_ui::yellow(current)
             ));
         } else {
-            install_ui::done_line(crate::install_ui::terminal_line!(
+            install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
                 "Done · current version {} is newer than {} release {}",
                 install_ui::yellow(current),
                 install_ui::status_ok("latest"),
@@ -441,7 +439,7 @@ pub async fn run(
         }
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
-        install_ui::done_line(crate::install_ui::terminal_line!(
+        install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
             "Done · LPM updated to {}",
             install_ui::yellow(&latest)
         ));
@@ -2660,25 +2658,25 @@ struct StandaloneAssets {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_APP_NAME: &str = "LPM CLI.app";
+pub const MACOS_APP_NAME: &str = "LPM CLI.app";
 #[cfg(any(target_os = "macos", test))]
 const MACOS_INTERNAL_EXECUTABLE: &str = "Contents/MacOS/lpm-rs";
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_BUNDLE_MAX_ENTRIES: usize = 64;
+pub const MACOS_BUNDLE_MAX_ENTRIES: usize = 64;
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_BUNDLE_MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+pub const MACOS_BUNDLE_MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_BUNDLE_MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+pub const MACOS_BUNDLE_MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(target_os = "macos")]
-pub(crate) const MACOS_EXPECTED_TEAM_ID: &str = "823S8YKMRW";
+pub const MACOS_EXPECTED_TEAM_ID: &str = "823S8YKMRW";
 #[cfg(target_os = "macos")]
-pub(crate) const MACOS_EXPECTED_BUNDLE_ID: &str = "dev.lpm.cli";
+pub const MACOS_EXPECTED_BUNDLE_ID: &str = "dev.lpm.cli";
 #[cfg(target_os = "macos")]
 const MACOS_EXPECTED_ACCESS_GROUP: &str = "823S8YKMRW.dev.lpm.vault.shared";
 #[cfg(target_os = "macos")]
 const MACOS_EXPECTED_PROFILE_ACCESS_GROUP: &str = "823S8YKMRW.*";
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_REQUIRED_BUNDLE_FILES: [&str; 5] = [
+pub const MACOS_REQUIRED_BUNDLE_FILES: [&str; 5] = [
     "LPM CLI.app/Contents/Info.plist",
     "LPM CLI.app/Contents/CodeResources",
     "LPM CLI.app/Contents/embedded.provisionprofile",
@@ -2688,10 +2686,9 @@ pub(crate) const MACOS_REQUIRED_BUNDLE_FILES: [&str; 5] = [
 // Icon resources were added after the first signed app release. Code-signature
 // validation still requires any resource sealed by the downloaded app.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_OPTIONAL_BUNDLE_FILES: [&str; 1] =
-    ["LPM CLI.app/Contents/Resources/LPMCLI.icns"];
+pub const MACOS_OPTIONAL_BUNDLE_FILES: [&str; 1] = ["LPM CLI.app/Contents/Resources/LPMCLI.icns"];
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_ALLOWED_BUNDLE_DIRECTORIES: [&str; 5] = [
+pub const MACOS_ALLOWED_BUNDLE_DIRECTORIES: [&str; 5] = [
     "LPM CLI.app",
     "LPM CLI.app/Contents",
     "LPM CLI.app/Contents/MacOS",
@@ -3676,17 +3673,17 @@ async fn verify_and_stage_for_standalone_inner(
 /// Verified release binary (and platform sidecars) staged inside a private
 /// version directory before atomic publication into `~/.lpm/versions/<ver>/`.
 #[derive(Debug)]
-pub(crate) struct StagedVersionInstall {
-    pub(crate) executable_path: PathBuf,
-    pub(crate) manifest_sha256: String,
-    pub(crate) asset_sha256: String,
-    pub(crate) signed_at: String,
+pub struct StagedVersionInstall {
+    pub executable_path: PathBuf,
+    pub manifest_sha256: String,
+    pub asset_sha256: String,
+    pub signed_at: String,
     #[cfg(target_os = "macos")]
-    pub(crate) cdhash: String,
+    pub cdhash: String,
     #[cfg(windows)]
-    pub(crate) helper_path: Option<PathBuf>,
+    pub helper_path: Option<PathBuf>,
     #[cfg(windows)]
-    pub(crate) helper_sha256: Option<String>,
+    pub helper_sha256: Option<String>,
 }
 
 /// Downloads and cryptographically verifies `version` into a freshly created
@@ -3697,7 +3694,7 @@ pub(crate) struct StagedVersionInstall {
 /// If `expected_manifest_sha256` is provided (from a `+sha256.<hex>` suffix in
 /// `packageManager`), verifies that `SHA256SUMS.txt` matches it in addition to
 /// Sigstore verification.
-pub(crate) async fn stage_verified_version_into(
+pub async fn stage_verified_version_into(
     version: &str,
     staging_dir: &Path,
     expected_manifest_sha256: Option<&str>,
@@ -5304,7 +5301,7 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
     /// signed by `release.yml` at `refs/heads/main`. Refresh with
     /// `gh release download v0.84.0 -R lpm-dev/rust-client -p 'SHA256SUMS.txt*'`.
     fn real_v0_84_0_release_assets() -> (Vec<u8>, Vec<u8>) {
-        let cli_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let cli_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lpm-cli/tests/fixtures");
         let sigstore_fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../lpm-sigstore/tests/fixtures");
         let manifest =
@@ -5348,7 +5345,7 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
     /// Real published release assets: `(manifest, bundle)`. Refresh with
     /// `gh release download <tag> -R lpm-dev/rust-client -p 'SHA256SUMS.txt*'`.
     fn real_release_assets(manifest: &str, bundle: &str) -> (Vec<u8>, Vec<u8>) {
-        let cli_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let cli_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lpm-cli/tests/fixtures");
         let sigstore_fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../lpm-sigstore/tests/fixtures");
         (
@@ -5511,8 +5508,8 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
     fn acquire_standalone_env(
         download_template: &str,
         release_by_tag_template: &str,
-    ) -> crate::test_env::ScopedEnv {
-        crate::test_env::ScopedEnv::set([
+    ) -> lpm_cli_test_support::test_env::ScopedEnv {
+        lpm_cli_test_support::test_env::ScopedEnv::set([
             (DOWNLOAD_OVERRIDE_KEY, download_template.into()),
             (RELEASE_BY_TAG_OVERRIDE_KEY, release_by_tag_template.into()),
         ])
@@ -5520,14 +5517,14 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
 
     #[test]
     fn standalone_published_release_overrides_share_process_env_lock() {
-        let release_env = crate::test_env::ScopedEnv::set([(
+        let release_env = lpm_cli_test_support::test_env::ScopedEnv::set([(
             RELEASE_BY_TAG_OVERRIDE_KEY,
             "http://127.0.0.1:41001/releases/tags/v{tag}".into(),
         )]);
         let (contention_tx, contention_rx) = std::sync::mpsc::channel();
         let (standalone_values_tx, standalone_values_rx) = std::sync::mpsc::channel();
         let standalone_thread = std::thread::spawn(move || {
-            crate::test_env::signal_next_env_lock_contention(contention_tx);
+            lpm_cli_test_support::test_env::signal_next_env_lock_contention(contention_tx);
             let _env = acquire_standalone_env(
                 "http://127.0.0.1:41002/download/v{tag}/{file}",
                 "http://127.0.0.1:41002/releases/tags/v{tag}",
@@ -7016,23 +7013,6 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
                 error.to_string().contains("nightly channel"),
                 "method {method:?}: {error}"
             );
-        }
-    }
-
-    #[test]
-    fn self_update_channel_argument_parses() {
-        use clap::Parser;
-
-        for (argument, expected) in [
-            ("stable", ReleaseChannel::Stable),
-            ("nightly", ReleaseChannel::Nightly),
-        ] {
-            let cli =
-                crate::Cli::try_parse_from(["lpm", "self-update", "--channel", argument]).unwrap();
-            let Some(crate::Commands::SelfUpdate(args)) = cli.command else {
-                panic!("expected self-update command")
-            };
-            assert_eq!(args.channel, Some(expected));
         }
     }
 

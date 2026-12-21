@@ -11,7 +11,6 @@ mod auth;
 mod auth_storage_notice;
 mod before_config;
 pub mod build_state;
-mod build_version;
 mod cli;
 mod commands;
 mod dependency_skills;
@@ -52,8 +51,6 @@ mod registry_signatures;
 mod relay_trust;
 mod release_age_config;
 mod release_age_selection;
-mod release_channel;
-mod release_lookup;
 mod release_plan;
 mod resolution_mode_config;
 mod resolver_error;
@@ -73,7 +70,6 @@ mod trust_policy_config;
 mod tsc_status;
 mod tunnel_session_auth;
 mod typosquat_guard;
-mod update_check;
 pub mod upgrade_engine;
 mod user_service;
 mod vercel;
@@ -95,16 +91,18 @@ pub(crate) use lpm_cli_config::{
     workspace_concurrency_config, workspace_filter_config,
 };
 pub use lpm_cli_config::{migration_warnings, precedence};
+pub(crate) use lpm_cli_self_update::{
+    build_version, release_channel, release_lookup, update_check,
+};
 #[cfg(test)]
 pub(crate) mod test_env {
     use std::ffi::OsString;
 
-    pub(crate) use lpm_cli_test_support::test_env::{
-        alone_in_a_process, signal_next_env_lock_contention,
-    };
+    pub(crate) use lpm_cli_test_support::test_env::alone_in_a_process;
 
     pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
         lpm_cli_approval::enable_test_overrides_for_cli_tests();
+        lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
         let (dir, _inner) = lpm_cli_test_support::test_env::isolated_lpm_home();
         (dir, ScopedEnv { _inner })
     }
@@ -119,6 +117,7 @@ pub(crate) mod test_env {
             I: IntoIterator<Item = (&'static str, OsString)>,
         {
             lpm_cli_approval::enable_test_overrides_for_cli_tests();
+            lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
             Self {
                 _inner: lpm_cli_test_support::test_env::ScopedEnv::set(vars),
             }
@@ -129,6 +128,7 @@ pub(crate) mod test_env {
             I: IntoIterator<Item = (&'static str, Option<OsString>)>,
         {
             lpm_cli_approval::enable_test_overrides_for_cli_tests();
+            lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
             Self {
                 _inner: lpm_cli_test_support::test_env::ScopedEnv::update(vars),
             }

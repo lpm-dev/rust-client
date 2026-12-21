@@ -155,7 +155,7 @@ pub(super) fn path_is_private_to_account(path: &Path, account_home: &Path) -> bo
 /// Returns `true` when `path` is not a reparse point, its owner SID is the
 /// current user / SYSTEM / Administrators / TrustedInstaller, and no untrusted
 /// principal has write access in its DACL.
-pub(crate) fn path_entry_is_private_to_current_user(path: &Path) -> bool {
+pub fn path_entry_is_private_to_current_user(path: &Path) -> bool {
     let Some(context) = SecurityContext::load(true) else {
         return false;
     };
@@ -173,7 +173,7 @@ pub(super) fn path_is_trusted_system_install(path: &Path) -> bool {
 /// to that root changeable only by SYSTEM, Administrators and
 /// TrustedInstaller: the path to run elevated, since nothing the user runs
 /// can replace it, plant a DLL beside it, or repoint it before it starts.
-pub(crate) fn administrators_only_path(path: &Path) -> Option<PathBuf> {
+pub fn administrators_only_path(path: &Path) -> Option<PathBuf> {
     let resolved = std::fs::canonicalize(path).ok()?;
     if !system_roots()
         .into_iter()
@@ -553,15 +553,27 @@ mod tests {
     #[test]
     fn hostile_systemroot_does_not_expand_trusted_install_roots() {
         let hostile_root = tempfile::tempdir().unwrap();
-        let helper = format!("{}::hostile_systemroot_helper", module_path!());
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let helper = format!("{module}::hostile_systemroot_helper");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &helper, "--nocapture"])
             .env("SYSTEMROOT", hostile_root.path())
             .env("LPM_TEST_HOSTILE_SYSTEMROOT", hostile_root.path())
-            .status()
+            .output()
             .unwrap();
 
-        assert!(status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "helper failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "helper filter `{helper}` did not execute:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 
     #[test]

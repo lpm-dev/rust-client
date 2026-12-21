@@ -110,7 +110,7 @@ fn body_exceeded_cap(url: &str, max_bytes: usize) -> LpmError {
 }
 
 pub(super) fn safe_remote_label(url: &str) -> String {
-    crate::install_ui::safe_url_origin(url)
+    lpm_cli_ui::install_ui::safe_url_origin(url)
 }
 
 #[derive(Debug)]

@@ -2,14 +2,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(in crate::commands) enum Looked {
+/// Outcome of checking whether a child output stream is ready to read.
+pub enum Looked {
     /// Output, or the stream's end, is there to read.
     Readable,
+    /// No output was ready during this check.
     Nothing,
     /// Nothing more will come.
     Closed,
     /// The look was cut short and found out nothing.
-    #[cfg(any(unix, test))]
     Interrupted,
 }
 
@@ -19,7 +20,7 @@ pub(in crate::commands) enum Looked {
 /// A process can write its output and end right after a look found nothing.
 /// So only a look that began after the process was seen to have ended shows
 /// that it left nothing to read.
-pub(in crate::commands) fn wait_for_output<E>(
+pub fn wait_for_output<E>(
     process_finished: &AtomicBool,
     mut look: impl FnMut(bool) -> Result<Looked, E>,
 ) -> Result<bool, E> {
@@ -30,7 +31,6 @@ pub(in crate::commands) fn wait_for_output<E>(
             Looked::Closed => return Ok(false),
             Looked::Nothing if finished => return Ok(false),
             Looked::Nothing => {}
-            #[cfg(any(unix, test))]
             Looked::Interrupted => {}
         }
     }

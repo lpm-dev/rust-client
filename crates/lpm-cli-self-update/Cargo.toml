@@ -1,0 +1,61 @@
+[package]
+name = "lpm-cli-self-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-update, release lookup, and background update check support for lpm-cli"
+
+[dependencies]
+lpm-cli-ui = { workspace = true }
+lpm-common = { workspace = true }
+lpm-http = { workspace = true }
+lpm-sandbox = { workspace = true }
+lpm-semver = { workspace = true }
+lpm-sigstore = { workspace = true }
+lpm-workspace = { workspace = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+same-file = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+shlex = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+zip = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3", features = ["OSX_10_15"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[features]
+test-support = []
+
+[dev-dependencies]
+lpm-cli-test-support = { workspace = true }
+lpm-sigstore = { workspace = true, features = ["test-support"] }
+insta = { version = "1", features = ["json"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true
