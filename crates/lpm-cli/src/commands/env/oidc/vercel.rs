@@ -976,6 +976,7 @@ mod tests {
     }
 
     async fn resolved(server: &wiremock::MockServer, flags: Flags<'_>) -> Result<Target, LpmError> {
+        crate::vercel::disable_client_pooling_for_tests();
         resolve_with(
             &server.uri(),
             &token(),
@@ -1181,6 +1182,7 @@ mod tests {
 
     #[tokio::test]
     async fn ids_are_taken_as_given_when_vercel_cant_be_reached() {
+        crate::vercel::disable_client_pooling_for_tests();
         let target = resolve_with(
             "http://127.0.0.1:1",
             &token(),
