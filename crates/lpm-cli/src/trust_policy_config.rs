@@ -4,10 +4,10 @@ use lpm_resolver::{TrustPolicyExclusion, TrustPolicyMode};
 
 pub(crate) use lpm_cli_config::trust_policy_config::{
     DEFAULT_TRUST_POLICY, TRUST_POLICY_EXCLUDE_KEY, TRUST_POLICY_IGNORE_AFTER_KEY,
-    TRUST_POLICY_KEY, TrustPolicyIgnoreAfterRequest, TrustPolicyRequest, TrustPolicyRequestSource,
-    format_trust_policy_ignore_after, parse_trust_policy_ignore_after, read_trust_policy,
-    read_trust_policy_excludes_strings, read_trust_policy_ignore_after_secs,
-    trust_policy_ignore_after_loosens, trust_policy_ignore_after_request, trust_policy_request,
+    TRUST_POLICY_KEY, TrustPolicyRequestSource, format_trust_policy_ignore_after,
+    parse_trust_policy_ignore_after, read_trust_policy_excludes_strings,
+    read_trust_policy_ignore_after_secs, trust_policy_ignore_after_loosens,
+    trust_policy_ignore_after_request, trust_policy_request,
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

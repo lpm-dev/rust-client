@@ -16,7 +16,7 @@ struct FirewallBypassFile {
     rules: Vec<FirewallBypassRule>,
 }
 
-pub(crate) fn firewall_bypass_file_exists() -> Result<bool, LpmError> {
+pub fn firewall_bypass_file_exists() -> Result<bool, LpmError> {
     Ok(firewall_bypass_path()?.try_exists()?)
 }
 
@@ -52,7 +52,7 @@ fn decode_store(value: serde_json::Value) -> Result<Vec<FirewallBypassRule>, Sto
 
 /// Every local rule, expired ones included, after verifying the store's
 /// signature. A missing store holds no rules.
-pub(crate) fn load_local_firewall_bypass_rules() -> Result<Vec<FirewallBypassRule>, LpmError> {
+pub fn load_local_firewall_bypass_rules() -> Result<Vec<FirewallBypassRule>, LpmError> {
     let path = firewall_bypass_path()?;
     let Some(value) = read_signed_json::<serde_json::Value>(&path)? else {
         return Ok(Vec::new());
@@ -142,7 +142,7 @@ fn update_local_firewall_bypass_rules_if<T, E: From<LpmError>>(
 }
 
 /// Why rules added here don't apply, when a managed policy owns the firewall.
-pub(crate) fn local_firewall_bypass_inactive_reason(
+pub fn local_firewall_bypass_inactive_reason(
     effective: &EffectiveAuthorizedPosture,
 ) -> Option<String> {
     let managed = matches!(
@@ -166,7 +166,7 @@ pub(crate) fn local_firewall_bypass_inactive_reason(
 /// The bypass status for `lpm security status`: every rule without a target,
 /// the global rules for `--global`, and the global rules plus the project's
 /// own for a project.
-pub(crate) fn load_firewall_bypass_status(
+pub fn load_firewall_bypass_status(
     effective: &EffectiveAuthorizedPosture,
     project_dir: Option<&Path>,
     global: bool,
@@ -202,7 +202,7 @@ pub(crate) fn load_firewall_bypass_status(
 
 /// How a requested rule compares with the saved rule it names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FirewallBypassChange {
+pub enum FirewallBypassChange {
     /// No unexpired rule is saved; adding it needs approval.
     New,
     /// It lasts longer than the saved rule; extending it needs approval.
@@ -265,16 +265,16 @@ fn merged_rule(
 /// lock, the unchanged ones included, so one removed or expired meanwhile
 /// comes back for approval.
 #[derive(Debug, Default)]
-pub(crate) struct FirewallBypassRequests {
+pub struct FirewallBypassRequests {
     /// New or extended rules, which a person approves.
-    pub(crate) needs_approval: Vec<FirewallBypassRule>,
+    pub needs_approval: Vec<FirewallBypassRule>,
     /// Requested rules that only narrow a saved one.
-    pub(crate) narrowed: Vec<FirewallBypassRule>,
+    pub narrowed: Vec<FirewallBypassRule>,
     /// Requested rules the store already holds as asked.
-    pub(crate) unchanged: Vec<FirewallBypassRule>,
+    pub unchanged: Vec<FirewallBypassRule>,
 }
 
-pub(crate) fn sort_firewall_bypass_requests(
+pub fn sort_firewall_bypass_requests(
     rules: Vec<FirewallBypassRule>,
 ) -> Result<FirewallBypassRequests, LpmError> {
     let now = Timestamp::now();
@@ -312,16 +312,16 @@ fn bypass_audit(event: &str, allowed: bool, rules: &[FirewallBypassRule], detail
 
 /// What one `add` saved.
 #[derive(Debug, Default)]
-pub(crate) struct FirewallBypassAdded {
-    pub(crate) added: Vec<FirewallBypassRule>,
-    pub(crate) extended: Vec<FirewallBypassRule>,
-    pub(crate) narrowed: Vec<FirewallBypassRule>,
-    pub(crate) unchanged: Vec<FirewallBypassRule>,
-    pub(crate) rules_total: usize,
+pub struct FirewallBypassAdded {
+    pub added: Vec<FirewallBypassRule>,
+    pub extended: Vec<FirewallBypassRule>,
+    pub narrowed: Vec<FirewallBypassRule>,
+    pub unchanged: Vec<FirewallBypassRule>,
+    pub rules_total: usize,
 }
 
 /// What committing a request did.
-pub(crate) enum FirewallBypassCommit {
+pub enum FirewallBypassCommit {
     Saved(FirewallBypassAdded),
     /// Nothing was saved: these rules, held without approval, would by now
     /// add or extend one.
@@ -337,8 +337,8 @@ pub(crate) enum FirewallBypassCommit {
 /// one, the store is left as it was and those rules come back for approval,
 /// so a concurrent `remove` or a newer expiry is never undone without it.
 /// A request with a rule whose expiry has already passed saves nothing.
-#[cfg(test)]
-pub(crate) fn commit_firewall_bypass_rules<'a>(
+#[cfg(any(test, feature = "test-support"))]
+pub fn commit_firewall_bypass_rules<'a>(
     approved: &[FirewallBypassRule],
     unapproved: impl IntoIterator<Item = &'a FirewallBypassRule>,
     approval_note: &str,
@@ -351,11 +351,11 @@ pub(crate) fn commit_firewall_bypass_rules<'a>(
     )
 }
 
-/// As [`commit_firewall_bypass_rules`], once `still_allowed` passes under the
+/// Commits approved firewall bypass rules once `still_allowed` passes under the
 /// store's lock, right before the write: what it checks, such as a managed
 /// policy or the forced floor, may have changed while a prompt was open or
 /// the lock was held elsewhere.
-pub(crate) fn commit_firewall_bypass_rules_if<'a, E: From<LpmError>>(
+pub fn commit_firewall_bypass_rules_if<'a, E: From<LpmError>>(
     still_allowed: impl FnOnce() -> Result<(), E>,
     approved: &[FirewallBypassRule],
     unapproved: impl IntoIterator<Item = &'a FirewallBypassRule>,
@@ -443,14 +443,14 @@ pub(crate) fn commit_firewall_bypass_rules_if<'a, E: From<LpmError>>(
 }
 
 /// Rules to approve and how to ask for them.
-pub(crate) struct FirewallBypassApproval<'a> {
-    pub(crate) rules: Vec<FirewallBypassRule>,
+pub struct FirewallBypassApproval<'a> {
+    pub rules: Vec<FirewallBypassRule>,
     /// The native prompt; it names every spec, the scope and the duration.
-    pub(crate) prompt: &'a str,
+    pub prompt: &'a str,
     /// The command a person runs to approve the rules still waiting, for
     /// automation errors, when it can be written safely.
-    pub(crate) command_hint: Option<&'a str>,
-    pub(crate) json_output: bool,
+    pub command_hint: Option<&'a str>,
+    pub json_output: bool,
 }
 
 /// Asks the person at the terminal to approve `approval.rules` with a fresh
@@ -458,7 +458,7 @@ pub(crate) struct FirewallBypassApproval<'a> {
 /// refusal for the whole request. The caller checks first that local rules
 /// still apply. Nothing else, such as a FloorEdit unlock,
 /// stands in for the prompt, and `--json` never prompts.
-pub(crate) fn approve_firewall_bypass_rules(
+pub fn approve_firewall_bypass_rules(
     approval: &FirewallBypassApproval<'_>,
 ) -> Result<(), LpmError> {
     // `--json` is checked on its own so it never prompts, even where tests
@@ -490,7 +490,7 @@ pub(crate) fn approve_firewall_bypass_rules(
 
 /// For a request whose `--ttl` ran out while it waited for approval: it
 /// needs a fresh approval, so the error names the command that asks again.
-pub(crate) fn bypass_expired_before_save_error(
+pub fn bypass_expired_before_save_error(
     command_hint: Option<String>,
     project_root: Option<String>,
 ) -> LpmError {
@@ -504,7 +504,7 @@ pub(crate) fn bypass_expired_before_save_error(
 
 /// For a request whose rules other commands kept changing while it waited
 /// for approval; running it again judges them afresh.
-pub(crate) fn rules_kept_changing_error(
+pub fn rules_kept_changing_error(
     command_hint: Option<String>,
     project_root: Option<String>,
 ) -> LpmError {
@@ -519,8 +519,8 @@ pub(crate) fn rules_kept_changing_error(
 /// [`approve_firewall_bypass_rules`] and [`commit_firewall_bypass_rules`] as
 /// `lpm firewall bypass add` composes them, without its verdict preview:
 /// saves `approval.rules`, asking for approval when any adds or extends a rule.
-#[cfg(test)]
-pub(crate) fn add_firewall_bypass_rules(
+#[cfg(any(test, feature = "test-support"))]
+pub fn add_firewall_bypass_rules(
     approval: FirewallBypassApproval<'_>,
 ) -> Result<FirewallBypassAdded, LpmError> {
     let effective = load_effective_authorized_posture()?;
@@ -556,7 +556,7 @@ pub(crate) fn add_firewall_bypass_rules(
     ))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn project_root_of(rules: &[FirewallBypassRule]) -> Option<String> {
     rules.iter().find_map(|rule| rule.project_root.clone())
 }
@@ -564,7 +564,7 @@ fn project_root_of(rules: &[FirewallBypassRule]) -> Option<String> {
 /// Records an `add` that saved nothing: refused before any prompt, such as
 /// under a managed policy or for a malware verdict without `--allow-malware`,
 /// or approved and then discarded.
-pub(crate) fn record_firewall_bypass_refusal(
+pub fn record_firewall_bypass_refusal(
     specs: Vec<String>,
     project_root: Option<&str>,
     reason: &str,
@@ -591,7 +591,7 @@ fn confirm_by_typing(prompt: &str) -> Result<bool, LpmError> {
     if test_native_auth_override().is_some() {
         return Ok(true);
     }
-    crate::output::warn(&format!("{prompt}."));
+    lpm_cli_ui::output::warn(&format!("{prompt}."));
     eprint!("  Type `allow` and press Enter to continue: ");
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
@@ -611,7 +611,7 @@ fn confirm_by_typing(_prompt: &str) -> Result<bool, LpmError> {
 /// Removes the local rules `selected` picks. Removing only narrows what LPM
 /// Firewall lets through, so it asks for no approval.
 /// Returns the removed rules and how many the store keeps.
-pub(crate) fn remove_firewall_bypass_rules(
+pub fn remove_firewall_bypass_rules(
     selected: impl Fn(&FirewallBypassRule) -> bool,
     event: &str,
 ) -> Result<(Vec<FirewallBypassRule>, usize), LpmError> {

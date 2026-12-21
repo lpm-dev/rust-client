@@ -416,7 +416,7 @@ fn format_macos_auth_error(error: &objc2_foundation::NSError) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn macos_local_auth_reason(prompt: &str) -> String {
+pub fn macos_local_auth_reason(prompt: &str) -> String {
     let trimmed = prompt.trim().trim_end_matches(['?', '.', '!']).trim();
     let trimmed = trimmed.strip_suffix(" now").unwrap_or(trimmed).trim();
     if trimmed.is_empty() {
@@ -441,7 +441,7 @@ mod backend_tests {
             "fake authentication backend",
         )
         .unwrap();
-        let _env = crate::test_env::ScopedEnv::update([(
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([(
             "PATH",
             Some(directory.path().as_os_str().to_owned()),
         )]);

@@ -13,7 +13,7 @@ use std::process::Command;
 
 const WINDOWS_HELLO_FILTERS: &str = "crates/lpm-windows-bindgen/filters/windows_hello.txt";
 const WINDOWS_HELLO_BINDINGS: &str =
-    "crates/lpm-cli/src/security_approval/windows_hello_bindings.rs";
+    "crates/lpm-cli-approval/src/security_approval/windows_hello_bindings.rs";
 
 fn main() {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))

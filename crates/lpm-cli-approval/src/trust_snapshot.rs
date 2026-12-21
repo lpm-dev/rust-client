@@ -70,7 +70,7 @@ pub struct SnapshotEntry {
 pub struct TrustSnapshot {
     pub schema_version: u32,
     /// RFC 3339 timestamp of the install that wrote this snapshot.
-    /// Used by the `lpm trust diff` command for "added since <date>"
+    /// Used by the `lpm trust diff` command for `"added since <date>"`
     /// messaging, not by the diff-computation logic itself.
     pub captured_at: String,
     /// Bindings keyed by the raw trust key (`"name@version"` or
@@ -197,19 +197,16 @@ tokio::task_local! {
     static PENDING_INSTALL_SNAPSHOTS: std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, TrustSnapshot>>>;
 }
 
-pub(crate) type SpawnedTrustSnapshotScope =
+pub type SpawnedTrustSnapshotScope =
     std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, TrustSnapshot>>>;
 
-pub(crate) fn capture_spawned_scope() -> Option<SpawnedTrustSnapshotScope> {
+pub fn capture_spawned_scope() -> Option<SpawnedTrustSnapshotScope> {
     PENDING_INSTALL_SNAPSHOTS
         .try_with(std::sync::Arc::clone)
         .ok()
 }
 
-pub(crate) async fn with_spawned_scope<F, T>(
-    scope_ctx: Option<SpawnedTrustSnapshotScope>,
-    future: F,
-) -> T
+pub async fn with_spawned_scope<F, T>(scope_ctx: Option<SpawnedTrustSnapshotScope>, future: F) -> T
 where
     F: std::future::Future<Output = T>,
 {
@@ -221,9 +218,7 @@ where
 
 // The outer command includes root lifecycle scripts and manifest finalization.
 // Keep the pre-script capture, but publish it only if that whole command succeeds.
-pub(crate) fn scope_install<F, T>(
-    future: F,
-) -> impl std::future::Future<Output = Result<T, LpmError>>
+pub fn scope_install<F, T>(future: F) -> impl std::future::Future<Output = Result<T, LpmError>>
 where
     F: std::future::Future<Output = Result<T, LpmError>>,
 {
@@ -255,10 +250,7 @@ where
     }
 }
 
-pub(crate) fn stage_install_snapshot(
-    project_dir: &Path,
-    snapshot: TrustSnapshot,
-) -> Result<(), LpmError> {
+pub fn stage_install_snapshot(project_dir: &Path, snapshot: TrustSnapshot) -> Result<(), LpmError> {
     match PENDING_INSTALL_SNAPSHOTS.try_with(std::sync::Arc::clone) {
         Ok(pending) => {
             pending

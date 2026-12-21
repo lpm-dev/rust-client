@@ -11,7 +11,7 @@ const WINDOWS: &str = "cfg(windows)";
 const CREDENTIAL_CRATES: [&str; 3] = [
     "crates/lpm-auth/Cargo.toml",
     "crates/lpm-vault/Cargo.toml",
-    "crates/lpm-cli/Cargo.toml",
+    "crates/lpm-cli-approval/Cargo.toml",
 ];
 
 fn repo_root() -> PathBuf {

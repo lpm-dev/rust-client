@@ -159,6 +159,7 @@ pub use paths::{
     with_project_exclusive_lock, with_project_exclusive_lock_async, with_project_shared_lock,
     with_project_shared_lock_async, with_shared_lock, with_shared_lock_async,
 };
+pub use paths::{is_windows_reserved_component, plain_drive_path};
 pub use peer::PeerEdge;
 pub use policy_types::{
     DEFAULT_MIN_RELEASE_AGE_SECS, ENV_V2_OBJECT_INTEGRITY, NpmFirewallPolicyAction,

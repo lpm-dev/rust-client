@@ -12,18 +12,15 @@ mod auth_storage_notice;
 mod before_config;
 pub mod build_state;
 mod build_version;
-pub mod capability;
 mod cli;
 mod commands;
 mod dependency_skills;
 mod directory_transaction;
 pub mod doctor_catalog;
 pub mod editor_skills;
-mod elevation;
 pub mod engine_check;
 pub mod engine_strict_config;
 mod exotic_subdeps_config;
-mod firewall_bypass;
 mod global_blocked_set;
 mod graph_render;
 mod import_rewriter;
@@ -64,9 +61,7 @@ mod sandbox_config;
 mod save_config;
 mod save_spec;
 mod script_policy_config;
-mod security_approval;
 pub mod security_check;
-mod security_floor;
 mod sigstore_verify;
 mod socket_dev;
 mod source_analysis_config;
@@ -75,7 +70,6 @@ mod swift_manifest;
 mod tool_pin_validation;
 pub mod triage_advisor_session;
 mod trust_policy_config;
-mod trust_snapshot;
 mod tsc_status;
 mod tunnel_session_auth;
 mod typosquat_guard;
@@ -92,13 +86,55 @@ mod xcode_project;
 #[cfg(all(target_os = "macos", not(feature = "dhat-heap")))]
 mod macos_allocator;
 
+pub use lpm_cli_approval::capability;
+pub(crate) use lpm_cli_approval::{
+    elevation, firewall_bypass, security_approval, security_floor, trust_snapshot,
+};
 pub(crate) use lpm_cli_config::{
     lpm_insights_config, lpm_skills_config, socket_config, verify_deps_config,
     workspace_concurrency_config, workspace_filter_config,
 };
 pub use lpm_cli_config::{migration_warnings, precedence};
 #[cfg(test)]
-pub(crate) use lpm_cli_test_support::test_env;
+pub(crate) mod test_env {
+    use std::ffi::OsString;
+
+    pub(crate) use lpm_cli_test_support::test_env::{
+        alone_in_a_process, signal_next_env_lock_contention,
+    };
+
+    pub(crate) fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
+        lpm_cli_approval::enable_test_overrides_for_cli_tests();
+        let (dir, _inner) = lpm_cli_test_support::test_env::isolated_lpm_home();
+        (dir, ScopedEnv { _inner })
+    }
+
+    pub(crate) struct ScopedEnv {
+        _inner: lpm_cli_test_support::test_env::ScopedEnv,
+    }
+
+    impl ScopedEnv {
+        pub(crate) fn set<I>(vars: I) -> Self
+        where
+            I: IntoIterator<Item = (&'static str, OsString)>,
+        {
+            lpm_cli_approval::enable_test_overrides_for_cli_tests();
+            Self {
+                _inner: lpm_cli_test_support::test_env::ScopedEnv::set(vars),
+            }
+        }
+
+        pub(crate) fn update<I>(vars: I) -> Self
+        where
+            I: IntoIterator<Item = (&'static str, Option<OsString>)>,
+        {
+            lpm_cli_approval::enable_test_overrides_for_cli_tests();
+            Self {
+                _inner: lpm_cli_test_support::test_env::ScopedEnv::update(vars),
+            }
+        }
+    }
+}
 pub use lpm_cli_ui::install_ui;
 pub(crate) use lpm_cli_ui::{
     color_policy, hidden_prompt, json_contract, json_stream, live_region, output, prompt,

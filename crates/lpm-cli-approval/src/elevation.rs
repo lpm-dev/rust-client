@@ -13,12 +13,8 @@ const TRUSTED_SUDO_PATHS: &[&str] = &[
 /// Why a privileged helper didn't run, or failed. The area that ran it
 /// decides which error that is (see [`ElevationError::into_error`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ElevationError {
+pub enum ElevationError {
     /// The person declined the system's elevation prompt.
-    #[cfg_attr(
-        not(any(windows, test)),
-        expect(dead_code, reason = "only UAC reports a declined prompt")
-    )]
     Declined(String),
     /// The change failed: the helper couldn't run elevated or exited
     /// unsuccessfully, or the work around it failed.
@@ -29,7 +25,7 @@ impl ElevationError {
     /// This failure as an error of the area that ran the helper, whose
     /// variant `area` builds from the message. A declined prompt is
     /// `ConfirmationDeclined` whichever area asked.
-    pub(crate) fn into_error(self, area: impl FnOnce(String) -> LpmError) -> LpmError {
+    pub fn into_error(self, area: impl FnOnce(String) -> LpmError) -> LpmError {
         match self {
             Self::Declined(message) => LpmError::ConfirmationDeclined(message),
             Self::Failed(message) => area(message),
@@ -57,25 +53,24 @@ fn select_trusted_sudo(candidate_exists: impl Fn(&Path) -> bool) -> Option<&'sta
 /// The root-owned `sudo` at a fixed system path, never one found on `PATH`,
 /// where a project's `node_modules/.bin` could supply a look-alike.
 #[cfg(unix)]
-pub(crate) fn trusted_sudo() -> Option<&'static Path> {
+pub fn trusted_sudo() -> Option<&'static Path> {
     select_trusted_sudo(trusted_sudo_candidate).map(Path::new)
 }
 
 /// System directories that commands run through `sudo` are looked up in,
 /// so the caller's `PATH` can't choose what runs as root.
 #[cfg(unix)]
-pub(crate) const ROOT_COMMAND_PATH: &str =
-    "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
+pub const ROOT_COMMAND_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
 
 #[cfg(any(test, unix))]
-pub(crate) fn trusted_sudo_not_found_message(helper: &str) -> String {
+pub fn trusted_sudo_not_found_message(helper: &str) -> String {
     format!(
         "LPM CLI did not find a trusted sudo executable for the privileged {helper} helper. Candidate paths: {}",
         TRUSTED_SUDO_PATHS.join(", ")
     )
 }
 
-pub(crate) fn run_current_exe_helper(
+pub fn run_current_exe_helper(
     args: &[String],
     prompt: &str,
     helper: &str,

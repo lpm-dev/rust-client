@@ -3,14 +3,14 @@ use std::path::Path;
 
 /// Runs `f` with the security store, managed policy and LPM home under
 /// `dir`, a fixed signing secret, and native approval answering "approve".
-pub(crate) fn with_test_env<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+pub fn with_test_env<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
     let _env = test_env(dir);
     f()
 }
 
 /// The environment [`with_test_env`] runs in, held until the guard drops, for
 /// tests that await while it applies.
-pub(crate) fn test_env(dir: &Path) -> crate::test_env::ScopedEnv {
+pub fn test_env(dir: &Path) -> lpm_cli_test_support::test_env::ScopedEnv {
     test_env_answering(dir, Some("approve"))
 }
 
@@ -18,10 +18,14 @@ pub(crate) fn test_env(dir: &Path) -> crate::test_env::ScopedEnv {
 /// all, so a command run with `--json` meets the approval an unattended run
 /// does. The guard holds the process environment lock: drop it before
 /// taking another.
-pub(crate) fn test_env_answering(dir: &Path, answer: Option<&str>) -> crate::test_env::ScopedEnv {
+pub fn test_env_answering(
+    dir: &Path,
+    answer: Option<&str>,
+) -> lpm_cli_test_support::test_env::ScopedEnv {
+    crate::enable_test_overrides_for_cli_tests();
     let policy_path = dir.join("managed-security-policy.toml");
     let lpm_home = dir.join("lpm-home");
-    crate::test_env::ScopedEnv::update([
+    lpm_cli_test_support::test_env::ScopedEnv::update([
         ("LPM_HOME", Some(lpm_home.as_os_str().to_owned())),
         (SECURITY_DIR_ENV, Some(dir.as_os_str().to_owned())),
         (
@@ -39,12 +43,12 @@ pub(crate) fn test_env_answering(dir: &Path, answer: Option<&str>) -> crate::tes
         ("LPM_EXPERIMENT_NPM_FIREWALL", None),
         ("LPM_PROVENANCE_ENFORCE", None),
         ("LPM_FORCE_FILE_VAULT", None),
-        (crate::socket_config::FIREWALL_ENV, None),
+        (lpm_cli_config::socket_config::FIREWALL_ENV, None),
     ])
 }
 
 /// How many `persistent-guarded-attempt` entries the audit log holds.
-pub(crate) fn guarded_attempts() -> usize {
+pub fn guarded_attempts() -> usize {
     std::fs::read_to_string(super::paths::audit_log_path().unwrap())
         .unwrap_or_default()
         .matches("\"event\":\"persistent-guarded-attempt\"")
@@ -52,7 +56,7 @@ pub(crate) fn guarded_attempts() -> usize {
 }
 
 /// The details of every `event` in the audit log, oldest first.
-pub(crate) fn audit_details(event: &str) -> Vec<Option<String>> {
+pub fn audit_details(event: &str) -> Vec<Option<String>> {
     audit_records(event)
         .into_iter()
         .map(|record| record.detail)
@@ -61,14 +65,14 @@ pub(crate) fn audit_details(event: &str) -> Vec<Option<String>> {
 
 /// What tests check of an audit record.
 #[derive(Debug)]
-pub(crate) struct RecordedAudit {
-    pub(crate) allowed: bool,
-    pub(crate) detail: Option<String>,
-    pub(crate) project_root: Option<String>,
+pub struct RecordedAudit {
+    pub allowed: bool,
+    pub detail: Option<String>,
+    pub project_root: Option<String>,
 }
 
 /// Every `event` in the audit log, oldest first.
-pub(crate) fn audit_records(event: &str) -> Vec<RecordedAudit> {
+pub fn audit_records(event: &str) -> Vec<RecordedAudit> {
     let Ok(content) = std::fs::read_to_string(audit_log_path().unwrap()) else {
         return Vec::new();
     };
@@ -96,7 +100,8 @@ thread_local! {
 /// Runs `f` with `dir` resolving to `resolved`, a verbatim path such as
 /// `\\?\C:\work\app`, the way Windows resolves a directory, so the code that
 /// names projects can be tested on every platform.
-pub(crate) fn resolving_on_windows<T>(dir: &Path, resolved: &str, f: impl FnOnce() -> T) -> T {
+pub fn resolving_on_windows<T>(dir: &Path, resolved: &str, f: impl FnOnce() -> T) -> T {
+    crate::enable_test_overrides_for_cli_tests();
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {

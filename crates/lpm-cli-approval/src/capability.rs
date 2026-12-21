@@ -17,7 +17,7 @@
 //! the `canonical_hash` of the approved [`CapabilitySet`];
 //! [`CapabilitySet::is_approved_by`] enforces "legacy approval approves
 //! baseline only; new approval requires exact hash equality."
-//! [`evaluate_trust`] uses [`CapabilitySet::is_at_baseline`] and
+//! `evaluate_trust` uses [`CapabilitySet::is_at_baseline`] and
 //! `loosens_beyond` so tighter-than-bound requests auto-apply and
 //! looser-than-bound requests require explicit approval. `lpm
 //! approve-scripts` surfaces capability deltas so the user sees which
@@ -42,8 +42,8 @@
 //! # Hash format
 //!
 //! `sha256-<hex>`, matching
-//! [`lpm_security::triage::hash_behavioral_tag_set`] and
-//! [`lpm_security::script_hash::compute_script_hash`]. The pre-image
+//! `lpm_security::triage::hash_behavioral_tag_set` and
+//! `lpm_security::script_hash::compute_script_hash`. The pre-image
 //! is a deterministic byte stream with:
 //!
 //! 1. A two-byte version prefix `"v1\0"`. Future format evolution
@@ -62,7 +62,7 @@
 
 mod env;
 mod paths;
-pub(crate) use env::reserved_env_name;
+pub use env::reserved_env_name;
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -205,8 +205,8 @@ impl RlimitKey {
 /// The user-level upper bounds that gate per-package capability
 /// requests at enforcement time.
 ///
-/// Wired through [`evaluate_trust`].
-/// Only the [`sandbox_limits`] field is user-configurable right now
+/// Wired through `evaluate_trust`.
+/// Only the `sandbox_limits` field is user-configurable right now
 /// — `pass_env` and `read_project` have fixed floors (empty /
 /// `Narrow`) that aren't user-extensible in. If user-level env
 /// passthrough becomes desirable, `UserBound` can grow a
@@ -247,7 +247,7 @@ pub struct UserBound {
 
 impl UserBound {
     /// Read user-configured rlimit ceilings from a loaded
-    /// [`lpm_cli::commands::config::GlobalConfig`]. Missing keys
+    /// [`lpm_cli_config::global_config::GlobalConfig`]. Missing keys
     /// and type-mismatches are silently skipped — the stricter
     /// "no ceiling configured" rule applies, which fails closed
     /// (any request for that rlimit triggers the approval gate).
@@ -256,7 +256,7 @@ impl UserBound {
     /// because the RLIMIT_* key set is capability-specific; a
     /// generic `get_u64_map` would widen GlobalConfig's API for
     /// one caller.
-    pub fn from_global_config(global: &crate::commands::config::GlobalConfig) -> Self {
+    pub fn from_global_config(global: &lpm_cli_config::global_config::GlobalConfig) -> Self {
         // Walk `sandbox` → `limits` as two nested tables. If either
         // is absent or not a table, return the default (empty
         // ceiling map → every rlimit request triggers the approval
@@ -676,9 +676,9 @@ impl CapabilitySet {
     /// script-hash trust layer already matching.
     ///
     /// Use case: blocked-set discovery paths
-    /// ([`crate::build_state::compute_blocked_packages_with_metadata`]
+    /// (`build_state::compute_blocked_packages_with_metadata`
     /// at install time,
-    /// [`crate::commands::approve_scripts::compute_effective_blocked_set`]
+    /// `commands::approve_scripts::compute_effective_blocked_set`
     /// at approval time). Those paths historically used only the
     /// strict-tuple match (`TrustMatch::Strict` →
     /// "trusted, not blocked"), which correctly identified

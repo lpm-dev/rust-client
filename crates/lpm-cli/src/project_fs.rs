@@ -487,37 +487,7 @@ pub(crate) fn project_relative_path(
     relative
 }
 
-/// A Windows verbatim path (`\\?\C:\work\app`) as people and shells write
-/// it (`C:\work\app`), when dropping the prefix keeps its meaning: a drive
-/// path with no `/`, no `.` or `..` component, and no component ending in a
-/// dot or space, which the plain form would rewrite.
-pub(crate) fn plain_drive_path(verbatim: &str) -> Option<&str> {
-    let rest = verbatim.strip_prefix(r"\\?\")?;
-    let path = match rest.as_bytes() {
-        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => &rest[3..],
-        _ => return None,
-    };
-    let unchanged_by_win32 = !path.contains('/')
-        && path
-            .split('\\')
-            .filter(|part| !part.is_empty())
-            .all(|part| {
-                part != "."
-                    && part != ".."
-                    && !part.ends_with('.')
-                    && !part.ends_with(' ')
-                    && !reserved_device_name(part)
-            });
-    unchanged_by_win32.then_some(rest)
-}
-
-/// A name Win32 reads as a device rather than a file, with or without an
-/// extension or spaces before it.
-fn reserved_device_name(part: &str) -> bool {
-    crate::patch_fs::is_windows_reserved_component(
-        part.split('.').next().unwrap_or(part).trim_end(),
-    )
-}
+pub(crate) use lpm_common::plain_drive_path;
 
 #[cfg(test)]
 mod tests {

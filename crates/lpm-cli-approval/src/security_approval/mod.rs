@@ -7,7 +7,7 @@
 //! approval, or must fail closed for automation.
 
 mod approval;
-pub(crate) use approval::check_runtime_sigstore_posture;
+pub use approval::check_runtime_sigstore_posture;
 mod audit;
 mod firewall_bypass;
 mod helpers;
@@ -17,8 +17,8 @@ mod paths;
 mod posture;
 mod project_state;
 mod signed_store;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -34,12 +34,12 @@ mod unlocks;
 )]
 mod windows_hello_bindings;
 
-#[cfg(test)]
-pub(crate) use approval::ensure_runtime_npm_firewall_config_authorized;
-pub(crate) use approval::ensure_runtime_npm_firewall_config_authorized_with_effective;
-pub(crate) use approval::record_project_trust_candidate_authorized_from_managed_flow;
-#[cfg(test)]
-pub(crate) use approval::{MIN_AUTO_SWITCH_LPM_VERSION, authorize_package_manager_auto_switch};
+#[cfg(any(test, feature = "test-support"))]
+pub use approval::ensure_runtime_npm_firewall_config_authorized;
+pub use approval::ensure_runtime_npm_firewall_config_authorized_with_effective;
+pub use approval::record_project_trust_candidate_authorized_from_managed_flow;
+#[cfg(any(test, feature = "test-support"))]
+pub use approval::{MIN_AUTO_SWITCH_LPM_VERSION, authorize_package_manager_auto_switch};
 pub use approval::{
     PersistentSecuritySetting, approval_required_error,
     authorize_package_manager_auto_switch_with_audit, authorize_persistent_block_exotic_subdeps,
@@ -64,39 +64,39 @@ pub use approval::{
     resolve_runtime_trust_policy_ignore_after_with_effective,
     resolve_runtime_trust_policy_with_effective, tighten_persistent_npm_firewall_policies,
 };
-#[cfg(test)]
-pub(crate) use approval::{
+#[cfg(any(test, feature = "test-support"))]
+pub use approval::{
     ensure_runtime_trust_policy_excludes_authorized, resolve_runtime_block_exotic_subdeps,
     resolve_runtime_trust_policy, resolve_runtime_trust_policy_ignore_after,
 };
-pub(crate) use firewall_bypass::{
+pub use firewall_bypass::{
     FirewallBypassAdded, FirewallBypassApproval, FirewallBypassCommit, FirewallBypassRequests,
     approve_firewall_bypass_rules, bypass_expired_before_save_error,
     commit_firewall_bypass_rules_if, firewall_bypass_file_exists, load_local_firewall_bypass_rules,
     local_firewall_bypass_inactive_reason, record_firewall_bypass_refusal,
     remove_firewall_bypass_rules, rules_kept_changing_error, sort_firewall_bypass_requests,
 };
-#[cfg(test)]
-pub(crate) use firewall_bypass::{add_firewall_bypass_rules, commit_firewall_bypass_rules};
+#[cfg(any(test, feature = "test-support"))]
+pub use firewall_bypass::{add_firewall_bypass_rules, commit_firewall_bypass_rules};
 pub use helpers::format_unlock_duration;
-pub(crate) use helpers::{project_dir_is_global_install, quote_shell_arg};
-pub(crate) use managed_policy::{
+pub use helpers::{project_dir_is_global_install, quote_shell_arg};
+pub use managed_policy::{
     ManagedPolicyCache, current_or_new_managed_policy_cache, new_managed_policy_cache,
     scope_managed_policy_cache,
 };
-#[cfg(test)]
-pub(crate) use managed_policy::{
+#[cfg(any(test, feature = "test-support"))]
+pub use managed_policy::{
     ProtectedFirewallMode, install_managed_firewall_protection, remove_managed_firewall_protection,
 };
-pub(crate) use managed_policy::{
+pub use managed_policy::{
     apply_managed_protection_with_privilege, load_managed_protection_status,
     run_internal_managed_protection,
 };
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) use native_auth::macos_local_auth_reason;
+#[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+pub use native_auth::macos_local_auth_reason;
 #[allow(unused_imports)]
 pub use paths::security_dir;
-pub(crate) use posture::begin_authorized_posture_transaction;
+pub use posture::{AuthorizedPostureTransaction, begin_authorized_posture_transaction};
 #[allow(unused_imports)]
 pub use posture::{
     load_authorized_posture, load_effective_authorized_posture, load_security_status,
@@ -104,7 +104,7 @@ pub use posture::{
 };
 pub use project_state::authorized_capability_user_bound;
 pub use signed_store::repair_security_state;
-pub(crate) use types::ManagedProtectionAction;
+pub use types::ManagedProtectionAction;
 #[allow(unused_imports)]
 pub use types::{
     ApprovalScope, ApprovalSource, AuthorizedPosture, AuthorizedPostureView,
@@ -122,7 +122,7 @@ pub use unlocks::{
     project_unlock_a_run_needs, unlock_global_scopes_command, unlock_scopes_command,
 };
 
-pub(crate) fn record_force_floor_removed() {
+pub fn record_force_floor_removed() {
     audit::record_audit_event(
         audit::AuditRecord::new(
             "force-security-floor-changed",
@@ -159,7 +159,7 @@ impl UnlockTtl {
 }
 const KEYRING_SERVICE: &str = "dev.lpm.security-approval";
 const KEYRING_ACCOUNT: &str = "signing-secret-v1";
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const SECURITY_DIR_ENV: &str = "LPM_SECURITY_DIR";
 #[cfg(not(windows))]
 const DEFAULT_SECURITY_POLICY_PATH: &str = "/etc/lpm/security-policy.toml";
@@ -170,17 +170,17 @@ const APPROVED_GLOBAL_TRUST_STATE_SCHEMA_VERSION: u32 = 1;
 const AUDIT_EVENT_SCHEMA_VERSION: u32 = 1;
 const AUDIT_HEAD_SCHEMA_VERSION: u32 = 1;
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "test-support"))]
 const SECURITY_POLICY_PATH_ENV: &str = "LPM_SECURITY_POLICY_PATH";
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const TEST_SECRET_ENV: &str = "LPM_TEST_SECURITY_SECRET_HEX";
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const TEST_AUTH_RESULT_ENV: &str = "LPM_TEST_SECURITY_AUTH_RESULT";
 
 type HmacSha256 = hmac::Hmac<sha2::Sha256>;
 
 fn force_file_audit_head_backend() -> bool {
-    if !cfg!(any(debug_assertions, test)) {
+    if !(cfg!(debug_assertions) || crate::test_overrides_enabled()) {
         return false;
     }
     matches!(
@@ -189,45 +189,44 @@ fn force_file_audit_head_backend() -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn test_secret_override() -> Option<String> {
+    if !crate::test_overrides_enabled() {
+        return None;
+    }
     std::env::var(TEST_SECRET_ENV)
         .ok()
         .filter(|raw| !raw.trim().is_empty())
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 fn test_secret_override() -> Option<String> {
     None
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn test_native_auth_override() -> Option<String> {
+    if !crate::test_overrides_enabled() {
+        return None;
+    }
     std::env::var(TEST_AUTH_RESULT_ENV).ok()
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 fn test_native_auth_override() -> Option<String> {
     None
 }
 
-#[cfg(not(test))]
 fn keyring_account(base: &str) -> Result<String, lpm_common::LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(base.to_string());
+    }
     Ok(lpm_common::LpmRoot::from_env()?.credential_service(base))
-}
-
-#[cfg(test)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "test build keeps the same fallible account helper signature"
-)]
-fn keyring_account(base: &str) -> Result<String, lpm_common::LpmError> {
-    Ok(base.to_string())
 }
 
 #[allow(unused_imports)]
 mod prelude {
-    #[cfg(any(debug_assertions, test))]
+    #[cfg(any(debug_assertions, test, feature = "test-support"))]
     pub(super) use super::SECURITY_POLICY_PATH_ENV;
     pub(super) use super::{
         APPROVED_GLOBAL_TRUST_STATE_SCHEMA_VERSION, APPROVED_POSTURE_SCHEMA_VERSION,
@@ -237,7 +236,7 @@ mod prelude {
         UNLOCK_SCHEMA_VERSION, UnlockTtl, force_file_audit_head_backend, keyring_account,
         test_native_auth_override, test_secret_override,
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) use super::{SECURITY_DIR_ENV, TEST_AUTH_RESULT_ENV, TEST_SECRET_ENV};
 
     pub(super) use super::approval::{
@@ -291,12 +290,14 @@ mod prelude {
         read_active_unlocks,
     };
 
-    pub(super) use crate::precedence::PurePolicyKnob;
-    pub(super) use crate::provenance_fetch::EnforceMode;
-    pub(super) use crate::release_age_config::{DEFAULT_MIN_RELEASE_AGE_SECS, ReleaseAgePolicy};
-    pub(super) use crate::sandbox_config::ResolvedSandboxMode;
-    pub(super) use crate::script_policy_config::ScriptPolicy;
     pub(super) use hmac::{KeyInit, Mac};
+    pub(super) use lpm_cli_config::precedence::PurePolicyKnob;
+    pub(super) use lpm_cli_config::release_age_config::{
+        DEFAULT_MIN_RELEASE_AGE_SECS, ReleaseAgePolicy,
+    };
+    pub(super) use lpm_cli_config::sandbox_config::ResolvedSandboxMode;
+    pub(super) use lpm_cli_config::script_policy_config::ScriptPolicy;
+    pub(super) use lpm_common::EnforceMode;
     pub(super) use lpm_common::LpmError;
     pub(super) use lpm_common::Timestamp;
     pub(super) use rand::Rng;

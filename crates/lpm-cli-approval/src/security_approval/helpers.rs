@@ -27,8 +27,10 @@ pub(super) struct ProjectRoot {
 
 impl ProjectRoot {
     pub(super) fn of(project_dir: &Path) -> Self {
-        #[cfg(test)]
-        if let Some(resolved) = super::test_support::resolved_on_windows(project_dir) {
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::test_overrides_enabled()
+            && let Some(resolved) = super::test_support::resolved_on_windows(project_dir)
+        {
             return Self::from_resolved(resolved, true);
         }
         let resolved = std::fs::canonicalize(project_dir)
@@ -41,7 +43,7 @@ impl ProjectRoot {
     /// The root for `resolved`, the directory as the file system resolved
     /// it, written plainly where `windows` resolves to verbatim paths.
     pub(super) fn from_resolved(resolved: String, windows: bool) -> Self {
-        if windows && let Some(plain) = crate::project_fs::plain_drive_path(&resolved) {
+        if windows && let Some(plain) = lpm_common::plain_drive_path(&resolved) {
             return Self {
                 written: plain.to_owned(),
                 verbatim: Some(resolved),
@@ -90,7 +92,7 @@ pub(super) fn canonical_global_root() -> Result<String, LpmError> {
     ))
 }
 
-pub(crate) fn project_dir_is_global_install(project_dir: &Path) -> bool {
+pub fn project_dir_is_global_install(project_dir: &Path) -> bool {
     let Ok(root) = lpm_common::LpmRoot::from_env() else {
         return false;
     };
@@ -172,7 +174,7 @@ pub fn format_unlock_duration(ttl_secs: u64) -> String {
     format!("{ttl_secs}s")
 }
 
-pub(crate) fn quote_shell_arg(arg: &str) -> String {
+pub fn quote_shell_arg(arg: &str) -> String {
     if !arg.is_empty()
         && arg
             .bytes()

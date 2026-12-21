@@ -34,7 +34,7 @@ const RUNTIME_ENV: &[&str] = &[
     "LPM_PM_ON_FAIL",
 ];
 
-pub(crate) fn reserved_env_name(name: &str) -> bool {
+pub fn reserved_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.starts_with("LD_")
         || upper.starts_with("DYLD_")

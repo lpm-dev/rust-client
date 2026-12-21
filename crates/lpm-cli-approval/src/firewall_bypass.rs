@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// The most specs one native approval prompt names. Larger `add` calls ask
 /// once per group so every prompt lists everything it approves.
-pub(crate) const MAX_SPECS_PER_APPROVAL: usize = 5;
+pub const MAX_SPECS_PER_APPROVAL: usize = 5;
 
 /// Which versions of a package a rule names.
 #[derive(Clone, Debug)]
@@ -24,14 +24,14 @@ enum SpecVersions {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum BypassKind {
+pub enum BypassKind {
     Any,
     Exact,
     Range,
 }
 
 impl BypassKind {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Any => "any",
             Self::Exact => "exact",
@@ -42,13 +42,13 @@ impl BypassKind {
 
 /// A validated `name`, `name@1.2.3` or `name@<range>`.
 #[derive(Clone, Debug)]
-pub(crate) struct FirewallBypassSpec {
+pub struct FirewallBypassSpec {
     name: String,
     versions: SpecVersions,
 }
 
 impl FirewallBypassSpec {
-    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, String> {
         if raw.is_empty() {
             return Err("the package spec is empty".to_string());
         }
@@ -84,11 +84,11 @@ impl FirewallBypassSpec {
     }
 
     #[inline]
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.name
     }
 
-    pub(crate) fn kind(&self) -> BypassKind {
+    pub fn kind(&self) -> BypassKind {
         match self.versions {
             SpecVersions::Any => BypassKind::Any,
             SpecVersions::Exact(_) => BypassKind::Exact,
@@ -97,7 +97,7 @@ impl FirewallBypassSpec {
     }
 
     /// The exact version or range text, or `None` for every version.
-    pub(crate) fn version_text(&self) -> Option<String> {
+    pub fn version_text(&self) -> Option<String> {
         match &self.versions {
             SpecVersions::Any => None,
             SpecVersions::Exact(version) => Some(version.to_string()),
@@ -105,7 +105,7 @@ impl FirewallBypassSpec {
         }
     }
 
-    pub(crate) fn matches(&self, name: &str, version: &str) -> bool {
+    pub fn matches(&self, name: &str, version: &str) -> bool {
         if self.name != name {
             return false;
         }
@@ -122,7 +122,7 @@ impl FirewallBypassSpec {
 
     /// What the rule allows, for prompts and listings: `foo@1.2.3`, every
     /// `foo` version, or `foo` versions matching a range.
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match &self.versions {
             SpecVersions::Any => format!("every {} version", self.name),
             SpecVersions::Exact(version) => format!("{}@{version}", self.name),
@@ -275,7 +275,7 @@ fn valid_npm_name(name: &str) -> bool {
 
 /// What a block is about, which decides the rules that may lift it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BlockClass {
+pub enum BlockClass {
     /// A category the firewall policy profile tunes: agent control surface,
     /// telemetry, suspicious code, dependency scripts, critical vulnerability.
     Policy,
@@ -290,7 +290,7 @@ pub(crate) enum BlockClass {
 }
 
 impl BlockClass {
-    pub(crate) fn of(verdict: &str, policy_group: Option<&str>) -> Self {
+    pub fn of(verdict: &str, policy_group: Option<&str>) -> Self {
         if policy_group == Some("lpm_administrative_review") {
             return Self::ServerReview;
         }
@@ -313,7 +313,7 @@ impl BlockClass {
     }
 
     /// How hard a block is to lift: a higher class needs a narrower rule.
-    pub(crate) const fn lift_difficulty(self) -> u8 {
+    pub const fn lift_difficulty(self) -> u8 {
         match self {
             Self::Policy => 0,
             Self::Unscanned => 1,
@@ -322,7 +322,7 @@ impl BlockClass {
         }
     }
 
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Policy => "policy",
             Self::Unscanned => "unscanned",
@@ -333,7 +333,7 @@ impl BlockClass {
 
     /// Whether a rule of `kind`, approved with or without malware coverage,
     /// may lift a block of this class.
-    pub(crate) fn coverable_by(self, kind: BypassKind, covers_malware: bool) -> bool {
+    pub fn coverable_by(self, kind: BypassKind, covers_malware: bool) -> bool {
         match self {
             Self::Policy => true,
             Self::Unscanned => kind == BypassKind::Exact,
@@ -345,13 +345,13 @@ impl BlockClass {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum FirewallBypassScope {
+pub enum FirewallBypassScope {
     Global,
     Project,
 }
 
 impl FirewallBypassScope {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Global => "global",
             Self::Project => "project",
@@ -361,35 +361,35 @@ impl FirewallBypassScope {
 
 /// The verdict a rule's package had when the rule was approved.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct AddedVerdict {
-    pub(crate) verdict: String,
-    pub(crate) block_class: String,
+pub struct AddedVerdict {
+    pub verdict: String,
+    pub block_class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) policy_group: Option<String>,
+    pub policy_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) report_url: Option<String>,
+    pub report_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct FirewallBypassRule {
-    pub(crate) id: String,
-    pub(crate) spec: String,
-    pub(crate) scope: FirewallBypassScope,
+pub struct FirewallBypassRule {
+    pub id: String,
+    pub spec: String,
+    pub scope: FirewallBypassScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) project_root: Option<String>,
+    pub project_root: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) covers_malware: bool,
-    pub(crate) added_at: Timestamp,
+    pub covers_malware: bool,
+    pub added_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) expires_at: Option<Timestamp>,
+    pub expires_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reason: Option<String>,
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) added_verdict: Option<AddedVerdict>,
+    pub added_verdict: Option<AddedVerdict>,
 }
 
 impl FirewallBypassRule {
-    pub(crate) fn new(
+    pub fn new(
         spec: &FirewallBypassSpec,
         scope: FirewallBypassScope,
         project_root: Option<String>,
@@ -410,14 +410,14 @@ impl FirewallBypassRule {
         }
     }
 
-    pub(crate) fn is_expired(&self, now: Timestamp) -> bool {
+    pub fn is_expired(&self, now: Timestamp) -> bool {
         self.expires_at.is_some_and(|expires_at| expires_at <= now)
     }
 
     /// Whether `other` names this rule. The id is a short digest, so two
     /// different rules can share one; matching every field it digests keeps
     /// one rule from ever standing in for another.
-    pub(crate) fn is_same_rule_as(&self, other: &Self) -> bool {
+    pub fn is_same_rule_as(&self, other: &Self) -> bool {
         self.id == other.id
             && self.spec == other.spec
             && self.scope == other.scope
@@ -447,7 +447,7 @@ fn rule_id(
 
 /// The root a project rule is keyed on: the workspace root for a workspace
 /// member, else the nearest directory with a `package.json`.
-pub(crate) fn project_policy_root(dir: &Path) -> Result<std::path::PathBuf, LpmError> {
+pub fn project_policy_root(dir: &Path) -> Result<std::path::PathBuf, LpmError> {
     // Resolved first, so `../typo` can't walk up lexically into the current
     // project.
     let dir = std::fs::canonicalize(dir)
@@ -461,12 +461,12 @@ pub(crate) fn project_policy_root(dir: &Path) -> Result<std::path::PathBuf, LpmE
                 dir.display()
             ))
         })?;
-    let root = crate::workspace_discovery_cache::find_workspace_root(package_root)
+    let root = lpm_workspace::find_workspace_root(package_root)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
         .unwrap_or_else(|| package_root.to_path_buf());
-    let root = crate::workspace_discovery_cache::canonicalize_cached(&root).unwrap_or(root);
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
     if cfg!(windows)
-        && let Some(plain) = root.to_str().and_then(crate::project_fs::plain_drive_path)
+        && let Some(plain) = root.to_str().and_then(lpm_common::plain_drive_path)
     {
         return Ok(std::path::PathBuf::from(plain));
     }
@@ -475,7 +475,7 @@ pub(crate) fn project_policy_root(dir: &Path) -> Result<std::path::PathBuf, LpmE
 
 /// [`project_policy_root`] as the text a project rule stores. A root that
 /// isn't valid UTF-8 is refused, so two such roots can never share a key.
-pub(crate) fn project_policy_root_text(dir: &Path) -> Result<String, LpmError> {
+pub fn project_policy_root_text(dir: &Path) -> Result<String, LpmError> {
     let root = project_policy_root(dir)?;
     root.to_str().map(str::to_string).ok_or_else(|| {
         LpmError::ProjectFile(format!(
@@ -488,7 +488,7 @@ pub(crate) fn project_policy_root_text(dir: &Path) -> Result<String, LpmError> {
 /// The command a person runs to allow `coordinates`, each double-quoted so
 /// POSIX shells, PowerShell and cmd read it unchanged. Callers pass only
 /// validated specs, which contain no quotes.
-pub(crate) fn bypass_add_command<'a>(coordinates: impl IntoIterator<Item = &'a str>) -> String {
+pub fn bypass_add_command<'a>(coordinates: impl IntoIterator<Item = &'a str>) -> String {
     bypass_add_command_with("", coordinates)
 }
 
@@ -496,7 +496,7 @@ pub(crate) fn bypass_add_command<'a>(coordinates: impl IntoIterator<Item = &'a s
 /// reads them, before the double-quoted `coordinates`. Specs come last so a
 /// spec starting with `-` can follow `--`, quoted because Windows PowerShell
 /// 5.1 drops a bare `--` before running a program.
-pub(crate) fn bypass_add_command_with<'a>(
+pub fn bypass_add_command_with<'a>(
     options: &str,
     coordinates: impl IntoIterator<Item = &'a str>,
 ) -> String {
@@ -529,7 +529,7 @@ pub(crate) fn bypass_add_command_with<'a>(
 /// A backslash escapes the next character in POSIX double quotes, so it is
 /// allowed only in Windows paths, and never last, where it would escape the
 /// closing quote.
-pub(crate) fn shell_safe_in_double_quotes(text: &str) -> bool {
+pub fn shell_safe_in_double_quotes(text: &str) -> bool {
     !text.is_empty()
         && !text.ends_with('\\')
         && text.chars().all(|character| {
@@ -545,7 +545,7 @@ pub(crate) fn shell_safe_in_double_quotes(text: &str) -> bool {
 /// A project root as prompts show it in double quotes: whole, with every
 /// control, invisible or reordering character and every `"` written as a
 /// visible escape, so two roots never look alike and the quotes end it.
-pub(crate) fn visible_root(root: &str) -> std::borrow::Cow<'_, str> {
+pub fn visible_root(root: &str) -> std::borrow::Cow<'_, str> {
     let escaped = |character: char| character == '"' || lpm_common::is_terminal_control(character);
     if !root.chars().any(escaped) {
         return std::borrow::Cow::Borrowed(root);
@@ -565,23 +565,23 @@ pub(crate) fn visible_root(root: &str) -> std::borrow::Cow<'_, str> {
 /// interactive bash and zsh expand `!` even there, and the grammar admits it
 /// in old package names.
 #[inline]
-pub(crate) fn spec_shell_safe(spec: &str) -> bool {
+pub fn spec_shell_safe(spec: &str) -> bool {
     !spec.contains('!')
 }
 
 /// The rule that let a blocked version through, as install output reports it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AppliedRule {
-    pub(crate) spec: String,
-    pub(crate) id: Option<String>,
-    pub(crate) scope: FirewallBypassScope,
-    pub(crate) project_root: Option<String>,
-    pub(crate) source: &'static str,
+pub struct AppliedRule {
+    pub spec: String,
+    pub id: Option<String>,
+    pub scope: FirewallBypassScope,
+    pub project_root: Option<String>,
+    pub source: &'static str,
 }
 
 impl AppliedRule {
     /// The same fields `lpm firewall bypass list --json` gives a rule.
-    pub(crate) fn to_json(&self) -> serde_json::Value {
+    pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "spec": self.spec,
             "id": self.id,
@@ -592,7 +592,7 @@ impl AppliedRule {
     }
 
     /// Where the rule applies, as install output names it.
-    pub(crate) fn scope_text(&self) -> String {
+    pub fn scope_text(&self) -> String {
         let place = self.project_root.as_deref().unwrap_or("every project");
         if self.source == "managed" {
             format!("{place} from the managed policy")
@@ -625,7 +625,7 @@ impl CompiledRule {
 
 /// The rules one command applies, indexed by package name.
 #[derive(Debug, Default)]
-pub(crate) struct FirewallBypassSet {
+pub struct FirewallBypassSet {
     by_name: std::collections::HashMap<String, Vec<CompiledRule>>,
 }
 
@@ -700,7 +700,7 @@ impl FirewallBypassSet {
 
     /// The most specific unexpired rule that may lift a `class` block of
     /// `name@version` at `now`.
-    pub(crate) fn find(
+    pub fn find(
         &self,
         name: &str,
         version: &str,
@@ -740,13 +740,13 @@ struct FirewallBypassRulesInner {
 /// signature checked against the keychain, only when a block needs it, so a
 /// command that blocks nothing never touches it.
 #[derive(Clone, Debug)]
-pub(crate) struct FirewallBypassRules {
+pub struct FirewallBypassRules {
     inner: std::sync::Arc<FirewallBypassRulesInner>,
 }
 
 impl FirewallBypassRules {
     /// No rules saved and no managed policy owning the firewall.
-    pub(crate) fn none() -> Self {
+    pub fn none() -> Self {
         Self::from_inner(FirewallBypassRulesInner {
             managed: Vec::new(),
             local_rules_apply: true,
@@ -768,7 +768,7 @@ impl FirewallBypassRules {
     /// policy root, or that applies only rules for every project when it is
     /// `None`. `additions_allowed` says whether `lpm firewall bypass add` would
     /// accept a rule here, for block hints.
-    pub(crate) fn for_command(
+    pub fn for_command(
         effective: &crate::security_approval::EffectiveAuthorizedPosture,
         policy_dir: Option<&Path>,
         additions_allowed: bool,
@@ -794,8 +794,8 @@ impl FirewallBypassRules {
 
     /// Rules already in memory, as tests that don't touch the signed store
     /// need them.
-    #[cfg(test)]
-    pub(crate) fn preloaded(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn preloaded(
         local: &[FirewallBypassRule],
         managed: Vec<crate::security_approval::ManagedFirewallBypass>,
         policy_root: Option<&str>,
@@ -824,8 +824,8 @@ impl FirewallBypassRules {
     }
 
     /// Rules whose local store can't be read, as a tampered store reads.
-    #[cfg(test)]
-    pub(crate) fn unreadable(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unreadable(
         error: &str,
         managed: Vec<crate::security_approval::ManagedFirewallBypass>,
     ) -> Self {
@@ -845,29 +845,29 @@ impl FirewallBypassRules {
         })
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.inner.managed.is_empty() && !self.inner.local_rules_stored
     }
 
     /// Whether rules saved with `lpm firewall bypass add` can lift a block
     /// here; `false` when a managed policy owns the firewall.
-    pub(crate) fn local_rules_apply(&self) -> bool {
+    pub fn local_rules_apply(&self) -> bool {
         self.inner.local_rules_apply
     }
 
     /// Whether `lpm firewall bypass add` would accept a new rule here.
-    pub(crate) fn additions_allowed(&self) -> bool {
+    pub fn additions_allowed(&self) -> bool {
         self.inner.additions_allowed
     }
 
-    pub(crate) fn managed_policy_path(&self) -> Option<&str> {
+    pub fn managed_policy_path(&self) -> Option<&str> {
         self.inner.managed_policy_path.as_deref()
     }
 
     /// Reads and verifies the local rules on first use, off the async
     /// runtime's worker threads. Managed rules apply even when the local
     /// store can't be read; the second value says why it couldn't.
-    pub(crate) async fn load(&self) -> (&FirewallBypassSet, Option<&str>) {
+    pub async fn load(&self) -> (&FirewallBypassSet, Option<&str>) {
         if self.inner.loaded.get().is_none() {
             let inner = std::sync::Arc::clone(&self.inner);
             let _ = tokio::task::spawn_blocking(move || {
@@ -907,8 +907,8 @@ fn compile_rules(inner: &FirewallBypassRulesInner) -> LoadedRules {
 /// Whether `force-security-floor = true` keeps the npm firewall at enforce,
 /// counting both `~/.lpm/config.toml` and the approved posture, so
 /// `lpm firewall bypass add` refuses new rules.
-pub(crate) fn forced_floor_refuses_additions(
-    global: &crate::commands::config::GlobalConfig,
+pub fn forced_floor_refuses_additions(
+    global: &lpm_cli_config::global_config::GlobalConfig,
     effective: &crate::security_approval::EffectiveAuthorizedPosture,
 ) -> Result<bool, LpmError> {
     if !crate::security_floor::force_security_floor_enabled(global) {
@@ -916,16 +916,12 @@ pub(crate) fn forced_floor_refuses_additions(
     }
     let floor = crate::security_floor::current_firewall_floor(global)?
         .stricter(effective.posture.firewall_mode());
-    Ok(floor == crate::npm_firewall_config::NpmFirewallMode::Enforce)
+    Ok(floor == lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce)
 }
 
 /// A rule as `lpm firewall bypass list --json` and `lpm security status`
 /// report it.
-pub(crate) fn rule_json(
-    rule: &FirewallBypassRule,
-    source: &str,
-    now: Timestamp,
-) -> serde_json::Value {
+pub fn rule_json(rule: &FirewallBypassRule, source: &str, now: Timestamp) -> serde_json::Value {
     let spec = FirewallBypassSpec::parse(&rule.spec).ok();
     serde_json::json!({
         "id": rule.id,
@@ -947,7 +943,7 @@ pub(crate) fn rule_json(
 
 /// A managed policy's rule as `lpm firewall bypass list --json` and
 /// `lpm security status` report it.
-pub(crate) fn managed_rule_json(
+pub fn managed_rule_json(
     rule: &crate::security_approval::ManagedFirewallBypass,
 ) -> serde_json::Value {
     serde_json::json!({
@@ -958,7 +954,7 @@ pub(crate) fn managed_rule_json(
 }
 
 /// Serializes managed rules as [`managed_rule_json`] reports them.
-pub(crate) fn serialize_managed_rules<S: serde::Serializer>(
+pub fn serialize_managed_rules<S: serde::Serializer>(
     rules: &[crate::security_approval::ManagedFirewallBypass],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -966,7 +962,7 @@ pub(crate) fn serialize_managed_rules<S: serde::Serializer>(
 }
 
 /// Serializes local rules as [`rule_json`] reports them.
-pub(crate) fn serialize_rules<S: serde::Serializer>(
+pub fn serialize_rules<S: serde::Serializer>(
     rules: &[FirewallBypassRule],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -1207,7 +1203,7 @@ mod tests {
         let canonical = std::fs::canonicalize(temp.path()).unwrap();
         let expected = canonical
             .to_str()
-            .and_then(crate::project_fs::plain_drive_path)
+            .and_then(lpm_common::plain_drive_path)
             .map_or_else(|| canonical.clone(), std::path::PathBuf::from);
 
         assert_eq!(project_policy_root(&member).unwrap(), expected);

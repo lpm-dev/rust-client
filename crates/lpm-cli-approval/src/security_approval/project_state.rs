@@ -29,10 +29,12 @@ fn trusted_dependencies_snapshot(
 
 fn current_trusted_scopes(project_dir: &Path) -> Result<BTreeSet<String>, LpmError> {
     Ok(
-        crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(project_dir)?
-            .trusted_scopes
-            .into_iter()
-            .collect(),
+        lpm_cli_config::script_policy_config::ScriptPolicyConfig::try_from_package_json(
+            project_dir,
+        )?
+        .trusted_scopes
+        .into_iter()
+        .collect(),
     )
 }
 

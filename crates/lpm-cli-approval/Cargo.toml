@@ -1,0 +1,71 @@
+[package]
+name = "lpm-cli-approval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Security approval store, managed policy, elevation, capability, and firewall bypass primitives for the LPM CLI"
+
+[dependencies]
+lpm-cli-config = { workspace = true }
+lpm-cli-ui = { workspace = true }
+lpm-common = { workspace = true }
+lpm-global = { workspace = true }
+lpm-keyring = { workspace = true }
+lpm-sandbox = { workspace = true }
+lpm-semver = { workspace = true }
+lpm-workspace = { workspace = true }
+lpm-cli-test-support = { workspace = true, optional = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "block2"] }
+
+[target.'cfg(windows)'.dependencies]
+# The generated Windows Hello bindings need none of windows-core's proc macros.
+windows-core = { version = "0.101", default-features = false, features = ["std"] }
+windows-future = "0.101"
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# Build GNU Linux release artifacts without host DBus/OpenSSL dependencies.
+portable-linux = ["lpm-keyring/vendored"]
+# Exposes opt-in test-environment helpers for `lpm-cli` unit tests.
+# Feature-unification safe: test overrides stay disabled in non-test binaries
+# until `enable_test_overrides_for_cli_tests()` is explicitly called.
+test-support = ["dep:lpm-cli-test-support", "lpm-cli-config/test-support"]
+
+[dev-dependencies]
+lpm-cli-config = { workspace = true, features = ["test-support"] }
+lpm-cli-test-support = { workspace = true }
+tempfile = "3"
+time = { workspace = true }
+
+[lints]
+workspace = true

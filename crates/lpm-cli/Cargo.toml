@@ -12,6 +12,7 @@ name = "lpm-rs"
 path = "src/main.rs"
 
 [dependencies]
+lpm-cli-approval = { workspace = true }
 lpm-cli-cache = { workspace = true }
 lpm-cli-config = { workspace = true }
 lpm-cli-mcp = { workspace = true }
@@ -20,7 +21,6 @@ lpm-cli-ui = { workspace = true }
 lpm-common = { workspace = true }
 lpm-auth = { workspace = true }
 lpm-http = { workspace = true }
-lpm-keyring = { workspace = true }
 lpm-env = { workspace = true }
 lpm-env-codegen.workspace = true
 lpm-env-source.workspace = true
@@ -164,16 +164,9 @@ rustix = { version = "1.1", features = ["fs"] }
 mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = { version = "0.6", default-features = false, features = ["std"] }
-objc2 = { version = "0.6", default-features = false, features = ["std"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
-objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "block2"] }
 security-framework = { version = "3", features = ["OSX_10_15"] }
 
 [target.'cfg(windows)'.dependencies]
-# The generated Windows Hello bindings need none of windows-core's proc macros.
-windows-core = { version = "0.101", default-features = false, features = ["std"] }
-windows-future = "0.101"
 windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -183,18 +176,15 @@ windows-sys = { version = "0.101", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
-    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Pipes",
-    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [features]
 # Build GNU Linux release artifacts without host DBus/OpenSSL dependencies.
-portable-linux = ["lpm-keyring/vendored"]
+portable-linux = ["lpm-cli-approval/portable-linux"]
 # Build with `--features dhat-heap` to instrument heap allocations.
 # Outputs dhat-heap.json on exit — view at https://nnethercote.github.io/dh_view/dh_view.html
 # Usage: cargo build -p lpm-cli --features dhat-heap
@@ -236,6 +226,7 @@ flate2 = { workspace = true }
 
 [dev-dependencies]
 lpm-cli-test-support = { workspace = true }
+lpm-cli-approval = { workspace = true, features = ["test-support"] }
 lpm-cli-config = { workspace = true, features = ["test-support"] }
 lpm-sigstore = { workspace = true, features = ["test-support"] }
 p256 = { workspace = true }

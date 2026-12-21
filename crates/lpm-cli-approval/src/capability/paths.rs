@@ -32,7 +32,7 @@ pub(super) fn parse_paths(
 impl CapabilitySet {
     pub fn from_project(manifest: &Path) -> Result<Self, CapabilityParseError> {
         let mut request = Self::from_package_json(manifest)?;
-        let config = crate::commands::config::GlobalConfig::load();
+        let config = lpm_cli_config::global_config::GlobalConfig::load();
         let user_read = config
             .get_str_array("script-read-allow")
             .unwrap_or_default();

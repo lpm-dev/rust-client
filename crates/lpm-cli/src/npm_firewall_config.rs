@@ -1,157 +1,32 @@
+#[cfg(test)]
 use crate::commands::config::GlobalConfig;
 #[cfg(test)]
 use lpm_cli_config::npm_firewall_config::tableless_policy_profile;
-use lpm_common::LpmError;
 #[cfg(test)]
 use lpm_registry::client::NpmFirewallPolicyAction;
+#[cfg(test)]
 use lpm_registry::client::NpmFirewallPolicyProfile;
-use std::path::Path;
 
+pub(crate) use lpm_cli_approval::npm_firewall_runtime::{
+    BypassRuleScope, RuntimeFirewall, enforced_policy_profile, policy_table_base_of_posture,
+    resolve_runtime_firewall, runtime_policy_profile, runtime_policy_request,
+};
 pub(crate) use lpm_cli_config::npm_firewall_config::{
     CRITICAL_VULNERABILITY_POLICY_KEY, FIREWALL_CONFIG_MODE_KEY, FIREWALL_CONFIG_PATH,
-    FIREWALL_CONFIG_SECTION, FIREWALL_NPM_CONFIG_SECTION, FIREWALL_NPM_POLICIES_CONFIG_PATH,
-    FIREWALL_NPM_POLICIES_CONFIG_SECTION, LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY,
-    LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY, LPM_AI_CONFIRMED_MALWARE_POLICY_KEY,
-    LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY, LPM_AI_SUSPICIOUS_POLICY_KEY, LPM_AI_TELEMETRY_POLICY_KEY,
-    LoosenedFirewallPolicy, NpmFirewallMode, NpmFirewallModeRequest, NpmFirewallModeRequestSource,
-    POLICY_KEYS, PolicyTableBase, TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY,
-    TelemetryPolicyOrigin, action_strictness, config_mode, config_policy_profile,
-    config_policy_request, config_policy_request_over, describe_loosened_policies, env_mode,
-    firewall_policy_table, loosened_firewall_policies, loosest_action_meeting, parse_policy_table,
-    policy_action, policy_action_loosens, policy_action_mut, policy_comparison_modes,
-    policy_profile_entries, policy_profile_from_overrides, policy_profile_overrides,
-    runtime_request_mode, stricter_policy_profile, telemetry_policy_origin,
+    FIREWALL_CONFIG_SECTION, FIREWALL_NPM_CONFIG_SECTION, FIREWALL_NPM_POLICIES_CONFIG_SECTION,
+    LEGACY_STATIC_ONLY_SUSPICIOUS_POLICY_KEY, LPM_AI_AGENT_CONTROL_SURFACE_POLICY_KEY,
+    LPM_AI_CONFIRMED_MALWARE_POLICY_KEY, LPM_AI_DEPENDENCY_SCRIPT_POLICY_KEY,
+    LPM_AI_SUSPICIOUS_POLICY_KEY, LPM_AI_TELEMETRY_POLICY_KEY, NpmFirewallMode, PolicyTableBase,
+    TRUSTED_PUBLIC_MALICIOUS_ADVISORIES_POLICY_KEY, TelemetryPolicyOrigin, config_mode,
+    config_policy_profile, config_policy_request, config_policy_request_over, env_mode,
+    policy_action, policy_action_loosens, policy_comparison_modes, policy_profile_entries,
+    runtime_request_mode, telemetry_policy_origin,
 };
-
-pub(crate) fn approval_source(
-    request: NpmFirewallModeRequest,
-) -> crate::security_approval::ApprovalSource {
-    match request.source() {
-        NpmFirewallModeRequestSource::Config => {
-            crate::security_approval::ApprovalSource::GlobalConfig
-        }
-        NpmFirewallModeRequestSource::Env => crate::security_approval::ApprovalSource::EnvVar,
-        NpmFirewallModeRequestSource::ConfigAndEnv => {
-            crate::security_approval::ApprovalSource::ConfigAndEnv
-        }
-    }
-}
-
-pub(crate) fn policy_table_base_of_posture(
-    effective: &crate::security_approval::EffectiveAuthorizedPosture,
-) -> PolicyTableBase {
-    PolicyTableBase::of(
-        effective.posture.firewall_policy_profile(),
-        effective.posture.firewall_mode(),
-        matches!(
-            effective.sources.firewall_policies,
-            crate::security_approval::PostureSourceKind::ManagedPolicy
-        ),
-    )
-}
-
-/// What a command asks for: the groups `~/.lpm/config.toml` names, and for
-/// the rest what it runs without a table, so leaving a group out never asks
-/// for less than the approved profile allows.
-pub(crate) fn runtime_policy_request(
-    global: &GlobalConfig,
-    effective: &crate::security_approval::EffectiveAuthorizedPosture,
-) -> Result<Option<NpmFirewallPolicyProfile>, LpmError> {
-    config_policy_request_over(global, policy_table_base_of_posture(effective))
-}
-
-/// The profile a command runs with: the `config.toml` table when there is
-/// one, else the default raised to the approved profile wherever that is
-/// stricter. An approved looser action is a permission the table has to ask
-/// for; a managed profile applies as written.
-pub(crate) fn runtime_policy_profile(
-    request: Option<NpmFirewallPolicyProfile>,
-    effective: &crate::security_approval::EffectiveAuthorizedPosture,
-) -> NpmFirewallPolicyProfile {
-    request.unwrap_or_else(|| policy_table_base_of_posture(effective).tableless)
-}
-
-/// The profile installs enforce: what they run, with each group they would
-/// refuse as looser than the approved profile held at its approved action.
-pub(crate) fn enforced_policy_profile(
-    global: &GlobalConfig,
-    effective: &crate::security_approval::EffectiveAuthorizedPosture,
-) -> Result<NpmFirewallPolicyProfile, LpmError> {
-    let mut profile = runtime_policy_profile(runtime_policy_request(global, effective)?, effective);
-    let approved = effective.posture.firewall_policy_profile();
-    let approved_mode = effective.posture.firewall_mode();
-    let requested_mode =
-        runtime_request_mode(global)?.map_or(approved_mode, |request| request.mode());
-    let (requested_mode, approved_mode) = policy_comparison_modes(
-        requested_mode,
-        approved_mode,
-        matches!(
-            effective.sources.firewall_policies,
-            crate::security_approval::PostureSourceKind::ManagedPolicy
-        ),
-    );
-    for loosened in loosened_firewall_policies(requested_mode, &profile, approved_mode, &approved) {
-        if let Some(slot) = policy_action_mut(&mut profile, loosened.key) {
-            *slot = loosened.approved;
-        }
-    }
-    Ok(profile)
-}
-
-/// The firewall mode, policy profile and bypass rules a command runs with,
-/// after checking that neither mode nor profile is weaker than the approved
-/// posture allows.
-#[derive(Clone, Debug)]
-pub(crate) struct RuntimeFirewall {
-    pub(crate) mode: NpmFirewallMode,
-    pub(crate) policy_profile: NpmFirewallPolicyProfile,
-    pub(crate) bypass: crate::firewall_bypass::FirewallBypassRules,
-}
-
-/// Which bypass rules a command applies: those for every project, and the
-/// project rules of the project `ProjectAndGlobal` names when it has one.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum BypassRuleScope<'a> {
-    ProjectAndGlobal(&'a Path),
-    GlobalOnly,
-}
-
-pub(crate) fn resolve_runtime_firewall(
-    global: &GlobalConfig,
-    project_dir: &Path,
-    json_output: bool,
-    bypass_scope: BypassRuleScope<'_>,
-) -> Result<RuntimeFirewall, LpmError> {
-    let effective = crate::security_approval::load_effective_authorized_posture()?;
-    let mode_request = runtime_request_mode(global)?;
-    let policy_request = runtime_policy_request(global, &effective)?;
-    crate::security_approval::ensure_runtime_npm_firewall_config_authorized_with_effective(
-        &effective,
-        project_dir,
-        json_output,
-        mode_request,
-        policy_request.as_ref(),
-    )?;
-    let mode = mode_request.map_or_else(|| effective.posture.firewall_mode(), |r| r.mode());
-    let bypass = if mode.is_enabled() {
-        let policy_dir = match bypass_scope {
-            BypassRuleScope::ProjectAndGlobal(dir) => Some(dir),
-            BypassRuleScope::GlobalOnly => None,
-        };
-        crate::firewall_bypass::FirewallBypassRules::for_command(
-            &effective,
-            policy_dir,
-            !crate::firewall_bypass::forced_floor_refuses_additions(global, &effective)?,
-        )
-    } else {
-        crate::firewall_bypass::FirewallBypassRules::none()
-    };
-    Ok(RuntimeFirewall {
-        mode,
-        policy_profile: runtime_policy_profile(policy_request, &effective),
-        bypass,
-    })
-}
+#[cfg(test)]
+pub(crate) use lpm_cli_config::npm_firewall_config::{
+    LoosenedFirewallPolicy, loosened_firewall_policies, policy_action_mut,
+    policy_profile_from_overrides, policy_profile_overrides,
+};
 
 #[cfg(test)]
 mod tests {

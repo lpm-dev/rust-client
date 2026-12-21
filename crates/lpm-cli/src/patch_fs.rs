@@ -366,22 +366,7 @@ pub fn validate_manifest_patch_path(raw: &str) -> Result<PathBuf, LpmError> {
     Ok(relative)
 }
 
-pub fn is_windows_reserved_component(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or_default();
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || upper
-        .strip_prefix("COM")
-        .or_else(|| upper.strip_prefix("LPT"))
-        .is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-}
+pub use lpm_common::is_windows_reserved_component;
 
 pub fn is_windows_forbidden_component(component: &str) -> bool {
     component

@@ -187,7 +187,7 @@ fn toggles(settings: SocketSettings) -> Vec<super::editor::Toggle> {
 mod tests {
     use super::*;
 
-    fn isolated_home() -> (tempfile::TempDir, crate::test_env::ScopedEnv) {
+    fn isolated_home() -> (tempfile::TempDir, lpm_cli_test_support::test_env::ScopedEnv) {
         let home = tempfile::tempdir().unwrap();
         let env = crate::security_approval::test_support::test_env(home.path());
         (home, env)

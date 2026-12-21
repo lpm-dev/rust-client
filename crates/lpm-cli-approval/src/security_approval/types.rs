@@ -193,29 +193,29 @@ fn default_release_age_policy_string() -> String {
 }
 
 fn default_typosquat_guard_string() -> String {
-    crate::commands::config::TyposquatGuardSelection::Default
+    lpm_cli_config::typosquat_config::TyposquatGuardSelection::Default
         .as_str()
         .to_string()
 }
 
 fn default_firewall_mode_string() -> String {
-    crate::npm_firewall_config::NpmFirewallMode::Off
+    lpm_cli_config::npm_firewall_config::NpmFirewallMode::Off
         .as_str()
         .to_string()
 }
 
 fn default_install_time_source_analysis() -> bool {
-    crate::source_analysis_config::DEFAULT_INSTALL_TIME_SOURCE_ANALYSIS
+    lpm_cli_config::source_analysis_config::DEFAULT_INSTALL_TIME_SOURCE_ANALYSIS
 }
 
 fn default_trust_policy_string() -> String {
-    crate::trust_policy_config::DEFAULT_TRUST_POLICY
+    lpm_cli_config::trust_policy_config::DEFAULT_TRUST_POLICY
         .as_str()
         .to_string()
 }
 
 fn default_block_exotic_subdeps() -> bool {
-    crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS
+    lpm_cli_config::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS
 }
 
 impl Default for AuthorizedPosture {
@@ -234,7 +234,7 @@ impl Default for AuthorizedPosture {
             firewall_mode: default_firewall_mode_string(),
             firewall_policies: BTreeMap::new(),
             install_time_source_analysis: default_install_time_source_analysis(),
-            socket_firewall: crate::socket_config::DEFAULT_FIREWALL,
+            socket_firewall: lpm_cli_config::socket_config::DEFAULT_FIREWALL,
             trust_policy: default_trust_policy_string(),
             trust_policy_exclude: Vec::new(),
             trust_policy_ignore_after_secs: None,
@@ -275,17 +275,18 @@ impl AuthorizedPosture {
         }
     }
 
-    pub fn typosquat_guard(&self) -> crate::commands::config::TyposquatGuardSelection {
-        crate::commands::config::TyposquatGuardSelection::parse(&self.typosquat_guard)
-            .unwrap_or(crate::commands::config::TyposquatGuardSelection::Default)
+    pub fn typosquat_guard(&self) -> lpm_cli_config::typosquat_config::TyposquatGuardSelection {
+        lpm_cli_config::typosquat_config::TyposquatGuardSelection::parse(&self.typosquat_guard)
+            .unwrap_or(lpm_cli_config::typosquat_config::TyposquatGuardSelection::Default)
     }
 
-    pub fn firewall_mode(&self) -> crate::npm_firewall_config::NpmFirewallMode {
-        crate::npm_firewall_config::NpmFirewallMode::parse(&self.firewall_mode).unwrap_or_default()
+    pub fn firewall_mode(&self) -> lpm_cli_config::npm_firewall_config::NpmFirewallMode {
+        lpm_cli_config::npm_firewall_config::NpmFirewallMode::parse(&self.firewall_mode)
+            .unwrap_or_default()
     }
 
-    pub fn firewall_policy_profile(&self) -> lpm_registry::client::NpmFirewallPolicyProfile {
-        crate::npm_firewall_config::policy_profile_from_overrides(&self.firewall_policies)
+    pub fn firewall_policy_profile(&self) -> lpm_common::NpmFirewallPolicyProfile {
+        lpm_cli_config::npm_firewall_config::policy_profile_from_overrides(&self.firewall_policies)
     }
 
     pub fn install_time_source_analysis(&self) -> bool {
@@ -296,9 +297,9 @@ impl AuthorizedPosture {
         self.socket_firewall
     }
 
-    pub fn trust_policy(&self) -> lpm_resolver::TrustPolicyMode {
-        lpm_resolver::TrustPolicyMode::parse(&self.trust_policy)
-            .unwrap_or(lpm_resolver::TrustPolicyMode::NoDowngrade)
+    pub fn trust_policy(&self) -> lpm_common::TrustPolicyMode {
+        lpm_common::TrustPolicyMode::parse(&self.trust_policy)
+            .unwrap_or(lpm_common::TrustPolicyMode::NoDowngrade)
     }
 
     pub fn trust_policy_ignore_after_secs(&self) -> Option<u64> {
@@ -319,7 +320,7 @@ impl AuthorizedPosture {
             sigstore_verify: self.sigstore_verify.clone(),
             typosquat_guard: self.typosquat_guard().as_str().to_string(),
             firewall_mode: self.firewall_mode().as_str().to_string(),
-            firewall_policies: crate::npm_firewall_config::policy_profile_entries(
+            firewall_policies: lpm_cli_config::npm_firewall_config::policy_profile_entries(
                 &self.firewall_policy_profile(),
             ),
             install_time_source_analysis: self.install_time_source_analysis,
@@ -410,7 +411,7 @@ pub enum ManagedProtectionChange {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "kebab-case")]
-pub(crate) enum ManagedProtectionAction {
+pub enum ManagedProtectionAction {
     EnableMonitor,
     EnableEnforce,
     Disable,
@@ -418,7 +419,7 @@ pub(crate) enum ManagedProtectionAction {
 
 impl ManagedProtectionAction {
     #[cfg(any(unix, windows))]
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::EnableMonitor => "enable-monitor",
             Self::EnableEnforce => "enable-enforce",
@@ -533,13 +534,13 @@ pub(super) struct ManagedPolicy {
     pub(super) sandbox_mode: Option<ResolvedSandboxMode>,
     pub(super) sandbox_allow_degraded: Option<bool>,
     pub(super) sigstore_verify: Option<EnforceMode>,
-    pub(super) typosquat_guard: Option<crate::commands::config::TyposquatGuardSelection>,
-    pub(super) firewall_mode: Option<crate::npm_firewall_config::NpmFirewallMode>,
-    pub(super) firewall_policies: Option<lpm_registry::client::NpmFirewallPolicyProfile>,
+    pub(super) typosquat_guard: Option<lpm_cli_config::typosquat_config::TyposquatGuardSelection>,
+    pub(super) firewall_mode: Option<lpm_cli_config::npm_firewall_config::NpmFirewallMode>,
+    pub(super) firewall_policies: Option<lpm_common::NpmFirewallPolicyProfile>,
     pub(super) firewall_bypass: Vec<ManagedFirewallBypass>,
     pub(super) install_time_source_analysis: Option<bool>,
     pub(super) socket_firewall: Option<bool>,
-    pub(super) trust_policy: Option<lpm_resolver::TrustPolicyMode>,
+    pub(super) trust_policy: Option<lpm_common::TrustPolicyMode>,
     /// `Some(None)` means the managed policy explicitly sets `0` (enforce on all ages).
     pub(super) trust_policy_ignore_after_secs: Option<Option<u64>>,
     pub(super) block_exotic_subdeps: Option<bool>,

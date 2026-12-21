@@ -91,6 +91,51 @@ fn credential_scope_from_env() -> Option<String> {
     scope
 }
 
+/// Whether `component` names a Windows reserved device (with or without an
+/// extension).
+pub fn is_windows_reserved_component(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or_default();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+/// A Windows verbatim path (`\\?\C:\work\app`) as people and shells write
+/// it (`C:\work\app`), when dropping the prefix keeps its meaning: a drive
+/// path with no `/`, no `.` or `..` component, and no component ending in a
+/// dot or space, which the plain form would rewrite.
+pub fn plain_drive_path(verbatim: &str) -> Option<&str> {
+    let rest = verbatim.strip_prefix(r"\\?\")?;
+    let path = match rest.as_bytes() {
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => &rest[3..],
+        _ => return None,
+    };
+    let unchanged_by_win32 = !path.contains('/')
+        && path
+            .split('\\')
+            .filter(|part| !part.is_empty())
+            .all(|part| {
+                part != "."
+                    && part != ".."
+                    && !part.ends_with('.')
+                    && !part.ends_with(' ')
+                    && !is_windows_reserved_component(
+                        part.split('.').next().unwrap_or(part).trim_end(),
+                    )
+            });
+    unchanged_by_win32.then_some(rest)
+}
+
 /// A location as one comparable value: canonical where it exists, else its
 /// nearest existing ancestor made canonical with the rest appended, so the
 /// value doesn't change when the location is created.
