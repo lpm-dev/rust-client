@@ -58,29 +58,7 @@ const REGISTRY_OIDC_EXCHANGE_PATH: &str = "/api/registry/-/token/oidc";
 /// LPM.dev's refusal of an OIDC token it already exchanged.
 const ASSERTION_REUSED_CODE: &str = "OIDC_ASSERTION_REUSED";
 
-/// `value` as a server-issued policy ID: a version 4 UUID, lowercased.
-pub(crate) fn normalize_policy_id(value: &str) -> Option<String> {
-    let normalized = value.trim().to_ascii_lowercase();
-    let bytes = normalized.as_bytes();
-    if bytes.len() != 36
-        || bytes[8] != b'-'
-        || bytes[13] != b'-'
-        || bytes[18] != b'-'
-        || bytes[23] != b'-'
-        || bytes[14] != b'4'
-        || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
-    {
-        return None;
-    }
-    if bytes
-        .iter()
-        .enumerate()
-        .any(|(index, byte)| !matches!(index, 8 | 13 | 18 | 23) && !byte.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some(normalized)
-}
+pub(crate) use lpm_common::{VAULT_OIDC_EXCHANGE_PATH, normalize_policy_id};
 
 /// The read policy `LPM_OIDC_READ_POLICY_ID` names, if it's set.
 fn read_policy_id() -> Result<Option<String>, LpmError> {
@@ -433,9 +411,6 @@ pub fn registry_read_exchange_available() -> bool {
 pub async fn resolve_registry_exchange_jwt() -> Result<String, LpmError> {
     resolve_lpm_jwt(None).await
 }
-
-/// The path of the vault's OIDC exchange on a registry.
-pub(crate) const VAULT_OIDC_EXCHANGE_PATH: &str = "/api/vault/oidc";
 
 /// [`resolve_registry_exchange_jwt`] for the vault's exchange, the request
 /// to `exchange_url`, which also takes a Vercel build's token, re-issued by

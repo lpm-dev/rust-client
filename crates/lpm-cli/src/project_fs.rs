@@ -448,44 +448,7 @@ pub(crate) fn resolve_entry(path: &Path) -> PathBuf {
     }
 }
 
-/// `typed`, a relative path a user gave in `invocation_dir`, as a path
-/// relative to `project_dir`, which holds `invocation_dir`. Leading `..`
-/// leave `invocation_dir` for its parent, as the operating system resolves
-/// them from a working directory; `..` past `project_dir` are kept, for the
-/// command to refuse. A rooted path is returned as it is.
-pub(crate) fn project_relative_path(
-    invocation_dir: &std::path::Path,
-    project_dir: &std::path::Path,
-    typed: &std::path::Path,
-) -> std::path::PathBuf {
-    use std::path::Component;
-
-    if matches!(
-        typed.components().next(),
-        Some(Component::Prefix(_) | Component::RootDir)
-    ) {
-        return typed.to_path_buf();
-    }
-    let Ok(invocation) = invocation_dir.strip_prefix(project_dir) else {
-        return invocation_dir.join(typed);
-    };
-    let mut base: Vec<_> = invocation.components().collect();
-    let mut escaped = 0usize;
-    let mut rest = typed.components().peekable();
-    while let Some(component @ (Component::ParentDir | Component::CurDir)) = rest.peek().copied() {
-        rest.next();
-        if component == Component::ParentDir && base.pop().is_none() {
-            escaped += 1;
-        }
-    }
-    let mut relative = std::path::PathBuf::new();
-    for _ in 0..escaped {
-        relative.push("..");
-    }
-    relative.extend(base);
-    relative.extend(rest);
-    relative
-}
+pub(crate) use lpm_common::project_relative_path;
 
 #[cfg(test)]
 use lpm_common::plain_drive_path;

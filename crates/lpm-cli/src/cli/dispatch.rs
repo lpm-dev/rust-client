@@ -35,6 +35,50 @@ use super::helpers::{
     tunnel_action_requires_session,
 };
 
+struct CliEnvHost;
+
+impl commands::env::EnvHost for CliEnvHost {
+    fn json_error_value(&self, error: &lpm_common::LpmError) -> serde_json::Value {
+        crate::cli::json_error_value(error)
+    }
+
+    fn print_json_clap_error(&self, error: &clap::Error, help_hint: Option<&str>) {
+        crate::cli::print_json_clap_error(error, help_hint);
+    }
+
+    fn render_slim_clap_error(&self, error: &clap::Error, help_hint: Option<&str>) {
+        crate::cli::render_slim_clap_error(error, help_hint);
+    }
+
+    fn complete_lpm_browser_approval<'a>(
+        &'a self,
+        client: &'a lpm_registry::RegistryClient,
+        auth_url: &'a str,
+        done_url: &'a str,
+        registry_url: &'a str,
+        action: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, lpm_common::LpmError>> + 'a>,
+    > {
+        Box::pin(commands::web_auth::complete_lpm_browser_approval(
+            client,
+            auth_url,
+            done_url,
+            registry_url,
+            action,
+        ))
+    }
+
+    fn resolve_vault_exchange_jwt<'a>(
+        &'a self,
+        exchange_url: &'a reqwest::Url,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, lpm_common::LpmError>> + 'a>,
+    > {
+        Box::pin(crate::oidc::resolve_vault_exchange_jwt(exchange_url))
+    }
+}
+
 pub(crate) fn run() -> Result<()> {
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe()
@@ -629,6 +673,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 },
                 &args.extra,
                 json,
+                &CliEnvHost,
             )
         }
         Commands::Run(args) => {
@@ -2901,7 +2946,7 @@ async fn async_main(
             } else {
                 project_root_for_state(&cwd, cli.json)?
             };
-            commands::env::run(&client, &project_dir, &extra, cli.json).await
+            commands::env::run(&client, &project_dir, &extra, cli.json, &CliEnvHost).await
         },
         Commands::Run(args) => {
             let network_args::RunArgs {

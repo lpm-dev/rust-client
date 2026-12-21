@@ -12,6 +12,7 @@ pub mod browser;
 pub mod child_env;
 pub mod color;
 pub mod command_name;
+pub mod directory_transaction;
 pub mod error;
 pub mod git_directory;
 pub mod global_fs;
@@ -69,6 +70,72 @@ pub mod volume;
 
 #[cfg(unix)]
 pub use atomic_write::replace_symlink_atomic;
+/// The path of the vault's OIDC exchange on a registry.
+pub const VAULT_OIDC_EXCHANGE_PATH: &str = "/api/vault/oidc";
+
+/// `value` as a server-issued policy ID: a version 4 UUID, lowercased.
+pub fn normalize_policy_id(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    if bytes.len() != 36
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+        || bytes[14] != b'4'
+        || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+    {
+        return None;
+    }
+    if bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| !matches!(index, 8 | 13 | 18 | 23) && !byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// `typed`, a relative path a user gave in `invocation_dir`, as a path
+/// relative to `project_dir`, which holds `invocation_dir`. Leading `..`
+/// leave `invocation_dir` for its parent, as the operating system resolves
+/// them from a working directory; `..` past `project_dir` are kept, for the
+/// command to refuse. A rooted path is returned as it is.
+pub fn project_relative_path(
+    invocation_dir: &std::path::Path,
+    project_dir: &std::path::Path,
+    typed: &std::path::Path,
+) -> std::path::PathBuf {
+    use std::path::Component;
+
+    if matches!(
+        typed.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        return typed.to_path_buf();
+    }
+    let Ok(invocation) = invocation_dir.strip_prefix(project_dir) else {
+        return invocation_dir.join(typed);
+    };
+    let mut base: Vec<_> = invocation.components().collect();
+    let mut escaped = 0usize;
+    let mut rest = typed.components().peekable();
+    while let Some(component @ (Component::ParentDir | Component::CurDir)) = rest.peek().copied() {
+        rest.next();
+        if component == Component::ParentDir && base.pop().is_none() {
+            escaped += 1;
+        }
+    }
+    let mut relative = std::path::PathBuf::new();
+    for _ in 0..escaped {
+        relative.push("..");
+    }
+    relative.extend(base);
+    relative.extend(rest);
+    relative
+}
+
 pub use atomic_write::{
     AtomicWriteOptions, rename_without_replacing, write_file_atomic, write_file_atomic_in_dir_with,
     write_file_atomic_in_dir_with_derived_name, write_file_atomic_in_dir_with_options,

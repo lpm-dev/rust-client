@@ -472,7 +472,7 @@ fn security_sensitive_client_paths_keep_shared_builders() {
     );
     assert_body_contains(&vault, "fn sync_http_client_builder(", "Policy::none()");
 
-    let platform = read_workspace_source("crates/lpm-cli/src/commands/env/platform/mod.rs");
+    let platform = read_workspace_source("crates/lpm-cli-env/src/platform/mod.rs");
     assert_body_contains(
         &platform,
         "fn new(token: String, config: VercelConnectionConfig)",
@@ -483,7 +483,7 @@ fn security_sensitive_client_paths_keep_shared_builders() {
         "fn new(token: String, config: VercelConnectionConfig)",
         "Policy::none()",
     );
-    let coolify = read_workspace_source("crates/lpm-cli/src/commands/env/platform/coolify.rs");
+    let coolify = read_workspace_source("crates/lpm-cli-env/src/platform/coolify.rs");
     assert_body_contains(&coolify, "pub(super) fn new(", "lpm_http::client_builder()");
 
     let remote_cache = read_workspace_source("crates/lpm-cli-infra/src/remote_cache/mod.rs");

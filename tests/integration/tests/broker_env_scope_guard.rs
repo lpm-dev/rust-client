@@ -185,14 +185,14 @@ fn lpm_vault_keychain_reads_and_writes_require_explicit_environment_scope() {
 #[test]
 fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
     let cli_env_files = [
-        "crates/lpm-cli/src/commands/env/local.rs",
-        "crates/lpm-cli/src/commands/env/ci.rs",
-        "crates/lpm-cli/src/commands/env/schema.rs",
-        "crates/lpm-cli/src/commands/env/inventory.rs",
-        "crates/lpm-cli/src/commands/env/personal_overrides.rs",
-        "crates/lpm-cli/src/commands/env/push.rs",
-        "crates/lpm-cli/src/commands/env/pull.rs",
-        "crates/lpm-cli/src/commands/env/remote.rs",
+        "crates/lpm-cli-env/src/local.rs",
+        "crates/lpm-cli-env/src/ci.rs",
+        "crates/lpm-cli-env/src/schema.rs",
+        "crates/lpm-cli-env/src/inventory.rs",
+        "crates/lpm-cli-env/src/personal_overrides.rs",
+        "crates/lpm-cli-env/src/push.rs",
+        "crates/lpm-cli-env/src/pull.rs",
+        "crates/lpm-cli-env/src/remote.rs",
     ];
     for rel in cli_env_files {
         let src = std::fs::read_to_string(workspace_root().join(rel)).unwrap();
@@ -202,18 +202,16 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         );
     }
 
-    let inventory_src = std::fs::read_to_string(
-        workspace_root().join("crates/lpm-cli/src/commands/env/inventory.rs"),
-    )
-    .unwrap();
+    let inventory_src =
+        std::fs::read_to_string(workspace_root().join("crates/lpm-cli-env/src/inventory.rs"))
+            .unwrap();
     assert!(
         inventory_src.contains("copy_environment_with_schema_secrets"),
         "env copy must use `copy_environment_with_schema_secrets`"
     );
 
     let local_src =
-        std::fs::read_to_string(workspace_root().join("crates/lpm-cli/src/commands/env/local.rs"))
-            .unwrap();
+        std::fs::read_to_string(workspace_root().join("crates/lpm-cli-env/src/local.rs")).unwrap();
     assert!(
         local_src.contains("try_get_all_environments_with_protection_for_env(")
             && !local_src.contains("try_get_all_environments_with_protection("),
@@ -416,8 +414,8 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
     );
 
     for rel in [
-        "crates/lpm-cli/src/commands/env/push.rs",
-        "crates/lpm-cli/src/commands/env/remote.rs",
+        "crates/lpm-cli-env/src/push.rs",
+        "crates/lpm-cli-env/src/remote.rs",
     ] {
         let src = std::fs::read_to_string(workspace_root().join(rel)).unwrap();
         assert!(
@@ -431,8 +429,7 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
     }
 
     let schema_src =
-        std::fs::read_to_string(workspace_root().join("crates/lpm-cli/src/commands/env/schema.rs"))
-            .unwrap();
+        std::fs::read_to_string(workspace_root().join("crates/lpm-cli-env/src/schema.rs")).unwrap();
     assert!(
         schema_src.contains("read_vault_environments_for_run"),
         "env check must read all environments through `read_vault_environments_for_run`"
