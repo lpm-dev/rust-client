@@ -143,7 +143,7 @@ pub(crate) fn emit_install_json(json: &serde_json::Value) {
     if captured.is_err() {
         let mut json = json.clone();
         super::lockfile_libc::attach_to_report(&mut json);
-        crate::oidc::attach_spent_by_the_firewall_warning(&mut json);
+        lpm_cli_ui::oidc_warnings::attach_spent_by_the_firewall_warning(&mut json);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     }
 }

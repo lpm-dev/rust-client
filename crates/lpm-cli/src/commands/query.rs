@@ -818,7 +818,23 @@ impl QueryMatchSet {
             lp.integrity.as_deref(),
         )
     }
+}
 
+impl crate::commands::rebuild::RebuildQueryMatcher for QueryMatchSet {
+    fn selector(&self) -> &str {
+        &self.selector
+    }
+
+    fn is_empty(&self) -> bool {
+        self.matched.is_empty()
+    }
+
+    fn matches_locked_package(&self, lp: &lpm_lockfile::LockedPackage) -> bool {
+        QueryMatchSet::matches_locked_package(self, lp)
+    }
+}
+
+impl QueryMatchSet {
     pub(crate) fn matches_discovered_package_with_source(
         &self,
         pkg: &crate::commands::audit::discovery::DiscoveredPackage,

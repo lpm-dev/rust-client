@@ -811,7 +811,7 @@ impl WorkspaceLockfileCoordinator {
         targets: &[(&str, &lpm_workspace::PackageJson)],
         global_auto_install_peers: Option<bool>,
         resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
-        global_config: Option<&crate::commands::config::GlobalConfig>,
+        global_config: Option<&lpm_cli_config::GlobalConfig>,
     ) -> Result<(), LpmError> {
         let workspace_root_dir = &workspace.root;
         let workspace_root = &workspace.root_package;
@@ -1923,7 +1923,7 @@ pub(super) fn validate_frozen_preflight_for_projects(
         .iter()
         .map(|(key, package)| (key.as_str(), *package))
         .collect();
-    let global_config = crate::commands::config::GlobalConfig::load_checked().ok();
+    let global_config = lpm_cli_config::GlobalConfig::load_checked().ok();
     let global_auto_install_peers = global_config
         .as_ref()
         .and_then(|config| config.get_bool("auto-install-peers"));

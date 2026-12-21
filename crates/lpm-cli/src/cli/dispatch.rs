@@ -2859,36 +2859,63 @@ async fn async_main(
                 effective.as_str()
             );
 
-            commands::rebuild::run(
-                &client,
-                &cwd,
-                &packages,
-                all,
-                query.as_ref(),
-                dry_run,
-                force,
-                timeout,
-                cli.json,
-                deny_all,
-                no_sandbox,
-                // `--paranoid` is a clap alias for
-                // `--strict-sandbox`. Either form sets the strict flag
-                // before flowing into `resolve_sandbox_mode_from_chain`.
-                strict_sandbox || paranoid,
-                sandbox_log,
-                // pass the resolved effective
-                // policy through. Previously `effective` was computed
-                // only for the typo-warning + debug log above and
-                // never reached `rebuild::run`; closes that gap
-                // so can consult it for green-tier promotion
-                // without another signature change.
-                effective,
-                // standalone `lpm rebuild` has no
-                // install-time advisor context — only the trust
-                // manifest authorises execution here. The ephemeral
-                // advisor approvals live exclusively on the install
-                // path.
-                None,
+            commands::install::workspace_lockfile::scope_member_project_mutation(&cwd, async {
+                    let (effective_deny_all, query_match_set) = match query.as_ref() {
+                        Some(selector) => {
+                            let project_config =
+                                script_policy_config::ScriptPolicyConfig::try_from_package_json(
+                                    &cwd,
+                                )?;
+                            if deny_all || project_config.deny_all {
+                                // Preserve denial so a subsequent config read cannot
+                                // clear `denyAll` and run an unfiltered rebuild.
+                                (true, None)
+                            } else {
+                                let set = commands::query::evaluate_project_query(
+                                    &client, &cwd, selector,
+                                )
+                                .await?;
+                                set.require_decided()?;
+                                (false, Some(set))
+                            }
+                        }
+                        None => (deny_all, None),
+                    };
+
+                    commands::rebuild::run(
+                        &cwd,
+                        &packages,
+                        all,
+                        query_match_set
+                            .as_ref()
+                            .map(|set| set as &dyn commands::rebuild::RebuildQueryMatcher),
+                        dry_run,
+                        force,
+                        timeout,
+                        cli.json,
+                        effective_deny_all,
+                        no_sandbox,
+                        // `--paranoid` is a clap alias for
+                        // `--strict-sandbox`. Either form sets the strict flag
+                        // before flowing into `resolve_sandbox_mode_from_chain`.
+                        strict_sandbox || paranoid,
+                        sandbox_log,
+                        // pass the resolved effective
+                        // policy through. Previously `effective` was computed
+                        // only for the typo-warning + debug log above and
+                        // never reached `rebuild::run`; closes that gap
+                        // so can consult it for green-tier promotion
+                        // without another signature change.
+                        effective,
+                        // standalone `lpm rebuild` has no
+                        // install-time advisor context — only the trust
+                        // manifest authorises execution here. The ephemeral
+                        // advisor approvals live exclusively on the install
+                        // path.
+                        None,
+                    )
+                    .await
+                },
             )
             .await
         }

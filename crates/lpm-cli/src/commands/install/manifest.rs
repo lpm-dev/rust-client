@@ -2153,7 +2153,10 @@ pub async fn run_install_filtered_add(
     // `lpm filter`. Otherwise those users get a generic "no packages matched"
     // with no recovery path.
     if targets.member_manifests.is_empty() {
-        let hint = crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+        let hint = lpm_cli_config::workspace_filter_config::format_no_match_hint_for_sets(
+            filters,
+            filter_prod,
+        );
 
         if fail_if_no_match {
             let base = "no workspace packages matched the filter (--fail-if-no-match)";

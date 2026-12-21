@@ -1360,7 +1360,7 @@ impl DirectoryIdentity {
 }
 
 pub(crate) fn open_tarball_source_root(path: &Path) -> Result<Dir, LpmError> {
-    open_directory_nofollow(path).map_err(|error| {
+    lpm_common::directory_transaction::open_directory_nofollow(path).map_err(|error| {
         LpmError::Io(std::io::Error::new(
             error.kind(),
             format!(
@@ -1470,39 +1470,6 @@ fn read_opened_tarball_file(
         return Err(publish_file_too_large(archive_path, content.len() as u64));
     }
     Ok(content)
-}
-
-fn open_directory_nofollow(path: &Path) -> std::io::Result<Dir> {
-    use cap_fs_ext::DirExt as _;
-
-    if !path.is_absolute() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "publish source path must be absolute",
-        ));
-    }
-    let root = path
-        .ancestors()
-        .last()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "publish source path has no filesystem root",
-            )
-        })?;
-    let mut directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
-    let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
-    for component in relative.components() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "publish source path contains an unsafe component",
-            ));
-        };
-        directory = directory.open_dir_nofollow(name)?;
-    }
-    Ok(directory)
 }
 
 fn unsafe_publish_file_error(archive_path: &str) -> LpmError {

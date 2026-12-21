@@ -589,15 +589,15 @@ pub(super) fn positive_usize_env_or_default(name: &str, default: usize) -> usize
 }
 
 pub(super) fn parse_bool_env_value(value: &str, default: bool) -> bool {
-    crate::commands::config::parse_env_bool(value).unwrap_or(default)
+    lpm_cli_config::parse_env_bool(value).unwrap_or(default)
 }
 
 pub(super) fn registry_signature_verification_enabled(
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
 ) -> bool {
     std::env::var(ENV_VERIFY_REGISTRY_SIGNATURES)
         .ok()
-        .and_then(|value| crate::commands::config::parse_env_bool(&value))
+        .and_then(|value| lpm_cli_config::parse_env_bool(&value))
         .or_else(|| global_config.get_bool("signatures"))
         .unwrap_or(false)
 }

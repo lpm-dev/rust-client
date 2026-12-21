@@ -3,11 +3,17 @@
 
 pub mod capability;
 pub mod elevation;
+pub mod exotic_subdeps_config;
 pub mod firewall_bypass;
+pub mod npm_firewall_config;
 pub mod npm_firewall_runtime;
 pub mod privilege;
+pub mod project_state_ignore;
+pub mod sandbox_config;
+pub mod script_policy_config;
 pub mod security_approval;
 pub mod security_floor;
+pub mod source_analysis_config;
 pub mod trust_snapshot;
 
 #[cfg(any(test, feature = "test-support"))]

@@ -820,13 +820,17 @@ fn validate_retained_lifecycle_directory(
     package_dir: &Path,
     retained_directory: &cap_std::fs::Dir,
 ) -> Result<(), String> {
-    use crate::commands::publish_common::{DirectoryIdentity, open_tarball_source_root};
+    use lpm_common::directory_transaction::{directory_identity, open_directory_nofollow};
 
-    let current = open_tarball_source_root(package_dir).map_err(|error| error.to_string())?;
+    let current = open_directory_nofollow(package_dir).map_err(|error| {
+        format!(
+            "failed to open publish source directory {}: {error}",
+            package_dir.display()
+        )
+    })?;
     let retained_identity =
-        DirectoryIdentity::from_directory(retained_directory).map_err(|error| error.to_string())?;
-    let current_identity =
-        DirectoryIdentity::from_directory(&current).map_err(|error| error.to_string())?;
+        directory_identity(retained_directory).map_err(|error| error.to_string())?;
+    let current_identity = directory_identity(&current).map_err(|error| error.to_string())?;
     if current_identity != retained_identity {
         return Err("publish lifecycle directory changed; retry the command".into());
     }

@@ -70,7 +70,7 @@ pub(super) fn distrust_clone_guards_if_links_may_be_edited(
     build_policy_dirs: [&Path; 2],
     workspace: Option<&lpm_workspace::Workspace>,
     no_sandbox: bool,
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
 ) {
     if lpm_store::v2::clone_guards_distrusted() {
         return;
@@ -2698,7 +2698,7 @@ pub(super) fn withhold_install_record(project_dir: &Path) -> bool {
         return false;
     }
     let _ = std::fs::remove_file(project_dir.join(".lpm").join("install-hash"));
-    crate::verify_deps::remove_omit_install_state(project_dir);
+    crate::install_state::remove_omit_install_state(project_dir);
     true
 }
 

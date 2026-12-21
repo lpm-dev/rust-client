@@ -1620,6 +1620,77 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+pub(crate) fn build_instance_baselines(
+    project_dir: &Path,
+    index: &lpm_store::V2BaselineIndex,
+    lockfile: &lpm_lockfile::Lockfile,
+) -> std::collections::HashMap<
+    lpm_common::PackageInstanceId,
+    std::sync::Arc<lpm_store::InstalledPackageBaseline>,
+> {
+    let locked_by_instance: std::collections::HashMap<_, _> = lockfile
+        .packages
+        .iter()
+        .filter_map(|package| package.instance_id.map(|id| (id, package)))
+        .collect();
+    let mut to_visit = std::collections::VecDeque::new();
+    for (local_name, resolution) in &lockfile.root_resolutions {
+        let Some(instance_id) = resolution.instance_id else {
+            continue;
+        };
+        let package_path = project_dir.join("node_modules").join(local_name);
+        let Some(graph_digest) = index.graph_digest_for_package_dir(&package_path) else {
+            continue;
+        };
+        to_visit.push_back((instance_id, graph_digest.to_string()));
+    }
+
+    let mut by_instance = std::collections::HashMap::with_capacity(locked_by_instance.len());
+    let mut visited = HashSet::new();
+    while let Some((instance_id, graph_digest)) = to_visit.pop_front() {
+        if !visited.insert((instance_id, graph_digest.clone())) {
+            continue;
+        }
+        let Some(package) = locked_by_instance.get(&instance_id) else {
+            continue;
+        };
+        let Some(baseline) = index.lookup_shared_by_graph_digest(&graph_digest) else {
+            continue;
+        };
+        if package
+            .integrity
+            .as_deref()
+            .is_some_and(|integrity| integrity != baseline.integrity)
+        {
+            continue;
+        }
+        by_instance
+            .entry(instance_id)
+            .or_insert_with(|| std::sync::Arc::clone(baseline));
+
+        let Some(dependencies) = index.graph_dependencies(&graph_digest) else {
+            continue;
+        };
+        for dependency in dependencies {
+            let target_id = package
+                .dependency_targets
+                .get(&dependency.local)
+                .or_else(|| package.peer_targets.get(&dependency.local));
+            let Some(target_id) = target_id.copied() else {
+                continue;
+            };
+            let Some(target) = locked_by_instance.get(&target_id) else {
+                continue;
+            };
+            if target.name == dependency.target_name && target.version == dependency.target_version
+            {
+                to_visit.push_back((target_id, dependency.target_graph_key.clone()));
+            }
+        }
+    }
+    by_instance
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,7 +6,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lpm_common::LpmError;
 use lpm_store::SecurityAnalysisPolicy;
-use lpm_store::v2::ObjectIntegrityPolicy;
 use lpm_workspace::PackageJson;
 
 use crate::commands::config::GlobalConfig;
@@ -20,8 +19,9 @@ use crate::verify_deps_config::{
     read_verify_deps_env, read_verify_deps_from_global_lenient,
 };
 
-const OMIT_INSTALL_STATE_FILENAME: &str = "install-omit-state.json";
-pub(crate) const INSTALL_LIFECYCLE_ACTIVE_ENV: &str = "LPM_INTERNAL_INSTALL_LIFECYCLE";
+use crate::install_state::{
+    INSTALL_LIFECYCLE_ACTIVE_ENV, OmitInstallState, current_platform_key, omit_install_state_path,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerifyDepsSyncOutcome {
@@ -51,23 +51,6 @@ struct VerifiedScopeEntry {
 
 fn default_verified_outcome() -> VerifiedOutcome {
     VerifiedOutcome::Fresh
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct OmitInstallState {
-    #[serde(default)]
-    install_hash: String,
-    omit_dev: bool,
-    omit_optional: bool,
-    has_node_modules: bool,
-    #[serde(default)]
-    linker: String,
-    #[serde(default)]
-    store_version: String,
-    #[serde(default)]
-    platform: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    resolution_mode: Option<String>,
 }
 
 enum FreshnessDecision {
@@ -329,70 +312,6 @@ pub(crate) fn record_warned_scope_for_project(project_dir: &Path) {
 pub(crate) fn record_skipped_scope_for_project(project_dir: &Path) {
     let effective_dir = find_bounded_project_root(project_dir);
     record_verified_scope_with_outcome(&effective_dir, VerifiedOutcome::Skipped, false);
-}
-
-fn current_platform_key() -> String {
-    let p = lpm_store::v2::PlatformTuple::current();
-    format!("{}/{}/{}", p.os, p.cpu, p.libc.as_deref().unwrap_or("none"))
-}
-
-fn omit_install_state_path(project_dir: &Path) -> PathBuf {
-    project_dir.join(".lpm").join(OMIT_INSTALL_STATE_FILENAME)
-}
-
-pub(crate) fn record_omit_install_state(
-    project_dir: &Path,
-    omit_policy: InstallOmitPolicy,
-    linker_mode: lpm_linker::LinkerMode,
-    object_integrity_policy: ObjectIntegrityPolicy,
-    security_analysis_policy: SecurityAnalysisPolicy,
-    resolution_mode: lpm_resolver::ResolutionMode,
-) {
-    let Ok(pkg_content) = lpm_common::read_text_file_capped(
-        &project_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) else {
-        return;
-    };
-    let lock_content =
-        crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir);
-    let store_version = lpm_store::StoreVersion::from_env();
-    let install_hash = crate::install_state::compute_project_install_fingerprint(
-        project_dir,
-        &pkg_content,
-        &lock_content,
-        linker_mode,
-        object_integrity_policy,
-        security_analysis_policy,
-        store_version,
-    );
-    let state = OmitInstallState {
-        install_hash,
-        omit_dev: omit_policy.dev,
-        omit_optional: omit_policy.optional,
-        has_node_modules: project_dir.join("node_modules").is_dir(),
-        linker: linker_mode.as_str().to_string(),
-        store_version: store_version.to_string(),
-        platform: current_platform_key(),
-        resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
-            .map(str::to_string),
-    };
-    if let Ok(bytes) = serde_json::to_vec(&state) {
-        let path = omit_install_state_path(project_dir);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = lpm_common::write_file_atomic_with_options(
-            &path,
-            &bytes,
-            lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
-        );
-    }
-}
-
-pub(crate) fn remove_omit_install_state(project_dir: &Path) {
-    let path = omit_install_state_path(project_dir);
-    let _ = std::fs::remove_file(path);
 }
 
 fn check_omit_install_state(

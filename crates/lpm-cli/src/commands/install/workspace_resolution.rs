@@ -379,14 +379,25 @@ struct WorkspaceUnionGroupKey {
     route: lpm_registry::WorkspaceResolutionKey,
 }
 
+static ALLOCATOR_TRIMMER: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub fn register_allocator_trimmer(trimmer: fn()) {
+    let _ = ALLOCATOR_TRIMMER.set(Arc::new(trimmer));
+}
+
 impl WorkspaceUnionState {
     fn new(target_count: usize) -> Self {
+        let trim_allocator = ALLOCATOR_TRIMMER
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(|| {}));
         Self {
             requests: std::sync::Mutex::new((0..target_count).map(|_| None).collect()),
             results: std::sync::Mutex::new((0..target_count).map(|_| None).collect()),
             submitted: std::sync::atomic::AtomicUsize::new(0),
             ready: Notify::new(),
-            trim_allocator: Arc::new(crate::trim_allocator_after_phase),
+            trim_allocator,
         }
     }
 }

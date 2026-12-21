@@ -292,7 +292,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
         }
         let context = || RecordedLockfile {
             union: &union,
-            global_auto_install_peers: crate::commands::config::GlobalConfig::load_checked()
+            global_auto_install_peers: lpm_cli_config::GlobalConfig::load_checked()
                 .ok()
                 .and_then(|config| config.get_bool("auto-install-peers")),
             root_providers: std::cell::OnceCell::new(),
@@ -1112,7 +1112,7 @@ fn validate_frozen_project_install(
     {
         return Ok(());
     }
-    let Ok(global_config) = crate::commands::config::GlobalConfig::load_checked() else {
+    let Ok(global_config) = lpm_cli_config::GlobalConfig::load_checked() else {
         return Ok(());
     };
     // In the install's order: a lockfile it can't read, the patch records,

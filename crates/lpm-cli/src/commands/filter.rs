@@ -17,77 +17,9 @@ use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::Path;
 
-/// Format the D2 substring → glob migration hint when a filter set returns
-/// no matches and at least one filter looks like a bare name that would
-/// have matched in the pre-existing substring matcher.
-///
-/// Returns `None` when no filters look like substring-style names (e.g., the
-/// user passed only globs, paths, or git-refs — they're already on the new
-/// model and don't need the hint).
-///
-/// Per design decision D2 / release notes follow-through.
-pub(crate) fn format_no_match_hint(raw_filters: &[String]) -> Option<String> {
-    let suggestions: Vec<String> = raw_filters
-        .iter()
-        .filter(|raw| looks_like_bare_name(raw))
-        .map(|raw| {
-            // Suggest both common migration paths: substring-replacement and
-            // suffix-after-scope. The user picks whichever matches their intent.
-            format!("    {raw:?}  →  use {0:?} (any name containing '{raw}')  or  {1:?} (suffix-after-scope)",
-                format!("*{raw}*"),
-                format!("*/{raw}"),
-            )
-        })
-        .collect();
-
-    if suggestions.is_empty() {
-        return None;
-    }
-
-    Some(format!(
-        "removed the legacy substring matcher (design decision D2).\n\
-         Bare names are now strict exact matches. To recover the old behavior:\n\n\
-         {}\n\n\
-         See `lpm filter --help` for the full grammar reference.",
-        suggestions.join("\n")
-    ))
-}
-
-pub(crate) fn format_no_match_hint_for_sets(
-    filters: &[String],
-    filter_prod: &[String],
-) -> Option<String> {
-    if filter_prod.is_empty() {
-        return format_no_match_hint(filters);
-    }
-
-    let mut combined = Vec::with_capacity(filters.len() + filter_prod.len());
-    combined.extend_from_slice(filters);
-    combined.extend_from_slice(filter_prod);
-    format_no_match_hint(&combined)
-}
-
-/// Heuristic: does this filter string look like a bare name (no special
-/// characters), suggesting the user might be expecting substring matching?
-///
-/// Returns false for globs (`*`, `?`), paths (`./`, `../`), git refs (`[`),
-/// path-exact (`{`), exclusions (`!`), and closures (`...`).
-fn looks_like_bare_name(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    !trimmed.contains('*')
-        && !trimmed.contains('?')
-        && !trimmed.starts_with("./")
-        && !trimmed.starts_with("../")
-        && !trimmed.starts_with('[')
-        && !trimmed.starts_with('{')
-        && !trimmed.contains('{')
-        && !trimmed.contains('}')
-        && !trimmed.starts_with('!')
-        && !trimmed.contains("...")
-}
+pub(crate) use lpm_cli_config::workspace_filter_config::{
+    format_no_match_hint, format_no_match_hint_for_sets,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -564,38 +496,5 @@ mod tests {
         // Defensive — whitespace-only would have been rejected by the parser
         // earlier in the pipeline, but the helper should still handle it.
         assert!(format_no_match_hint(&["   ".to_string()]).is_none());
-    }
-
-    // ── looks_like_bare_name heuristic ─────────────────────────────────────
-
-    #[test]
-    fn looks_like_bare_name_classifies_correctly() {
-        // Bare names (yes)
-        assert!(looks_like_bare_name("core"));
-        assert!(looks_like_bare_name("@scope/foo"));
-        assert!(looks_like_bare_name("foo-bar.baz"));
-
-        // Globs (no)
-        assert!(!looks_like_bare_name("*"));
-        assert!(!looks_like_bare_name("foo-*"));
-        assert!(!looks_like_bare_name("@ui/*"));
-        assert!(!looks_like_bare_name("foo?"));
-
-        // Paths (no)
-        assert!(!looks_like_bare_name("./packages/foo"));
-        assert!(!looks_like_bare_name("../sibling"));
-        assert!(!looks_like_bare_name("{./apps/web}"));
-
-        // Git refs (no)
-        assert!(!looks_like_bare_name("[main]"));
-
-        // Exclusions and closures (no)
-        assert!(!looks_like_bare_name("!foo"));
-        assert!(!looks_like_bare_name("foo..."));
-        assert!(!looks_like_bare_name("...foo"));
-
-        // Empty / whitespace (no)
-        assert!(!looks_like_bare_name(""));
-        assert!(!looks_like_bare_name("   "));
     }
 }

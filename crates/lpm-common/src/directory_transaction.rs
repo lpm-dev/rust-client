@@ -78,6 +78,41 @@ pub fn directory_identity(_directory: &Dir) -> std::io::Result<DirectoryIdentity
     ))
 }
 
+/// Opens an existing absolute directory path without following symlinks at any
+/// component beneath its filesystem root.
+pub fn open_directory_nofollow(path: &std::path::Path) -> std::io::Result<Dir> {
+    use cap_fs_ext::DirExt as _;
+
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path must be absolute",
+        ));
+    }
+    let root = path
+        .ancestors()
+        .last()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory path has no filesystem root",
+            )
+        })?;
+    let mut directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory path contains an unsafe component",
+            ));
+        };
+        directory = directory.open_dir_nofollow(name)?;
+    }
+    Ok(directory)
+}
+
 /// A uniquely named directory in `parent` that only the current user can
 /// enter, opened without following links. `parent` must be the current
 /// user's alone: theirs, writable by no one else, without an ACL letting

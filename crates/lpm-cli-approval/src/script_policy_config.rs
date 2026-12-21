@@ -1,7 +1,7 @@
 //! — `script-policy` config loader and [`ScriptPolicy`] enum.
 //!
 //! Consolidates the pre-existing ad-hoc script-related readers
-//! ([`crate::commands::install::read_auto_build_config`] in install.rs
+//! (the legacy auto-build reader in install
 //! and the `read_deny_all_config` helper in build.rs) into a single
 //! typed loader so the new `scriptPolicy` key doesn't spawn a
 //! third ad-hoc reader. Each call returns a [`ScriptPolicyConfig`]
@@ -22,14 +22,14 @@
 //! ## String coercion policy (precedent)
 //!
 //! `lpm config set script-policy triage` writes the value as a string
-//! under the hood (see [`crate::commands::config`]'s generic `set`
+//! under the hood (see `lpm config`'s generic `set`
 //! handler). The reader therefore accepts both native TOML strings and
 //! the canonical kebab-case form. Invalid values produce a clear
 //! error pointing at the offending source (file path or CLI flag) so
 //! the user can fix it without reading code.
 
-use crate::commands::config::GlobalConfig;
-use crate::precedence::PurePolicyKnob;
+use lpm_cli_config::GlobalConfig;
+use lpm_cli_config::precedence::PurePolicyKnob;
 use std::path::Path;
 
 pub use lpm_cli_config::script_policy_config::{
@@ -45,14 +45,12 @@ pub fn resolve_script_policy_with_reporting(
     project_config: &ScriptPolicyConfig,
 ) -> ScriptPolicy {
     let resolution = resolve_script_policy_raw(cli_override, project_config);
-    crate::migration_warnings::emit_rejections(&resolution);
+    lpm_cli_config::migration_warnings::emit_rejections(&resolution);
     record_force_floor_rejections(&resolution);
     resolution.effective
 }
 
-pub(crate) fn approval_scope_for_policy(
-    policy: ScriptPolicy,
-) -> crate::security_approval::ApprovalScope {
+pub fn approval_scope_for_policy(policy: ScriptPolicy) -> crate::security_approval::ApprovalScope {
     match policy {
         ScriptPolicy::Deny => crate::security_approval::ApprovalScope::ScriptsTriage,
         ScriptPolicy::Triage => crate::security_approval::ApprovalScope::ScriptsTriage,
@@ -78,7 +76,7 @@ pub fn resolve_script_policy_with_security(
     )
 }
 
-pub(crate) fn resolve_script_policy_with_security_for_packages(
+pub fn resolve_script_policy_with_security_for_packages(
     project_dir: &Path,
     cli_override: Option<ScriptPolicy>,
     project_config: &ScriptPolicyConfig,
@@ -144,32 +142,38 @@ pub(crate) fn resolve_script_policy_with_security_for_packages(
     };
     let force_security_floor =
         global.get_bool("force-security-floor").unwrap_or(false) && !override_authorized;
-    let resolution = crate::precedence::resolve_pure_policy(crate::precedence::PolicyInputs {
-        cli: cli_override,
-        project: project_config.policy,
-        user,
-        default: ScriptPolicy::default(),
-        force_security_floor,
-    });
-    crate::migration_warnings::emit_rejections(&resolution);
+    let resolution =
+        lpm_cli_config::precedence::resolve_pure_policy(lpm_cli_config::precedence::PolicyInputs {
+            cli: cli_override,
+            project: project_config.policy,
+            user,
+            default: ScriptPolicy::default(),
+            force_security_floor,
+        });
+    lpm_cli_config::migration_warnings::emit_rejections(&resolution);
     record_force_floor_rejections(&resolution);
     Ok(resolution.effective)
 }
 
-fn record_force_floor_rejections(resolution: &crate::precedence::Resolution<ScriptPolicy>) {
+fn record_force_floor_rejections(
+    resolution: &lpm_cli_config::precedence::Resolution<ScriptPolicy>,
+) {
     for rejection in &resolution.rejections {
         let source = match rejection.source {
-            crate::precedence::PolicyTier::Cli => crate::security_floor::SuppressionSource::Cli,
-            crate::precedence::PolicyTier::Project => {
+            lpm_cli_config::precedence::PolicyTier::Cli => {
+                crate::security_floor::SuppressionSource::Cli
+            }
+            lpm_cli_config::precedence::PolicyTier::Project => {
                 crate::security_floor::SuppressionSource::Project
             }
-            crate::precedence::PolicyTier::User | crate::precedence::PolicyTier::Default => {
+            lpm_cli_config::precedence::PolicyTier::User
+            | lpm_cli_config::precedence::PolicyTier::Default => {
                 continue;
             }
         };
         match rejection.reason {
-            crate::precedence::RejectionReason::ForceFlagSuppressesCli
-            | crate::precedence::RejectionReason::ForceFlagRejectsProject => {
+            lpm_cli_config::precedence::RejectionReason::ForceFlagSuppressesCli
+            | lpm_cli_config::precedence::RejectionReason::ForceFlagRejectsProject => {
                 crate::security_floor::record_suppression(
                     crate::security_floor::SuppressionRecord::new(
                         crate::security_floor::GuardedControl::ScriptPolicy,
@@ -180,7 +184,7 @@ fn record_force_floor_rejections(resolution: &crate::precedence::Resolution<Scri
                     true,
                 );
             }
-            crate::precedence::RejectionReason::NewKnobProjectLoosens => {}
+            lpm_cli_config::precedence::RejectionReason::NewKnobProjectLoosens => {}
         }
     }
 }
@@ -194,8 +198,8 @@ mod tests {
         std::fs::write(dir.join("package.json"), content).unwrap();
     }
 
-    fn scoped_home_with_security(dir: &Path) -> crate::test_env::ScopedEnv {
-        crate::test_env::ScopedEnv::set([
+    fn scoped_home_with_security(dir: &Path) -> lpm_cli_test_support::test_env::ScopedEnv {
+        lpm_cli_test_support::test_env::ScopedEnv::set([
             ("HOME", std::ffi::OsString::from(dir.to_str().unwrap())),
             (
                 "LPM_SECURITY_DIR",
@@ -445,7 +449,7 @@ mod tests {
         // Project says triage; CLI forces allow; CLI must win.
         write_pkg_json(dir.path(), r#"{"lpm": {"scriptPolicy": "triage"}}"#);
         let cfg = ScriptPolicyConfig::from_package_json(dir.path());
-        let _env = crate::test_env::ScopedEnv::set([(
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
             "HOME",
             std::ffi::OsString::from(dir.path().to_str().unwrap()),
         )]);
@@ -462,7 +466,7 @@ mod tests {
         write_pkg_json(dir.path(), r#"{"lpm": {"scriptPolicy": "triage"}}"#);
         let cfg = ScriptPolicyConfig::from_package_json(dir.path());
         // Clear HOME so GlobalConfig::load finds nothing.
-        let _env = crate::test_env::ScopedEnv::set([(
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
             "HOME",
             std::ffi::OsString::from(dir.path().to_str().unwrap()),
         )]);
@@ -477,7 +481,7 @@ mod tests {
         let cfg = ScriptPolicyConfig::from_package_json(dir.path());
         // Isolate HOME so any developer's real ~/.lpm/config.toml
         // doesn't leak into this test.
-        let _env = crate::test_env::ScopedEnv::set([(
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
             "HOME",
             std::ffi::OsString::from(dir.path().to_str().unwrap()),
         )]);
