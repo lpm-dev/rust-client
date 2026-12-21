@@ -3,7 +3,7 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::color_policy;
 
 pub(in crate::cli) mod build;
-pub(crate) mod cron;
+pub(crate) use lpm_cli_infra::cron_args as cron;
 pub(in crate::cli) mod lifecycle;
 pub(in crate::cli) mod network;
 mod parsers;

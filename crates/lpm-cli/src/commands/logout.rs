@@ -446,3 +446,127 @@ fn bounded_error(operation: &str, error: &str) -> String {
     let detail: String = sanitized.chars().take(300).collect();
     format!("{operation}: {detail}")
 }
+
+#[cfg(test)]
+mod vercel_logout_tests {
+    use super::revoke_and_clear_vercel_login_at;
+    use crate::vercel::oauth::OauthSession;
+    use crate::vercel::{Account, StoredLogin, store_login, stored_login};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    fn isolated_logins() -> (tempfile::TempDir, crate::test_env::ScopedEnv) {
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
+            ("LPM_FORCE_FILE_AUTH", Some("1".into())),
+        ]);
+        (home, env)
+    }
+
+    #[test]
+    fn a_vercel_logout_forgets_the_remote_cache_checks_sessions_shows() {
+        use lpm_sessions::cache_check::{
+            CheckOutcome, RemoteCacheCheck, generation, read, record_if_current,
+        };
+
+        let (home, _env) = isolated_logins();
+        let root = lpm_common::LpmRoot::from_dir(home.path());
+        let account = "a".repeat(32);
+        let check = RemoteCacheCheck {
+            provider: "vercel".to_string(),
+            valid_until_ms: None,
+            account: account.clone(),
+            checked_at_ms: 42,
+            outcome: CheckOutcome::Failed,
+        };
+        assert!(record_if_current(&root, &check, &generation(&root).unwrap()).unwrap());
+
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(revoke_and_clear_vercel_login_at("http://127.0.0.1:9", true))
+            .unwrap();
+
+        assert_eq!(
+            read(&root, &account),
+            None,
+            "the previous login's check still stands"
+        );
+    }
+
+    #[test]
+    fn a_logout_waits_for_a_refresh_in_flight_and_revokes_what_it_stored() {
+        let (_home, _env) = isolated_logins();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(wiremock::MockServer::start());
+        runtime.block_on(
+            wiremock::Mock::given(wiremock::matchers::path("/login/oauth/token"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({
+                            "access_token": "vca_new",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "refresh_token": "vcr_new",
+                        }))
+                        .set_delay(Duration::from_millis(500)),
+                )
+                .mount(&server),
+        );
+        runtime.block_on(
+            wiremock::Mock::given(wiremock::matchers::path("/login/oauth/token/revoke"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&server),
+        );
+        store_login(&StoredLogin::Oauth {
+            access_token: "vca_old".into(),
+            expires_at: now() + 30,
+            refresh_token: "vcr_old".into(),
+            client_id: "cl_test".into(),
+            account: Account {
+                username: "ada".into(),
+                team: None,
+            },
+        })
+        .unwrap();
+        let session = Arc::new(OauthSession::new(
+            server.uri(),
+            "vca_old".into(),
+            now() + 30,
+        ));
+
+        let refreshing = {
+            let session = Arc::clone(&session);
+            runtime.spawn(async move { session.bearer().await })
+        };
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            revoke_and_clear_vercel_login_at(&server.uri(), true)
+                .await
+                .unwrap();
+        });
+
+        assert_eq!(runtime.block_on(refreshing).unwrap().unwrap(), "vca_new");
+        assert!(
+            stored_login().unwrap().is_none(),
+            "the refresh can't undo the logout"
+        );
+        let revoked = runtime
+            .block_on(server.received_requests())
+            .unwrap()
+            .into_iter()
+            .find(|request| request.url.path() == "/login/oauth/token/revoke")
+            .expect("the logout revoked the login");
+        assert!(
+            String::from_utf8_lossy(&revoked.body).contains("token=vcr_new"),
+            "the rotated refresh token is the one revoked"
+        );
+    }
+}

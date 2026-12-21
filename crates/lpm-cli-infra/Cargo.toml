@@ -1,0 +1,90 @@
+[package]
+name = "lpm-cli-infra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Infrastructure, remote cache, tunnel, proxy, cert, hosts, and cron commands for lpm-cli"
+
+[dependencies]
+lpm-auth = { workspace = true }
+lpm-cert = { workspace = true }
+lpm-cli-approval = { workspace = true }
+lpm-cli-cache = { workspace = true }
+lpm-cli-self-update = { workspace = true }
+lpm-cli-ui = { workspace = true }
+lpm-common = { workspace = true }
+lpm-cron = { workspace = true }
+lpm-env = { workspace = true }
+lpm-http = { workspace = true }
+lpm-inspect = { workspace = true }
+lpm-proxy = { workspace = true }
+lpm-registry = { workspace = true }
+lpm-runner = { workspace = true }
+lpm-runtime = { workspace = true }
+lpm-sandbox = { workspace = true }
+lpm-semver = { workspace = true }
+lpm-sessions = { workspace = true }
+lpm-sigstore = { workspace = true }
+lpm-task = { workspace = true }
+lpm-tunnel = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+cliclack = { workspace = true }
+console = "0.16"
+crossterm = "0.29"
+dirs = { workspace = true }
+fd-lock = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+httpdate = { workspace = true }
+jiff = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+roxmltree = "=0.21.2"
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+shlex = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+url = "2"
+urlencoding = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[features]
+test-support = []
+
+[dev-dependencies]
+lpm-cli-test-support = { workspace = true }
+lpm-common = { workspace = true, features = ["test-support"] }
+lpm-sigstore = { workspace = true, features = ["test-support"] }
+lpm-workspace = { workspace = true }
+insta = { version = "1", features = ["json"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = "0.26"
+wiremock = "0.6"
+
+[lints]
+workspace = true

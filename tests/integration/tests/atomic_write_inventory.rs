@@ -431,7 +431,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "restores a duplicate object file from its randomized rollback backup if validation exits early without committing",
     ),
     (
-        "crates/lpm-cli/src/commands/cron/ops.rs::migrate_job_history_and_logs",
+        "crates/lpm-cli-infra/src/cron/ops.rs::migrate_job_history_and_logs",
         "moves existing cron run-history and per-job log directory to the new derived job ID when --cwd changes a job's scope under the cron ops lock without rewriting file contents",
     ),
 ];

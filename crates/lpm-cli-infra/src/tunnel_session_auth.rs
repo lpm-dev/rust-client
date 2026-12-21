@@ -4,7 +4,7 @@ use lpm_auth::{AuthRequirement, RefreshPolicy};
 use lpm_registry::RegistryClient;
 use lpm_tunnel::client::{TunnelTokenFuture, TunnelTokenProvider};
 
-pub(crate) fn refresh_backed_provider(
+pub fn refresh_backed_provider(
     client: &RegistryClient,
     relay_url: &str,
 ) -> Result<Option<TunnelTokenProvider>, lpm_common::LpmError> {
@@ -47,7 +47,7 @@ mod tests {
     #[test]
     fn explicit_token_does_not_create_a_refresh_provider() {
         let home = tempfile::tempdir().unwrap();
-        let _environment = crate::test_env::ScopedEnv::set([
+        let _environment = lpm_cli_test_support::test_env::ScopedEnv::set([
             ("HOME", home.path().as_os_str().to_owned()),
             ("LPM_HOME", home.path().join(".lpm").into_os_string()),
             ("LPM_TOKEN", "explicit-token".into()),
@@ -66,7 +66,7 @@ mod tests {
     #[tokio::test]
     async fn stored_refresh_session_creates_a_dynamic_provider() {
         let home = tempfile::tempdir().unwrap();
-        let _environment = crate::test_env::ScopedEnv::set([
+        let _environment = lpm_cli_test_support::test_env::ScopedEnv::set([
             ("HOME", home.path().as_os_str().to_owned()),
             ("LPM_HOME", home.path().join(".lpm").into_os_string()),
             ("LPM_FORCE_FILE_AUTH", "1".into()),

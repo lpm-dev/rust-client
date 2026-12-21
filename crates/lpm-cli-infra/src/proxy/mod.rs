@@ -7,7 +7,7 @@ mod root_fs;
 #[cfg(test)]
 mod tests;
 
-use crate::install_ui;
+use lpm_cli_ui::install_ui;
 use lpm_common::LpmError;
 use lpm_proxy::ProxyStatus;
 use lpm_runner::lpm_json;
@@ -15,23 +15,23 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub(crate) struct DetachedProxyStart {
-    pub(crate) status: ProxyStatus,
-    pub(crate) started: bool,
+pub struct DetachedProxyStart {
+    pub status: ProxyStatus,
+    pub started: bool,
 }
 
-pub(crate) struct ProxyRunOptions<'a> {
-    pub(crate) action: &'a str,
-    pub(crate) project_dir: &'a Path,
-    pub(crate) json_output: bool,
-    pub(crate) detach: bool,
-    pub(crate) privileged_ports: bool,
-    pub(crate) replace: bool,
-    pub(crate) http_port: Option<u16>,
-    pub(crate) http_redirect_port: Option<u16>,
-    pub(crate) tls_port: Option<u16>,
-    pub(crate) public_tls_port: Option<u16>,
-    pub(crate) forwarder_config: Option<&'a Path>,
+pub struct ProxyRunOptions<'a> {
+    pub action: &'a str,
+    pub project_dir: &'a Path,
+    pub json_output: bool,
+    pub detach: bool,
+    pub privileged_ports: bool,
+    pub replace: bool,
+    pub http_port: Option<u16>,
+    pub http_redirect_port: Option<u16>,
+    pub tls_port: Option<u16>,
+    pub public_tls_port: Option<u16>,
+    pub forwarder_config: Option<&'a Path>,
 }
 
 /// Run the `lpm proxy` subcommand.
@@ -317,7 +317,7 @@ async fn run_start_detached(
     Ok(())
 }
 
-pub(crate) async fn ensure_detached_started_for_config(
+pub async fn ensure_detached_started_for_config(
     project_dir: &Path,
     config: &lpm_json::LpmJsonConfig,
 ) -> Result<DetachedProxyStart, LpmError> {
@@ -376,7 +376,7 @@ async fn ensure_detached_started_with_options(
 /// appended to the logs. The task runs in no window, and conhost ends
 /// with 0 whatever lpm did, so why the proxy didn't start goes to the
 /// `stderr` log as well.
-pub(crate) fn run_internal_proxy_service(
+pub fn run_internal_proxy_service(
     home: &Path,
     project: &Path,
     stdout: &Path,
@@ -818,7 +818,7 @@ fn render_routes_human(status: &ProxyStatus) {
     for route in &status.routes {
         let project = route.project_dir.display().to_string();
         let service = route.service.as_deref().unwrap_or("-");
-        install_ui::detail_line(crate::install_ui::terminal_line!(
+        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
             "{}  {}  {}  {}",
             install_ui::yellow(&format!("{:<host_width$}", route.host)),
             install_ui::green(&route.upstream_port.to_string()),
@@ -829,7 +829,7 @@ fn render_routes_human(status: &ProxyStatus) {
 }
 
 fn print_field<T: install_ui::TerminalValue>(label: &'static str, value: T) {
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {} {}",
         install_ui::dim(&format!("{label:<10}")),
         value

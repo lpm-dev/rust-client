@@ -360,7 +360,7 @@ struct BundlePolicy {
 impl BundlePolicy {
     /// The inventory and limits self-update holds release bundles to.
     fn lpm_release() -> Self {
-        use crate::commands::self_update as release;
+        use lpm_cli_self_update::self_update as release;
 
         let relative = |path: &'static str| {
             Path::new(path)
@@ -561,8 +561,8 @@ fn has_extended_acl(_path: &Path) -> Result<bool, LpmError> {
 fn lpm_release_requirement() -> String {
     format!(
         r#"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{}" and identifier "{}""#,
-        crate::commands::self_update::MACOS_EXPECTED_TEAM_ID,
-        crate::commands::self_update::MACOS_EXPECTED_BUNDLE_ID,
+        lpm_cli_self_update::self_update::MACOS_EXPECTED_TEAM_ID,
+        lpm_cli_self_update::self_update::MACOS_EXPECTED_BUNDLE_ID,
     )
 }
 
@@ -720,7 +720,7 @@ pub(super) fn uninstall_forwarder_executable(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use crate::commands::proxy::tests::fake_privileged_runner;
+    use crate::proxy::tests::fake_privileged_runner;
     use std::os::unix::fs::PermissionsExt;
 
     fn current_uid() -> u32 {

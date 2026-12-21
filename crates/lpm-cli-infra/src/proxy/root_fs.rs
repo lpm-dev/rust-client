@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 /// it runs in system directories only.
 pub(super) fn privileged_command(privileged: &Path) -> Command {
     let mut command = Command::new(privileged);
-    command.env("PATH", crate::elevation::ROOT_COMMAND_PATH);
+    command.env("PATH", lpm_cli_approval::elevation::ROOT_COMMAND_PATH);
     command
 }
 
@@ -312,7 +312,7 @@ pub(super) fn path_from_command_output(stdout: &[u8]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::proxy::tests::fake_privileged_runner;
+    use crate::proxy::tests::fake_privileged_runner;
     use std::os::unix::fs::PermissionsExt;
 
     fn current_uid() -> u32 {
@@ -454,7 +454,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(&seen).unwrap(),
-            crate::elevation::ROOT_COMMAND_PATH
+            lpm_cli_approval::elevation::ROOT_COMMAND_PATH
         );
     }
 

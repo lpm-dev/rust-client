@@ -1501,7 +1501,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/tunnel/mod.rs",
+            "crates/lpm-cli-infra/src/tunnel/mod.rs",
             "crates/lpm-cli/tests/tunnel_panel_tty.rs",
             "tests/workflows/tests/dev_tunnel.rs",
         ],
@@ -1815,7 +1815,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/proxy/mod.rs",
+            "crates/lpm-cli-infra/src/proxy/mod.rs",
             "crates/lpm-cli/tests/proxy_status_contract.rs",
             "crates/lpm-proxy/src/lib.rs",
             "tests/workflows/tests/local_domains.rs",
@@ -1830,7 +1830,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/hosts.rs",
+            "crates/lpm-cli-infra/src/hosts.rs",
             "crates/lpm-runner/src/local_domains.rs",
             "tests/workflows/tests/hosts.rs",
         ],
@@ -2368,7 +2368,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: true,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/cron/mod.rs",
+            "crates/lpm-cli-infra/src/cron/mod.rs",
             "crates/lpm-cli/tests/cron_contract.rs",
             "crates/lpm-cron/src/lib.rs",
         ],

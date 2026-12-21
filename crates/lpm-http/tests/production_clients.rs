@@ -486,11 +486,11 @@ fn security_sensitive_client_paths_keep_shared_builders() {
     let coolify = read_workspace_source("crates/lpm-cli/src/commands/env/platform/coolify.rs");
     assert_body_contains(&coolify, "pub(super) fn new(", "lpm_http::client_builder()");
 
-    let remote_cache = read_workspace_source("crates/lpm-cli/src/commands/remote_cache/mod.rs");
+    let remote_cache = read_workspace_source("crates/lpm-cli-infra/src/remote_cache/mod.rs");
     for builder in ["fn build_lookup_client()", "fn build_http_client()"] {
         assert_body_contains(&remote_cache, builder, "lpm_http::client_builder()");
     }
-    let redirect = read_workspace_source("crates/lpm-cli/src/commands/remote_cache/redirect.rs");
+    let redirect = read_workspace_source("crates/lpm-cli-infra/src/remote_cache/redirect.rs");
     assert_body_contains(
         &redirect,
         "pub(super) fn redirect_hop_client(",

@@ -911,7 +911,7 @@ fn an_upload_names_the_ci_it_runs_in_and_leaves_the_header_out_elsewhere() {
         ),
         (vec![("VERCEL", "1")], Some("VERCEL")),
     ] {
-        let _env = crate::test_env::ScopedEnv::update(
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update(
             [
                 "CI",
                 "GITHUB_ACTIONS",
@@ -1106,8 +1106,8 @@ fn published(stored: lpm_task::cache::StoredCacheEntry) -> lpm_task::cache::Publ
     }
 }
 
-fn scoped_lpm_home(path: &Path) -> crate::test_env::ScopedEnv {
-    crate::test_env::ScopedEnv::set([("LPM_HOME", path.as_os_str().to_owned())])
+fn scoped_lpm_home(path: &Path) -> lpm_cli_test_support::test_env::ScopedEnv {
+    lpm_cli_test_support::test_env::ScopedEnv::set([("LPM_HOME", path.as_os_str().to_owned())])
 }
 
 fn uploads_received(server: &wiremock::MockServer) -> usize {
@@ -1517,7 +1517,7 @@ const PROVIDER_VARIABLES: [&str; 18] = [
 /// Every variable the providers read cleared, then `set`, with logins
 /// stored in a home of their own.
 struct ProviderEnv {
-    _env: crate::test_env::ScopedEnv,
+    _env: lpm_cli_test_support::test_env::ScopedEnv,
     _home: tempfile::TempDir,
 }
 
@@ -1527,7 +1527,7 @@ fn provider_env(set: &[(&'static str, &str)]) -> ProviderEnv {
         ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
         ("LPM_FORCE_FILE_AUTH", Some("1".into())),
     ];
-    let env = crate::test_env::ScopedEnv::update(
+    let env = lpm_cli_test_support::test_env::ScopedEnv::update(
         PROVIDER_VARIABLES
             .iter()
             .map(|name| {

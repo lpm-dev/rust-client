@@ -487,7 +487,8 @@ pub(crate) fn project_relative_path(
     relative
 }
 
-pub(crate) use lpm_common::plain_drive_path;
+#[cfg(test)]
+use lpm_common::plain_drive_path;
 
 #[cfg(test)]
 mod tests {

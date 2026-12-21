@@ -3,13 +3,13 @@ use std::path::PathBuf;
 
 /// Manage persistent, project-aware scheduled cron jobs.
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronArgs {
+pub struct CronArgs {
     #[command(subcommand)]
     pub action: Option<CronAction>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
-pub(crate) enum CronAction {
+pub enum CronAction {
     /// Register a new scheduled cron job.
     Add(CronAddArgs),
 
@@ -50,7 +50,7 @@ pub(crate) enum CronAction {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[value(rename_all = "kebab-case")]
-pub(crate) enum CronOverlapCli {
+pub enum CronOverlapCli {
     Skip,
     Replace,
 }
@@ -66,7 +66,7 @@ impl From<CronOverlapCli> for lpm_cron::OverlapPolicy {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[value(rename_all = "kebab-case")]
-pub(crate) enum CronCatchUpCli {
+pub enum CronCatchUpCli {
     Once,
     None,
 }
@@ -82,7 +82,7 @@ impl From<CronCatchUpCli> for lpm_cron::CatchUpPolicy {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[value(rename_all = "kebab-case")]
-pub(crate) enum CronLogPolicyCli {
+pub enum CronLogPolicyCli {
     Redacted,
     MetadataOnly,
     Full,
@@ -99,7 +99,7 @@ impl From<CronLogPolicyCli> for lpm_cron::LogPolicy {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronAddArgs {
+pub struct CronAddArgs {
     /// Unique job name within its scope (`[a-z0-9][a-z0-9_-]{0,47}`).
     /// Omit in an interactive terminal to open the guided picker.
     pub name: Option<String>,
@@ -181,7 +181,7 @@ pub(crate) struct CronAddArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronListArgs {
+pub struct CronListArgs {
     /// Only list jobs belonging to the current project.
     #[arg(long, conflicts_with = "global")]
     pub project: bool,
@@ -192,7 +192,7 @@ pub(crate) struct CronListArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronSelectorArgs {
+pub struct CronSelectorArgs {
     /// Job name or opaque job ID.
     pub name: String,
 
@@ -206,7 +206,7 @@ pub(crate) struct CronSelectorArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronShowArgs {
+pub struct CronShowArgs {
     /// Job name or opaque job ID.
     pub name: String,
 
@@ -224,7 +224,7 @@ pub(crate) struct CronShowArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronUpdateArgs {
+pub struct CronUpdateArgs {
     /// Job name or opaque job ID.
     pub name: String,
 
@@ -286,7 +286,7 @@ pub(crate) struct CronUpdateArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronRemoveArgs {
+pub struct CronRemoveArgs {
     /// Job names or opaque job IDs to remove.
     #[arg(required = true)]
     pub names: Vec<String>,
@@ -305,7 +305,7 @@ pub(crate) struct CronRemoveArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronRunArgs {
+pub struct CronRunArgs {
     /// Job name or opaque job ID.
     pub name: String,
 
@@ -323,7 +323,7 @@ pub(crate) struct CronRunArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronLogsArgs {
+pub struct CronLogsArgs {
     /// Job name or opaque job ID.
     pub name: String,
 
@@ -349,7 +349,7 @@ pub(crate) struct CronLogsArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronNextArgs {
+pub struct CronNextArgs {
     /// Cron expression (e.g. `"30 2 * * MON"`) or existing job name.
     pub target: String,
 
@@ -363,7 +363,7 @@ pub(crate) struct CronNextArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(crate) struct CronRepairArgs {
+pub struct CronRepairArgs {
     /// Preview repair actions without modifying OS scheduler registrations.
     #[arg(long)]
     pub dry_run: bool,
@@ -371,7 +371,7 @@ pub(crate) struct CronRepairArgs {
 
 /// Hidden entry point invoked by the OS scheduler (`launchd`, `systemd`, `crontab`, Task Scheduler).
 #[derive(Args, Debug, Clone)]
-pub(crate) struct InternalCronTickArgs {
+pub struct InternalCronTickArgs {
     #[arg(long)]
     pub home: PathBuf,
 
@@ -382,7 +382,7 @@ pub(crate) struct InternalCronTickArgs {
 
 /// Hidden detached worker spawned by `internal-cron-tick` for each due job.
 #[derive(Args, Debug, Clone)]
-pub(crate) struct InternalCronRunArgs {
+pub struct InternalCronRunArgs {
     #[arg(long)]
     pub home: PathBuf,
 

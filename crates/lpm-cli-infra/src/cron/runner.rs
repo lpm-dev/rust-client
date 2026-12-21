@@ -132,7 +132,7 @@ pub(crate) fn execute_job(
 ) -> Result<RunRecord, LpmError> {
     let started_at_utc = current_utc_secs();
     let run_id = format!("{}-{}", started_at_utc, std::process::id());
-    let lpm_version = crate::build_version::version().to_string();
+    let lpm_version = lpm_cli_self_update::build_version::version().to_string();
 
     let lock_path = store.job_lock_path(&job.id);
     let pid_path = store.locks_dir().join(format!("{}.pid", job.id));

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const CLIENT_ID: Option<&str> = None;
 /// The client ID of another "Sign in with Vercel" app, to try the browser
 /// login before LPM's own app has one.
-pub(crate) const CLIENT_ID_OVERRIDE: &str = "LPM_VERCEL_OAUTH_CLIENT_ID";
+pub const CLIENT_ID_OVERRIDE: &str = "LPM_VERCEL_OAUTH_CLIENT_ID";
 const SCOPE: &str = "openid profile email offline_access";
 const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// An access token this close to expiring is refreshed before a request.
@@ -28,7 +28,7 @@ const CODE_EXPIRED: &str =
     "the login code expired before it was approved; run `lpm login --vercel` again";
 
 /// The browser login's app, or None while LPM has none to offer.
-pub(crate) fn client_id() -> Option<String> {
+pub fn client_id() -> Option<String> {
     std::env::var(CLIENT_ID_OVERRIDE)
         .ok()
         .map(|id| id.trim().to_owned())
@@ -37,25 +37,25 @@ pub(crate) fn client_id() -> Option<String> {
 }
 
 /// A login waiting for the user to approve `user_code` at `verification_uri`.
-pub(crate) struct DeviceLogin {
+pub struct DeviceLogin {
     device_code: SecretString,
-    pub(crate) user_code: String,
-    pub(crate) verification_uri: String,
-    pub(crate) verification_uri_complete: Option<String>,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
     expires_in: Duration,
     interval: Duration,
 }
 
 /// What a token request gives: an access token, the refresh token to rotate
 /// it with, and when the access token expires, in Unix seconds.
-pub(crate) struct Tokens {
-    pub(crate) access_token: String,
-    pub(crate) refresh_token: Option<String>,
-    pub(crate) expires_at: u64,
+pub struct Tokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: u64,
 }
 
 /// Asks Vercel for a code the user approves in the browser.
-pub(crate) async fn start_device_login(base: &str, client_id: &str) -> Result<DeviceLogin, String> {
+pub async fn start_device_login(base: &str, client_id: &str) -> Result<DeviceLogin, String> {
     let response = post_form(
         format!("{base}/login/oauth/device-authorization"),
         &[("client_id", client_id), ("scope", SCOPE)],
@@ -87,7 +87,7 @@ pub(crate) async fn start_device_login(base: &str, client_id: &str) -> Result<De
         |name: &str, default: Duration| body[name].as_u64().map_or(default, Duration::from_secs);
     // The address is opened in the browser, so only a web page will do.
     let page = |uri: String| {
-        if crate::release_lookup::accept_override(&uri) {
+        if lpm_http::accept_https_or_loopback_http_override(&uri) {
             Ok(uri)
         } else {
             Err("Vercel's login answer names a page that isn't an HTTPS address".to_string())
@@ -107,7 +107,7 @@ pub(crate) async fn start_device_login(base: &str, client_id: &str) -> Result<De
 }
 
 /// Waits for the user to approve `login`.
-pub(crate) async fn finish_device_login(
+pub async fn finish_device_login(
     base: &str,
     client_id: &str,
     login: &DeviceLogin,
@@ -206,7 +206,7 @@ async fn token_request_within(
 
 /// Why a refresh failed: Vercel no longer takes the login, or it couldn't be asked.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum RefreshError {
+pub enum RefreshError {
     Rejected,
     Failed(String),
 }
@@ -250,7 +250,7 @@ async fn refresh_within(
 
 /// Revokes `token` (RFC 7009), as `lpm logout --vercel` does with a browser
 /// login's refresh token, which ends its access tokens too.
-pub(crate) async fn revoke(base: &str, client_id: &str, token: &str) -> Result<(), String> {
+pub async fn revoke(base: &str, client_id: &str, token: &str) -> Result<(), String> {
     let response = post_form(
         format!("{base}/login/oauth/token/revoke"),
         &[("token", token), ("client_id", client_id)],
@@ -311,7 +311,7 @@ fn expires_soon(expires_at: u64) -> bool {
 /// refreshed shortly before it expires. Each refresh runs under a lock every
 /// LPM process takes and reads the stored login again first, so two
 /// processes never both spend the one refresh token.
-pub(crate) struct OauthSession {
+pub struct OauthSession {
     base: String,
     current: std::sync::Arc<tokio::sync::Mutex<CurrentLogin>>,
     refresh_exchanges: &'static lpm_auth::RefreshExchanges,
@@ -334,7 +334,7 @@ struct UnsavedLogin {
 }
 
 impl OauthSession {
-    pub(crate) fn new(base: String, access_token: String, expires_at: u64) -> Self {
+    pub fn new(base: String, access_token: String, expires_at: u64) -> Self {
         Self {
             base,
             current: std::sync::Arc::new(tokio::sync::Mutex::new(CurrentLogin {
@@ -357,7 +357,7 @@ impl OauthSession {
         self
     }
 
-    pub(crate) async fn bearer(&self) -> Result<String, String> {
+    pub async fn bearer(&self) -> Result<String, String> {
         let current = std::sync::Arc::clone(&self.current).lock_owned().await;
         if !expires_soon(current.expires_at) {
             return Ok(current.access_token.expose_secret().to_owned());
@@ -368,10 +368,7 @@ impl OauthSession {
     /// A new access token after Vercel refused `rejected`, the one a request
     /// sent. A request refused alongside it finds it already replaced, here
     /// or by another process, and takes the replacement.
-    pub(crate) async fn refresh_after_rejection(
-        &self,
-        rejected: &str,
-    ) -> Result<Option<String>, String> {
+    pub async fn refresh_after_rejection(&self, rejected: &str) -> Result<Option<String>, String> {
         let current = std::sync::Arc::clone(&self.current).lock_owned().await;
         if current.access_token.expose_secret() != rejected {
             return Ok(Some(current.access_token.expose_secret().to_owned()));
@@ -480,7 +477,7 @@ async fn refresh_stored_locked_with(
     match store(&refreshed) {
         Ok(_) => exchange.stored(),
         Err(error) => {
-            crate::install_ui::warn_untrusted(&format!(
+            lpm_cli_ui::install_ui::warn_untrusted(&format!(
                 "the refreshed Vercel login couldn't be saved ({error}); this run goes on with it, and the next needs `lpm login --vercel` again"
             ));
             *unsaved = Some(UnsavedLogin {
@@ -695,9 +692,9 @@ mod tests {
         assert!(tokens.expires_at >= now() + 3590);
     }
 
-    fn isolated_logins() -> (tempfile::TempDir, crate::test_env::ScopedEnv) {
+    fn isolated_logins() -> (tempfile::TempDir, lpm_cli_test_support::test_env::ScopedEnv) {
         let home = tempfile::tempdir().unwrap();
-        let env = crate::test_env::ScopedEnv::update([
+        let env = lpm_cli_test_support::test_env::ScopedEnv::update([
             ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
             ("LPM_FORCE_FILE_AUTH", Some("1".into())),
         ]);
@@ -794,86 +791,6 @@ mod tests {
         assert_eq!(second.unwrap().as_deref(), Some("vca_new"));
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(stored_tokens(), ("vca_new".into(), "vcr_new".into()));
-    }
-
-    #[test]
-    fn a_vercel_logout_forgets_the_remote_cache_checks_sessions_shows() {
-        use lpm_sessions::cache_check::{
-            CheckOutcome, RemoteCacheCheck, generation, read, record_if_current,
-        };
-
-        let (home, _env) = isolated_logins();
-        let root = lpm_common::LpmRoot::from_dir(home.path());
-        let account = "a".repeat(32);
-        let check = RemoteCacheCheck {
-            provider: "vercel".to_string(),
-            valid_until_ms: None,
-            account: account.clone(),
-            checked_at_ms: 42,
-            outcome: CheckOutcome::Failed,
-        };
-        assert!(record_if_current(&root, &check, &generation(&root).unwrap()).unwrap());
-
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(crate::commands::logout::revoke_and_clear_vercel_login_at(
-                "http://127.0.0.1:9",
-                true,
-            ))
-            .unwrap();
-
-        assert_eq!(
-            read(&root, &account),
-            None,
-            "the previous login's check still stands"
-        );
-    }
-
-    #[test]
-    fn a_logout_waits_for_a_refresh_in_flight_and_revokes_what_it_stored() {
-        let (_home, _env) = isolated_logins();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (server, _) = runtime.block_on(token_endpoint(vec![
-            granted("vca_new", "vcr_new").set_delay(Duration::from_millis(500)),
-        ]));
-        runtime.block_on(
-            wiremock::Mock::given(wiremock::matchers::path("/login/oauth/token/revoke"))
-                .respond_with(wiremock::ResponseTemplate::new(200))
-                .mount(&server),
-        );
-        store_oauth("vca_old", now() + 30, "vcr_old");
-        let session = Arc::new(OauthSession::new(
-            server.uri(),
-            "vca_old".into(),
-            now() + 30,
-        ));
-
-        let refreshing = {
-            let session = Arc::clone(&session);
-            runtime.spawn(async move { session.bearer().await })
-        };
-        runtime.block_on(async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            crate::commands::logout::revoke_and_clear_vercel_login_at(&server.uri(), true)
-                .await
-                .unwrap();
-        });
-
-        assert_eq!(runtime.block_on(refreshing).unwrap().unwrap(), "vca_new");
-        assert!(
-            stored_login().unwrap().is_none(),
-            "the refresh can't undo the logout"
-        );
-        let revoked = runtime
-            .block_on(server.received_requests())
-            .unwrap()
-            .into_iter()
-            .find(|request| request.url.path() == "/login/oauth/token/revoke")
-            .expect("the logout revoked the login");
-        assert!(
-            String::from_utf8_lossy(&revoked.body).contains("token=vcr_new"),
-            "the rotated refresh token is the one revoked"
-        );
     }
 
     #[test]
@@ -1116,11 +1033,14 @@ mod tests {
     #[test]
     fn another_app_s_client_id_turns_the_browser_login_on_ahead_of_lpm_s_own() {
         {
-            let _env = crate::test_env::ScopedEnv::update([(CLIENT_ID_OVERRIDE, None)]);
+            let _env =
+                lpm_cli_test_support::test_env::ScopedEnv::update([(CLIENT_ID_OVERRIDE, None)]);
             assert_eq!(client_id(), CLIENT_ID.map(ToOwned::to_owned));
         }
-        let _env =
-            crate::test_env::ScopedEnv::update([(CLIENT_ID_OVERRIDE, Some(" cl_try ".into()))]);
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([(
+            CLIENT_ID_OVERRIDE,
+            Some(" cl_try ".into()),
+        )]);
         assert_eq!(client_id().as_deref(), Some("cl_try"));
     }
 }

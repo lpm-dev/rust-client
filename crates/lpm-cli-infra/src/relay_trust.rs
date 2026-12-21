@@ -23,7 +23,7 @@ struct RelayTrustManifest {
     spki_sha256: Vec<String>,
 }
 
-pub(crate) fn pin_provider() -> lpm_tunnel::client::TunnelPinProvider {
+pub fn pin_provider() -> lpm_tunnel::client::TunnelPinProvider {
     lpm_tunnel::client::TunnelPinProvider::new(|| Box::pin(fetch_approved_pins()))
 }
 

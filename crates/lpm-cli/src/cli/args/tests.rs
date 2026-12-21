@@ -3954,3 +3954,62 @@ fn internal_update_check_hidden_subcommand_not_in_help() {
         "hidden subcommand must not appear in --help output"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn internal_cert_store_args_round_trip_through_cli_parsing() {
+    use lpm_cert::trust::WindowsRootStoreChange;
+    use lpm_cli_infra::cert::{CertStoreRequest, cert_store_request, internal_cert_store_args};
+
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("O'Brien & Co").join(".lpm-verified ca 1");
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    let (ca, _) = lpm_cert::ca::generate_ca_with_options(Default::default()).unwrap();
+    std::fs::write(&staged, &ca).unwrap();
+    let der = {
+        use base64::Engine as _;
+        let body: String = ca
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .unwrap()
+    };
+
+    for (change, expected) in [
+        (
+            WindowsRootStoreChange::Add {
+                path: staged,
+                sha256: "AB".repeat(32),
+            },
+            CertStoreRequest::Add {
+                der,
+                sha256: "AB".repeat(32),
+            },
+        ),
+        (
+            WindowsRootStoreChange::Remove {
+                sha1: "cd".repeat(20),
+            },
+            CertStoreRequest::Remove {
+                sha1: "cd".repeat(20),
+            },
+        ),
+    ] {
+        let args = internal_cert_store_args(&change).unwrap();
+        let argv = std::iter::once("lpm".to_string()).chain(args);
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Some(Commands::InternalCertStore(parsed_args)) = cli.command else {
+            panic!("expected InternalCertStore command");
+        };
+        let parsed = cert_store_request(
+            parsed_args.action,
+            parsed_args.certificate.as_deref(),
+            parsed_args.sha256.as_deref(),
+            parsed_args.sha1.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(parsed, expected);
+    }
+}

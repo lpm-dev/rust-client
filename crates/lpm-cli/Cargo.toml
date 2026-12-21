@@ -15,6 +15,7 @@ path = "src/main.rs"
 lpm-cli-approval = { workspace = true }
 lpm-cli-cache = { workspace = true }
 lpm-cli-config = { workspace = true }
+lpm-cli-infra = { workspace = true }
 lpm-cli-mcp = { workspace = true }
 lpm-cli-self-update = { workspace = true }
 lpm-cli-sessions = { workspace = true }
@@ -67,13 +68,11 @@ oxc_span = "=0.161.0"
 clap = { workspace = true, features = ["string"] }
 time = { workspace = true, features = ["local-offset"] }
 jiff = { workspace = true }
-fd-lock = { workspace = true }
 clap_complete = { workspace = true }
 cvss = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 reqwest = { workspace = true }
-http = { workspace = true }
 httpdate = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
@@ -92,7 +91,6 @@ dirs = { workspace = true }
 
 # Interactive prompts & terminal UI
 cliclack = { workspace = true }
-crossterm = "0.29"
 console = "0.16"
 
 # Browser open
@@ -174,7 +172,6 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
-    "Win32_UI_Shell",
 ] }
 
 [features]
@@ -223,6 +220,7 @@ flate2 = { workspace = true }
 lpm-cli-test-support = { workspace = true }
 lpm-cli-approval = { workspace = true, features = ["test-support"] }
 lpm-cli-config = { workspace = true, features = ["test-support"] }
+lpm-cli-infra = { workspace = true, features = ["test-support"] }
 lpm-cli-self-update = { workspace = true, features = ["test-support"] }
 lpm-sigstore = { workspace = true, features = ["test-support"] }
 p256 = { workspace = true }
@@ -248,9 +246,6 @@ async-trait = "0.1"
 # extractor against deterministic inputs, and issuers built from those
 # certificates. Same version as lpm-cert uses.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
-# A local TLS server that offers HTTP/2, for the remote cache's connection tests.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-tokio-rustls = "0.26"
 
 [lints]
 workspace = true

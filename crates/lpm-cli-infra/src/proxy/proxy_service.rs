@@ -5,7 +5,7 @@ use super::proxy_platform::{
     uninstall_privileged_forwarder_platform, uninstall_proxy_service_platform,
 };
 use super::resolve_start_options;
-use crate::install_ui;
+use lpm_cli_ui::install_ui;
 use lpm_common::LpmError;
 use lpm_common::paths::LpmRoot;
 use serde::{Deserialize, Serialize};

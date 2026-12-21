@@ -10,7 +10,7 @@ mod vercel;
 
 use answers::*;
 use config::*;
-pub(crate) use config::{
+pub use config::{
     remote_cache_requested, session_cache_account, session_task_cache_policy,
     session_task_cache_policy_from_snapshot,
 };
@@ -20,14 +20,14 @@ use integrity::*;
 use redirect::*;
 use status::*;
 pub use status::{cache_status_json, print_cache_status_human, status_for_project};
-pub(crate) use status::{fetch_lpm_account_status, forget_session_checks};
+pub use status::{fetch_lpm_account_status, forget_session_checks};
 use upload::*;
 use vercel::*;
 
-use crate::install_ui;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
+use lpm_cli_ui::install_ui;
 use lpm_common::{LpmError, LpmRoot, format_bytes};
 use lpm_http::USER_AGENT;
 use lpm_runner::lpm_json::RemoteCacheProvider;

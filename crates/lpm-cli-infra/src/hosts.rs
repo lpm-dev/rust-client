@@ -1,5 +1,5 @@
-use crate::elevation::ElevationError;
-use crate::install_ui;
+use lpm_cli_approval::elevation::ElevationError;
+use lpm_cli_ui::install_ui;
 use lpm_common::color::Painted;
 use lpm_common::{LpmError, UsageKind};
 use std::io::IsTerminal;
@@ -78,7 +78,7 @@ pub fn run_internal_hosts_file(
     expected_blocks: Option<usize>,
 ) -> Result<(), LpmError> {
     let action = internal_hosts_action(action, block_id, hosts, expected_blocks)?;
-    crate::privilege::require_effective_root("hosts-file")?;
+    lpm_cli_approval::privilege::require_effective_root("hosts-file")?;
     let path = lpm_runner::local_domains::system_hosts_file_path();
     match action {
         InternalHostsAction::Upsert { block_id, hosts } => {
@@ -251,7 +251,7 @@ fn run_privileged_hosts_helper(
     expected_blocks: Option<usize>,
 ) -> Result<(), ElevationError> {
     let args = internal_hosts_file_args(action, block_id, hosts, expected_blocks);
-    crate::elevation::run_current_exe_helper(
+    lpm_cli_approval::elevation::run_current_exe_helper(
         &args,
         "Password for LPM hosts-file update: ",
         "hosts-file",
@@ -294,7 +294,7 @@ fn required_block_id(block_id: Option<&str>) -> Result<&str, LpmError> {
 }
 
 /// The `internal-hosts-file --block-id` parser.
-pub(crate) fn parse_block_id(block_id: &str) -> Result<String, String> {
+pub fn parse_block_id(block_id: &str) -> Result<String, String> {
     if block_id.is_empty()
         || !block_id
             .bytes()
@@ -306,7 +306,7 @@ pub(crate) fn parse_block_id(block_id: &str) -> Result<String, String> {
 }
 
 /// The `internal-hosts-file --host` parser.
-pub(crate) fn parse_host(host: &str) -> Result<String, String> {
+pub fn parse_host(host: &str) -> Result<String, String> {
     let normalized = host.to_ascii_lowercase();
     if host.is_empty()
         || host
@@ -366,7 +366,7 @@ fn confirm_hosts_file_clean(
     let answer = cliclack::confirm("Clean LPM hosts entries now?")
         .initial_value(false)
         .interact()
-        .map_err(crate::prompt::prompt_err)?;
+        .map_err(lpm_cli_ui::prompt::prompt_err)?;
     if !answer {
         return Err(LpmError::ConfirmationDeclined(
             "hosts file cleanup declined; no entries were removed.".into(),
@@ -378,7 +378,7 @@ fn confirm_hosts_file_clean(
 fn print_field<T: install_ui::TerminalValue>(label: &'static str, value: T) {
     println!(
         "{}",
-        crate::install_ui::terminal_line!(
+        lpm_cli_ui::install_ui::terminal_line!(
             "    {} {}",
             install_ui::dim(&format!("{label:<12}")),
             value

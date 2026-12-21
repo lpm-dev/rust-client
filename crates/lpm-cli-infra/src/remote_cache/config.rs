@@ -228,9 +228,7 @@ pub(super) fn non_empty_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub(crate) fn remote_cache_requested(
-    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
-) -> bool {
+pub fn remote_cache_requested(lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>) -> bool {
     remote_cache_requested_from_config(lpm_config.and_then(|cfg| cfg.remote_cache.as_ref()))
 }
 
@@ -308,7 +306,7 @@ pub(super) fn registry_origin_for_auth(base_url: &str) -> Option<String> {
 /// The checkout's task cache policy as `lpm run` would apply it, resolved
 /// offline and without credentials, for `lpm sessions`, with its account
 /// keyed in `home`.
-pub(crate) fn session_task_cache_policy(
+pub fn session_task_cache_policy(
     home: &LpmRoot,
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     personal_overrides: bool,
@@ -327,7 +325,7 @@ pub(crate) fn session_task_cache_policy(
     )
 }
 
-pub(crate) fn session_task_cache_policy_from_snapshot(
+pub fn session_task_cache_policy_from_snapshot(
     home: &LpmRoot,
     snapshot: Option<&lpm_runner::passive_session::PassiveTaskCacheConfig>,
     personal_overrides: bool,
@@ -391,7 +389,7 @@ fn session_task_cache_policy_from_parts(
 /// `lpm cache status` files its check under it, so both resolve it here,
 /// from the same configuration and variables, without reading a login. A
 /// credential is tagged with `home`'s key.
-pub(crate) fn session_cache_account(
+pub fn session_cache_account(
     root: &LpmRoot,
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
 ) -> Result<String, String> {
@@ -501,7 +499,7 @@ pub(super) fn env_flag(name: &str) -> Option<bool> {
 pub(super) mod tests {
     use super::*;
 
-    pub(in crate::commands::remote_cache) fn cached_tasks_config(
+    pub(in crate::remote_cache) fn cached_tasks_config(
         remote: serde_json::Value,
     ) -> lpm_runner::lpm_json::LpmJsonConfig {
         serde_json::from_value(serde_json::json!({
@@ -518,7 +516,7 @@ pub(super) mod tests {
         session_task_cache_policy(&LpmRoot::from_env().unwrap(), Some(config), false)
     }
 
-    pub(in crate::commands::remote_cache) fn account_of(
+    pub(in crate::remote_cache) fn account_of(
         config: &lpm_runner::lpm_json::LpmJsonConfig,
     ) -> String {
         match policy_of(config).remote {
@@ -552,10 +550,10 @@ pub(super) mod tests {
         "GITHUB_SERVER_URL",
     ];
 
-    pub(in crate::commands::remote_cache) fn clean_env(
+    pub(in crate::remote_cache) fn clean_env(
         home: &std::path::Path,
         set: &[(&'static str, &str)],
-    ) -> crate::test_env::ScopedEnv {
+    ) -> lpm_cli_test_support::test_env::ScopedEnv {
         let mut vars: Vec<(&'static str, Option<std::ffi::OsString>)> = REMOTE_CACHE_VARIABLES
             .iter()
             .map(|name| (*name, None))
@@ -565,7 +563,7 @@ pub(super) mod tests {
             set.iter()
                 .map(|(name, value)| (*name, Some((*value).into()))),
         );
-        crate::test_env::ScopedEnv::update(vars)
+        lpm_cli_test_support::test_env::ScopedEnv::update(vars)
     }
 
     #[test]
@@ -880,7 +878,7 @@ pub(super) mod tests {
 
     #[test]
     fn project_config_remote_cache_url_cannot_capture_env_token_without_env_url() {
-        let _guard = crate::test_env::ScopedEnv::update([
+        let _guard = lpm_cli_test_support::test_env::ScopedEnv::update([
             ("LPM_REMOTE_CACHE", Some("1".into())),
             (
                 "LPM_REMOTE_CACHE_TOKEN",

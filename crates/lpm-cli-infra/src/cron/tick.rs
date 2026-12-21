@@ -16,10 +16,10 @@ use std::process::{Command, Stdio};
 /// without a hidden console so every child console program (`cmd`,
 /// `powershell`, `node`) flashes a visible terminal window and steals focus.
 #[cfg(any(test, windows))]
-pub(crate) const WINDOWS_CRON_CREATION_FLAGS: u32 = 0x0800_0000;
+pub const WINDOWS_CRON_CREATION_FLAGS: u32 = 0x0800_0000;
 
 /// Fast pre-clap argv matcher for `lpm internal-cron-tick --home <dir> [--now <epoch>]`.
-pub(crate) fn argv_fast_internal_cron_tick<I, S>(args: I) -> Option<(PathBuf, Option<i64>)>
+pub fn argv_fast_internal_cron_tick<I, S>(args: I) -> Option<(PathBuf, Option<i64>)>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -54,7 +54,7 @@ where
 const MAX_DISPATCHER_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Run one synchronous tick pass and return the process exit code.
-pub(crate) fn run_tick_sync(lpm_home: &Path, injected_now: Option<i64>) -> i32 {
+pub fn run_tick_sync(lpm_home: &Path, injected_now: Option<i64>) -> i32 {
     let now_utc = injected_now.unwrap_or_else(current_utc_secs);
     let store = lpm_cron::CronStore::new(lpm_home);
     cap_dispatcher_logs(store.root());
@@ -193,7 +193,7 @@ fn cap_dispatcher_logs(cron_dir: &Path) {
     }
 }
 
-pub(crate) fn current_utc_secs() -> i64 {
+pub fn current_utc_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
