@@ -1,4 +1,3 @@
-#[cfg(not(windows))]
 use cap_fs_ext::DirExt as _;
 use cap_std::fs::Dir;
 use std::ffi::{OsStr, OsString};
@@ -81,8 +80,6 @@ pub fn directory_identity(_directory: &Dir) -> std::io::Result<DirectoryIdentity
 /// Opens an existing absolute directory path without following symlinks at any
 /// component beneath its filesystem root.
 pub fn open_directory_nofollow(path: &std::path::Path) -> std::io::Result<Dir> {
-    use cap_fs_ext::DirExt as _;
-
     if !path.is_absolute() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -954,6 +951,54 @@ mod tests {
         assert!(
             directory_identity(&visible_replacement).unwrap() == replacement_identity,
             "replacement source path changed"
+        );
+    }
+
+    #[test]
+    fn open_directory_nofollow_rejects_relative_and_parent_components() {
+        let relative = open_directory_nofollow(std::path::Path::new("relative/dir"));
+        assert_eq!(
+            relative.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let real_root = root.path().canonicalize().unwrap();
+        let child = real_root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let traversal = open_directory_nofollow(&child.join("..").join("child"));
+        assert_eq!(
+            traversal.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+
+        let opened = open_directory_nofollow(&child).expect("clean absolute directory opens");
+        let direct = Dir::open_ambient_dir(&child, cap_std::ambient_authority()).unwrap();
+        assert_eq!(
+            directory_identity(&opened).unwrap(),
+            directory_identity(&direct).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_directory_nofollow_rejects_leaf_and_intermediate_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let real_root = root.path().canonicalize().unwrap();
+        let target = real_root.join("target");
+        let nested = target.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let link = real_root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(
+            open_directory_nofollow(&link).is_err(),
+            "leaf symlink must be rejected"
+        );
+        assert!(
+            open_directory_nofollow(&link.join("nested")).is_err(),
+            "intermediate symlink must be rejected"
         );
     }
 }

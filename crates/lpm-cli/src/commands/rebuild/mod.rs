@@ -151,6 +151,10 @@ fn rebuild_store_version(
 }
 
 /// Pre-evaluated `--query` match set passed from `lpm-cli` into `rebuild::run`.
+///
+/// Callers supplying a matcher must evaluate `--query` under the project
+/// install lock after preserving `denyAll` and verifying `require_decided()`,
+/// because `rebuild::run` only intersects matched locked packages.
 pub trait RebuildQueryMatcher: Send + Sync {
     fn selector(&self) -> &str;
     fn is_empty(&self) -> bool;

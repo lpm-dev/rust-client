@@ -236,12 +236,6 @@ fn explicit_install_targets(command: Option<&Commands>) -> usize {
     }
 }
 
-/// Keeps the project's `.lpm` and the LPM home, `active`, out of git after
-/// any command, whichever path wrote state there. A project `.lpm` that is
-/// an LPM home, as [`lpm_workspace::lpm_home_at_project_state`] finds for
-/// the user whose home directory is `user_home`, is left to that home: a
-/// command run from the home directory under another `LPM_HOME` must not
-/// change the real one.
 const WORKSPACE_INSTALL_MAX_WORKERS: usize = 8;
 const WORKSPACE_FROZEN_INSTALL_MAX_WORKERS: usize = 6;
 

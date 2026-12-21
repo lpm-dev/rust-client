@@ -400,6 +400,10 @@ fn resolve_chain(
     Ok(merge(project, global))
 }
 
+/// Display-only merge of raw project and global `[sandbox]` tables (used by
+/// `lpm config effective`). This skips security approval and managed floor
+/// enforcement; callers enforcing sandbox posture must use
+/// [`resolve_sandbox_mode_from_chain`] or [`resolve_sandbox_mode_with_security`].
 pub fn load_sandbox_options_from_tables(
     project: &toml::map::Map<String, toml::Value>,
     global: &lpm_cli_config::GlobalConfig,
@@ -564,6 +568,10 @@ mod tests {
         let env = lpm_cli_test_support::test_env::ScopedEnv::set([
             ("HOME", dir.path().as_os_str().to_owned()),
             ("LPM_HOME", dir.path().join(".lpm").into_os_string()),
+            (
+                "LPM_SECURITY_DIR",
+                dir.path().join(".lpm").join("security").into_os_string(),
+            ),
             (
                 "LPM_TEST_SECURITY_SECRET_HEX",
                 std::ffi::OsString::from(

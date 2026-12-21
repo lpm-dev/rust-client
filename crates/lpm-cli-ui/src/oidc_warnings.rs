@@ -16,6 +16,8 @@ static SPENT_BY_THE_FIREWALL: std::sync::Mutex<FirewallSpend> =
     std::sync::Mutex::new(FirewallSpend::Unspent);
 
 /// Resets the firewall spend warning state for unit tests.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub fn reset_spent_by_the_firewall() {
     *SPENT_BY_THE_FIREWALL
         .lock()

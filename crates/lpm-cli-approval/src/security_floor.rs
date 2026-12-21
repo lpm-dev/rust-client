@@ -911,6 +911,7 @@ mod tests {
 
     #[test]
     fn suppressions_are_deduped() {
+        let _env = lpm_cli_test_support::test_env::lock_env();
         clear_recorded_suppressions_for_tests();
         let record = SuppressionRecord::new(
             GuardedControl::CooldownWindow,
@@ -928,6 +929,7 @@ mod tests {
 
     #[test]
     fn deferred_suppression_warnings_discard_on_drop_and_keep_on_flush() {
+        let _env = lpm_cli_test_support::test_env::lock_env();
         clear_recorded_suppressions_for_tests();
         let record = SuppressionRecord::new(
             GuardedControl::CooldownWindow,

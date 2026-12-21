@@ -867,10 +867,7 @@ struct WorkspaceSyncNoopState {
     targets: Vec<WorkspaceSyncNoopTarget>,
 }
 
-fn current_platform_key() -> String {
-    let p = lpm_store::v2::PlatformTuple::current();
-    format!("{}/{}/{}", p.os, p.cpu, p.libc.as_deref().unwrap_or("none"))
-}
+use crate::install_state::current_platform_key;
 
 pub(crate) struct WorkspaceSyncNoopHit {
     pub(crate) targets: Vec<WorkspaceSyncNoopTarget>,

@@ -35,6 +35,10 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Threading",
 ] }
 
+[features]
+# Exposes opt-in unit-test hooks for downstream `lpm-cli` tests.
+test-support = []
+
 [dev-dependencies]
 lpm-cli-test-support = { workspace = true }
 tracing = { workspace = true }

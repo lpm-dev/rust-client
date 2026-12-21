@@ -200,7 +200,8 @@ mod tests {
 
     fn scoped_home_with_security(dir: &Path) -> lpm_cli_test_support::test_env::ScopedEnv {
         lpm_cli_test_support::test_env::ScopedEnv::set([
-            ("HOME", std::ffi::OsString::from(dir.to_str().unwrap())),
+            ("HOME", dir.as_os_str().to_owned()),
+            ("LPM_HOME", dir.join(".lpm").into_os_string()),
             (
                 "LPM_SECURITY_DIR",
                 dir.join("security").as_os_str().to_owned(),
@@ -449,27 +450,26 @@ mod tests {
         // Project says triage; CLI forces allow; CLI must win.
         write_pkg_json(dir.path(), r#"{"lpm": {"scriptPolicy": "triage"}}"#);
         let cfg = ScriptPolicyConfig::from_package_json(dir.path());
-        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
-            "HOME",
-            std::ffi::OsString::from(dir.path().to_str().unwrap()),
-        )]);
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").into_os_string()),
+        ]);
         let resolved = resolve_script_policy(Some(ScriptPolicy::Allow), &cfg);
         assert_eq!(resolved, ScriptPolicy::Allow);
     }
 
     #[test]
     fn resolve_project_wins_over_global() {
-        // Setting `HOME` to a temp dir isolates the global-config read;
-        // without a global config there, the project-level value must
+        // Setting `HOME` and `LPM_HOME` to a temp dir isolates the global-config
+        // read; without a global config there, the project-level value must
         // win on its own.
         let dir = tempdir().unwrap();
         write_pkg_json(dir.path(), r#"{"lpm": {"scriptPolicy": "triage"}}"#);
         let cfg = ScriptPolicyConfig::from_package_json(dir.path());
-        // Clear HOME so GlobalConfig::load finds nothing.
-        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
-            "HOME",
-            std::ffi::OsString::from(dir.path().to_str().unwrap()),
-        )]);
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").into_os_string()),
+        ]);
         let resolved = resolve_script_policy(None, &cfg);
         assert_eq!(resolved, ScriptPolicy::Triage);
     }
@@ -479,12 +479,10 @@ mod tests {
         let dir = tempdir().unwrap();
         write_pkg_json(dir.path(), r#"{}"#);
         let cfg = ScriptPolicyConfig::from_package_json(dir.path());
-        // Isolate HOME so any developer's real ~/.lpm/config.toml
-        // doesn't leak into this test.
-        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([(
-            "HOME",
-            std::ffi::OsString::from(dir.path().to_str().unwrap()),
-        )]);
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").into_os_string()),
+        ]);
         let resolved = resolve_script_policy(None, &cfg);
         assert_eq!(resolved, ScriptPolicy::Deny);
     }

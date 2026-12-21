@@ -24,6 +24,12 @@ pub fn keep_state_ignored_at_exit() {
     keep_project_state_ignored(&project_dir, active.as_ref(), user_home.as_deref());
 }
 
+/// Keeps the project's `.lpm` and the LPM home, `active`, out of git after
+/// any command, whichever path wrote state there. A project `.lpm` that is
+/// an LPM home, as [`lpm_workspace::lpm_home_at_project_state`] finds for
+/// the user whose home directory is `user_home`, is left to that home: a
+/// command run from the home directory under another `LPM_HOME` must not
+/// change the real one.
 pub fn keep_project_state_ignored(
     project_dir: &std::path::Path,
     active: Option<&lpm_common::LpmRoot>,

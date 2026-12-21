@@ -349,7 +349,7 @@ async fn assert_network_denied(
     //
     // DX-doc walkthroughs W3 / W6 / W8 all require this announcement
     // regardless of source. The unit tests in
-    // `crates/lpm-cli/src/sandbox_config.rs::tests::strict_banner_*`
+    // `crates/lpm-cli-approval/src/sandbox_config.rs::tests::strict_banner_*`
     // pin the decision logic; this end-to-end assertion proves the
     // wiring from resolver → banner-emit site is intact.
     assert!(
