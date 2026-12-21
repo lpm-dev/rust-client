@@ -214,12 +214,15 @@ pub fn create_project_state_subdir_file(
     let subdir_dir = match state_dir.open_dir_nofollow(subdir) {
         Ok(dir) => dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = cap_std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use cap_std::fs::DirBuilderExt as _;
+                let mut builder = cap_std::fs::DirBuilder::new();
                 builder.mode(0o700);
-            }
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = cap_std::fs::DirBuilder::new();
             match state_dir.create_dir_with(subdir, &builder) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
