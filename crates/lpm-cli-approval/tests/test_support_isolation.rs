@@ -149,7 +149,10 @@ fn test_support_feature_keeps_security_overrides_disabled_until_opted_in() {
                 let default_policy =
                     std::path::Path::new(r"C:\ProgramData\lpm\security-policy.toml");
                 assert!(
-                    default_policy.exists(),
+                    !matches!(
+                        std::fs::symlink_metadata(default_policy),
+                        Err(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+                    ),
                     "release build without opt-in hit unexpected managed policy error with no host policy: {err}"
                 );
             }
