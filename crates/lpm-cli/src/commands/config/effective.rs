@@ -87,24 +87,36 @@ impl EffectiveConfig {
                 &package_json_value,
             )?;
         let posture = crate::security_approval::load_effective_authorized_posture()?;
-        let workspace_root = crate::workspace_discovery_cache::find_workspace_root(&project_dir)
+        let workspace_location = lpm_workspace::find_workspace_location_with_package(&project_dir)
             .map_err(|error| LpmError::Workspace(error.to_string()))?;
-        let workspace_detected = workspace_root.is_some();
-        let workspace_root = workspace_root.as_deref().unwrap_or(project_dir.as_path());
-        let root_package_storage;
-        let root_package = if workspace_root == project_dir {
+        let (workspace_detected, owned_workspace_root, owned_root_package_storage) =
+            match workspace_location {
+                Some((location, root_pkg)) if location.undeclared_project.is_none() => {
+                    (true, Some(location.root), Some(root_pkg))
+                }
+                Some(_) => (true, None, None),
+                None => (false, None, None),
+            };
+        let workspace_root = owned_workspace_root
+            .as_deref()
+            .unwrap_or(project_dir.as_path());
+        let is_same_root = lpm_workspace::is_same_directory(workspace_root, &project_dir);
+        let root_package = if is_same_root {
             &package_json
         } else {
-            root_package_storage =
-                crate::workspace_discovery_cache::read_workspace_root_package(workspace_root)
-                    .map_err(|error| LpmError::Workspace(error.to_string()))?;
-            &root_package_storage
+            owned_root_package_storage.as_ref().unwrap_or(&package_json)
         };
         let workspace_toml_path = workspace_root.join("lpm.toml");
         let workspace_toml_storage;
-        let workspace_toml = if workspace_root == project_dir {
+        let workspace_toml = if is_same_root {
             &project_toml
         } else {
+            if !project_toml.is_empty() {
+                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                    &project_toml_path,
+                    workspace_root,
+                );
+            }
             workspace_toml_storage = read_optional_toml_table(&workspace_toml_path)?;
             &workspace_toml_storage
         };
@@ -114,6 +126,9 @@ impl EffectiveConfig {
             &mut entries,
             &project_toml,
             &project_toml_path,
+            workspace_toml,
+            &workspace_toml_path,
+            is_same_root,
             &global,
             &global_path,
             &user_source,
@@ -123,6 +138,9 @@ impl EffectiveConfig {
             ScriptEntryContext {
                 project_dir: &project_dir,
                 project: &project_toml,
+                workspace_toml,
+                workspace_toml_path: &workspace_toml_path,
+                is_same_root,
                 package_json: &package_json_value,
                 script_config: &script_config,
                 global: &global,
@@ -280,41 +298,69 @@ fn push_entry_row(table: &mut install_ui::Table, entry: &EffectiveConfigEntry, k
     ]);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_save_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
     project: &toml::map::Map<String, toml::Value>,
     project_path: &Path,
+    workspace: &toml::map::Map<String, toml::Value>,
+    workspace_path: &Path,
+    is_same_root: bool,
     global: &GlobalConfig,
     global_path: &Path,
     user_source: &str,
 ) -> Result<(), LpmError> {
     let project_prefix = read_save_prefix(project, project_path)?;
+    let workspace_prefix = if is_same_root {
+        None
+    } else {
+        read_save_prefix(workspace, workspace_path)?
+    };
     let global_prefix = read_save_prefix(global.table(), global_path)?;
     let prefix = project_prefix
+        .or(workspace_prefix)
         .or(global_prefix)
         .unwrap_or(crate::save_spec::SavePrefix::Caret)
         .as_str();
     let project_exact = read_optional_bool_from_table(project, "save-exact", project_path)?;
+    let workspace_exact = if is_same_root {
+        None
+    } else {
+        read_optional_bool_from_table(workspace, "save-exact", workspace_path)?
+    };
     let global_exact = read_optional_bool_from_table(global.table(), "save-exact", global_path)?;
-    let save_exact = project_exact.or(global_exact).unwrap_or(false);
+    let save_exact = project_exact
+        .or(workspace_exact)
+        .or(global_exact)
+        .unwrap_or(false);
+    let prefix_source = if project.contains_key("save-prefix") {
+        PROJECT_TOML_SOURCE
+    } else if !is_same_root && workspace.contains_key("save-prefix") {
+        "workspace lpm.toml"
+    } else if global.get_value("save-prefix").is_some() {
+        user_source
+    } else {
+        DEFAULT_SOURCE
+    };
+    let exact_source = if project.contains_key("save-exact") {
+        PROJECT_TOML_SOURCE
+    } else if !is_same_root && workspace.contains_key("save-exact") {
+        "workspace lpm.toml"
+    } else if global.get_value("save-exact").is_some() {
+        user_source
+    } else {
+        DEFAULT_SOURCE
+    };
     entries.push(EffectiveConfigEntry::new(
         "save-prefix",
         prefix,
-        first_source(
-            project.contains_key("save-prefix"),
-            global.get_value("save-prefix").is_some(),
-            user_source,
-        ),
+        prefix_source,
         GROUP_SAVE,
     ));
     entries.push(EffectiveConfigEntry::new(
         "save-exact",
         save_exact,
-        first_source(
-            project.contains_key("save-exact"),
-            global.get_value("save-exact").is_some(),
-            user_source,
-        ),
+        exact_source,
         GROUP_SAVE,
     ));
     Ok(())
@@ -323,6 +369,9 @@ fn add_save_entries(
 struct ScriptEntryContext<'a> {
     project_dir: &'a Path,
     project: &'a toml::map::Map<String, toml::Value>,
+    workspace_toml: &'a toml::map::Map<String, toml::Value>,
+    workspace_toml_path: &'a Path,
+    is_same_root: bool,
     package_json: &'a serde_json::Value,
     script_config: &'a crate::script_policy_config::ScriptPolicyConfig,
     global: &'a GlobalConfig,
@@ -338,6 +387,9 @@ fn add_script_entries(
     let ScriptEntryContext {
         project_dir,
         project,
+        workspace_toml,
+        workspace_toml_path,
+        is_same_root,
         package_json,
         script_config,
         global,
@@ -415,12 +467,15 @@ fn add_script_entries(
         GROUP_SCRIPTS,
     ));
 
-    let (sandbox_options, sandbox_mode) = crate::sandbox_config::load_sandbox_options_from_tables(
-        project,
-        global,
-        &project_dir.join("lpm.toml").display().to_string(),
-        &global_path.display().to_string(),
-    )?;
+    let (sandbox_options, sandbox_mode) =
+        crate::sandbox_config::load_sandbox_options_from_tables_with_workspace(
+            project,
+            (!is_same_root).then_some(workspace_toml),
+            global,
+            &project_dir.join("lpm.toml").display().to_string(),
+            &workspace_toml_path.display().to_string(),
+            &global_path.display().to_string(),
+        )?;
     let env_strict = env_bool("LPM_STRICT_SANDBOX") == Some(true);
     let candidate_mode = if env_strict {
         crate::sandbox_config::ResolvedSandboxMode::Strict
@@ -430,7 +485,13 @@ fn add_script_entries(
     let candidate_mode_source = if env_strict {
         "LPM_STRICT_SANDBOX"
     } else {
-        nested_source(project, global.table(), &["sandbox", "mode"], user_source)
+        nested_source_with_workspace(
+            project,
+            (!is_same_root).then_some(workspace_toml),
+            global.table(),
+            &["sandbox", "mode"],
+            user_source,
+        )
     };
     let (sandbox_mode, sandbox_mode_source) = select_security_value(
         candidate_mode,
@@ -446,8 +507,9 @@ fn add_script_entries(
         GROUP_SCRIPTS,
     ));
 
-    let allow_degraded_source = nested_source(
+    let allow_degraded_source = nested_source_with_workspace(
         project,
+        (!is_same_root).then_some(workspace_toml),
         global.table(),
         &["sandbox", "allow-degraded"],
         user_source,
@@ -1510,17 +1572,12 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
 
-    if global.get_value("linker").is_some() && global.get_str("linker").is_none() {
-        return Err(invalid_global_value(
-            global_path,
-            "linker",
-            "isolated | hoisted",
-        ));
-    }
+    let owned_root_pkg = workspace_root_for_verify.map(|_| root_package);
     let (linker, linker_source) =
-        crate::linker_config::resolve_effective_linker_with_source_and_workspace(
+        crate::linker_config::resolve_effective_linker_with_source_and_workspace_root(
             None,
             package,
+            owned_root_pkg,
             global,
             workspace_detected,
         )
@@ -1530,9 +1587,12 @@ fn add_install_entries(
         linker.as_str(),
         match linker_source {
             crate::linker_config::LinkerModeSource::CliFlag => "--linker",
-            crate::linker_config::LinkerModeSource::GlobalConfig => user_source,
             crate::linker_config::LinkerModeSource::EnvVar => "LPM_LINKER",
             crate::linker_config::LinkerModeSource::PackageJson => PACKAGE_JSON_SOURCE,
+            crate::linker_config::LinkerModeSource::WorkspacePackageJson => {
+                WORKSPACE_PACKAGE_JSON_SOURCE
+            }
+            crate::linker_config::LinkerModeSource::GlobalConfig => user_source,
             crate::linker_config::LinkerModeSource::WorkspaceAutoDetected => {
                 "workspace auto-detection"
             }
@@ -1758,19 +1818,7 @@ fn read_package_json(
 }
 
 fn read_optional_toml_table(path: &Path) -> Result<toml::map::Map<String, toml::Value>, LpmError> {
-    let content =
-        match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(toml::map::Map::new()),
-            Err(error) => return Err(LpmError::Config(error.to_string())),
-        };
-    let parsed: toml::Value = toml::from_str(&content).map_err(|error| {
-        LpmError::Config(format!("failed to parse {}: {error}", path.display()))
-    })?;
-    parsed
-        .as_table()
-        .cloned()
-        .ok_or_else(|| LpmError::Config(format!("{} must contain a TOML table", path.display())))
+    Ok(lpm_cli_config::project_config::load_project_toml_table(path)?.unwrap_or_default())
 }
 
 fn global_source_label() -> String {
@@ -1983,24 +2031,26 @@ fn json_string_array(value: &serde_json::Value, source: &str) -> Result<Vec<Stri
         .collect()
 }
 
-fn first_source(project: bool, user: bool, user_source: &str) -> &str {
-    if project {
-        PROJECT_TOML_SOURCE
-    } else if user {
-        user_source
-    } else {
-        DEFAULT_SOURCE
-    }
-}
-
 fn nested_source<'a>(
     project: &toml::map::Map<String, toml::Value>,
     global: &toml::map::Map<String, toml::Value>,
     path: &[&str],
     user_source: &'a str,
 ) -> &'a str {
+    nested_source_with_workspace(project, None, global, path, user_source)
+}
+
+fn nested_source_with_workspace<'a>(
+    project: &toml::map::Map<String, toml::Value>,
+    workspace: Option<&toml::map::Map<String, toml::Value>>,
+    global: &toml::map::Map<String, toml::Value>,
+    path: &[&str],
+    user_source: &'a str,
+) -> &'a str {
     if nested_value(project, path).is_some() {
         PROJECT_TOML_SOURCE
+    } else if workspace.is_some_and(|table| nested_value(table, path).is_some()) {
+        WORKSPACE_TOML_SOURCE
     } else if nested_value(global, path).is_some() {
         user_source
     } else {

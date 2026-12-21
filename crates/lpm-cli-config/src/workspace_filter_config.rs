@@ -84,7 +84,7 @@ fn looks_like_bare_name(raw: &str) -> bool {
 fn read_project_changed_files_ignore_patterns_from_file(
     path: &Path,
 ) -> Result<Option<Vec<String>>, LpmError> {
-    let Some(table) = read_toml_table(path)? else {
+    let Some(table) = crate::project_config::load_project_toml_table(path)? else {
         return Ok(None);
     };
 
@@ -107,7 +107,7 @@ fn read_project_changed_files_ignore_patterns_from_file(
 }
 
 fn read_project_test_patterns_from_file(path: &Path) -> Result<Option<Vec<String>>, LpmError> {
-    let Some(table) = read_toml_table(path)? else {
+    let Some(table) = crate::project_config::load_project_toml_table(path)? else {
         return Ok(None);
     };
 
@@ -127,25 +127,6 @@ fn read_project_test_patterns_from_file(path: &Path) -> Result<Option<Vec<String
     };
 
     parse_changed_files_ignore_patterns(path, TEST_PATTERN_PROJECT_KEY, value).map(Some)
-}
-
-fn read_toml_table(path: &Path) -> Result<Option<toml::map::Map<String, toml::Value>>, LpmError> {
-    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(LpmError::Config(error.to_string())),
-    };
-    let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
-
-    match parsed {
-        toml::Value::Table(table) => Ok(Some(table)),
-        _ => Err(LpmError::Config(format!(
-            "{} must be a TOML table at the top level",
-            path.display()
-        ))),
-    }
 }
 
 fn parse_changed_files_ignore_patterns(

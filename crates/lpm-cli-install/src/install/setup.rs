@@ -114,6 +114,18 @@ pub(super) fn prepare_install_setup_context(
     let timing_detail_mode = TimingDetailMode::from_env();
     let emit_timing = crate::json_contract::install_timing_requested(input.timing);
     let global_config = lpm_cli_config::GlobalConfig::load_checked()?;
+    lpm_cli_config::project_config::validate_project_toml_dir(input.project_dir)?;
+    if !lpm_workspace::is_same_directory(input.policy_project_dir, input.project_dir) {
+        lpm_cli_config::project_config::validate_project_toml_dir(input.policy_project_dir)?;
+    }
+    if let Ok(Some(ws)) =
+        crate::workspace_discovery_cache::find_project_workspace(input.project_dir)
+        && ws.declared
+        && !lpm_workspace::is_same_directory(&ws.root, input.project_dir)
+        && !lpm_workspace::is_same_directory(&ws.root, input.policy_project_dir)
+    {
+        lpm_cli_config::project_config::validate_project_toml_dir(&ws.root)?;
+    }
     let object_integrity_policy = lpm_cli_config::resolve_object_integrity_policy(&global_config)?;
     let verify_registry_signatures = registry_signature_verification_enabled(&global_config);
     let registry_signature_timings = timing_detail_mode

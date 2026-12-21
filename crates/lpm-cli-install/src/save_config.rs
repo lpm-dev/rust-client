@@ -69,14 +69,29 @@ impl SaveConfigLoader {
     /// through to the next tier.
     pub fn load_for_project(project_dir: &Path) -> Result<SaveConfig, LpmError> {
         let project_path = project_dir.join("lpm.toml");
-        let project = read_save_keys_from_file(&project_path)?;
+        let project = read_save_keys_from_project_file(&project_path)?;
+        let workspace = match crate::workspace_discovery_cache::find_project_workspace(project_dir)
+        {
+            Ok(Some(ws))
+                if ws.declared && !lpm_workspace::is_same_directory(&ws.root, project_dir) =>
+            {
+                if project.save_prefix.is_some() || project.save_exact.is_some() {
+                    lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                        &project_path,
+                        &ws.root,
+                    );
+                }
+                read_save_keys_from_project_file(&ws.root.join("lpm.toml"))?
+            }
+            _ => RawSaveKeys::default(),
+        };
 
         let global = match global_config_path() {
-            Some(ref p) => read_save_keys_from_file(p)?,
+            Some(ref p) => read_save_keys_from_global_file(p)?,
             None => RawSaveKeys::default(),
         };
 
-        Ok(merge(project, global))
+        Ok(merge_layers(project, workspace, global))
     }
 }
 
@@ -95,10 +110,14 @@ struct RawSaveKeys {
     save_exact: Option<bool>,
 }
 
-/// Read the save keys from a single TOML file. Missing file →
-/// empty `RawSaveKeys`. Malformed file or invalid value → error with
-/// the file path baked in for diagnostics.
-fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
+fn read_save_keys_from_project_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
+    let Some(table) = lpm_cli_config::project_config::load_project_toml_table(path)? else {
+        return Ok(RawSaveKeys::default());
+    };
+    read_save_keys_from_table(&table, path)
+}
+
+fn read_save_keys_from_global_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
     let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
     {
         Ok(raw) => raw,
@@ -121,6 +140,13 @@ fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
         }
     };
 
+    read_save_keys_from_table(&table, path)
+}
+
+fn read_save_keys_from_table(
+    table: &toml::map::Map<String, toml::Value>,
+    path: &Path,
+) -> Result<RawSaveKeys, LpmError> {
     let mut keys = RawSaveKeys::default();
 
     if let Some(value) = table.get("save-prefix") {
@@ -146,10 +172,6 @@ fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
             ))
         })?);
     }
-
-    // deliberately accepts unknown keys without warning. Other
-    // commands write to the same `~/.lpm/config.toml` (linker, no_skills,
-    // etc.) and we don't want this loader to fail on those keys.
 
     Ok(keys)
 }
@@ -185,10 +207,22 @@ pub fn coerce_bool(value: &toml::Value) -> Option<bool> {
 /// Merge per-project and per-global key snapshots into a final
 /// `SaveConfig`. Per-project always wins over global; either may
 /// contribute partially.
+#[cfg(test)]
 fn merge(project: RawSaveKeys, global: RawSaveKeys) -> SaveConfig {
+    merge_layers(project, RawSaveKeys::default(), global)
+}
+
+fn merge_layers(project: RawSaveKeys, workspace: RawSaveKeys, global: RawSaveKeys) -> SaveConfig {
     SaveConfig {
-        save_prefix: project.save_prefix.or(global.save_prefix),
-        save_exact: project.save_exact.or(global.save_exact).unwrap_or(false),
+        save_prefix: project
+            .save_prefix
+            .or(workspace.save_prefix)
+            .or(global.save_prefix),
+        save_exact: project
+            .save_exact
+            .or(workspace.save_exact)
+            .or(global.save_exact)
+            .unwrap_or(false),
     }
 }
 
@@ -205,6 +239,10 @@ mod tests {
     }
 
     // ── read_save_keys_from_file ─────────────────────────────────
+
+    fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
+        read_save_keys_from_project_file(path)
+    }
 
     #[test]
     fn missing_file_returns_empty_keys() {
@@ -393,13 +431,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_silently_accepted() {
+    fn global_config_accepts_other_keys_while_project_lpm_toml_rejects_unknown_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lpm.toml");
-        // Other commands (linker, noSkills, etc.) write to the same
-        // ~/.lpm/config.toml. must not error on those keys.
+        let global_path = dir.path().join("config.toml");
         write_config(
-            &path,
+            &global_path,
             r#"
 save-prefix = "^"
 linker = "isolated"
@@ -407,8 +443,19 @@ noSkills = true
 some-future-key = 42
 "#,
         );
-        let result = read_save_keys_from_file(&path).unwrap();
+        let result = read_save_keys_from_global_file(&global_path).unwrap();
         assert_eq!(result.save_prefix, Some(SavePrefix::Caret));
+
+        let project_path = dir.path().join("lpm.toml");
+        write_config(
+            &project_path,
+            "save-prefix = \"^\"\nlinker = \"isolated\"\n",
+        );
+        let err = read_save_keys_from_project_file(&project_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown key `linker`"), "{err}");
+        assert!(err.contains("package.json"), "{err}");
     }
 
     #[test]
@@ -569,6 +616,28 @@ some-future-key = 42
         let _home_lock = scoped_home_dir();
         let err = SaveConfigLoader::load_for_project(project_dir.path()).unwrap_err();
         assert!(err.to_string().contains("lpm.toml"));
+    }
+
+    #[test]
+    fn load_for_project_inherits_save_policy_from_owning_workspace_root_lpm_toml() {
+        let root = tempfile::tempdir().unwrap();
+        write_config(
+            &root.path().join("package.json"),
+            r#"{"name":"mono","private":true,"workspaces":["packages/*"]}"#,
+        );
+        write_config(
+            &root.path().join("lpm.toml"),
+            "save-prefix = \"~\"\nsave-exact = true\n",
+        );
+        let member = root.path().join("packages").join("app");
+        write_config(
+            &member.join("package.json"),
+            r#"{"name":"@mono/app","version":"1.0.0"}"#,
+        );
+        let _home_lock = scoped_home_dir();
+        let cfg = SaveConfigLoader::load_for_project(&member).unwrap();
+        assert_eq!(cfg.save_prefix, Some(SavePrefix::Tilde));
+        assert!(cfg.save_exact);
     }
 
     #[test]

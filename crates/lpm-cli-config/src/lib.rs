@@ -11,6 +11,7 @@ pub mod migration_warnings;
 pub mod npm_firewall_config;
 pub mod precedence;
 pub mod prefer_offline_config;
+pub mod project_config;
 pub mod release_age_config;
 pub mod sandbox_config;
 pub mod script_policy_config;

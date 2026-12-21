@@ -338,14 +338,18 @@ fn check_omit_install_state(
     let Some(pkg) = package else {
         return Some((false, omit_policy));
     };
-    let Ok((linker_mode, _)) =
+    let Ok((linker_mode, _)) = (if workspace_detected
+        && pkg.lpm.as_ref().and_then(|l| l.linker.as_deref()).is_none()
+    {
+        crate::linker_config::resolve_effective_linker_with_source(None, pkg, global, project_dir)
+    } else {
         crate::linker_config::resolve_effective_linker_with_source_and_workspace(
             None,
             pkg,
             global,
             workspace_detected,
         )
-    else {
+    }) else {
         return Some((false, omit_policy));
     };
     let Ok(object_integrity_policy) =

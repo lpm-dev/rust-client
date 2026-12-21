@@ -226,10 +226,9 @@ pub async fn run_with_options(
     // CLI-level override for strict peer-dependency handling. `None`
     // falls through to package.json / global config / default.
     strict_peer_dependencies_override: Option<bool>,
-    // Already-resolved linker override from CLI / `~/.lpm/config.toml` / env.
-    // `None` means fall through to `package.json > lpm > linker` (which is
-    // validated against `lpm_linker::LinkerMode::parse_str` inside the
-    // install pipeline) and finally the default isolated layout.
+    // Optional CLI `--linker` override. `None` falls through to `LPM_LINKER`,
+    // `package.json > lpm > linker`, `~/.lpm/config.toml > linker`, workspace
+    // auto-detection, and finally the default hoisted layout.
     linker_override: Option<lpm_linker::LinkerMode>,
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
     no_security_summary: bool,

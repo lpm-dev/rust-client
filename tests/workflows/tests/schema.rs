@@ -94,6 +94,33 @@ fn schema_lpm_config_json_emits_hand_authored_schema_with_id() {
     );
 }
 
+#[test]
+fn schema_lpm_toml_emits_valid_json_schema_with_public_id() {
+    let project = TempProject::empty(r#"{"name":"schema","version":"1.0.0"}"#);
+
+    let output = lpm(&project)
+        .args(["schema", "lpm.toml"])
+        .output()
+        .expect("failed to run lpm schema lpm.toml");
+
+    assert!(
+        output.status.success(),
+        "lpm schema lpm.toml failed\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let parsed: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("schema output must be valid JSON: {e}\n---\n{stdout}"));
+
+    assert_eq!(
+        parsed["$id"].as_str(),
+        Some("https://cli.lpm.dev/schemas/lpm.toml.json"),
+        "lpm.toml schema must declare its public $id, got:\n{parsed}",
+    );
+    assert_eq!(parsed["additionalProperties"].as_bool(), Some(false));
+}
+
 // ─── --out file writing ───────────────────────────────────────────────
 
 #[test]
@@ -138,7 +165,9 @@ fn schema_unknown_kind_is_rejected_while_parsing_and_names_the_valid_kinds() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("lpm.json") && stderr.contains("lpm.config.json"),
+        stderr.contains("lpm.json")
+            && stderr.contains("lpm.config.json")
+            && stderr.contains("lpm.toml"),
         "stderr must list valid schema kinds, got:\n{stderr}",
     );
 }

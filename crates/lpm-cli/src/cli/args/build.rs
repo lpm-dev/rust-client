@@ -702,7 +702,7 @@ pub(crate) struct CompletionsArgs {
 
 #[derive(Args)]
 pub(crate) struct SchemaArgs {
-    /// Which schema to emit. Accepts `lpm.json` or `lpm.config.json`.
+    /// Which schema to emit. Accepts `lpm.json`, `lpm.config.json`, or `lpm.toml`.
     #[arg(value_enum)]
     pub(crate) kind: crate::commands::schema::SchemaKind,
     /// Write to this path instead of stdout.

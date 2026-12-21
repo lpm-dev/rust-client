@@ -493,6 +493,34 @@ pub fn active_workspace_for_declared_member(project_dir: &Path) -> Option<Arc<Wo
         .flatten()
 }
 
+/// Return `(workspace_detected, distinct_declared_workspace)` in O(1) when an
+/// active discovery scope covers `project_dir`, or `None` outside a scope.
+pub fn active_workspace_linker_context(
+    project_dir: &Path,
+) -> Option<(bool, Option<Arc<Workspace>>)> {
+    ACTIVE_WORKSPACE
+        .try_with(|context| {
+            if !project_dir.starts_with(&context.scope_root) {
+                return None;
+            }
+            let Some(workspace) = context.workspace.as_ref() else {
+                return Some((false, None));
+            };
+            let canonical_target = canonicalize_or_original(project_dir);
+            let canonical_root = canonicalize_or_original(&workspace.root);
+            if canonical_target == canonical_root {
+                return Some((true, None));
+            }
+            let is_declared = context
+                .freshness_cache
+                .canonical_member_paths(workspace)
+                .contains(&canonical_target);
+            Some((true, is_declared.then(|| Arc::clone(workspace))))
+        })
+        .ok()
+        .flatten()
+}
+
 pub struct ProjectWorkspace {
     pub root: PathBuf,
     pub declared: bool,

@@ -151,7 +151,7 @@ fn render_canonical(kind: &str) -> String {
         .unwrap_or_else(|e| panic!("`lpm schema {kind}` produced non-UTF8 stdout: {e}"))
 }
 
-fn assert_in_sync(kind: &str) {
+fn assert_in_sync_with_public_filename(kind: &str, public_filename: &str) {
     let dirs = match locate_public_schemas_dirs() {
         Located::Found(dirs) => dirs,
         Located::Skipped(reason) => {
@@ -168,7 +168,7 @@ fn assert_in_sync(kind: &str) {
     };
     let canonical = render_canonical(kind);
     for dir in dirs {
-        let public_path = dir.join(kind);
+        let public_path = dir.join(public_filename);
         let public = std::fs::read_to_string(&public_path).unwrap_or_else(|e| {
             panic!(
                 "could not read {}: {e}\nExpected the synced copy to live next to a public schema repo. \
@@ -200,6 +200,10 @@ fn assert_in_sync(kind: &str) {
     }
 }
 
+fn assert_in_sync(kind: &str) {
+    assert_in_sync_with_public_filename(kind, kind);
+}
+
 #[test]
 fn lpm_json_schema_in_sync_with_public_copy() {
     assert_in_sync("lpm.json");
@@ -208,6 +212,80 @@ fn lpm_json_schema_in_sync_with_public_copy() {
 #[test]
 fn lpm_config_schema_in_sync_with_public_copy() {
     assert_in_sync("lpm.config.json");
+}
+
+#[test]
+fn lpm_toml_schema_in_sync_with_public_copy() {
+    assert_in_sync_with_public_filename("lpm.toml", "lpm.toml.json");
+}
+
+#[test]
+fn lpm_toml_schema_accepts_valid_config_and_rejects_unknown_keys() {
+    let schema = lpm_cli_config::project_config::generate_schema();
+    let validator = Validator::new(&schema).expect("generated lpm.toml schema must compile");
+
+    let valid = serde_json::json!({
+        "$schema": "https://cli.lpm.dev/schemas/lpm.toml.json",
+        "save-prefix": "~",
+        "save-exact": false,
+        "prefer-offline": true,
+        "resolution-mode": "HIGHEST",
+        "pm-on-fail": "WARN",
+        "workspace": {
+            "concurrency": 4,
+            "changed-files-ignore-pattern": ["**/README.md"],
+            "test-pattern": "**/*.test.ts"
+        },
+        "sandbox": {
+            "mode": "strict",
+            "allow-degraded": false
+        },
+        "tidy": {
+            "ignore-unused": ["typescript"],
+            "ignore-phantom": ["virtual:*"],
+            "ignore-paths": ["dist/**"]
+        },
+        "policy": {
+            "typosquat": {
+                "allow": [
+                    {
+                        "package": "axois",
+                        "reason": "intentional internal mirror",
+                        "similar-to": "axios"
+                    },
+                    {
+                        "package": "lodsh",
+                        "reason": "legacy alias",
+                        "similar_to": "lodash"
+                    }
+                ]
+            }
+        }
+    });
+    assert!(
+        validator.is_valid(&valid),
+        "valid lpm.toml must pass schema"
+    );
+    assert!(
+        !validator.is_valid(&serde_json::json!({ "save-exact": "maybe" })),
+        "invalid bool string must fail schema"
+    );
+    assert!(
+        !validator.is_valid(&serde_json::json!({ "workspace": { "concurrency": "0" } })),
+        "zero concurrency string must fail schema"
+    );
+
+    for invalid in [
+        serde_json::json!({ "linker": "isolated" }),
+        serde_json::json!({ "workspace": { "concurency": 4 } }),
+        serde_json::json!({ "sandbox": { "unknown": true } }),
+        serde_json::json!({ "pm-on-fail": "download" }),
+    ] {
+        assert!(
+            !validator.is_valid(&invalid),
+            "generated lpm.toml schema accepted invalid config: {invalid}"
+        );
+    }
 }
 
 fn lpm_json_validator() -> Validator {

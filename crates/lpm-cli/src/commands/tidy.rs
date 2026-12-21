@@ -117,6 +117,10 @@ struct TidyConfig {
     ignore_unused: Vec<CompiledPattern>,
     ignore_phantom: Vec<CompiledPattern>,
     ignore_paths: Vec<CompiledPattern>,
+    /// When `ignore_paths` was inherited from the workspace root `lpm.toml`,
+    /// holds this member's POSIX path relative to the workspace root so root
+    /// patterns match against root-relative paths rather than member-relative ones.
+    ignore_paths_prefix: Option<String>,
 }
 
 struct CompiledPattern {
@@ -538,10 +542,14 @@ fn filtered_imports(
     }
     let skip_closure = |path: &Path, is_directory: bool| {
         let raw = path.to_string_lossy();
-        let rel: Cow<'_, str> = if raw.contains('\\') {
+        let member_rel: Cow<'_, str> = if raw.contains('\\') {
             Cow::Owned(raw.replace('\\', "/"))
         } else {
             raw
+        };
+        let rel: Cow<'_, str> = match config.ignore_paths_prefix.as_deref() {
+            Some(prefix) if !prefix.is_empty() => Cow::Owned(format!("{prefix}/{member_rel}")),
+            _ => member_rel,
         };
         if config.match_path(&rel).is_some() {
             return true;
@@ -1541,19 +1549,66 @@ async fn reconcile_install(
     Ok((firewall_bypass_report.take(), completion))
 }
 
+#[derive(Default)]
+struct RawTidyConfig {
+    has_tidy_section: bool,
+    ignore_unused: Option<Vec<CompiledPattern>>,
+    ignore_phantom: Option<Vec<CompiledPattern>>,
+    ignore_paths: Option<Vec<CompiledPattern>>,
+}
+
 impl TidyConfig {
     fn load(project_dir: &Path) -> Result<Self, LpmError> {
         let path = project_dir.join("lpm.toml");
-        let content = match read_tidy_text(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(Self::default()),
-            Err(error) => return Err(error.into()),
+        let mut member = Self::load_raw_from_file(&path)?;
+        let mut ignore_paths_prefix = None;
+        if let Ok(Some(ws)) = crate::workspace_discovery_cache::find_project_workspace(project_dir)
+            && ws.declared
+            && !lpm_workspace::is_same_directory(&ws.root, project_dir)
+        {
+            if member.has_tidy_section {
+                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(&path, &ws.root);
+            }
+            let root = Self::load_raw_from_file(&ws.root.join("lpm.toml"))?;
+            if member.ignore_unused.is_none() {
+                member.ignore_unused = root.ignore_unused;
+            }
+            if member.ignore_phantom.is_none() {
+                member.ignore_phantom = root.ignore_phantom;
+            }
+            if member.ignore_paths.is_none() && root.ignore_paths.is_some() {
+                member.ignore_paths = root.ignore_paths;
+                let ws_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
+                let proj_canon = project_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| project_dir.to_path_buf());
+                if let Ok(rel) = proj_canon.strip_prefix(&ws_canon) {
+                    let posix = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if !posix.is_empty() {
+                        ignore_paths_prefix = Some(posix);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            ignore_unused: member.ignore_unused.unwrap_or_default(),
+            ignore_phantom: member.ignore_phantom.unwrap_or_default(),
+            ignore_paths: member.ignore_paths.unwrap_or_default(),
+            ignore_paths_prefix,
+        })
+    }
+
+    fn load_raw_from_file(path: &Path) -> Result<RawTidyConfig, LpmError> {
+        let Some(root_table) = lpm_cli_config::project_config::load_project_toml_table(path)?
+        else {
+            return Ok(RawTidyConfig::default());
         };
-        let value: toml::Value = toml::from_str(&content).map_err(|error| {
-            LpmError::Config(format!("failed to parse {}: {error}", path.display()))
-        })?;
-        let Some(tidy) = value.get("tidy") else {
-            return Ok(Self::default());
+        let Some(tidy) = root_table.get("tidy") else {
+            return Ok(RawTidyConfig::default());
         };
         let table = tidy.as_table().ok_or_else(|| {
             LpmError::Config(format!(
@@ -1562,10 +1617,20 @@ impl TidyConfig {
             ))
         })?;
 
-        Ok(Self {
-            ignore_unused: read_pattern_list(table, "ignore-unused", &path)?,
-            ignore_phantom: read_pattern_list(table, "ignore-phantom", &path)?,
-            ignore_paths: read_pattern_list(table, "ignore-paths", &path)?,
+        Ok(RawTidyConfig {
+            has_tidy_section: true,
+            ignore_unused: table
+                .contains_key("ignore-unused")
+                .then(|| read_pattern_list(table, "ignore-unused", path))
+                .transpose()?,
+            ignore_phantom: table
+                .contains_key("ignore-phantom")
+                .then(|| read_pattern_list(table, "ignore-phantom", path))
+                .transpose()?,
+            ignore_paths: table
+                .contains_key("ignore-paths")
+                .then(|| read_pattern_list(table, "ignore-paths", path))
+                .transpose()?,
         })
     }
 
@@ -1956,6 +2021,50 @@ mod tests {
             )
             .is_err(),
             "workspace name parser must reject lone surrogates in ignored fields"
+        );
+    }
+
+    #[test]
+    fn inherited_root_tidy_ignore_paths_match_relative_to_workspace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages").join("app");
+        std::fs::create_dir_all(member.join("scripts")).unwrap();
+        std::fs::create_dir_all(member.join("gen")).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("lpm.toml"),
+            "[tidy]\nignore-paths = [\"scripts/**\", \"packages/app/gen/**\"]\n",
+        )
+        .unwrap();
+        let member_manifest = json!({
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "dependencies": {
+                "used-in-scripts": "^1.0.0",
+                "only-in-gen": "^1.0.0"
+            }
+        });
+        std::fs::write(member.join("package.json"), member_manifest.to_string()).unwrap();
+        std::fs::write(member.join("scripts/b.ts"), "import 'used-in-scripts';\n").unwrap();
+        std::fs::write(member.join("gen/g.ts"), "import 'only-in-gen';\n").unwrap();
+
+        let config = TidyConfig::load(&member).unwrap();
+        let (imports, _) = filtered_imports(&member, &member_manifest, &config).unwrap();
+        let specifiers: BTreeSet<&str> = imports
+            .iter()
+            .filter_map(|i| i.package_name.as_deref())
+            .collect();
+        assert!(
+            specifiers.contains("used-in-scripts"),
+            "root scripts/** must NOT ignore packages/app/scripts/b.ts; got {specifiers:?}"
+        );
+        assert!(
+            !specifiers.contains("only-in-gen"),
+            "root packages/app/gen/** MUST ignore packages/app/gen/g.ts; got {specifiers:?}"
         );
     }
 }

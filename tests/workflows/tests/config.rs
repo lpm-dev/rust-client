@@ -3841,3 +3841,135 @@ fn a_save_a_managed_policy_holds_names_the_policy_before_the_forced_floor() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn lpm_toml_unknown_keys_fail_with_wrong_home_and_typo_hints() {
+    let cases = [
+        ("[tasks]\nbuild = \"tsc\"\n", "tasks", "lpm.json"),
+        ("linker = \"isolated\"\n", "linker", "package.json"),
+        (
+            "[workspace]\nconcurency = 4\n",
+            "workspace.concurency",
+            "Did you mean `concurrency`?",
+        ),
+    ];
+
+    for (toml_body, expected_key, expected_hint) in cases {
+        let project = TempProject::empty(r#"{"name":"strict-toml","version":"1.0.0"}"#);
+        project.write_file("lpm.toml", toml_body);
+
+        let output = lpm(&project)
+            .args(["config", "list", "--json"])
+            .output()
+            .expect("run lpm config list with unknown lpm.toml key");
+        assert!(
+            !output.status.success(),
+            "unknown key `{expected_key}` in lpm.toml must fail\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("error output must be valid JSON");
+        let err = envelope["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains(expected_key) && err.contains(expected_hint),
+            "expected key `{expected_key}` and hint `{expected_hint}` in error: {err}",
+        );
+
+        let install_output = lpm(&project)
+            .args(["install", "--no-security-summary", "--no-skills"])
+            .output()
+            .expect("run lpm install with unknown lpm.toml key");
+        assert!(
+            !install_output.status.success(),
+            "lpm install must also reject unknown key `{expected_key}` in lpm.toml"
+        );
+        let stderr = String::from_utf8_lossy(&install_output.stderr);
+        assert!(
+            stderr.contains(expected_key) && stderr.contains(expected_hint),
+            "install stderr must include key `{expected_key}` and hint `{expected_hint}`, got:\n{stderr}",
+        );
+    }
+}
+
+#[test]
+fn config_list_reports_unified_linker_precedence_env_over_repo_over_global() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "linker-precedence",
+            "version": "1.0.0",
+            "lpm": {
+                "linker": "hoisted"
+            }
+        }"#,
+    );
+    seed_config(&project, "linker = \"isolated\"\n");
+
+    let repo_wins = lpm(&project)
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("run config list for repo-over-global linker check");
+    assert!(repo_wins.status.success());
+    let repo_envelope: serde_json::Value = serde_json::from_slice(&repo_wins.stdout).unwrap();
+    let repo_linker = repo_envelope["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "linker")
+        .unwrap();
+    assert_eq!(repo_linker["value"], serde_json::json!("hoisted"));
+    assert_eq!(
+        repo_linker["source"],
+        serde_json::json!("package.json > lpm")
+    );
+
+    let env_wins = lpm(&project)
+        .env("LPM_LINKER", "isolated")
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("run config list for env-over-repo linker check");
+    assert!(env_wins.status.success());
+    let env_envelope: serde_json::Value = serde_json::from_slice(&env_wins.stdout).unwrap();
+    let env_linker = env_envelope["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "linker")
+        .unwrap();
+    assert_eq!(env_linker["value"], serde_json::json!("isolated"));
+    assert_eq!(env_linker["source"], serde_json::json!("LPM_LINKER"));
+}
+
+#[test]
+fn member_level_lpm_toml_emits_deprecation_warning_pointing_to_workspace_root() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "mono-root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@mono/app","version":"1.0.0"}"#,
+    );
+    project.write_file("packages/app/lpm.toml", "save-prefix = \"~\"\n");
+
+    let output = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("run config list inside workspace member with member lpm.toml");
+    assert!(
+        output.status.success(),
+        "member lpm.toml should still load during deprecation window\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("deprecated") && stderr.contains("workspace root"),
+        "expected member-level lpm.toml deprecation warning on stderr, got:\n{stderr}",
+    );
+    let _envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .expect("--json stdout must remain valid JSON when deprecation warning is printed");
+}

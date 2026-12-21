@@ -20547,7 +20547,7 @@ fn install_cli_linker_flag_rejects_unknown_value_at_parse_time() {
 }
 
 /// `lpm migrate` calls `run_with_options` after generating `lpm.lock`. The
-/// linker resolution chain (CLI > config.toml > LPM_LINKER > package.json)
+/// linker resolution chain (CLI > LPM_LINKER > package.json > config.toml)
 /// must apply uniformly across every install entry point — not just the
 /// top-level `lpm install` dispatch — or a user with `LPM_LINKER=hoisted`
 /// would silently get `isolated` whenever they run `lpm migrate`,
