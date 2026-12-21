@@ -2986,6 +2986,7 @@ fn run_command_captured_named(
         bin_hint,
         reserve_stdout,
         config.as_ref(),
+        false,
     )
 }
 
@@ -3002,6 +3003,7 @@ fn run_command_captured_named_with_config(
     bin_hint: &ManagedRuntimeHint,
     reserve_stdout: bool,
     config: Option<&lpm_json::LpmJsonConfig>,
+    retain_error_output: bool,
 ) -> Result<ScriptOutput, LpmError> {
     let path = bin_path::build_path_with_bins_pre_resolved(project_dir, bin_hint)?;
     let validate_schema = !should_skip_env_validation();
@@ -3085,7 +3087,15 @@ fn run_command_captured_named_with_config(
     )?;
 
     if !captured.status.success() {
-        return Err(LpmError::ExitCode(shell::exit_code(&captured.status)));
+        let code = shell::exit_code(&captured.status);
+        if retain_error_output {
+            return Err(LpmError::ScriptWithOutput {
+                code,
+                stdout: captured.stdout,
+                stderr: captured.stderr,
+            });
+        }
+        return Err(LpmError::ExitCode(code));
     }
 
     Ok(ScriptOutput {
@@ -3439,6 +3449,31 @@ pub fn run_script_captured_with_config(
     reserve_stdout: bool,
     config: Option<&lpm_json::LpmJsonConfig>,
 ) -> Result<ScriptOutput, LpmError> {
+    run_script_captured_with_config_retaining_error(
+        project_dir,
+        name,
+        args,
+        mode,
+        hint,
+        reserve_stdout,
+        config,
+    )
+    .map_err(without_echoed_output)
+}
+
+/// Like [`run_script_captured_with_config`], streaming live output via the tee
+/// path (preserving stdin and real-time output), but retaining captured output
+/// on failure errors so JSON reporters can build `failure_tail` without
+/// re-printing to the terminal.
+pub fn run_script_captured_with_config_retaining_error(
+    project_dir: &Path,
+    name: &str,
+    args: &[String],
+    mode: Option<&str>,
+    hint: &ManagedRuntimeHint,
+    reserve_stdout: bool,
+    config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<ScriptOutput, LpmError> {
     run_script_output_with_config(
         project_dir,
         name,
@@ -3451,7 +3486,6 @@ pub fn run_script_captured_with_config(
             shell::spawn_shell_tee_with_reserved_stdout(command, reserve_stdout, passive)
         },
     )
-    .map_err(without_echoed_output)
 }
 pub fn run_script_buffered_with_config(
     project_dir: &Path,
@@ -3560,6 +3594,31 @@ pub fn run_task_command_captured_with_config(
         hint,
         reserve_stdout,
         config,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_task_command_captured_with_config_retaining_error(
+    project_dir: &Path,
+    name: &str,
+    command: &str,
+    args: &[String],
+    mode: Option<&str>,
+    hint: &ManagedRuntimeHint,
+    reserve_stdout: bool,
+    config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<ScriptOutput, LpmError> {
+    run_command_captured_named_with_config(
+        project_dir,
+        name,
+        command,
+        args,
+        mode,
+        hint,
+        reserve_stdout,
+        config,
+        true,
     )
 }
 #[expect(

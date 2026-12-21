@@ -135,6 +135,44 @@ pub(super) fn run_task_captured_with_reserved_stdout(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "task execution retains the caller snapshot and output policy"
+)]
+pub(super) fn run_task_captured_with_reserved_stdout_retaining_error(
+    project_dir: &Path,
+    task_name: &str,
+    extra_args: &[String],
+    env_mode: Option<&str>,
+    tasks: &HashMap<String, lpm_runner::lpm_json::TaskConfig>,
+    bin_hint: &ManagedRuntimeHint,
+    reserve_stdout: bool,
+    config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+) -> Result<lpm_runner::script::ScriptOutput, LpmError> {
+    if let Some(command) = tasks.get(task_name).and_then(|tc| tc.command.as_ref()) {
+        return lpm_runner::script::run_task_command_captured_with_config_retaining_error(
+            project_dir,
+            task_name,
+            command,
+            extra_args,
+            env_mode,
+            bin_hint,
+            reserve_stdout,
+            config,
+        );
+    }
+    lpm_runner::script::run_script_captured_with_config_retaining_error(
+        project_dir,
+        task_name,
+        extra_args,
+        env_mode,
+        bin_hint,
+        reserve_stdout,
+        config,
+    )
+}
+
+#[allow(dead_code)]
 pub(super) fn run_task_buffered_with_config(
     project_dir: &Path,
     task_name: &str,

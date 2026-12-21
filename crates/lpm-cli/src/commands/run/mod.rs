@@ -341,19 +341,29 @@ pub(super) fn read_effective_lpm_json_for_project(
     package: Option<&lpm_workspace::PackageJson>,
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
     let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
-    let Some(workspace_root) = crate::workspace_discovery_cache::find_workspace_root(project_dir)
-        .map_err(|error| LpmError::Workspace(error.to_string()))?
-    else {
+    let location = match lpm_workspace::find_workspace_location(project_dir) {
+        Ok(location) => location,
+        Err(error) => {
+            tracing::warn!(
+                "workspace discovery failed while loading effective lpm.json for '{}': {error}",
+                project_dir.display()
+            );
+            return Ok(member_config);
+        }
+    };
+    let Some(location) = location else {
         return Ok(member_config);
     };
-    if lpm_workspace::is_same_directory(&workspace_root, project_dir) {
+    if location.undeclared_project.is_some()
+        || lpm_workspace::is_same_directory(&location.root, project_dir)
+    {
         return Ok(member_config);
     }
     let Some(root_config) =
-        lpm_runner::lpm_json::read_lpm_json(&workspace_root).map_err(|error| {
+        lpm_runner::lpm_json::read_lpm_json(&location.root).map_err(|error| {
             LpmError::Task(format!(
                 "failed to read {}: {error}",
-                workspace_root.join("lpm.json").display()
+                location.root.join("lpm.json").display()
             ))
         })?
     else {
@@ -362,7 +372,50 @@ pub(super) fn read_effective_lpm_json_for_project(
     let empty_scripts = HashMap::new();
     let scripts = package.map_or(&empty_scripts, |pkg| &pkg.scripts);
     Ok(lpm_runner::lpm_json::inherit_workspace_root_tasks(
-        &workspace_root,
+        &location.root,
+        &root_config,
+        member_config,
+        scripts,
+    ))
+}
+
+pub(super) fn merge_effective_lpm_json_for_project(
+    project_dir: &Path,
+    member_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
+    package: Option<&lpm_workspace::PackageJson>,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    let location = match lpm_workspace::find_workspace_location(project_dir) {
+        Ok(location) => location,
+        Err(error) => {
+            tracing::warn!(
+                "workspace discovery failed while loading effective lpm.json for '{}': {error}",
+                project_dir.display()
+            );
+            return Ok(member_config);
+        }
+    };
+    let Some(location) = location else {
+        return Ok(member_config);
+    };
+    if location.undeclared_project.is_some()
+        || lpm_workspace::is_same_directory(&location.root, project_dir)
+    {
+        return Ok(member_config);
+    }
+    let Some(root_config) =
+        lpm_runner::lpm_json::read_lpm_json(&location.root).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to read {}: {error}",
+                location.root.join("lpm.json").display()
+            ))
+        })?
+    else {
+        return Ok(member_config);
+    };
+    let empty_scripts = HashMap::new();
+    let scripts = package.map_or(&empty_scripts, |pkg| &pkg.scripts);
+    Ok(lpm_runner::lpm_json::inherit_workspace_root_tasks(
+        &location.root,
         &root_config,
         member_config,
         scripts,
@@ -472,6 +525,7 @@ fn prepare_single_package_task_plan_with_loaded(
         })?;
     for name in levels.iter().flatten() {
         if let Some(task) = tasks.get(name)
+            && !task.inherited_depends_on
             && let Some(dependency) = task.depends_on.iter().find(|dep| dep.starts_with('^'))
         {
             return Err(LpmError::Task(format!(
@@ -630,7 +684,7 @@ pub fn try_run_external_shortcut_sync(
     let in_pkg_scripts = package
         .as_ref()
         .is_some_and(|pkg| pkg.scripts.contains_key(command_name));
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
     let in_lpm_tasks = lpm_config
         .as_ref()
         .and_then(|config| config.tasks.get(command_name))
@@ -822,29 +876,23 @@ pub async fn run_external_shortcut(
 }
 
 fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bool, LpmError> {
-    let pkg_scripts = {
-        let pkg_json_path = project_dir.join("package.json");
-        if pkg_json_path.exists() {
-            Some(
-                lpm_workspace::read_package_json(&pkg_json_path)
-                    .map_err(|e| {
-                        LpmError::PackageJson(format!("failed to read package.json: {e}"))
-                    })?
-                    .scripts,
-            )
-        } else {
-            None
-        }
+    let pkg_json_path = project_dir.join("package.json");
+    let package = if pkg_json_path.exists() {
+        Some(
+            lpm_workspace::read_package_json(&pkg_json_path)
+                .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?,
+        )
+    } else {
+        None
     };
-    if pkg_scripts
+    if package
         .as_ref()
-        .is_some_and(|scripts| scripts.contains_key(name))
+        .is_some_and(|pkg| pkg.scripts.contains_key(name))
     {
         return Ok(true);
     }
 
-    let Some(config) = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?
-    else {
+    let Some(config) = read_effective_lpm_json_for_project(project_dir, package.as_ref())? else {
         return Ok(false);
     };
     let Some(task) = config.tasks.get(name) else {

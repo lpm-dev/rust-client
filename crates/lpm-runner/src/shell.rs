@@ -55,6 +55,45 @@ pub(crate) const SERVICE_TREE_EXIT_TIMEOUT: std::time::Duration = std::time::Dur
 /// The reader thread should KEEP READING after this returns so the
 /// child's pipe doesn't fill up and stall the producer — we just
 /// stop allocating into the buffer.
+const ROLLING_TAIL_MAX_LINES: usize = 30;
+const ROLLING_TAIL_MAX_BYTES: usize = 4096;
+
+#[derive(Default)]
+struct RollingTail {
+    lines: std::collections::VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl RollingTail {
+    fn push(&mut self, line: &str) {
+        let mut stored = if line.len() > ROLLING_TAIL_MAX_BYTES {
+            let mut cut = line.len() - ROLLING_TAIL_MAX_BYTES;
+            while cut < line.len() && !line.is_char_boundary(cut) {
+                cut += 1;
+            }
+            line[cut..].to_string()
+        } else {
+            line.to_string()
+        };
+        stored.push('\n');
+        self.total_bytes += stored.len();
+        self.lines.push_back(stored);
+        while self.lines.len() > ROLLING_TAIL_MAX_LINES
+            || (self.total_bytes > ROLLING_TAIL_MAX_BYTES && self.lines.len() > 1)
+        {
+            if let Some(removed) = self.lines.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn append_to(self, buf: &mut String) {
+        for line in self.lines {
+            buf.push_str(&line);
+        }
+    }
+}
+
 fn push_capped_line(buf: &mut String, line: &str) {
     if buf.len() >= MAX_CAPTURED_STREAM_BYTES {
         // Marker already written; silently drain.
@@ -102,6 +141,7 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
     mut render: impl FnMut(&str),
 ) -> String {
     let mut captured = String::with_capacity(OUTPUT_READ_CHUNK_BYTES);
+    let mut rolling_tail = RollingTail::default();
     let mut pending = Vec::with_capacity(OUTPUT_READ_CHUNK_BYTES);
     let mut chunk = [0u8; OUTPUT_READ_CHUNK_BYTES];
     let mut masked_chunk = Vec::new();
@@ -109,13 +149,18 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
     let emit_masked_bytes = |bytes: &[u8],
                              pending: &mut Vec<u8>,
                              captured: &mut String,
+                             rolling_tail: &mut RollingTail,
                              render: &mut dyn FnMut(&str)| {
         let mut remaining = bytes;
         while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
             pending.extend_from_slice(&remaining[..newline]);
             let line = String::from_utf8_lossy(pending);
             render(&line);
-            push_capped_line(captured, &line);
+            if captured.len() >= MAX_CAPTURED_STREAM_BYTES {
+                rolling_tail.push(&line);
+            } else {
+                push_capped_line(captured, &line);
+            }
             pending.clear();
             remaining = &remaining[newline + 1..];
         }
@@ -135,24 +180,47 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
             masked_chunk.clear();
             masker.feed(&chunk[..read], &mut masked_chunk);
             if !masked_chunk.is_empty() {
-                emit_masked_bytes(&masked_chunk, &mut pending, &mut captured, &mut render);
+                emit_masked_bytes(
+                    &masked_chunk,
+                    &mut pending,
+                    &mut captured,
+                    &mut rolling_tail,
+                    &mut render,
+                );
             }
         } else {
-            emit_masked_bytes(&chunk[..read], &mut pending, &mut captured, &mut render);
+            emit_masked_bytes(
+                &chunk[..read],
+                &mut pending,
+                &mut captured,
+                &mut rolling_tail,
+                &mut render,
+            );
         }
     }
     if masking {
         masked_chunk.clear();
         masker.finish(&mut masked_chunk);
         if !masked_chunk.is_empty() {
-            emit_masked_bytes(&masked_chunk, &mut pending, &mut captured, &mut render);
+            emit_masked_bytes(
+                &masked_chunk,
+                &mut pending,
+                &mut captured,
+                &mut rolling_tail,
+                &mut render,
+            );
         }
     }
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending);
         render(&line);
-        push_capped_line(&mut captured, &line);
+        if captured.len() >= MAX_CAPTURED_STREAM_BYTES {
+            rolling_tail.push(&line);
+        } else {
+            push_capped_line(&mut captured, &line);
+        }
     }
+    rolling_tail.append_to(&mut captured);
     captured
 }
 

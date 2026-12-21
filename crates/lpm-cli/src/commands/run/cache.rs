@@ -356,6 +356,11 @@ fn read_effective_lpm_json_with_workspace_root(
     if lpm_workspace::is_same_directory(ws_root, project_dir) {
         return Ok(member_cfg);
     }
+    if let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir)
+        && location.undeclared_project.is_some()
+    {
+        return Ok(member_cfg);
+    }
     let Some(root_cfg) = lpm_runner::lpm_json::read_lpm_json(ws_root).map_err(LpmError::Task)?
     else {
         return Ok(member_cfg);
@@ -396,19 +401,38 @@ fn build_task_context(
         if !is_task_cached_with_config(script_name, Some(provided_config)) {
             return Ok(None);
         }
-        let captured_sources_unchanged = provided_config
-            .env_schema_resolution
-            .as_ref()
-            .is_some_and(|snapshot| {
+        let root_lpm_unchanged = match (
+            provided_config.inherited_from_workspace_root.as_deref(),
+            provided_config.inherited_root_content_digest,
+        ) {
+            (Some(ws_root), Some(expected_digest)) => {
+                use sha2::Digest as _;
                 lpm_common::read_text_file_capped(
-                    &project_dir.join("lpm.json"),
+                    &ws_root.join("lpm.json"),
                     lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
                 )
                 .is_ok_and(|content| {
-                    snapshot.matches_root_content(content.as_bytes())
-                        && snapshot.verify_dependencies().is_ok()
+                    let digest: [u8; 32] = sha2::Sha256::digest(content.as_bytes()).into();
+                    digest == expected_digest
                 })
-            });
+            }
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let captured_sources_unchanged = root_lpm_unchanged
+            && provided_config
+                .env_schema_resolution
+                .as_ref()
+                .is_some_and(|snapshot| {
+                    lpm_common::read_text_file_capped(
+                        &project_dir.join("lpm.json"),
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                    )
+                    .is_ok_and(|content| {
+                        snapshot.matches_root_content(content.as_bytes())
+                            && snapshot.verify_dependencies().is_ok()
+                    })
+                });
         if !captured_sources_unchanged {
             let ws_root = provided_config
                 .inherited_from_workspace_root

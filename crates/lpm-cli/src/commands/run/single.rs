@@ -141,7 +141,14 @@ pub(crate) async fn run_with_reserved_stdout(
     session: Option<Arc<lpm_auth::SessionManager>>,
     reserve_stdout: bool,
 ) -> Result<(), LpmError> {
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let package = {
+        let pkg_json_path = project_dir.join("package.json");
+        pkg_json_path
+            .exists()
+            .then(|| lpm_workspace::read_package_json(&pkg_json_path).ok())
+            .flatten()
+    };
+    let lpm_config = super::read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
     run_with_loaded_context(
         project_dir,
         script_name,
@@ -152,7 +159,7 @@ pub(crate) async fn run_with_reserved_stdout(
         session,
         reserve_stdout,
         lpm_config.as_ref(),
-        None,
+        package.as_ref(),
     )
 }
 
@@ -308,25 +315,44 @@ pub fn run_watch(
 ) -> Result<(), LpmError> {
     let runtime = tokio::runtime::Handle::current();
     let script = script_name.to_string();
-    let filter = match lpm_runner::lpm_json::read_lpm_json_detailed(project_dir) {
-        Ok(config) => {
-            let plan = super::prepare_single_package_task_plan_with_config(
-                project_dir,
-                std::slice::from_ref(&script),
-                config,
-            )?;
-            task_watch_filter(project_dir, &plan)?
+    let load_watch_plan = |dir: &Path,
+                           script: &str|
+     -> Result<(super::SinglePackageTaskPlan, Vec<String>), LpmError> {
+        let package = {
+            let pkg_json_path = dir.join("package.json");
+            pkg_json_path
+                .exists()
+                .then(|| lpm_workspace::read_package_json(&pkg_json_path).ok())
+                .flatten()
+        };
+        let (config, extra_watch) = match lpm_runner::lpm_json::read_lpm_json_detailed(dir) {
+            Ok(config) => (
+                super::merge_effective_lpm_json_for_project(dir, config, package.as_ref())?,
+                Vec::new(),
+            ),
+            Err(lpm_runner::lpm_json::ConfigReadError::Schema { error, config }) => (
+                super::merge_effective_lpm_json_for_project(dir, Some(*config), package.as_ref())?,
+                error.requested_paths,
+            ),
+            Err(error) => return Err(LpmError::Task(error.to_string())),
+        };
+        let mut watch_deps = extra_watch;
+        if let Some(root) = config
+            .as_ref()
+            .and_then(|c| c.inherited_from_workspace_root.as_ref())
+        {
+            watch_deps.push(root.join("lpm.json").to_string_lossy().into_owned());
         }
-        Err(lpm_runner::lpm_json::ConfigReadError::Schema { error, config }) => {
-            let plan = super::prepare_single_package_task_plan_with_config(
-                project_dir,
-                std::slice::from_ref(&script),
-                Some(*config),
-            )?;
-            task_watch_filter(project_dir, &plan)?.with_config_dependencies(&error.requested_paths)
-        }
-        Err(error) => return Err(LpmError::Task(error.to_string())),
+        let plan = super::prepare_single_package_task_plan_with_config(
+            dir,
+            std::slice::from_ref(&script.to_string()),
+            config,
+        )?;
+        Ok((plan, watch_deps))
     };
+    let (initial_plan, initial_watch_deps) = load_watch_plan(project_dir, &script)?;
+    let filter = task_watch_filter(project_dir, &initial_plan)?
+        .with_config_dependencies(&initial_watch_deps);
     let filter = lpm_task::watch::WatchFilterHandle::new(filter);
     let cycle_filter = filter.clone();
     install_ui::phase_untrusted(&format!(
@@ -347,8 +373,17 @@ pub fn run_watch(
                 let _ = stderr.flush();
             }
             let result = cycle_env_access.run(|| {
+                let package = {
+                    let pkg_json_path = dir.join("package.json");
+                    pkg_json_path
+                        .exists()
+                        .then(|| lpm_workspace::read_package_json(&pkg_json_path).ok())
+                        .flatten()
+                };
                 let config = match lpm_runner::lpm_json::read_lpm_json_detailed(&dir) {
-                    Ok(config) => config,
+                    Ok(config) => {
+                        super::merge_effective_lpm_json_for_project(&dir, config, package.as_ref())?
+                    }
                     Err(error) => {
                         if let lpm_runner::lpm_json::ConfigReadError::Schema { error, .. } = &error
                         {
@@ -357,12 +392,18 @@ pub fn run_watch(
                         return Err(LpmError::Task(error.to_string()));
                     }
                 };
+                let root_watch: Vec<String> = config
+                    .as_ref()
+                    .and_then(|c| c.inherited_from_workspace_root.as_ref())
+                    .map(|root| vec![root.join("lpm.json").to_string_lossy().into_owned()])
+                    .unwrap_or_default();
                 let plan = super::prepare_single_package_task_plan_with_config(
                     &dir,
                     std::slice::from_ref(&script),
                     config,
                 )?;
-                cycle_filter.replace(task_watch_filter(&dir, &plan)?);
+                cycle_filter
+                    .replace(task_watch_filter(&dir, &plan)?.with_config_dependencies(&root_watch));
                 let report = super::execute_single_package_task_plan(
                     &dir,
                     &plan,

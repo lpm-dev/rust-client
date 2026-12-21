@@ -399,8 +399,8 @@ fn compute_workspace_contract_fingerprint_inner(
 /// Hash the workspace root's `lpm.json` excluding top-level `tasks`.
 ///
 /// Effective per-task configs (merged from root + member) are hashed into each
-/// individual task's cache key instead, so editing `tasks.test` at the root
-/// never invalidates `build` or `lint` cache entries.
+/// member task's cache key instead, so editing `tasks.test` at the root does
+/// not invalidate member `build` or `lint` cache entries.
 fn hash_workspace_root_lpm_json(
     hasher: &mut Sha256,
     workspace: &Dir,
@@ -430,27 +430,34 @@ fn hash_workspace_root_lpm_json(
     }
     if metadata.len() <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
         use std::io::Read as _;
+        use std::io::Seek as _;
         read_buf.clear();
-        file.read_to_end(read_buf).map_err(|error| {
-            LpmError::Task(format!(
-                "failed to read task cache workspace-config file 'lpm.json': {error}"
-            ))
-        })?;
-        if let Ok(text) = std::str::from_utf8(read_buf)
-            && let Ok(mut value) =
-                serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(text))
-            && let Some(obj) = value.as_object_mut()
-        {
-            obj.remove("tasks");
-            let canonical = serde_json::to_string(&canonicalize_value(&value))
-                .unwrap_or_else(|_| text.to_string());
-            let hash = hex::encode(Sha256::digest(canonical.as_bytes()));
+        (&mut file)
+            .take(lpm_common::CONFIG_FILE_SIZE_CAP_BYTES + 1)
+            .read_to_end(read_buf)
+            .map_err(|error| {
+                LpmError::Task(format!(
+                    "failed to read task cache workspace-config file 'lpm.json': {error}"
+                ))
+            })?;
+        if (read_buf.len() as u64) <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
+            if let Ok(text) = std::str::from_utf8(read_buf)
+                && let Ok(mut value) =
+                    serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(text))
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.remove("tasks");
+                let canonical = serde_json::to_string(&canonicalize_value(&value))
+                    .unwrap_or_else(|_| text.to_string());
+                let hash = hex::encode(Sha256::digest(canonical.as_bytes()));
+                hash_implicit_file_value(hasher, "workspace-config", "lpm.json", &hash);
+                return Ok(());
+            }
+            let hash = hex::encode(Sha256::digest(&*read_buf));
             hash_implicit_file_value(hasher, "workspace-config", "lpm.json", &hash);
             return Ok(());
         }
-        let hash = hex::encode(Sha256::digest(&*read_buf));
-        hash_implicit_file_value(hasher, "workspace-config", "lpm.json", &hash);
-        return Ok(());
+        let _ = file.rewind();
     }
     let hash =
         file_content_hash_with_metadata(&mut file, &metadata, read_buf).map_err(|error| {

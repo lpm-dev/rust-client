@@ -5,13 +5,14 @@ use super::cache::{
     watch_task,
 };
 use super::format::{
-    TaskOutputPolicy, TaskResult, TaskRunReport, compact_failure_tail, failure_tail_from_error,
-    format_failed_task_output_footer, format_failed_task_output_header, format_run_failure_detail,
-    print_captured_stderr, print_json_summary, print_results_summary, print_task_result_as,
-    print_task_stdout, task_failure,
+    TaskOutputPolicy, TaskResult, TaskRunReport, build_rerun_argv, compact_failure_tail,
+    failure_tail_from_error, format_failed_task_output_footer, format_failed_task_output_header,
+    format_rerun_command, format_run_failure_detail, print_captured_stderr, print_json_summary,
+    print_results_summary, print_task_result_as, print_task_stdout, task_failure,
 };
 use super::task::{
-    is_meta_task, run_task, run_task_buffered_with_config, run_task_captured_with_reserved_stdout,
+    is_meta_task, run_task, run_task_captured_with_reserved_stdout,
+    run_task_captured_with_reserved_stdout_retaining_error,
 };
 use crate::install_ui;
 use lpm_common::LpmError;
@@ -141,6 +142,7 @@ pub(super) fn run_tasks_parallel(
                     skipped: true,
                     failure_tail: None,
                     rerun_command: None,
+                    rerun_argv: None,
                 });
                 print_result(all_results.last().unwrap());
                 failed_tasks.insert(task.clone());
@@ -184,6 +186,7 @@ pub(super) fn run_tasks_parallel(
                     skipped: false,
                     failure_tail: None,
                     rerun_command: None,
+                    rerun_argv: None,
                 });
                 print_result(all_results.last().unwrap());
                 continue;
@@ -229,6 +232,7 @@ pub(super) fn run_tasks_parallel(
                     skipped: false,
                     failure_tail: None,
                     rerun_command: None,
+                    rerun_argv: None,
                 });
                 let context = cache_context.as_ref().ok_or_else(|| {
                     LpmError::Task(format!("cache context missing for task '{task_name}'"))
@@ -255,22 +259,17 @@ pub(super) fn run_tasks_parallel(
             let task_marker = caching_enabled.then(watch_task).transpose()?;
 
             if json_output {
-                match run_task_buffered_with_config(
+                match run_task_captured_with_reserved_stdout_retaining_error(
                     project_dir,
                     task_name,
                     extra_args,
                     env_mode,
                     tasks,
                     bin_hint,
+                    true,
                     lpm_config,
                 ) {
                     Ok(output) => {
-                        if !output.stdout.is_empty() {
-                            print_task_stdout(&output.stdout, true);
-                        }
-                        if !output.stderr.is_empty() {
-                            print_captured_stderr(&output.stderr);
-                        }
                         let duration_ms = start.elapsed().as_millis() as u64;
                         if let (Some(context), Some(task)) = (&cache_context, &task_marker)
                             && let Some(identity) = try_cache_store_with_context(
@@ -302,24 +301,15 @@ pub(super) fn run_tasks_parallel(
                             skipped: false,
                             failure_tail: None,
                             rerun_command: None,
+                            rerun_argv: None,
                         });
                         print_result(all_results.last().unwrap());
                     }
                     Err(error) => {
-                        match &error {
-                            LpmError::ScriptWithOutput { stdout, stderr, .. }
-                            | LpmError::ScriptPhase { stdout, stderr, .. } => {
-                                if !stdout.is_empty() {
-                                    print_task_stdout(stdout, true);
-                                }
-                                if !stderr.is_empty() {
-                                    print_captured_stderr(stderr);
-                                }
-                            }
-                            _ => {}
-                        }
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
+                        let rerun_argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                        let rerun_command = format_rerun_command(&rerun_argv);
                         install_ui::detail_line(format_run_failure_detail(task_name, &error));
                         all_results.push(TaskResult {
                             name: task_name.clone(),
@@ -330,7 +320,8 @@ pub(super) fn run_tasks_parallel(
                             cached: false,
                             skipped: false,
                             failure_tail,
-                            rerun_command: Some(format!("lpm run {task_name}")),
+                            rerun_command: Some(rerun_command),
+                            rerun_argv: Some(rerun_argv),
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -379,12 +370,15 @@ pub(super) fn run_tasks_parallel(
                             skipped: false,
                             failure_tail: None,
                             rerun_command: None,
+                            rerun_argv: None,
                         });
                         print_result(all_results.last().unwrap());
                     }
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
+                        let rerun_argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                        let rerun_command = format_rerun_command(&rerun_argv);
                         install_ui::detail_line(format_run_failure_detail(task_name, &error));
                         all_results.push(TaskResult {
                             name: task_name.clone(),
@@ -395,7 +389,8 @@ pub(super) fn run_tasks_parallel(
                             cached: false,
                             skipped: false,
                             failure_tail,
-                            rerun_command: Some(format!("lpm run {task_name}")),
+                            rerun_command: Some(rerun_command),
+                            rerun_argv: Some(rerun_argv),
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -422,12 +417,15 @@ pub(super) fn run_tasks_parallel(
                             skipped: false,
                             failure_tail: None,
                             rerun_command: None,
+                            rerun_argv: None,
                         });
                         print_result(all_results.last().unwrap());
                     }
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
+                        let rerun_argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                        let rerun_command = format_rerun_command(&rerun_argv);
                         install_ui::detail_line(format_run_failure_detail(task_name, &error));
                         all_results.push(TaskResult {
                             name: task_name.clone(),
@@ -438,7 +436,8 @@ pub(super) fn run_tasks_parallel(
                             cached: false,
                             skipped: false,
                             failure_tail,
-                            rerun_command: Some(format!("lpm run {task_name}")),
+                            rerun_command: Some(rerun_command),
+                            rerun_argv: Some(rerun_argv),
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -515,6 +514,7 @@ pub(super) fn run_tasks_parallel(
                                         skipped: false,
                                         failure_tail: None,
                                         rerun_command: None,
+                                        rerun_argv: None,
                                     },
                                     String::new(),
                                     String::new(),
@@ -569,6 +569,7 @@ pub(super) fn run_tasks_parallel(
                                         skipped: false,
                                         failure_tail: None,
                                         rerun_command: None,
+                                        rerun_argv: None,
                                     },
                                     hit.stdout,
                                     hit.stderr,
@@ -668,6 +669,7 @@ pub(super) fn run_tasks_parallel(
                                             skipped: false,
                                             failure_tail: None,
                                             rerun_command: None,
+                                            rerun_argv: None,
                                         },
                                         truncate_output(output.stdout),
                                         truncate_output(output.stderr),
@@ -692,7 +694,9 @@ pub(super) fn run_tasks_parallel(
                                         }
                                     };
                                     let failure_tail = compact_failure_tail(&stdout, &stderr);
-                                    let rerun_command = Some(format!("lpm run {name}"));
+                                    let rerun_argv =
+                                        build_rerun_argv(None, &name, mode.as_deref(), &args);
+                                    let rerun_command = Some(format_rerun_command(&rerun_argv));
                                     Ok((
                                         TaskResult {
                                             name,
@@ -704,6 +708,7 @@ pub(super) fn run_tasks_parallel(
                                             skipped: false,
                                             failure_tail,
                                             rerun_command,
+                                            rerun_argv: Some(rerun_argv),
                                         },
                                         truncate_output(stdout),
                                         truncate_output(stderr),
@@ -763,6 +768,8 @@ pub(super) fn run_tasks_parallel(
                                 "thread panicked",
                             ));
                             failed_tasks.insert(name.clone());
+                            let rerun_argv = build_rerun_argv(None, &name, env_mode, extra_args);
+                            let rerun_command = format_rerun_command(&rerun_argv);
                             all_results.push(TaskResult {
                                 name: name.clone(),
                                 success: false,
@@ -772,7 +779,8 @@ pub(super) fn run_tasks_parallel(
                                 duration: std::time::Duration::ZERO,
                                 skipped: false,
                                 failure_tail: Some("thread panicked".to_string()),
-                                rerun_command: Some(format!("lpm run {name}")),
+                                rerun_command: Some(rerun_command),
+                                rerun_argv: Some(rerun_argv),
                             });
                         }
                     }
@@ -813,6 +821,7 @@ pub(super) fn run_tasks_parallel(
                         skipped: true,
                         failure_tail: None,
                         rerun_command: None,
+                        rerun_argv: None,
                     });
                     print_result(all_results.last().unwrap());
                 }

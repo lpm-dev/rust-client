@@ -782,21 +782,23 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "Re-authenticate your expired LPM session before retrying.",
             Some("lpm login"),
         )),
-        lpm_common::LpmError::BrowserApprovalRequired { .. }
-        | lpm_common::LpmError::BrowserApprovalUnavailable { .. } => Some(entry(
+        lpm_common::LpmError::BrowserApprovalRequired { .. } => Some(entry(
             "human",
             "Complete the interactive browser approval flow.",
             None,
         )),
+        lpm_common::LpmError::BrowserApprovalUnavailable { help, .. } => {
+            Some(entry("human", help, None))
+        }
         lpm_common::LpmError::OtpRequired { .. } => Some(entry(
             "human",
             "Provide a one-time password (OTP) to authorize this operation.",
             None,
         )),
-        lpm_common::LpmError::ConfirmationRequired { command, .. } => Some(entry(
+        lpm_common::LpmError::ConfirmationRequired { .. } => Some(entry(
             "human",
             "Confirm this operation interactively or pass an explicit approval flag.",
-            Some(command),
+            None,
         )),
         lpm_common::LpmError::SecurityApprovalRequired(approval) => Some(entry(
             "human",
@@ -814,12 +816,12 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             context.suggested_command.as_deref(),
         )),
         lpm_common::LpmError::TyposquatSuspected(context) => Some(entry(
-            "agent",
-            "Verify the intended package name or install the suggested package.",
+            "human",
+            "Verify the intended package name before installing or allowlisting it.",
             context.suggested_command.as_deref(),
         )),
         lpm_common::LpmError::EnvTokenRejected => Some(entry(
-            "agent",
+            "human",
             "Replace or unset the invalid LPM_TOKEN environment variable.",
             None,
         )),
@@ -827,11 +829,14 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             recovery,
             reinstall_command,
             ..
-        } => Some(entry("agent", recovery, Some(reinstall_command.as_str()))),
+        } => Some(entry("human", recovery, Some(reinstall_command.as_str()))),
         lpm_common::LpmError::Lockfile(message)
-            if message.contains("--frozen-lockfile")
-                || message.contains("out of sync")
-                || message.contains("out of date") =>
+            if !message.contains("--force")
+                && (message.contains("Frozen lockfile mismatch")
+                    || message.contains("in frozen mode")
+                    || message.contains("--frozen-lockfile")
+                    || message.contains("out of sync")
+                    || message.contains("out of date")) =>
         {
             Some(entry(
                 "agent",

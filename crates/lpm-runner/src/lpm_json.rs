@@ -120,6 +120,9 @@ pub struct LpmJsonConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub inherited_from_workspace_root: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub inherited_root_content_digest: Option<[u8; 32]>,
 
     /// Optional advisory broker conversion hints (`key -> { presetId, reason? }`).
     /// Strictly preset-ID-only: Vault loads hosts, placements, and trust roots
@@ -775,6 +778,12 @@ pub struct TaskConfig {
     #[serde(default, rename = "cachePortable")]
     #[schemars(with = "bool", extend("default" = true))]
     pub cache_portable: Option<bool>,
+
+    /// True when `depends_on` was inherited from the workspace root rather than
+    /// explicitly declared in this member's `lpm.json`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub inherited_depends_on: bool,
 }
 
 const DEFAULT_TASK_INPUTS: &[&str] = &[
@@ -820,16 +829,25 @@ impl TaskConfig {
     /// Canonical JSON representation of the effective task configuration for
     /// per-task cache key derivation.
     pub fn canonical_cache_identity_json(&self) -> String {
+        fn sorted_unique(items: &[String]) -> Vec<&str> {
+            let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            sorted.dedup();
+            sorted
+        }
+
+        let cache_env = self.cache_env.as_deref().map(sorted_unique);
+        let vault_env = self.vault_env.as_deref().map(sorted_unique);
         serde_json::json!({
             "cache": self.cache,
-            "cacheEnv": self.cache_env,
-            "cachePortable": self.cache_portable,
+            "cacheEnv": cache_env,
+            "cachePortable": self.is_cache_portable(),
             "command": self.command,
-            "dependsOn": self.depends_on,
+            "dependsOn": sorted_unique(&self.depends_on),
             "env": self.env,
-            "inputs": self.inputs,
-            "outputs": self.outputs,
-            "vaultEnv": self.vault_env,
+            "inputs": sorted_unique(&self.inputs),
+            "outputs": sorted_unique(&self.outputs),
+            "vaultEnv": vault_env,
         })
         .to_string()
     }
@@ -843,13 +861,40 @@ impl TaskConfig {
         member: &Self,
         member_fields: TaskConfigFieldsSet,
     ) -> Self {
+        Self::inherit_from_workspace_root_with_available(root, member, member_fields, None, true)
+    }
+
+    /// Merge a workspace-root default [`TaskConfig`] with a member's override,
+    /// filtering inherited local `dependsOn` entries to tasks defined by the
+    /// member and avoiding turning a non-runnable member stub into a meta-task.
+    pub fn inherit_from_workspace_root_with_available(
+        root: &Self,
+        member: &Self,
+        member_fields: TaskConfigFieldsSet,
+        member_defined_tasks: Option<&std::collections::HashSet<&str>>,
+        member_can_run_task: bool,
+    ) -> Self {
+        let (depends_on, inherited_depends_on) = if member_fields.depends_on {
+            (member.depends_on.clone(), false)
+        } else if !member_can_run_task {
+            (Vec::new(), false)
+        } else {
+            let filtered: Vec<String> = root
+                .depends_on
+                .iter()
+                .filter(|dep| {
+                    dep.starts_with('^')
+                        || member_defined_tasks.is_none_or(|defined| defined.contains(dep.as_str()))
+                })
+                .cloned()
+                .collect();
+            let inherited = !filtered.is_empty();
+            (filtered, inherited)
+        };
+
         Self {
             command: member.command.clone(),
-            depends_on: if member_fields.depends_on {
-                member.depends_on.clone()
-            } else {
-                root.depends_on.clone()
-            },
+            depends_on,
             cache: if member_fields.cache {
                 member.cache
             } else {
@@ -885,6 +930,7 @@ impl TaskConfig {
             } else {
                 root.cache_portable
             },
+            inherited_depends_on,
         }
     }
 
@@ -1351,6 +1397,18 @@ pub fn inherit_workspace_root_tasks(
 
     let mut effective = member_config.unwrap_or_default();
     effective.inherited_from_workspace_root = Some(root_dir.to_path_buf());
+    effective.inherited_root_content_digest = root_config.root_content_digest;
+
+    let mut member_defined: std::collections::HashSet<String> =
+        member_scripts.keys().cloned().collect();
+    for (name, task) in &effective.tasks {
+        if task.command.is_some() || !task.depends_on.is_empty() {
+            member_defined.insert(name.clone());
+        }
+    }
+    let member_defined_refs: std::collections::HashSet<&str> =
+        member_defined.iter().map(String::as_str).collect();
+
     for (task_name, root_task) in &root_config.tasks {
         if let Some(member_task) = effective.tasks.get(task_name).cloned() {
             let fields_set = effective
@@ -1358,14 +1416,24 @@ pub fn inherit_workspace_root_tasks(
                 .get(task_name)
                 .copied()
                 .unwrap_or_default();
-            let merged =
-                TaskConfig::inherit_from_workspace_root(root_task, &member_task, fields_set);
+            let member_can_run_task = member_scripts.contains_key(task_name)
+                || member_task.command.is_some()
+                || !member_task.depends_on.is_empty();
+            let merged = TaskConfig::inherit_from_workspace_root_with_available(
+                root_task,
+                &member_task,
+                fields_set,
+                Some(&member_defined_refs),
+                member_can_run_task,
+            );
             effective.tasks.insert(task_name.clone(), merged);
         } else if member_scripts.contains_key(task_name) {
-            let inherited = TaskConfig::inherit_from_workspace_root(
+            let inherited = TaskConfig::inherit_from_workspace_root_with_available(
                 root_task,
                 &TaskConfig::default(),
                 TaskConfigFieldsSet::default(),
+                Some(&member_defined_refs),
+                true,
             );
             effective.tasks.insert(task_name.clone(), inherited);
         }
@@ -1377,7 +1445,7 @@ fn extract_task_fields_set(content: &str) -> HashMap<String, TaskConfigFieldsSet
     #[derive(Deserialize)]
     struct TasksPresenceOnly {
         #[serde(default)]
-        tasks: HashMap<String, HashMap<String, serde::de::IgnoredAny>>,
+        tasks: HashMap<String, serde_json::Value>,
     }
 
     let Ok(parsed) =
@@ -1388,7 +1456,8 @@ fn extract_task_fields_set(content: &str) -> HashMap<String, TaskConfigFieldsSet
     parsed
         .tasks
         .into_iter()
-        .map(|(name, fields)| {
+        .filter_map(|(name, value)| {
+            let fields = value.as_object()?;
             let set = TaskConfigFieldsSet {
                 command: fields.contains_key("command"),
                 depends_on: fields.contains_key("dependsOn"),
@@ -1400,7 +1469,7 @@ fn extract_task_fields_set(content: &str) -> HashMap<String, TaskConfigFieldsSet
                 vault_env: fields.contains_key("vaultEnv"),
                 cache_portable: fields.contains_key("cachePortable"),
             };
-            (name, set)
+            Some((name, set))
         })
         .collect()
 }

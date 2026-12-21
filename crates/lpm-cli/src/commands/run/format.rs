@@ -25,31 +25,121 @@ pub(super) struct TaskResult {
     pub(super) skipped: bool,
     pub(super) failure_tail: Option<String>,
     pub(super) rerun_command: Option<String>,
+    pub(super) rerun_argv: Option<Vec<String>>,
 }
 
 const FAILURE_TAIL_MAX_LINES: usize = 30;
 const FAILURE_TAIL_MAX_BYTES: usize = 4096;
 
-pub(super) fn compact_failure_tail(stdout: &str, stderr: &str) -> Option<String> {
-    let raw = if !stderr.trim().is_empty() {
-        stderr
-    } else if !stdout.trim().is_empty() {
-        stdout
-    } else {
-        return None;
-    };
-    let sanitized = lpm_common::sanitize_terminal_multiline(raw);
-    let lines: Vec<&str> = sanitized.lines().collect();
-    let start_line = lines.len().saturating_sub(FAILURE_TAIL_MAX_LINES);
-    let mut tail = lines[start_line..].join("\n");
-    if tail.len() > FAILURE_TAIL_MAX_BYTES {
-        let mut cut = tail.len() - FAILURE_TAIL_MAX_BYTES;
-        while cut < tail.len() && !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        tail = tail[cut..].to_string();
+pub(crate) fn shell_quote_arg(arg: &str) -> String {
+    let is_safe_bare = !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'_' | b'.' | b'-' | b':')
+        });
+    if is_safe_bare {
+        return arg.to_string();
     }
-    let trimmed = tail.trim();
+    let escaped = arg.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+pub(crate) fn build_rerun_argv(
+    filter: Option<&str>,
+    task_name: &str,
+    env_mode: Option<&str>,
+    extra_args: &[String],
+) -> Vec<String> {
+    let mut argv = vec!["lpm".to_string(), "run".to_string()];
+    if let Some(filter) = filter {
+        argv.push("--filter".to_string());
+        argv.push(filter.to_string());
+    }
+    if let Some(env_mode) = env_mode {
+        argv.push("--env".to_string());
+        argv.push(env_mode.to_string());
+    }
+    argv.push(task_name.to_string());
+    if !extra_args.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(extra_args.iter().cloned());
+    }
+    argv
+}
+
+pub(crate) fn format_rerun_command(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| shell_quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_tail_lines(raw: &str, max_lines: usize, max_bytes: usize) -> String {
+    if raw.trim().is_empty() || max_lines == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    // Mask secrets BEFORE slicing/truncating so a cut never splits a secret in half.
+    let masked = lpm_common::secret_mask::mask_active_str(raw);
+    let mut collected: Vec<&str> = Vec::with_capacity(max_lines);
+    let mut byte_count = 0usize;
+    for line in masked.rsplit('\n') {
+        if collected.is_empty() && line.is_empty() {
+            continue;
+        }
+        collected.push(line);
+        byte_count = byte_count.saturating_add(line.len() + 1);
+        if collected.len() >= max_lines || byte_count >= max_bytes {
+            break;
+        }
+    }
+    collected.reverse();
+    let joined = collected.join("\n");
+    let sanitized = lpm_common::sanitize_terminal_multiline(&joined);
+    if sanitized.len() <= max_bytes {
+        return sanitized.trim().to_string();
+    }
+    let mut cut = sanitized.len() - max_bytes;
+    while cut < sanitized.len() && !sanitized.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let sliced = &sanitized[cut..];
+    // Drop a partial leading line when byte-cap cut lands mid-line.
+    let aligned = sliced
+        .find('\n')
+        .map_or(sliced, |newline| &sliced[newline + 1..]);
+    aligned.trim().to_string()
+}
+
+pub(crate) fn compact_failure_tail(stdout: &str, stderr: &str) -> Option<String> {
+    let has_stderr = !stderr.trim().is_empty();
+    let has_stdout = !stdout.trim().is_empty();
+    if !has_stderr && !has_stdout {
+        return None;
+    }
+    let result = if has_stderr && !has_stdout {
+        extract_tail_lines(stderr, FAILURE_TAIL_MAX_LINES, FAILURE_TAIL_MAX_BYTES)
+    } else if !has_stderr && has_stdout {
+        extract_tail_lines(stdout, FAILURE_TAIL_MAX_LINES, FAILURE_TAIL_MAX_BYTES)
+    } else {
+        // Both streams are non-empty: keep stderr tail first, and if stderr is
+        // short (e.g. a Node ExperimentalWarning while `tsc` wrote errors to
+        // stdout), allocate the remaining budget to stdout tail.
+        let stderr_tail =
+            extract_tail_lines(stderr, FAILURE_TAIL_MAX_LINES, FAILURE_TAIL_MAX_BYTES);
+        let stderr_lines = stderr_tail.lines().count();
+        let remaining_lines = FAILURE_TAIL_MAX_LINES.saturating_sub(stderr_lines);
+        let remaining_bytes = FAILURE_TAIL_MAX_BYTES.saturating_sub(stderr_tail.len() + 1);
+        if remaining_lines >= 4 && remaining_bytes >= 256 {
+            let stdout_tail = extract_tail_lines(stdout, remaining_lines, remaining_bytes);
+            if stdout_tail.is_empty() {
+                stderr_tail
+            } else {
+                format!("{stdout_tail}\n{stderr_tail}")
+            }
+        } else {
+            stderr_tail
+        }
+    };
+    let trimmed = result.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
@@ -344,6 +434,9 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
             }
             if let Some(rerun_command) = &r.rerun_command {
                 task["rerun_command"] = rerun_command.clone().into();
+            }
+            if let Some(rerun_argv) = &r.rerun_argv {
+                task["rerun_argv"] = serde_json::json!(rerun_argv);
             }
             task
         })

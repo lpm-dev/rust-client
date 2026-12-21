@@ -208,6 +208,7 @@ fn sequential_excludes_skipped() {
             skipped: false,
             failure_tail: None,
             rerun_command: None,
+            rerun_argv: None,
         },
         TaskResult {
             name: "test".into(),
@@ -219,6 +220,7 @@ fn sequential_excludes_skipped() {
             skipped: false,
             failure_tail: None,
             rerun_command: None,
+            rerun_argv: None,
         },
         TaskResult {
             name: "deploy".into(),
@@ -230,6 +232,7 @@ fn sequential_excludes_skipped() {
             skipped: true,
             failure_tail: None,
             rerun_command: None,
+            rerun_argv: None,
         },
     ];
 
@@ -898,6 +901,7 @@ fn json_summary_format() {
             skipped: false,
             failure_tail: None,
             rerun_command: None,
+            rerun_argv: None,
         },
         TaskResult {
             name: "test".into(),
@@ -909,6 +913,7 @@ fn json_summary_format() {
             skipped: false,
             failure_tail: Some("assertion failed".into()),
             rerun_command: Some("lpm run test".into()),
+            rerun_argv: Some(vec!["lpm".into(), "run".into(), "test".into()]),
         },
         TaskResult {
             name: "deploy".into(),
@@ -920,6 +925,7 @@ fn json_summary_format() {
             skipped: true,
             failure_tail: None,
             rerun_command: None,
+            rerun_argv: None,
         },
     ];
 
@@ -1040,6 +1046,7 @@ fn sequential_failure_exit_code_is_failure_count() {
             skipped: false,
             failure_tail: None,
             rerun_command: None,
+            rerun_argv: None,
         },
         TaskResult {
             name: "test".into(),
@@ -1051,6 +1058,7 @@ fn sequential_failure_exit_code_is_failure_count() {
             skipped: true,
             failure_tail: None,
             rerun_command: None,
+            rerun_argv: None,
         },
     ];
 

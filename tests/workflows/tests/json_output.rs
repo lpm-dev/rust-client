@@ -764,7 +764,12 @@ fn run_failing_task_json_includes_failure_tail_and_rerun_command() {
           "exit_code": 1,
           "phase": "broken",
           "failure_tail": "boom-detail",
-          "rerun_command": "lpm run broken"
+          "rerun_command": "lpm run broken",
+          "rerun_argv": [
+            "lpm",
+            "run",
+            "broken"
+          ]
         }
       ],
       "total": 2,
@@ -912,5 +917,97 @@ fn workspace_root_lpm_json_tasks_inherit_and_keep_cache_across_unrelated_root_ta
             .as_str()
             .is_some_and(|s| s.contains("app-fail-detail")),
         "expected failure_tail in workspace JSON: {fail_json}"
+    );
+}
+
+#[test]
+fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_member_runs() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "inherited-depends-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "build": {
+                    "dependsOn": ["^build", "codegen"],
+                    "cache": true,
+                    "outputs": ["dist/**"],
+                    "cacheEnv": []
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/tsconfig/package.json",
+        r#"{
+            "name": "@ws/tsconfig",
+            "version": "1.0.0"
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "devDependencies": { "@ws/tsconfig": "workspace:*" },
+            "scripts": {
+                "build": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/out.txt','ok');fs.appendFileSync('runs.log','run\\n');\""
+            }
+        }"#,
+    );
+
+    let ws_run = lpm(&project)
+        .args(["run", "--all", "build", "--json"])
+        .output()
+        .expect("workspace build with scriptless upstream");
+    assert!(
+        ws_run.status.success(),
+        "inherited ^build must skip scriptless upstream @ws/tsconfig:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ws_run.stdout),
+        String::from_utf8_lossy(&ws_run.stderr),
+    );
+    assert_eq!(
+        project.read_file("packages/app/runs.log").lines().count(),
+        1
+    );
+
+    let member_dir = project.path().join("packages/app");
+    let direct_run = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["run", "build"])
+        .output()
+        .expect("direct lpm run build inside member");
+    assert!(
+        direct_run.status.success(),
+        "direct lpm run build inside member must not fail on inherited ^build:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&direct_run.stdout),
+        String::from_utf8_lossy(&direct_run.stderr),
+    );
+    assert_eq!(
+        project.read_file("packages/app/runs.log").lines().count(),
+        1,
+        "direct member run should hit the inherited task cache"
+    );
+
+    let shortcut_run = lpm(&project)
+        .current_dir(&member_dir)
+        .args(["build"])
+        .output()
+        .expect("direct lpm build shortcut inside member");
+    assert!(
+        shortcut_run.status.success(),
+        "lpm build shortcut inside member failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&shortcut_run.stdout),
+        String::from_utf8_lossy(&shortcut_run.stderr),
+    );
+    assert_eq!(
+        project.read_file("packages/app/runs.log").lines().count(),
+        1,
+        "lpm build shortcut must inherit root task config and hit cache"
     );
 }
