@@ -29,7 +29,18 @@ pub struct ConflictedLockfileRepair {
     pub hunk_count: usize,
     pub parsed_sides: usize,
     pub dropped_side_note: Option<String>,
+    pub omitted_importers: Vec<String>,
     pub merged_lockfile: ValidatedLockfile,
+}
+
+/// Whether a conflict-repair error is a fail-closed security or integrity
+/// refusal (migrated lockfile, conflicting SRI digests, or tampered content
+/// address) that must NEVER be silently bypassed by fresh resolution.
+pub fn is_fatal_conflict_repair_error(error: &LockfileError) -> bool {
+    let message = error.to_string();
+    message.contains("migrated lockfile")
+        || message.contains("conflicting ")
+        || message.contains("does not match its content address")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,26 +283,87 @@ pub fn split_git_conflict_sides(content: &str) -> Result<SplitConflictedLockfile
     })
 }
 
+fn strip_toml_inline_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return raw[..idx].trim(),
+                _ => {}
+            }
+        }
+    }
+    raw.trim()
+}
+
+fn value_is_migrate_literal(raw_val: &str) -> bool {
+    let val = strip_toml_inline_comment(raw_val);
+    if matches!(
+        val,
+        "\"migrate\"" | "'migrate'" | "\"\"\"migrate\"\"\"" | "'''migrate'''"
+    ) {
+        return true;
+    }
+    toml::from_str::<toml::Value>(&format!("v = {val}"))
+        .ok()
+        .and_then(|table| {
+            table
+                .get("v")
+                .and_then(|v| v.as_str())
+                .map(|s| s == MIGRATED_LOCKFILE_RESOLVER)
+        })
+        .unwrap_or(false)
+}
+
 fn has_migrated_resolver_header(text: &str) -> bool {
     let mut in_metadata = false;
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = strip_toml_inline_comment(raw_line.trim());
+        if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') {
-            in_metadata = line == "[metadata]";
+        if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+            let section = line[1..line.len() - 1].trim();
+            in_metadata = matches!(section, "metadata" | "\"metadata\"" | "'metadata'");
             continue;
         }
-        if in_metadata
-            && let Some((key, val)) = line.split_once('=')
-            && key.trim() == "resolved-with"
-            && matches!(
-                val.split('#').next().map(str::trim),
-                Some("\"migrate\"") | Some("'migrate'")
-            )
-        {
-            return true;
+        if let Some((raw_key, raw_val)) = line.split_once('=') {
+            let key = raw_key.trim();
+            if in_metadata
+                && matches!(
+                    key,
+                    "resolved-with" | "\"resolved-with\"" | "'resolved-with'"
+                )
+                && value_is_migrate_literal(raw_val)
+            {
+                return true;
+            }
+            let normalized_dotted: String = key
+                .split('.')
+                .map(|seg| seg.trim().trim_matches('"').trim_matches('\''))
+                .collect::<Vec<_>>()
+                .join(".");
+            if normalized_dotted == "metadata.resolved-with" && value_is_migrate_literal(raw_val) {
+                return true;
+            }
         }
     }
     false
@@ -342,12 +414,13 @@ where
                     "cannot automatically repair a conflicted migrated lockfile (`resolved-with = \"migrate\"`); resolve the conflict manually or re-run `lpm migrate` to preserve migrated integrity guarantees".to_string(),
                 ));
             }
-            let (merged_lockfile, parsed_sides, dropped_side_note) =
+            let (merged_lockfile, parsed_sides, dropped_side_note, omitted_importers) =
                 merge_raw_lockfiles(ours, theirs, prefer_theirs)?;
             Ok(ConflictedLockfileRepair {
                 hunk_count,
                 parsed_sides,
                 dropped_side_note,
+                omitted_importers,
                 merged_lockfile,
             })
         }
@@ -362,6 +435,7 @@ where
                 hunk_count,
                 parsed_sides: 1,
                 dropped_side_note: Some(format!("theirs side could not be parsed: {theirs_err}")),
+                omitted_importers: Vec::new(),
                 merged_lockfile: validated,
             })
         }
@@ -376,6 +450,7 @@ where
                 hunk_count,
                 parsed_sides: 1,
                 dropped_side_note: Some(format!("ours side could not be parsed: {ours_err}")),
+                omitted_importers: Vec::new(),
                 merged_lockfile: validated,
             })
         }
@@ -401,6 +476,12 @@ fn validate_single_side(raw: Lockfile) -> Result<ValidatedLockfile, LockfileErro
 }
 
 fn normalize_to_workspace_union(side: Lockfile) -> Result<Lockfile, LockfileError> {
+    if side.metadata.lockfile_version > crate::LOCKFILE_VERSION {
+        return Err(LockfileError::UnsupportedVersion {
+            found: side.metadata.lockfile_version,
+            max_supported: crate::LOCKFILE_VERSION,
+        });
+    }
     if side.has_workspace_projections() {
         return Ok(side);
     }
@@ -410,11 +491,7 @@ fn normalize_to_workspace_union(side: Lockfile) -> Result<Lockfile, LockfileErro
         .clone()
         .unwrap_or_else(|| crate::DEFAULT_RESOLVED_WITH.to_string());
     let mut union = Lockfile::new_with_resolver(&resolver);
-    let version = side
-        .metadata
-        .lockfile_version
-        .max(LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS);
-    union.metadata.lockfile_version = version;
+    union.metadata.lockfile_version = side.metadata.lockfile_version;
     union.runtimes = side.runtimes.clone();
     union.absorb_importer(".", side)?;
     Ok(union)
@@ -423,6 +500,7 @@ fn normalize_to_workspace_union(side: Lockfile) -> Result<Lockfile, LockfileErro
 fn remap_snapshot_ids(
     snap: &ImporterSnapshot,
     remap: &std::collections::HashMap<String, String>,
+    combined_packages: &BTreeMap<String, LockedPackage>,
 ) -> Option<ImporterSnapshot> {
     if remap.is_empty() {
         return Some(snap.clone());
@@ -430,11 +508,88 @@ fn remap_snapshot_ids(
     let mut cloned = snap.clone();
     let mut remapped = Vec::with_capacity(snap.locked_packages.len());
     for id in &snap.locked_packages {
-        let next = remap.get(id)?;
-        remapped.push(next.clone());
+        if let Some(next) = remap.get(id) {
+            remapped.push(next.clone());
+        } else if combined_packages.contains_key(id) {
+            remapped.push(id.clone());
+        } else {
+            return None;
+        }
     }
     cloned.locked_packages = remapped;
     Some(cloned)
+}
+
+fn try_merge_standalone_by_instance_reachability(
+    primary: &Lockfile,
+    secondary: &Lockfile,
+) -> Option<ValidatedLockfile> {
+    let target_version = primary
+        .metadata
+        .lockfile_version
+        .min(secondary.metadata.lockfile_version);
+    if primary.metadata.lockfile_version > crate::LOCKFILE_VERSION
+        || secondary.metadata.lockfile_version > crate::LOCKFILE_VERSION
+    {
+        return None;
+    }
+    let mut by_instance: BTreeMap<lpm_common::PackageInstanceId, LockedPackage> = BTreeMap::new();
+    for (src_ver, pkgs) in [
+        (primary.metadata.lockfile_version, &primary.packages),
+        (secondary.metadata.lockfile_version, &secondary.packages),
+    ] {
+        for pkg in pkgs {
+            let instance_id = pkg.instance_id?;
+            by_instance.entry(instance_id).or_insert_with(|| {
+                let mut cloned = pkg.clone();
+                if src_ver > target_version {
+                    Lockfile::downgrade_package_to_version(&mut cloned, target_version);
+                }
+                cloned
+            });
+        }
+    }
+    verify_artifact_consistency(by_instance.values()).ok()?;
+
+    // Prune to instances reachable from `primary`'s root resolutions and ambient peers.
+    let mut reachable: BTreeSet<lpm_common::PackageInstanceId> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<lpm_common::PackageInstanceId> =
+        std::collections::VecDeque::new();
+    for res in primary.root_resolutions.values() {
+        if let Some(id) = res.instance_id
+            && reachable.insert(id)
+        {
+            queue.push_back(id);
+        }
+    }
+    if !primary.ambient_peer_installs.is_empty() {
+        for (&id, pkg) in &by_instance {
+            if primary.ambient_peer_installs.contains(&pkg.name) && reachable.insert(id) {
+                queue.push_back(id);
+            }
+        }
+    }
+    while let Some(id) = queue.pop_front() {
+        let pkg = by_instance.get(&id)?;
+        for &dep_id in pkg.dependency_targets.values() {
+            if reachable.insert(dep_id) {
+                queue.push_back(dep_id);
+            }
+        }
+        for &peer_id in pkg.peer_targets.values() {
+            if reachable.insert(peer_id) {
+                queue.push_back(peer_id);
+            }
+        }
+    }
+
+    let mut merged = primary.clone();
+    merged.metadata.lockfile_version = target_version;
+    merged.packages = reachable
+        .into_iter()
+        .filter_map(|id| by_instance.remove(&id))
+        .collect();
+    validate_single_side(merged).ok()
 }
 
 fn candidate_snapshot_is_valid(
@@ -468,14 +623,31 @@ fn merge_raw_lockfiles<F>(
     ours: Lockfile,
     theirs: Lockfile,
     prefer_theirs: F,
-) -> Result<(ValidatedLockfile, usize, Option<String>), LockfileError>
+) -> Result<(ValidatedLockfile, usize, Option<String>, Vec<String>), LockfileError>
 where
     F: Fn(&str, &ImporterSnapshot, &ImporterSnapshot) -> bool,
 {
+    if ours.metadata.lockfile_version > crate::LOCKFILE_VERSION {
+        return Err(LockfileError::UnsupportedVersion {
+            found: ours.metadata.lockfile_version,
+            max_supported: crate::LOCKFILE_VERSION,
+        });
+    }
+    if theirs.metadata.lockfile_version > crate::LOCKFILE_VERSION {
+        return Err(LockfileError::UnsupportedVersion {
+            found: theirs.metadata.lockfile_version,
+            max_supported: crate::LOCKFILE_VERSION,
+        });
+    }
+
     let ours_ws = ours.has_workspace_projections();
     let theirs_ws = theirs.has_workspace_projections();
 
     if !ours_ws && !theirs_ws {
+        // Cross-check integrity consistency across both standalone sides so
+        // standalone and workspace paths apply the same fail-closed SRI guard.
+        verify_artifact_consistency(ours.packages.iter().chain(theirs.packages.iter()))?;
+
         let pick_theirs = match (ours.importers.get("."), theirs.importers.get(".")) {
             (Some(ours_snap), Some(theirs_snap)) => {
                 ours_snap != theirs_snap && prefer_theirs(".", ours_snap, theirs_snap)
@@ -488,11 +660,14 @@ where
         } else {
             ("ours", ours, "theirs", theirs)
         };
+        let first_clone_for_merge = first.clone();
+        let second_clone_for_merge = second.clone();
         return match validate_single_side(first) {
             Ok(valid) => Ok((
                 valid,
                 1,
                 Some(format!("kept {first_label} side for standalone lockfile")),
+                Vec::new(),
             )),
             Err(first_err) => match validate_single_side(second) {
                 Ok(valid) => Ok((
@@ -501,10 +676,39 @@ where
                     Some(format!(
                         "kept {second_label} side ({first_label} failed validation: {first_err})"
                     )),
+                    Vec::new(),
                 )),
-                Err(second_err) => Err(LockfileError::Deserialize(format!(
-                    "neither standalone conflict side validated ({first_label}: {first_err}; {second_label}: {second_err})"
-                ))),
+                Err(second_err) => {
+                    if let Some(recombined) = try_merge_standalone_by_instance_reachability(
+                        &first_clone_for_merge,
+                        &second_clone_for_merge,
+                    ) {
+                        return Ok((
+                            recombined,
+                            2,
+                            Some(format!(
+                                "recombined {first_label} roots with package rows from both sides"
+                            )),
+                            Vec::new(),
+                        ));
+                    }
+                    if let Some(recombined) = try_merge_standalone_by_instance_reachability(
+                        &second_clone_for_merge,
+                        &first_clone_for_merge,
+                    ) {
+                        return Ok((
+                            recombined,
+                            2,
+                            Some(format!(
+                                "recombined {second_label} roots with package rows from both sides"
+                            )),
+                            Vec::new(),
+                        ));
+                    }
+                    Err(LockfileError::Deserialize(format!(
+                        "neither standalone conflict side validated ({first_label}: {first_err}; {second_label}: {second_err})"
+                    )))
+                }
             },
         };
     }
@@ -514,16 +718,13 @@ where
     let ours = normalize_to_workspace_union(ours)?;
     let theirs = normalize_to_workspace_union(theirs)?;
 
-    // Workspace union merge: when git merges a workspace lockfile, clean hunks
-    // in `[importers."packages/b"]` often reference `[workspace-packages."sha256:..."]`
-    // rows that sit in the opposite side's conflict hunk. Because workspace
-    // package rows are content-addressed, combining verified rows from BOTH
-    // sides recovers every intact importer from real `git merge-file` outputs
-    // in O(P + sum(K)) with zero TOML round-trips.
+    // Use the LOWER schema version across sides (matching `absorb_importer`)
+    // and downgrade newer rows rather than silently claiming older v13/v14
+    // rows satisfy v14 libc-verification or v15 optional-edge invariants.
     let target_version = ours
         .metadata
         .lockfile_version
-        .max(theirs.metadata.lockfile_version)
+        .min(theirs.metadata.lockfile_version)
         .max(LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS);
 
     let mut combined_packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
@@ -555,11 +756,14 @@ where
                     .entry(id.clone())
                     .or_insert_with(|| pkg.clone());
             } else {
-                let rekeyed = crate::model::workspace_package_id_for_version(pkg, target_version);
+                let mut adjusted = pkg.clone();
+                if version > target_version {
+                    Lockfile::downgrade_package_to_version(&mut adjusted, target_version);
+                }
+                let rekeyed =
+                    crate::model::workspace_package_id_for_version(&adjusted, target_version);
                 remap.insert(id.clone(), rekeyed.clone());
-                combined_packages
-                    .entry(rekeyed)
-                    .or_insert_with(|| pkg.clone());
+                combined_packages.entry(rekeyed).or_insert(adjusted);
             }
         }
     }
@@ -585,39 +789,48 @@ where
         all_importers.insert(key.clone());
     }
 
+    let mut omitted_importers = Vec::new();
     for importer in all_importers {
         validate_importer_path(&importer)?;
-        let ours_candidate = ours
+        let ours_remapped = ours
             .importers
             .get(&importer)
-            .and_then(|snap| remap_snapshot_ids(snap, &ours_remap))
-            .filter(|snap| {
-                candidate_snapshot_is_valid(snap, &combined_packages, target_version, resolver)
-            });
-        let theirs_candidate = theirs
+            .and_then(|snap| remap_snapshot_ids(snap, &ours_remap, &combined_packages));
+        let theirs_remapped = theirs
             .importers
             .get(&importer)
-            .and_then(|snap| remap_snapshot_ids(snap, &theirs_remap))
-            .filter(|snap| {
-                candidate_snapshot_is_valid(snap, &combined_packages, target_version, resolver)
-            });
+            .and_then(|snap| remap_snapshot_ids(snap, &theirs_remap, &combined_packages));
 
-        let chosen_snap = match (ours_candidate, theirs_candidate) {
-            (Some(o), None) => Some(o),
-            (None, Some(t)) => Some(t),
-            (Some(o), Some(t)) => {
-                if o != t && prefer_theirs(&importer, &o, &t) {
-                    Some(t)
-                } else {
-                    Some(o)
+        let chosen_snap = if ours_remapped.is_some() && ours_remapped == theirs_remapped {
+            // Identical on both sides: validate once instead of twice.
+            ours_remapped.filter(|snap| {
+                candidate_snapshot_is_valid(snap, &combined_packages, target_version, resolver)
+            })
+        } else {
+            let ours_candidate = ours_remapped.filter(|snap| {
+                candidate_snapshot_is_valid(snap, &combined_packages, target_version, resolver)
+            });
+            let theirs_candidate = theirs_remapped.filter(|snap| {
+                candidate_snapshot_is_valid(snap, &combined_packages, target_version, resolver)
+            });
+            match (ours_candidate, theirs_candidate) {
+                (Some(o), None) => Some(o),
+                (None, Some(t)) => Some(t),
+                (Some(o), Some(t)) => {
+                    if o != t && prefer_theirs(&importer, &o, &t) {
+                        Some(t)
+                    } else {
+                        Some(o)
+                    }
                 }
+                (None, None) => None,
             }
-            (None, None) => None,
         };
 
         let Some(snap) = chosen_snap else {
             // Importer was damaged on both sides (e.g., partial hunk inside its
-            // own table); omit only this importer so install re-resolves it.
+            // own table); omit only this importer and report it to the caller.
+            omitted_importers.push(importer);
             continue;
         };
 
@@ -642,7 +855,12 @@ where
 
     let validated = Lockfile::validate_deserialized(merged)?;
     verify_frozen_fixed_point_for_layout(&validated, Some(true))?;
-    Ok((ValidatedLockfile(Arc::new(validated)), 2, None))
+    Ok((
+        ValidatedLockfile(Arc::new(validated)),
+        2,
+        None,
+        omitted_importers,
+    ))
 }
 
 #[cfg(test)]
@@ -841,6 +1059,13 @@ mod tests {
             .expect("same-member hybrid conflict must omit only the damaged member");
         let lf = repaired.merged_lockfile.as_lockfile();
         assert!(lf.importers.contains_key("packages/keep"));
+        assert!(
+            repaired
+                .omitted_importers
+                .contains(&"packages/a".to_string()),
+            "expected omitted_importers to name packages/a, got {:?}",
+            repaired.omitted_importers
+        );
     }
 
     #[test]
@@ -875,9 +1100,59 @@ mod tests {
             ours.to_toml().unwrap(),
             theirs.to_toml().unwrap()
         );
-        let err = repair_conflicted_lockfile(&conflicted)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("migrated lockfile"), "{err}");
+        let err = repair_conflicted_lockfile(&conflicted).unwrap_err();
+        assert!(is_fatal_conflict_repair_error(&err));
+        assert!(err.to_string().contains("migrated lockfile"), "{err}");
+    }
+
+    #[test]
+    fn cross_version_workspace_conflict_keeps_lower_schema_version_and_does_not_promote_older_rows()
+    {
+        let mut ours_v14 = Lockfile::new();
+        ours_v14
+            .absorb_importer("packages/a", standalone_with(&[("alpha", "1.0.0", 'A')]))
+            .unwrap();
+        ours_v14.metadata.lockfile_version = 14;
+        // Re-key ours rows at v14 so ours is a genuine v14 lockfile.
+        let v14_pkgs: BTreeMap<String, LockedPackage> = ours_v14
+            .workspace_packages
+            .values()
+            .map(|p| {
+                let mut p = p.clone();
+                Lockfile::downgrade_package_to_version(&mut p, 14);
+                (crate::model::workspace_package_id_for_version(&p, 14), p)
+            })
+            .collect();
+        let v14_ids: Vec<String> = v14_pkgs.keys().cloned().collect();
+        ours_v14.workspace_packages = v14_pkgs;
+        ours_v14
+            .importers
+            .get_mut("packages/a")
+            .unwrap()
+            .locked_packages = v14_ids;
+
+        let mut theirs_v16 = Lockfile::new();
+        theirs_v16
+            .absorb_importer("packages/b", standalone_with(&[("beta", "1.0.0", 'B')]))
+            .unwrap();
+        assert_eq!(
+            theirs_v16.metadata.lockfile_version,
+            crate::LOCKFILE_VERSION
+        );
+
+        let conflicted = format!(
+            "<<<<<<< HEAD\n{}=======\n{}>>>>>>> branch\n",
+            ours_v14.to_toml().unwrap(),
+            theirs_v16.to_toml().unwrap()
+        );
+        let repaired = repair_conflicted_lockfile(&conflicted)
+            .expect("cross-version v14+v16 conflict must repair cleanly");
+        let lf = repaired.merged_lockfile.as_lockfile();
+        assert_eq!(
+            lf.metadata.lockfile_version, 14,
+            "cross-version repair must keep the lower version instead of promoting v14 rows"
+        );
+        assert!(lf.importers.contains_key("packages/a"));
+        assert!(lf.importers.contains_key("packages/b"));
     }
 }

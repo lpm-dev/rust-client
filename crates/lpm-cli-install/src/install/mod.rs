@@ -1111,11 +1111,7 @@ pub async fn run_with_options_with_lpm_root(
         )
     })
     .await?;
-    let capture_only = caller_context
-        .as_ref()
-        .and_then(|context| context.dedupe_options.as_ref())
-        .is_some_and(|opts| opts.output_mode == InstallOutputMode::CaptureOnly);
-    let pipeline = boxed_future(|| {
+    let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
         run_install_pipeline(
             client,
             project_dir,
@@ -1152,24 +1148,7 @@ pub async fn run_with_options_with_lpm_root(
             caller_context,
             lpm_root,
         )
-    });
-    let pipeline = workspace_lockfile::scope_standalone_repaired(async move {
-        let outcome = pipeline.await;
-        if outcome.is_ok()
-            && !capture_only
-            && let Some((repaired_path, repaired_lf)) =
-                workspace_lockfile::take_standalone_repaired()
-            && lpm_lockfile::file_has_git_conflict_markers(&repaired_path)
-        {
-            repaired_lf.write_all(&repaired_path).map_err(|err| {
-                LpmError::Lockfile(format!(
-                    "failed to write repaired lockfile {}: {err}",
-                    repaired_path.display()
-                ))
-            })?;
-        }
-        outcome
-    });
+    }));
     if dependency_skills_deferred() {
         let result = pipeline.await;
         return boxed_future(|| {
@@ -1312,7 +1291,7 @@ pub async fn relink_local_copies(
     // capture keeps its warnings, which the next install reports.
     let pipeline = report_capture::scope(
         report_capture::new_capture(),
-        Box::pin(run_install_pipeline(
+        workspace_lockfile::scope_standalone_repaired(Box::pin(run_install_pipeline(
             client,
             project_dir,
             true, // json_output
@@ -1347,7 +1326,7 @@ pub async fn relink_local_copies(
             false, // reserve_stdout
             None,  // caller_context
             lpm_root,
-        )),
+        ))),
     );
     let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let installed = workspace_lockfile::without_waiting_for_install_lock(

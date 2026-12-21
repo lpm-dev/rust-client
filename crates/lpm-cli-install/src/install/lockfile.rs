@@ -1800,6 +1800,7 @@ fn write_lockfile_and_measure(
     lockfile
         .write_all(lockfile_path)
         .map_err(|e| LpmError::Lockfile(format!("failed to {verb} lockfile: {e}")))?;
+    workspace_lockfile::clear_standalone_repaired();
     Ok(lockfile_write_start.elapsed().as_millis())
 }
 
@@ -2791,6 +2792,17 @@ pub(super) async fn run_offline_install_phase(
     )
     .await;
     if linked.is_ok() {
+        if !workspace_lockfile::active()
+            && let Some((orig_path, repaired_lf)) = workspace_lockfile::take_standalone_repaired()
+            && lpm_lockfile::file_has_git_conflict_markers(&orig_path)
+        {
+            repaired_lf.write_all(&orig_path).map_err(|err| {
+                LpmError::Lockfile(format!(
+                    "failed to write repaired lockfile {}: {err}",
+                    orig_path.display()
+                ))
+            })?;
+        }
         if withheld_record.is_some() || super::workspace::withhold_install_record(project_dir) {
             // A withheld replay leaves no earlier record claiming the tree
             // is current.

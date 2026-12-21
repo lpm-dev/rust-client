@@ -121,7 +121,7 @@ pub(crate) fn verify_artifact_consistency<'a>(
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_REGISTRY_SOURCE);
-        if normalized_source.starts_with("tarball+file:")
+        if normalized_source.starts_with("tarball+")
             || normalized_source.starts_with("directory+")
             || normalized_source.starts_with("link+")
         {

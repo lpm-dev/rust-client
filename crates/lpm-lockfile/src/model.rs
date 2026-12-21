@@ -385,7 +385,7 @@ pub struct ImporterSnapshot {
 }
 
 impl ImporterSnapshot {
-    pub(crate) fn without_projection(&self) -> Self {
+    pub fn without_projection(&self) -> Self {
         let Self {
             dependencies,
             dev_dependencies,
@@ -1629,7 +1629,7 @@ impl Lockfile {
         }
     }
 
-    fn downgrade_package_to_version(package: &mut LockedPackage, lockfile_version: u32) {
+    pub(crate) fn downgrade_package_to_version(package: &mut LockedPackage, lockfile_version: u32) {
         if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES {
             for edge in &mut package.peer_edges {
                 edge.optional = false;

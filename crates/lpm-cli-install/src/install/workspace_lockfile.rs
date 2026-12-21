@@ -29,6 +29,7 @@ pub(super) struct WorkspaceLockfileCoordinator {
     migrated_lockfile: bool,
     pub(super) locked_integrities: Option<Arc<super::LockedIntegrities>>,
     valid_importers: BTreeSet<String>,
+    conflict_omitted_importers: BTreeSet<String>,
     existing_projection_metadata: Mutex<BTreeMap<String, Arc<lpm_lockfile::Lockfile>>>,
     projection_content: Mutex<BTreeMap<String, CachedProjectionContent>>,
     staged: Mutex<BTreeMap<String, Arc<lpm_lockfile::Lockfile>>>,
@@ -186,7 +187,10 @@ fn importer_side_prefers_theirs(
                 .pnpm_overrides
                 .iter()
                 .all(|(k, v)| expected_pnpm_overrides.get(k.as_str()) == Some(&v.as_str()));
-        let resolution_mode_ok = snap.resolution_mode.as_deref() == expected_resolution_mode;
+        let resolution_mode_ok = match expected_resolution_mode {
+            Some(mode) => snap.resolution_mode.as_deref() == Some(mode),
+            None => true,
+        };
         lpm_overrides_ok
             && overrides_ok
             && resolutions_ok
@@ -212,6 +216,7 @@ impl WorkspaceLockfileCoordinator {
     ) -> Result<Self, LpmError> {
         let path = root.join(lpm_lockfile::LOCKFILE_NAME);
         let mut repaired_conflict = false;
+        let mut conflict_omitted_importers = BTreeSet::new();
         let root_lockfile = if path.exists() {
             match lpm_lockfile::ValidatedLockfile::read_fast(&path) {
                 Ok(lockfile) => Some(lockfile),
@@ -246,12 +251,21 @@ impl WorkspaceLockfileCoordinator {
                             ))
                         })?;
                         repaired_conflict = true;
+                        conflict_omitted_importers
+                            .extend(repaired.omitted_importers.iter().cloned());
                         if !json_output {
                             if let Some(note) = &repaired.dropped_side_note {
                                 crate::output::warn(&format!(
                                     "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving.",
                                     repaired.hunk_count,
                                     path.display()
+                                ));
+                            } else if !repaired.omitted_importers.is_empty() {
+                                crate::output::warn(&format!(
+                                    "Detected {} git merge conflict hunk(s) in {}; repaired surviving importers and re-resolving damaged importer(s): {}.",
+                                    repaired.hunk_count,
+                                    path.display(),
+                                    repaired.omitted_importers.join(", ")
                                 ));
                             } else {
                                 crate::output::info(&format!(
@@ -382,6 +396,16 @@ impl WorkspaceLockfileCoordinator {
             migration_pending = true;
         }
         let existing = (!union.as_lockfile().importers.is_empty()).then_some(union);
+        if !migration_pending
+            && let Some(existing_union) = existing.as_ref()
+            && lpm_lockfile::verify_frozen_fixed_point_for_layout(
+                existing_union.as_lockfile(),
+                Some(true),
+            )
+            .is_err()
+        {
+            migration_pending = true;
+        }
         let mut valid_importers = BTreeSet::from([".".to_string()]);
         valid_importers.extend(
             legacy_importers
@@ -397,6 +421,7 @@ impl WorkspaceLockfileCoordinator {
             migrated_lockfile,
             locked_integrities,
             valid_importers,
+            conflict_omitted_importers,
             existing_projection_metadata: Mutex::new(BTreeMap::new()),
             projection_content: Mutex::new(BTreeMap::new()),
             staged: Mutex::new(BTreeMap::new()),
@@ -1217,6 +1242,24 @@ impl WorkspaceLockfileCoordinator {
                 captured: capture.then(|| existing.as_arc()),
             });
         }
+        if write_to_disk && !self.conflict_omitted_importers.is_empty() {
+            let unresolved: Vec<&str> = self
+                .conflict_omitted_importers
+                .iter()
+                .filter(|importer| {
+                    self.valid_importers.contains(*importer)
+                        && !staged.contains_key(*importer)
+                        && !non_persisting_importers.contains(*importer)
+                })
+                .map(String::as_str)
+                .collect();
+            if !unresolved.is_empty() {
+                return Err(LpmError::Lockfile(format!(
+                    "conflict repair omitted damaged workspace importer(s) [{}] that were not resolved by this targeted install; run `lpm install` from the workspace root to re-resolve them without dropping pins.",
+                    unresolved.join(", ")
+                )));
+            }
+        }
         for importer in staged.keys() {
             if !self.valid_importers.contains(importer) {
                 return Err(LpmError::Workspace(format!(
@@ -1531,12 +1574,18 @@ fn legacy_lockfile_paths(legacy_importers: &[(String, PathBuf)]) -> Vec<PathBuf>
         .collect()
 }
 
+struct StandaloneRepairedLockfile {
+    original_path: PathBuf,
+    canonical_path: PathBuf,
+    lockfile: Arc<lpm_lockfile::Lockfile>,
+}
+
 tokio::task_local! {
     static ACTIVE_TARGET: WorkspaceLockfileTarget;
     static ACTIVE_TRANSACTION: WorkspaceLockfileTransaction;
     static ACTIVE_PROJECT_INSTALL_ROOT: PathBuf;
     static NEVER_WAIT_FOR_INSTALL_LOCK: Arc<std::sync::atomic::AtomicBool>;
-    static STANDALONE_REPAIRED: Mutex<Option<(PathBuf, Arc<lpm_lockfile::Lockfile>)>>;
+    static STANDALONE_REPAIRED: Mutex<Option<StandaloneRepairedLockfile>>;
 }
 
 pub(super) async fn scope_standalone_repaired<F: Future>(future: F) -> F::Output {
@@ -1548,12 +1597,25 @@ pub(super) fn set_standalone_repaired(path: &Path, lockfile: Arc<lpm_lockfile::L
     let _ = STANDALONE_REPAIRED.try_with(|slot| {
         *slot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((canonical, lockfile));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(StandaloneRepairedLockfile {
+                original_path: path.to_path_buf(),
+                canonical_path: canonical,
+                lockfile,
+            });
     });
 }
 
 pub(super) fn has_standalone_repaired(path: &Path) -> bool {
     get_standalone_repaired(path).is_some()
+}
+
+pub(super) fn clear_standalone_repaired() {
+    let _ = STANDALONE_REPAIRED.try_with(|slot| {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    });
 }
 
 pub(super) fn take_standalone_repaired() -> Option<(PathBuf, Arc<lpm_lockfile::Lockfile>)> {
@@ -1562,6 +1624,7 @@ pub(super) fn take_standalone_repaired() -> Option<(PathBuf, Arc<lpm_lockfile::L
             slot.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
+                .map(|entry| (entry.original_path, entry.lockfile))
         })
         .ok()
         .flatten()
@@ -1574,8 +1637,8 @@ fn get_standalone_repaired(path: &Path) -> Option<Arc<lpm_lockfile::Lockfile>> {
             slot.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
-                .filter(|(stored_path, _)| *stored_path == canonical)
-                .map(|(_, lockfile)| Arc::clone(lockfile))
+                .filter(|entry| entry.canonical_path == canonical || entry.original_path == path)
+                .map(|entry| Arc::clone(&entry.lockfile))
         })
         .ok()
         .flatten()
@@ -2536,7 +2599,11 @@ pub(super) fn with_existing_projection_packages<R>(
         return result;
     }
     let inspect = inspect.take().expect("inspect closure available");
-    let lockfile = lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?;
+    let lockfile = if let Some(repaired) = get_standalone_repaired(fallback_path) {
+        repaired
+    } else {
+        lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?
+    };
     let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile.packages.iter().collect();
     Some(inspect(&lockfile, &packages))
 }
@@ -2563,7 +2630,11 @@ pub(super) fn with_existing_workspace_packages<R>(
         return result;
     }
     let inspect = inspect.take().expect("inspect closure available");
-    let lockfile = lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?;
+    let lockfile = if let Some(repaired) = get_standalone_repaired(fallback_path) {
+        repaired
+    } else {
+        lpm_lockfile::Lockfile::read_shared(fallback_path).ok()?
+    };
     let packages: Vec<&lpm_lockfile::LockedPackage> = if !lockfile.workspace_packages.is_empty() {
         lockfile.workspace_packages.values().collect()
     } else {
