@@ -1,6 +1,7 @@
 use hmac::{Hmac, KeyInit, Mac};
+use lpm_cli_approval::security_approval::{ApprovalScope, ApprovalSource};
 use lpm_cli_test_support::test_env::ScopedEnv;
-use lpm_common::{EnforceMode, EnforceModeSource, LpmError};
+use lpm_common::{EnforceMode, LpmError};
 use sha2::Sha256;
 
 const TEST_SECRET_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -117,14 +118,16 @@ fn test_support_feature_keeps_security_overrides_disabled_until_opted_in() {
 
     // Before opt-in: LPM_TEST_SECURITY_AUTH_RESULT=approve must not bypass
     // non-interactive fail-closed checks or trigger auto-approval.
-    // Remove the mismatched posture so the refusal comes from default posture,
-    // not tampered store.
-    std::fs::remove_file(home_security.join("approved-posture.json")).unwrap();
-    let err = lpm_cli_approval::security_approval::ensure_runtime_sigstore_posture(
+    // `approve_project_runtime_override` with `EnvVar` + `json_output = true`
+    // queries `is_automation(true)` -> `test_native_auth_override()` directly
+    // and returns before any audit/keychain write.
+    let err = lpm_cli_approval::security_approval::approve_project_runtime_override(
+        ApprovalScope::ProvenanceUnverified,
         &project_dir,
         true,
-        EnforceMode::Off,
-        EnforceModeSource::Config,
+        ApprovalSource::EnvVar,
+        "test",
+        &[],
     )
     .unwrap_err();
     assert!(
@@ -135,13 +138,16 @@ fn test_support_feature_keeps_security_overrides_disabled_until_opted_in() {
     // Before opt-in in release builds: LPM_SECURITY_POLICY_PATH must be ignored.
     #[cfg(not(debug_assertions))]
     {
-        let status = lpm_cli_approval::security_approval::load_managed_protection_status();
-        if let Ok(status) = status {
-            assert_ne!(
-                status.path,
-                managed_policy.display().to_string(),
+        let managed_policy_str = managed_policy.display().to_string();
+        match lpm_cli_approval::security_approval::load_managed_protection_status() {
+            Ok(status) => assert_ne!(
+                status.path, managed_policy_str,
                 "release build without opt-in must not honor LPM_SECURITY_POLICY_PATH"
-            );
+            ),
+            Err(err) => assert!(
+                !err.to_string().contains(&managed_policy_str),
+                "release build without opt-in must not inspect LPM_SECURITY_POLICY_PATH (got {err})"
+            ),
         }
     }
 

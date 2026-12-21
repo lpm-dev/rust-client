@@ -752,13 +752,21 @@ test("Linux runs the lpm-rs and lpm-sigstore unit tests built as they ship, with
     );
   }
 
-  const cliManifest = fs.readFileSync(path.join(repoRoot, "crates/lpm-cli/Cargo.toml"), "utf8");
-  const cliNormalDeps = cliManifest.split(/^\[dev-dependencies\]$/m)[0];
-  assert.doesNotMatch(
-    cliNormalDeps,
-    /test-support/,
-    "crates/lpm-cli/Cargo.toml must keep test-support features strictly in [dev-dependencies]",
-  );
+  for (const dir of fs.readdirSync(path.join(repoRoot, "crates"))) {
+    const manifest = path.join(repoRoot, "crates", dir, "Cargo.toml");
+    if (!fs.existsSync(manifest) || dir === "lpm-cli-test-support") continue;
+    const text = fs.readFileSync(manifest, "utf8");
+    const nonDevDepSections = text
+      .split(/\n(?=\[)/)
+      .filter((section) => /^\[(?:target\.[^\]]+\.)?dependencies(?:\.|\])/.test(section));
+    for (const section of nonDevDepSections) {
+      assert.doesNotMatch(
+        section,
+        /["']test-support["']/,
+        `crates/${dir}/Cargo.toml must keep test-support features strictly in [dev-dependencies]`,
+      );
+    }
+  }
 });
 
 test("each cargo build cache belongs to one job, so one job's first save can't freeze another's build", () => {
