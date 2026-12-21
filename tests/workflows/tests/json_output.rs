@@ -976,6 +976,17 @@ fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_me
         1
     );
 
+    let ws_run_cached = lpm(&project)
+        .args(["run", "--all", "build", "--json"])
+        .output()
+        .expect("second workspace build with scriptless upstream");
+    assert!(ws_run_cached.status.success());
+    assert_eq!(
+        project.read_file("packages/app/runs.log").lines().count(),
+        1,
+        "workspace build should hit the inherited task cache"
+    );
+
     let member_dir = project.path().join("packages/app");
     let direct_run = lpm(&project)
         .current_dir(&member_dir)
@@ -990,8 +1001,8 @@ fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_me
     );
     assert_eq!(
         project.read_file("packages/app/runs.log").lines().count(),
-        1,
-        "direct member run should hit the inherited task cache"
+        2,
+        "direct member run bypassing ^build must not read stale cache without upstream identities"
     );
 
     let shortcut_run = lpm(&project)
@@ -1007,7 +1018,7 @@ fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_me
     );
     assert_eq!(
         project.read_file("packages/app/runs.log").lines().count(),
-        1,
-        "lpm build shortcut must inherit root task config and hit cache"
+        3,
+        "direct member shortcut bypassing ^build must not read stale cache without upstream identities"
     );
 }

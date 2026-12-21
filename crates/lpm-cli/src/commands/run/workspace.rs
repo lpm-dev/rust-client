@@ -218,7 +218,7 @@ fn build_workspace_task_schedule(
                         workspace_graph.members[member_idx].name
                     )));
                 }
-                let mut visited_passthrough: HashSet<usize> = HashSet::new();
+                let mut visited_passthrough: HashSet<(usize, String, usize)> = HashSet::new();
                 let mut upstream_edges: VecDeque<_> = workspace_graph.edges[member_idx]
                     .iter()
                     .map(|&upstream_idx| (member_idx, task_name.clone(), upstream_idx))
@@ -226,6 +226,10 @@ fn build_workspace_task_schedule(
                 while let Some((dependent_idx, dependent_task, upstream_idx)) =
                     upstream_edges.pop_front()
                 {
+                    let dependent_inherited = configs[dependent_idx]
+                        .as_ref()
+                        .and_then(|cfg| cfg.tasks().get(&dependent_task))
+                        .is_some_and(|task| task.inherited_depends_on);
                     ensure_workspace_member_task_config(
                         upstream_idx,
                         workspace_root,
@@ -241,10 +245,14 @@ fn build_workspace_task_schedule(
                         ))
                     })?;
                     if !upstream_config.has_task(upstream_task) {
-                        if inherited_depends_on {
+                        if dependent_inherited {
                             // Inherited `^task` skips upstream packages without the task
                             // while still walking through them to transitive upstreams.
-                            if visited_passthrough.insert(upstream_idx) {
+                            if visited_passthrough.insert((
+                                dependent_idx,
+                                dependent_task.clone(),
+                                upstream_idx,
+                            )) {
                                 upstream_edges.extend(
                                     workspace_graph.edges[upstream_idx].iter().map(
                                         |&transitive_idx| {
@@ -1007,19 +1015,21 @@ fn collect_failed_task_summaries(
     let mut added_any = false;
     for result in report.results() {
         if !result.success && !result.skipped {
-            let rerun_argv = super::format::build_rerun_argv(
-                Some(member_name),
-                &result.name,
-                env_mode,
-                extra_args,
-            );
-            let rerun_command = super::format::format_rerun_command(&rerun_argv);
             let mut item = serde_json::json!({
                 "package": member_name,
                 "task": result.name,
-                "rerun_command": rerun_command,
-                "rerun_argv": rerun_argv,
             });
+            if !lpm_runner::script::is_hidden_script_name(&result.name) {
+                let rerun_argv = super::format::build_rerun_argv(
+                    Some(member_name),
+                    &result.name,
+                    env_mode,
+                    extra_args,
+                );
+                let rerun_command = super::format::format_rerun_command(&rerun_argv);
+                item["rerun_command"] = rerun_command.into();
+                item["rerun_argv"] = serde_json::json!(rerun_argv);
+            }
             if let Some(code) = result.exit_code {
                 item["exit_code"] = code.into();
             }

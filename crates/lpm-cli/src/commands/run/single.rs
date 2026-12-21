@@ -180,7 +180,10 @@ pub(super) fn run_with_loaded_context(
     let _env_access_binding = env_access.bind();
     let command =
         script_command_for_display(project_dir, script_name, lpm_config, preloaded_package)?;
-    let mut no_cache = no_cache;
+    let has_upstream_workspace_dep = lpm_config
+        .and_then(|cfg| cfg.tasks.get(script_name))
+        .is_some_and(|task| task.depends_on.iter().any(|dep| dep.starts_with('^')));
+    let mut no_cache = no_cache || has_upstream_workspace_dep;
     let workspace_contract = if no_cache || !is_task_cached_with_config(script_name, lpm_config) {
         None
     } else {
@@ -387,7 +390,23 @@ pub fn run_watch(
                     Err(error) => {
                         if let lpm_runner::lpm_json::ConfigReadError::Schema { error, .. } = &error
                         {
-                            cycle_filter.replace_config_dependencies(&error.requested_paths);
+                            let mut deps = error.requested_paths.clone();
+                            if let Ok(Some(location)) = lpm_workspace::find_workspace_location(&dir)
+                                && location.undeclared_project.is_none()
+                                && location
+                                    .member
+                                    .is_some_and(|m| lpm_workspace::is_same_directory(m, &dir))
+                                && !lpm_workspace::is_same_directory(&location.root, &dir)
+                            {
+                                deps.push(
+                                    location
+                                        .root
+                                        .join("lpm.json")
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                );
+                            }
+                            cycle_filter.replace_config_dependencies(&deps);
                         }
                         return Err(LpmError::Task(error.to_string()));
                     }

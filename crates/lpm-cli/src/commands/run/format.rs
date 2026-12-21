@@ -39,8 +39,73 @@ pub(crate) fn shell_quote_arg(arg: &str) -> String {
     if is_safe_bare {
         return arg.to_string();
     }
-    let escaped = arg.replace('\'', "'\\''");
-    format!("'{escaped}'")
+    #[cfg(windows)]
+    {
+        let escaped = arg.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+    #[cfg(not(windows))]
+    {
+        let escaped = arg.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
+}
+
+fn looks_like_sensitive_flag(flag: &str) -> bool {
+    let lower = flag.to_ascii_lowercase();
+    let name = lower.trim_start_matches('-');
+    matches!(
+        name,
+        "token"
+            | "auth"
+            | "auth-token"
+            | "access-token"
+            | "refresh-token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "api-key"
+            | "apikey"
+            | "key"
+            | "bearer"
+            | "authorization"
+            | "credential"
+            | "credentials"
+    ) || name.ends_with("-token")
+        || name.ends_with("-secret")
+        || name.ends_with("-password")
+        || name.ends_with("-key")
+        || name.ends_with("_token")
+        || name.ends_with("_secret")
+        || name.ends_with("_password")
+        || name.ends_with("_key")
+}
+
+fn sanitize_extra_args_for_rerun(extra_args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(extra_args.len());
+    let mut redact_next = false;
+    for arg in extra_args {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if let Some((flag, _value)) = arg.split_once('=')
+            && flag.starts_with('-')
+            && looks_like_sensitive_flag(flag)
+        {
+            out.push(format!("{flag}=[REDACTED]"));
+            continue;
+        }
+        if arg.starts_with('-') && looks_like_sensitive_flag(arg) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 pub(crate) fn build_rerun_argv(
@@ -61,7 +126,7 @@ pub(crate) fn build_rerun_argv(
     argv.push(task_name.to_string());
     if !extra_args.is_empty() {
         argv.push("--".to_string());
-        argv.extend(extra_args.iter().cloned());
+        argv.extend(sanitize_extra_args_for_rerun(extra_args));
     }
     argv
 }
@@ -82,7 +147,7 @@ fn extract_tail_lines(raw: &str, max_lines: usize, max_bytes: usize) -> String {
     let mut collected: Vec<&str> = Vec::with_capacity(max_lines);
     let mut byte_count = 0usize;
     for line in masked.rsplit('\n') {
-        if collected.is_empty() && line.is_empty() {
+        if collected.is_empty() && line.trim().is_empty() {
             continue;
         }
         collected.push(line);

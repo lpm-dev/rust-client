@@ -282,8 +282,14 @@ pub(super) fn run_tasks_sequential(
             Err(error) => {
                 let (exit_code, phase) = task_failure(&error);
                 let failure_tail = failure_tail_from_error(&error);
-                let rerun_argv = build_rerun_argv(None, script, env_mode, extra_args);
-                let rerun_command = format_rerun_command(&rerun_argv);
+                let (rerun_command, rerun_argv) =
+                    if lpm_runner::script::is_hidden_script_name(script) {
+                        (None, None)
+                    } else {
+                        let argv = build_rerun_argv(None, script, env_mode, extra_args);
+                        let cmd = format_rerun_command(&argv);
+                        (Some(cmd), Some(argv))
+                    };
                 install_ui::detail_line(format_run_failure_detail(script, &error));
                 results.push(TaskResult {
                     name: script.clone(),
@@ -294,8 +300,8 @@ pub(super) fn run_tasks_sequential(
                     cached: false,
                     skipped: false,
                     failure_tail,
-                    rerun_command: Some(rerun_command),
-                    rerun_argv: Some(rerun_argv),
+                    rerun_command,
+                    rerun_argv,
                 });
                 print_task_result(results.last().unwrap());
                 failed_tasks.insert(script.clone());

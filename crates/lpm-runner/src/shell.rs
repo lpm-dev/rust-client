@@ -52,11 +52,11 @@ pub(crate) const SERVICE_TREE_EXIT_TIMEOUT: std::time::Duration = std::time::Dur
 /// `buf.len()` past the cap; when the cap is first crossed, push a
 /// one-shot truncation marker and silently drop subsequent lines.
 ///
-/// The reader thread should KEEP READING after this returns so the
-/// child's pipe doesn't fill up and stall the producer — we just
-/// stop allocating into the buffer.
 const ROLLING_TAIL_MAX_LINES: usize = 30;
 const ROLLING_TAIL_MAX_BYTES: usize = 4096;
+const TRUNCATION_MARKER_RESERVE_BYTES: usize = 64;
+const MAX_CAPTURED_HEAD_BYTES: usize =
+    MAX_CAPTURED_STREAM_BYTES - ROLLING_TAIL_MAX_BYTES - TRUNCATION_MARKER_RESERVE_BYTES;
 
 #[derive(Default)]
 struct RollingTail {
@@ -94,12 +94,15 @@ impl RollingTail {
     }
 }
 
+/// Append a line into `buf` up to [`MAX_CAPTURED_HEAD_BYTES`], writing a
+/// truncation marker once the head budget is exceeded. Callers keep reading
+/// from the child pipe (feeding a [`RollingTail`] so the final error lines
+/// remain preserved inside [`MAX_CAPTURED_STREAM_BYTES`]).
 fn push_capped_line(buf: &mut String, line: &str) {
-    if buf.len() >= MAX_CAPTURED_STREAM_BYTES {
-        // Marker already written; silently drain.
+    if buf.len() >= MAX_CAPTURED_HEAD_BYTES {
         return;
     }
-    let remaining = MAX_CAPTURED_STREAM_BYTES - buf.len();
+    let remaining = MAX_CAPTURED_HEAD_BYTES - buf.len();
     if line.len() < remaining {
         buf.push_str(line);
         buf.push('\n');
@@ -121,8 +124,31 @@ fn push_capped_line(buf: &mut String, line: &str) {
 }
 
 pub(crate) fn append_capped_output(buffer: &mut String, captured: &str) {
+    if buffer.is_empty() && captured.len() <= MAX_CAPTURED_STREAM_BYTES {
+        buffer.push_str(captured);
+        return;
+    }
+    let mut rolling_tail = RollingTail::default();
+    let mut truncated = buffer.len() >= MAX_CAPTURED_HEAD_BYTES;
     for line in captured.split_terminator('\n') {
-        push_capped_line(buffer, line);
+        if truncated {
+            rolling_tail.push(line);
+        } else {
+            push_capped_line(buffer, line);
+            if buffer.len() >= MAX_CAPTURED_HEAD_BYTES {
+                truncated = true;
+            }
+        }
+    }
+    if truncated {
+        let marker = format!(
+            "[output truncated at {} MiB]\n",
+            MAX_CAPTURED_STREAM_BYTES / (1024 * 1024),
+        );
+        if let Some(pos) = buffer.find(&marker) {
+            buffer.truncate(pos + marker.len());
+        }
+        rolling_tail.append_to(buffer);
     }
 }
 
@@ -156,7 +182,7 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
             pending.extend_from_slice(&remaining[..newline]);
             let line = String::from_utf8_lossy(pending);
             render(&line);
-            if captured.len() >= MAX_CAPTURED_STREAM_BYTES {
+            if captured.len() >= MAX_CAPTURED_HEAD_BYTES {
                 rolling_tail.push(&line);
             } else {
                 push_capped_line(captured, &line);
@@ -214,7 +240,7 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending);
         render(&line);
-        if captured.len() >= MAX_CAPTURED_STREAM_BYTES {
+        if captured.len() >= MAX_CAPTURED_HEAD_BYTES {
             rolling_tail.push(&line);
         } else {
             push_capped_line(&mut captured, &line);
@@ -1015,7 +1041,11 @@ pub fn spawn_shell_tee_with_reserved_stdout(
 ) -> Result<CapturedOutput, LpmError> {
     let mut command = prepare_shell_command(cmd)?.command;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let detached = crate::child_io::configure_piped_child_hardening(&mut command);
+    let detached = if reserve_stdout {
+        crate::child_io::configure_null_stdin_child_hardening(&mut command, false)
+    } else {
+        crate::child_io::configure_piped_child_hardening(&mut command)
+    };
 
     let signals = crate::execution::ExecutionSignals::new_for_detached(detached)?;
     let wait = signals.prepare_wait_detached(detached)?;
@@ -2244,7 +2274,7 @@ mod tests {
     /// rather than panic on `&str` slicing.
     #[test]
     fn push_capped_line_handles_multibyte_at_cap_boundary() {
-        let mut buf = "x".repeat(MAX_CAPTURED_STREAM_BYTES - 4);
+        let mut buf = "x".repeat(MAX_CAPTURED_HEAD_BYTES - 4);
         // Force the next line's content (3-byte CJK kana per char) to
         // straddle the remaining 4-byte budget mid-codepoint.
         let multibyte = "あ".repeat(100);

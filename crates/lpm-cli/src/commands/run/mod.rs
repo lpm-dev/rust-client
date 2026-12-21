@@ -336,47 +336,27 @@ impl SinglePackageTaskPlan {
     }
 }
 
+pub(super) fn read_workspace_root_tasks_config(
+    workspace_root: &Path,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    match lpm_runner::lpm_json::read_lpm_json_detailed(workspace_root) {
+        Ok(config) => Ok(config),
+        Err(lpm_runner::lpm_json::ConfigReadError::Schema { config, .. }) => Ok(Some(*config)),
+        Err(lpm_runner::lpm_json::ConfigReadError::Configuration(message)) => {
+            Err(LpmError::Task(format!(
+                "failed to read {}: {message}",
+                workspace_root.join("lpm.json").display()
+            )))
+        }
+    }
+}
+
 pub(super) fn read_effective_lpm_json_for_project(
     project_dir: &Path,
     package: Option<&lpm_workspace::PackageJson>,
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
     let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
-    let location = match lpm_workspace::find_workspace_location(project_dir) {
-        Ok(location) => location,
-        Err(error) => {
-            tracing::warn!(
-                "workspace discovery failed while loading effective lpm.json for '{}': {error}",
-                project_dir.display()
-            );
-            return Ok(member_config);
-        }
-    };
-    let Some(location) = location else {
-        return Ok(member_config);
-    };
-    if location.undeclared_project.is_some()
-        || lpm_workspace::is_same_directory(&location.root, project_dir)
-    {
-        return Ok(member_config);
-    }
-    let Some(root_config) =
-        lpm_runner::lpm_json::read_lpm_json(&location.root).map_err(|error| {
-            LpmError::Task(format!(
-                "failed to read {}: {error}",
-                location.root.join("lpm.json").display()
-            ))
-        })?
-    else {
-        return Ok(member_config);
-    };
-    let empty_scripts = HashMap::new();
-    let scripts = package.map_or(&empty_scripts, |pkg| &pkg.scripts);
-    Ok(lpm_runner::lpm_json::inherit_workspace_root_tasks(
-        &location.root,
-        &root_config,
-        member_config,
-        scripts,
-    ))
+    merge_effective_lpm_json_for_project(project_dir, member_config, package)
 }
 
 pub(super) fn merge_effective_lpm_json_for_project(
@@ -384,32 +364,21 @@ pub(super) fn merge_effective_lpm_json_for_project(
     member_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
     package: Option<&lpm_workspace::PackageJson>,
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
-    let location = match lpm_workspace::find_workspace_location(project_dir) {
-        Ok(location) => location,
-        Err(error) => {
-            tracing::warn!(
-                "workspace discovery failed while loading effective lpm.json for '{}': {error}",
-                project_dir.display()
-            );
-            return Ok(member_config);
-        }
+    let Some(location) = lpm_workspace::find_workspace_location(project_dir)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    else {
+        return Ok(member_config);
     };
-    let Some(location) = location else {
+    let Some(member_dir) = location.member else {
         return Ok(member_config);
     };
     if location.undeclared_project.is_some()
+        || !lpm_workspace::is_same_directory(member_dir, project_dir)
         || lpm_workspace::is_same_directory(&location.root, project_dir)
     {
         return Ok(member_config);
     }
-    let Some(root_config) =
-        lpm_runner::lpm_json::read_lpm_json(&location.root).map_err(|error| {
-            LpmError::Task(format!(
-                "failed to read {}: {error}",
-                location.root.join("lpm.json").display()
-            ))
-        })?
-    else {
+    let Some(root_config) = read_workspace_root_tasks_config(&location.root)? else {
         return Ok(member_config);
     };
     let empty_scripts = HashMap::new();
@@ -574,7 +543,17 @@ fn execute_single_package_task_plan(
     let lpm_config = plan.config.as_ref();
     let pkg_scripts = plan.package.as_ref().map(|p| &p.scripts);
     let levels = &plan.levels;
-    let workspace_dependency_identities = HashMap::new();
+    let mut workspace_dependency_identities = HashMap::new();
+    for task_name in levels.iter().flatten() {
+        if tasks
+            .get(task_name)
+            .is_some_and(|task| task.depends_on.iter().any(|dep| dep.starts_with('^')))
+        {
+            // Single-package runs skip upstream workspace tasks, so they have
+            // no upstream cache identities and must not cache or read stale hits.
+            workspace_dependency_identities.insert(task_name.clone(), None);
+        }
+    }
     let initially_failed_tasks = HashSet::new();
     let mut no_cache = no_cache;
     let caches_a_task = levels
