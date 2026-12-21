@@ -674,13 +674,36 @@ fn check_workspace_targets_fresh_with_lockfile(
 
 /// Read-only install freshness check for `lpm verify` reusing the caller's
 /// already-validated lockfile without writing or restamping any state files.
+///
+/// When `scoped_targets` is `Some(dirs)` (for `--filter` / `--affected`),
+/// validates only the selected targets and their upstream workspace dependency
+/// closure so partial CI installs (`lpm install --filter @app && lpm verify --filter @app`)
+/// succeed.
 pub(crate) fn is_install_fresh_read_only(
     root_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
     validated_lockfile: &lpm_lockfile::ValidatedLockfile,
+    scoped_targets: Option<&[PathBuf]>,
 ) -> bool {
     let global = load_global_config_lenient();
     if let Some(ws) = workspace {
+        if let Some(scoped) = scoped_targets {
+            if scoped
+                .iter()
+                .any(|dir| crate::install_recovery::pending(dir))
+            {
+                return false;
+            }
+            return check_workspace_targets_fresh_with_lockfile(
+                &ws.root,
+                scoped,
+                Some(Arc::new(ws.clone())),
+                Some(validated_lockfile),
+                &global,
+                true,
+            )
+            .0;
+        }
         if crate::install_recovery::pending(&ws.root)
             || ws
                 .members

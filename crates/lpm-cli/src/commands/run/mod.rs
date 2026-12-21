@@ -25,6 +25,7 @@ pub(crate) use runtime::{
     dev_engine_constraints_require_probe, enforce_dev_engine_runtime_checks,
     ensure_detected_runtimes_for_project, ensure_member_runtimes_with_root, ensure_runtime_bounded,
     load_locked_runtimes_for_project, validate_dev_engine_runtime_constraints,
+    validate_runtime_requirements_with_cache_and_root_constraints,
     validate_runtime_with_cache_and_bun, verify_runtime_hint_against_locked,
 };
 pub use runtime::{ensure_runtime, prepare_runtime, try_prepare_runtime_sync};
@@ -336,7 +337,7 @@ impl SinglePackageTaskPlan {
     }
 }
 
-pub(super) fn read_workspace_root_tasks_config(
+pub(crate) fn read_workspace_root_tasks_config(
     workspace_root: &Path,
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
     match lpm_runner::lpm_json::read_lpm_json_detailed(workspace_root) {

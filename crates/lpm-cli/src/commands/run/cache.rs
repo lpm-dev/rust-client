@@ -685,8 +685,12 @@ fn build_task_context(
             .map(|(key, value)| (key.into(), value.into())),
     );
     // Where a nested lpm reports what it uses differs every run and
-    // changes nothing a task builds.
-    child_env.retain(|key, _| !lpm_vault::override_marker::names_the_marker(key));
+    // changes nothing a task builds, and `LPM_VERIFY_ACTIVE` is a recursion
+    // guard that must not split cache keys between `lpm run` and `lpm verify`.
+    child_env.retain(|key, _| {
+        !lpm_vault::override_marker::names_the_marker(key)
+            && key != std::ffi::OsStr::new(lpm_runner::script::LPM_VERIFY_ACTIVE_ENV)
+    });
     if !hidden_keys.is_empty() {
         #[cfg(windows)]
         {

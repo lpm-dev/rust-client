@@ -236,7 +236,6 @@ pub fn create_project_state_subdir_file(
             project_state_dir(project_dir).display()
         )));
     }
-    #[cfg(unix)]
     keep_state_dir_owner_only_or_warn(
         &subdir_dir,
         &subdir_meta,

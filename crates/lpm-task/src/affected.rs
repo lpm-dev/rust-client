@@ -275,19 +275,16 @@ pub fn find_affected_including_untracked_with_options(
     Ok((all_affected, root_changed))
 }
 
-fn git_command(repo_dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-optional-locks")
-        .current_dir(repo_dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
-    cmd
-}
-
 fn git_untracked_files(repo_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let output = git_command(repo_dir)
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
+    let output = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .current_dir(repo_dir)
         .output()
         .map_err(|e| format!("failed to run git ls-files: {e}"))?;
     if !output.status.success() {
@@ -447,10 +444,11 @@ fn git_diff_files(repo_dir: &Path, base_ref: &str) -> Result<Vec<PathBuf>, Strin
         ));
     }
 
-    let output = git_command(repo_dir)
+    let output = Command::new("git")
         // base_ref in revision position (before `--`), `--` separates from pathspecs.
         // Flag injection prevented by the starts_with('-') check above.
         .args([
+            "--no-optional-locks",
             "diff",
             "--name-only",
             "--no-renames",
@@ -460,6 +458,7 @@ fn git_diff_files(repo_dir: &Path, base_ref: &str) -> Result<Vec<PathBuf>, Strin
             "--",
             ".",
         ])
+        .current_dir(repo_dir)
         .output()
         .map_err(|e| format!("failed to run git diff: {e}"))?;
 

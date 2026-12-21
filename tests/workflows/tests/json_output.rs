@@ -1925,3 +1925,87 @@ fn verify_rejects_recursive_invocation_via_env_guard() {
         "expected recursion guard error, got: {stderr}"
     );
 }
+
+#[test]
+fn verify_handles_root_task_templates_shares_cache_with_run_and_runs_root_non_fanout_scripts() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-root-template-ws",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "scripts": {
+                "lint": "lpm run lint:root",
+                "lint:root": "echo root-lint-ok"
+            }
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "build": {
+                    "dependsOn": ["^build"],
+                    "cache": true,
+                    "outputs": ["dist/**"],
+                    "cacheEnv": []
+                },
+                "test": {
+                    "dependsOn": ["^build"],
+                    "cache": true,
+                    "outputs": ["out/**"],
+                    "cacheEnv": []
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "scripts": {
+                "test": "node -e \"const fs=require('fs');fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/ok.txt','ok')\""
+            }
+        }"#,
+    );
+
+    // Populate task cache via `lpm run --all test`.
+    let run_first = lpm(&project)
+        .args(["run", "--all", "test"])
+        .output()
+        .expect("populate cache via lpm run");
+    assert!(
+        run_first.status.success(),
+        "lpm run --all test failed:\n{}",
+        String::from_utf8_lossy(&run_first.stderr)
+    );
+
+    // `lpm verify --json` must:
+    // 1) NOT fail on root `lpm.json`'s `test.dependsOn: ["^build"]` template,
+    // 2) execute root `"lint": "lpm run lint:root"` (non-fan-out!), and
+    // 3) hit the task cache entry written by `lpm run --all test`.
+    let verify_out = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("run lpm verify --json");
+    assert!(
+        verify_out.status.success(),
+        "lpm verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr),
+    );
+    let env = parse_json_output(&verify_out.stdout);
+    let steps = env["steps"].as_array().unwrap();
+    let lint_step = steps.iter().find(|s| s["name"] == "lint").unwrap();
+    assert_eq!(lint_step["status"], "passed");
+    assert_eq!(
+        lint_step["targets_run"], 1,
+        "root `lpm run lint:root` must NOT be skipped as workspace fan-out"
+    );
+    let test_step = steps.iter().find(|s| s["name"] == "test").unwrap();
+    assert_eq!(test_step["status"], "passed");
+    assert_eq!(
+        test_step["cached"], 1,
+        "lpm verify must share cache keys with lpm run (LPM_VERIFY_ACTIVE must not split keys)"
+    );
+}

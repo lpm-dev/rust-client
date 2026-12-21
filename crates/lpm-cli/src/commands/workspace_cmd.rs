@@ -441,6 +441,14 @@ impl<'a> MemberPathIndex<'a> {
             Some(prefix) => {
                 if trimmed == prefix {
                     ""
+                } else if is_dir_entry
+                    && prefix
+                        .strip_prefix(trimmed)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    // Collapsed untracked ancestor directory (e.g. `?? nested/`
+                    // when workspace lives at `nested/project`) covers the whole workspace.
+                    ""
                 } else if let Some(rest) = trimmed
                     .strip_prefix(prefix)
                     .and_then(|rest| rest.strip_prefix('/'))
@@ -772,8 +780,9 @@ fn record_git_diff_packages(
     index: &MemberPathIndex<'_>,
     out: &mut BTreeSet<String>,
 ) {
+    let literal_prefix = ws_prefix_in_repo.map(|prefix| format!(":(literal){prefix}"));
     let mut args = vec!["diff", "--name-only", "--no-renames", "-z", base, tip];
-    if let Some(prefix) = ws_prefix_in_repo {
+    if let Some(prefix) = literal_prefix.as_deref() {
         args.push("--");
         args.push(prefix);
     }

@@ -2,8 +2,8 @@
 //!
 //! Runs read-only install freshness, typecheck, lint, and test stages over the
 //! project or selected/affected workspace packages, printing a compact failure
-//! summary (~30 lines max per failing target) while streaming full uncapped
-//! diagnostics to `.lpm/logs/` when anything fails.
+//! summary (~30 lines max per failing target) while streaming full diagnostics
+//! to `.lpm/logs/` when anything fails.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -108,39 +108,74 @@ struct VerifyTarget {
     is_workspace_member: bool,
     is_workspace_root_non_member: bool,
     scripts: HashMap<String, String>,
-    lpm_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
+    /// `None` means `lpm.json` has not been loaded yet for this member;
+    /// `Some(cfg)` is the loaded (and workspace-root-inherited) config.
+    loaded_lpm_config: Option<Option<lpm_runner::lpm_json::LpmJsonConfig>>,
 }
 
 impl VerifyTarget {
+    fn lpm_config(&self) -> Option<&lpm_runner::lpm_json::LpmJsonConfig> {
+        self.loaded_lpm_config.as_ref().and_then(Option::as_ref)
+    }
+
     fn has_task(&self, task_name: &str) -> bool {
         self.scripts.contains_key(task_name)
             || self
-                .lpm_config
-                .as_ref()
-                .is_some_and(|cfg| cfg.tasks.contains_key(task_name))
+                .lpm_config()
+                .and_then(|cfg| cfg.tasks.get(task_name))
+                .is_some_and(|tc| tc.command.is_some() || !tc.depends_on.is_empty())
     }
 
     fn task_config(&self, task_name: &str) -> Option<&lpm_runner::lpm_json::TaskConfig> {
-        self.lpm_config
-            .as_ref()
-            .and_then(|cfg| cfg.tasks.get(task_name))
+        self.lpm_config().and_then(|cfg| cfg.tasks.get(task_name))
     }
 }
 
 struct VerifyPlan {
+    workspace_root: Option<PathBuf>,
+    root_lpm_json: Option<lpm_runner::lpm_json::LpmJsonConfig>,
     targets: Vec<VerifyTarget>,
     selected_indices: Vec<usize>,
     topo_levels: Vec<Vec<usize>>,
     graph_edges: Vec<Vec<usize>>,
     has_selected_workspace_members: bool,
     workspace_member_count: usize,
+    scoped_freshness_dirs: Option<Vec<PathBuf>>,
+}
+
+impl VerifyPlan {
+    fn ensure_target_config_loaded(&mut self, idx: usize) -> Result<(), LpmError> {
+        if self.targets[idx].loaded_lpm_config.is_some() {
+            return Ok(());
+        }
+        let dir = &self.targets[idx].dir;
+        let member_lpm = lpm_runner::lpm_json::read_lpm_json(dir).map_err(|err| {
+            LpmError::Task(format!(
+                "failed to read {}: {err}",
+                dir.join("lpm.json").display()
+            ))
+        })?;
+        let effective = match (self.workspace_root.as_deref(), self.root_lpm_json.as_ref()) {
+            (Some(ws_root), Some(root_cfg)) if !lpm_workspace::is_same_directory(ws_root, dir) => {
+                lpm_runner::lpm_json::inherit_workspace_root_tasks(
+                    ws_root,
+                    root_cfg,
+                    member_lpm,
+                    &self.targets[idx].scripts,
+                )
+            }
+            _ => member_lpm,
+        };
+        self.targets[idx].loaded_lpm_config = Some(effective);
+        Ok(())
+    }
 }
 
 struct VerifyActiveGuard;
 
 impl Drop for VerifyActiveGuard {
     fn drop(&mut self) {
-        lpm_runner::script::set_verify_active(false);
+        lpm_runner::script::set_verify_active_root(None);
     }
 }
 
@@ -215,27 +250,37 @@ fn normalize_display_path(path: &Path) -> String {
 }
 
 pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
-    if lpm_runner::script::verify_active_in_env() {
-        return Err(LpmError::Task(
-            "recursive `lpm verify` invocation detected (LPM_VERIFY_ACTIVE is already set); avoid calling `lpm verify` from a verification script"
-                .to_string(),
-        ));
-    }
-    lpm_runner::script::set_verify_active(true);
-    let _verify_active_guard = VerifyActiveGuard;
-
     let total_start = Instant::now();
     let workspace = lpm_workspace::discover_workspace(cwd)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
 
-    let (root_dir, scope, plan) = resolve_verify_plan(cwd, workspace.as_ref(), &options)?;
+    let (root_dir, scope, mut plan) = resolve_verify_plan(cwd, workspace.as_ref(), &options)?;
+
+    if lpm_runner::script::verify_active_matches_root(&root_dir) {
+        return Err(LpmError::Task(
+            "recursive `lpm verify` invocation detected (LPM_VERIFY_ACTIVE is already set for this project); avoid calling `lpm verify` from a verification script"
+                .to_string(),
+        ));
+    }
+    let canon_root = root_dir
+        .canonicalize()
+        .unwrap_or_else(|_| root_dir.clone())
+        .to_string_lossy()
+        .into_owned();
+    lpm_runner::script::set_verify_active_root(Some(canon_root));
+    let _verify_active_guard = VerifyActiveGuard;
+
     let mut steps = Vec::with_capacity(4);
     let mut failures = Vec::new();
     let mut log_writer = FailureLogWriter::new(root_dir.clone());
 
     // Stage 1: Install freshness & config/lockfile integrity (read-only).
     let fresh_start = Instant::now();
-    match check_install_freshness(&root_dir, workspace.as_ref()) {
+    match check_install_freshness(
+        &root_dir,
+        workspace.as_ref(),
+        plan.scoped_freshness_dirs.as_deref(),
+    ) {
         Ok(()) => {
             steps.push(VerifyStepReport {
                 name: "install_freshness",
@@ -277,14 +322,45 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         }
     }
 
+    // Lazily expand all 3 stage plans so only selected + traversed `^task`
+    // members have their `lpm.json` parsed, runtimes probed, and cache checked.
+    let stage_specs: [(&'static str, &[&str]); 3] = [
+        ("typecheck", &["typecheck", "check"]),
+        ("lint", &["lint"]),
+        ("test", &["test"]),
+    ];
+    let mut stage_expansions = Vec::with_capacity(stage_specs.len());
+    for &(stage_name, candidate_scripts) in &stage_specs {
+        stage_expansions.push((
+            stage_name,
+            expand_stage_plan(stage_name, candidate_scripts, &mut plan)?,
+        ));
+    }
+
+    let mut scheduled_members = vec![false; plan.targets.len()];
+    for (_, expansion) in &stage_expansions {
+        for (idx, tasks) in expansion.scheduled_tasks.iter().enumerate() {
+            if !tasks.is_empty() {
+                scheduled_members[idx] = true;
+            }
+        }
+    }
+
     let root_hint = Arc::new(
         match crate::commands::run::try_prepare_runtime_sync(&root_dir, options.json)? {
             Some(hint) => hint,
             None => crate::commands::run::prepare_runtime(&root_dir, options.json).await?,
         },
     );
-    let target_bin_hints =
-        prepare_target_runtime_hints(&root_dir, workspace.as_ref(), &plan, &root_hint).await?;
+    let target_bin_hints = prepare_target_runtime_hints(
+        &root_dir,
+        workspace.as_ref(),
+        &plan,
+        &scheduled_members,
+        &root_hint,
+        options.json,
+    )
+    .await?;
 
     let concurrency = lpm_cli_config::workspace_concurrency_config::resolve_workspace_concurrency(
         &root_dir, None,
@@ -292,12 +368,32 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
     .get();
 
     let mut no_cache = options.no_cache;
-    let has_cached_task = plan.targets.iter().any(|target| {
-        target.lpm_config.as_ref().is_some_and(|cfg| {
-            cfg.tasks
-                .values()
-                .any(|tc| tc.cache && !tc.outputs.is_empty())
-        })
+    let has_cached_task = stage_expansions.iter().any(|(_, expansion)| {
+        expansion
+            .scheduled_tasks
+            .iter()
+            .enumerate()
+            .any(|(idx, scheduled)| {
+                let target = &plan.targets[idx];
+                let Some(cfg) = target.lpm_config() else {
+                    return false;
+                };
+                if scheduled
+                    .iter()
+                    .any(|task| is_task_cached_with_config(task, Some(cfg)))
+                {
+                    return true;
+                }
+                // Also inspect local prerequisite tasks reachable from scheduled tasks.
+                lpm_runner::task_graph::task_schedule(&target.scripts, &cfg.tasks, scheduled)
+                    .ok()
+                    .is_some_and(|sched| {
+                        sched
+                            .sequential
+                            .iter()
+                            .any(|task| is_task_cached_with_config(task, Some(cfg)))
+                    })
+            })
     });
     let workspace_contract = if no_cache || !has_cached_task || workspace.is_none() {
         None
@@ -312,22 +408,18 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         let mut stage_steps = Vec::with_capacity(3);
         let mut stage_failures = Vec::new();
         let mut interrupted_code: Option<i32> = None;
-        let mut cross_stage_identities: HashMap<(usize, String), Arc<CompletedTaskCacheIdentity>> =
-            HashMap::new();
-        let mut cross_stage_succeeded: HashSet<(usize, String)> = HashSet::new();
 
-        for (stage_name, candidate_scripts) in [
-            ("typecheck", &["typecheck", "check"][..]),
-            ("lint", &["lint"][..]),
-            ("test", &["test"][..]),
-        ] {
+        for (stage_name, expansion) in stage_expansions {
             if let Err(LpmError::ExitCode(code)) = signals.check() {
                 interrupted_code = Some(code);
                 break;
             }
+            if env_access.check().is_err() {
+                break;
+            }
             if let Some(code) = run_script_stage(
                 stage_name,
-                candidate_scripts,
+                expansion,
                 &plan,
                 &target_bin_hints,
                 workspace_contract.as_ref(),
@@ -335,8 +427,6 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                 concurrency,
                 &signals,
                 &env_access,
-                &mut cross_stage_identities,
-                &mut cross_stage_succeeded,
                 &mut stage_steps,
                 &mut stage_failures,
                 &log_writer,
@@ -382,30 +472,25 @@ async fn prepare_target_runtime_hints(
     root_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
     plan: &VerifyPlan,
+    scheduled_members: &[bool],
     root_hint: &Arc<ManagedRuntimeHint>,
+    json_output: bool,
 ) -> Result<Vec<Arc<ManagedRuntimeHint>>, LpmError> {
     let mut hints = vec![Arc::clone(root_hint); plan.targets.len()];
     let Some(ws) = workspace else {
         return Ok(hints);
     };
 
-    // Only probe members that are selected or reachable upstream dependencies.
-    let mut needed = vec![false; plan.workspace_member_count];
-    let mut queue = VecDeque::new();
-    for &idx in &plan.selected_indices {
-        if idx < plan.workspace_member_count && !needed[idx] {
-            needed[idx] = true;
-            queue.push_back(idx);
-        }
-    }
-    while let Some(idx) = queue.pop_front() {
-        for &upstream in &plan.graph_edges[idx] {
-            if upstream < plan.workspace_member_count && !needed[upstream] {
-                needed[upstream] = true;
-                queue.push_back(upstream);
-            }
-        }
-    }
+    let has_any_node_engine = ws.root_package.engines.contains_key("node")
+        || ws.members.iter().enumerate().any(|(idx, member)| {
+            scheduled_members.get(idx).copied().unwrap_or(false)
+                && member.package.engines.contains_key("node")
+        });
+    let engine_strict = if has_any_node_engine {
+        crate::engine_strict_config::resolve_for_root_in_dir(false, &ws.root, &ws.root_package)
+    } else {
+        true
+    };
 
     let mut node_versions = crate::engine_check::path_node_versions();
     let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
@@ -416,44 +501,83 @@ async fn prepare_target_runtime_hints(
     > = None;
     let mut cached_root_selectors: Option<Vec<lpm_runtime::detect::DetectedRuntimeVersion>> = None;
 
-    for (idx, is_needed) in needed.iter().copied().enumerate() {
-        if !is_needed {
+    for (idx, hint_slot) in hints
+        .iter_mut()
+        .enumerate()
+        .take(plan.workspace_member_count)
+    {
+        if !scheduled_members.get(idx).copied().unwrap_or(false) {
             continue;
         }
         let member_dir = &plan.targets[idx].dir;
+        let member_engine_requirements = crate::engine_check::workspace_node_engine_requirements(
+            &ws.root_package,
+            Some(&ws.members[idx].package),
+            engine_strict,
+        );
         let member_selectors = lpm_runtime::detect::detect_runtime_versions(member_dir)?;
-        if member_selectors.is_empty() {
-            continue;
-        }
         let member_has_local_lock = member_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file();
-        let member_owned_locked;
-        let locked_runtimes = if member_has_local_lock {
-            member_owned_locked =
-                crate::commands::run::load_locked_runtimes_for_project(member_dir)?;
-            &member_owned_locked
-        } else {
-            match cached_locked_runtimes.as_ref() {
-                Some(cached) => cached,
-                None => {
-                    let loaded = crate::commands::run::load_locked_runtimes_for_project(root_dir)?;
-                    cached_locked_runtimes.insert(loaded)
+        if !member_selectors.is_empty() {
+            let member_owned_locked;
+            let locked_runtimes = if member_has_local_lock {
+                member_owned_locked =
+                    crate::commands::run::load_locked_runtimes_for_project(member_dir)?;
+                &member_owned_locked
+            } else {
+                match cached_locked_runtimes.as_ref() {
+                    Some(cached) => cached,
+                    None => {
+                        let loaded =
+                            crate::commands::run::load_locked_runtimes_for_project(root_dir)?;
+                        cached_locked_runtimes.insert(loaded)
+                    }
                 }
+            };
+            let member_hint = crate::commands::run::ensure_member_runtimes_with_root(
+                member_dir,
+                root_dir,
+                member_selectors,
+                root_hint.as_ref(),
+                locked_runtimes,
+                Some(&root_dev_engine_constraints),
+                None,
+                &mut cached_root_selectors,
+                &mut node_versions,
+                &mut bun_versions,
+            )
+            .await?;
+            *hint_slot = Arc::new(member_hint);
+            crate::commands::run::validate_runtime_requirements_with_cache_and_root_constraints(
+                member_dir,
+                hint_slot.as_ref(),
+                json_output,
+                &mut node_versions,
+                &mut bun_versions,
+                &member_engine_requirements,
+                &root_dev_engine_constraints,
+            )?;
+        } else {
+            if member_has_local_lock {
+                let member_locked =
+                    crate::commands::run::load_locked_runtimes_for_project(member_dir)?;
+                crate::commands::run::verify_runtime_hint_against_locked(
+                    root_dir,
+                    &[],
+                    root_hint.as_ref(),
+                    &member_locked,
+                    &mut cached_root_selectors,
+                )?;
             }
-        };
-        let member_hint = crate::commands::run::ensure_member_runtimes_with_root(
-            member_dir,
-            root_dir,
-            member_selectors,
-            root_hint.as_ref(),
-            locked_runtimes,
-            Some(&root_dev_engine_constraints),
-            None,
-            &mut cached_root_selectors,
-            &mut node_versions,
-            &mut bun_versions,
-        )
-        .await?;
-        hints[idx] = Arc::new(member_hint);
+            crate::commands::run::validate_runtime_requirements_with_cache_and_root_constraints(
+                member_dir,
+                root_hint.as_ref(),
+                json_output,
+                &mut node_versions,
+                &mut bun_versions,
+                &member_engine_requirements,
+                &root_dev_engine_constraints,
+            )?;
+        }
     }
 
     Ok(hints)
@@ -487,7 +611,7 @@ fn resolve_verify_plan(
             is_workspace_member: false,
             is_workspace_root_non_member: false,
             scripts: pkg.scripts,
-            lpm_config,
+            loaded_lpm_config: Some(lpm_config),
         };
         return Ok((
             project_dir,
@@ -497,12 +621,15 @@ fn resolve_verify_plan(
                 targets: vec![name],
             },
             VerifyPlan {
+                workspace_root: None,
+                root_lpm_json: None,
                 targets: vec![target],
                 selected_indices: vec![0],
                 topo_levels: vec![vec![0]],
                 graph_edges: vec![Vec::new()],
                 has_selected_workspace_members: false,
                 workspace_member_count: 0,
+                scoped_freshness_dirs: None,
             },
         ));
     }
@@ -516,8 +643,7 @@ fn resolve_verify_plan(
     }
 
     let graph = WorkspaceGraph::from_workspace(ws);
-    let root_lpm_json = lpm_runner::lpm_json::read_lpm_json(&ws.root)
-        .map_err(|error| LpmError::Task(format!("failed to read root lpm.json: {error}")))?;
+    let root_lpm_json = crate::commands::run::read_workspace_root_tasks_config(&ws.root)?;
     let raw_topo_levels = graph
         .topological_levels()
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
@@ -606,23 +732,6 @@ fn resolve_verify_plan(
         } else {
             Some(member_name.clone())
         };
-        let member_lpm = lpm_runner::lpm_json::read_lpm_json(&member.path).map_err(|err| {
-            LpmError::Task(format!(
-                "failed to read {}: {err}",
-                member.path.join("lpm.json").display()
-            ))
-        })?;
-        let effective_lpm = match root_lpm_json.as_ref() {
-            Some(root_cfg) if !lpm_workspace::is_same_directory(&ws.root, &member.path) => {
-                lpm_runner::lpm_json::inherit_workspace_root_tasks(
-                    &ws.root,
-                    root_cfg,
-                    member_lpm,
-                    &member.package.scripts,
-                )
-            }
-            _ => member_lpm,
-        };
         targets.push(VerifyTarget {
             name: member_name,
             filter_spec,
@@ -630,7 +739,7 @@ fn resolve_verify_plan(
             is_workspace_member: true,
             is_workspace_root_non_member: false,
             scripts: member.package.scripts.clone(),
-            lpm_config: effective_lpm,
+            loaded_lpm_config: None,
         });
     }
 
@@ -655,6 +764,7 @@ fn resolve_verify_plan(
 
     let has_selected_workspace_members = !selected_indices.is_empty();
     let mut graph_edges = graph.edges;
+    let mut include_root_in_scope = false;
 
     if include_root_candidate {
         let root_already_member = ws
@@ -673,7 +783,7 @@ fn resolve_verify_plan(
                 is_workspace_member: false,
                 is_workspace_root_non_member: true,
                 scripts: ws.root_package.scripts.clone(),
-                lpm_config: root_lpm_json,
+                loaded_lpm_config: Some(root_lpm_json.clone()),
             };
             if target_has_any_verify_stage(&root_target, has_selected_workspace_members) {
                 let root_idx = targets.len();
@@ -682,9 +792,38 @@ fn resolve_verify_plan(
                 selected_indices.push(root_idx);
                 topo_levels.push(vec![root_idx]);
                 graph_edges.push(Vec::new());
+                include_root_in_scope = true;
             }
         }
     }
+
+    // For filtered / affected runs, scope install freshness to the selected
+    // members and their transitive workspace dependency closure (plus root when
+    // root itself is selected) so `lpm install --filter @app && lpm verify --filter @app` passes.
+    let scoped_freshness_dirs = if mode == "all" {
+        None
+    } else {
+        let mut closure_seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        let mut dirs = Vec::new();
+        if include_root_in_scope {
+            dirs.push(ws.root.clone());
+        }
+        for &idx in &selected_indices {
+            if idx < member_count && closure_seen.insert(idx) {
+                queue.push_back(idx);
+            }
+        }
+        while let Some(idx) = queue.pop_front() {
+            dirs.push(targets[idx].dir.clone());
+            for &up_idx in &graph_edges[idx] {
+                if up_idx < member_count && closure_seen.insert(up_idx) {
+                    queue.push_back(up_idx);
+                }
+            }
+        }
+        Some(dirs)
+    };
 
     Ok((
         ws.root.clone(),
@@ -694,12 +833,15 @@ fn resolve_verify_plan(
             targets: target_names,
         },
         VerifyPlan {
+            workspace_root: Some(ws.root.clone()),
+            root_lpm_json,
             targets,
             selected_indices,
             topo_levels,
             graph_edges,
             has_selected_workspace_members,
             workspace_member_count: member_count,
+            scoped_freshness_dirs,
         },
     ))
 }
@@ -728,6 +870,7 @@ fn select_affected_with_untracked(
 fn check_install_freshness(
     root_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
+    scoped_targets: Option<&[PathBuf]>,
 ) -> Result<(), (String, Vec<String>)> {
     if let Err(err) = lpm_cli_config::project_config::validate_project_toml_dir(root_dir) {
         return Err((
@@ -738,13 +881,19 @@ fn check_install_freshness(
 
     let install_argv = || vec!["lpm".into(), "install".into()];
 
-    if crate::install_recovery::pending(root_dir)
-        || workspace.is_some_and(|ws| {
-            ws.members
-                .iter()
-                .any(|m| crate::install_recovery::pending(&m.path))
-        })
-    {
+    let has_pending_recovery = if let Some(scoped) = scoped_targets {
+        scoped
+            .iter()
+            .any(|dir| crate::install_recovery::pending(dir))
+    } else {
+        crate::install_recovery::pending(root_dir)
+            || workspace.is_some_and(|ws| {
+                ws.members
+                    .iter()
+                    .any(|m| crate::install_recovery::pending(&m.path))
+            })
+    };
+    if has_pending_recovery {
         return Err((
             "an interrupted install left pending recovery state in .lpm/install-recovery."
                 .to_string(),
@@ -778,14 +927,19 @@ fn check_install_freshness(
         ) {
             return Err((err.to_string(), install_argv()));
         }
-        if !crate::verify_deps::is_install_fresh_read_only(root_dir, workspace, &validated) {
+        if !crate::verify_deps::is_install_fresh_read_only(
+            root_dir,
+            workspace,
+            &validated,
+            scoped_targets,
+        ) {
             return Err((
                 "installed dependencies are missing or out of sync with package.json and lpm.lock."
                     .to_string(),
                 install_argv(),
             ));
         }
-    } else if project_declares_any_deps(root_dir, workspace) {
+    } else if project_declares_any_deps(root_dir, workspace, scoped_targets) {
         return Err((
             "dependencies are declared in package.json but lpm.lock is missing.".to_string(),
             install_argv(),
@@ -798,12 +952,20 @@ fn check_install_freshness(
 fn project_declares_any_deps(
     root_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
+    scoped_targets: Option<&[PathBuf]>,
 ) -> bool {
     let pkg_has_deps = |pkg: &lpm_workspace::PackageJson| {
         !pkg.dependencies.is_empty()
             || !pkg.dev_dependencies.is_empty()
             || !pkg.optional_dependencies.is_empty()
     };
+    if let Some(scoped) = scoped_targets {
+        return scoped.iter().any(|dir| {
+            lpm_workspace::read_package_json(&dir.join("package.json"))
+                .ok()
+                .is_some_and(|pkg| pkg_has_deps(&pkg))
+        });
+    }
     if let Some(ws) = workspace {
         if pkg_has_deps(&ws.root_package) {
             return true;
@@ -827,10 +989,31 @@ fn target_has_any_verify_stage(target: &VerifyTarget, skip_root_lpm_delegation: 
         || pick_stage_task(target, "test", &["test"], skip_root_lpm_delegation).is_some()
 }
 
-fn script_delegates_to_lpm(cmd: &str) -> bool {
-    cmd.split_whitespace()
-        .next()
-        .is_some_and(|first| first == "lpm")
+/// Returns true only when a root workspace script fans out across workspace
+/// members (e.g. `lpm verify`, `lpm run --all test`, `lpm test --filter ...`)
+/// rather than running root-specific work like `lpm run integration` or `lpm exec vitest`.
+fn script_delegates_to_workspace_fanout(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let Some(lpm_pos) = tokens.iter().position(|tok| {
+        let lower = tok.to_ascii_lowercase();
+        matches!(lower.as_str(), "lpm" | "lpm.cmd" | "lpm.exe")
+    }) else {
+        return false;
+    };
+    let rest = &tokens[lpm_pos + 1..];
+    let Some(&subcmd) = rest.first() else {
+        return false;
+    };
+    if subcmd == "verify" {
+        return true;
+    }
+    rest.iter().any(|tok| {
+        matches!(
+            *tok,
+            "--all" | "--recursive" | "-r" | "--filter" | "--affected"
+        ) || tok.starts_with("--filter=")
+            || tok.starts_with("--affected=")
+    })
 }
 
 fn pick_stage_task<'a>(
@@ -839,31 +1022,33 @@ fn pick_stage_task<'a>(
     candidate_scripts: &[&'a str],
     skip_root_lpm_delegation: bool,
 ) -> Option<&'a str> {
-    let tasks = target.lpm_config.as_ref().map(|cfg| &cfg.tasks);
+    let tasks = target.lpm_config().map(|cfg| &cfg.tasks);
     for &candidate in candidate_scripts {
-        if let Some(tc) = tasks.and_then(|t| t.get(candidate))
-            && (tc.command.is_some() || !tc.depends_on.is_empty())
+        let task_cfg = tasks.and_then(|t| t.get(candidate));
+        let script_cmd = target.scripts.get(candidate).map(String::as_str);
+        let effective_cmd = task_cfg.and_then(|tc| tc.command.as_deref()).or(script_cmd);
+
+        // On a workspace root that isn't itself a member, `lpm.json` entries
+        // with only `dependsOn` (like `{"test": {"dependsOn": ["^build"]}}`)
+        // are workspace-wide member inheritance templates, not runnable root stages.
+        if target.is_workspace_root_non_member {
+            if effective_cmd.is_none() {
+                continue;
+            }
+        } else if effective_cmd.is_none() && !task_cfg.is_some_and(|tc| !tc.depends_on.is_empty()) {
+            continue;
+        }
+
+        if stage_name == "test" && effective_cmd.is_some_and(is_npm_placeholder_test_script) {
+            continue;
+        }
+        if skip_root_lpm_delegation
+            && target.is_workspace_root_non_member
+            && effective_cmd.is_some_and(script_delegates_to_workspace_fanout)
         {
-            if skip_root_lpm_delegation
-                && target.is_workspace_root_non_member
-                && tc.command.as_deref().is_some_and(script_delegates_to_lpm)
-            {
-                continue;
-            }
-            return Some(candidate);
+            continue;
         }
-        if let Some(cmd) = target.scripts.get(candidate) {
-            if stage_name == "test" && is_npm_placeholder_test_script(cmd) {
-                continue;
-            }
-            if skip_root_lpm_delegation
-                && target.is_workspace_root_non_member
-                && script_delegates_to_lpm(cmd)
-            {
-                continue;
-            }
-            return Some(candidate);
-        }
+        return Some(candidate);
     }
     None
 }
@@ -873,14 +1058,15 @@ struct StageExpansion {
     primary_count: usize,
     scheduled_tasks: Vec<Vec<String>>,
     direct_upstream_deps: Vec<HashMap<String, BTreeSet<(usize, String)>>>,
+    passthrough_upstream_members: Vec<HashMap<String, BTreeSet<usize>>>,
     plan_errors: Vec<Option<(String, String)>>,
 }
 
 fn expand_stage_plan(
     stage_name: &str,
     candidate_scripts: &[&str],
-    plan: &VerifyPlan,
-) -> StageExpansion {
+    plan: &mut VerifyPlan,
+) -> Result<StageExpansion, LpmError> {
     let n = plan.targets.len();
     let mut primary_scripts: Vec<Option<String>> = vec![None; n];
     let mut primary_count = 0usize;
@@ -888,15 +1074,20 @@ fn expand_stage_plan(
     let mut scheduled_names: Vec<HashSet<String>> = vec![HashSet::new(); n];
     let mut direct_upstream_deps: Vec<HashMap<String, BTreeSet<(usize, String)>>> =
         vec![HashMap::new(); n];
+    let mut passthrough_upstream_members: Vec<HashMap<String, BTreeSet<usize>>> =
+        vec![HashMap::new(); n];
     let mut plan_errors: Vec<Option<(String, String)>> = vec![None; n];
     let mut pending: VecDeque<(usize, String)> = VecDeque::new();
 
-    for &idx in &plan.selected_indices {
+    let selected_indices = plan.selected_indices.clone();
+    let skip_root_delegation = plan.has_selected_workspace_members;
+    for idx in selected_indices {
+        plan.ensure_target_config_loaded(idx)?;
         if let Some(script) = pick_stage_task(
             &plan.targets[idx],
             stage_name,
             candidate_scripts,
-            plan.has_selected_workspace_members,
+            skip_root_delegation,
         ) {
             primary_scripts[idx] = Some(script.to_string());
             primary_count += 1;
@@ -908,17 +1099,26 @@ fn expand_stage_plan(
     }
 
     let mut expanded: HashSet<(usize, String)> = HashSet::new();
-    let mut expanded_upstream: HashSet<(usize, String)> = HashSet::new();
+    let mut expanded_upstream: HashSet<(usize, String, bool)> = HashSet::new();
 
     while let Some((member_idx, task_name)) = pending.pop_front() {
         if !expanded.insert((member_idx, task_name.clone())) {
             continue;
         }
-        let target = &plan.targets[member_idx];
-        let (dependencies, inherited_depends_on) = target
-            .task_config(&task_name)
-            .map(|tc| (tc.depends_on.clone(), tc.inherited_depends_on))
-            .unwrap_or_default();
+        plan.ensure_target_config_loaded(member_idx)?;
+        let (target_name, is_workspace_member, dependencies, inherited_depends_on) = {
+            let target = &plan.targets[member_idx];
+            let (deps, inherited) = target
+                .task_config(&task_name)
+                .map(|tc| (tc.depends_on.clone(), tc.inherited_depends_on))
+                .unwrap_or_default();
+            (
+                target.name.clone(),
+                target.is_workspace_member,
+                deps,
+                inherited,
+            )
+        };
 
         for dep in dependencies {
             if let Some(upstream_task) = dep.strip_prefix('^') {
@@ -927,14 +1127,13 @@ fn expand_stage_plan(
                         (
                             task_name.clone(),
                             format!(
-                                "task '{}:{task_name}' has invalid upstream dependency '{dep}'",
-                                target.name
+                                "task '{target_name}:{task_name}' has invalid upstream dependency '{dep}'"
                             ),
                         )
                     });
                     continue;
                 }
-                if !target.is_workspace_member {
+                if !is_workspace_member {
                     if !inherited_depends_on {
                         plan_errors[member_idx].get_or_insert_with(|| {
                             (
@@ -948,23 +1147,36 @@ fn expand_stage_plan(
                     continue;
                 }
 
-                let mut visited_passthrough: HashSet<(usize, String, usize)> = HashSet::new();
-                let mut upstream_edges: VecDeque<(usize, String, usize)> = plan.graph_edges
+                let mut visited_passthrough: HashSet<(usize, String, usize, bool)> = HashSet::new();
+                let mut upstream_edges: VecDeque<(usize, String, usize, bool)> = plan.graph_edges
                     [member_idx]
                     .iter()
-                    .map(|&up_idx| (member_idx, task_name.clone(), up_idx))
+                    .map(|&up_idx| (member_idx, task_name.clone(), up_idx, inherited_depends_on))
                     .collect();
 
-                while let Some((dep_idx, dep_task, up_idx)) = upstream_edges.pop_front() {
-                    let dep_inherited = plan.targets[dep_idx]
-                        .task_config(&dep_task)
-                        .is_some_and(|tc| tc.inherited_depends_on);
-                    let upstream_target = &plan.targets[up_idx];
-                    if !upstream_target.has_task(upstream_task) {
-                        if dep_inherited {
-                            if visited_passthrough.insert((dep_idx, dep_task.clone(), up_idx)) {
+                while let Some((dep_idx, dep_task, up_idx, lenient)) = upstream_edges.pop_front() {
+                    plan.ensure_target_config_loaded(dep_idx)?;
+                    plan.ensure_target_config_loaded(up_idx)?;
+                    let edge_lenient = lenient
+                        || plan.targets[dep_idx]
+                            .task_config(&dep_task)
+                            .is_some_and(|tc| tc.inherited_depends_on);
+                    if !plan.targets[up_idx].has_task(upstream_task) {
+                        if edge_lenient {
+                            passthrough_upstream_members[dep_idx]
+                                .entry(dep_task.clone())
+                                .or_default()
+                                .insert(up_idx);
+                            if visited_passthrough.insert((
+                                dep_idx,
+                                dep_task.clone(),
+                                up_idx,
+                                edge_lenient,
+                            )) {
                                 upstream_edges.extend(plan.graph_edges[up_idx].iter().map(
-                                    |&transitive_idx| (dep_idx, dep_task.clone(), transitive_idx),
+                                    |&transitive_idx| {
+                                        (dep_idx, dep_task.clone(), transitive_idx, edge_lenient)
+                                    },
                                 ));
                             }
                             continue;
@@ -974,7 +1186,7 @@ fn expand_stage_plan(
                                 dep_task.clone(),
                                 format!(
                                     "task '{}:{dep_task}' requires '^{upstream_task}', but workspace dependency '{}' does not define task '{upstream_task}'",
-                                    plan.targets[dep_idx].name, upstream_target.name
+                                    plan.targets[dep_idx].name, plan.targets[up_idx].name
                                 ),
                             )
                         });
@@ -986,7 +1198,8 @@ fn expand_stage_plan(
                         .or_default()
                         .insert((up_idx, upstream_task.to_string()));
 
-                    if !expanded_upstream.insert((up_idx, upstream_task.to_string())) {
+                    if !expanded_upstream.insert((up_idx, upstream_task.to_string(), edge_lenient))
+                    {
                         continue;
                     }
                     if scheduled_names[up_idx].insert(upstream_task.to_string()) {
@@ -994,11 +1207,16 @@ fn expand_stage_plan(
                         pending.push_back((up_idx, upstream_task.to_string()));
                     }
                     upstream_edges.extend(plan.graph_edges[up_idx].iter().map(|&transitive_idx| {
-                        (up_idx, upstream_task.to_string(), transitive_idx)
+                        (
+                            up_idx,
+                            upstream_task.to_string(),
+                            transitive_idx,
+                            edge_lenient,
+                        )
                     }));
                 }
             } else {
-                if !target.has_task(&dep) {
+                if !plan.targets[member_idx].has_task(&dep) {
                     if inherited_depends_on {
                         continue;
                     }
@@ -1006,8 +1224,7 @@ fn expand_stage_plan(
                         (
                             task_name.clone(),
                             format!(
-                                "task '{}:{task_name}' depends on '{dep}', but that task is not defined",
-                                target.name
+                                "task '{target_name}:{task_name}' depends on '{dep}', but that task is not defined"
                             ),
                         )
                     });
@@ -1018,23 +1235,24 @@ fn expand_stage_plan(
         }
     }
 
-    StageExpansion {
+    Ok(StageExpansion {
         primary_scripts,
         primary_count,
         scheduled_tasks,
         direct_upstream_deps,
+        passthrough_upstream_members,
         plan_errors,
-    }
+    })
 }
 
 struct MemberStageResult {
     member_idx: usize,
     primary_cached: bool,
-    succeeded_tasks: Vec<String>,
     failed_tasks: Vec<String>,
     completed_identities: HashMap<String, Arc<CompletedTaskCacheIdentity>>,
     failures: Vec<VerifyFailure>,
     interrupted: Option<i32>,
+    env_denied: bool,
 }
 
 #[expect(
@@ -1043,7 +1261,7 @@ struct MemberStageResult {
 )]
 fn run_script_stage(
     stage_name: &'static str,
-    candidate_scripts: &[&str],
+    expansion: StageExpansion,
     plan: &VerifyPlan,
     target_bin_hints: &[Arc<ManagedRuntimeHint>],
     workspace_contract: Option<&WorkspaceCacheContract>,
@@ -1051,8 +1269,6 @@ fn run_script_stage(
     concurrency: usize,
     signals: &ExecutionSignals,
     env_access: &EnvAccessScope,
-    cross_stage_identities: &mut HashMap<(usize, String), Arc<CompletedTaskCacheIdentity>>,
-    cross_stage_succeeded: &mut HashSet<(usize, String)>,
     steps: &mut Vec<VerifyStepReport>,
     failures: &mut Vec<VerifyFailure>,
     log_writer: &Mutex<FailureLogWriter>,
@@ -1070,7 +1286,6 @@ fn run_script_stage(
         return None;
     }
 
-    let expansion = expand_stage_plan(stage_name, candidate_scripts, plan);
     if expansion.primary_count == 0 {
         steps.push(VerifyStepReport {
             name: stage_name,
@@ -1085,13 +1300,18 @@ fn run_script_stage(
 
     let mut stage_failed = false;
     let mut cached_count = 0usize;
-    let mut stage_identities = cross_stage_identities.clone();
-    let mut stage_succeeded = cross_stage_succeeded.clone();
+    let mut stage_identities: HashMap<(usize, String), Arc<CompletedTaskCacheIdentity>> =
+        HashMap::new();
     let mut stage_failed_tasks: HashSet<(usize, String)> = HashSet::new();
+    let mut source_identities_cache: HashMap<usize, Option<Arc<CompletedTaskCacheIdentity>>> =
+        HashMap::new();
 
     for level in &plan.topo_levels {
         if let Err(LpmError::ExitCode(code)) = signals.check() {
             return Some(code);
+        }
+        if env_access.check().is_err() {
+            return None;
         }
         let runnable: Vec<usize> = level
             .iter()
@@ -1102,6 +1322,19 @@ fn run_script_stage(
             .collect();
         if runnable.is_empty() {
             continue;
+        }
+
+        // Pre-populate source identities for any skipped scriptless upstream
+        // members referenced by targets in this level (avoiding redundant scans).
+        for &idx in &runnable {
+            for up_set in expansion.passthrough_upstream_members[idx].values() {
+                for &up_idx in up_set {
+                    source_identities_cache.entry(up_idx).or_insert_with(|| {
+                        CompletedTaskCacheIdentity::from_package_source(&plan.targets[up_idx].dir)
+                            .ok()
+                    });
+                }
+            }
         }
 
         let results: Vec<MemberStageResult> = if runnable.len() <= 1 || concurrency <= 1 {
@@ -1115,6 +1348,7 @@ fn run_script_stage(
                         expansion.primary_scripts[idx].as_deref(),
                         &expansion.scheduled_tasks[idx],
                         &expansion.direct_upstream_deps[idx],
+                        &expansion.passthrough_upstream_members[idx],
                         expansion.plan_errors[idx].as_ref(),
                         target_bin_hints[idx].as_ref(),
                         workspace_contract,
@@ -1122,7 +1356,7 @@ fn run_script_stage(
                         signals,
                         env_access,
                         &stage_identities,
-                        &stage_succeeded,
+                        &source_identities_cache,
                         &stage_failed_tasks,
                         log_writer,
                     )
@@ -1138,7 +1372,7 @@ fn run_script_stage(
                 for _ in 0..workers {
                     scope.spawn(|| {
                         loop {
-                            if signals.is_stopped() {
+                            if signals.is_stopped() || env_access.check().is_err() {
                                 break;
                             }
                             let slot_idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -1153,6 +1387,7 @@ fn run_script_stage(
                                 expansion.primary_scripts[member_idx].as_deref(),
                                 &expansion.scheduled_tasks[member_idx],
                                 &expansion.direct_upstream_deps[member_idx],
+                                &expansion.passthrough_upstream_members[member_idx],
                                 expansion.plan_errors[member_idx].as_ref(),
                                 target_bin_hints[member_idx].as_ref(),
                                 workspace_contract,
@@ -1160,7 +1395,7 @@ fn run_script_stage(
                                 signals,
                                 env_access,
                                 &stage_identities,
-                                &stage_succeeded,
+                                &source_identities_cache,
                                 &stage_failed_tasks,
                                 log_writer,
                             );
@@ -1188,6 +1423,9 @@ fn run_script_stage(
             if let Some(code) = res.interrupted {
                 return Some(code);
             }
+            if res.env_denied {
+                return None;
+            }
             if res.primary_cached {
                 cached_count += 1;
             }
@@ -1195,17 +1433,12 @@ fn run_script_stage(
                 stage_failed = true;
                 failures.extend(res.failures);
             }
-            for task_name in res.succeeded_tasks {
-                stage_succeeded.insert((res.member_idx, task_name.clone()));
-                cross_stage_succeeded.insert((res.member_idx, task_name));
-            }
             for task_name in res.failed_tasks {
                 stage_failed = true;
                 stage_failed_tasks.insert((res.member_idx, task_name));
             }
             for (task_name, identity) in res.completed_identities {
-                stage_identities.insert((res.member_idx, task_name.clone()), Arc::clone(&identity));
-                cross_stage_identities.insert((res.member_idx, task_name), identity);
+                stage_identities.insert((res.member_idx, task_name), identity);
             }
         }
     }
@@ -1236,6 +1469,7 @@ fn execute_member_stage_tasks(
     primary_script: Option<&str>,
     scheduled_tasks: &[String],
     direct_upstream_deps: &HashMap<String, BTreeSet<(usize, String)>>,
+    passthrough_upstream_members: &HashMap<String, BTreeSet<usize>>,
     plan_error: Option<&(String, String)>,
     bin_hint: &ManagedRuntimeHint,
     workspace_contract: Option<&WorkspaceCacheContract>,
@@ -1243,7 +1477,7 @@ fn execute_member_stage_tasks(
     signals: &ExecutionSignals,
     env_access: &EnvAccessScope,
     stage_identities: &HashMap<(usize, String), Arc<CompletedTaskCacheIdentity>>,
-    stage_succeeded: &HashSet<(usize, String)>,
+    source_identities_cache: &HashMap<usize, Option<Arc<CompletedTaskCacheIdentity>>>,
     stage_failed_tasks: &HashSet<(usize, String)>,
     log_writer: &Mutex<FailureLogWriter>,
 ) -> MemberStageResult {
@@ -1253,15 +1487,20 @@ fn execute_member_stage_tasks(
     let mut result = MemberStageResult {
         member_idx,
         primary_cached: false,
-        succeeded_tasks: Vec::new(),
         failed_tasks: Vec::new(),
         completed_identities: HashMap::new(),
         failures: Vec::new(),
         interrupted: None,
+        env_denied: false,
     };
 
     if let Some((task_name, message)) = plan_error {
-        let rerun_argv = build_rerun_argv(target.filter_spec.as_deref(), task_name, None, &[]);
+        let rerun_task = if lpm_runner::script::is_hidden_script_name(task_name) {
+            primary_script.unwrap_or(task_name.as_str())
+        } else {
+            task_name.as_str()
+        };
+        let rerun_argv = build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, &[]);
         let rerun_command = format_rerun_command(&rerun_argv);
         if let Ok(mut writer) = log_writer.lock() {
             writer.write_entry(
@@ -1283,10 +1522,7 @@ fn execute_member_stage_tasks(
     }
 
     let empty_tasks = HashMap::new();
-    let tasks = target
-        .lpm_config
-        .as_ref()
-        .map_or(&empty_tasks, |cfg| &cfg.tasks);
+    let tasks = target.lpm_config().map_or(&empty_tasks, |cfg| &cfg.tasks);
 
     let ordered_tasks =
         match lpm_runner::task_graph::task_schedule(&target.scripts, tasks, scheduled_tasks) {
@@ -1326,20 +1562,9 @@ fn execute_member_stage_tasks(
             result.interrupted = Some(code);
             return result;
         }
-
-        let is_primary = primary_script == Some(task_name.as_str());
-
-        // Reuse already-completed prerequisite tasks from earlier verify stages
-        // so shared `^build` prerequisites aren't re-executed per stage.
-        if !is_primary && stage_succeeded.contains(&(member_idx, task_name.clone())) {
-            if let Some(identity) = stage_identities.get(&(member_idx, task_name.clone())) {
-                result
-                    .completed_identities
-                    .insert(task_name.clone(), Arc::clone(identity));
-            }
-            result.succeeded_tasks.push(task_name.clone());
-            local_cached.insert(task_name.clone(), true);
-            continue;
+        if env_access.check().is_err() {
+            result.env_denied = true;
+            return result;
         }
 
         let upstream_failed = direct_upstream_deps.get(task_name).is_some_and(|deps| {
@@ -1362,7 +1587,9 @@ fn execute_member_stage_tasks(
             task_name,
             targets,
             direct_upstream_deps,
+            passthrough_upstream_members,
             stage_identities,
+            source_identities_cache,
         );
         let dependency_identities = (!no_cache).then(|| {
             resolve_task_dependency_identities(
@@ -1380,7 +1607,6 @@ fn execute_member_stage_tasks(
                     .completed_identities
                     .insert(task_name.clone(), CompletedTaskCacheIdentity::meta(dep_ids));
             }
-            result.succeeded_tasks.push(task_name.clone());
             local_cached.insert(task_name.clone(), false);
             continue;
         }
@@ -1395,12 +1621,15 @@ fn execute_member_stage_tasks(
             no_cache,
         ) {
             Ok((cached, identity)) => {
+                if env_access.check().is_err() {
+                    result.env_denied = true;
+                    return result;
+                }
                 if let Some(identity) = identity {
                     result
                         .completed_identities
                         .insert(task_name.clone(), identity);
                 }
-                result.succeeded_tasks.push(task_name.clone());
                 local_cached.insert(task_name.clone(), cached);
             }
             Err(err) => {
@@ -1408,13 +1637,24 @@ fn execute_member_stage_tasks(
                     result.interrupted = Some(code);
                     return result;
                 }
+                if env_access.check().is_err() {
+                    result.env_denied = true;
+                    return result;
+                }
                 let (exit_code, stdout, stderr) = extract_error_output(&err);
                 if matches!(exit_code, Some(130 | 143)) && signals.is_stopped() {
                     result.interrupted = Some(exit_code.unwrap_or(130));
                     return result;
                 }
+                let rerun_task = if lpm_runner::script::is_hidden_script_name(task_name) {
+                    primary_script
+                        .filter(|s| !lpm_runner::script::is_hidden_script_name(s))
+                        .unwrap_or(task_name.as_str())
+                } else {
+                    task_name.as_str()
+                };
                 let rerun_argv =
-                    build_rerun_argv(target.filter_spec.as_deref(), task_name, None, &[]);
+                    build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, &[]);
                 let rerun_command = format_rerun_command(&rerun_argv);
                 let tail = compact_failure_tail(&stdout, &stderr).unwrap_or_else(|| {
                     lpm_common::sanitize_terminal_multiline(&err.to_string()).into_owned()
@@ -1462,22 +1702,43 @@ fn build_workspace_dependency_identities(
     task_name: &str,
     targets: &[VerifyTarget],
     direct_upstream_deps: &HashMap<String, BTreeSet<(usize, String)>>,
+    passthrough_upstream_members: &HashMap<String, BTreeSet<usize>>,
     stage_identities: &HashMap<(usize, String), Arc<CompletedTaskCacheIdentity>>,
+    source_identities_cache: &HashMap<usize, Option<Arc<CompletedTaskCacheIdentity>>>,
 ) -> WorkspaceDependencyIdentities {
     let mut map = HashMap::new();
-    let Some(deps) = direct_upstream_deps.get(task_name) else {
+    let direct = direct_upstream_deps.get(task_name);
+    let passthrough = passthrough_upstream_members.get(task_name);
+    if direct.is_none() && passthrough.is_none() {
         return map;
-    };
-    let mut identities = Vec::with_capacity(deps.len());
-    for (up_idx, up_task) in deps {
-        let Some(node) = stage_identities.get(&(*up_idx, up_task.clone())) else {
-            map.insert(task_name.to_string(), None);
-            return map;
-        };
-        identities.push(TaskDependencyIdentity {
-            label: format!("workspace:{}#{up_task}", targets[*up_idx].name),
-            node: Arc::clone(node),
-        });
+    }
+    let mut identities = Vec::new();
+    if let Some(deps) = direct {
+        for (up_idx, up_task) in deps {
+            let Some(node) = stage_identities.get(&(*up_idx, up_task.clone())) else {
+                map.insert(task_name.to_string(), None);
+                return map;
+            };
+            identities.push(TaskDependencyIdentity {
+                label: format!("workspace:{}#{up_task}", targets[*up_idx].name),
+                node: Arc::clone(node),
+            });
+        }
+    }
+    if let Some(up_members) = passthrough {
+        for &up_idx in up_members {
+            let Some(node) = source_identities_cache
+                .get(&up_idx)
+                .and_then(Option::as_ref)
+            else {
+                map.insert(task_name.to_string(), None);
+                return map;
+            };
+            identities.push(TaskDependencyIdentity {
+                label: format!("workspace-source:{}", targets[up_idx].name),
+                node: Arc::clone(node),
+            });
+        }
     }
     identities.sort_unstable_by(|left, right| left.label.cmp(&right.label));
     map.insert(task_name.to_string(), Some(identities));
@@ -1496,7 +1757,7 @@ fn run_single_task_with_cache(
     let _pinned = lpm_runner::env_access::pin_vault_reads();
 
     let cache_context = if !no_cache
-        && is_task_cached_with_config(task_name, target.lpm_config.as_ref())
+        && is_task_cached_with_config(task_name, target.lpm_config())
         && let Some(dep_ids) = dependency_identities
     {
         prepare_cache_context_with_config(
@@ -1507,7 +1768,7 @@ fn run_single_task_with_cache(
             None,
             &[],
             bin_hint,
-            target.lpm_config.as_ref(),
+            target.lpm_config(),
             None,
         )?
     } else {
@@ -1543,7 +1804,7 @@ fn run_single_task_with_cache(
         None,
         tasks,
         bin_hint,
-        target.lpm_config.as_ref(),
+        target.lpm_config(),
     )?;
 
     let identity = if let (Some(ctx), Some(marker)) = (cache_context.as_ref(), task_marker.as_ref())
