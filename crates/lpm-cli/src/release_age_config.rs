@@ -48,94 +48,22 @@
 //! via [`parse_duration`] and fans the resulting `Option<u64>` through
 //! the install entry points alongside `allow_new`.
 
+pub use lpm_cli_config::release_age_config::parse_duration;
+pub(crate) use lpm_cli_config::release_age_config::{
+    DEFAULT_MIN_RELEASE_AGE_SECS, GLOBAL_KEY, GLOBAL_POLICY_KEY, PackageReleaseAgeConfig,
+    ReleaseAgeConfig, ReleaseAgePolicy, describe_minimum_release_age, parse_strict_u64_string,
+    validate_release_age_excludes,
+};
+use lpm_cli_config::release_age_config::{
+    extend_unique_excludes, package_release_age_config_from_package,
+    parse_global_release_age_config_from_table, read_package_json_release_age_config,
+};
+#[cfg(test)]
+use lpm_cli_config::release_age_config::{
+    read_global_min_age_from_file, read_global_release_age_config_from_file,
+};
 use lpm_common::{LpmError, LpmRoot};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-
-/// Default cooldown window when nothing else is configured.
-pub(crate) const DEFAULT_MIN_RELEASE_AGE_SECS: u64 =
-    lpm_security::SecurityPolicy::DEFAULT_MIN_RELEASE_AGE;
-
-/// TOML key in `~/.lpm/config.toml` holding the global override.
-pub(crate) const GLOBAL_KEY: &str = "minimum-release-age-secs";
-const GLOBAL_EXCLUDE_KEY: &str = "minimum-release-age-exclude";
-pub(crate) const GLOBAL_POLICY_KEY: &str = "release-age-policy";
-
-/// A minimum release age as people read it: `off`, `3d`, `12h`, or `90s`.
-pub(crate) fn describe_minimum_release_age(secs: u64) -> String {
-    if secs == 0 {
-        return "off".to_string();
-    }
-    if secs.is_multiple_of(86_400) {
-        return format!("{}d", secs / 86_400);
-    }
-    if secs.is_multiple_of(3_600) {
-        return format!("{}h", secs / 3_600);
-    }
-    format!("{secs}s")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReleaseAgeConfig {
-    pub minimum_release_age_secs: u64,
-    pub minimum_release_age_exclude: Vec<String>,
-    pub minimum_release_age_policy: ReleaseAgePolicy,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum ReleaseAgePolicy {
-    #[default]
-    Direct,
-    Strict,
-}
-
-impl ReleaseAgePolicy {
-    pub(crate) fn parse(source: &str, raw: &str) -> Result<Self, LpmError> {
-        match raw {
-            "direct" | "default" => Ok(Self::Direct),
-            "strict" => Ok(Self::Strict),
-            _ => Err(LpmError::Config(format!(
-                "{source} must be one of: direct | strict"
-            ))),
-        }
-    }
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Strict => "strict",
-        }
-    }
-
-    pub(crate) const fn is_strict(self) -> bool {
-        matches!(self, Self::Strict)
-    }
-
-    pub(crate) const fn loosens(self, floor: Self) -> bool {
-        self.rank() < floor.rank()
-    }
-
-    const fn rank(self) -> u8 {
-        match self {
-            Self::Direct => 0,
-            Self::Strict => 1,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct GlobalReleaseAgeConfig {
-    minimum_release_age_secs: Option<u64>,
-    minimum_release_age_exclude: Vec<String>,
-    minimum_release_age_policy: Option<ReleaseAgePolicy>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct PackageReleaseAgeConfig {
-    pub(crate) minimum_release_age_secs: Option<u64>,
-    pub(crate) minimum_release_age_exclude: Vec<String>,
-    pub(crate) minimum_release_age_policy: Option<ReleaseAgePolicy>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleaseAgePolicySource<'a> {
@@ -143,120 +71,6 @@ enum ReleaseAgePolicySource<'a> {
     WorkspaceRoot(&'a Path),
     Global,
     Default,
-}
-
-/// Parse the `--min-release-age=<dur>` CLI argument into a seconds count.
-///
-/// Accepted forms:
-/// - `<N>m` — minutes (e.g. `10m` → 600)
-/// - `<N>h` — hours (e.g. `72h` → 259_200)
-/// - `<N>d` — days (e.g. `3d` → 259_200)
-/// - `<N>` — plain seconds (e.g. `86400`)
-///
-/// Rejected:
-/// - Empty string
-/// - Surrounding whitespace (`" 72h "`)
-/// - Bare suffix without a number (`h`, `d`)
-/// - Unsupported suffixes (`1w`, `1y`)
-/// - Negative values (`-5h`, `-1`)
-/// - Non-integer scalars (`0.5h`, `1.5d`)
-/// - Overflow when multiplying hours/days into seconds
-///
-/// Errors are descriptive and include the offending input verbatim so
-/// clap surfaces them directly to the user.
-pub fn parse_duration(input: &str) -> Result<u64, LpmError> {
-    if input.is_empty() {
-        return Err(LpmError::Config(
-            "release-age duration must not be empty (expected `<N>m`, `<N>h`, `<N>d`, or `<N>` seconds)"
-                .into(),
-        ));
-    }
-    if input.trim() != input {
-        return Err(LpmError::Config(format!(
-            "release-age duration `{input}` must not contain surrounding whitespace"
-        )));
-    }
-
-    if let Some(minutes_str) = input.strip_suffix('m') {
-        let minutes = parse_scalar(minutes_str, input)?;
-        minutes
-            .checked_mul(60)
-            .ok_or_else(|| overflow_err(input, "minutes"))
-    } else if let Some(hours_str) = input.strip_suffix('h') {
-        let hours = parse_scalar(hours_str, input)?;
-        hours
-            .checked_mul(3600)
-            .ok_or_else(|| overflow_err(input, "hours"))
-    } else if let Some(days_str) = input.strip_suffix('d') {
-        let days = parse_scalar(days_str, input)?;
-        days.checked_mul(86400)
-            .ok_or_else(|| overflow_err(input, "days"))
-    } else if input
-        .chars()
-        .last()
-        .is_some_and(|c| c.is_ascii_alphabetic())
-    {
-        Err(LpmError::Config(format!(
-            "release-age duration `{input}` has an unsupported unit (expected `m`, `h`, `d`, or plain seconds)"
-        )))
-    } else {
-        parse_scalar(input, input)
-    }
-}
-
-fn parse_scalar(scalar: &str, original: &str) -> Result<u64, LpmError> {
-    if scalar.is_empty() {
-        return Err(LpmError::Config(format!(
-            "release-age duration `{original}` has no numeric value (expected `<N>m`, `<N>h`, `<N>d`, or `<N>` seconds)"
-        )));
-    }
-    if scalar.starts_with('-') {
-        return Err(LpmError::Config(format!(
-            "release-age duration `{original}` must be non-negative"
-        )));
-    }
-    // `u64::from_str` silently accepts a leading `+` (e.g. `"+5".parse::<u64>()`
-    // returns `Ok(5)`). Reject it explicitly so `+5h` doesn't quietly mean `5h`.
-    if scalar.starts_with('+') {
-        return Err(LpmError::Config(format!(
-            "release-age duration `{original}` is not a valid non-negative integer (expected `<N>h`, `<N>d`, or `<N>` seconds)"
-        )));
-    }
-    scalar.parse::<u64>().map_err(|_| {
-        LpmError::Config(format!(
-            "release-age duration `{original}` is not a valid non-negative integer (expected `<N>h`, `<N>d`, or `<N>` seconds)"
-        ))
-    })
-}
-
-fn overflow_err(input: &str, unit: &str) -> LpmError {
-    LpmError::Config(format!(
-        "release-age duration `{input}` overflows when converting {unit} to seconds"
-    ))
-}
-
-/// Parse a string as a non-negative `u64`, rejecting explicit sign
-/// prefixes (`+` or `-`).
-///
-/// `u64::from_str` silently accepts a leading `+` (`"+5".parse::<u64>()`
-/// returns `Ok(5)`), which would let values like `"+259200"` slip
-/// through the string-coercion paths in the global config reader and
-/// [`crate::commands::config::GlobalConfig::get_u64`]. Since the CLI
-/// parser rejects `+5h` by contract, every string-coercion site that
-/// interprets a value as seconds MUST apply the same rule — otherwise
-/// the persistent config surface silently accepts inputs the CLI
-/// rejects, breaking the least-surprise property across the precedence
-/// chain.
-///
-/// This helper is the single source of truth for string-to-seconds
-/// coercion. Callers render error messages as appropriate for their
-/// context (file-pathed for the global loader, `Option<u64>` for the
-/// `GlobalConfig` convenience reader).
-pub(crate) fn parse_strict_u64_string(s: &str) -> Option<u64> {
-    if s.starts_with('-') || s.starts_with('+') {
-        return None;
-    }
-    s.parse::<u64>().ok()
 }
 
 /// Resolve the effective `minimumReleaseAge` for a project install.
@@ -744,208 +558,20 @@ fn global_config_path() -> Option<PathBuf> {
         .map(|root| root.root().join("config.toml"))
 }
 
-fn package_release_age_config_from_package(
-    pkg: &lpm_workspace::PackageJson,
-) -> Result<Option<PackageReleaseAgeConfig>, LpmError> {
-    let Some(lpm) = pkg.lpm.as_ref() else {
-        return Ok(None);
-    };
-    Ok(Some(PackageReleaseAgeConfig {
-        minimum_release_age_secs: lpm.minimum_release_age,
-        minimum_release_age_exclude: validate_release_age_excludes(
-            "package.json lpm.minimumReleaseAgeExclude",
-            &lpm.minimum_release_age_exclude,
-        )?,
-        minimum_release_age_policy: lpm
-            .minimum_release_age_policy
-            .as_deref()
-            .map(|raw| ReleaseAgePolicy::parse("package.json lpm.minimumReleaseAgePolicy", raw))
-            .transpose()?,
-    }))
-}
-
-fn read_package_json_release_age_config(
-    pkg_json_path: &Path,
-) -> Result<Option<PackageReleaseAgeConfig>, LpmError> {
-    let Ok(pkg) = lpm_workspace::read_package_json(pkg_json_path) else {
-        return Ok(None);
-    };
-    package_release_age_config_from_package(&pkg)
-}
-
-/// Read `minimum-release-age-secs` from a `~/.lpm/config.toml` at `path`.
-///
-/// Missing file → `Ok(None)`. Malformed TOML, non-table top level, or a
-/// `minimum-release-age-secs` value that isn't a non-negative integer
-/// (native or string-coerced) → `Err` with the file path baked in,
-/// mirroring the save-config loader error style.
-///
-/// String coercion accepts values like `"86400"` because the generic
-/// `lpm config set <key> <value>` command writes every value as a TOML
-/// string; the documented
-/// persistent-config path must actually work.
-#[cfg(test)]
-fn read_global_min_age_from_file(path: &Path) -> Result<Option<u64>, LpmError> {
-    Ok(read_global_release_age_config_from_file(path)?.minimum_release_age_secs)
-}
-
-#[cfg(test)]
-fn read_global_release_age_config_from_file(
-    path: &Path,
-) -> Result<GlobalReleaseAgeConfig, LpmError> {
-    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
-            return Ok(GlobalReleaseAgeConfig::default());
-        }
-        Err(error) => return Err(LpmError::Config(error.to_string())),
-    };
-    let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
-    let table = match parsed {
-        toml::Value::Table(t) => t,
-        _ => {
-            return Err(LpmError::Config(format!(
-                "{} must be a TOML table at the top level",
-                path.display()
-            )));
-        }
-    };
-    parse_global_release_age_config_from_table(path, &table)
-}
-
-fn parse_global_release_age_config_from_table(
-    path: &Path,
-    table: &toml::map::Map<String, toml::Value>,
-) -> Result<GlobalReleaseAgeConfig, LpmError> {
-    let minimum_release_age_secs = match table.get(GLOBAL_KEY) {
-        Some(value) => Some(parse_global_min_age_value(path, value)?),
-        None => None,
-    };
-    let minimum_release_age_exclude = match table.get(GLOBAL_EXCLUDE_KEY) {
-        Some(value) => parse_global_release_age_exclude_value(path, value)?,
-        None => Vec::new(),
-    };
-    let minimum_release_age_policy = match table.get(GLOBAL_POLICY_KEY) {
-        Some(value) => Some(parse_global_release_age_policy_value(path, value)?),
-        None => None,
-    };
-    Ok(GlobalReleaseAgeConfig {
-        minimum_release_age_secs,
-        minimum_release_age_exclude,
-        minimum_release_age_policy,
-    })
-}
-
-fn parse_global_min_age_value(path: &Path, value: &toml::Value) -> Result<u64, LpmError> {
-    match value {
-        toml::Value::Integer(i) => u64::try_from(*i).map_err(|_| {
-            LpmError::Config(format!(
-                "{}: `{GLOBAL_KEY}` must be a non-negative integer (seconds), got {i}",
-                path.display()
-            ))
-        }),
-        toml::Value::String(s) => parse_strict_u64_string(s).ok_or_else(|| {
-            LpmError::Config(format!(
-                "{}: `{GLOBAL_KEY}` must be a non-negative integer (seconds) or a string \
-                 parseable as one (e.g. \"86400\"), got \"{s}\"",
-                path.display()
-            ))
-        }),
-        other => Err(LpmError::Config(format!(
-            "{}: `{GLOBAL_KEY}` must be a non-negative integer (seconds), got {other}",
-            path.display()
-        ))),
-    }
-}
-
-fn parse_global_release_age_exclude_value(
-    path: &Path,
-    value: &toml::Value,
-) -> Result<Vec<String>, LpmError> {
-    let Some(entries) = value.as_array() else {
-        return Err(LpmError::Config(format!(
-            "{}: `{GLOBAL_EXCLUDE_KEY}` must be an array of exact package names",
-            path.display()
-        )));
-    };
-    let raw: Result<Vec<_>, _> = entries
-        .iter()
-        .map(|entry| {
-            entry.as_str().map(str::to_string).ok_or_else(|| {
-                LpmError::Config(format!(
-                    "{}: `{GLOBAL_EXCLUDE_KEY}` entries must be strings",
-                    path.display()
-                ))
-            })
-        })
-        .collect();
-    validate_release_age_excludes(GLOBAL_EXCLUDE_KEY, &raw?)
-}
-
-fn parse_global_release_age_policy_value(
-    path: &Path,
-    value: &toml::Value,
-) -> Result<ReleaseAgePolicy, LpmError> {
-    let Some(raw) = value.as_str() else {
-        return Err(LpmError::Config(format!(
-            "{}: `{GLOBAL_POLICY_KEY}` must be a string (`direct` or `strict`)",
-            path.display()
-        )));
-    };
-    ReleaseAgePolicy::parse(GLOBAL_POLICY_KEY, raw)
-        .map_err(|err| LpmError::Config(format!("{}: {}", path.display(), err)))
-}
-
-pub(crate) fn validate_release_age_excludes(
-    source: &str,
-    excludes: &[String],
-) -> Result<Vec<String>, LpmError> {
-    let mut seen = HashSet::with_capacity(excludes.len());
-    let mut normalized = Vec::with_capacity(excludes.len());
-    for raw in excludes {
-        let exclude = parse_release_age_exclude(source, raw)?;
-        let normalized_exclude = exclude.to_string();
-        if seen.insert(normalized_exclude.clone()) {
-            normalized.push(normalized_exclude);
-        }
-    }
-    Ok(normalized)
-}
-
 pub(crate) fn parse_release_age_exclusions(
     source: &str,
     excludes: &[String],
 ) -> Result<Vec<lpm_resolver::ReleaseAgeExclusion>, LpmError> {
     excludes
         .iter()
-        .map(|raw| parse_release_age_exclude(source, raw))
+        .map(|raw| {
+            raw.parse().map_err(|detail| {
+                LpmError::Config(format!(
+                    "{source} entry `{raw}` is invalid: {detail}; expected a package name, exact package version, or `@scope/*`"
+                ))
+            })
+        })
         .collect()
-}
-
-fn parse_release_age_exclude(
-    source: &str,
-    raw: &str,
-) -> Result<lpm_resolver::ReleaseAgeExclusion, LpmError> {
-    raw.parse().map_err(|detail| {
-        LpmError::Config(format!(
-            "{source} entry `{raw}` is invalid: {detail}; expected a package name, exact package version, or `@scope/*`"
-        ))
-    })
-}
-
-fn extend_unique_excludes(target: &mut Vec<String>, source: Vec<String>) {
-    if source.is_empty() {
-        return;
-    }
-    let mut seen: HashSet<String> = target.iter().cloned().collect();
-    target.reserve(source.len());
-    for package in source {
-        if seen.insert(package.clone()) {
-            target.push(package);
-        }
-    }
 }
 
 #[cfg(test)]

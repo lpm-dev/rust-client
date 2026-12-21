@@ -38,6 +38,104 @@ pub fn sort_versions(versions: &mut [Version]) {
     versions.sort();
 }
 
+/// Parsed package/version/scope selector for policy exclusions such as
+/// `release-age-exclude` and `trust-policy-exclude`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyExclusionSelector<'a> {
+    Package(&'a str),
+    Version { package: &'a str, version: Version },
+    Scope(&'a str),
+}
+
+impl std::fmt::Display for PolicyExclusionSelector<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Package(package) => formatter.write_str(package),
+            Self::Version { package, version } => write!(formatter, "{package}@{version}"),
+            Self::Scope(scope) => write!(formatter, "{scope}/*"),
+        }
+    }
+}
+
+/// Parse and validate a policy exclusion selector (`pkg`, `@scope/pkg`,
+/// `pkg@1.2.3`, `@scope/pkg@1.2.3`, or `@scope/*`).
+pub fn parse_policy_exclusion_selector(raw: &str) -> Result<PolicyExclusionSelector<'_>, String> {
+    if raw.is_empty() {
+        return Err("entry is empty".to_string());
+    }
+    if raw.trim() != raw {
+        return Err("entry has surrounding whitespace".to_string());
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return Err("entry contains whitespace".to_string());
+    }
+    if raw == "<root>" {
+        return Err("the resolver root cannot be excluded".to_string());
+    }
+    if raw.contains(':') {
+        return Err("protocol and package specifier forms are not supported".to_string());
+    }
+    if let Some(scope) = raw.strip_suffix("/*") {
+        if valid_exclusion_scope(scope) {
+            return Ok(PolicyExclusionSelector::Scope(scope));
+        }
+        return Err("scoped wildcards must use the form `@scope/*`".to_string());
+    }
+    if raw
+        .chars()
+        .any(|character| matches!(character, '*' | '?' | '[' | ']'))
+    {
+        return Err("only the scoped wildcard form `@scope/*` is supported".to_string());
+    }
+
+    let version_separator = if raw.starts_with('@') {
+        raw.find('/')
+            .and_then(|slash| raw[slash + 1..].rfind('@').map(|at| slash + 1 + at))
+    } else {
+        raw.rfind('@')
+    };
+    if let Some(separator) = version_separator {
+        let package = &raw[..separator];
+        let version = &raw[separator + 1..];
+        if !valid_exclusion_package_name(package) {
+            return Err("entry has an invalid package name".to_string());
+        }
+        let version = Version::parse(version)
+            .map_err(|_| "version exclusions must use an exact semantic version".to_string())?;
+        return Ok(PolicyExclusionSelector::Version { package, version });
+    }
+    if !valid_exclusion_package_name(raw) {
+        return Err("entry has an invalid package name".to_string());
+    }
+    Ok(PolicyExclusionSelector::Package(raw))
+}
+
+fn valid_exclusion_scope(scope: &str) -> bool {
+    scope.starts_with('@')
+        && scope.len() > 1
+        && !scope[1..].contains(['/', '\\'])
+        && !scope.contains("..")
+        && scope.len() <= 214
+}
+
+fn valid_exclusion_package_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 256 || name.contains('\0') || name.contains("..") {
+        return false;
+    }
+    if name.starts_with('@') {
+        let Some(slash_pos) = name.find('/') else {
+            return false;
+        };
+        let scope = &name[..slash_pos];
+        let package = &name[slash_pos + 1..];
+        return valid_exclusion_scope(scope)
+            && !package.is_empty()
+            && !package.contains('/')
+            && !package.contains('\\');
+    }
+    !name.contains(['/', '\\', '@'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

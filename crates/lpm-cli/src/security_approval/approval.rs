@@ -1889,7 +1889,7 @@ pub(crate) fn ensure_runtime_npm_firewall_config_authorized_with_effective(
     }
 
     let source = match mode_request {
-        Some(request) if mode_loosens => request.approval_source(),
+        Some(request) if mode_loosens => crate::npm_firewall_config::approval_source(request),
         _ => ApprovalSource::GlobalConfig,
     };
     let policies_message = (!loosened_policies.is_empty()).then(|| {

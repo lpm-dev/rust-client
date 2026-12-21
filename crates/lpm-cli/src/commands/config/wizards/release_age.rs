@@ -394,7 +394,7 @@ pub(in crate::commands::config) fn read_release_age_override(
         toml::Value::Table(table) => table,
         _ => return Ok(None),
     };
-    Ok(GlobalConfig { table }.get_u64(RELEASE_AGE_KEY))
+    Ok(GlobalConfig::from_table(table).get_u64(RELEASE_AGE_KEY))
 }
 
 pub(in crate::commands::config) fn read_release_age_policy_override(

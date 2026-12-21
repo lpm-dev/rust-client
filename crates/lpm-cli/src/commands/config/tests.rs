@@ -476,7 +476,7 @@ fn global_config_get_typosquat_guard_mode_accepts_canonical_values() {
         TYPOSQUAT_GUARD_KEY.to_string(),
         toml::Value::String("off".to_string()),
     );
-    let cfg = GlobalConfig { table };
+    let cfg = GlobalConfig::from_table(table);
 
     assert_eq!(
         cfg.get_typosquat_guard_mode(),
@@ -717,9 +717,7 @@ fn resolve_object_integrity_policy_defaults_to_source() {
         lpm_store::v2::ENV_V2_OBJECT_INTEGRITY,
         None::<std::ffi::OsString>,
     )]);
-    let cfg = GlobalConfig {
-        table: toml::map::Map::new(),
-    };
+    let cfg = GlobalConfig::empty();
 
     assert_eq!(
         resolve_object_integrity_policy(&cfg).unwrap(),
@@ -738,7 +736,7 @@ fn resolve_object_integrity_policy_reads_config_tree() {
         INTEGRITY_KEY.to_string(),
         toml::Value::String("tree".to_string()),
     );
-    let cfg = GlobalConfig { table };
+    let cfg = GlobalConfig::from_table(table);
 
     assert_eq!(
         resolve_object_integrity_policy(&cfg).unwrap(),
@@ -757,7 +755,7 @@ fn resolve_object_integrity_policy_prefers_env_override_over_config() {
         INTEGRITY_KEY.to_string(),
         toml::Value::String("tree".to_string()),
     );
-    let cfg = GlobalConfig { table };
+    let cfg = GlobalConfig::from_table(table);
 
     assert_eq!(
         resolve_object_integrity_policy(&cfg).unwrap(),
@@ -1120,7 +1118,7 @@ fn global_config_get_sigstore_verify_returns_string_when_present() {
         toml::Value::Table(t) => t,
         _ => panic!("expected top-level table"),
     };
-    let cfg = GlobalConfig { table };
+    let cfg = GlobalConfig::from_table(table);
     assert_eq!(cfg.get_sigstore_verify().as_deref(), Some("warn"));
 }
 
@@ -1145,7 +1143,7 @@ fn global_config_get_sigstore_verify_returns_none_for_non_string_value() {
         toml::Value::Table(t) => t,
         _ => panic!("expected top-level table"),
     };
-    let cfg = GlobalConfig { table };
+    let cfg = GlobalConfig::from_table(table);
     assert!(cfg.get_sigstore_verify().is_none());
 }
 

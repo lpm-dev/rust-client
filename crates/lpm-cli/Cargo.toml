@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 lpm-cli-cache = { workspace = true }
+lpm-cli-config = { workspace = true }
 lpm-cli-mcp = { workspace = true }
 lpm-cli-sessions = { workspace = true }
 lpm-cli-ui = { workspace = true }
@@ -235,6 +236,7 @@ flate2 = { workspace = true }
 
 [dev-dependencies]
 lpm-cli-test-support = { workspace = true }
+lpm-cli-config = { workspace = true, features = ["test-support"] }
 lpm-sigstore = { workspace = true, features = ["test-support"] }
 p256 = { workspace = true }
 jsonschema = { version = "0.64", default-features = false }

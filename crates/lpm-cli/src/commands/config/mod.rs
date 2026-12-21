@@ -1,5 +1,4 @@
 mod effective;
-mod global_config;
 mod io;
 mod values;
 mod wizards;
@@ -20,8 +19,8 @@ use crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY;
 use lpm_common::{LpmError, LpmRoot};
 use std::io::IsTerminal;
 
-pub use global_config::GlobalConfig;
-pub(crate) use global_config::{parse_env_bool, parse_user_bool};
+pub use lpm_cli_config::GlobalConfig;
+pub(crate) use lpm_cli_config::{parse_env_bool, parse_user_bool};
 pub(crate) use wizards::{
     TRUST_POLICY_KEY, TYPOSQUAT_GUARD_KEY, TyposquatGuardSelection, resolve_object_integrity_policy,
 };
@@ -535,7 +534,7 @@ pub async fn run(
             let (json_value, floor_weakened) = update_config(&config_path, |config| {
                 let floor_weakened = key == "force-security-floor"
                     && crate::security_floor::force_security_floor_enabled(config)
-                    && global_config::parse_user_bool(value) == Some(false);
+                    && parse_user_bool(value) == Some(false);
                 guard_generic_set_against_force_floor(config, key, value)?;
                 match key {
                     SCRIPT_POLICY_KEY => {
