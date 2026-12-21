@@ -25,14 +25,14 @@ static TASK_RUNTIME_VERSIONS: LazyLock<TaskRuntimeVersions> = LazyLock::new(|| {
 });
 
 #[derive(Clone)]
-pub(super) struct WorkspaceCacheContract {
+pub(crate) struct WorkspaceCacheContract {
     root: PathBuf,
     fingerprint: lpm_task::hasher::WorkspaceContractFingerprint,
     validation: lpm_task::hasher::FilesystemValidation,
 }
 
 impl WorkspaceCacheContract {
-    pub(super) fn capture(root: &Path) -> Result<Self, LpmError> {
+    pub(crate) fn capture(root: &Path) -> Result<Self, LpmError> {
         let snapshot = lpm_task::hasher::compute_workspace_contract_snapshot(root)?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -44,7 +44,7 @@ impl WorkspaceCacheContract {
     /// The contract of the workspace at `root`, for a run that caches tasks.
     /// A workspace that can't be read sets `no_cache` instead: a key without
     /// the root lockfile would reuse results across dependency changes.
-    pub(super) fn for_cached_run(root: &Path, no_cache: &mut bool) -> Option<Self> {
+    pub(crate) fn for_cached_run(root: &Path, no_cache: &mut bool) -> Option<Self> {
         match Self::capture(root) {
             Ok(contract) => Some(contract),
             Err(error) => {
@@ -100,7 +100,7 @@ impl RuntimeCheck {
 }
 
 #[derive(Clone)]
-pub(super) struct CompletedTaskCacheIdentity {
+pub(crate) struct CompletedTaskCacheIdentity {
     value: String,
     output_validation: Option<lpm_task::hasher::FilesystemValidation>,
     dependencies: Vec<Arc<Self>>,
@@ -129,7 +129,7 @@ impl CompletedTaskCacheIdentity {
         }))
     }
 
-    pub(super) fn from_package_source(project_dir: &Path) -> Result<Arc<Self>, LpmError> {
+    pub(crate) fn from_package_source(project_dir: &Path) -> Result<Arc<Self>, LpmError> {
         let (fingerprint, validation) =
             lpm_task::hasher::capture_package_source_validation(project_dir)?;
         Ok(Arc::new(Self {
@@ -140,7 +140,7 @@ impl CompletedTaskCacheIdentity {
         }))
     }
 
-    pub(super) fn meta(dependencies: &[TaskDependencyIdentity]) -> Arc<Self> {
+    pub(crate) fn meta(dependencies: &[TaskDependencyIdentity]) -> Arc<Self> {
         Arc::new(Self {
             value: lpm_task::hasher::compute_dependency_fingerprint(&dependency_identity_pairs(
                 dependencies,
@@ -162,9 +162,9 @@ fn any_local_only(dependencies: &[TaskDependencyIdentity]) -> bool {
 }
 
 #[derive(Clone)]
-pub(super) struct TaskDependencyIdentity {
-    pub(super) label: String,
-    pub(super) node: Arc<CompletedTaskCacheIdentity>,
+pub(crate) struct TaskDependencyIdentity {
+    pub(crate) label: String,
+    pub(crate) node: Arc<CompletedTaskCacheIdentity>,
 }
 
 /// What the tasks that depend on a task key it by: its key, and the folders
@@ -194,7 +194,7 @@ fn dependency_identity_pairs(dependencies: &[TaskDependencyIdentity]) -> Vec<(St
 }
 
 /// Check if a task has caching enabled, using pre-read config.
-pub(super) fn is_task_cached_with_config(
+pub(crate) fn is_task_cached_with_config(
     script_name: &str,
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
 ) -> bool {
@@ -205,7 +205,7 @@ pub(super) fn is_task_cached_with_config(
 
 /// Pre-computed cache context to avoid re-reading lpm.json and package.json
 /// multiple times per task.
-pub(super) struct CacheContext {
+pub(crate) struct CacheContext {
     pub(super) task_config: lpm_runner::lpm_json::TaskConfig,
     pub(super) cache_key: String,
     /// The entries of the reads a nested lpm can make that the key holds:
@@ -234,7 +234,7 @@ pub(super) struct CacheContext {
 impl CacheContext {
     /// Registers this task's masking pattern set into the current session (or
     /// for the lifetime of the returned guard). No-op when unprotected.
-    pub(super) fn activate_masking(&self) -> lpm_common::secret_mask::ActiveMaskGuard {
+    pub(crate) fn activate_masking(&self) -> lpm_common::secret_mask::ActiveMaskGuard {
         match &self.pattern_set {
             Some(patterns) => lpm_common::secret_mask::activate_for_session(Arc::clone(patterns)),
             None => lpm_common::secret_mask::ActiveMaskGuard::inactive(),
@@ -242,18 +242,18 @@ impl CacheContext {
     }
 }
 
-pub(super) struct CacheStoreRequest<'a> {
+pub(crate) struct CacheStoreRequest<'a> {
     /// What the task's processes reported to while it ran.
-    pub(super) task: &'a lpm_runner::override_marker::TaskMarker,
-    pub(super) project_dir: &'a Path,
-    pub(super) workspace_contract: Option<&'a WorkspaceCacheContract>,
-    pub(super) script_name: &'a str,
-    pub(super) env_mode: Option<&'a str>,
-    pub(super) extra_args: &'a [String],
-    pub(super) bin_hint: &'a lpm_runner::bin_path::ManagedRuntimeHint,
-    pub(super) duration_ms: u64,
-    pub(super) stdout: &'a str,
-    pub(super) stderr: &'a str,
+    pub(crate) task: &'a lpm_runner::override_marker::TaskMarker,
+    pub(crate) project_dir: &'a Path,
+    pub(crate) workspace_contract: Option<&'a WorkspaceCacheContract>,
+    pub(crate) script_name: &'a str,
+    pub(crate) env_mode: Option<&'a str>,
+    pub(crate) extra_args: &'a [String],
+    pub(crate) bin_hint: &'a lpm_runner::bin_path::ManagedRuntimeHint,
+    pub(crate) duration_ms: u64,
+    pub(crate) stdout: &'a str,
+    pub(crate) stderr: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -267,10 +267,10 @@ enum RemoteCacheResolution {
     Omit,
 }
 
-pub(super) type WorkspaceDependencyIdentities =
+pub(crate) type WorkspaceDependencyIdentities =
     HashMap<String, Option<Vec<TaskDependencyIdentity>>>;
 
-pub(super) fn resolve_task_dependency_identities(
+pub(crate) fn resolve_task_dependency_identities(
     script_name: &str,
     tasks: &HashMap<String, lpm_runner::lpm_json::TaskConfig>,
     workspace_dependencies: &WorkspaceDependencyIdentities,
@@ -685,8 +685,12 @@ fn build_task_context(
             .map(|(key, value)| (key.into(), value.into())),
     );
     // Where a nested lpm reports what it uses differs every run and
-    // changes nothing a task builds.
-    child_env.retain(|key, _| !lpm_vault::override_marker::names_the_marker(key));
+    // changes nothing a task builds, and `LPM_VERIFY_ACTIVE` is a recursion
+    // guard that must not split cache keys between `lpm run` and `lpm verify`.
+    child_env.retain(|key, _| {
+        !lpm_vault::override_marker::names_the_marker(key)
+            && key != std::ffi::OsStr::new(lpm_runner::script::LPM_VERIFY_ACTIVE_ENV)
+    });
     if !hidden_keys.is_empty() {
         #[cfg(windows)]
         {
@@ -962,7 +966,7 @@ fn cache_key_root(
     clippy::too_many_arguments,
     reason = "cache context preserves distinct execution inputs"
 )]
-pub(super) fn prepare_cache_context_with_config(
+pub(crate) fn prepare_cache_context_with_config(
     project_dir: &Path,
     workspace_contract: Option<&WorkspaceCacheContract>,
     dependency_identities: &[TaskDependencyIdentity],
@@ -1017,7 +1021,7 @@ pub(super) fn prepare_package_script_cache_context(
     )
 }
 
-pub(super) fn try_cache_hit_with_context(
+pub(crate) fn try_cache_hit_with_context(
     project_dir: &Path,
     ctx: &CacheContext,
 ) -> Result<Option<lpm_task::cache::CacheHit>, LpmError> {
@@ -1266,7 +1270,7 @@ fn dependency_outputs_are_unchanged(
 
 /// The identity of the outputs a hit on an entry naming `folders` restored,
 /// for the tasks that depend on it.
-pub(super) fn complete_task_cache_identity(
+pub(crate) fn complete_task_cache_identity(
     project_dir: &Path,
     script_name: &str,
     context: &CacheContext,
@@ -1290,7 +1294,7 @@ pub(super) fn complete_task_cache_identity(
 /// overrides. Then neither cache keeps it. That `lpm` told every `lpm` above
 /// this one itself. Returns the outputs' identity for the tasks that depend
 /// on it, when they may use them under a key.
-pub(super) fn try_cache_store_with_context(
+pub(crate) fn try_cache_store_with_context(
     request: CacheStoreRequest<'_>,
     expected: &CacheContext,
 ) -> Option<Arc<CompletedTaskCacheIdentity>> {
@@ -1404,7 +1408,7 @@ fn announce_once(shown: &AtomicBool, notice: impl FnOnce() -> String) {
 }
 
 /// A marker of its own for a cached task about to start.
-pub(super) fn watch_task() -> Result<lpm_runner::override_marker::TaskMarker, LpmError> {
+pub(crate) fn watch_task() -> Result<lpm_runner::override_marker::TaskMarker, LpmError> {
     lpm_runner::override_marker::TaskMarker::watch()
         .map_err(lpm_runner::dotenv::vault_error(LpmError::Task))
 }

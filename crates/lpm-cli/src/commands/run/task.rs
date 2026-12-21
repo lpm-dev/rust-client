@@ -11,7 +11,7 @@ use std::path::Path;
 /// helper re-read `package.json` per task — `run_tasks_sequential` /
 /// `run_tasks_parallel` would otherwise pay one read per task in the
 /// dependsOn-but-no-command case.
-pub(super) fn is_meta_task(
+pub(crate) fn is_meta_task(
     task_name: &str,
     tasks: &HashMap<String, lpm_runner::lpm_json::TaskConfig>,
     pkg_scripts: Option<&HashMap<String, String>>,
@@ -172,8 +172,7 @@ pub(super) fn run_task_captured_with_reserved_stdout_retaining_error(
     )
 }
 
-#[allow(dead_code)]
-pub(super) fn run_task_buffered_with_config(
+pub(crate) fn run_task_buffered_with_config(
     project_dir: &Path,
     task_name: &str,
     extra_args: &[String],

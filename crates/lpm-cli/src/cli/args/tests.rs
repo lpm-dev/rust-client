@@ -213,13 +213,20 @@ fn verbose_long_form_survives() {
 }
 
 #[test]
-fn verify_npm_parses_and_leaves_verify_to_the_project_s_script() {
+fn verify_npm_and_verify_parse_as_distinct_subcommands() {
     let cli = Cli::try_parse_from(["lpm", "verify-npm", "--json"]).unwrap();
     assert!(cli.json);
     assert!(matches!(cli.command, Some(Commands::VerifyNpm)));
 
-    let shortcut = Cli::try_parse_from(["lpm", "verify"]).unwrap();
-    assert!(matches!(shortcut.command, Some(Commands::External(_))));
+    let verify = Cli::try_parse_from(["lpm", "verify"]).unwrap();
+    assert!(matches!(verify.command, Some(Commands::Verify(_))));
+
+    let verify_affected = Cli::try_parse_from(["lpm", "verify", "--affected", "--json"]).unwrap();
+    assert!(verify_affected.json);
+    assert!(matches!(
+        verify_affected.command,
+        Some(Commands::Verify(ref args)) if args.affected.is_some()
+    ));
 }
 
 #[test]

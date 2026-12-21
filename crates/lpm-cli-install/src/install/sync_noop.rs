@@ -961,6 +961,25 @@ pub fn check_workspace_fresh_fast(
     root_package: &lpm_workspace::PackageJson,
     global: &lpm_cli_config::GlobalConfig,
 ) -> WorkspaceFastFreshness {
+    check_workspace_fresh_fast_inner(workspace_root, root_package, global, false)
+}
+
+/// Read-only variant of [`check_workspace_fresh_fast`] that never restamps
+/// `.lpm/workspace-sync-noop.json` when watched directory mtimes drift.
+pub fn check_workspace_fresh_fast_read_only(
+    workspace_root: &Path,
+    root_package: &lpm_workspace::PackageJson,
+    global: &lpm_cli_config::GlobalConfig,
+) -> WorkspaceFastFreshness {
+    check_workspace_fresh_fast_inner(workspace_root, root_package, global, true)
+}
+
+fn check_workspace_fresh_fast_inner(
+    workspace_root: &Path,
+    root_package: &lpm_workspace::PackageJson,
+    global: &lpm_cli_config::GlobalConfig,
+    read_only: bool,
+) -> WorkspaceFastFreshness {
     let state_path = workspace_sync_noop_state_path(workspace_root);
     let Some(state_stamp) = FileStamp::from_path(&state_path) else {
         return WorkspaceFastFreshness::Unavailable;
@@ -1219,15 +1238,17 @@ pub fn check_workspace_fresh_fast(
             workspace: discovered_workspace.map(std::sync::Arc::new),
         }
     } else if let Some(glob_parent_dirs) = updated_watch_dirs {
-        restamp_workspace_sync_noop(
-            workspace_root,
-            &VerifiedWorkspaceStamps {
-                state_stamp,
-                lockfile_stamp: None,
-                target_pkg_stamps: Vec::new(),
-                glob_parent_dirs: Some(glob_parent_dirs),
-            },
-        );
+        if !read_only {
+            restamp_workspace_sync_noop(
+                workspace_root,
+                &VerifiedWorkspaceStamps {
+                    state_stamp,
+                    lockfile_stamp: None,
+                    target_pkg_stamps: Vec::new(),
+                    glob_parent_dirs: Some(glob_parent_dirs),
+                },
+            );
+        }
         WorkspaceFastFreshness::Fresh
     } else {
         WorkspaceFastFreshness::Fresh

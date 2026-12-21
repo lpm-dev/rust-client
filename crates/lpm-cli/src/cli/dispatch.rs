@@ -590,6 +590,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
 
     let sync_eligible = match command {
         Commands::Schema(_)
+        | Commands::Workspace(_)
         | Commands::Exec(_)
         | Commands::External(_)
         | Commands::Sessions(_)
@@ -652,6 +653,19 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             .then(update_check::PendingUpdateCheck::start);
     let sync_result: Option<std::result::Result<(), lpm_common::LpmError>> = match command {
         Commands::Schema(args) => Some(commands::schema::run(args.kind, args.out.as_deref())),
+        Commands::Workspace(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            match args.command {
+                build_args::WorkspaceSubcommand::Context => {
+                    Some(commands::workspace_cmd::run_context(&cwd, cli.json))
+                }
+            }
+        }
         Commands::Sessions(args) => {
             let request = match &args.action {
                 None => commands::sessions::Request::Default,
@@ -4390,6 +4404,39 @@ async fn async_main(
             } else {
                 Err(lpm_common::LpmError::ExitCode(code))
             }
+        }
+        Commands::Verify(args) => {
+            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let bare_verify = args.affected.is_none()
+                && args.base.is_none()
+                && args.filter.is_empty()
+                && !args.no_cache
+                && !cli.json;
+            if bare_verify && commands::run::script_or_task_exists(&cwd, "verify")? {
+                commands::run::run_external_shortcut(
+                    &cwd,
+                    &["verify".to_string()],
+                    cli.json,
+                    client.session().cloned(),
+                    &client,
+                )
+                .await
+            } else {
+                commands::verify::run(
+                    &cwd,
+                    commands::verify::VerifyOptions {
+                        affected: args.affected.clone(),
+                        base: args.base.clone(),
+                        filters: args.filter.clone(),
+                        no_cache: args.no_cache,
+                        json: cli.json,
+                    },
+                )
+                .await
+            }
+        }
+        Commands::Workspace(_) => {
+            unreachable!("handled in sync fast path before async dispatch")
         }
         Commands::InternalProfileSnapshot(args) => {
             commands::profile_snapshot::run(

@@ -513,10 +513,11 @@ fn importer_key_for_target(workspace_root: &Path, target_dir: &Path) -> String {
     ".".to_string()
 }
 
-fn check_target_content_fresh(
+fn check_target_content_fresh_with_lockfile(
     target_dir: &Path,
     workspace_root: Option<&Path>,
     lockfile_cell: &OnceCell<Option<lpm_lockfile::ValidatedLockfile>>,
+    preloaded_lockfile: Option<&lpm_lockfile::ValidatedLockfile>,
     global: &GlobalConfig,
     allow_mtime_fast_path: bool,
 ) -> (bool, InstallOmitPolicy) {
@@ -532,6 +533,9 @@ fn check_target_content_fresh(
     let workspace_detected = workspace_root.is_some();
     let ws_lock_path = workspace_root.map(|ws_root| ws_root.join(lpm_lockfile::LOCKFILE_NAME));
     let get_validated_lockfile = || -> Option<&lpm_lockfile::ValidatedLockfile> {
+        if let Some(preloaded) = preloaded_lockfile {
+            return Some(preloaded);
+        }
         let lock_path = ws_lock_path.as_deref()?;
         lockfile_cell
             .get_or_init(|| lpm_lockfile::ValidatedLockfile::read_fast(lock_path).ok())
@@ -616,6 +620,24 @@ fn check_workspace_targets_fresh(
     global: &GlobalConfig,
     allow_mtime_fast_path: bool,
 ) -> (bool, InstallOmitPolicy) {
+    check_workspace_targets_fresh_with_lockfile(
+        ws_root,
+        targets,
+        discovered_workspace,
+        None,
+        global,
+        allow_mtime_fast_path,
+    )
+}
+
+fn check_workspace_targets_fresh_with_lockfile(
+    ws_root: &Path,
+    targets: &[PathBuf],
+    discovered_workspace: Option<Arc<lpm_workspace::Workspace>>,
+    preloaded_lockfile: Option<&lpm_lockfile::ValidatedLockfile>,
+    global: &GlobalConfig,
+    allow_mtime_fast_path: bool,
+) -> (bool, InstallOmitPolicy) {
     let workspace = discovered_workspace.or_else(|| {
         lpm_workspace::discover_workspace(ws_root)
             .ok()
@@ -625,10 +647,11 @@ fn check_workspace_targets_fresh(
     let run_checks = || {
         let lockfile_cell = OnceCell::new();
         for dir in targets {
-            let (target_fresh, target_omit) = check_target_content_fresh(
+            let (target_fresh, target_omit) = check_target_content_fresh_with_lockfile(
                 dir,
                 Some(ws_root),
                 &lockfile_cell,
+                preloaded_lockfile,
                 global,
                 allow_mtime_fast_path,
             );
@@ -646,6 +669,100 @@ fn check_workspace_targets_fresh(
         )
     } else {
         run_checks()
+    }
+}
+
+/// Read-only install freshness check for `lpm verify` reusing the caller's
+/// already-validated lockfile without writing or restamping any state files.
+///
+/// When `scoped_targets` is `Some(dirs)` (for `--filter` / `--affected`),
+/// validates only the selected targets and their upstream workspace dependency
+/// closure so partial CI installs (`lpm install --filter @app && lpm verify --filter @app`)
+/// succeed.
+pub(crate) fn is_install_fresh_read_only(
+    root_dir: &Path,
+    workspace: Option<&lpm_workspace::Workspace>,
+    validated_lockfile: &lpm_lockfile::ValidatedLockfile,
+    scoped_targets: Option<&[PathBuf]>,
+) -> bool {
+    let global = load_global_config_lenient();
+    if let Some(ws) = workspace {
+        if let Some(scoped) = scoped_targets {
+            if scoped
+                .iter()
+                .any(|dir| crate::install_recovery::pending(dir))
+            {
+                return false;
+            }
+            return check_workspace_targets_fresh_with_lockfile(
+                &ws.root,
+                scoped,
+                Some(Arc::new(ws.clone())),
+                Some(validated_lockfile),
+                &global,
+                true,
+            )
+            .0;
+        }
+        if crate::install_recovery::pending(&ws.root)
+            || ws
+                .members
+                .iter()
+                .any(|member| crate::install_recovery::pending(&member.path))
+        {
+            return false;
+        }
+        match crate::commands::install::sync_noop::check_workspace_fresh_fast_read_only(
+            &ws.root,
+            &ws.root_package,
+            &global,
+        ) {
+            crate::commands::install::sync_noop::WorkspaceFastFreshness::Fresh => true,
+            crate::commands::install::sync_noop::WorkspaceFastFreshness::Stale => false,
+            crate::commands::install::sync_noop::WorkspaceFastFreshness::NeedsContentCheck {
+                targets,
+                workspace: discovered,
+                ..
+            } => {
+                check_workspace_targets_fresh_with_lockfile(
+                    &ws.root,
+                    &targets,
+                    discovered.or_else(|| Some(Arc::new(ws.clone()))),
+                    Some(validated_lockfile),
+                    &global,
+                    false,
+                )
+                .0
+            }
+            crate::commands::install::sync_noop::WorkspaceFastFreshness::Unavailable => {
+                let mut target_dirs = Vec::with_capacity(ws.members.len() + 1);
+                target_dirs.push(ws.root.clone());
+                target_dirs.extend(ws.members.iter().map(|member| member.path.clone()));
+                check_workspace_targets_fresh_with_lockfile(
+                    &ws.root,
+                    &target_dirs,
+                    Some(Arc::new(ws.clone())),
+                    Some(validated_lockfile),
+                    &global,
+                    true,
+                )
+                .0
+            }
+        }
+    } else {
+        if crate::install_recovery::pending(root_dir) {
+            return false;
+        }
+        let lockfile_cell = OnceCell::new();
+        check_target_content_fresh_with_lockfile(
+            root_dir,
+            None,
+            &lockfile_cell,
+            Some(validated_lockfile),
+            &global,
+            true,
+        )
+        .0
     }
 }
 

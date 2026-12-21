@@ -1,7 +1,7 @@
-mod cache;
+pub(crate) mod cache;
 mod dlx;
 mod dlx_policy;
-mod format;
+pub(crate) mod format;
 pub(crate) mod nested_pm;
 mod parallel;
 pub(crate) use lpm_cli_install::run_runtime as runtime;
@@ -10,7 +10,7 @@ mod single;
 pub(crate) use single::run_with_reserved_stdout;
 mod sync_injected;
 pub(crate) use sync_injected::refresh_left_by_installs;
-mod task;
+pub(crate) mod task;
 mod workspace;
 
 use lpm_common::LpmError;
@@ -25,6 +25,7 @@ pub(crate) use runtime::{
     dev_engine_constraints_require_probe, enforce_dev_engine_runtime_checks,
     ensure_detected_runtimes_for_project, ensure_member_runtimes_with_root, ensure_runtime_bounded,
     load_locked_runtimes_for_project, validate_dev_engine_runtime_constraints,
+    validate_runtime_requirements_with_cache_and_root_constraints,
     validate_runtime_with_cache_and_bun, verify_runtime_hint_against_locked,
 };
 pub use runtime::{ensure_runtime, prepare_runtime, try_prepare_runtime_sync};
@@ -336,7 +337,7 @@ impl SinglePackageTaskPlan {
     }
 }
 
-pub(super) fn read_workspace_root_tasks_config(
+pub(crate) fn read_workspace_root_tasks_config(
     workspace_root: &Path,
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
     match lpm_runner::lpm_json::read_lpm_json_detailed(workspace_root) {
@@ -854,7 +855,7 @@ pub async fn run_external_shortcut(
     Ok(())
 }
 
-fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bool, LpmError> {
+pub(crate) fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bool, LpmError> {
     let pkg_json_path = project_dir.join("package.json");
     let package = if pkg_json_path.exists() {
         Some(

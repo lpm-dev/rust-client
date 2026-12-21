@@ -173,6 +173,132 @@ pub fn find_affected(
     find_affected_with_options(graph, workspace_root, base_ref, AffectedOptions::default())
 }
 
+/// Find affected workspace members (including non-ignored untracked files)
+/// along with whether any non-ignored root-level file outside member directories
+/// changed.
+pub fn find_affected_including_untracked_with_options(
+    graph: &WorkspaceGraph,
+    workspace_root: &Path,
+    base_ref: &str,
+    options: AffectedOptions<'_>,
+) -> Result<(HashSet<usize>, bool), String> {
+    let mut changed_files = git_diff_files(workspace_root, base_ref)?;
+    changed_files.extend(git_untracked_files(workspace_root)?);
+    let changed_files =
+        filter_ignored_changed_files(changed_files, options.changed_files_ignore_patterns)?;
+
+    if changed_files.is_empty() {
+        return Ok((HashSet::new(), false));
+    }
+
+    let test_matcher = compile_changed_files_test_patterns(options.test_patterns)?;
+
+    let mut members_by_rel: HashMap<&Path, Vec<usize>> =
+        HashMap::with_capacity(graph.members.len());
+    for (idx, member) in graph.members.iter().enumerate() {
+        let member_rel = member
+            .path
+            .strip_prefix(workspace_root)
+            .unwrap_or(&member.path);
+        if !member_rel.as_os_str().is_empty() {
+            members_by_rel.entry(member_rel).or_default().push(idx);
+        }
+    }
+
+    let mut directly_changed = AffectedSets::default();
+    let mut root_change_type: Option<ChangeType> = None;
+
+    for file in &changed_files {
+        let change_type = classify_changed_file(file, test_matcher.as_ref());
+        let mut matched_any = false;
+
+        for ancestor in file.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if let Some(indices) = members_by_rel.get(ancestor) {
+                for &idx in indices {
+                    record_change(&mut directly_changed, idx, change_type);
+                }
+                matched_any = true;
+            }
+        }
+
+        if !matched_any {
+            record_root_change(&mut root_change_type, change_type);
+        }
+    }
+
+    let root_changed = root_change_type.is_some();
+    match root_change_type {
+        Some(ChangeType::Source) => {
+            directly_changed.source_changed = (0..graph.members.len()).collect();
+            directly_changed.test_only_changed.clear();
+        }
+        Some(ChangeType::Test) => {
+            for idx in 0..graph.members.len() {
+                record_change(&mut directly_changed, idx, ChangeType::Test);
+            }
+        }
+        None => {}
+    }
+
+    if directly_changed.is_empty() {
+        return Ok((HashSet::new(), root_changed));
+    }
+
+    let mut all_affected = directly_changed.directly_changed();
+    if directly_changed.source_changed.is_empty()
+        || directly_changed.source_changed.len() == graph.members.len()
+    {
+        return Ok((all_affected, root_changed));
+    }
+
+    let mut visited = vec![false; graph.members.len()];
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(directly_changed.source_changed.len());
+    for &idx in &directly_changed.source_changed {
+        if !visited[idx] {
+            visited[idx] = true;
+            queue.push_back(idx);
+        }
+    }
+    while let Some(node) = queue.pop_front() {
+        for &dep in &graph.reverse_edges[node] {
+            if !visited[dep] {
+                visited[dep] = true;
+                all_affected.insert(dep);
+                queue.push_back(dep);
+            }
+        }
+    }
+
+    Ok((all_affected, root_changed))
+}
+
+fn git_untracked_files(repo_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let output = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .current_dir(repo_dir)
+        .output()
+        .map_err(|e| format!("failed to run git ls-files: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git ls-files failed: {stderr}"));
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(git_path)
+        .collect()
+}
+
 /// Find affected workspace members with explicit git-diff options.
 pub fn find_affected_with_options(
     graph: &WorkspaceGraph,
@@ -322,6 +448,7 @@ fn git_diff_files(repo_dir: &Path, base_ref: &str) -> Result<Vec<PathBuf>, Strin
         // base_ref in revision position (before `--`), `--` separates from pathspecs.
         // Flag injection prevented by the starts_with('-') check above.
         .args([
+            "--no-optional-locks",
             "diff",
             "--name-only",
             "--no-renames",
