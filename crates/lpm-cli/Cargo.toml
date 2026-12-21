@@ -16,6 +16,7 @@ lpm-cli-approval = { workspace = true }
 lpm-cli-cache = { workspace = true }
 lpm-cli-config = { workspace = true }
 lpm-cli-mcp = { workspace = true }
+lpm-cli-self-update = { workspace = true }
 lpm-cli-sessions = { workspace = true }
 lpm-cli-ui = { workspace = true }
 lpm-common = { workspace = true }
@@ -84,7 +85,6 @@ miette = { workspace = true }
 indicatif = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-wait-timeout = "0.2"
 
 # Auth / secure storage
 rand = { workspace = true }
@@ -116,7 +116,6 @@ toml_edit = { workspace = true }
 # Tarball creation
 tar = { workspace = true }
 flate2 = { workspace = true }
-zip = { workspace = true }
 
 # File collection
 glob = { workspace = true }
@@ -163,9 +162,6 @@ rustix = { version = "1.1", features = ["fs"] }
 # it doesn't call PR_SET_THP_DISABLE, which lifecycle scripts would inherit.
 mimalloc = { version = "0.1", features = ["no_thp"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = { version = "3", features = ["OSX_10_15"] }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
@@ -176,7 +172,6 @@ windows-sys = { version = "0.101", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
-    "Win32_System_SystemInformation",
     "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_UI_Shell",
@@ -228,6 +223,7 @@ flate2 = { workspace = true }
 lpm-cli-test-support = { workspace = true }
 lpm-cli-approval = { workspace = true, features = ["test-support"] }
 lpm-cli-config = { workspace = true, features = ["test-support"] }
+lpm-cli-self-update = { workspace = true, features = ["test-support"] }
 lpm-sigstore = { workspace = true, features = ["test-support"] }
 p256 = { workspace = true }
 jsonschema = { version = "0.64", default-features = false }

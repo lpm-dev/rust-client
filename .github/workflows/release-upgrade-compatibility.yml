@@ -5,10 +5,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/lpm-auth/**'
-      - 'crates/lpm-cli/src/commands/self_update*'
-      - 'crates/lpm-cli/src/commands/self_update/**'
+      - 'crates/lpm-cli-self-update/**'
       - 'crates/lpm-http/src/lib.rs'
-      - 'crates/lpm-cli/src/release_lookup.rs'
       - 'crates/lpm-cli/tests/fixtures/release_manifests/**'
       - 'crates/lpm-sigstore/tests/fixtures/sigstore_bundles/21-real-lpm-release-*'
       - 'scripts/ci/verify-release-signing-policy.sh'
@@ -64,7 +62,7 @@ jobs:
           cargo test --locked -p lpm-auth --lib lone_wrong_auth_key_does_not_claim_the_credential_store
       - name: Native updater tests
         if: always()
-        run: cargo test --locked -p lpm-cli --bin lpm-rs self_update -- --test-threads=1
+        run: cargo test --locked -p lpm-cli-self-update --lib self_update -- --test-threads=1
       - name: Shell installer regressions
         if: always() && runner.os != 'Windows'
         run: sh tests/install-sh/run.sh
@@ -95,7 +93,7 @@ jobs:
             (cd "$RUNNER_TEMP/$tag" && grep '  lpm-darwin-arm64.zip$' SHA256SUMS.txt | shasum -a 256 --check)
           done
           export LPM_TEST_MACOS_RELEASE_ARCHIVES="$RUNNER_TEMP/v0.76.5/lpm-darwin-arm64.zip:$RUNNER_TEMP/v0.77.0-nightly.20260909.177.e3196a5/lpm-darwin-arm64.zip"
-          cargo test --locked -p lpm-cli --bin lpm-rs signed_macos_releases_pass_validation -- --ignored --nocapture
+          cargo test --locked -p lpm-cli-self-update --lib signed_macos_releases_pass_validation -- --ignored --nocapture
 
       - name: Save cargo cache
         uses: ./.github/actions/cargo-cache/save

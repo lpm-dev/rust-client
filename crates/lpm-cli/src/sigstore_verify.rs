@@ -3,20 +3,9 @@ pub(crate) use lpm_sigstore::sigstore_verify::*;
 
 #[cfg(test)]
 pub(crate) use lpm_sigstore::sigstore_verify::{
-    CertificateBuildClaims, IdentityExpectations, TrustRefresh, VerifiedProvenance, VerifyError,
-    VerifyOptions, extract_subject_digest_from_statement,
-    verify_sigstore_bundle_with_built_in_trust_root,
+    IdentityExpectations, TrustRefresh, VerifiedProvenance, VerifyOptions,
+    extract_subject_digest_from_statement,
 };
-
-#[cfg(test)]
-pub(crate) fn verify_sigstore_bundle(
-    body: &[u8],
-    expectations: &IdentityExpectations,
-    options: VerifyOptions,
-) -> Result<VerifiedProvenance, lpm_sigstore::sigstore_verify::VerifyError> {
-    lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
-    lpm_sigstore::sigstore_verify::verify_sigstore_bundle(body, expectations, options)
-}
 
 #[cfg(test)]
 pub(crate) async fn verify_sigstore_bundle_refreshing(

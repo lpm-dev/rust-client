@@ -1,3 +1,5 @@
+//! Waiting on and tearing down child process trees with timeout and cancellation support.
+
 use std::time::Duration;
 
 use wait_timeout::ChildExt;
@@ -16,14 +18,16 @@ fn time_limit_error(timeout: &Duration, script_started: bool) -> String {
     }
 }
 
+/// Returns `true` when `error` describes a timeout that expired after the
+/// script itself started running.
 #[cfg(any(windows, test))]
-pub(super) fn is_of_a_script_out_of_time(error: &str) -> bool {
+pub fn is_of_a_script_out_of_time(error: &str) -> bool {
     error.starts_with(TIMEOUT_ERROR) && !error.contains(BEFORE_THE_SCRIPT)
 }
 
-pub(in crate::commands) fn kill_process_tree(
-    child: &mut std::process::Child,
-) -> Result<(), lpm_sandbox::SurvivingProcesses> {
+/// Terminates `child` and every descendant process in its process group (Unix)
+/// or sandbox Job Object (Windows).
+pub fn kill_process_tree(child: &mut std::process::Child) -> Result<(), crate::SurvivingProcesses> {
     #[cfg(unix)]
     {
         let pid = child.id();
@@ -54,7 +58,7 @@ pub(in crate::commands) fn kill_process_tree(
         }
         // A descendant that left the group and lost its parent before the
         // snapshot is only reachable through the sandbox that started it.
-        lpm_sandbox::terminate_sandbox_tree(pid)
+        crate::terminate_sandbox_tree(pid)
     }
     #[cfg(not(unix))]
     {
@@ -66,16 +70,16 @@ pub(in crate::commands) fn kill_process_tree(
         // `child.kill()` after, so the root child is reaped even if
         // the PID wasn't tracked (e.g. SandboxMode::Disabled +
         // NoopSandbox routed through here).
-        let survivors = lpm_sandbox::terminate_sandbox_tree(child.id());
+        let survivors = crate::terminate_sandbox_tree(child.id());
         let _ = child.kill();
         survivors
     }
 }
 
 /// `message`, followed by what [`kill_process_tree`] could not end.
-pub(in crate::commands) fn with_survivors(
+pub fn with_survivors(
     message: impl Into<String>,
-    cleanup: Result<(), lpm_sandbox::SurvivingProcesses>,
+    cleanup: Result<(), crate::SurvivingProcesses>,
 ) -> String {
     let message = message.into();
     match cleanup {
@@ -96,7 +100,7 @@ pub(in crate::commands) fn with_survivors(
 /// suppresses the header row, so no parsing of column headers is
 /// needed.
 #[cfg(unix)]
-pub(super) fn collect_unix_descendants(root: u32) -> Vec<u32> {
+fn collect_unix_descendants(root: u32) -> Vec<u32> {
     use std::io::Read;
     use std::process::Stdio;
     use wait_timeout::ChildExt;
@@ -177,7 +181,7 @@ pub(super) fn collect_unix_descendants(root: u32) -> Vec<u32> {
 /// one. Without the guard, a cycle like `100→200→300→200` would
 /// infinite-loop the BFS.
 #[cfg(unix)]
-pub(super) fn collect_descendants_from_ps_output(text: &str, root: u32) -> Vec<u32> {
+fn collect_descendants_from_ps_output(text: &str, root: u32) -> Vec<u32> {
     use std::collections::HashSet;
 
     let mut edges = Vec::with_capacity(text.len() / 16);
@@ -371,7 +375,7 @@ mod kill_tree_tests {
 /// tree (Windows) via [`kill_process_tree`]. On normal exit, releases
 /// the Windows Job-tracker entry so the kernel can reclaim the Job
 /// handle the sandbox stashed for kill-tree parity.
-pub(in crate::commands) fn wait_with_timeout(
+pub fn wait_with_timeout(
     mut child: std::process::Child,
     timeout: &Duration,
 ) -> Result<std::process::ExitStatus, String> {
@@ -379,7 +383,9 @@ pub(in crate::commands) fn wait_with_timeout(
     finish_wait_with_cleanup(child, timeout, wait_result)
 }
 
-pub(in crate::commands) fn wait_with_timeout_or_cancel(
+/// Waits for `child` up to `timeout`, tearing down its process tree early if
+/// `cancelled` is set or the deadline elapses.
+pub fn wait_with_timeout_or_cancel(
     mut child: std::process::Child,
     timeout: &Duration,
     cancelled: &std::sync::atomic::AtomicBool,
@@ -429,12 +435,12 @@ fn finish_wait_with_cleanup(
                     libc::kill(-signed, libc::SIGKILL);
                 }
             }
-            lpm_sandbox::release_sandbox_tracker(pid)
+            crate::release_sandbox_tracker(pid)
                 .map_err(|survivors| format!("the script exited, but {survivors}"))?;
             Ok(status)
         }
         Ok(None) => {
-            let script_started = !lpm_sandbox::sandboxed_script_is_yet_to_start(pid);
+            let script_started = !crate::sandboxed_script_is_yet_to_start(pid);
             let cleanup = kill_process_tree(&mut child);
             let _ = child.wait();
             Err(with_survivors(
@@ -465,7 +471,7 @@ mod time_limit_error_tests {
         assert!(!is_of_a_script_out_of_time(&before_a_script));
         assert!(!is_of_a_script_out_of_time(&with_survivors(
             before_a_script,
-            Err(lpm_sandbox::SurvivingProcesses { count: 1 }),
+            Err(crate::SurvivingProcesses { count: 1 }),
         )));
         assert!(!is_of_a_script_out_of_time("wait error: access denied"));
     }
@@ -480,7 +486,7 @@ mod wait_with_timeout_tests {
 
     #[test]
     fn a_cleanup_that_left_processes_running_says_how_many() {
-        let survivors = |count| Err(lpm_sandbox::SurvivingProcesses { count });
+        let survivors = |count| Err(crate::SurvivingProcesses { count });
 
         assert_eq!(
             with_survivors("timeout after 5s", Ok(())),

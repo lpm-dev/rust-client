@@ -1,10 +1,10 @@
-pub(crate) const VERSION: &str = match option_env!("LPM_BUILD_VERSION") {
+pub const VERSION: &str = match option_env!("LPM_BUILD_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
 
 #[inline]
-pub(crate) const fn version() -> &'static str {
+pub const fn version() -> &'static str {
     VERSION
 }
 
@@ -12,7 +12,7 @@ pub(crate) const fn version() -> &'static str {
 ///
 /// A nightly identifies the next development line, while the workspace
 /// package version remains its stable compatibility baseline.
-pub(crate) fn engine_compatibility_version() -> &'static str {
+pub fn engine_compatibility_version() -> &'static str {
     engine_compatibility_version_for(VERSION, env!("CARGO_PKG_VERSION"))
 }
 

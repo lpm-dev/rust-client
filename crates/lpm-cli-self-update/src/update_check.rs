@@ -6,12 +6,12 @@
 //! layer: 24h success TTL, 1h failure backoff (with jitter), and the
 //! coloured notice formatter.
 
-use crate::commands::self_update::{canonical_account_home, try_acquire_self_update_lock};
 use crate::release_channel::ReleaseChannel;
 use crate::release_lookup::{
     UpdateCache, default_cache_path, is_newer_semver, is_stale as base_is_stale, probe_release,
     read_cache_at, write_cache_at,
 };
+use crate::self_update::{canonical_account_home, try_acquire_self_update_lock};
 use lpm_common::color::Painted;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
@@ -86,16 +86,16 @@ impl UpdateCheckSnapshot {
 /// command runs. Finding the account home asks the operating system's user
 /// directory, which can take a millisecond; reading the cache stays at the
 /// end, so a long command sees the cache as it is then.
-pub(crate) struct PendingUpdateCheck {
+pub struct PendingUpdateCheck {
     cache_path: Option<JoinHandle<Option<PathBuf>>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static PENDING_START_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl PendingUpdateCheck {
-    pub(crate) fn start() -> Self {
-        #[cfg(test)]
+    pub fn start() -> Self {
+        #[cfg(any(test, feature = "test-support"))]
         PENDING_START_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let cache_path = (!update_checks_disabled())
             .then(|| {
@@ -108,7 +108,7 @@ impl PendingUpdateCheck {
         Self { cache_path }
     }
 
-    pub(crate) fn finish(self) -> UpdateCheckSnapshot {
+    pub fn finish(self) -> UpdateCheckSnapshot {
         let disabled = update_checks_disabled();
         if disabled {
             return UpdateCheckSnapshot::load_at(true, None);
@@ -120,13 +120,13 @@ impl PendingUpdateCheck {
         UpdateCheckSnapshot::load_at(false, cache_path)
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_inflight_lookup(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_inflight_lookup(&self) -> bool {
         self.cache_path.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn start_count() -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_count() -> usize {
         PENDING_START_COUNT.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
@@ -223,36 +223,6 @@ mod tests {
         assert!(!notice.contains("hidden"), "{notice:?}");
     }
 
-    #[test]
-    fn hidden_subcommand_parses() {
-        use clap::Parser;
-        let cli = crate::Cli::try_parse_from(["lpm", "internal-update-check"]);
-        assert!(
-            cli.is_ok(),
-            "internal-update-check must parse: {:?}",
-            cli.err()
-        );
-        assert!(
-            matches!(
-                cli.unwrap().command,
-                Some(crate::Commands::InternalUpdateCheck)
-            ),
-            "expected InternalUpdateCheck variant"
-        );
-    }
-
-    #[test]
-    fn hidden_subcommand_not_in_help() {
-        use clap::CommandFactory;
-        let mut buf = Vec::new();
-        crate::Cli::command().write_help(&mut buf).unwrap();
-        let help = String::from_utf8(buf).unwrap();
-        assert!(
-            !help.contains("internal-update-check"),
-            "hidden subcommand must not appear in --help output"
-        );
-    }
-
     /// Regression: refresh_cache_now must persist the cache even on
     /// network failure, so is_stale() backs off instead of forking
     /// another doomed child on the next invocation. Modeled here by
@@ -288,7 +258,7 @@ mod tests {
         let account_home = tempfile::tempdir().unwrap();
         let account_home = std::fs::canonicalize(account_home.path()).unwrap();
         let _self_update_lock =
-            crate::commands::self_update::acquire_self_update_lock(&account_home).unwrap();
+            crate::self_update::acquire_self_update_lock(&account_home).unwrap();
 
         assert!(prepare_background_refresh(&account_home).is_none());
     }
@@ -301,7 +271,7 @@ mod tests {
         let _refresh = prepare_background_refresh(&account_home).unwrap();
 
         assert!(
-            crate::commands::self_update::try_acquire_self_update_lock(&account_home)
+            crate::self_update::try_acquire_self_update_lock(&account_home)
                 .unwrap()
                 .is_some()
         );

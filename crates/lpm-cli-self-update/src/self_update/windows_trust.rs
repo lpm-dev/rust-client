@@ -155,7 +155,7 @@ pub(super) fn path_is_private_to_account(path: &Path, account_home: &Path) -> bo
 /// Returns `true` when `path` is not a reparse point, its owner SID is the
 /// current user / SYSTEM / Administrators / TrustedInstaller, and no untrusted
 /// principal has write access in its DACL.
-pub(crate) fn path_entry_is_private_to_current_user(path: &Path) -> bool {
+pub fn path_entry_is_private_to_current_user(path: &Path) -> bool {
     let Some(context) = SecurityContext::load(true) else {
         return false;
     };
@@ -173,7 +173,7 @@ pub(super) fn path_is_trusted_system_install(path: &Path) -> bool {
 /// to that root changeable only by SYSTEM, Administrators and
 /// TrustedInstaller: the path to run elevated, since nothing the user runs
 /// can replace it, plant a DLL beside it, or repoint it before it starts.
-pub(crate) fn administrators_only_path(path: &Path) -> Option<PathBuf> {
+pub fn administrators_only_path(path: &Path) -> Option<PathBuf> {
     let resolved = std::fs::canonicalize(path).ok()?;
     if !system_roots()
         .into_iter()

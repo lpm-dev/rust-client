@@ -243,27 +243,27 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "swaps complete staged dlx entry directories with rollback while holding the dlx entry lock",
     ),
     (
-        "crates/lpm-cli/src/commands/self_update.rs::install_staged_binary_noting",
+        "crates/lpm-cli-self-update/src/self_update.rs::install_staged_binary_noting",
         "receives an exclusively created same-directory NamedTempFile; Windows needs a custom running-binary swap",
     ),
     (
-        "crates/lpm-cli/src/commands/self_update/sandbox_helper.rs::install_staged_helper",
+        "crates/lpm-cli-self-update/src/self_update/sandbox_helper.rs::install_staged_helper",
         "renames an exclusively created same-directory NamedTempFile over the sandbox helper after moving a possibly running predecessor aside, with rollback",
     ),
     (
-        "crates/lpm-cli/src/commands/self_update/sandbox_helper.rs::put_back",
+        "crates/lpm-cli-self-update/src/self_update/sandbox_helper.rs::put_back",
         "renames a possibly running helper aside and its predecessor back, as a running executable can't be replaced, restoring the swap on failure",
     ),
     (
-        "crates/lpm-cli/src/commands/self_update.rs::install_staged_macos_bundle",
+        "crates/lpm-cli-self-update/src/self_update.rs::install_staged_macos_bundle",
         "swaps a validated app bundle and launchers from an exclusively created same-directory TempDir with rollback",
     ),
     (
-        "crates/lpm-cli/src/commands/self_update.rs::stage_verified_version_into",
+        "crates/lpm-cli-self-update/src/self_update.rs::stage_verified_version_into",
         "moves a verified staged binary or macOS app bundle into an exclusively created private staging directory before publication",
     ),
     (
-        "crates/lpm-cli/src/commands/self_update/sandbox_helper.rs::persist_into_staged_dir",
+        "crates/lpm-cli-self-update/src/self_update/sandbox_helper.rs::persist_into_staged_dir",
         "persists a verified sandbox helper NamedTempFile into an exclusively created private version staging directory",
     ),
     (

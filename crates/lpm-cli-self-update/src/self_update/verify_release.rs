@@ -7,13 +7,13 @@
 use super::{
     BUNDLE_MAX_BYTES, MANIFEST_MAX_BYTES, VerifiedReleaseManifest, verify_release_manifest,
 };
-use crate::output;
 use crate::release_lookup::GithubRelease;
+use lpm_cli_ui::output;
 use lpm_common::LpmError;
 use std::io::Read;
 use std::path::Path;
 
-pub(crate) fn run(
+pub fn run(
     version: &str,
     manifest_path: &Path,
     bundle_path: &Path,

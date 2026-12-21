@@ -33,10 +33,8 @@ mod build_cache;
 mod bundled_node_gyp;
 mod hints;
 mod lifecycle_tools;
-#[cfg(any(unix, windows))]
-pub(super) mod output_wait;
+pub(in crate::commands) use lpm_sandbox::{output_wait, process_tree};
 mod package_dir;
-pub(super) mod process_tree;
 pub(in crate::commands) mod sandbox_env;
 #[cfg(any(windows, test))]
 mod sandbox_node;

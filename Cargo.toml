@@ -6,6 +6,7 @@ members = [
     "crates/lpm-cli-cache",
     "crates/lpm-cli-config",
     "crates/lpm-cli-mcp",
+    "crates/lpm-cli-self-update",
     "crates/lpm-cli-sessions",
     "crates/lpm-cli-test-support",
     "crates/lpm-cli-ui",
@@ -83,6 +84,7 @@ lpm-cli-approval = { path = "crates/lpm-cli-approval" }
 lpm-cli-cache = { path = "crates/lpm-cli-cache" }
 lpm-cli-config = { path = "crates/lpm-cli-config" }
 lpm-cli-mcp = { path = "crates/lpm-cli-mcp" }
+lpm-cli-self-update = { path = "crates/lpm-cli-self-update" }
 lpm-cli-sessions = { path = "crates/lpm-cli-sessions" }
 lpm-cli-test-support = { path = "crates/lpm-cli-test-support" }
 lpm-cli-ui = { path = "crates/lpm-cli-ui" }
@@ -335,6 +337,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.lpm-cli-mcp]
+opt-level = "z"
+
+[profile.release.package.lpm-cli-self-update]
 opt-level = "z"
 
 [profile.release.package.lpm-cli-sessions]

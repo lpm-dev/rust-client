@@ -1,5 +1,5 @@
 ---
-source: crates/lpm-cli/src/commands/self_update/sandbox_helper.rs
+source: crates/lpm-cli-self-update/src/self_update/sandbox_helper.rs
 expression: "reports.iter().map(SandboxHelperReport::to_json).collect::<Vec<_>>()"
 ---
 [

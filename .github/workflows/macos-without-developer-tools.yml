@@ -14,14 +14,11 @@ on:
     # one pull request starts three macOS jobs, and the plan has five slots.
     paths:
       - 'crates/lpm-cli-ui/src/json_contract.rs'
-      - 'crates/lpm-cli/src/release_channel.rs'
-      - 'crates/lpm-cli/src/commands/self_update*'
-      - 'crates/lpm-cli/src/commands/self_update/**'
+      - 'crates/lpm-cli-self-update/**'
       - 'crates/lpm-sigstore/src/sigstore*'
       - 'crates/lpm-sigstore/src/sigstore_verify/**'
       - 'crates/lpm-common/src/process_output*'
       - 'crates/lpm-http/src/lib.rs'
-      - 'crates/lpm-cli/src/release_lookup.rs'
       - 'install.sh'
       - 'tests/install-sh/**'
       - 'scripts/ci/macos-apple-services.sh'
@@ -97,8 +94,8 @@ jobs:
       - name: Build this updater and its signed-release tests
         run: |
           set -euo pipefail
-          tests=$(cargo test --locked -p lpm-cli --bin lpm-rs --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "lpm-rs") | .executable')
+          tests=$(cargo test --locked -p lpm-cli-self-update --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "lpm_cli_self_update") | .executable')
           test -x "$tests"
           LPM_BUILD_VERSION="$FIXED_BUILD_VERSION" cargo build --locked -p lpm-cli --bin lpm-rs
           mkdir -p "$RUNNER_TEMP/fixed"

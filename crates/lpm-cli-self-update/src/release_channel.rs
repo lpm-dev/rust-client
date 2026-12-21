@@ -1,21 +1,21 @@
 use clap::ValueEnum;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ReleaseChannel {
+pub enum ReleaseChannel {
     Stable,
     Nightly,
 }
 
 impl ReleaseChannel {
     #[inline]
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Stable => "stable",
             Self::Nightly => "nightly",
         }
     }
 
-    pub(crate) fn from_installed_version(version: &str) -> Self {
+    pub fn from_installed_version(version: &str) -> Self {
         let Ok(version) = lpm_semver::Version::parse(version) else {
             return Self::Stable;
         };
@@ -30,7 +30,7 @@ impl ReleaseChannel {
         }
     }
 
-    pub(crate) fn accepts_version(self, version: &str) -> bool {
+    pub fn accepts_version(self, version: &str) -> bool {
         let Ok(version) = lpm_semver::Version::parse(version) else {
             return false;
         };

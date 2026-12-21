@@ -3628,6 +3628,7 @@ dependencies = [
  "lpm-cli-cache",
  "lpm-cli-config",
  "lpm-cli-mcp",
+ "lpm-cli-self-update",
  "lpm-cli-sessions",
  "lpm-cli-test-support",
  "lpm-cli-ui",
@@ -3685,7 +3686,6 @@ dependencies = [
  "rustls",
  "same-file",
  "secrecy",
- "security-framework 3.7.0",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -3711,12 +3711,10 @@ dependencies = [
  "tracing-tracy",
  "url",
  "urlencoding",
- "wait-timeout",
  "windows-sys 0.101.0",
  "wiremock",
  "x509-parser",
  "zeroize",
- "zip",
 ]
 
 [[package]]
@@ -3822,6 +3820,39 @@ dependencies = [
  "tracing",
  "urlencoding",
  "wiremock",
+]
+
+[[package]]
+name = "lpm-cli-self-update"
+version = "0.90.0"
+dependencies = [
+ "clap",
+ "dirs",
+ "hex",
+ "insta",
+ "libc",
+ "lpm-cli-test-support",
+ "lpm-cli-ui",
+ "lpm-common",
+ "lpm-http",
+ "lpm-sandbox",
+ "lpm-semver",
+ "lpm-sigstore",
+ "lpm-workspace",
+ "reqwest",
+ "same-file",
+ "security-framework 3.7.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "shlex",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "windows-sys 0.101.0",
+ "wiremock",
+ "zip",
 ]
 
 [[package]]
@@ -4553,6 +4584,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "wait-timeout",
  "windows-sys 0.101.0",
 ]
 

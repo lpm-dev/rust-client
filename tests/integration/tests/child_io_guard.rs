@@ -170,11 +170,6 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cli/src/cli/helpers.rs",
         "spawn_background_update_check",
     ),
-    // Fire-and-forget OS `ps` probe for process tree cleanup (stdout piped), no Vault env.
-    (
-        "crates/lpm-cli/src/commands/rebuild/process_tree.rs",
-        "collect_unix_descendants",
-    ),
     // Toolchain version probe with piped stdout and timeout, no Vault env.
     (
         "crates/lpm-cli/src/commands/rebuild/build_cache.rs",
