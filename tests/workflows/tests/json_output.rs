@@ -1980,11 +1980,28 @@ fn verify_handles_root_task_templates_shares_cache_with_run_and_runs_root_non_fa
         String::from_utf8_lossy(&run_first.stderr)
     );
 
+    // Provide a `lpm` shim on PATH pointing to the test binary so CI runners
+    // without a globally installed `lpm` can execute `"lint": "lpm run lint:root"`.
+    let shim_dir = tempfile::tempdir().expect("create shim dir");
+    let lpm_bin = support::lpm_binary();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&lpm_bin, shim_dir.path().join("lpm")).expect("symlink lpm shim");
+    #[cfg(windows)]
+    std::fs::copy(&lpm_bin, shim_dir.path().join("lpm.exe")).expect("copy lpm shim");
+    let joined_path = {
+        let mut entries = vec![shim_dir.path().to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            entries.extend(std::env::split_paths(&existing));
+        }
+        std::env::join_paths(entries).expect("join PATH")
+    };
+
     // `lpm verify --json` must:
     // 1) NOT fail on root `lpm.json`'s `test.dependsOn: ["^build"]` template,
     // 2) execute root `"lint": "lpm run lint:root"` (non-fan-out!), and
     // 3) hit the task cache entry written by `lpm run --all test`.
     let verify_out = lpm(&project)
+        .env("PATH", &joined_path)
         .args(["verify", "--json"])
         .output()
         .expect("run lpm verify --json");

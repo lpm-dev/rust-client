@@ -855,7 +855,7 @@ pub async fn run_external_shortcut(
     Ok(())
 }
 
-fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bool, LpmError> {
+pub(crate) fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bool, LpmError> {
     let pkg_json_path = project_dir.join("package.json");
     let package = if pkg_json_path.exists() {
         Some(

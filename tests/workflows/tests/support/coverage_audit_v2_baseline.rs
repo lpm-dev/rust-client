@@ -4029,6 +4029,40 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         scenarios_by_file: &[("crates/lpm-cli/tests/cron_contract.rs", 9)],
         last_audited_at: "2026-12-16",
     },
+    // ── id 187: lpm verify ──
+    SurfaceV2 {
+        id: 187,
+        scenarios: 8,
+        failure_modes_tested: &[
+            "passes and skips undeclared stages with stable JSON snapshot",
+            "captures capped failure tails, writes owner-only full log under .lpm/logs, and emits agent remediation",
+            "fails install_freshness when dependency added or member node_modules deleted",
+            "defaults --affected to git merge-base, includes untracked files, supports --base, and intersects --filter",
+            "executes lpm.json task commands, honors task cache and --no-cache, and shares cache keys with lpm run",
+            "expands upstream ^task prerequisites and invalidates downstream cache when upstream changes",
+            "rejects recursive invocation via LPM_VERIFY_ACTIVE env guard",
+            "handles root lpm.json task templates without failing non-member roots and runs non-fan-out root scripts",
+        ],
+        failure_modes_known: &[
+            "Ctrl-C / SIGINT interruption mid-stage exits with 130 and preserves partial log output",
+        ],
+        json_contract_depth: JsonContractDepth::InstaSnapshot,
+        scenarios_by_file: &[("tests/workflows/tests/json_output.rs", 8)],
+        last_audited_at: "2026-12-21",
+    },
+    // ── id 188: lpm workspace context ──
+    SurfaceV2 {
+        id: 188,
+        scenarios: 2,
+        failure_modes_tested: &[
+            "reports workspace graph, tasks, and sibling worktree overlaps with stable JSON snapshot",
+            "supports single-package repositories and detects committed branch overlaps",
+        ],
+        failure_modes_known: &["repositories without git omit worktree overlap entries gracefully"],
+        json_contract_depth: JsonContractDepth::InstaSnapshot,
+        scenarios_by_file: &[("tests/workflows/tests/json_output.rs", 2)],
+        last_audited_at: "2026-12-21",
+    },
 ];
 
 // ─── Cross-command flow inventory ─────────────────────────────────────

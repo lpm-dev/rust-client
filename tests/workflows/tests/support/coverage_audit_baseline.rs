@@ -42,7 +42,7 @@ impl SurfaceBaseline {
     }
 }
 
-pub const EXPECTED_SURFACE_COUNT: usize = 186;
+pub const EXPECTED_SURFACE_COUNT: usize = 188;
 
 pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "Info",
@@ -144,6 +144,8 @@ pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "InternalUpdateCheck",
     "Completions",
     "Schema",
+    "Verify",
+    "Workspace",
     "External",
 ];
 
@@ -2371,6 +2373,32 @@ pub const SURFACES: &[SurfaceBaseline] = &[
             "crates/lpm-cli-infra/src/cron/mod.rs",
             "crates/lpm-cli/tests/cron_contract.rs",
             "crates/lpm-cron/src/lib.rs",
+        ],
+    },
+    SurfaceBaseline {
+        id: 187,
+        name: "`lpm verify`",
+        unit: true,
+        integration: false,
+        workflow: true,
+        cli_binary: false,
+        json_contract: JsonContractStatus::Covered,
+        references: &[
+            "crates/lpm-cli/src/commands/verify.rs",
+            "tests/workflows/tests/json_output.rs",
+        ],
+    },
+    SurfaceBaseline {
+        id: 188,
+        name: "`lpm workspace context`",
+        unit: true,
+        integration: false,
+        workflow: true,
+        cli_binary: false,
+        json_contract: JsonContractStatus::Covered,
+        references: &[
+            "crates/lpm-cli/src/commands/workspace_cmd.rs",
+            "tests/workflows/tests/json_output.rs",
         ],
     },
 ];

@@ -4407,17 +4407,33 @@ async fn async_main(
         }
         Commands::Verify(args) => {
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            commands::verify::run(
-                &cwd,
-                commands::verify::VerifyOptions {
-                    affected: args.affected.clone(),
-                    base: args.base.clone(),
-                    filters: args.filter.clone(),
-                    no_cache: args.no_cache,
-                    json: cli.json,
-                },
-            )
-            .await
+            let bare_verify = args.affected.is_none()
+                && args.base.is_none()
+                && args.filter.is_empty()
+                && !args.no_cache
+                && !cli.json;
+            if bare_verify && commands::run::script_or_task_exists(&cwd, "verify")? {
+                commands::run::run_external_shortcut(
+                    &cwd,
+                    &["verify".to_string()],
+                    cli.json,
+                    client.session().cloned(),
+                    &client,
+                )
+                .await
+            } else {
+                commands::verify::run(
+                    &cwd,
+                    commands::verify::VerifyOptions {
+                        affected: args.affected.clone(),
+                        base: args.base.clone(),
+                        filters: args.filter.clone(),
+                        no_cache: args.no_cache,
+                        json: cli.json,
+                    },
+                )
+                .await
+            }
         }
         Commands::Workspace(_) => {
             unreachable!("handled in sync fast path before async dispatch")
