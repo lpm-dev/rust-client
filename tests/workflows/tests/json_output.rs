@@ -1040,22 +1040,32 @@ fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_me
     );
 }
 
+fn run_hermetic_git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args([
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
 fn init_git_repo(dir: &std::path::Path) {
     for args in [
         &["init", "-b", "main"][..],
-        &["config", "user.email", "test@example.com"][..],
-        &["config", "user.name", "Test User"][..],
         &["add", "."][..],
         &["commit", "-m", "init"][..],
     ] {
-        let status = std::process::Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .expect("run git");
-        assert!(status.success(), "git {args:?} failed");
+        run_hermetic_git(dir, args);
     }
 }
 
@@ -1227,14 +1237,7 @@ fn verify_affected_defaults_to_git_merge_base_and_runs_only_changed_packages() {
     init_git_repo(project.path());
 
     // Branch off main and modify only packages/changed.
-    assert!(
-        std::process::Command::new("git")
-            .args(["checkout", "-b", "feat/only-changed"])
-            .current_dir(project.path())
-            .status()
-            .unwrap()
-            .success()
-    );
+    run_hermetic_git(project.path(), &["checkout", "-b", "feat/only-changed"]);
     project.write_file("packages/changed/index.js", "module.exports = 2;\n");
 
     let output = lpm(&project)
@@ -1294,19 +1297,15 @@ fn workspace_context_json_reports_graph_tasks_and_sibling_worktree_overlaps() {
     // Create a sibling git worktree and modify packages/shared in BOTH checkouts.
     let wt_parent = tempfile::tempdir().unwrap();
     let wt_dir = wt_parent.path().join("agent-b");
-    assert!(
-        std::process::Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                "agent-b-branch",
-                wt_dir.to_str().unwrap(),
-            ])
-            .current_dir(project.path())
-            .status()
-            .unwrap()
-            .success()
+    run_hermetic_git(
+        project.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent-b-branch",
+            wt_dir.to_str().unwrap(),
+        ],
     );
     std::fs::write(
         wt_dir.join("packages/shared/index.js"),
@@ -1628,7 +1627,15 @@ fn verify_executes_lpm_json_task_commands_and_honors_task_cache_and_no_cache() {
         .find(|s| s["name"] == "test")
         .unwrap();
     assert_eq!(test_step_2["status"], "passed");
-    assert_eq!(test_step_2["cached"], 1);
+    assert_eq!(
+        test_step_2["cached"],
+        1,
+        "expected cached=1 on second verify:\nfirst stdout: {}\nfirst stderr: {}\nsecond stdout: {}\nsecond stderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr),
+    );
 
     let third = lpm(&project)
         .args(["verify", "--no-cache", "--json"])
@@ -1693,19 +1700,15 @@ fn workspace_context_supports_single_package_and_detects_committed_branch_overla
 
     let wt_parent = tempfile::tempdir().unwrap();
     let wt_dir = wt_parent.path().join("agent-committed");
-    assert!(
-        std::process::Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                "agent-committed",
-                wt_dir.to_str().unwrap(),
-            ])
-            .current_dir(ws.path())
-            .status()
-            .unwrap()
-            .success()
+    run_hermetic_git(
+        ws.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent-committed",
+            wt_dir.to_str().unwrap(),
+        ],
     );
 
     // Commit an edit to packages/shared in sibling worktree (leaving it clean).
@@ -1715,27 +1718,13 @@ fn workspace_context_supports_single_package_and_detects_committed_branch_overla
     )
     .unwrap();
     for args in [&["add", "."][..], &["commit", "-m", "sibling edit"][..]] {
-        assert!(
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(&wt_dir)
-                .status()
-                .unwrap()
-                .success()
-        );
+        run_hermetic_git(&wt_dir, args);
     }
 
     // Commit a competing edit to packages/shared in current worktree (also clean).
     ws.write_file("packages/shared/index.js", "module.exports = 2;\n");
     for args in [&["add", "."][..], &["commit", "-m", "current edit"][..]] {
-        assert!(
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(ws.path())
-                .status()
-                .unwrap()
-                .success()
-        );
+        run_hermetic_git(ws.path(), args);
     }
 
     let ws_out = lpm(&ws)
@@ -1755,5 +1744,184 @@ fn workspace_context_supports_single_package_and_detects_committed_branch_overla
     assert_eq!(
         ws_env["sibling_worktrees"][0]["modified_packages"],
         serde_json::json!(["@ws/shared"])
+    );
+}
+
+#[test]
+fn verify_executes_upstream_caret_dependencies_and_invalidates_downstream_cache_when_upstream_changes()
+ {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-upstream-cache-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{
+            "name": "@ws/lib",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node build.js"
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/lpm.json",
+        r#"{
+            "tasks": {
+                "build": {
+                    "cache": true,
+                    "inputs": ["src.txt", "build.js"],
+                    "outputs": ["dist/**"]
+                }
+            }
+        }"#,
+    );
+    project.write_file("packages/lib/src.txt", "ok\n");
+    project.write_file(
+        "packages/lib/build.js",
+        r#"
+const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+const val = fs.readFileSync('src.txt', 'utf8').trim();
+fs.writeFileSync('dist/out.txt', val);
+"#,
+    );
+
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "dependencies": { "@ws/lib": "workspace:*" },
+            "scripts": {
+                "test": "node test.js"
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/lpm.json",
+        r#"{
+            "tasks": {
+                "test": {
+                    "dependsOn": ["^build"],
+                    "cache": true,
+                    "inputs": ["test.js"],
+                    "outputs": ["result/**"]
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/test.js",
+        r#"
+const fs = require('fs');
+const val = fs.readFileSync('../lib/dist/out.txt', 'utf8').trim();
+if (val !== 'ok') {
+  console.error('unexpected upstream artifact:', val);
+  process.exit(1);
+}
+fs.mkdirSync('result', { recursive: true });
+fs.writeFileSync('result/ok.txt', val);
+"#,
+    );
+
+    // Install workspace links so install_freshness passes.
+    let install = lpm(&project)
+        .args(["install", "--recursive"])
+        .output()
+        .expect("install workspace");
+    assert!(
+        install.status.success(),
+        "install failed:\n{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // First run filtered to @ws/app must execute @ws/lib:build first and pass.
+    let first = lpm(&project)
+        .args(["verify", "--filter", "@ws/app", "--json"])
+        .output()
+        .expect("first verify");
+    assert!(
+        first.status.success(),
+        "first verify should build upstream @ws/lib and pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+    );
+    let first_env = parse_json_output(&first.stdout);
+    let test_step = first_env["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "test")
+        .unwrap();
+    assert_eq!(test_step["status"], "passed");
+    assert!(test_step.get("cached").is_none());
+
+    // Second run with unchanged inputs should hit cache for @ws/app:test.
+    let second = lpm(&project)
+        .args(["verify", "--filter", "@ws/app", "--json"])
+        .output()
+        .expect("second verify");
+    assert!(second.status.success());
+    let second_env = parse_json_output(&second.stdout);
+    let test_step_2 = second_env["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "test")
+        .unwrap();
+    assert_eq!(
+        test_step_2["cached"],
+        1,
+        "expected cached=1 on second verify:\nfirst stdout: {}\nfirst stderr: {}\nsecond stdout: {}\nsecond stderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr),
+    );
+
+    // Mutate upstream @ws/lib so its build output changes to 'broken'.
+    // @ws/app:test's own inputs (test.js) did NOT change, so only upstream
+    // identity propagation can invalidate the cache and detect the failure.
+    project.write_file("packages/lib/src.txt", "broken\n");
+    let third = lpm(&project)
+        .args(["verify", "--filter", "@ws/app", "--json"])
+        .output()
+        .expect("third verify");
+    assert!(
+        !third.status.success(),
+        "third verify must NOT return a stale cached pass after upstream @ws/lib changed:\nstdout: {}",
+        String::from_utf8_lossy(&third.stdout)
+    );
+    let third_env = parse_json_output(&third.stdout);
+    assert_eq!(third_env["success"], false);
+    assert_eq!(third_env["failures"][0]["package"], "@ws/app");
+    assert_eq!(third_env["failures"][0]["script"], "test");
+}
+
+#[test]
+fn verify_rejects_recursive_invocation_via_env_guard() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-recursion-guard",
+            "version": "1.0.0",
+            "scripts": {
+                "test": "echo ok"
+            }
+        }"#,
+    );
+    let output = lpm(&project)
+        .env("LPM_VERIFY_ACTIVE", "1")
+        .args(["verify"])
+        .output()
+        .expect("run recursive lpm verify");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("recursive `lpm verify`"),
+        "expected recursion guard error, got: {stderr}"
     );
 }

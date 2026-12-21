@@ -129,7 +129,7 @@ impl CompletedTaskCacheIdentity {
         }))
     }
 
-    pub(super) fn from_package_source(project_dir: &Path) -> Result<Arc<Self>, LpmError> {
+    pub(crate) fn from_package_source(project_dir: &Path) -> Result<Arc<Self>, LpmError> {
         let (fingerprint, validation) =
             lpm_task::hasher::capture_package_source_validation(project_dir)?;
         Ok(Arc::new(Self {
@@ -140,7 +140,7 @@ impl CompletedTaskCacheIdentity {
         }))
     }
 
-    pub(super) fn meta(dependencies: &[TaskDependencyIdentity]) -> Arc<Self> {
+    pub(crate) fn meta(dependencies: &[TaskDependencyIdentity]) -> Arc<Self> {
         Arc::new(Self {
             value: lpm_task::hasher::compute_dependency_fingerprint(&dependency_identity_pairs(
                 dependencies,
@@ -163,8 +163,8 @@ fn any_local_only(dependencies: &[TaskDependencyIdentity]) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct TaskDependencyIdentity {
-    pub(super) label: String,
-    pub(super) node: Arc<CompletedTaskCacheIdentity>,
+    pub(crate) label: String,
+    pub(crate) node: Arc<CompletedTaskCacheIdentity>,
 }
 
 /// What the tasks that depend on a task key it by: its key, and the folders
@@ -267,10 +267,10 @@ enum RemoteCacheResolution {
     Omit,
 }
 
-pub(super) type WorkspaceDependencyIdentities =
+pub(crate) type WorkspaceDependencyIdentities =
     HashMap<String, Option<Vec<TaskDependencyIdentity>>>;
 
-pub(super) fn resolve_task_dependency_identities(
+pub(crate) fn resolve_task_dependency_identities(
     script_name: &str,
     tasks: &HashMap<String, lpm_runner::lpm_json::TaskConfig>,
     workspace_dependencies: &WorkspaceDependencyIdentities,
@@ -1266,7 +1266,7 @@ fn dependency_outputs_are_unchanged(
 
 /// The identity of the outputs a hit on an entry naming `folders` restored,
 /// for the tasks that depend on it.
-pub(super) fn complete_task_cache_identity(
+pub(crate) fn complete_task_cache_identity(
     project_dir: &Path,
     script_name: &str,
     context: &CacheContext,

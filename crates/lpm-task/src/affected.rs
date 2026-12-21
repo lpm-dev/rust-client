@@ -183,7 +183,7 @@ pub fn find_affected_including_untracked_with_options(
     options: AffectedOptions<'_>,
 ) -> Result<(HashSet<usize>, bool), String> {
     let mut changed_files = git_diff_files(workspace_root, base_ref)?;
-    changed_files.extend(git_untracked_files(workspace_root));
+    changed_files.extend(git_untracked_files(workspace_root)?);
     let changed_files =
         filter_ignored_changed_files(changed_files, options.changed_files_ignore_patterns)?;
 
@@ -275,31 +275,30 @@ pub fn find_affected_including_untracked_with_options(
     Ok((all_affected, root_changed))
 }
 
-fn git_untracked_files(repo_dir: &Path) -> Vec<PathBuf> {
-    let Ok(output) = Command::new("git")
-        .args([
-            "--no-optional-locks",
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
+fn git_command(repo_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-optional-locks")
         .current_dir(repo_dir)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+fn git_untracked_files(repo_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let output = git_command(repo_dir)
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .output()
-    else {
-        return Vec::new();
-    };
+        .map_err(|e| format!("failed to run git ls-files: {e}"))?;
     if !output.status.success() {
-        return Vec::new();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git ls-files failed: {stderr}"));
     }
     output
         .stdout
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
-        .filter_map(|path| git_path(path).ok())
+        .map(git_path)
         .collect()
 }
 
@@ -448,7 +447,7 @@ fn git_diff_files(repo_dir: &Path, base_ref: &str) -> Result<Vec<PathBuf>, Strin
         ));
     }
 
-    let output = Command::new("git")
+    let output = git_command(repo_dir)
         // base_ref in revision position (before `--`), `--` separates from pathspecs.
         // Flag injection prevented by the starts_with('-') check above.
         .args([
@@ -461,7 +460,6 @@ fn git_diff_files(repo_dir: &Path, base_ref: &str) -> Result<Vec<PathBuf>, Strin
             "--",
             ".",
         ])
-        .current_dir(repo_dir)
         .output()
         .map_err(|e| format!("failed to run git diff: {e}"))?;
 

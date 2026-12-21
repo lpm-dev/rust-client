@@ -36,12 +36,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static SKIP_ENV_VALIDATION: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const LPM_SCRIPT_CHILD_ENV: &str = "LPM_SCRIPT_CHILD";
+pub const LPM_VERIFY_ACTIVE_ENV: &str = "LPM_VERIFY_ACTIVE";
 pub const LPM_DEPS_VERIFIED_ENV: &str = "LPM_DEPS_VERIFIED";
 pub const LPM_PM_POLICY_WARNED_ENV: &str = "LPM_PM_POLICY_WARNED";
 pub const LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV: &str = "LPM_INTERNAL_NESTED_PM_TRANSLATED";
 
+static VERIFY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static VERIFIED_DEPS_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static PM_WARNED_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_verify_active(active: bool) {
+    VERIFY_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn verify_active_in_env() -> bool {
+    std::env::var_os(LPM_VERIFY_ACTIVE_ENV).is_some_and(|v| !v.is_empty())
+}
 
 pub fn set_pm_warned_marker(marker: String) {
     if let Ok(mut guard) = PM_WARNED_MARKER.lock() {
@@ -102,6 +112,9 @@ fn mark_verified_deps_env(env_vars: &mut dotenv::ChildEnv) {
 
 fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
     env_vars.insert_runtime(LPM_SCRIPT_CHILD_ENV.to_string(), "1".to_string());
+    if VERIFY_ACTIVE.load(Ordering::Acquire) {
+        env_vars.insert_runtime(LPM_VERIFY_ACTIVE_ENV.to_string(), "1".to_string());
+    }
     mark_verified_deps_env(env_vars);
 }
 

@@ -377,15 +377,33 @@ fn normalize_worktree_path(path: &Path) -> PathBuf {
 
 struct MemberPathIndex<'a> {
     by_rel_path: HashMap<&'a str, Vec<&'a str>>,
-    all_entries: &'a [(String, String)],
+    sorted_entries: Vec<(&'a str, &'a str)>,
     root_members: Vec<&'a str>,
+}
+
+fn cmp_with_trailing_slash(candidate: &str, dir: &str) -> std::cmp::Ordering {
+    let cand_bytes = candidate.as_bytes();
+    let dir_bytes = dir.as_bytes();
+    let common = cand_bytes.len().min(dir_bytes.len());
+    match cand_bytes[..common].cmp(&dir_bytes[..common]) {
+        std::cmp::Ordering::Equal => {
+            if cand_bytes.len() <= dir_bytes.len() {
+                std::cmp::Ordering::Less
+            } else {
+                cand_bytes[dir_bytes.len()].cmp(&b'/')
+            }
+        }
+        other => other,
+    }
 }
 
 impl<'a> MemberPathIndex<'a> {
     fn new(entries: &'a [(String, String)]) -> Self {
         let mut by_rel_path: HashMap<&'a str, Vec<&'a str>> = HashMap::with_capacity(entries.len());
+        let mut sorted_entries: Vec<(&'a str, &'a str)> = Vec::with_capacity(entries.len());
         let mut root_members = Vec::new();
         for (rel_path, name) in entries {
+            sorted_entries.push((rel_path.as_str(), name.as_str()));
             if rel_path == "." {
                 root_members.push(name.as_str());
             } else {
@@ -395,9 +413,10 @@ impl<'a> MemberPathIndex<'a> {
                     .push(name.as_str());
             }
         }
+        sorted_entries.sort_unstable();
         Self {
             by_rel_path,
-            all_entries: entries,
+            sorted_entries,
             root_members,
         }
     }
@@ -408,7 +427,11 @@ impl<'a> MemberPathIndex<'a> {
         ws_prefix: Option<&str>,
         out: &mut BTreeSet<String>,
     ) {
-        let normalized = raw_repo_path.replace('\\', "/");
+        let normalized: std::borrow::Cow<'_, str> = if raw_repo_path.contains('\\') {
+            std::borrow::Cow::Owned(raw_repo_path.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(raw_repo_path)
+        };
         let is_dir_entry = normalized.ends_with('/');
         let trimmed = normalized.trim_end_matches('/');
         if trimmed.is_empty() {
@@ -418,12 +441,13 @@ impl<'a> MemberPathIndex<'a> {
             Some(prefix) => {
                 if trimmed == prefix {
                     ""
+                } else if let Some(rest) = trimmed
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                {
+                    rest
                 } else {
-                    let with_slash = format!("{prefix}/");
-                    match trimmed.strip_prefix(&with_slash) {
-                        Some(rest) => rest,
-                        None => return,
-                    }
+                    return;
                 }
             }
             None => trimmed,
@@ -431,20 +455,30 @@ impl<'a> MemberPathIndex<'a> {
 
         // Untracked directory entries from `git status -unormal` end with `/`.
         // If the directory is an ancestor of one or more workspace members,
-        // mark all members nested inside it as modified.
+        // mark all members nested inside it as modified in O(log M + k).
         if is_dir_entry {
             if rel_to_ws.is_empty() {
-                for (_, name) in self.all_entries {
-                    out.insert(name.clone());
+                for &(_, name) in &self.sorted_entries {
+                    out.insert(name.to_string());
                 }
                 return;
             }
-            let dir_prefix = format!("{rel_to_ws}/");
             let mut matched_nested = false;
-            for (member_path, member_name) in self.all_entries {
-                if member_path == rel_to_ws || member_path.starts_with(&dir_prefix) {
-                    out.insert(member_name.clone());
+            if let Some(exact_names) = self.by_rel_path.get(rel_to_ws) {
+                for &name in exact_names {
+                    out.insert(name.to_string());
+                }
+                matched_nested = true;
+            }
+            let start = self
+                .sorted_entries
+                .partition_point(|(path, _)| cmp_with_trailing_slash(path, rel_to_ws).is_lt());
+            for &(member_path, member_name) in &self.sorted_entries[start..] {
+                if cmp_with_trailing_slash(member_path, rel_to_ws).is_eq() {
+                    out.insert(member_name.to_string());
                     matched_nested = true;
+                } else {
+                    break;
                 }
             }
             if matched_nested {
@@ -534,6 +568,8 @@ fn inspect_worktree_overlaps(
     let mut results: Vec<Option<(SiblingWorktreeSummary, BTreeSet<String>)>> =
         vec![None; sibling_entries.len()];
     let results_mutex = std::sync::Mutex::new(&mut results);
+    let current_diff_cache: std::sync::Mutex<HashMap<String, std::sync::Arc<BTreeSet<String>>>> =
+        std::sync::Mutex::new(HashMap::new());
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -556,22 +592,45 @@ fn inspect_worktree_overlaps(
                         && let Some(merge_base) =
                             git_stdout(&current_toplevel, &["merge-base", cur_head, sib_head])
                     {
-                        record_git_diff_packages(
-                            &current_toplevel,
-                            &merge_base,
-                            sib_head,
-                            ws_prefix_in_repo.as_deref(),
-                            &index,
-                            &mut sibling_modified,
-                        );
-                        record_git_diff_packages(
-                            &current_toplevel,
-                            &merge_base,
-                            cur_head,
-                            ws_prefix_in_repo.as_deref(),
-                            &index,
-                            &mut current_effective,
-                        );
+                        if merge_base != *sib_head {
+                            record_git_diff_packages(
+                                &current_toplevel,
+                                &merge_base,
+                                sib_head,
+                                ws_prefix_in_repo.as_deref(),
+                                &index,
+                                &mut sibling_modified,
+                            );
+                        }
+                        if merge_base != *cur_head {
+                            let cached_cur_diff = current_diff_cache
+                                .lock()
+                                .ok()
+                                .and_then(|cache| cache.get(&merge_base).cloned());
+                            let cur_diff = match cached_cur_diff {
+                                Some(cached) => cached,
+                                None => {
+                                    let mut computed = BTreeSet::new();
+                                    record_git_diff_packages(
+                                        &current_toplevel,
+                                        &merge_base,
+                                        cur_head,
+                                        ws_prefix_in_repo.as_deref(),
+                                        &index,
+                                        &mut computed,
+                                    );
+                                    let arc = std::sync::Arc::new(computed);
+                                    if let Ok(mut cache) = current_diff_cache.lock() {
+                                        cache.insert(
+                                            merge_base.clone(),
+                                            std::sync::Arc::clone(&arc),
+                                        );
+                                    }
+                                    arc
+                                }
+                            };
+                            current_effective.extend(cur_diff.iter().cloned());
+                        }
                     }
 
                     let overlap: Vec<String> = sibling_modified
@@ -598,11 +657,9 @@ fn inspect_worktree_overlaps(
 
     for entry in results.into_iter().flatten() {
         let (summary, current_effective) = entry;
+        current_modified_all.extend(current_effective);
         for pkg in &summary.overlapping_packages {
             all_overlaps.insert(pkg.clone());
-            if current_effective.contains(pkg) {
-                current_modified_all.insert(pkg.clone());
-            }
         }
         siblings.push(summary);
     }
@@ -614,14 +671,14 @@ fn inspect_worktree_overlaps(
     )
 }
 
-fn list_git_worktrees(dir: &Path) -> Vec<DiscoveredWorktree> {
-    let Some(bytes) = git_stdout_bytes(dir, &["worktree", "list", "--porcelain", "-z"]) else {
-        return Vec::new();
-    };
+fn parse_porcelain_worktrees<'a>(
+    tokens: impl Iterator<Item = &'a [u8]>,
+) -> Vec<DiscoveredWorktree> {
     let mut out = Vec::new();
     let mut current: Option<DiscoveredWorktree> = None;
 
-    for token in bytes.split(|&b| b == 0) {
+    for raw_token in tokens {
+        let token = raw_token.strip_suffix(b"\r").unwrap_or(raw_token);
         if token.is_empty() {
             if let Some(entry) = current.take() {
                 out.push(entry);
@@ -667,6 +724,17 @@ fn list_git_worktrees(dir: &Path) -> Vec<DiscoveredWorktree> {
     out
 }
 
+fn list_git_worktrees(dir: &Path) -> Vec<DiscoveredWorktree> {
+    if let Some(bytes) = git_stdout_bytes(dir, &["worktree", "list", "--porcelain", "-z"]) {
+        return parse_porcelain_worktrees(bytes.split(|&b| b == 0));
+    }
+    // Git < 2.36 does not support `worktree list --porcelain -z`; fall back to newline porcelain.
+    let Some(bytes) = git_stdout_bytes(dir, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    parse_porcelain_worktrees(bytes.split(|&b| b == b'\n'))
+}
+
 fn uncommitted_packages_in_worktree(
     repo_root: &Path,
     ws_prefix_in_repo: Option<&str>,
@@ -704,7 +772,12 @@ fn record_git_diff_packages(
     index: &MemberPathIndex<'_>,
     out: &mut BTreeSet<String>,
 ) {
-    let Some(bytes) = git_stdout_bytes(repo_root, &["diff", "--name-only", "-z", base, tip]) else {
+    let mut args = vec!["diff", "--name-only", "--no-renames", "-z", base, tip];
+    if let Some(prefix) = ws_prefix_in_repo {
+        args.push("--");
+        args.push(prefix);
+    }
+    let Some(bytes) = git_stdout_bytes(repo_root, &args) else {
         return;
     };
     for token in bytes.split(|&b| b == 0) {

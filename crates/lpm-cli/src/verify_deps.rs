@@ -689,7 +689,7 @@ pub(crate) fn is_install_fresh_read_only(
         {
             return false;
         }
-        match crate::commands::install::sync_noop::check_workspace_fresh_fast(
+        match crate::commands::install::sync_noop::check_workspace_fresh_fast_read_only(
             &ws.root,
             &ws.root_package,
             &global,

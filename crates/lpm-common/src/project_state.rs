@@ -181,6 +181,80 @@ pub fn ensure_project_state_dir_in(
     Ok(directory)
 }
 
+/// Create a new private file inside a direct subdirectory of `.lpm/` (such as
+/// `.lpm/logs/`) using capability handles (`open_dir_nofollow` + reparse checks)
+/// so symlinks or Windows NTFS junctions cannot redirect writes outside `.lpm/`.
+pub fn create_project_state_subdir_file(
+    project_dir: &Path,
+    subdir: &str,
+    file_name: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use cap_fs_ext::DirExt as _;
+
+    if subdir.is_empty()
+        || subdir == "."
+        || subdir == ".."
+        || subdir.contains('/')
+        || subdir.contains('\\')
+        || file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "project state subdir and file name must be single path components",
+        ));
+    }
+
+    let root = cap_std::fs::Dir::open_ambient_dir(project_dir, cap_std::ambient_authority())?;
+    let state_dir = ensure_project_state_dir_in(&root, project_dir)?;
+
+    let subdir_dir = match state_dir.open_dir_nofollow(subdir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = cap_std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use cap_std::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match state_dir.create_dir_with(subdir, &builder) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+            state_dir.open_dir_nofollow(subdir)?
+        }
+        Err(error) => return Err(error),
+    };
+    let subdir_meta = subdir_dir.dir_metadata()?;
+    if !subdir_meta.is_dir() || crate::paths::capability_metadata_is_link_or_reparse(&subdir_meta) {
+        return Err(std::io::Error::other(format!(
+            "refusing non-directory or link at {}/{subdir}",
+            project_state_dir(project_dir).display()
+        )));
+    }
+    #[cfg(unix)]
+    keep_state_dir_owner_only_or_warn(
+        &subdir_dir,
+        &subdir_meta,
+        &project_state_dir(project_dir).join(subdir),
+    );
+
+    let mut open_opts = cap_std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    let file = subdir_dir.open_with(file_name, &open_opts)?;
+    let full_path = project_state_dir(project_dir).join(subdir).join(file_name);
+    Ok((full_path, file.into_std()))
+}
+
 /// Keeps the open state directory to its owner, as LPM creates it, logging
 /// what it can't do: a directory an earlier version created, or that was
 /// opened up since, loses the group and other access its mode grants, and on
