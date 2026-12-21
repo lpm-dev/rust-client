@@ -171,4 +171,64 @@ mod tests {
         assert_eq!(versions[1].to_string(), "1.5.0");
         assert_eq!(versions[2].to_string(), "2.0.0");
     }
+
+    #[test]
+    fn parse_policy_exclusion_selector_accepts_package_version_and_scope_forms() {
+        assert_eq!(
+            parse_policy_exclusion_selector("lodash").unwrap(),
+            PolicyExclusionSelector::Package("lodash")
+        );
+        assert_eq!(
+            parse_policy_exclusion_selector("@acme/pkg").unwrap(),
+            PolicyExclusionSelector::Package("@acme/pkg")
+        );
+        assert_eq!(
+            parse_policy_exclusion_selector("@acme/*").unwrap(),
+            PolicyExclusionSelector::Scope("@acme")
+        );
+        assert_eq!(
+            parse_policy_exclusion_selector("lodash@4.17.21")
+                .unwrap()
+                .to_string(),
+            "lodash@4.17.21"
+        );
+        assert_eq!(
+            parse_policy_exclusion_selector("@acme/pkg@1.2.3-beta.1")
+                .unwrap()
+                .to_string(),
+            "@acme/pkg@1.2.3-beta.1"
+        );
+        assert_eq!(
+            parse_policy_exclusion_selector("@acme/*")
+                .unwrap()
+                .to_string(),
+            "@acme/*"
+        );
+    }
+
+    #[test]
+    fn parse_policy_exclusion_selector_rejects_invalid_and_unsupported_forms() {
+        for invalid in [
+            "",
+            " lodash",
+            "lodash ",
+            "a b",
+            "<root>",
+            "npm:lodash",
+            "*",
+            "lodash*",
+            "@acme/pkg*",
+            "@/*",
+            "acme/*",
+            "@acme",
+            "@acme/",
+            "lodash@^1.0.0",
+            "a/../b",
+        ] {
+            assert!(
+                parse_policy_exclusion_selector(invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
 }

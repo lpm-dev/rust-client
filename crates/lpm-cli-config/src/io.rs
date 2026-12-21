@@ -1,3 +1,4 @@
+use crate::global_config::GlobalConfig;
 use lpm_common::LpmError;
 
 pub fn read_config(path: &std::path::Path) -> Result<toml::Value, LpmError> {
@@ -26,7 +27,41 @@ pub async fn with_config_transaction_lock<R, E: From<LpmError>>(
     body()
 }
 
-pub fn ensure_config_parent(path: &std::path::Path) -> Result<(), LpmError> {
+/// Runs `update` under `.config.lock` with a validated `GlobalConfig`,
+/// writes `config.toml` atomically when changed, and commits `transaction`,
+/// restoring the previous file snapshot if the commit fails.
+pub async fn update_config_with_commit<R, Tx>(
+    path: &std::path::Path,
+    begin_transaction: impl FnOnce() -> Result<Tx, LpmError>,
+    update: impl FnOnce(&mut GlobalConfig) -> Result<(R, bool), LpmError>,
+    commit: impl FnOnce(Tx) -> Result<(), LpmError>,
+    on_commit_failure: impl FnOnce(LpmError, Result<(), LpmError>) -> LpmError,
+) -> Result<R, LpmError> {
+    ensure_config_parent(path)?;
+    let lock_path = path.with_file_name(".config.lock");
+    let _lock = acquire_config_lock(&lock_path).await?;
+    let snapshot = ConfigFileSnapshot::capture(path)?;
+    let transaction = begin_transaction()?;
+    let mut config = GlobalConfig::from_value(snapshot.parse(path)?)?;
+    let (result, storage_changed) = update(&mut config)?;
+    config.validate_security_controls()?;
+    let config = config.into_value();
+    let config_changed = storage_changed && snapshot.differs_from(&config, path)?;
+    if config_changed {
+        write_config(path, &config, snapshot.content.as_deref())?;
+    }
+    if let Err(error) = commit(transaction) {
+        let rollback = if config_changed {
+            snapshot.restore(path)
+        } else {
+            Ok(())
+        };
+        return Err(on_commit_failure(error, rollback));
+    }
+    Ok(result)
+}
+
+fn ensure_config_parent(path: &std::path::Path) -> Result<(), LpmError> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -42,21 +77,43 @@ pub fn ensure_config_parent(path: &std::path::Path) -> Result<(), LpmError> {
     Ok(())
 }
 
-pub async fn acquire_config_lock(
+async fn acquire_config_lock(
     path: &std::path::Path,
 ) -> Result<lpm_common::ExclusiveLockHandle, LpmError> {
     acquire_config_lock_with_timeout(path, std::time::Duration::from_secs(30)).await
 }
 
-/// Each config lock a caller found held and had to wait for, so a test can
-/// tell a command is waiting on it.
+/// Active test waiters observing config-lock contention. Stays zero outside
+/// `wait_for_config_lock_contention`, so unified `test-support` builds never
+/// record or allocate during production retries.
 #[cfg(any(test, feature = "test-support"))]
-pub static CONTENDED_CONFIG_LOCKS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+static CONFIG_LOCK_CONTENTION_RECORDERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Config locks found held while at least one test waiter is observing.
+#[cfg(any(test, feature = "test-support"))]
+static CONTENDED_CONFIG_LOCKS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Waits until a caller has found `path` held, or panics after `timeout`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn wait_for_config_lock_contention(path: &std::path::Path, timeout: std::time::Duration) {
+    struct RecorderGuard;
+    impl Drop for RecorderGuard {
+        fn drop(&mut self) {
+            if CONFIG_LOCK_CONTENTION_RECORDERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                == 1
+            {
+                CONTENDED_CONFIG_LOCKS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+            }
+        }
+    }
+
+    CONFIG_LOCK_CONTENTION_RECORDERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _guard = RecorderGuard;
     let deadline = std::time::Instant::now() + timeout;
     while !CONTENDED_CONFIG_LOCKS
         .lock()
@@ -73,7 +130,7 @@ pub fn wait_for_config_lock_contention(path: &std::path::Path, timeout: std::tim
     }
 }
 
-pub async fn acquire_config_lock_with_timeout(
+async fn acquire_config_lock_with_timeout(
     path: &std::path::Path,
     timeout: std::time::Duration,
 ) -> Result<lpm_common::ExclusiveLockHandle, LpmError> {
@@ -83,10 +140,12 @@ pub async fn acquire_config_lock_with_timeout(
             return Ok(lock);
         }
         #[cfg(any(test, feature = "test-support"))]
-        CONTENDED_CONFIG_LOCKS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(path.to_path_buf());
+        if CONFIG_LOCK_CONTENTION_RECORDERS.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            CONTENDED_CONFIG_LOCKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(path.to_path_buf());
+        }
         if started.elapsed() >= timeout {
             return Err(LpmError::Config(format!(
                 "timed out after {} seconds waiting for the config transaction lock {}. Another \
@@ -100,14 +159,14 @@ pub async fn acquire_config_lock_with_timeout(
     }
 }
 
-pub struct ConfigFileSnapshot {
-    pub content: Option<String>,
+struct ConfigFileSnapshot {
+    content: Option<String>,
     #[cfg(unix)]
     mode: Option<u32>,
 }
 
 impl ConfigFileSnapshot {
-    pub fn capture(path: &std::path::Path) -> Result<Self, LpmError> {
+    fn capture(path: &std::path::Path) -> Result<Self, LpmError> {
         match lpm_common::read_text_file_capped_nofollow(
             path,
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -178,7 +237,7 @@ impl ConfigFileSnapshot {
     }
 }
 
-pub fn write_config(
+fn write_config(
     path: &std::path::Path,
     config: &toml::Value,
     existing: Option<&str>,
@@ -676,6 +735,14 @@ mod tests {
                 .to_string()
                 .contains("finish or cancel it, then retry"),
             "got: {error}"
+        );
+        assert!(
+            !CONTENDED_CONFIG_LOCKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|recorded| recorded == &path),
+            "contended config lock must not accumulate in global state without an active waiter"
         );
     }
 

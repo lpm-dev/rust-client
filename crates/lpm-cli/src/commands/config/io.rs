@@ -11,9 +11,8 @@ use super::wizards::{
 #[cfg(test)]
 pub(crate) use lpm_cli_config::io::wait_for_config_lock_contention;
 pub(super) use lpm_cli_config::io::{
-    ConfigFileSnapshot, acquire_config_lock, config_value_at_path, config_value_for_display,
-    config_value_to_json, ensure_config_parent, read_config, remove_config_value_at_path,
-    write_config,
+    config_value_at_path, config_value_for_display, config_value_to_json, read_config,
+    remove_config_value_at_path,
 };
 pub(crate) use lpm_cli_config::io::{redact_config_json_value, with_config_transaction_lock};
 
@@ -21,28 +20,14 @@ pub(crate) async fn update_config<R>(
     path: &std::path::Path,
     update: impl FnOnce(&mut GlobalConfig) -> Result<(R, bool), LpmError>,
 ) -> Result<R, LpmError> {
-    ensure_config_parent(path)?;
-    let lock_path = path.with_file_name(".config.lock");
-    let _lock = acquire_config_lock(&lock_path).await?;
-    let snapshot = ConfigFileSnapshot::capture(path)?;
-    let posture_transaction = crate::security_approval::begin_authorized_posture_transaction()?;
-    let mut config = GlobalConfig::from_value(snapshot.parse(path)?)?;
-    let (result, storage_changed) = update(&mut config)?;
-    config.validate_security_controls()?;
-    let config = config.into_value();
-    let config_changed = storage_changed && snapshot.differs_from(&config, path)?;
-    if config_changed {
-        write_config(path, &config, snapshot.content.as_deref())?;
-    }
-    if let Err(error) = posture_transaction.commit() {
-        let rollback = if config_changed {
-            snapshot.restore(path)
-        } else {
-            Ok(())
-        };
-        return Err(posture_commit_failure(error, rollback));
-    }
-    Ok(result)
+    lpm_cli_config::io::update_config_with_commit(
+        path,
+        crate::security_approval::begin_authorized_posture_transaction,
+        update,
+        |tx| tx.commit(),
+        posture_commit_failure,
+    )
+    .await
 }
 
 fn posture_commit_failure(error: LpmError, config_rollback: Result<(), LpmError>) -> LpmError {

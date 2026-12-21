@@ -1,7 +1,7 @@
 //! — migration warnings for the pure-policy resolver.
 //!
 //! The [`crate::precedence`] module is pure (no I/O). When its
-//! [`resolve_pure_policy`] function drops a candidate value, it
+//! [`crate::precedence::resolve_pure_policy`] function drops a candidate value, it
 //! returns a [`Rejection`] describing what was dropped, from which
 //! source, and why. This module is the boundary where those
 //! rejections become user-facing output: a [`rejection_message`]

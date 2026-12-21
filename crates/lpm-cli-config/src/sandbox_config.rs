@@ -153,6 +153,9 @@ pub fn read_sandbox_keys_from_file(path: &Path) -> Result<RawSandboxKeys, LpmErr
     read_sandbox_keys_from_table(&table, &path.display().to_string())
 }
 
+/// Reads only keys nested under `[sandbox]` (a top-level `allow-degraded` is
+/// ignored) and rejects unknown `mode` strings rather than silently falling
+/// back so typos cannot downgrade sandboxing.
 pub fn read_sandbox_keys_from_table(
     table: &toml::map::Map<String, toml::Value>,
     source: &str,

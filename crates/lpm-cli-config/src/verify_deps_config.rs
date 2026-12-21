@@ -233,7 +233,7 @@ pub fn read_verify_deps_from_global_lenient()
 }
 
 #[cfg(test)]
-pub fn resolve_effective_verify_deps_mode(
+fn resolve_effective_verify_deps_mode(
     command: VerifyDepsCommand,
     no_verify_deps: bool,
     project_dir: &Path,

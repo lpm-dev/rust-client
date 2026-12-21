@@ -90,6 +90,10 @@ impl GlobalConfig {
         }
     }
 
+    /// Construct a `GlobalConfig` directly from a TOML table without running
+    /// [`Self::validate_security_controls`]. Intended for single-key wizard
+    /// previews and unit tests; full config loads should use
+    /// [`Self::from_value`] or [`Self::load_checked`].
     pub fn from_table(table: toml::map::Map<String, toml::Value>) -> Self {
         Self { table }
     }
@@ -129,7 +133,7 @@ impl GlobalConfig {
     /// Read `[sigstore] verify`. Returns the raw string (`"deny"`
     /// / `"warn"` / `"off"`) if present, or `None` for absent /
     /// non-table / non-string / unknown values. The parse happens
-    /// at the consumer ([`crate::provenance_fetch::EnforceMode::resolve_from_chain`])
+    /// at the consumer ([`lpm_common::EnforceMode::resolve_from_chain`])
     /// so unknown values fall back to the next tier in the
     /// precedence chain with a `tracing::debug` — the gap is
     /// diagnosable without crashing the install.

@@ -158,7 +158,7 @@ fn script_config_field<T: serde::de::DeserializeOwned>(
 
 /// Collapse the three clap-layer flags (`--policy=<val>`, `--yolo`,
 /// `--triage`) into a single `Option<ScriptPolicy>` for the precedence
-/// chain.
+/// chain. Clap's `conflicts_with_all` guarantees at most one flag is set.
 pub fn collapse_policy_flags(
     policy: Option<&str>,
     yolo: bool,

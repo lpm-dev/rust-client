@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lpm_common::{LpmError, LpmRoot};
 
@@ -17,7 +17,7 @@ pub const PREFER_OFFLINE_ENV: &str = "LPM_PREFER_OFFLINE";
 /// 6. Built-in default (`false`)
 pub fn resolve_prefer_offline_with_workspace_root(
     project_dir: &Path,
-    workspace_root: Option<&Path>,
+    workspace_root: impl FnOnce() -> Option<PathBuf>,
     cli_prefer_offline: bool,
     cli_no_prefer_offline: bool,
     offline: bool,
@@ -38,8 +38,8 @@ pub fn resolve_prefer_offline_with_workspace_root(
     if let Some(project_val) = read_prefer_offline_from_toml(&project_dir.join("lpm.toml"))? {
         return Ok(project_val);
     }
-    if let Some(ws_root) = workspace_root
-        && !lpm_workspace::is_same_directory(ws_root, project_dir)
+    if let Some(ws_root) = workspace_root()
+        && !lpm_workspace::is_same_directory(&ws_root, project_dir)
         && let Some(ws_val) = read_prefer_offline_from_toml(&ws_root.join("lpm.toml"))?
     {
         return Ok(ws_val);
@@ -192,7 +192,7 @@ mod tests {
         assert!(
             !resolve_prefer_offline_with_workspace_root(
                 dir.path(),
-                None,
+                || None,
                 true,
                 false,
                 true,
@@ -203,7 +203,7 @@ mod tests {
         assert!(
             !resolve_prefer_offline_with_workspace_root(
                 dir.path(),
-                None,
+                || None,
                 false,
                 true,
                 false,
@@ -214,7 +214,7 @@ mod tests {
         assert!(
             resolve_prefer_offline_with_workspace_root(
                 dir.path(),
-                None,
+                || None,
                 true,
                 false,
                 false,
@@ -222,6 +222,88 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn resolve_prefer_offline_skips_workspace_lookup_when_higher_precedence_decides() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = GlobalConfig::empty();
+        let unreachable_lookup = || -> Option<PathBuf> {
+            panic!("workspace root lookup must not run when higher precedence decides");
+        };
+
+        assert!(
+            !resolve_prefer_offline_with_workspace_root(
+                dir.path(),
+                unreachable_lookup,
+                false,
+                false,
+                true,
+                Some(&empty),
+            )
+            .unwrap()
+        );
+        assert!(
+            resolve_prefer_offline_with_workspace_root(
+                dir.path(),
+                unreachable_lookup,
+                true,
+                false,
+                false,
+                Some(&empty),
+            )
+            .unwrap()
+        );
+        assert!(
+            !resolve_prefer_offline_with_workspace_root(
+                dir.path(),
+                unreachable_lookup,
+                false,
+                true,
+                false,
+                Some(&empty),
+            )
+            .unwrap()
+        );
+
+        std::fs::write(dir.path().join("lpm.toml"), "prefer-offline = true\n").unwrap();
+        assert!(
+            resolve_prefer_offline_with_workspace_root(
+                dir.path(),
+                unreachable_lookup,
+                false,
+                false,
+                false,
+                Some(&empty),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn resolve_prefer_offline_reads_workspace_root_lpm_toml_when_project_unset() {
+        let ws = tempfile::tempdir().unwrap();
+        let member = ws.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(ws.path().join("lpm.toml"), "prefer-offline = true\n").unwrap();
+        let empty = GlobalConfig::empty();
+        let mut lookups = 0usize;
+
+        let resolved = resolve_prefer_offline_with_workspace_root(
+            &member,
+            || {
+                lookups += 1;
+                Some(ws.path().to_path_buf())
+            },
+            false,
+            false,
+            false,
+            Some(&empty),
+        )
+        .unwrap();
+
+        assert!(resolved);
+        assert_eq!(lookups, 1);
     }
 
     #[cfg(unix)]
@@ -236,7 +318,7 @@ mod tests {
         assert!(
             resolve_prefer_offline_with_workspace_root(
                 dir.path(),
-                None,
+                || None,
                 false,
                 false,
                 false,
