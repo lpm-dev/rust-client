@@ -79,6 +79,38 @@ pub fn load_sandbox_options(project_dir: &Path) -> Result<SandboxOptions, LpmErr
     Ok(options)
 }
 
+fn workspace_root_respects_home_boundary(workspace_root: &Path) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return true;
+    };
+    let home_canon = home.canonicalize().unwrap_or(home);
+    let root_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    !home_canon.starts_with(&root_canon)
+}
+
+fn read_effective_project_sandbox_keys(project_dir: &Path) -> Result<RawSandboxKeys, LpmError> {
+    let project_path = project_dir.join("lpm.toml");
+    let mut project = read_project_sandbox_keys_from_file(&project_path)?;
+    if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_dir)
+        && !lpm_workspace::is_same_directory(&ws_root, project_dir)
+        && workspace_root_respects_home_boundary(&ws_root)
+        && lpm_workspace::workspace_declares_member(&ws_root, project_dir).unwrap_or(false)
+    {
+        if project.mode.is_some() || project.allow_degraded.is_some() {
+            lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                &project_path,
+                &ws_root,
+            );
+        }
+        let workspace = read_project_sandbox_keys_from_file(&ws_root.join("lpm.toml"))?;
+        project.mode = project.mode.or(workspace.mode);
+        project.allow_degraded = project.allow_degraded.or(workspace.allow_degraded);
+    }
+    Ok(project)
+}
+
 /// Same as [`load_sandbox_options`] but also returns the resolved
 /// user-facing sandbox mode (`default` / `strict` / `none`) for
 /// callers that need to short-circuit to `SandboxMode::Disabled`
@@ -86,8 +118,7 @@ pub fn load_sandbox_options(project_dir: &Path) -> Result<SandboxOptions, LpmErr
 pub fn load_sandbox_options_with_mode(
     project_dir: &Path,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
-    let project_path = project_dir.join("lpm.toml");
-    let project = read_project_sandbox_keys_from_file(&project_path)?;
+    let project = read_effective_project_sandbox_keys(project_dir)?;
 
     let global_path = lpm_common::LpmRoot::from_env()?.root().join("config.toml");
     let global = read_sandbox_keys_from_file(&global_path)?;
@@ -232,8 +263,7 @@ fn resolve_chain(
     global_config: &lpm_cli_config::GlobalConfig,
     unapproved: &mut Unapproved<'_>,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
-    let project_path = project_dir.join("lpm.toml");
-    let mut project = read_project_sandbox_keys_from_file(&project_path)?;
+    let mut project = read_effective_project_sandbox_keys(project_dir)?;
 
     let global = read_sandbox_keys_from_table(global_config.table(), "~/.lpm/config.toml")?;
     let authorized = crate::security_approval::load_effective_authorized_posture()?.posture;
@@ -410,8 +440,33 @@ pub fn load_sandbox_options_from_tables(
     project_source: &str,
     global_source: &str,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
+    load_sandbox_options_from_tables_with_workspace(
+        project,
+        None,
+        global,
+        project_source,
+        project_source,
+        global_source,
+    )
+}
+
+pub fn load_sandbox_options_from_tables_with_workspace(
+    project: &toml::map::Map<String, toml::Value>,
+    workspace: Option<&toml::map::Map<String, toml::Value>>,
+    global: &lpm_cli_config::GlobalConfig,
+    project_source: &str,
+    workspace_source: &str,
+    global_source: &str,
+) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
+    let mut effective_project = read_sandbox_keys_from_table(project, project_source)?;
+    if let Some(workspace_table) = workspace {
+        let ws_keys = read_sandbox_keys_from_table(workspace_table, workspace_source)?;
+        effective_project.mode = effective_project.mode.or(ws_keys.mode);
+        effective_project.allow_degraded =
+            effective_project.allow_degraded.or(ws_keys.allow_degraded);
+    }
     Ok(merge(
-        read_sandbox_keys_from_table(project, project_source)?,
+        effective_project,
         read_sandbox_keys_from_table(global.table(), global_source)?,
     ))
 }
@@ -1290,5 +1345,32 @@ mode = "none"
             crate::security_floor::SuppressionSource::Project
         );
         crate::security_floor::clear_recorded_suppressions_for_tests();
+    }
+
+    #[test]
+    fn workspace_member_inherits_sandbox_strict_from_declared_workspace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages").join("app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("lpm.toml"),
+            "[sandbox]\nmode = \"strict\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"@ws/app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let _home = scoped_home_dir();
+        let (options, resolved) = load_sandbox_options_with_mode(&member).unwrap();
+        assert_eq!(resolved, ResolvedSandboxMode::Strict);
+        assert!(options.deny_outbound_network);
     }
 }

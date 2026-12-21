@@ -138,6 +138,9 @@ impl EffectiveConfig {
             ScriptEntryContext {
                 project_dir: &project_dir,
                 project: &project_toml,
+                workspace_toml,
+                workspace_toml_path: &workspace_toml_path,
+                is_same_root,
                 package_json: &package_json_value,
                 script_config: &script_config,
                 global: &global,
@@ -366,6 +369,9 @@ fn add_save_entries(
 struct ScriptEntryContext<'a> {
     project_dir: &'a Path,
     project: &'a toml::map::Map<String, toml::Value>,
+    workspace_toml: &'a toml::map::Map<String, toml::Value>,
+    workspace_toml_path: &'a Path,
+    is_same_root: bool,
     package_json: &'a serde_json::Value,
     script_config: &'a crate::script_policy_config::ScriptPolicyConfig,
     global: &'a GlobalConfig,
@@ -381,6 +387,9 @@ fn add_script_entries(
     let ScriptEntryContext {
         project_dir,
         project,
+        workspace_toml,
+        workspace_toml_path,
+        is_same_root,
         package_json,
         script_config,
         global,
@@ -458,12 +467,15 @@ fn add_script_entries(
         GROUP_SCRIPTS,
     ));
 
-    let (sandbox_options, sandbox_mode) = crate::sandbox_config::load_sandbox_options_from_tables(
-        project,
-        global,
-        &project_dir.join("lpm.toml").display().to_string(),
-        &global_path.display().to_string(),
-    )?;
+    let (sandbox_options, sandbox_mode) =
+        crate::sandbox_config::load_sandbox_options_from_tables_with_workspace(
+            project,
+            (!is_same_root).then_some(workspace_toml),
+            global,
+            &project_dir.join("lpm.toml").display().to_string(),
+            &workspace_toml_path.display().to_string(),
+            &global_path.display().to_string(),
+        )?;
     let env_strict = env_bool("LPM_STRICT_SANDBOX") == Some(true);
     let candidate_mode = if env_strict {
         crate::sandbox_config::ResolvedSandboxMode::Strict
@@ -473,7 +485,13 @@ fn add_script_entries(
     let candidate_mode_source = if env_strict {
         "LPM_STRICT_SANDBOX"
     } else {
-        nested_source(project, global.table(), &["sandbox", "mode"], user_source)
+        nested_source_with_workspace(
+            project,
+            (!is_same_root).then_some(workspace_toml),
+            global.table(),
+            &["sandbox", "mode"],
+            user_source,
+        )
     };
     let (sandbox_mode, sandbox_mode_source) = select_security_value(
         candidate_mode,
@@ -489,8 +507,9 @@ fn add_script_entries(
         GROUP_SCRIPTS,
     ));
 
-    let allow_degraded_source = nested_source(
+    let allow_degraded_source = nested_source_with_workspace(
         project,
+        (!is_same_root).then_some(workspace_toml),
         global.table(),
         &["sandbox", "allow-degraded"],
         user_source,
@@ -2018,8 +2037,20 @@ fn nested_source<'a>(
     path: &[&str],
     user_source: &'a str,
 ) -> &'a str {
+    nested_source_with_workspace(project, None, global, path, user_source)
+}
+
+fn nested_source_with_workspace<'a>(
+    project: &toml::map::Map<String, toml::Value>,
+    workspace: Option<&toml::map::Map<String, toml::Value>>,
+    global: &toml::map::Map<String, toml::Value>,
+    path: &[&str],
+    user_source: &'a str,
+) -> &'a str {
     if nested_value(project, path).is_some() {
         PROJECT_TOML_SOURCE
+    } else if workspace.is_some_and(|table| nested_value(table, path).is_some()) {
+        WORKSPACE_TOML_SOURCE
     } else if nested_value(global, path).is_some() {
         user_source
     } else {
