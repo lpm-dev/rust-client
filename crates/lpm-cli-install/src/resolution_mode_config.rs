@@ -73,19 +73,8 @@ pub fn read_resolution_mode_from_table(
 }
 
 fn read_resolution_mode_from_toml(path: &Path) -> Result<Option<ResolutionMode>, LpmError> {
-    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(LpmError::Config(error.to_string())),
-    };
-    let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
-    let toml::Value::Table(table) = parsed else {
-        return Err(LpmError::Config(format!(
-            "{} must be a TOML table at the top level",
-            path.display()
-        )));
+    let Some(table) = lpm_cli_config::project_config::load_project_toml_table(path)? else {
+        return Ok(None);
     };
     read_resolution_mode_from_table(&table, path)
 }
@@ -304,7 +293,12 @@ impl WorkspaceResolutionModeBase {
         if let Some(mode) = self.ws_pnpm_yaml {
             return Ok(mode);
         }
-        if let Some(mode) = read_resolution_mode_from_toml(&member_dir.join("lpm.toml"))? {
+        let member_toml_path = member_dir.join("lpm.toml");
+        if let Some(mode) = read_resolution_mode_from_toml(&member_toml_path)? {
+            lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                &member_toml_path,
+                &self.workspace_root,
+            );
             return Ok(mode);
         }
         if let Some(mode) = self.ws_lpm_toml {
@@ -411,7 +405,14 @@ pub fn resolve_resolution_mode_with_source(
         return Ok((mode, ResolutionModeSource::WorkspacePnpmWorkspaceYaml));
     }
 
-    if let Some(mode) = read_resolution_mode_from_toml(&project_dir.join("lpm.toml"))? {
+    let project_toml_path = project_dir.join("lpm.toml");
+    if let Some(mode) = read_resolution_mode_from_toml(&project_toml_path)? {
+        if let Some(ws_root) = distinct_ws_root {
+            lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                &project_toml_path,
+                ws_root,
+            );
+        }
         return Ok((mode, ResolutionModeSource::ProjectLpmToml));
     }
     if let Some(ws_root) = distinct_ws_root

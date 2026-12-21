@@ -165,13 +165,18 @@ fn read_pm_on_fail_from_toml(
     let Some(raw) = read_regular_text_optional(path)? else {
         return Ok(None);
     };
-    let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
-    let toml::Value::Table(table) = parsed else {
-        return Err(LpmError::Config(format!(
-            "{} must be a TOML table at the top level",
-            path.display()
-        )));
+    let table = if allow_download {
+        let parsed: toml::Value = toml::from_str(&raw)
+            .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        let toml::Value::Table(table) = parsed else {
+            return Err(LpmError::Config(format!(
+                "{} must be a TOML table at the top level",
+                path.display()
+            )));
+        };
+        table
+    } else {
+        lpm_cli_config::project_config::parse_and_validate_project_toml_str(&raw, path)?
     };
     read_pm_on_fail_from_table_scoped(&table, path, allow_download)
 }
@@ -205,7 +210,16 @@ pub fn resolve_configured_pm_on_fail(
             explicit: true,
         });
     }
-    if let Some(project_val) = read_pm_on_fail_from_toml(&project_dir.join("lpm.toml"), false)? {
+    let project_toml_path = project_dir.join("lpm.toml");
+    if let Some(project_val) = read_pm_on_fail_from_toml(&project_toml_path, false)? {
+        if let Some(ws_root) = workspace_root
+            && !lpm_workspace::is_same_directory(ws_root, project_dir)
+        {
+            lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                &project_toml_path,
+                ws_root,
+            );
+        }
         return Ok(ConfiguredPmOnFail {
             mode: project_val,
             explicit: true,

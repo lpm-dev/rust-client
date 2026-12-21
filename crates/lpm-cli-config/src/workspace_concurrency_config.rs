@@ -66,7 +66,7 @@ pub fn resolve_workspace_concurrency_from_tables(
 fn read_project_workspace_concurrency_from_file(
     path: &Path,
 ) -> Result<Option<NonZeroUsize>, LpmError> {
-    let Some(table) = read_toml_table(path)? else {
+    let Some(table) = crate::project_config::load_project_toml_table(path)? else {
         return Ok(None);
     };
 

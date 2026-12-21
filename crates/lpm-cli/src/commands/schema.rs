@@ -34,11 +34,17 @@ pub const LPM_CONFIG_SCHEMA: &str = lpm_source_config::SCHEMA_TEXT;
 
 /// The config files `lpm schema` has a schema for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "variants mirror the lpm.* config filenames"
+)]
 pub enum SchemaKind {
     #[value(name = "lpm.json")]
     LpmJson,
     #[value(name = "lpm.config.json")]
     LpmConfigJson,
+    #[value(name = "lpm.toml")]
+    LpmToml,
 }
 
 /// Run the `lpm schema <kind>` subcommand.
@@ -79,6 +85,7 @@ fn render_value(kind: SchemaKind) -> Result<Value, LpmError> {
                 LpmError::Internal(format!("baked-in lpm.config.json schema is invalid: {e}"))
             })?
         }
+        SchemaKind::LpmToml => lpm_cli_config::project_config::generate_schema(),
     })
 }
 
@@ -120,6 +127,17 @@ mod tests {
         assert_eq!(
             parsed.get("$id").and_then(|v| v.as_str()),
             Some("https://cli.lpm.dev/schemas/lpm.config.json"),
+        );
+    }
+
+    #[test]
+    fn render_lpm_toml_returns_json_with_id() {
+        let text = render(SchemaKind::LpmToml).expect("lpm.toml schema renders");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).expect("rendered output is JSON");
+        assert_eq!(
+            parsed.get("$id").and_then(|v| v.as_str()),
+            Some("https://cli.lpm.dev/schemas/lpm.toml.json"),
         );
     }
 

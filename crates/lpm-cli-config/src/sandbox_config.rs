@@ -119,14 +119,24 @@ pub fn dependency_builds_may_run_unsandboxed<'a>(
 
 /// Whether the `lpm.toml` in `project_dir` may set the sandbox mode to `none`.
 pub fn project_sandbox_may_be_off(project_dir: &Path) -> bool {
-    sandbox_keys_may_turn_it_off(read_sandbox_keys_from_file(&project_dir.join("lpm.toml")))
+    sandbox_keys_may_turn_it_off(read_project_sandbox_keys_from_file(
+        &project_dir.join("lpm.toml"),
+    ))
 }
 
 fn sandbox_keys_may_turn_it_off(keys: Result<RawSandboxKeys, LpmError>) -> bool {
     keys.map_or(true, |keys| keys.mode == Some(SandboxModeKey::None))
 }
 
-/// Read the sandbox keys from a single TOML file.
+/// Read and strictly validate the sandbox keys from a repository `lpm.toml`.
+pub fn read_project_sandbox_keys_from_file(path: &Path) -> Result<RawSandboxKeys, LpmError> {
+    let Some(table) = crate::project_config::load_project_toml_table(path)? else {
+        return Ok(RawSandboxKeys::default());
+    };
+    read_sandbox_keys_from_table(&table, &path.display().to_string())
+}
+
+/// Read the sandbox keys from a single TOML file (used for global `config.toml`).
 pub fn read_sandbox_keys_from_file(path: &Path) -> Result<RawSandboxKeys, LpmError> {
     let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
     {

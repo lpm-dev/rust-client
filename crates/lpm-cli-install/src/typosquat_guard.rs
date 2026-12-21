@@ -540,16 +540,10 @@ pub fn locked_direct_names(project_dir: &Path) -> BTreeSet<String> {
 impl TyposquatPolicy {
     fn load(project_dir: &Path) -> Result<Self, LpmError> {
         let path = project_dir.join("lpm.toml");
-        let raw = match lpm_common::read_text_file_capped(
-            &path,
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) {
-            Ok(raw) => raw,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(Self::default()),
-            Err(error) => return Err(LpmError::Config(error.to_string())),
+        let Some(table) = lpm_cli_config::project_config::load_project_toml_table(&path)? else {
+            return Ok(Self::default());
         };
-        let parsed: toml::Value = toml::from_str(&raw)
-            .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        let parsed = toml::Value::Table(table);
         let mut policy = Self::default();
 
         let mut section = &parsed;

@@ -135,19 +135,8 @@ fn read_prefer_offline_from_global(
 }
 
 fn read_prefer_offline_from_toml(path: &Path) -> Result<Option<bool>, LpmError> {
-    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(LpmError::Config(error.to_string())),
-    };
-    let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
-    let toml::Value::Table(table) = parsed else {
-        return Err(LpmError::Config(format!(
-            "{} must be a TOML table at the top level",
-            path.display()
-        )));
+    let Some(table) = crate::project_config::load_project_toml_table(path)? else {
+        return Ok(None);
     };
     read_prefer_offline_from_table(&table, path)
 }

@@ -69,10 +69,10 @@ impl SaveConfigLoader {
     /// through to the next tier.
     pub fn load_for_project(project_dir: &Path) -> Result<SaveConfig, LpmError> {
         let project_path = project_dir.join("lpm.toml");
-        let project = read_save_keys_from_file(&project_path)?;
+        let project = read_save_keys_from_project_file(&project_path)?;
 
         let global = match global_config_path() {
-            Some(ref p) => read_save_keys_from_file(p)?,
+            Some(ref p) => read_save_keys_from_global_file(p)?,
             None => RawSaveKeys::default(),
         };
 
@@ -95,10 +95,14 @@ struct RawSaveKeys {
     save_exact: Option<bool>,
 }
 
-/// Read the save keys from a single TOML file. Missing file →
-/// empty `RawSaveKeys`. Malformed file or invalid value → error with
-/// the file path baked in for diagnostics.
-fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
+fn read_save_keys_from_project_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
+    let Some(table) = lpm_cli_config::project_config::load_project_toml_table(path)? else {
+        return Ok(RawSaveKeys::default());
+    };
+    read_save_keys_from_table(&table, path)
+}
+
+fn read_save_keys_from_global_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
     let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
     {
         Ok(raw) => raw,
@@ -121,6 +125,13 @@ fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
         }
     };
 
+    read_save_keys_from_table(&table, path)
+}
+
+fn read_save_keys_from_table(
+    table: &toml::map::Map<String, toml::Value>,
+    path: &Path,
+) -> Result<RawSaveKeys, LpmError> {
     let mut keys = RawSaveKeys::default();
 
     if let Some(value) = table.get("save-prefix") {
@@ -146,10 +157,6 @@ fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
             ))
         })?);
     }
-
-    // deliberately accepts unknown keys without warning. Other
-    // commands write to the same `~/.lpm/config.toml` (linker, no_skills,
-    // etc.) and we don't want this loader to fail on those keys.
 
     Ok(keys)
 }
@@ -205,6 +212,10 @@ mod tests {
     }
 
     // ── read_save_keys_from_file ─────────────────────────────────
+
+    fn read_save_keys_from_file(path: &Path) -> Result<RawSaveKeys, LpmError> {
+        read_save_keys_from_project_file(path)
+    }
 
     #[test]
     fn missing_file_returns_empty_keys() {
@@ -393,13 +404,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_silently_accepted() {
+    fn global_config_accepts_other_keys_while_project_lpm_toml_rejects_unknown_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lpm.toml");
-        // Other commands (linker, noSkills, etc.) write to the same
-        // ~/.lpm/config.toml. must not error on those keys.
+        let global_path = dir.path().join("config.toml");
         write_config(
-            &path,
+            &global_path,
             r#"
 save-prefix = "^"
 linker = "isolated"
@@ -407,8 +416,19 @@ noSkills = true
 some-future-key = 42
 "#,
         );
-        let result = read_save_keys_from_file(&path).unwrap();
+        let result = read_save_keys_from_global_file(&global_path).unwrap();
         assert_eq!(result.save_prefix, Some(SavePrefix::Caret));
+
+        let project_path = dir.path().join("lpm.toml");
+        write_config(
+            &project_path,
+            "save-prefix = \"^\"\nlinker = \"isolated\"\n",
+        );
+        let err = read_save_keys_from_project_file(&project_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown key `linker`"), "{err}");
+        assert!(err.contains("package.json"), "{err}");
     }
 
     #[test]

@@ -699,7 +699,7 @@ pub(crate) enum Commands {
 
     /// Emit the JSON Schema for an LPM config file.
     ///
-    /// Auto-derived for typed schemas (`lpm.json`); hand-authored for
+    /// Auto-derived for typed schemas (`lpm.json`, `lpm.toml`); hand-authored for
     /// the dynamic ones (`lpm.config.json`). The same schemas are
     /// served at `https://cli.lpm.dev/schemas/<name>.json` for editor
     /// auto-discovery, with `https://lpm.dev/schemas/<name>.json` kept
@@ -709,6 +709,7 @@ pub(crate) enum Commands {
     /// ```bash
     /// lpm schema lpm.json                  # print to stdout
     /// lpm schema lpm.json -o schema.json   # write to file
+    /// lpm schema lpm.toml
     /// lpm schema lpm.config.json
     /// ```
     Schema(build::SchemaArgs),

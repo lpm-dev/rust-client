@@ -9,11 +9,12 @@
 //!    (`lpm add`, `lpm upgrade`, `lpm dev`, `lpm migrate`, `lpm deploy`,
 //!    `lpm dlx`, `lpm install -g`, `lpm global update`, `lpm doctor --fix`)
 //!    pass `None` so the rest of the chain still applies.
-//! 2. `~/.lpm/config.toml > linker` — global config-file value.
-//! 3. `LPM_LINKER` env var — process-scoped override, useful for hermetic
-//!    CI runs.
-//! 4. `package.json > lpm > linker` — project-scoped value (read inside
+//! 2. `LPM_LINKER` env var — process-scoped override, useful for hermetic
+//!    CI runs and scripts.
+//! 3. `package.json > lpm > linker` — project-scoped value (read inside
 //!    the install pipeline because it lives next to the manifest read).
+//! 4. `~/.lpm/config.toml > linker` — machine-global default when neither
+//!    the invocation nor the repository specifies a linker mode.
 //! 5. **Workspace-aware default**: if
 //!    [`lpm_workspace::discover_workspace`] resolves to a workspace root
 //!    (npm/yarn `workspaces` field OR `pnpm-workspace.yaml`) at the
@@ -79,9 +80,8 @@ impl LinkerModeSource {
 }
 
 /// Resolve the FULL linker chain to a single concrete `LinkerMode`.
-/// Precedence: `cli_override` > `~/.lpm/config.toml > linker` >
-/// `LPM_LINKER` > `package.json > lpm > linker` > workspace detection
-/// > default hoisted.
+/// Precedence: `cli_override` > `LPM_LINKER` > `package.json > lpm > linker` >
+/// `~/.lpm/config.toml > linker` > workspace detection > default hoisted.
 ///
 /// This is the single source of truth used by both the install pipeline's
 /// validation seam (where errors must surface loudly) AND the freshness
@@ -135,14 +135,6 @@ pub fn resolve_effective_linker_with_source_and_workspace(
     if let Some(mode) = cli_override {
         return Ok((mode, LinkerModeSource::CliFlag));
     }
-    // The two env-driven surfaces share a helper but resolve from
-    // different inputs — disambiguate the source here so `lpm doctor`
-    // can name which one fired.
-    if let Some(s) = cfg.get_str("linker") {
-        let mode = LinkerMode::parse_str(s)
-            .map_err(|e| format!("invalid `linker` in ~/.lpm/config.toml: {e}"))?;
-        return Ok((mode, LinkerModeSource::GlobalConfig));
-    }
     if let Ok(s) = std::env::var("LPM_LINKER")
         && !s.is_empty()
     {
@@ -154,6 +146,11 @@ pub fn resolve_effective_linker_with_source_and_workspace(
         let mode = LinkerMode::parse_str(s)
             .map_err(|e| format!("invalid `lpm.linker` in package.json: {e}"))?;
         return Ok((mode, LinkerModeSource::PackageJson));
+    }
+    if let Some(s) = cfg.get_str("linker") {
+        let mode = LinkerMode::parse_str(s)
+            .map_err(|e| format!("invalid `linker` in ~/.lpm/config.toml: {e}"))?;
+        return Ok((mode, LinkerModeSource::GlobalConfig));
     }
     // Workspace-aware default. `discover_workspace`
     // walks up from `project_dir` looking for a root manifest with a
@@ -437,5 +434,52 @@ mod tests {
             resolve_effective_linker_from_bytes(None, pkg_content, &empty_cfg(), &project).unwrap(),
             LinkerMode::Isolated,
         );
+    }
+
+    fn cfg_with_linker(mode: &str) -> GlobalConfig {
+        let value: toml::Value = toml::from_str(&format!("linker = \"{mode}\"\n")).unwrap();
+        GlobalConfig::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn env_var_beats_package_json_and_global_config() {
+        let _env = ScopedEnv::set([("LPM_LINKER", "hoisted".into())]);
+        let pkg_content = r#"{"name":"app","version":"1.0.0","lpm":{"linker":"isolated"}}"#;
+        let (_dir, project) = temp_project(pkg_content);
+        let pkg = parse_pkg(pkg_content);
+        let global = cfg_with_linker("isolated");
+
+        let (mode, source) =
+            resolve_effective_linker_with_source(None, &pkg, &global, &project).unwrap();
+        assert_eq!(mode, LinkerMode::Hoisted);
+        assert_eq!(source, LinkerModeSource::EnvVar);
+    }
+
+    #[test]
+    fn package_json_linker_beats_global_config() {
+        let _env = ScopedEnv::update([("LPM_LINKER", None)]);
+        let pkg_content = r#"{"name":"app","version":"1.0.0","lpm":{"linker":"hoisted"}}"#;
+        let (_dir, project) = temp_project(pkg_content);
+        let pkg = parse_pkg(pkg_content);
+        let global = cfg_with_linker("isolated");
+
+        let (mode, source) =
+            resolve_effective_linker_with_source(None, &pkg, &global, &project).unwrap();
+        assert_eq!(mode, LinkerMode::Hoisted);
+        assert_eq!(source, LinkerModeSource::PackageJson);
+    }
+
+    #[test]
+    fn global_config_linker_beats_workspace_auto_detection() {
+        let _env = ScopedEnv::update([("LPM_LINKER", None)]);
+        let pkg_content = r#"{"name":"mono","version":"1.0.0","workspaces":["packages/*"]}"#;
+        let (_dir, project) = temp_project(pkg_content);
+        let pkg = parse_pkg(pkg_content);
+        let global = cfg_with_linker("hoisted");
+
+        let (mode, source) =
+            resolve_effective_linker_with_source(None, &pkg, &global, &project).unwrap();
+        assert_eq!(mode, LinkerMode::Hoisted);
+        assert_eq!(source, LinkerModeSource::GlobalConfig);
     }
 }

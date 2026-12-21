@@ -210,6 +210,61 @@ fn lpm_config_schema_in_sync_with_public_copy() {
     assert_in_sync("lpm.config.json");
 }
 
+#[test]
+fn lpm_toml_schema_accepts_valid_config_and_rejects_unknown_keys() {
+    let schema = lpm_cli_config::project_config::generate_schema();
+    let validator = Validator::new(&schema).expect("generated lpm.toml schema must compile");
+
+    let valid = serde_json::json!({
+        "save-prefix": "~",
+        "save-exact": false,
+        "prefer-offline": true,
+        "resolution-mode": "lowest-direct",
+        "pm-on-fail": "warn",
+        "workspace": {
+            "concurrency": 4,
+            "changed-files-ignore-pattern": ["**/README.md"],
+            "test-pattern": "**/*.test.ts"
+        },
+        "sandbox": {
+            "mode": "strict",
+            "allow-degraded": false
+        },
+        "tidy": {
+            "ignore-unused": ["typescript"],
+            "ignore-phantom": ["virtual:*"],
+            "ignore-paths": ["dist/**"]
+        },
+        "policy": {
+            "typosquat": {
+                "allow": [
+                    {
+                        "package": "axois",
+                        "reason": "intentional internal mirror",
+                        "similar-to": "axios"
+                    }
+                ]
+            }
+        }
+    });
+    assert!(
+        validator.is_valid(&valid),
+        "generated lpm.toml schema rejected valid config: {valid}"
+    );
+
+    for invalid in [
+        serde_json::json!({ "linker": "isolated" }),
+        serde_json::json!({ "workspace": { "concurency": 4 } }),
+        serde_json::json!({ "sandbox": { "unknown": true } }),
+        serde_json::json!({ "pm-on-fail": "download" }),
+    ] {
+        assert!(
+            !validator.is_valid(&invalid),
+            "generated lpm.toml schema accepted invalid config: {invalid}"
+        );
+    }
+}
+
 fn lpm_json_validator() -> Validator {
     Validator::new(&lpm_runner::lpm_json::generate_schema())
         .expect("generated lpm.json schema must compile")

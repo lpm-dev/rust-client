@@ -46,8 +46,8 @@
 //! design lever.
 
 use lpm_cli_config::sandbox_config::{
-    RawSandboxKeys, SandboxModeKey, env_strict_sandbox_set, read_sandbox_keys_from_file,
-    read_sandbox_keys_from_table, sandbox_mode_key_name,
+    RawSandboxKeys, SandboxModeKey, env_strict_sandbox_set, read_project_sandbox_keys_from_file,
+    read_sandbox_keys_from_file, read_sandbox_keys_from_table, sandbox_mode_key_name,
 };
 pub use lpm_cli_config::sandbox_config::{
     ResolvedSandboxMode, dependency_builds_may_run_unsandboxed, project_sandbox_may_be_off,
@@ -87,7 +87,7 @@ pub fn load_sandbox_options_with_mode(
     project_dir: &Path,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
     let project_path = project_dir.join("lpm.toml");
-    let project = read_sandbox_keys_from_file(&project_path)?;
+    let project = read_project_sandbox_keys_from_file(&project_path)?;
 
     let global_path = lpm_common::LpmRoot::from_env()?.root().join("config.toml");
     let global = read_sandbox_keys_from_file(&global_path)?;
@@ -233,7 +233,7 @@ fn resolve_chain(
     unapproved: &mut Unapproved<'_>,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
     let project_path = project_dir.join("lpm.toml");
-    let mut project = read_sandbox_keys_from_file(&project_path)?;
+    let mut project = read_project_sandbox_keys_from_file(&project_path)?;
 
     let global = read_sandbox_keys_from_table(global_config.table(), "~/.lpm/config.toml")?;
     let authorized = crate::security_approval::load_effective_authorized_posture()?.posture;
@@ -606,7 +606,7 @@ mod tests {
     /// `~/.lpm/config.toml`). The full chain is exercised separately
     /// via `load_sandbox_options` against a controlled HOME.
     fn read_project_only(env: &Env) -> Result<RawSandboxKeys, LpmError> {
-        read_sandbox_keys_from_file(&env.project.join("lpm.toml"))
+        read_project_sandbox_keys_from_file(&env.project.join("lpm.toml"))
     }
 
     #[test]

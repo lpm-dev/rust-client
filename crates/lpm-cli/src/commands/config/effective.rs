@@ -105,6 +105,12 @@ impl EffectiveConfig {
         let workspace_toml = if workspace_root == project_dir {
             &project_toml
         } else {
+            if !project_toml.is_empty() {
+                lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                    &project_toml_path,
+                    workspace_root,
+                );
+            }
             workspace_toml_storage = read_optional_toml_table(&workspace_toml_path)?;
             &workspace_toml_storage
         };
@@ -1758,19 +1764,7 @@ fn read_package_json(
 }
 
 fn read_optional_toml_table(path: &Path) -> Result<toml::map::Map<String, toml::Value>, LpmError> {
-    let content =
-        match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
-            Ok(content) => content,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(toml::map::Map::new()),
-            Err(error) => return Err(LpmError::Config(error.to_string())),
-        };
-    let parsed: toml::Value = toml::from_str(&content).map_err(|error| {
-        LpmError::Config(format!("failed to parse {}: {error}", path.display()))
-    })?;
-    parsed
-        .as_table()
-        .cloned()
-        .ok_or_else(|| LpmError::Config(format!("{} must contain a TOML table", path.display())))
+    Ok(lpm_cli_config::project_config::load_project_toml_table(path)?.unwrap_or_default())
 }
 
 fn global_source_label() -> String {

@@ -1549,10 +1549,9 @@ impl TidyConfig {
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(Self::default()),
             Err(error) => return Err(error.into()),
         };
-        let value: toml::Value = toml::from_str(&content).map_err(|error| {
-            LpmError::Config(format!("failed to parse {}: {error}", path.display()))
-        })?;
-        let Some(tidy) = value.get("tidy") else {
+        let root_table =
+            lpm_cli_config::project_config::parse_and_validate_project_toml_str(&content, &path)?;
+        let Some(tidy) = root_table.get("tidy") else {
             return Ok(Self::default());
         };
         let table = tidy.as_table().ok_or_else(|| {
