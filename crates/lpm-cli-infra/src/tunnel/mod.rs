@@ -1,4 +1,4 @@
-use crate::install_ui;
+use lpm_cli_ui::install_ui;
 use lpm_common::git_directory::marks_a_repository;
 use lpm_common::project_git::{GitDiscoveryFailure, git_discovery_failure, hardened_git_command};
 use lpm_common::{LpmError, format_bytes};
@@ -12,7 +12,7 @@ use std::time::Duration;
 mod panel;
 mod session_bridge;
 
-pub(crate) use session_bridge::{emit_internal_tunnel_error, run_internal_session_tunnel};
+pub use session_bridge::{emit_internal_tunnel_error, run_internal_session_tunnel};
 
 /// Run the `lpm tunnel` command.
 ///
@@ -435,7 +435,7 @@ fn tunnel_ready_json(
 
 /// How a human-readable tunnel shows its session and traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TunnelView {
+pub enum TunnelView {
     /// A panel redrawn in place at the bottom of the terminal, where stderr
     /// allows it, and one line per request elsewhere.
     Live,
@@ -450,10 +450,10 @@ pub(crate) enum TunnelView {
 /// (best-effort, warns and continues without an inspector on the rare
 /// failure).
 /// Told each time the relay confirms the tunnel, including after a reconnect.
-pub(crate) type TunnelConnectedHook = Arc<dyn Fn(&lpm_tunnel::TunnelSession) + Send + Sync>;
+pub type TunnelConnectedHook = Arc<dyn Fn(&lpm_tunnel::TunnelSession) + Send + Sync>;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_start(
+pub async fn run_start(
     token: Option<&str>,
     local_target: lpm_common::LocalTarget,
     domain: Option<&str>,
@@ -480,12 +480,12 @@ pub(crate) async fn run_start(
         && !d.contains('.')
     {
         install_ui::warn("Missing base domain.");
-        install_ui::detail_line(crate::install_ui::terminal_line!(
+        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
             "  {} {}",
             install_ui::dim("Available:"),
             install_ui::yellow("lpm.fyi, lpm.llc")
         ));
-        install_ui::detail_line(crate::install_ui::terminal_line!(
+        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
             "  {} {}",
             install_ui::dim("Example:"),
             install_ui::yellow(&format!("lpm tunnel start {d}.lpm.llc"))
@@ -619,7 +619,7 @@ pub(crate) async fn run_start(
     };
 
     if !json_output {
-        install_ui::phase_line(crate::install_ui::terminal_line!(
+        install_ui::phase_line(lpm_cli_ui::install_ui::terminal_line!(
             "Opening tunnel for {}",
             install_ui::yellow(&local_target.url())
         ));
@@ -842,7 +842,7 @@ async fn settle_local_target(
         return listening;
     }
     if !json_output {
-        install_ui::warn_line(crate::install_ui::terminal_line!(
+        install_ui::warn_line(lpm_cli_ui::install_ui::terminal_line!(
             "nothing is listening on port {} yet; requests get a 502 until your dev server starts",
             local_target.port
         ));
@@ -851,7 +851,7 @@ async fn settle_local_target(
 }
 
 /// Warns that captures persist, and says how git treats them.
-pub(crate) async fn warn_capture_persistence(
+pub async fn warn_capture_persistence(
     project_dir: &Path,
     store: CaptureStore,
     show_human_warning: bool,
@@ -1013,7 +1013,7 @@ fn capture_warning(message: &str, show_human_warning: bool) {
 
 /// Who the capture database a writer opened lets read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CaptureStore {
+pub enum CaptureStore {
     OwnerOnly,
     /// On a filesystem whose file modes don't keep other users out, which
     /// no replacement improves: one without Unix modes, or on macOS one
@@ -1022,7 +1022,7 @@ pub(crate) enum CaptureStore {
 }
 
 impl CaptureStore {
-    pub(crate) fn of(db: &lpm_inspect::db::InspectorDb) -> Self {
+    pub fn of(db: &lpm_inspect::db::InspectorDb) -> Self {
         if db.open_to_others() {
             Self::OpenToOthers
         } else {
@@ -1672,7 +1672,7 @@ fn compose_tunnel_control_and_connect(
     }
 }
 
-pub(crate) fn tunnel_auth_header_summary(auth: &str, reveal: bool) -> String {
+pub fn tunnel_auth_header_summary(auth: &str, reveal: bool) -> String {
     if reveal {
         format!("X-Tunnel-Auth: {auth}")
     } else {
@@ -1711,7 +1711,7 @@ async fn run_claim(
         println!("{result}");
     } else {
         let url = result["url"].as_str().unwrap_or("");
-        install_ui::done_line(crate::install_ui::terminal_line!(
+        install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
             "claimed {}",
             install_ui::url(url)
         ));
@@ -1742,7 +1742,7 @@ async fn run_unclaim(
             serde_json::json!({ "success": true, "released": true, "domain": domain })
         );
     } else {
-        install_ui::done_line(crate::install_ui::terminal_line!(
+        install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
             "released {}",
             install_ui::yellow(domain)
         ));
@@ -1782,7 +1782,7 @@ async fn run_list(
                 let _domain = d["domain"].as_str().unwrap_or("?");
                 let url = d["url"].as_str().unwrap_or("?");
                 let base = d["baseDomain"].as_str().unwrap_or("?");
-                install_ui::detail_line(crate::install_ui::terminal_line!(
+                install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
                     "    {} {}",
                     install_ui::url(url),
                     install_ui::dim(&format!("({base})"))
@@ -1790,11 +1790,11 @@ async fn run_list(
             }
         }
         _ => {
-            install_ui::detail_line(crate::install_ui::terminal_line!(
+            install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
                 "    {}",
                 install_ui::dim("No domains claimed")
             ));
-            install_ui::detail_line(crate::install_ui::terminal_line!(
+            install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
                 "    {} {}",
                 install_ui::dim("Claim one with:"),
                 install_ui::yellow("lpm tunnel claim <name>.lpm.llc")
@@ -1819,7 +1819,7 @@ async fn run_domains(client: &RegistryClient, json_output: bool) -> Result<(), L
     if let Some(domains) = result["domains"].as_array() {
         for d in domains {
             let domain = d["domain"].as_str().unwrap_or("?");
-            install_ui::detail_line(crate::install_ui::terminal_line!(
+            install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
                 "    {}",
                 install_ui::yellow(domain)
             ));
@@ -1851,11 +1851,11 @@ async fn run_inspect_ui(project_dir: &Path, inspect_port: Option<u16>) -> Result
         install_ui::warn_untrusted(&format!("failed to open inspector in browser: {error}"));
     }
 
-    install_ui::done_line(crate::install_ui::terminal_line!(
+    install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
         "Inspector: {}",
         install_ui::url(&handle.url)
     ));
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {}",
         install_ui::dim("Press Ctrl+C to stop")
     ));
@@ -2109,14 +2109,14 @@ async fn run_inspect(
     for (i, entry) in entries.iter().enumerate() {
         install_ui::detail_line(format_tunnel_log_entry(Some(i + 1), entry, false));
         if !entry.summary.is_empty() {
-            install_ui::detail_line(crate::install_ui::terminal_line!(
+            install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
                 "        {}",
                 install_ui::dim(&entry.summary)
             ));
         }
     }
     install_ui::detail("");
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {} {}",
         install_ui::status_ok(&entries.len().to_string()),
         install_ui::dim("webhooks. Use --detail N for full request/response.")
@@ -2158,12 +2158,12 @@ async fn run_replay(
             ));
         }
         install_ui::warn("Specify a webhook number or use --last");
-        install_ui::detail_line(crate::install_ui::terminal_line!(
+        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
             "  {} {}",
             install_ui::dim("Usage:"),
             install_ui::yellow("lpm tunnel replay 3")
         ));
-        install_ui::detail_line(crate::install_ui::terminal_line!(
+        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
             "         {}",
             install_ui::yellow("lpm tunnel replay --last")
         ));
@@ -2197,11 +2197,11 @@ async fn run_replay(
     if !json_output {
         let masking = load_review_masking_state(project_dir).await;
         mask_webhook_log_entries(std::slice::from_mut(&mut entry), &masking);
-        install_ui::phase_line(crate::install_ui::terminal_line!(
+        install_ui::phase_line(lpm_cli_ui::install_ui::terminal_line!(
             "Replaying #{}",
             install_ui::yellow(&idx.to_string())
         ));
-        install_ui::detail_line(crate::install_ui::terminal_line!(
+        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
             "  {} {} — {}",
             style_http_method_fragment(&webhook.method),
             install_ui::cyan(&entry.path),
@@ -2234,7 +2234,7 @@ async fn run_replay(
 
     let status = style_http_status_fragment(result.status);
     let ok_suffix = if result.status < 300 { " OK" } else { "" };
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {} {}{} {}",
         install_ui::dim("->"),
         status,
@@ -2318,9 +2318,7 @@ async fn run_log(project_dir: &Path, args: &[String], json_output: bool) -> Resu
 // ── Helper functions ────────────────────────────────────────────────
 
 /// Opens the project's capture database to record captures.
-pub(crate) fn open_inspector_db(
-    project_dir: &Path,
-) -> Result<lpm_inspect::db::InspectorDb, LpmError> {
+pub fn open_inspector_db(project_dir: &Path) -> Result<lpm_inspect::db::InspectorDb, LpmError> {
     lpm_inspect::db::InspectorDb::open(project_dir)
         .map(track_session_owners)
         .map_err(inspector_open_error)
@@ -2398,7 +2396,7 @@ fn inspector_open_error(error: lpm_inspect::db::OpenError) -> LpmError {
 
 /// A failure writing `.lpm/inspector.db`, which is the disk's, not the
 /// tunnel connection's.
-pub(crate) fn inspector_write_error(what: &str, error: impl Display) -> LpmError {
+pub fn inspector_write_error(what: &str, error: impl Display) -> LpmError {
     LpmError::Io(std::io::Error::other(format!("failed to {what}: {error}")))
 }
 
@@ -2416,7 +2414,7 @@ async fn clear_captures(db: &lpm_inspect::db::InspectorDb) -> Result<(), LpmErro
 
 /// Ends the inspector session and commits the captures still queued: the
 /// session end's result, then the commit's.
-pub(crate) async fn finish_capture_session(
+pub async fn finish_capture_session(
     state: &lpm_inspect::state::InspectorState,
 ) -> (Result<(), LpmError>, Result<(), LpmError>) {
     let ended = state
@@ -2472,9 +2470,7 @@ fn tunnel_detail(label: &'static str, value: impl Display) {
     install_ui::detail_line(format_tunnel_detail(label, value));
 }
 
-pub(crate) fn tunnel_limit_summary(
-    limits: Option<&lpm_tunnel::TunnelLimitMetadata>,
-) -> Option<String> {
+pub fn tunnel_limit_summary(limits: Option<&lpm_tunnel::TunnelLimitMetadata>) -> Option<String> {
     let limits = limits?;
     let mut parts = Vec::with_capacity(5);
 
@@ -2522,9 +2518,7 @@ pub(crate) fn tunnel_limit_summary(
 }
 
 /// The account's request usage on one line, as usage notices state it.
-pub(crate) fn tunnel_usage_summary(
-    usage: Option<&lpm_tunnel::TunnelUsageMetadata>,
-) -> Option<String> {
+pub fn tunnel_usage_summary(usage: Option<&lpm_tunnel::TunnelUsageMetadata>) -> Option<String> {
     let usage = TunnelUsageParts::of(usage?)?;
     Some(format!("{} · {}", usage.count, usage.allowance))
 }
@@ -2536,9 +2530,9 @@ fn tunnel_usage_detail(
     let usage = TunnelUsageParts::of(usage?)?;
     let bar = install_ui::usage_bar(usage.accepted, usage.included, 10);
     Some(if bar.is_empty() {
-        crate::install_ui::terminal_line!("{}  {}", usage.count, usage.allowance)
+        lpm_cli_ui::install_ui::terminal_line!("{}  {}", usage.count, usage.allowance)
     } else {
-        crate::install_ui::terminal_line!("{}  {}  {}", usage.count, bar, usage.allowance)
+        lpm_cli_ui::install_ui::terminal_line!("{}  {}  {}", usage.count, bar, usage.allowance)
     })
 }
 
@@ -2580,7 +2574,11 @@ impl TunnelUsageParts {
 
 fn format_tunnel_detail(label: &'static str, value: impl Display) -> install_ui::TerminalLine {
     let value = style_tunnel_detail_value(label, &value.to_string());
-    crate::install_ui::terminal_line!("    {} {}", install_ui::dim(&format!("{label:<11}")), value)
+    lpm_cli_ui::install_ui::terminal_line!(
+        "    {} {}",
+        install_ui::dim(&format!("{label:<11}")),
+        value
+    )
 }
 
 fn style_tunnel_detail_value(label: &str, value: &str) -> install_ui::TerminalFragment {
@@ -2601,13 +2599,13 @@ fn plural(count: u64, singular: &str) -> String {
 
 fn format_tunnel_footer(has_inspector: bool) -> install_ui::TerminalLine {
     if has_inspector {
-        crate::install_ui::terminal_line!(
+        lpm_cli_ui::install_ui::terminal_line!(
             "  press {} to open inspector, {} to quit",
             install_ui::yellow("o"),
             install_ui::yellow("q")
         )
     } else {
-        crate::install_ui::terminal_line!("  press {} to quit", install_ui::yellow("q"))
+        lpm_cli_ui::install_ui::terminal_line!("  press {} to quit", install_ui::yellow("q"))
     }
 }
 
@@ -2836,7 +2834,7 @@ fn print_tunnel_request(webhook: &lpm_tunnel::webhook::CapturedWebhook) {
 fn format_tunnel_request(
     webhook: &lpm_tunnel::webhook::CapturedWebhook,
 ) -> install_ui::TerminalLine {
-    crate::install_ui::terminal_line!(
+    lpm_cli_ui::install_ui::terminal_line!(
         "  {} {} {} {} {}",
         install_ui::dim("→"),
         style_http_method_fragment(&webhook.method),
@@ -2853,15 +2851,18 @@ fn format_tunnel_log_entry(
 ) -> install_ui::TerminalLine {
     let time = tunnel_entry_time(&entry.ts);
     let prefix = index.map_or_else(
-        || crate::install_ui::terminal_line!("  {} ", install_ui::dim(time)),
-        |idx| crate::install_ui::terminal_line!("  #{:<3}", idx),
+        || lpm_cli_ui::install_ui::terminal_line!("  {} ", install_ui::dim(time)),
+        |idx| lpm_cli_ui::install_ui::terminal_line!("  #{:<3}", idx),
     );
     let summary = if include_summary {
-        crate::install_ui::terminal_line!("  {}", lpm_common::sanitize_for_terminal(&entry.summary))
+        lpm_cli_ui::install_ui::terminal_line!(
+            "  {}",
+            lpm_common::sanitize_for_terminal(&entry.summary)
+        )
     } else {
         install_ui::TerminalLine::new("")
     };
-    crate::install_ui::terminal_line!(
+    lpm_cli_ui::install_ui::terminal_line!(
         "{} {} {:<35} {}  {}{}",
         prefix,
         style_http_method_fragment(&entry.method),
@@ -3047,32 +3048,32 @@ fn print_webhook_detail(webhook: &lpm_tunnel::webhook::CapturedWebhook, index: u
         .map_or_else(|| "unknown".to_string(), |p| p.to_string());
 
     install_ui::detail("");
-    install_ui::phase_line(crate::install_ui::terminal_line!(
+    install_ui::phase_line(lpm_cli_ui::install_ui::terminal_line!(
         "Webhook #{}",
         install_ui::yellow(&index.to_string())
     ));
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {} {} {}",
         install_ui::section("Request:"),
         style_http_method_fragment(&webhook.method),
         install_ui::cyan(&webhook.path),
     ));
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {} {}",
         install_ui::dim("Provider:"),
         install_ui::yellow(&provider_display)
     ));
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {} {}",
         install_ui::section("Response:"),
         status,
     ));
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {} {}",
         install_ui::dim("Duration:"),
         install_ui::dim(&format!("{}ms", webhook.duration_ms))
     ));
-    install_ui::detail_line(crate::install_ui::terminal_line!(
+    install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
         "  {} {}",
         install_ui::dim("Time:"),
         install_ui::dim(&webhook.timestamp.to_string())
@@ -3081,7 +3082,7 @@ fn print_webhook_detail(webhook: &lpm_tunnel::webhook::CapturedWebhook, index: u
     // Request headers
     if !webhook.request_headers.is_empty() {
         install_ui::detail("");
-        install_ui::detail_line(crate::install_ui::terminal_line!(
+        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
             "  {}",
             install_ui::section("Request Headers:")
         ));
@@ -3094,7 +3095,7 @@ fn print_webhook_detail(webhook: &lpm_tunnel::webhook::CapturedWebhook, index: u
                 } else {
                     value.clone()
                 };
-            install_ui::detail_line(crate::install_ui::terminal_line!(
+            install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
                 "    {}: {}",
                 install_ui::dim(key),
                 lpm_common::sanitize_for_terminal(&display_value)
@@ -3105,7 +3106,7 @@ fn print_webhook_detail(webhook: &lpm_tunnel::webhook::CapturedWebhook, index: u
     // Request body (truncated for large payloads)
     if !webhook.request_body.is_empty() {
         install_ui::detail("");
-        install_ui::detail_line(crate::install_ui::terminal_line!(
+        install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
             "  {}",
             install_ui::section("Request Body:")
         ));
@@ -3125,7 +3126,7 @@ fn print_webhook_detail(webhook: &lpm_tunnel::webhook::CapturedWebhook, index: u
                 install_ui::detail_untrusted(&format_untrusted_block_line("    ", line));
             }
             if lines.len() > 40 {
-                install_ui::detail_line(crate::install_ui::terminal_line!(
+                install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
                     "    {}",
                     install_ui::dim(&format!("... ({} more lines)", lines.len() - 40))
                 ));
@@ -3138,7 +3139,7 @@ fn print_webhook_detail(webhook: &lpm_tunnel::webhook::CapturedWebhook, index: u
             for line in body_str[..preview_end].lines() {
                 install_ui::detail_untrusted(&format_untrusted_block_line("    ", line));
             }
-            install_ui::detail_line(crate::install_ui::terminal_line!(
+            install_ui::detail_line(lpm_cli_ui::install_ui::terminal_line!(
                 "    {}",
                 install_ui::dim(&format!("... ({} bytes total)", webhook.request_body.len()))
             ));

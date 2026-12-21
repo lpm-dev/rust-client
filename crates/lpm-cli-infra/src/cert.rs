@@ -1,4 +1,4 @@
-use crate::install_ui;
+use lpm_cli_ui::install_ui;
 use lpm_common::LpmError;
 use std::path::{Path, PathBuf};
 
@@ -254,7 +254,7 @@ fn run_uninstall(json_output: bool) -> Result<(), LpmError> {
 /// What the elevated certificate-trust helper does to the Windows Root
 /// store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum CertStoreAction {
+pub enum CertStoreAction {
     Add,
     Remove,
 }
@@ -263,13 +263,13 @@ pub(crate) enum CertStoreAction {
 /// and the commands that set up HTTPS: adds `certificate`, its DER in
 /// base64, which must have the SHA-256 fingerprint `sha256`, or removes the
 /// one with the SHA-1 thumbprint `sha1`.
-pub(crate) fn run_internal_cert_store(
+pub fn run_internal_cert_store(
     action: CertStoreAction,
     certificate: Option<&str>,
     sha256: Option<&str>,
     sha1: Option<&str>,
 ) -> Result<(), LpmError> {
-    crate::privilege::require_effective_root("certificate-trust")?;
+    lpm_cli_approval::privilege::require_effective_root("certificate-trust")?;
     #[cfg(windows)]
     match cert_store_request(action, certificate, sha256, sha1)? {
         CertStoreRequest::Add { der, sha256 } => {
@@ -286,6 +286,22 @@ pub(crate) fn run_internal_cert_store(
             "the certificate-trust helper changes the Windows Root store only".into(),
         ))
     }
+}
+
+#[derive(clap::Args)]
+pub struct InternalCertStoreArgs {
+    #[arg(value_enum)]
+    pub action: CertStoreAction,
+    /// The certificate to add, its DER in base64: given by value, so the
+    /// elevated helper opens no file whoever started it names.
+    #[arg(long, value_name = "BASE64", required_if_eq("action", "add"))]
+    pub certificate: Option<String>,
+    /// The SHA-256 fingerprint, in hex, the added certificate must have.
+    #[arg(long, required_if_eq("action", "add"))]
+    pub sha256: Option<String>,
+    /// The SHA-1 thumbprint, in hex, of the certificate to remove.
+    #[arg(long, required_if_eq("action", "remove"))]
+    pub sha1: Option<String>,
 }
 
 /// What `internal-cert-store`'s arguments ask for.
@@ -329,21 +345,21 @@ fn cert_store_request(
 /// script among them, could replace it or plant a DLL beside it for the
 /// elevated run to load; there LPM elevates certutil, as before.
 #[cfg(windows)]
-pub(crate) fn change_windows_root_store_through_helper(
+pub fn change_windows_root_store_through_helper(
     change: &lpm_cert::trust::WindowsRootStoreChange,
 ) -> Result<(), LpmError> {
-    if crate::privilege::is_elevated() {
+    if lpm_cli_approval::privilege::is_elevated() {
         return lpm_cert::trust::apply_windows_root_store_change(change);
     }
     // The path checked is the path elevated: resolved, it holds no link the
     // user could repoint between the check and the prompt.
     let helper = std::env::current_exe()
         .ok()
-        .and_then(|exe| crate::commands::self_update::administrators_only_path(&exe));
+        .and_then(|exe| lpm_cli_self_update::self_update::administrators_only_path(&exe));
     let Some(helper) = helper else {
         return lpm_cert::trust::change_windows_root_store_with_certutil(change);
     };
-    crate::elevation::run_exe_helper(
+    lpm_cli_approval::elevation::run_exe_helper(
         &helper,
         &internal_cert_store_args(change)?,
         "Password for LPM certificate trust: ",
@@ -555,7 +571,7 @@ fn validate_rotation_runtime_safety(
 fn print_field<T: install_ui::TerminalValue>(label: &'static str, value: T) {
     println!(
         "{}",
-        crate::install_ui::terminal_line!(
+        lpm_cli_ui::install_ui::terminal_line!(
             "  {} {}",
             install_ui::dim(&format!("{label:<10}")),
             value
@@ -640,12 +656,22 @@ mod tests {
             );
             let line = format!(
                 r#""C:\Program Files\LPM\lpm.exe" {}"#,
-                crate::elevation::quote_windows_args(&args)
+                lpm_cli_approval::elevation::quote_windows_args(&args)
             );
-            let cli = crate::cli::Cli::try_parse_from(split(&line)).unwrap();
-            let Some(crate::cli::Commands::InternalCertStore(args)) = cli.command else {
-                panic!("{line} is not internal-cert-store");
-            };
+            #[derive(clap::Parser)]
+            struct HelperCli {
+                #[command(subcommand)]
+                command: HelperCommand,
+            }
+
+            #[derive(clap::Subcommand)]
+            enum HelperCommand {
+                #[command(name = "internal-cert-store")]
+                InternalCertStore(InternalCertStoreArgs),
+            }
+
+            let cli = HelperCli::try_parse_from(split(&line)).unwrap();
+            let HelperCommand::InternalCertStore(args) = cli.command;
             let parsed = cert_store_request(
                 args.action,
                 args.certificate.as_deref(),

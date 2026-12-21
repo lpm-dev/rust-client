@@ -1,0 +1,60 @@
+#[cfg(not(test))]
+pub(crate) use lpm_sigstore::sigstore_verify::*;
+
+#[cfg(test)]
+pub(crate) use lpm_sigstore::sigstore_verify::{
+    IdentityExpectations, TrustRefresh, VerifiedProvenance, VerifyOptions,
+    extract_subject_digest_from_statement,
+};
+
+#[cfg(test)]
+pub(crate) async fn verify_sigstore_bundle_refreshing(
+    body: &[u8],
+    expectations: &IdentityExpectations,
+    options: VerifyOptions,
+    refresh: TrustRefresh,
+) -> Result<VerifiedProvenance, lpm_sigstore::sigstore_verify::VerifyError> {
+    lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
+    lpm_sigstore::sigstore_verify::verify_sigstore_bundle_refreshing(
+        body,
+        expectations,
+        options,
+        refresh,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn infra_unit_tests_isolate_global_sigstore_trust_store_from_cache_and_network() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_owned())),
+            ("LPM_SIGSTORE_TUF_URL_OVERRIDE", Some(server.uri().into())),
+        ]);
+        let fixture = include_bytes!(
+            "../../lpm-sigstore/tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json"
+        );
+
+        let result = verify_sigstore_bundle_refreshing(
+            fixture,
+            &IdentityExpectations::none(),
+            VerifyOptions::strict(),
+            TrustRefresh::WhenMissing,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "built-in root verification must succeed without hitting mock TUF: {result:?}"
+        );
+    }
+}

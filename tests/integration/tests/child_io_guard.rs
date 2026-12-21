@@ -45,12 +45,12 @@ const AUDITED_NON_PIPED_OUTPUT_STDIO_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Shared OS service install helper redirects stdout to stderr, no Vault env.
     (
-        "crates/lpm-cli/src/user_service.rs",
+        "crates/lpm-cli-infra/src/user_service.rs",
         "run_checked_inherited",
     ),
     // Background proxy daemon redirects stdout/stderr to dedicated log files, no Vault env.
     (
-        "crates/lpm-cli/src/commands/proxy/mod.rs",
+        "crates/lpm-cli-infra/src/proxy/mod.rs",
         "start_proxy_service",
     ),
     // Swift manifest helper pipes stdout/stderr via `std::io::pipe()`, no Vault env.
@@ -197,21 +197,24 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Background proxy daemon launcher (stdio redirected to log files), no Vault env.
     (
-        "crates/lpm-cli/src/commands/proxy/mod.rs",
+        "crates/lpm-cli-infra/src/proxy/mod.rs",
         "start_proxy_service",
     ),
     // Background proxy daemon `Command::spawn` function pointer (log files), no Vault env.
     (
-        "crates/lpm-cli/src/commands/proxy/mod.rs",
+        "crates/lpm-cli-infra/src/proxy/mod.rs",
         "spawn_detached_daemon",
     ),
     // MCP local tool runner `Command::spawn` function pointer (captured & masked via `CaptureSession`).
     ("crates/lpm-cli-mcp/src/local_tools.rs", "new"),
     // Shared OS service helper (`sudo`/`runas`/`launchctl`/`systemctl`/`schtasks`), no Vault env.
-    ("crates/lpm-cli/src/user_service.rs", "run_checked_status"),
+    (
+        "crates/lpm-cli-infra/src/user_service.rs",
+        "run_checked_status",
+    ),
     // Privileged `tee` helper writing root config files (`stdout(null)`), no Vault env.
     (
-        "crates/lpm-cli/src/commands/proxy/root_fs.rs",
+        "crates/lpm-cli-infra/src/proxy/root_fs.rs",
         "stream_as_root",
     ),
     // OS native security approval helper (TouchID/Polkit/Hello), no Vault env.
@@ -226,17 +229,17 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // User crontab writer (`crontab -`, piped stdio), no Vault env.
     (
-        "crates/lpm-cli/src/commands/cron/platform.rs",
+        "crates/lpm-cli-infra/src/cron/platform.rs",
         "write_user_crontab",
     ),
     // Unattended cron job launcher (null stdin, piped stdout/stderr masked via `ActiveStreamMasker`).
     (
-        "crates/lpm-cli/src/commands/cron/runner.rs",
+        "crates/lpm-cli-infra/src/cron/runner.rs",
         "run_child_with_timeout_and_logs",
     ),
     // Detached cron runner launcher (`lpm internal-cron-run`, null stdio), no Vault env.
     (
-        "crates/lpm-cli/src/commands/cron/tick.rs",
+        "crates/lpm-cli-infra/src/cron/tick.rs",
         "spawn_detached_runner",
     ),
 ];

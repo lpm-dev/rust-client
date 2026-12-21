@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) const CRON_SERVICE_LABEL: &str = "dev.lpm.cron";
+pub const CRON_SERVICE_LABEL: &str = "dev.lpm.cron";
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) const LINUX_CRON_UNIT_BASE: &str = "lpm-cron";
+pub const LINUX_CRON_UNIT_BASE: &str = "lpm-cron";
 #[cfg(any(test, target_os = "linux"))]
 const CRONTAB_BEGIN_MARKER: &str = "# >>> lpm cron (do not edit) >>>";
 #[cfg(any(test, target_os = "linux"))]
@@ -41,7 +41,7 @@ fn home_dispatcher_suffix(lpm_home: &Path) -> Option<String> {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) fn macos_cron_service_label(lpm_home: &Path) -> String {
+pub fn macos_cron_service_label(lpm_home: &Path) -> String {
     match home_dispatcher_suffix(lpm_home) {
         None => CRON_SERVICE_LABEL.to_string(),
         Some(suffix) => format!("{CRON_SERVICE_LABEL}.{suffix}"),
@@ -49,7 +49,7 @@ pub(crate) fn macos_cron_service_label(lpm_home: &Path) -> String {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn linux_cron_unit_base(lpm_home: &Path) -> String {
+pub fn linux_cron_unit_base(lpm_home: &Path) -> String {
     match home_dispatcher_suffix(lpm_home) {
         None => LINUX_CRON_UNIT_BASE.to_string(),
         Some(suffix) => format!("{LINUX_CRON_UNIT_BASE}-{suffix}"),
@@ -57,7 +57,7 @@ pub(crate) fn linux_cron_unit_base(lpm_home: &Path) -> String {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn linux_crontab_markers(lpm_home: &Path) -> (String, String) {
+pub fn linux_crontab_markers(lpm_home: &Path) -> (String, String) {
     match home_dispatcher_suffix(lpm_home) {
         None => (
             CRONTAB_BEGIN_MARKER.to_string(),
@@ -73,7 +73,7 @@ pub(crate) fn linux_crontab_markers(lpm_home: &Path) -> (String, String) {
 /// Which OS scheduler backend is active for this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum SchedulerBackendKind {
+pub enum SchedulerBackendKind {
     Launchd,
     SystemdUser,
     Crontab,
@@ -82,7 +82,7 @@ pub(crate) enum SchedulerBackendKind {
 }
 
 impl SchedulerBackendKind {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Launchd => "launchd",
             Self::SystemdUser => "systemd-user",
@@ -95,7 +95,7 @@ impl SchedulerBackendKind {
 
 /// Summary of the OS scheduler sync action performed.
 #[derive(Debug, Clone)]
-pub(crate) struct DispatcherSyncOutcome {
+pub struct DispatcherSyncOutcome {
     pub backend: SchedulerBackendKind,
     pub installed: bool,
     pub executable: PathBuf,
@@ -104,7 +104,7 @@ pub(crate) struct DispatcherSyncOutcome {
 
 /// Inspection status of the OS dispatcher entry (used by `lpm doctor` and `lpm cron repair`).
 #[derive(Debug, Clone)]
-pub(crate) struct DispatcherInspection {
+pub struct DispatcherInspection {
     pub backend: SchedulerBackendKind,
     pub installed: bool,
     pub registered_exe: Option<PathBuf>,
@@ -118,11 +118,11 @@ pub(crate) struct DispatcherInspection {
 /// `/opt/homebrew/bin/lpm` instead of `/opt/homebrew/Cellar/lpm/<ver>/bin/lpm`)
 /// when it points to the same file as `current_exe()`, falling back to
 /// `current_exe()`.
-pub(crate) fn resolve_stable_exe(lpm_home: &Path) -> Result<PathBuf, LpmError> {
+pub fn resolve_stable_exe(lpm_home: &Path) -> Result<PathBuf, LpmError> {
     resolve_stable_exe_with_hint(lpm_home, None)
 }
 
-pub(crate) fn resolve_stable_exe_with_hint(
+pub fn resolve_stable_exe_with_hint(
     lpm_home: &Path,
     preferred: Option<&Path>,
 ) -> Result<PathBuf, LpmError> {
@@ -183,7 +183,7 @@ fn same_executable(candidate: &Path, current_canonical: &Path) -> bool {
 /// Returns the macOS TCC-protected folder name if `path` resides under
 /// `~/Documents`, `~/Desktop`, or `~/Downloads` (where background LaunchAgents
 /// fail with `EPERM` unless folder consent has been granted).
-pub(crate) fn macos_tcc_protected_folder(path: &Path) -> Option<&'static str> {
+pub fn macos_tcc_protected_folder(path: &Path) -> Option<&'static str> {
     let home = dirs::home_dir()?;
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     for (folder, label) in [
@@ -204,14 +204,14 @@ pub(crate) fn macos_tcc_protected_folder(path: &Path) -> Option<&'static str> {
 ///
 /// Honors `LPM_CRON_SKIP_OS_SYNC=1` for isolated unit/workflow test suites that
 /// exercise registry/tick/runner behavior without mutating the host scheduler.
-pub(crate) fn sync_os_dispatcher(
+pub fn sync_os_dispatcher(
     lpm_home: &Path,
     hints: &WakeHints,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
     sync_os_dispatcher_with_exe(lpm_home, hints, None)
 }
 
-pub(crate) fn sync_os_dispatcher_with_exe(
+pub fn sync_os_dispatcher_with_exe(
     lpm_home: &Path,
     hints: &WakeHints,
     preferred_exe: Option<&Path>,
@@ -229,11 +229,11 @@ pub(crate) fn sync_os_dispatcher_with_exe(
     sync_os_dispatcher_platform(lpm_home, &exe, hints)
 }
 
-pub(crate) fn inspect_os_dispatcher(lpm_home: &Path) -> DispatcherInspection {
+pub fn inspect_os_dispatcher(lpm_home: &Path) -> DispatcherInspection {
     inspect_os_dispatcher_platform(lpm_home)
 }
 
-pub(crate) fn detect_backend_kind() -> SchedulerBackendKind {
+pub fn detect_backend_kind() -> SchedulerBackendKind {
     #[cfg(target_os = "macos")]
     {
         SchedulerBackendKind::Launchd
@@ -340,7 +340,7 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) fn render_macos_cron_plist(
+pub fn render_macos_cron_plist(
     label: &str,
     exe: &Path,
     lpm_home: &Path,
@@ -717,7 +717,7 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn render_linux_cron_service(
+pub fn render_linux_cron_service(
     exe: &Path,
     lpm_home: &Path,
     stdout_log: &Path,
@@ -748,7 +748,7 @@ StandardError=append:{stderr_log}
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn render_linux_cron_timer(unit_base: &str, hints: &WakeHints) -> String {
+pub fn render_linux_cron_timer(unit_base: &str, hints: &WakeHints) -> String {
     let mut calendars = String::new();
     match hints {
         WakeHints::Empty | WakeHints::EveryMinute => {
@@ -784,7 +784,7 @@ WantedBy=timers.target
 /// Never emits `MAILTO=` in the crontab itself; output is redirected here so
 /// the user's other crontab lines keep their own mail configuration intact.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn render_crontab_launcher(
+pub fn render_crontab_launcher(
     exe: &Path,
     lpm_home: &Path,
     stdout_log: &Path,
@@ -804,7 +804,7 @@ pub(crate) fn render_crontab_launcher(
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn render_crontab_block(
+pub fn render_crontab_block(
     launcher_path: &Path,
     begin_marker: &str,
     end_marker: &str,
@@ -841,7 +841,7 @@ pub(crate) fn render_crontab_block(
 /// user's crontab while preserving every other line byte-for-byte. Refuses to
 /// strip an unmatched begin marker so user entries can never be deleted.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn replace_crontab_block(
+pub fn replace_crontab_block(
     existing: &str,
     begin_marker: &str,
     end_marker: &str,
@@ -917,7 +917,7 @@ fn parse_launcher_exec_exe(script: &str) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 #[cfg(any(test, windows))]
-pub(crate) fn windows_cron_task_name(user_sid: &str, lpm_home: &Path) -> String {
+pub fn windows_cron_task_name(user_sid: &str, lpm_home: &Path) -> String {
     match home_dispatcher_suffix(lpm_home) {
         None => format!(r"\LPM Cron ({user_sid})"),
         Some(suffix) => format!(r"\LPM Cron ({user_sid}-{suffix})"),
@@ -930,7 +930,7 @@ fn sync_os_dispatcher_platform(
     exe: &Path,
     hints: &WakeHints,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
-    if crate::privilege::is_elevated_over_a_limited_token() {
+    if lpm_cli_approval::privilege::is_elevated_over_a_limited_token() {
         return Err(LpmError::Cron {
             code: "cron.backend_unavailable",
             message: "run `lpm cron` from a normal (non-administrator) terminal so the Task Scheduler entry runs with your user token".into(),
@@ -1025,7 +1025,7 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
 /// at most 47 calendar triggers, falling back to a single repeating `PT1M`
 /// trigger when more wake times are needed).
 #[cfg(any(test, windows))]
-pub(crate) fn render_windows_cron_task_xml(
+pub fn render_windows_cron_task_xml(
     exe: &Path,
     lpm_home: &Path,
     user_sid: &str,
@@ -1187,7 +1187,7 @@ fn inspect_os_dispatcher_platform(_lpm_home: &Path) -> DispatcherInspection {
     }
 }
 
-pub(crate) fn cron_err_to_lpm(error: lpm_cron::CronError) -> LpmError {
+pub fn cron_err_to_lpm(error: lpm_cron::CronError) -> LpmError {
     let code = error.code();
     LpmError::Cron {
         code,

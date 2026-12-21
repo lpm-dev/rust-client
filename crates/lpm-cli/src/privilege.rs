@@ -2,11 +2,7 @@ use lpm_common::LpmError;
 
 use crate::cli::Commands;
 
-pub(crate) use lpm_cli_approval::privilege::{
-    ensure_user_invocation_allowed, require_effective_root,
-};
-#[cfg(windows)]
-pub(crate) use lpm_cli_approval::privilege::{is_elevated, is_elevated_over_a_limited_token};
+pub(crate) use lpm_cli_approval::privilege::ensure_user_invocation_allowed;
 
 pub(crate) fn ensure_command_allowed(command: &Commands) -> Result<(), LpmError> {
     lpm_cli_approval::privilege::ensure_command_allowed_if_helper(is_privileged_helper(command))

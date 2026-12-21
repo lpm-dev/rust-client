@@ -2,18 +2,18 @@
 //! per-user OS scheduler dispatcher (`dev.lpm.cron`, `lpm-cron.timer`, or
 //! `\LPM Cron (<SID>)`).
 
-pub(crate) mod ops;
-pub(crate) mod platform;
-pub(crate) mod runner;
-pub(crate) mod tick;
+pub mod ops;
+pub mod platform;
+pub mod runner;
+pub mod tick;
 
-use crate::cli::args::cron::{
+use crate::cron_args::{
     CronAction, CronArgs, CronListArgs, InternalCronRunArgs, InternalCronTickArgs,
 };
 use lpm_common::{LpmError, LpmRoot};
 use lpm_cron::{CronStore, RunTrigger, compile_wake_hints};
 
-pub(crate) fn run(args: CronArgs, json_output: bool) -> Result<(), LpmError> {
+pub fn run(args: CronArgs, json_output: bool) -> Result<(), LpmError> {
     match args.action {
         None => ops::cmd_list(
             CronListArgs {
@@ -36,7 +36,7 @@ pub(crate) fn run(args: CronArgs, json_output: bool) -> Result<(), LpmError> {
     }
 }
 
-pub(crate) fn run_internal_tick(args: InternalCronTickArgs) -> Result<(), LpmError> {
+pub fn run_internal_tick(args: InternalCronTickArgs) -> Result<(), LpmError> {
     let code = tick::run_tick_sync(&args.home, args.now);
     if code == 0 {
         Ok(())
@@ -45,7 +45,7 @@ pub(crate) fn run_internal_tick(args: InternalCronTickArgs) -> Result<(), LpmErr
     }
 }
 
-pub(crate) fn run_internal_run(args: InternalCronRunArgs) -> Result<(), LpmError> {
+pub fn run_internal_run(args: InternalCronRunArgs) -> Result<(), LpmError> {
     let trigger = match args.trigger.as_str() {
         "catch_up" => RunTrigger::CatchUp,
         "manual" => RunTrigger::Manual,
@@ -63,7 +63,7 @@ pub(crate) fn run_internal_run(args: InternalCronRunArgs) -> Result<(), LpmError
 /// `lpm self-update` when enabled cron jobs exist. Uses `preferred_exe`
 /// captured prior to binary replacement so Linux `/proc/self/exe (deleted)`
 /// paths are never written into OS manifests.
-pub(crate) fn repair_dispatcher_after_self_update(preferred_exe: Option<&std::path::Path>) {
+pub fn repair_dispatcher_after_self_update(preferred_exe: Option<&std::path::Path>) {
     let Ok(root) = LpmRoot::from_env() else {
         return;
     };

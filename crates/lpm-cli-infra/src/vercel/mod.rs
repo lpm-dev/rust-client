@@ -2,7 +2,7 @@
 //! provider and `lpm env oidc allow --provider=vercel` use it, and the login
 //! `lpm login --vercel` stores.
 
-pub(crate) mod oauth;
+pub mod oauth;
 
 use lpm_auth::AuthStorageBackend;
 use serde::{Deserialize, Serialize};
@@ -10,18 +10,18 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Vercel's REST API, which also serves Remote Cache under `/v8`.
-pub(crate) const API: &str = "https://api.vercel.com";
+pub const API: &str = "https://api.vercel.com";
 /// Points LPM at another Vercel API, such as a test server. A token LPM
 /// stores is never sent there; only one from the environment or `--token`.
-pub(crate) const API_OVERRIDE: &str = "LPM_VERCEL_API_URL";
+pub const API_OVERRIDE: &str = "LPM_VERCEL_API_URL";
 /// Where a Vercel account creates the access token `lpm login --vercel` asks for.
-pub(crate) const TOKENS_PAGE: &str = "https://vercel.com/account/settings/tokens";
+pub const TOKENS_PAGE: &str = "https://vercel.com/account/settings/tokens";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Vercel's API, or the `LPM_VERCEL_API_URL` override's, without a
 /// trailing slash.
-pub(crate) fn api_base() -> Result<String, String> {
+pub fn api_base() -> Result<String, String> {
     let Some(url) = std::env::var(API_OVERRIDE)
         .ok()
         .map(|url| url.trim().to_owned())
@@ -29,7 +29,7 @@ pub(crate) fn api_base() -> Result<String, String> {
     else {
         return Ok(API.to_string());
     };
-    if !crate::release_lookup::accept_override(&url) {
+    if !lpm_cli_self_update::release_lookup::accept_override(&url) {
         return Err(format!(
             "{API_OVERRIDE} must be an HTTPS URL, or HTTP to a loopback address, without credentials"
         ));
@@ -45,7 +45,7 @@ pub(crate) fn api_base() -> Result<String, String> {
 }
 
 /// Whether a stored login may be sent to `base`: only to Vercel's own API.
-pub(crate) fn takes_stored_login(base: &str) -> Result<(), String> {
+pub fn takes_stored_login(base: &str) -> Result<(), String> {
     if base == API {
         Ok(())
     } else {
@@ -57,19 +57,19 @@ pub(crate) fn takes_stored_login(base: &str) -> Result<(), String> {
 
 /// A Vercel team, by the ID requests name it with and the slug people know.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Team {
-    pub(crate) id: String,
-    pub(crate) slug: String,
+pub struct Team {
+    pub id: String,
+    pub slug: String,
 }
 
 /// Whose login it is, and the team its requests name when the project
 /// names none: the one team a token is scoped to, or the team chosen at a
 /// browser login.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Account {
-    pub(crate) username: String,
+pub struct Account {
+    pub username: String,
     #[serde(default)]
-    pub(crate) team: Option<Team>,
+    pub team: Option<Team>,
 }
 
 /// The login `lpm login --vercel` stores: an access token pasted in, or a
@@ -77,7 +77,7 @@ pub(crate) struct Account {
 /// refresh token works once.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum StoredLogin {
+pub enum StoredLogin {
     Token {
         token: String,
         account: Account,
@@ -93,14 +93,14 @@ pub(crate) enum StoredLogin {
 }
 
 impl StoredLogin {
-    pub(crate) fn account(&self) -> &Account {
+    pub fn account(&self) -> &Account {
         match self {
             Self::Token { account, .. } | Self::Oauth { account, .. } => account,
         }
     }
 
     /// How `whoami` and `lpm config vercel` describe it.
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         let kind = match self {
             Self::Token { .. } => "access token",
             Self::Oauth { .. } => "browser login",
@@ -114,7 +114,7 @@ impl StoredLogin {
 }
 
 /// The login `lpm login --vercel` stored, if any, and where.
-pub(crate) fn stored_login() -> Result<Option<(StoredLogin, AuthStorageBackend)>, String> {
+pub fn stored_login() -> Result<Option<(StoredLogin, AuthStorageBackend)>, String> {
     let Some((serialized, backend)) = lpm_auth::stored_vercel_login() else {
         return Ok(None);
     };
@@ -128,7 +128,7 @@ pub(crate) fn stored_login() -> Result<Option<(StoredLogin, AuthStorageBackend)>
 /// Runs `change` under the lock every refresh of a browser login holds while
 /// it reads, refreshes, and stores the login, so a refresh in flight can't
 /// store its login back over a logout or a newer login.
-pub(crate) async fn with_login_lock<T>(
+pub async fn with_login_lock<T>(
     change: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
     let lock = lpm_auth::vercel_login_lock_path()?;
@@ -139,7 +139,7 @@ pub(crate) async fn with_login_lock<T>(
     .map_err(|error| format!("failed to lock the Vercel login: {error}"))?
 }
 
-pub(crate) fn store_login(login: &StoredLogin) -> Result<AuthStorageBackend, String> {
+pub fn store_login(login: &StoredLogin) -> Result<AuthStorageBackend, String> {
     let serialized = serde_json::to_string(login)
         .map_err(|error| format!("failed to encode the Vercel login: {error}"))?;
     lpm_auth::set_vercel_login_with_backend(&serialized)
@@ -148,11 +148,11 @@ pub(crate) fn store_login(login: &StoredLogin) -> Result<AuthStorageBackend, Str
 /// What a token is: whose, the team it is scoped to if it is scoped to one,
 /// every team it reaches, and that team's Remote Cache status.
 #[derive(Debug)]
-pub(crate) struct TokenDescription {
-    pub(crate) username: String,
-    pub(crate) scoped_team: Option<Team>,
-    pub(crate) teams: Vec<Team>,
-    pub(crate) remote_cache: Option<String>,
+pub struct TokenDescription {
+    pub username: String,
+    pub scoped_team: Option<Team>,
+    pub teams: Vec<Team>,
+    pub remote_cache: Option<String>,
 }
 
 static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
@@ -171,13 +171,13 @@ static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
         .map_err(|error| format!("failed to initialize the Vercel HTTP client: {error}"))
 });
 
-pub(crate) fn client() -> Result<&'static reqwest::Client, String> {
+pub fn client() -> Result<&'static reqwest::Client, String> {
     CLIENT.as_ref().map_err(Clone::clone)
 }
 
 /// Why a request to Vercel's API failed.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ApiError {
+pub enum ApiError {
     /// The request never got a usable answer: the network failed, or Vercel
     /// was down or busy.
     Unreachable(String),
@@ -203,15 +203,15 @@ impl std::fmt::Display for ApiError {
 
 /// The environment variable that hands LPM a Vercel access token for
 /// Vercel's REST API, as it does Vercel's own CLI.
-pub(crate) const TOKEN_ENV: &str = "VERCEL_TOKEN";
+pub const TOKEN_ENV: &str = "VERCEL_TOKEN";
 
 /// What messages call the login `lpm login --vercel` stored.
-pub(crate) const STORED_LOGIN: &str = "your `lpm login --vercel` login";
+pub const STORED_LOGIN: &str = "your `lpm login --vercel` login";
 
 /// A credential for Vercel's REST API: an access token sent as it is, or a
 /// browser login's session, whose access token is refreshed shortly before
 /// it expires and once more after Vercel turns it down.
-pub(crate) enum ApiCredential {
+pub enum ApiCredential {
     /// `VERCEL_TOKEN`.
     Variable(String),
     /// An access token `lpm login --vercel` stored.
@@ -221,7 +221,7 @@ pub(crate) enum ApiCredential {
 
 impl ApiCredential {
     /// The credential `login` holds, for Vercel's own API only.
-    pub(crate) fn from_login(login: StoredLogin) -> Self {
+    pub fn from_login(login: StoredLogin) -> Self {
         match login {
             StoredLogin::Token { token, .. } => Self::StoredToken(token),
             StoredLogin::Oauth {
@@ -237,7 +237,7 @@ impl ApiCredential {
     }
 
     /// What messages call it.
-    pub(crate) fn source(&self) -> &'static str {
+    pub fn source(&self) -> &'static str {
         match self {
             Self::Variable(_) => TOKEN_ENV,
             Self::StoredToken(_) | Self::BrowserLogin(_) => STORED_LOGIN,
@@ -264,7 +264,7 @@ impl ApiCredential {
 
 /// Why no credential for Vercel's API could be had.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CredentialError {
+pub enum CredentialError {
     /// `VERCEL_TOKEN` holds something that isn't a token.
     Invalid(String),
     /// The login `lpm login --vercel` stored can't be read.
@@ -274,7 +274,7 @@ pub(crate) enum CredentialError {
 /// `VERCEL_TOKEN` for `base`, else the login `lpm login --vercel` stored,
 /// which goes only to Vercel's own API; `None` when there is neither, or
 /// only a stored login while `LPM_VERCEL_API_URL` points elsewhere.
-pub(crate) fn api_credential(base: &str) -> Result<Option<ApiCredential>, CredentialError> {
+pub fn api_credential(base: &str) -> Result<Option<ApiCredential>, CredentialError> {
     if let Some(token) = std::env::var(TOKEN_ENV)
         .ok()
         .map(|token| token.trim().to_owned())
@@ -318,7 +318,7 @@ async fn get_json_with(
 /// How a request names the team it acts for: by ID, or by the slug people
 /// know it by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TeamSelector<'a> {
+pub enum TeamSelector<'a> {
     Id(&'a str),
     Slug(&'a str),
 }
@@ -334,15 +334,15 @@ impl TeamSelector<'_> {
 
 /// A project as Vercel's API describes it.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Project {
-    pub(crate) id: String,
-    pub(crate) name: String,
+pub struct Project {
+    pub id: String,
+    pub name: String,
     /// The ID of the team that owns it.
-    pub(crate) account_id: String,
+    pub account_id: String,
 }
 
 /// The project `project`, an ID or a name, of `team`.
-pub(crate) async fn project(
+pub async fn project(
     base: &str,
     credential: &ApiCredential,
     project: &str,
@@ -362,11 +362,7 @@ pub(crate) async fn project(
 }
 
 /// The team `team_id`, for its slug.
-pub(crate) async fn team(
-    base: &str,
-    credential: &ApiCredential,
-    team_id: &str,
-) -> Result<Team, ApiError> {
+pub async fn team(base: &str, credential: &ApiCredential, team_id: &str) -> Result<Team, ApiError> {
     let path = format!("/v2/teams/{}", urlencoding::encode(team_id));
     let answer = get_json_with(base, &path, credential).await?;
     Ok(Team {
@@ -377,16 +373,16 @@ pub(crate) async fn team(
 
 /// A custom environment of a project as Vercel's API describes it.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CustomEnvironment {
-    pub(crate) id: String,
-    pub(crate) slug: String,
-    pub(crate) branch_matcher: BranchMatcher,
+pub struct CustomEnvironment {
+    pub id: String,
+    pub slug: String,
+    pub branch_matcher: BranchMatcher,
 }
 
 /// The branches whose pushes build in a custom environment, as its
 /// `branchMatcher` says.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum BranchMatcher {
+pub enum BranchMatcher {
     /// It tracks no branch.
     None,
     /// Vercel's `type` (`equals`, `startsWith` or `endsWith`) and pattern.
@@ -412,7 +408,7 @@ impl BranchMatcher {
 
 /// The custom environment `environment`, an ID or a name, of the project
 /// `project_id` that `team_id` owns.
-pub(crate) async fn custom_environment(
+pub async fn custom_environment(
     base: &str,
     credential: &ApiCredential,
     project_id: &str,
@@ -498,7 +494,7 @@ fn classify(status: reqwest::StatusCode, refusal: String, body: &serde_json::Val
 
 /// Asks Vercel about `token`, as `lpm login --vercel` does before it stores
 /// it. Fails when Vercel refuses the token.
-pub(crate) async fn describe_token(base: &str, token: &str) -> Result<TokenDescription, ApiError> {
+pub async fn describe_token(base: &str, token: &str) -> Result<TokenDescription, ApiError> {
     let user = get_json(base, "/v2/user", token).await?;
     let username = user["user"]["username"]
         .as_str()
@@ -646,17 +642,13 @@ async fn get_json_status(
 
 /// Vercel's reason for refusing a request, from `{"error": {"message",
 /// "invalidToken"}}`, with any text that repeats one of `secrets` cut out.
-pub(crate) fn refusal(
-    status: reqwest::StatusCode,
-    body: &serde_json::Value,
-    secrets: &[&str],
-) -> String {
+pub fn refusal(status: reqwest::StatusCode, body: &serde_json::Value, secrets: &[&str]) -> String {
     if body["error"]["invalidToken"].as_bool() == Some(true) {
         return "the token isn't valid or has expired".into();
     }
     let message = body["error"]["message"]
         .as_str()
-        .map(|message| crate::outbound_http::server_text(message, secrets))
+        .map(|message| lpm_registry::server_text(message, secrets))
         .filter(|message| !message.is_empty());
     match message {
         Some(message) => format!("HTTP {}: {message}", status.as_u16()),
@@ -664,7 +656,7 @@ pub(crate) fn refusal(
     }
 }
 
-pub(crate) async fn read_capped(response: reqwest::Response) -> Result<Vec<u8>, String> {
+pub async fn read_capped(response: reqwest::Response) -> Result<Vec<u8>, String> {
     read_capped_body(response)
         .await
         .map_err(|error| error.to_string())
@@ -844,9 +836,11 @@ mod tests {
 
     /// An LPM home of its own, with file-backed credentials, and `VERCEL_TOKEN`
     /// set to `token` or unset.
-    fn isolated_home(token: Option<&str>) -> (crate::test_env::ScopedEnv, tempfile::TempDir) {
+    fn isolated_home(
+        token: Option<&str>,
+    ) -> (lpm_cli_test_support::test_env::ScopedEnv, tempfile::TempDir) {
         let home = tempfile::tempdir().unwrap();
-        let env = crate::test_env::ScopedEnv::update([
+        let env = lpm_cli_test_support::test_env::ScopedEnv::update([
             ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
             ("LPM_FORCE_FILE_AUTH", Some("1".into())),
             (TOKEN_ENV, token.map(Into::into)),

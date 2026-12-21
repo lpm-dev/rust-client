@@ -57,7 +57,7 @@ pub fn status_for_project(
 }
 
 pub(super) fn local_task_cache_size(path: &Path) -> Result<u64, LpmError> {
-    match crate::commands::cache::dir_size(path) {
+    match lpm_cli_cache::cache::dir_size(path) {
         Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(LpmError::Task(format!(
@@ -103,7 +103,7 @@ pub fn print_cache_status_human(status: &CacheStatus) {
     println!("{}", install_ui::section("Local cache"));
     println!(
         "{}",
-        crate::install_ui::terminal_line!(
+        lpm_cli_ui::install_ui::terminal_line!(
             "  {} {}",
             cache_status_label("path"),
             status.local_path.display().to_string()
@@ -111,7 +111,7 @@ pub fn print_cache_status_human(status: &CacheStatus) {
     );
     println!(
         "{}",
-        crate::install_ui::terminal_line!(
+        lpm_cli_ui::install_ui::terminal_line!(
             "  {} {}",
             cache_status_label("size"),
             format_bytes(status.local_bytes)
@@ -127,13 +127,17 @@ pub fn print_cache_status_human(status: &CacheStatus) {
     };
     println!(
         "{}",
-        crate::install_ui::terminal_line!("  {} {}", cache_status_label("enabled"), enabled_value)
+        lpm_cli_ui::install_ui::terminal_line!(
+            "  {} {}",
+            cache_status_label("enabled"),
+            enabled_value
+        )
     );
     if status.remote.enabled {
         if let Some(provider) = status.remote.provider {
             println!(
                 "{}",
-                crate::install_ui::terminal_line!(
+                lpm_cli_ui::install_ui::terminal_line!(
                     "  {} {}",
                     cache_status_label("provider"),
                     provider.as_str()
@@ -149,7 +153,7 @@ pub fn print_cache_status_human(status: &CacheStatus) {
         };
         println!(
             "{}",
-            crate::install_ui::terminal_line!(
+            lpm_cli_ui::install_ui::terminal_line!(
                 "  {} {}",
                 cache_status_label("status"),
                 status_value
@@ -158,7 +162,7 @@ pub fn print_cache_status_human(status: &CacheStatus) {
         if let Some(url) = &status.remote.url {
             println!(
                 "{}",
-                crate::install_ui::terminal_line!(
+                lpm_cli_ui::install_ui::terminal_line!(
                     "  {} {}",
                     cache_status_label("url"),
                     install_ui::url(url)
@@ -169,14 +173,14 @@ pub fn print_cache_status_human(status: &CacheStatus) {
             let (usage_display, limit_display) = lpm_common::format_quota(usage, limit);
             let usage_bar = install_ui::usage_bar(usage, limit, 10);
             let usage_line = if usage_bar.is_empty() {
-                crate::install_ui::terminal_line!(
+                lpm_cli_ui::install_ui::terminal_line!(
                     "  {} {} / {}",
                     cache_status_label("usage"),
                     usage_display,
                     limit_display
                 )
             } else {
-                crate::install_ui::terminal_line!(
+                lpm_cli_ui::install_ui::terminal_line!(
                     "  {} {} / {}  {}",
                     cache_status_label("usage"),
                     usage_display,
@@ -189,7 +193,7 @@ pub fn print_cache_status_human(status: &CacheStatus) {
             // A plan whose cache is unlimited reports no limit.
             println!(
                 "{}",
-                crate::install_ui::terminal_line!(
+                lpm_cli_ui::install_ui::terminal_line!(
                     "  {} {} / Unlimited",
                     cache_status_label("usage"),
                     lpm_common::format_usage(usage)
@@ -300,7 +304,7 @@ pub(super) fn remote_status(
     }
 }
 
-pub(crate) async fn fetch_lpm_account_status(
+pub async fn fetch_lpm_account_status(
     session: Option<Arc<lpm_auth::SessionManager>>,
 ) -> Result<(Option<u64>, Option<u64>, Option<String>), String> {
     let client = super::config::resolve_lpm_client(None, session)?;
@@ -311,7 +315,7 @@ pub(crate) async fn fetch_lpm_account_status(
 /// Drops the checks `lpm sessions` badges rely on, once a login or logout
 /// may have changed whose account a stored login names. Best effort: a
 /// check left behind only expires a day later.
-pub(crate) fn forget_session_checks() {
+pub fn forget_session_checks() {
     let Ok(root) = LpmRoot::from_env() else {
         return;
     };
@@ -471,9 +475,7 @@ impl RemoteCacheClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::remote_cache::config::tests::{
-        account_of, cached_tasks_config, clean_env,
-    };
+    use crate::remote_cache::config::tests::{account_of, cached_tasks_config, clean_env};
 
     #[test]
     fn a_status_run_whose_credential_is_missing_files_a_failed_check() {

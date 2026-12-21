@@ -48,7 +48,6 @@ mod privilege;
 mod project_fs;
 mod provenance_fetch;
 mod registry_signatures;
-mod relay_trust;
 mod release_age_config;
 mod release_age_selection;
 mod release_plan;
@@ -68,11 +67,8 @@ mod tool_pin_validation;
 pub mod triage_advisor_session;
 mod trust_policy_config;
 mod tsc_status;
-mod tunnel_session_auth;
 mod typosquat_guard;
 pub mod upgrade_engine;
-mod user_service;
-mod vercel;
 mod verify_deps;
 pub mod version_diff;
 mod workspace_discovery_cache;
@@ -91,6 +87,7 @@ pub(crate) use lpm_cli_config::{
     workspace_concurrency_config, workspace_filter_config,
 };
 pub use lpm_cli_config::{migration_warnings, precedence};
+pub(crate) use lpm_cli_infra::{relay_trust, tunnel_session_auth, vercel};
 pub(crate) use lpm_cli_self_update::{
     build_version, release_channel, release_lookup, update_check,
 };

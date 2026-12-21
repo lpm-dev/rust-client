@@ -3262,7 +3262,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         json_contract_depth: JsonContractDepth::SemanticAsserts,
         scenarios_by_file: &[
             ("crates/lpm-proxy/src/lib.rs", 38),
-            ("crates/lpm-cli/src/commands/proxy.rs", 11),
+            ("crates/lpm-cli-infra/src/proxy/mod.rs", 11),
             ("crates/lpm-cli/tests/proxy_status_contract.rs", 14),
             ("tests/workflows/tests/local_domains.rs", 7),
         ],
@@ -3294,7 +3294,7 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         json_contract_depth: JsonContractDepth::InstaSnapshot,
         scenarios_by_file: &[
             ("crates/lpm-runner/src/local_domains.rs", 6),
-            ("crates/lpm-cli/src/commands/hosts.rs", 5),
+            ("crates/lpm-cli-infra/src/hosts.rs", 5),
             ("tests/workflows/tests/hosts.rs", 2),
         ],
         last_audited_at: "2026-06-01",

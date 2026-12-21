@@ -59,7 +59,7 @@ fn classify_lpm_error(error: &LpmError) -> (&str, String) {
 }
 
 /// Emits a structured `SessionTunnelEvent::Error` on stdout for `error`.
-pub(crate) fn emit_internal_tunnel_error(error: &LpmError) {
+pub fn emit_internal_tunnel_error(error: &LpmError) {
     let (code, message) = classify_lpm_error(error);
     emit_coded_error(code, message);
 }
@@ -472,7 +472,7 @@ fn record_fatal_error(slot: &Mutex<Option<BridgeError>>, error: BridgeError) {
 
 /// Runs a managed tunnel for one verified running dev session until stopped via
 /// SIGTERM/SIGINT, stdin EOF, session exit, or relay disconnect.
-pub(crate) async fn run_internal_session_tunnel(
+pub async fn run_internal_session_tunnel(
     client: &RegistryClient,
     relay_url: &str,
     session_id_raw: &str,

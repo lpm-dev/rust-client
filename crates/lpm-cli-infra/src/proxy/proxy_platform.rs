@@ -15,8 +15,8 @@ use std::process::Command;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn trusted_sudo() -> Result<&'static Path, LpmError> {
-    crate::elevation::trusted_sudo().ok_or_else(|| {
-        LpmError::Proxy(crate::elevation::trusted_sudo_not_found_message(
+    lpm_cli_approval::elevation::trusted_sudo().ok_or_else(|| {
+        LpmError::Proxy(lpm_cli_approval::elevation::trusted_sudo_not_found_message(
             "proxy forwarder",
         ))
     })
@@ -100,7 +100,7 @@ pub(super) fn install_proxy_service_platform(spec: &ProxyServiceSpec) -> Result<
     // The task runs lpm with this user's limited token, which can't write to
     // what an elevated token makes in the home: its owner is the
     // Administrators.
-    if crate::privilege::is_elevated_over_a_limited_token() {
+    if lpm_cli_approval::privilege::is_elevated_over_a_limited_token() {
         return Err(LpmError::Proxy(
             "run `lpm proxy install` from a normal terminal: the sign-in task starts the proxy \
              as you, without administrator rights, and couldn't write to what this \
@@ -233,7 +233,7 @@ pub(super) fn uninstall_proxy_service_platform(spec: &ProxyServiceSpec) -> Resul
     }
     // Only where this user also has a limited token is a folder the
     // Administrators own one they can't use.
-    if crate::privilege::is_elevated_over_a_limited_token() {
+    if lpm_cli_approval::privilege::is_elevated_over_a_limited_token() {
         for home in &homes {
             remove_administrators_service_folder(home);
         }
@@ -1105,7 +1105,7 @@ fn install_linux_forwarder_unit(program: &Path, unit: &str) -> Result<(), LpmErr
     let systemctl = |args: &[&str]| {
         let mut command = Command::new(program);
         command
-            .env("PATH", crate::elevation::ROOT_COMMAND_PATH)
+            .env("PATH", lpm_cli_approval::elevation::ROOT_COMMAND_PATH)
             .arg("systemctl")
             .args(args);
         command

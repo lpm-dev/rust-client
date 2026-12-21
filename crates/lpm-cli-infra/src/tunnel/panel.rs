@@ -6,8 +6,8 @@ use super::{
     format_tunnel_detail, format_tunnel_footer, plural, style_http_method_fragment,
     style_http_status_fragment, tunnel_usage_detail,
 };
-use crate::install_ui::{self, TerminalLine};
-use crate::live_region::LiveRegion;
+use lpm_cli_ui::install_ui::{self, TerminalLine};
+use lpm_cli_ui::live_region::LiveRegion;
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -54,7 +54,7 @@ impl ReadyDetails {
             rows.push(format_tunnel_detail("limits", limits));
         }
         if let Some(usage) = tunnel_usage_detail(usage) {
-            rows.push(crate::install_ui::terminal_line!(
+            rows.push(lpm_cli_ui::install_ui::terminal_line!(
                 "    {} {}",
                 install_ui::dim(&format!("{:<11}", "usage")),
                 usage
@@ -260,7 +260,7 @@ impl TunnelPanel {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .url();
-            let (width, height) = crate::live_region::terminal_size();
+            let (width, height) = lpm_cli_ui::live_region::terminal_size();
             let (rows, closed) = {
                 let state = self.state();
                 (
@@ -314,7 +314,7 @@ fn render(state: &PanelState, local_url: &str, width: u16, height: u16) -> Vec<S
     let used: usize = rows
         .iter()
         .chain(&footer)
-        .map(|row| crate::live_region::screen_rows(row, width))
+        .map(|row| lpm_cli_ui::live_region::screen_rows(row, width))
         .sum();
     let window = state
         .recent
@@ -378,7 +378,7 @@ fn request_row(request: &RecentRequest, width: u16) -> String {
     let duration = request.duration_ms.map_or_else(String::new, |ms| {
         install_ui::format_duration(Duration::from_millis(ms))
     });
-    let row = crate::install_ui::terminal_line!(
+    let row = lpm_cli_ui::install_ui::terminal_line!(
         "    {}{} {}{}  {}  {}",
         style_http_method_fragment(method),
         " ".repeat(method_padding),

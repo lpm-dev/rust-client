@@ -4,7 +4,6 @@ pub(crate) use lpm_sigstore::sigstore_verify::*;
 #[cfg(test)]
 pub(crate) use lpm_sigstore::sigstore_verify::{
     IdentityExpectations, TrustRefresh, VerifiedProvenance, VerifyOptions,
-    extract_subject_digest_from_statement,
 };
 
 #[cfg(test)]
