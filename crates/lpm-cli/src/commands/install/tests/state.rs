@@ -304,35 +304,6 @@ fn v1_packages_need_an_analysis_cache_bound_to_their_recorded_integrity() {
     );
 }
 
-/// Verify that --force is defined as a CLI flag on the Install command.
-/// This is a structural test — ensures the flag doesn't get accidentally removed.
-#[test]
-fn force_flag_defined_in_cli() {
-    use clap::Parser;
-
-    // Parse with --force — should succeed
-    let result = crate::Cli::try_parse_from(["lpm", "install", "--force"]);
-    assert!(
-        result.is_ok(),
-        "lpm install --force should be a valid command: {:?}",
-        result.err()
-    );
-}
-
-/// Verify that --force can be combined with other install flags.
-#[test]
-fn force_flag_combines_with_other_flags() {
-    use clap::Parser;
-
-    let result =
-        crate::Cli::try_parse_from(["lpm", "install", "--force", "--offline", "--allow-new"]);
-    assert!(
-        result.is_ok(),
-        "lpm install --force --offline --allow-new should parse: {:?}",
-        result.err()
-    );
-}
-
 /// Verify check_install_state returns up_to_date for a properly set up project,
 /// confirming that --force's bypass of this check is meaningful.
 #[test]
@@ -564,10 +535,10 @@ fn installed_project_locked_as(
         .unwrap();
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
 
-    let global = crate::commands::config::GlobalConfig::load_checked().unwrap();
+    let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
     let linker =
         crate::linker_config::resolve_effective_linker_from_bytes(None, pkg, &global, dir).unwrap();
-    let integrity = crate::commands::config::resolve_object_integrity_policy(&global).unwrap();
+    let integrity = lpm_cli_config::resolve_object_integrity_policy(&global).unwrap();
     let lock = crate::commands::install::workspace_lockfile::active_lockfile_snapshot(dir);
     crate::commands::install::state::write_post_install_hash_with_context(
         dir,

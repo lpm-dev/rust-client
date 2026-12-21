@@ -1205,7 +1205,7 @@ pub(super) async fn run_link_and_finish(
     // is `triage`.
     script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
     lpm_root: &lpm_common::LpmRoot,
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
     object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     auto_build: bool,

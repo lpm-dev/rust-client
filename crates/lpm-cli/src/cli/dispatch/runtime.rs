@@ -4,17 +4,11 @@ use super::{
     Commands, SyncDispatch, async_main, install_state, parse_cli_or_exit, try_run_sync_command,
 };
 
-/// The directory the command started in, until its project's and the LPM
-/// home's state is kept ignored as it ends.
-static STARTED_IN: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-
-/// Has the command keep its state ignored as it ends, on whichever path it
-/// exits.
-pub(crate) fn keep_state_ignored_at_exit_from(started_in: &std::path::Path) {
-    if let Ok(mut slot) = STARTED_IN.lock() {
-        *slot = Some(started_in.to_path_buf());
-    }
-}
+#[cfg(test)]
+use lpm_cli_approval::project_state_ignore::keep_project_state_ignored;
+pub(crate) use lpm_cli_approval::project_state_ignore::{
+    keep_state_ignored_at_exit, keep_state_ignored_at_exit_from,
+};
 
 /// A helper that writes nothing of a project's or the LPM home's, so the
 /// exit hook isn't set up to write for it on any path, an early error
@@ -34,19 +28,6 @@ fn writes_nothing(command: Option<&Commands>) -> bool {
                 | Commands::InternalProxyService(_)
         )
     )
-}
-
-/// Keeps the project's `.lpm` and the LPM home out of git as the command
-/// ends, once.
-pub(crate) fn keep_state_ignored_at_exit() {
-    let Some(cwd) = STARTED_IN.lock().ok().and_then(|mut slot| slot.take()) else {
-        return;
-    };
-    let user_home = dirs::home_dir();
-    let project_dir =
-        lpm_workspace::find_project_config_root(&cwd, user_home.as_deref()).unwrap_or(cwd);
-    let active = lpm_common::LpmRoot::from_env().ok();
-    keep_project_state_ignored(&project_dir, active.as_ref(), user_home.as_deref());
 }
 
 /// Waits, as the command exits, for login refreshes that are talking to
@@ -252,25 +233,6 @@ fn explicit_install_targets(command: Option<&Commands>) -> usize {
             .map_or(0, std::num::NonZeroUsize::get)
             .max(from_environment),
         _ => from_environment,
-    }
-}
-
-/// Keeps the project's `.lpm` and the LPM home, `active`, out of git after
-/// any command, whichever path wrote state there. A project `.lpm` that is
-/// an LPM home, as [`lpm_workspace::lpm_home_at_project_state`] finds for
-/// the user whose home directory is `user_home`, is left to that home: a
-/// command run from the home directory under another `LPM_HOME` must not
-/// change the real one.
-fn keep_project_state_ignored(
-    project_dir: &std::path::Path,
-    active: Option<&lpm_common::LpmRoot>,
-    user_home: Option<&std::path::Path>,
-) {
-    if lpm_workspace::lpm_home_at_project_state(project_dir, active, user_home).is_none() {
-        lpm_common::keep_existing_project_state_ignored(project_dir);
-    }
-    if let Some(root) = active {
-        lpm_common::keep_existing_lpm_home_ignored(root.root());
     }
 }
 

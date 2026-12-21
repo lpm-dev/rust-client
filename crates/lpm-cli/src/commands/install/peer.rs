@@ -12,7 +12,7 @@ const LOCKFILE_PEER_CONFLICT_SCAN_CHUNK_SIZE: usize = 64 * 1024;
 pub(super) fn resolve_strict_peer_dependencies(
     cli_override: Option<bool>,
     pkg: &lpm_workspace::PackageJson,
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
 ) -> bool {
     cli_override
         .or_else(|| {

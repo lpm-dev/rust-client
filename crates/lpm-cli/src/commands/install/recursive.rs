@@ -518,7 +518,7 @@ async fn run_selected_workspace_install(
                             .map(|package| (target.importer.as_str(), package))
                     })
                     .collect();
-                let global_config = crate::commands::config::GlobalConfig::load_checked().ok();
+                let global_config = lpm_cli_config::GlobalConfig::load_checked().ok();
                 let global_auto_install_peers = global_config
                     .as_ref()
                     .and_then(|config| config.get_bool("auto-install-peers"));
@@ -2492,7 +2492,7 @@ fn workspace_targets_are_lockfile_replay_ready(
         return false;
     }
 
-    let Ok(global_config) = crate::commands::config::GlobalConfig::load_checked() else {
+    let Ok(global_config) = lpm_cli_config::GlobalConfig::load_checked() else {
         return false;
     };
     let global_auto_install_peers = global_config.get_bool("auto-install-peers");
@@ -3174,7 +3174,7 @@ fn emit_workspace_install_report(
             report["warnings"] = serde_json::json!(dependency_skills.warnings);
         }
         super::lockfile_libc::attach_to_report(&mut report);
-        crate::oidc::attach_spent_by_the_firewall_warning(&mut report);
+        lpm_cli_ui::oidc_warnings::attach_spent_by_the_firewall_warning(&mut report);
         attach_aggregate_telemetry(
             &mut report,
             duration_ms,

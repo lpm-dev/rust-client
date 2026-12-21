@@ -74,6 +74,7 @@ pub(crate) mod workspace_lockfile;
 pub(crate) mod workspace_materialization;
 mod workspace_project_state;
 mod workspace_resolution;
+pub use workspace_resolution::register_allocator_trimmer;
 
 pub(crate) use accounting::InstallCompletion;
 use accounting::*;
@@ -4527,9 +4528,9 @@ async fn run_with_options_under_store_lock(
             release_age_policy_key.as_deref(),
             proof_context,
         );
-        crate::verify_deps::remove_omit_install_state(project_dir);
+        crate::install_state::remove_omit_install_state(project_dir);
     } else if !workspace::withhold_install_record(project_dir) {
-        crate::verify_deps::record_omit_install_state(
+        crate::install_state::record_omit_install_state(
             project_dir,
             omit_policy,
             linker_mode,

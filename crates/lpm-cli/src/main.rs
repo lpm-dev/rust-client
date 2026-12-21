@@ -18,7 +18,6 @@ pub mod doctor_catalog;
 pub mod editor_skills;
 pub mod engine_check;
 pub mod engine_strict_config;
-mod exotic_subdeps_config;
 mod global_blocked_set;
 mod graph_render;
 mod import_rewriter;
@@ -29,7 +28,6 @@ mod linker_config;
 mod lpm_config;
 mod manifest_dependency;
 mod manifest_tx;
-mod npm_firewall_config;
 mod npm_public_source;
 mod oidc;
 mod open_file_limit;
@@ -52,10 +50,8 @@ mod release_age_selection;
 mod release_plan;
 mod resolution_mode_config;
 mod resolver_error;
-mod sandbox_config;
 mod save_config;
 mod save_spec;
-mod script_policy_config;
 pub mod security_check;
 mod sigstore_verify;
 mod socket_dev;
@@ -78,7 +74,8 @@ mod macos_allocator;
 
 pub use lpm_cli_approval::capability;
 pub(crate) use lpm_cli_approval::{
-    elevation, firewall_bypass, security_approval, security_floor, trust_snapshot,
+    elevation, exotic_subdeps_config, firewall_bypass, npm_firewall_config, sandbox_config,
+    script_policy_config, security_approval, security_floor, trust_snapshot,
 };
 pub(crate) use lpm_cli_config::{
     lpm_insights_config, lpm_skills_config, socket_config, verify_deps_config,
@@ -474,6 +471,7 @@ fn enforce_macos_minimum_version() {}
 fn main() -> Result<()> {
     enforce_macos_minimum_version();
     configure_process_allocator();
+    commands::install::register_allocator_trimmer(trim_allocator_after_phase);
     install_masking_panic_hook();
 
     // dhat profiler must be the first live value because it instruments the

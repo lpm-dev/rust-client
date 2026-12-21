@@ -772,7 +772,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) minimum_release_age_exclude: &'a HashSet<lpm_resolver::ReleaseAgeExclusion>,
     pub(super) drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
     pub(super) verify_policy: crate::provenance_fetch::VerifyPolicy,
-    pub(super) global_config: &'a crate::commands::config::GlobalConfig,
+    pub(super) global_config: &'a lpm_cli_config::GlobalConfig,
     pub(super) lpm_root: &'a lpm_common::LpmRoot,
     pub(super) provenance_timings: &'a Option<crate::provenance_fetch::ProvenanceTimings>,
     pub(super) json_output: bool,

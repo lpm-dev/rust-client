@@ -1,4 +1,3 @@
-#[cfg(not(windows))]
 use cap_fs_ext::DirExt as _;
 use cap_std::fs::Dir;
 use std::ffi::{OsStr, OsString};
@@ -76,6 +75,39 @@ pub fn directory_identity(_directory: &Dir) -> std::io::Result<DirectoryIdentity
         std::io::ErrorKind::Unsupported,
         "directory identity checks are unavailable on this platform",
     ))
+}
+
+/// Opens an existing absolute directory path without following symlinks at any
+/// component beneath its filesystem root.
+pub fn open_directory_nofollow(path: &std::path::Path) -> std::io::Result<Dir> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path must be absolute",
+        ));
+    }
+    let root = path
+        .ancestors()
+        .last()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory path has no filesystem root",
+            )
+        })?;
+    let mut directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory path contains an unsafe component",
+            ));
+        };
+        directory = directory.open_dir_nofollow(name)?;
+    }
+    Ok(directory)
 }
 
 /// A uniquely named directory in `parent` that only the current user can
@@ -919,6 +951,63 @@ mod tests {
         assert!(
             directory_identity(&visible_replacement).unwrap() == replacement_identity,
             "replacement source path changed"
+        );
+    }
+
+    #[test]
+    fn open_directory_nofollow_rejects_relative_and_parent_components() {
+        let relative = open_directory_nofollow(std::path::Path::new("relative/dir"));
+        assert_eq!(
+            relative.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let real_root = root.path().canonicalize().unwrap();
+        let child = real_root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        // Append `..` via raw OsString so Windows verbatim paths (`\\?\...`)
+        // preserve the parent component instead of normalizing it during join.
+        let mut raw_traversal = child.as_os_str().to_os_string();
+        raw_traversal.push(std::path::MAIN_SEPARATOR_STR);
+        raw_traversal.push("..");
+        raw_traversal.push(std::path::MAIN_SEPARATOR_STR);
+        raw_traversal.push("child");
+        let traversal = open_directory_nofollow(std::path::Path::new(&raw_traversal));
+        assert_eq!(
+            traversal.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+
+        let opened = open_directory_nofollow(&child).expect("clean absolute directory opens");
+        let direct = Dir::open_ambient_dir(&child, cap_std::ambient_authority()).unwrap();
+        assert_eq!(
+            directory_identity(&opened).unwrap(),
+            directory_identity(&direct).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_directory_nofollow_rejects_leaf_and_intermediate_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let real_root = root.path().canonicalize().unwrap();
+        let target = real_root.join("target");
+        let nested = target.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // Relative target so `cap-std` would allow following it if
+        // `open_dir_nofollow` ever regressed to `open_dir`.
+        let link = real_root.join("link");
+        std::os::unix::fs::symlink("target", &link).unwrap();
+
+        assert!(
+            open_directory_nofollow(&link).is_err(),
+            "leaf symlink must be rejected"
+        );
+        assert!(
+            open_directory_nofollow(&link.join("nested")).is_err(),
+            "intermediate symlink must be rejected"
         );
     }
 }

@@ -13,10 +13,10 @@
 //! commands after it don't ask again until it passes.
 
 use super::InstallPackage;
-use crate::commands::config::GlobalConfig;
 use crate::install_ui;
 use crate::output;
 use crate::socket_dev::{AlertAction, Answer, Endpoint, Row};
+use lpm_cli_config::GlobalConfig;
 use lpm_common::LpmError;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

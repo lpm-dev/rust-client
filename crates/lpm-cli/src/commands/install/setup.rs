@@ -18,7 +18,7 @@ pub(super) struct InstallSetupInput<'a> {
 pub(super) struct InstallSetupContext {
     pub(super) timing_detail_mode: TimingDetailMode,
     pub(super) emit_timing: bool,
-    pub(super) global_config: crate::commands::config::GlobalConfig,
+    pub(super) global_config: lpm_cli_config::GlobalConfig,
     pub(super) object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     pub(super) verify_registry_signatures: bool,
     pub(super) registry_signature_timings:
@@ -113,9 +113,8 @@ pub(super) fn prepare_install_setup_context(
 
     let timing_detail_mode = TimingDetailMode::from_env();
     let emit_timing = crate::json_contract::install_timing_requested(input.timing);
-    let global_config = crate::commands::config::GlobalConfig::load_checked()?;
-    let object_integrity_policy =
-        crate::commands::config::resolve_object_integrity_policy(&global_config)?;
+    let global_config = lpm_cli_config::GlobalConfig::load_checked()?;
+    let object_integrity_policy = lpm_cli_config::resolve_object_integrity_policy(&global_config)?;
     let verify_registry_signatures = registry_signature_verification_enabled(&global_config);
     let registry_signature_timings = timing_detail_mode
         .enabled()
@@ -335,7 +334,7 @@ pub(super) fn prepare_install_setup_context(
 }
 
 pub(super) fn check_project_policy(
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
     project_dir: &Path,
     policy_project_dir: &Path,
     firewall_bypass_root: Option<&Path>,
@@ -356,7 +355,7 @@ pub(super) fn check_project_policy(
 }
 
 fn check_project_policy_with_strict_imports(
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
     project_dir: &Path,
     policy_project_dir: &Path,
     firewall_bypass_root: Option<&Path>,
@@ -402,7 +401,7 @@ fn check_project_policy_with_strict_imports(
 /// `lpm.autoInstallPeers`, else the global `auto-install-peers`, else yes.
 pub(super) fn resolve_auto_install_peers(
     pkg: &lpm_workspace::PackageJson,
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
 ) -> bool {
     pkg.lpm
         .as_ref()

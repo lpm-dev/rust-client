@@ -3667,6 +3667,90 @@ pub fn is_workspace_root_content(pkg_content: &str) -> bool {
     pkg_content.contains("\"workspaces\"")
 }
 
+pub const OMIT_INSTALL_STATE_FILENAME: &str = "install-omit-state.json";
+pub const INSTALL_LIFECYCLE_ACTIVE_ENV: &str = "LPM_INTERNAL_INSTALL_LIFECYCLE";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OmitInstallState {
+    #[serde(default)]
+    pub install_hash: String,
+    pub omit_dev: bool,
+    pub omit_optional: bool,
+    pub has_node_modules: bool,
+    #[serde(default)]
+    pub linker: String,
+    #[serde(default)]
+    pub store_version: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_mode: Option<String>,
+}
+
+pub fn current_platform_key() -> String {
+    let p = lpm_store::v2::PlatformTuple::current();
+    format!("{}/{}/{}", p.os, p.cpu, p.libc.as_deref().unwrap_or("none"))
+}
+
+pub fn omit_install_state_path(project_dir: &Path) -> std::path::PathBuf {
+    project_dir.join(".lpm").join(OMIT_INSTALL_STATE_FILENAME)
+}
+
+pub(crate) fn record_omit_install_state(
+    project_dir: &Path,
+    omit_policy: crate::commands::install::InstallOmitPolicy,
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
+    resolution_mode: lpm_resolver::ResolutionMode,
+) {
+    let Ok(pkg_content) = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return;
+    };
+    let lock_content =
+        crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir);
+    let store_version = lpm_store::StoreVersion::from_env();
+    let install_hash = compute_project_install_fingerprint(
+        project_dir,
+        &pkg_content,
+        &lock_content,
+        linker_mode,
+        object_integrity_policy,
+        security_analysis_policy,
+        store_version,
+    );
+    let state = OmitInstallState {
+        install_hash,
+        omit_dev: omit_policy.dev,
+        omit_optional: omit_policy.optional,
+        has_node_modules: project_dir.join("node_modules").is_dir(),
+        linker: linker_mode.as_str().to_string(),
+        store_version: store_version.to_string(),
+        platform: current_platform_key(),
+        resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
+            .map(str::to_string),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&state) {
+        let path = omit_install_state_path(project_dir);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = lpm_common::write_file_atomic_with_options(
+            &path,
+            &bytes,
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+        );
+    }
+}
+
+pub fn remove_omit_install_state(project_dir: &Path) {
+    let path = omit_install_state_path(project_dir);
+    let _ = std::fs::remove_file(path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

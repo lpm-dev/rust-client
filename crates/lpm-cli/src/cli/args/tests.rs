@@ -3955,6 +3955,23 @@ fn internal_update_check_hidden_subcommand_not_in_help() {
     );
 }
 
+#[test]
+fn install_force_flag_is_accepted_alone_and_with_offline_and_allow_new() {
+    let alone = Cli::try_parse_from(["lpm", "install", "--force"]);
+    assert!(
+        alone.is_ok(),
+        "lpm install --force should parse: {:?}",
+        alone.err()
+    );
+
+    let combined = Cli::try_parse_from(["lpm", "install", "--force", "--offline", "--allow-new"]);
+    assert!(
+        combined.is_ok(),
+        "lpm install --force --offline --allow-new should parse: {:?}",
+        combined.err()
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn internal_cert_store_args_round_trip_through_cli_parsing() {

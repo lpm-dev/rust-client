@@ -150,13 +150,23 @@ fn rebuild_store_version(
     Ok(lpm_store::StoreVersion::V2)
 }
 
+/// Pre-evaluated `--query` match set passed from `lpm-cli` into `rebuild::run`.
+///
+/// Callers supplying a matcher must evaluate `--query` under the project
+/// install lock after preserving `denyAll` and verifying `require_decided()`,
+/// because `rebuild::run` only intersects matched locked packages.
+pub trait RebuildQueryMatcher: Send + Sync {
+    fn selector(&self) -> &str;
+    fn is_empty(&self) -> bool;
+    fn matches_locked_package(&self, lp: &lpm_lockfile::LockedPackage) -> bool;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    client: &lpm_registry::RegistryClient,
     project_dir: &Path,
     specific_packages: &[String],
     all: bool,
-    query: Option<&crate::commands::query::QuerySelector>,
+    query_filter: Option<&dyn RebuildQueryMatcher>,
     dry_run: bool,
     force: bool,
     timeout_secs: Option<u64>,
@@ -197,39 +207,16 @@ pub async fn run(
     crate::commands::install::workspace_lockfile::scope_member_project_mutation(
         project_dir,
         async move {
-            let (effective_deny_all, query_match_set) = match query {
-                Some(selector) => {
-                    let project_config =
-                        crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(
-                            project_dir,
-                        )?;
-                    if deny_all || project_config.deny_all {
-                        // Preserve denial so a subsequent config read cannot
-                        // clear `denyAll` and run an unfiltered rebuild.
-                        (true, None)
-                    } else {
-                        let set = crate::commands::query::evaluate_project_query(
-                            client,
-                            project_dir,
-                            selector,
-                        )
-                        .await?;
-                        set.require_decided()?;
-                        (false, Some(set))
-                    }
-                }
-                None => (deny_all, None),
-            };
             run_with_report_and_query(
                 project_dir,
                 specific_packages,
                 all,
-                query_match_set.as_ref(),
+                query_filter,
                 dry_run,
                 force,
                 timeout_secs,
                 json_output,
-                effective_deny_all,
+                deny_all,
                 no_sandbox,
                 strict_sandbox,
                 sandbox_log,
@@ -294,7 +281,7 @@ async fn run_with_report_and_query(
     project_dir: &Path,
     specific_packages: &[String],
     all: bool,
-    query_filter: Option<&crate::commands::query::QueryMatchSet>,
+    query_filter: Option<&dyn RebuildQueryMatcher>,
     dry_run: bool,
     force: bool,
     timeout_secs: Option<u64>,
@@ -359,7 +346,7 @@ async fn run_under_store_lock(
     project_dir: &Path,
     specific_packages: &[String],
     all: bool,
-    query_filter: Option<&crate::commands::query::QueryMatchSet>,
+    query_filter: Option<&dyn RebuildQueryMatcher>,
     dry_run: bool,
     force: bool,
     timeout_secs: Option<u64>,
@@ -377,7 +364,7 @@ async fn run_under_store_lock(
     policy_project_dir: &Path,
     provenance_check: ProvenanceCheck,
 ) -> Result<RebuildRunReport, LpmError> {
-    let global_config = crate::commands::config::GlobalConfig::load_checked()?;
+    let global_config = lpm_cli_config::GlobalConfig::load_checked()?;
     let cancelled = crate::install_recovery::cancellation_flag();
     crate::security_floor::clear_recorded_suppressions();
     // Defense-in-depth on the sandbox flag pair. The CLI boundary
@@ -470,7 +457,7 @@ async fn run_under_store_lock(
     // Short-circuit before building virtual-store baselines when `--query`
     // matched zero packages and no stale-trustedDependencies check is needed.
     if let Some(match_set) = query_filter
-        && match_set.matched.is_empty()
+        && match_set.is_empty()
         && (json_output || policy.trusted_dependencies.is_empty())
     {
         if json_output {
@@ -490,7 +477,7 @@ async fn run_under_store_lock(
         } else {
             install_ui::done_untrusted(&format!(
                 "No packages with lifecycle scripts matched selector `{}`.",
-                lpm_common::sanitize_terminal_inline(&match_set.selector)
+                lpm_common::sanitize_terminal_inline(match_set.selector())
             ));
         }
         return Ok(RebuildRunReport::default());
@@ -501,11 +488,8 @@ async fn run_under_store_lock(
     // same-coordinate packages coexist; the project-scoped walk avoids
     // returning a sibling project's patched copy of the same package.
     let baseline_index = V2BaselineIndex::for_project(project_dir, &lpm_root);
-    let instance_baselines = crate::commands::audit::inventory::build_instance_baselines(
-        project_dir,
-        &baseline_index,
-        &lockfile,
-    );
+    let instance_baselines =
+        crate::build_state::build_instance_baselines(project_dir, &baseline_index, &lockfile);
 
     let registry_packages = lifecycle_tools::RegistryPackages::of(&lockfile);
     let project_tool_publishers =
@@ -725,7 +709,7 @@ async fn run_under_store_lock(
         } else if let Some(match_set) = query_filter {
             install_ui::done_untrusted(&format!(
                 "No packages with lifecycle scripts matched selector `{}`.",
-                lpm_common::sanitize_terminal_inline(&match_set.selector)
+                lpm_common::sanitize_terminal_inline(match_set.selector())
             ));
             warn_stale_trusted_deps(&policy, &scriptable_packages);
         } else {
@@ -859,7 +843,7 @@ async fn run_under_store_lock(
             if covered_packages.is_empty() {
                 install_ui::done_untrusted(&format!(
                     "No packages with lifecycle scripts matched selector `{}`.",
-                    lpm_common::sanitize_terminal_inline(&match_set.selector)
+                    lpm_common::sanitize_terminal_inline(match_set.selector())
                 ));
             } else {
                 let matched_total = covered_packages.len();

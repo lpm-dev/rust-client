@@ -1,12 +1,12 @@
-use crate::commands::config::GlobalConfig;
+use lpm_cli_config::GlobalConfig;
 use lpm_common::LpmError;
 
-pub(crate) use lpm_cli_config::exotic_subdeps_config::{
+pub use lpm_cli_config::exotic_subdeps_config::{
     BLOCK_EXOTIC_SUBDEPS_KEY, DEFAULT_BLOCK_EXOTIC_SUBDEPS, ExoticSubdepsRequestSource,
     exotic_subdeps_request,
 };
 
-pub(crate) fn resolve_runtime_block_exotic_subdeps_with_effective(
+pub fn resolve_runtime_block_exotic_subdeps_with_effective(
     effective: &crate::security_approval::EffectiveAuthorizedPosture,
     config: &GlobalConfig,
     project_dir: &std::path::Path,

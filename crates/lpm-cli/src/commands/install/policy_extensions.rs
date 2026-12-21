@@ -1,6 +1,6 @@
 use super::InstallPackage;
-use crate::commands::config::GlobalConfig;
 use crate::output;
+use lpm_cli_config::GlobalConfig;
 use lpm_common::LpmError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -133,7 +133,7 @@ impl PolicyExtensionConfig {
     pub(crate) fn to_config_json(&self) -> serde_json::Value {
         serde_json::json!({
             "name": &self.name,
-            "command": crate::commands::config::redact_config_json_value(
+            "command": lpm_cli_config::io::redact_config_json_value(
                 "command", serde_json::json!(&self.command)
             ),
             "mode": self.mode.as_str(),

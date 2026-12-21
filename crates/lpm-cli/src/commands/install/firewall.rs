@@ -1391,7 +1391,7 @@ async fn request_firewall_chunk(
 fn npm_firewall_preflight_report_error(error: LpmError) -> String {
     let error = normalize_npm_firewall_preflight_error(error);
     if let LpmError::CiReadExchangeFailed(reason) = &error {
-        crate::oidc::read_exchange_failure_shown(reason);
+        lpm_cli_ui::oidc_warnings::read_exchange_failure_shown(reason);
     }
     let recovery = if matches!(error, LpmError::EnvTokenRejected) {
         ". Replace LPM_TOKEN with a valid token, or unset LPM_TOKEN to use your saved login."
@@ -3125,7 +3125,9 @@ fn report_npm_firewall_preflight(
 ) -> Result<NpmFirewallPreflightStats, LpmError> {
     // With --json the command's own document carries it, once: a target's
     // report can be one a workspace install never prints.
-    if let Some(warning) = crate::oidc::take_spent_by_the_firewall_warning_to_print(json_output) {
+    if let Some(warning) =
+        lpm_cli_ui::oidc_warnings::take_spent_by_the_firewall_warning_to_print(json_output)
+    {
         output::warn(&warning);
     }
     let mut stats = result.stats;
@@ -3750,7 +3752,7 @@ pub(crate) fn prepare_npm_firewall_materialization_preflight(
     packages: &[NpmFirewallMaterializationPackage],
     json_output: bool,
 ) -> Result<NpmFirewallMaterializationPreflight, LpmError> {
-    let global_config = crate::commands::config::GlobalConfig::load_checked()?;
+    let global_config = lpm_cli_config::GlobalConfig::load_checked()?;
     let crate::npm_firewall_config::RuntimeFirewall {
         mode,
         policy_profile,

@@ -310,7 +310,7 @@ pub(super) struct OnlineLifecyclePrepareInput<'a> {
     pub(super) used_lockfile: bool,
     pub(super) script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
     pub(super) advisor_override: Option<&'a str>,
-    pub(super) global_config: &'a crate::commands::config::GlobalConfig,
+    pub(super) global_config: &'a lpm_cli_config::GlobalConfig,
     pub(super) auto_build: bool,
     pub(super) json_output: bool,
     pub(super) lpm_root: &'a lpm_common::LpmRoot,

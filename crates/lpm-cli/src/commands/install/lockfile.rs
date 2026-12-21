@@ -2016,9 +2016,9 @@ pub(super) async fn run_empty_dependency_install_phase(
             release_age_policy_key,
             None,
         );
-        crate::verify_deps::remove_omit_install_state(project_dir);
+        crate::install_state::remove_omit_install_state(project_dir);
     } else if !super::workspace::withhold_install_record(project_dir) {
-        crate::verify_deps::record_omit_install_state(
+        crate::install_state::record_omit_install_state(
             project_dir,
             omit_policy,
             linker_mode,
@@ -2182,7 +2182,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) linker_mode: lpm_linker::LinkerMode,
     pub(super) force: bool,
     pub(super) script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
-    pub(super) global_config: &'a crate::commands::config::GlobalConfig,
+    pub(super) global_config: &'a lpm_cli_config::GlobalConfig,
     pub(super) auto_build: bool,
     pub(super) no_sandbox: bool,
     pub(super) strict_sandbox: bool,
@@ -2792,7 +2792,7 @@ pub(super) async fn run_offline_install_phase(
             // A withheld replay leaves no earlier record claiming the tree
             // is current.
             let _ = std::fs::remove_file(project_dir.join(".lpm").join("install-hash"));
-            crate::verify_deps::remove_omit_install_state(project_dir);
+            crate::install_state::remove_omit_install_state(project_dir);
         } else if omit_policy.is_default() {
             if let Some(refresh) = refresh.as_ref() {
                 // Recorded with the settings the replay used, while the install
@@ -2817,9 +2817,9 @@ pub(super) async fn run_offline_install_phase(
                     None,
                 );
             }
-            crate::verify_deps::remove_omit_install_state(project_dir);
+            crate::install_state::remove_omit_install_state(project_dir);
         } else {
-            crate::verify_deps::record_omit_install_state(
+            crate::install_state::record_omit_install_state(
                 project_dir,
                 omit_policy,
                 linker_mode,

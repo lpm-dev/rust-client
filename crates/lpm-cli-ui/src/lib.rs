@@ -4,6 +4,7 @@ pub mod install_ui;
 pub mod json_contract;
 pub mod json_stream;
 pub mod live_region;
+pub mod oidc_warnings;
 pub mod output;
 pub mod prompt;
 pub mod terminal_output;

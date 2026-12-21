@@ -25,6 +25,62 @@ pub fn resolve_test_patterns(
     Ok(patterns)
 }
 
+/// Format the substring → glob migration hint when a filter set returns
+/// no matches and at least one filter looks like a bare name.
+pub fn format_no_match_hint(raw_filters: &[String]) -> Option<String> {
+    let suggestions: Vec<String> = raw_filters
+        .iter()
+        .filter(|raw| looks_like_bare_name(raw))
+        .map(|raw| {
+            format!(
+                "    {raw:?}  →  use {0:?} (any name containing '{raw}')  or  {1:?} (suffix-after-scope)",
+                format!("*{raw}*"),
+                format!("*/{raw}"),
+            )
+        })
+        .collect();
+
+    if suggestions.is_empty() {
+        return None;
+    }
+
+    Some(format!(
+        "removed the legacy substring matcher (design decision D2).\n\
+         Bare names are now strict exact matches. To recover the old behavior:\n\n\
+         {}\n\n\
+         See `lpm filter --help` for the full grammar reference.",
+        suggestions.join("\n")
+    ))
+}
+
+pub fn format_no_match_hint_for_sets(filters: &[String], filter_prod: &[String]) -> Option<String> {
+    if filter_prod.is_empty() {
+        return format_no_match_hint(filters);
+    }
+
+    let mut combined = Vec::with_capacity(filters.len() + filter_prod.len());
+    combined.extend_from_slice(filters);
+    combined.extend_from_slice(filter_prod);
+    format_no_match_hint(&combined)
+}
+
+fn looks_like_bare_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !trimmed.contains('*')
+        && !trimmed.contains('?')
+        && !trimmed.starts_with("./")
+        && !trimmed.starts_with("../")
+        && !trimmed.starts_with('[')
+        && !trimmed.starts_with('{')
+        && !trimmed.contains('{')
+        && !trimmed.contains('}')
+        && !trimmed.starts_with('!')
+        && !trimmed.contains("...")
+}
+
 fn read_project_changed_files_ignore_patterns_from_file(
     path: &Path,
 ) -> Result<Option<Vec<String>>, LpmError> {
@@ -211,5 +267,30 @@ mod tests {
         let patterns = resolve_test_patterns(dir.path(), &cli_patterns).unwrap();
 
         assert_eq!(patterns, vec!["**/*.test.js", "**/*.spec.js"]);
+    }
+
+    #[test]
+    fn looks_like_bare_name_classifies_correctly() {
+        assert!(looks_like_bare_name("core"));
+        assert!(looks_like_bare_name("@scope/foo"));
+        assert!(looks_like_bare_name("foo-bar.baz"));
+
+        assert!(!looks_like_bare_name("*"));
+        assert!(!looks_like_bare_name("foo-*"));
+        assert!(!looks_like_bare_name("@ui/*"));
+        assert!(!looks_like_bare_name("foo?"));
+
+        assert!(!looks_like_bare_name("./packages/foo"));
+        assert!(!looks_like_bare_name("../sibling"));
+        assert!(!looks_like_bare_name("{./apps/web}"));
+
+        assert!(!looks_like_bare_name("[main]"));
+
+        assert!(!looks_like_bare_name("!foo"));
+        assert!(!looks_like_bare_name("foo..."));
+        assert!(!looks_like_bare_name("...foo"));
+
+        assert!(!looks_like_bare_name(""));
+        assert!(!looks_like_bare_name("   "));
     }
 }

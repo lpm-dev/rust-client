@@ -40,7 +40,7 @@ pub(crate) fn is_up_to_date(
     {
         return Ok(false);
     }
-    let global = crate::commands::config::GlobalConfig::load_checked()?;
+    let global = lpm_cli_config::GlobalConfig::load_checked()?;
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
     let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
@@ -82,7 +82,7 @@ pub(crate) fn is_up_to_date(
         false,
     )
     .map_err(LpmError::Config)?;
-    let integrity = crate::commands::config::resolve_object_integrity_policy(&global)?;
+    let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
     let store_version = lpm_store::StoreVersion::from_env();
     let hash_context = crate::install_state::InstallHashContext {
         dependency_engine_key: cached_engine.key,
@@ -394,8 +394,10 @@ pub(crate) fn is_up_to_date(
             ) {
                 Ok(true) => {
                     node_fp_refreshed = true;
-                    crate::cli::keep_state_ignored_at_exit_from(project_dir);
-                    crate::cli::keep_state_ignored_at_exit();
+                    lpm_cli_approval::project_state_ignore::keep_state_ignored_at_exit_from(
+                        project_dir,
+                    );
+                    lpm_cli_approval::project_state_ignore::keep_state_ignored_at_exit();
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -439,8 +441,8 @@ pub(crate) fn is_up_to_date(
             force_refresh,
             expected_header,
         ) {
-            crate::cli::keep_state_ignored_at_exit_from(project_dir);
-            crate::cli::keep_state_ignored_at_exit();
+            lpm_cli_approval::project_state_ignore::keep_state_ignored_at_exit_from(project_dir);
+            lpm_cli_approval::project_state_ignore::keep_state_ignored_at_exit();
         }
     } else if fast_has_node_engines.is_none()
         && let Some(project_lockfile) = full_lockfile.as_ref()
@@ -482,8 +484,8 @@ pub(crate) fn is_up_to_date(
             false,
             expected_header,
         ) {
-            crate::cli::keep_state_ignored_at_exit_from(project_dir);
-            crate::cli::keep_state_ignored_at_exit();
+            lpm_cli_approval::project_state_ignore::keep_state_ignored_at_exit_from(project_dir);
+            lpm_cli_approval::project_state_ignore::keep_state_ignored_at_exit();
         }
     }
     suppression_warnings.flush(json_output);
@@ -865,10 +867,7 @@ struct WorkspaceSyncNoopState {
     targets: Vec<WorkspaceSyncNoopTarget>,
 }
 
-fn current_platform_key() -> String {
-    let p = lpm_store::v2::PlatformTuple::current();
-    format!("{}/{}/{}", p.os, p.cpu, p.libc.as_deref().unwrap_or("none"))
-}
+use crate::install_state::current_platform_key;
 
 pub(crate) struct WorkspaceSyncNoopHit {
     pub(crate) targets: Vec<WorkspaceSyncNoopTarget>,
@@ -959,7 +958,7 @@ fn discover_and_verify_workspace_watch_dirs(
 pub(crate) fn check_workspace_fresh_fast(
     workspace_root: &Path,
     root_package: &lpm_workspace::PackageJson,
-    global: &crate::commands::config::GlobalConfig,
+    global: &lpm_cli_config::GlobalConfig,
 ) -> WorkspaceFastFreshness {
     let state_path = workspace_sync_noop_state_path(workspace_root);
     let Some(state_stamp) = FileStamp::from_path(&state_path) else {
@@ -1005,7 +1004,7 @@ pub(crate) fn check_workspace_fresh_fast(
     ) else {
         return WorkspaceFastFreshness::Stale;
     };
-    let Ok(integrity) = crate::commands::config::resolve_object_integrity_policy(global) else {
+    let Ok(integrity) = lpm_cli_config::resolve_object_integrity_policy(global) else {
         return WorkspaceFastFreshness::Stale;
     };
     let auto_install_peers = super::setup::resolve_auto_install_peers(root_package, global);
@@ -1390,7 +1389,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
     }
 
     let state = (|| -> Result<WorkspaceSyncNoopState, String> {
-        let global = crate::commands::config::GlobalConfig::load_checked()
+        let global = lpm_cli_config::GlobalConfig::load_checked()
             .map_err(|e| format!("global config: {e}"))?;
         crate::npm_firewall_config::config_policy_profile(&global)
             .map_err(|e| format!("firewall config: {e}"))?;
@@ -1490,7 +1489,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             true,
         )
         .map_err(|e| format!("linker: {e}"))?;
-        let integrity = crate::commands::config::resolve_object_integrity_policy(&global)
+        let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)
             .map_err(|e| format!("integrity: {e}"))?;
         let store_version = lpm_store::StoreVersion::from_env();
         let platform = current_platform_key();
@@ -1836,7 +1835,7 @@ pub(crate) fn try_workspace_up_to_date(
 
     let json_output = mode.json;
     let suppression_warnings = crate::security_floor::defer_suppression_warnings();
-    let global = crate::commands::config::GlobalConfig::load_checked()?;
+    let global = lpm_cli_config::GlobalConfig::load_checked()?;
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
     let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
@@ -1880,7 +1879,7 @@ pub(crate) fn try_workspace_up_to_date(
         true,
     )
     .map_err(LpmError::Config)?;
-    let integrity = crate::commands::config::resolve_object_integrity_policy(&global)?;
+    let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
     let store_version = lpm_store::StoreVersion::from_env();
     let platform = current_platform_key();
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
@@ -2207,7 +2206,7 @@ fn lockfile_contains_lpm_package(project_dir: &Path) -> bool {
 fn skills_ready(
     project_dir: &Path,
     package_json: &str,
-    global: &crate::commands::config::GlobalConfig,
+    global: &lpm_cli_config::GlobalConfig,
     importers: &[std::path::PathBuf],
 ) -> bool {
     let Ok(settings) = crate::dependency_skills::Settings::from_config(global) else {

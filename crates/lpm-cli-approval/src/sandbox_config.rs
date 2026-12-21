@@ -118,7 +118,7 @@ pub fn resolve_sandbox_mode_from_chain(
     strict_sandbox_flag: bool,
     json_output: bool,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
-    let global_config = crate::commands::config::GlobalConfig::load_checked()?;
+    let global_config = lpm_cli_config::GlobalConfig::load_checked()?;
     resolve_sandbox_mode_from_chain_with_global(
         project_dir,
         no_sandbox_flag,
@@ -128,12 +128,12 @@ pub fn resolve_sandbox_mode_from_chain(
     )
 }
 
-pub(crate) fn resolve_sandbox_mode_from_chain_with_global(
+pub fn resolve_sandbox_mode_from_chain_with_global(
     project_dir: &Path,
     no_sandbox_flag: bool,
     strict_sandbox_flag: bool,
     json_output: bool,
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
     resolve_chain(
         project_dir,
@@ -147,12 +147,12 @@ pub(crate) fn resolve_sandbox_mode_from_chain_with_global(
 
 /// The approvals a run with these flags would stop for, in the order it
 /// asks for them. Nothing is asked and nothing is recorded.
-pub(crate) fn sandbox_approvals_a_run_needs(
+pub fn sandbox_approvals_a_run_needs(
     project_dir: &Path,
     no_sandbox_flag: bool,
     strict_sandbox_flag: bool,
     json_output: bool,
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
 ) -> Result<Vec<lpm_common::SecurityApprovalRequiredErrorContext>, LpmError> {
     let mut needed = Vec::new();
     resolve_chain(
@@ -229,7 +229,7 @@ fn resolve_chain(
     no_sandbox_flag: bool,
     strict_sandbox_flag: bool,
     json_output: bool,
-    global_config: &crate::commands::config::GlobalConfig,
+    global_config: &lpm_cli_config::GlobalConfig,
     unapproved: &mut Unapproved<'_>,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
     let project_path = project_dir.join("lpm.toml");
@@ -400,9 +400,13 @@ fn resolve_chain(
     Ok(merge(project, global))
 }
 
-pub(crate) fn load_sandbox_options_from_tables(
+/// Display-only merge of raw project and global `[sandbox]` tables (used by
+/// `lpm config effective`). This skips security approval and managed floor
+/// enforcement; callers enforcing sandbox posture must use
+/// [`resolve_sandbox_mode_from_chain`] or [`resolve_sandbox_mode_from_chain_with_global`].
+pub fn load_sandbox_options_from_tables(
     project: &toml::map::Map<String, toml::Value>,
-    global: &crate::commands::config::GlobalConfig,
+    global: &lpm_cli_config::GlobalConfig,
     project_source: &str,
     global_source: &str,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
@@ -539,7 +543,7 @@ mod tests {
 
     struct ScopedHomeDir {
         dir: TempDir,
-        _env: crate::test_env::ScopedEnv,
+        _env: lpm_cli_test_support::test_env::ScopedEnv,
     }
 
     impl ScopedHomeDir {
@@ -561,9 +565,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         // `HOME` alone doesn't move the LPM root on Windows, where it comes
         // from the shell's profile folder, so `LPM_HOME` names it too.
-        let env = crate::test_env::ScopedEnv::set([
+        let env = lpm_cli_test_support::test_env::ScopedEnv::set([
             ("HOME", dir.path().as_os_str().to_owned()),
             ("LPM_HOME", dir.path().join(".lpm").into_os_string()),
+            (
+                "LPM_SECURITY_DIR",
+                dir.path().join(".lpm").join("security").into_os_string(),
+            ),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path().join("no-managed-policy.toml").into_os_string(),
+            ),
             (
                 "LPM_TEST_SECURITY_SECRET_HEX",
                 std::ffi::OsString::from(
@@ -1091,8 +1103,8 @@ allow-degraded = "maybe"
         );
     }
 
-    fn user_config(body: &str) -> crate::commands::config::GlobalConfig {
-        crate::commands::config::GlobalConfig::from_table(toml::from_str(body).unwrap())
+    fn user_config(body: &str) -> lpm_cli_config::GlobalConfig {
+        lpm_cli_config::GlobalConfig::from_table(toml::from_str(body).unwrap())
     }
 
     const SANDBOX_OFF: &str = "[sandbox]\nmode = \"none\"\n";
@@ -1116,7 +1128,7 @@ allow-degraded = "maybe"
         assert!(dependency_builds_may_run_unsandboxed(
             [project.project.as_path()],
             true,
-            &crate::commands::config::GlobalConfig::empty(),
+            &lpm_cli_config::GlobalConfig::empty(),
         ));
     }
 
@@ -1128,7 +1140,7 @@ allow-degraded = "maybe"
         assert!(dependency_builds_may_run_unsandboxed(
             [sandboxed.project.as_path(), off.project.as_path()],
             false,
-            &crate::commands::config::GlobalConfig::empty(),
+            &lpm_cli_config::GlobalConfig::empty(),
         ));
         assert!(project_sandbox_may_be_off(&off.project));
         assert!(!project_sandbox_may_be_off(&sandboxed.project));
@@ -1154,7 +1166,7 @@ allow-degraded = "maybe"
             assert!(dependency_builds_may_run_unsandboxed(
                 [project.project.as_path()],
                 false,
-                &crate::commands::config::GlobalConfig::empty(),
+                &lpm_cli_config::GlobalConfig::empty(),
             ));
         }
     }
@@ -1171,7 +1183,7 @@ allow-degraded = "maybe"
     }
 
     fn needs(env: &Env, no_sandbox: bool) -> Vec<(Vec<String>, Option<String>)> {
-        let global = crate::commands::config::GlobalConfig::load_checked().unwrap();
+        let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
         sandbox_approvals_a_run_needs(&env.project, no_sandbox, false, true, &global)
             .unwrap()
             .into_iter()
