@@ -3826,7 +3826,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "url",
  "urlencoding",
  "windows-sys 0.101.0",
  "wiremock",

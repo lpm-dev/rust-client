@@ -67,50 +67,6 @@ pub trait EnvHost {
     ) -> Pin<Box<dyn Future<Output = Result<String, LpmError>> + 'a>>;
 }
 
-#[cfg(test)]
-pub(crate) struct TestEnvHost;
-
-#[cfg(test)]
-impl EnvHost for TestEnvHost {
-    fn json_error_value(&self, error: &LpmError) -> serde_json::Value {
-        serde_json::json!({
-            "success": false,
-            "error": error.to_string(),
-            "error_code": error.error_code(),
-        })
-    }
-
-    fn print_json_clap_error(&self, _error: &clap::Error, _help_hint: Option<&str>) {}
-
-    fn render_slim_clap_error(&self, _error: &clap::Error, _help_hint: Option<&str>) {}
-
-    fn complete_lpm_browser_approval<'a>(
-        &'a self,
-        _client: &'a RegistryClient,
-        _auth_url: &'a str,
-        _done_url: &'a str,
-        _registry_url: &'a str,
-        _action: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<String, LpmError>> + 'a>> {
-        Box::pin(async {
-            Err(LpmError::Env(
-                "browser approval unavailable in unit tests".into(),
-            ))
-        })
-    }
-
-    fn resolve_vault_exchange_jwt<'a>(
-        &'a self,
-        _exchange_url: &'a reqwest::Url,
-    ) -> Pin<Box<dyn Future<Output = Result<String, LpmError>> + 'a>> {
-        Box::pin(async {
-            Err(LpmError::Oidc(
-                "OIDC exchange unavailable in unit tests".into(),
-            ))
-        })
-    }
-}
-
 /// Whether `extra` names an action on the account rather than on a
 /// project: pairing a browser, revoking every pairing, rotating the sharing
 /// key, and listing remote envs. They run anywhere, a project or not.
@@ -501,6 +457,50 @@ fn reported(result: Result<(), LpmError>) -> Result<(), LpmError> {
 }
 
 #[cfg(test)]
+pub(crate) struct TestEnvHost;
+
+#[cfg(test)]
+impl EnvHost for TestEnvHost {
+    fn json_error_value(&self, error: &LpmError) -> serde_json::Value {
+        serde_json::json!({
+            "success": false,
+            "error": error.to_string(),
+            "error_code": error.error_code(),
+        })
+    }
+
+    fn print_json_clap_error(&self, _error: &clap::Error, _help_hint: Option<&str>) {}
+
+    fn render_slim_clap_error(&self, _error: &clap::Error, _help_hint: Option<&str>) {}
+
+    fn complete_lpm_browser_approval<'a>(
+        &'a self,
+        _client: &'a RegistryClient,
+        _auth_url: &'a str,
+        _done_url: &'a str,
+        _registry_url: &'a str,
+        _action: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, LpmError>> + 'a>> {
+        Box::pin(async {
+            Err(LpmError::Env(
+                "browser approval unavailable in unit tests".into(),
+            ))
+        })
+    }
+
+    fn resolve_vault_exchange_jwt<'a>(
+        &'a self,
+        _exchange_url: &'a reqwest::Url,
+    ) -> Pin<Box<dyn Future<Output = Result<String, LpmError>> + 'a>> {
+        Box::pin(async {
+            Err(LpmError::Oidc(
+                "OIDC exchange unavailable in unit tests".into(),
+            ))
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     const PRODUCTION_SOURCES: &[&str] = &[
         include_str!("lib.rs"),
@@ -509,6 +509,8 @@ mod tests {
         include_str!("inventory.rs"),
         include_str!("local.rs"),
         include_str!("oidc.rs"),
+        include_str!("oidc/organization.rs"),
+        include_str!("oidc/vercel.rs"),
         include_str!("pairing.rs"),
         include_str!("personal_overrides.rs"),
         include_str!("platform/mod.rs"),
@@ -523,6 +525,7 @@ mod tests {
         include_str!("response.rs"),
         include_str!("rotation.rs"),
         include_str!("schema.rs"),
+        include_str!("step_up.rs"),
         include_str!("sync_payload.rs"),
         include_str!("value_input.rs"),
     ];

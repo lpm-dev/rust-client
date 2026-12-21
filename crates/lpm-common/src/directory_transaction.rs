@@ -526,7 +526,13 @@ pub fn discard_private_directory(directory: Dir) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox"
+))]
 pub fn publish_entry_noreplace(
     source_parent: &Dir,
     private_name: &OsStr,
@@ -569,7 +575,14 @@ pub fn publish_entry_noreplace(
     publish_windows_handle_noreplace(entry.as_raw_handle(), destination_parent, final_name)
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox",
+    windows
+)))]
 pub fn publish_entry_noreplace(
     _source_parent: &Dir,
     _private_name: &OsStr,
@@ -582,7 +595,13 @@ pub fn publish_entry_noreplace(
     ))
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox"
+))]
 pub fn publish_directory_noreplace(
     source_parent: &Dir,
     directory: &Dir,
@@ -623,7 +642,35 @@ pub fn publish_directory_noreplace(
     verify_published_directory_identity(destination_parent, final_name, &expected_identity)
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox",
+    windows
+)))]
+pub fn publish_directory_noreplace(
+    _source_parent: &Dir,
+    _directory: &Dir,
+    _private_name: &OsStr,
+    _destination_parent: &Dir,
+    _final_name: &OsStr,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic no-replace directory publication is unavailable on this platform",
+    ))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox",
+    windows
+))]
 fn verify_published_directory_identity(
     destination_parent: &Dir,
     final_name: &OsStr,

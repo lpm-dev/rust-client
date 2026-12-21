@@ -976,7 +976,7 @@ mod tests {
     }
 
     async fn resolved(server: &wiremock::MockServer, flags: Flags<'_>) -> Result<Target, LpmError> {
-        crate::vercel::disable_client_pooling_for_tests();
+        lpm_cli_infra::vercel::disable_client_pooling_for_tests();
         resolve_with(
             &server.uri(),
             &token(),
@@ -1182,7 +1182,7 @@ mod tests {
 
     #[tokio::test]
     async fn ids_are_taken_as_given_when_vercel_cant_be_reached() {
-        crate::vercel::disable_client_pooling_for_tests();
+        lpm_cli_infra::vercel::disable_client_pooling_for_tests();
         let target = resolve_with(
             "http://127.0.0.1:1",
             &token(),
@@ -1356,6 +1356,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreadable_stored_login_leaves_an_all_id_request_unchecked() {
+        lpm_cli_infra::vercel::disable_client_pooling_for_tests();
         let home = tempfile::tempdir().unwrap();
         let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
             ("LPM_HOME", Some(home.path().as_os_str().to_owned())),

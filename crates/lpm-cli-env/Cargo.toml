@@ -36,11 +36,10 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["local-offset"] }
 tokio = { workspace = true }
-url = "2"
-urlencoding = "2"
+urlencoding = { workspace = true }
 zeroize = "1"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -52,6 +51,7 @@ windows-sys = { version = "0.101", features = [
 acceptance-test-hooks = []
 
 [dev-dependencies]
+lpm-cli-infra = { workspace = true, features = ["test-support"] }
 lpm-cli-test-support = { workspace = true }
 lpm-vault = { workspace = true, features = ["acceptance-test-hooks"] }
 tempfile = "3"
