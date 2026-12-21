@@ -323,7 +323,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.2
           fallback: none
@@ -356,7 +356,7 @@ jobs:
         run: bash scripts/ci/test-with-hermetic-workflow-cli.sh
 
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
 
@@ -2252,7 +2252,7 @@ jobs:
 
       - name: Create draft GitHub Release
         if: needs.release-metadata.outputs.mode == 'full'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: binaries/*
@@ -3048,7 +3048,7 @@ jobs:
 
       - name: Create draft and upload exact assets
         if: steps.release-state.outputs.publish == 'true'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: promotion-github-release/*
