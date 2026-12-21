@@ -728,6 +728,9 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
     if let Some(next_steps) = next_steps_for_error(error) {
         json["next_steps"] = next_steps;
     }
+    if let Some(remediation) = remediation_for_error(error) {
+        json["remediation"] = remediation;
+    }
     json
 }
 
@@ -754,6 +757,95 @@ fn npm_firewall_blocked_package_json(
         });
     }
     json
+}
+
+fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Value> {
+    fn entry(actor: &str, summary: &str, command: Option<&str>) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "actor": actor,
+            "summary": summary,
+        });
+        if let Some(cmd) = command {
+            obj["command"] = serde_json::json!(cmd);
+        }
+        obj
+    }
+
+    match error {
+        lpm_common::LpmError::AuthRequired => Some(entry(
+            "human",
+            "Sign in with LPM credentials before retrying.",
+            Some("lpm login"),
+        )),
+        lpm_common::LpmError::SessionExpired => Some(entry(
+            "human",
+            "Re-authenticate your expired LPM session before retrying.",
+            Some("lpm login"),
+        )),
+        lpm_common::LpmError::BrowserApprovalRequired { .. } => Some(entry(
+            "human",
+            "Complete the interactive browser approval flow.",
+            None,
+        )),
+        lpm_common::LpmError::BrowserApprovalUnavailable { help, .. } => {
+            Some(entry("human", help, None))
+        }
+        lpm_common::LpmError::OtpRequired { .. } => Some(entry(
+            "human",
+            "Provide a one-time password (OTP) to authorize this operation.",
+            None,
+        )),
+        lpm_common::LpmError::ConfirmationRequired { .. } => Some(entry(
+            "human",
+            "Confirm this operation interactively or pass an explicit approval flag.",
+            None,
+        )),
+        lpm_common::LpmError::SecurityApprovalRequired(approval) => Some(entry(
+            "human",
+            "Human security approval is required to weaken this posture.",
+            approval.suggested_command.as_deref(),
+        )),
+        lpm_common::LpmError::NpmFirewallBlocked(blocked) => Some(entry(
+            "human",
+            "Review the firewall block report and explicitly approve a bypass if intended.",
+            blocked.bypass_command.as_deref(),
+        )),
+        lpm_common::LpmError::ArtifactUnavailable(context) => Some(entry(
+            "agent",
+            "Update the locked package pin in a mutable development environment.",
+            context.suggested_command.as_deref(),
+        )),
+        lpm_common::LpmError::TyposquatSuspected(context) => Some(entry(
+            "human",
+            "Verify the intended package name before installing or allowlisting it.",
+            context.suggested_command.as_deref(),
+        )),
+        lpm_common::LpmError::EnvTokenRejected => Some(entry(
+            "human",
+            "Replace or unset the invalid LPM_TOKEN environment variable.",
+            None,
+        )),
+        lpm_common::LpmError::StandaloneSelfUpdate {
+            recovery,
+            reinstall_command,
+            ..
+        } => Some(entry("human", recovery, Some(reinstall_command.as_str()))),
+        lpm_common::LpmError::Lockfile(message)
+            if !message.contains("--force")
+                && (message.contains("Frozen lockfile mismatch")
+                    || message.contains("in frozen mode")
+                    || message.contains("--frozen-lockfile")
+                    || message.contains("out of sync")
+                    || message.contains("out of date")) =>
+        {
+            Some(entry(
+                "agent",
+                "Regenerate the lockfile to match the current manifests.",
+                Some("lpm install"),
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn next_steps_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Value> {
@@ -3395,5 +3487,29 @@ mod tests {
             contract_json.get("error").is_some(),
             "contract key 'error' must not be renamed: {contract_json}"
         );
+    }
+
+    #[test]
+    fn json_error_envelope_attaches_actor_tagged_remediation_for_actionable_errors() {
+        let auth_env = json_error_value(&lpm_common::LpmError::AuthRequired);
+        assert_eq!(auth_env["remediation"]["actor"], "human");
+        assert_eq!(auth_env["remediation"]["command"], "lpm login");
+
+        let lockfile_env = json_error_value(&lpm_common::LpmError::Lockfile(
+            "lpm.lock is out of sync with package.json under --frozen-lockfile".into(),
+        ));
+        insta::assert_json_snapshot!(lockfile_env, @r###"
+        {
+          "schema_version": 1,
+          "success": false,
+          "error": "lockfile error: lpm.lock is out of sync with package.json under --frozen-lockfile",
+          "error_code": "lockfile",
+          "remediation": {
+            "actor": "agent",
+            "summary": "Regenerate the lockfile to match the current manifests.",
+            "command": "lpm install"
+          }
+        }
+        "###);
     }
 }

@@ -37,6 +37,7 @@ struct WorkspaceMemberTaskPlan {
     task_levels: Vec<Vec<String>>,
     sequential_tasks: Vec<String>,
     direct_workspace_task_dependencies: HashMap<String, Vec<WorkspaceTaskRef>>,
+    passthrough_upstream_members: HashMap<String, Vec<usize>>,
 }
 
 impl WorkspaceMemberTaskConfig {
@@ -63,15 +64,29 @@ fn empty_task_config() -> &'static HashMap<String, lpm_runner::lpm_json::TaskCon
 }
 
 fn load_workspace_member_task_config(
+    workspace_root: &Path,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     member_dir: &Path,
     package_scripts: HashMap<String, String>,
 ) -> Result<WorkspaceMemberTaskConfig, LpmError> {
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(member_dir).map_err(|error| {
+    let member_lpm_config = lpm_runner::lpm_json::read_lpm_json(member_dir).map_err(|error| {
         LpmError::Task(format!(
             "failed to read {}: {error}",
             member_dir.join("lpm.json").display()
         ))
     })?;
+    let lpm_config = if let Some(root_cfg) = root_lpm_config
+        && !lpm_workspace::is_same_directory(workspace_root, member_dir)
+    {
+        lpm_runner::lpm_json::inherit_workspace_root_tasks(
+            workspace_root,
+            root_cfg,
+            member_lpm_config,
+            &package_scripts,
+        )
+    } else {
+        member_lpm_config
+    };
     Ok(WorkspaceMemberTaskConfig {
         package_scripts,
         lpm_config,
@@ -80,6 +95,8 @@ fn load_workspace_member_task_config(
 
 fn ensure_workspace_member_task_config(
     member_idx: usize,
+    workspace_root: &Path,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     workspace_graph: &lpm_task::graph::WorkspaceGraph,
     package_scripts: &mut [Option<HashMap<String, String>>],
     configs: &mut [Option<WorkspaceMemberTaskConfig>],
@@ -92,6 +109,8 @@ fn ensure_workspace_member_task_config(
             ))
         })?;
         configs[member_idx] = Some(load_workspace_member_task_config(
+            workspace_root,
+            root_lpm_config,
             &workspace_graph.members[member_idx].path,
             member_scripts,
         )?);
@@ -113,6 +132,8 @@ fn sort_direct_workspace_task_dependencies(
 }
 
 fn build_workspace_task_schedule(
+    workspace_root: &Path,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     workspace_graph: &lpm_task::graph::WorkspaceGraph,
     package_scripts: Vec<HashMap<String, String>>,
     target_set: &HashSet<usize>,
@@ -127,6 +148,8 @@ fn build_workspace_task_schedule(
         (0..member_count).map(|_| HashSet::new()).collect();
     let mut direct_upstream_task_dependencies: Vec<HashMap<String, HashSet<WorkspaceTaskRef>>> =
         (0..member_count).map(|_| HashMap::new()).collect();
+    let mut passthrough_upstream_members: Vec<HashMap<String, HashSet<usize>>> =
+        (0..member_count).map(|_| HashMap::new()).collect();
     let mut pending = VecDeque::new();
 
     let mut targets: Vec<usize> = target_set.iter().copied().collect();
@@ -134,6 +157,8 @@ fn build_workspace_task_schedule(
     for member_idx in targets {
         ensure_workspace_member_task_config(
             member_idx,
+            workspace_root,
+            root_lpm_config,
             workspace_graph,
             &mut package_scripts,
             &mut configs,
@@ -163,11 +188,13 @@ fn build_workspace_task_schedule(
         }
         ensure_workspace_member_task_config(
             member_idx,
+            workspace_root,
+            root_lpm_config,
             workspace_graph,
             &mut package_scripts,
             &mut configs,
         )?;
-        let dependencies = {
+        let (dependencies, inherited_depends_on) = {
             let config = configs[member_idx].as_ref().ok_or_else(|| {
                 LpmError::Internal(format!(
                     "internal task config missing for workspace member '{}'",
@@ -183,7 +210,7 @@ fn build_workspace_task_schedule(
             config
                 .tasks()
                 .get(&task_name)
-                .map(|task| task.depends_on.clone())
+                .map(|task| (task.depends_on.clone(), task.inherited_depends_on))
                 .unwrap_or_default()
         };
         for dependency in dependencies {
@@ -194,25 +221,30 @@ fn build_workspace_task_schedule(
                         workspace_graph.members[member_idx].name
                     )));
                 }
+                let mut visited_passthrough: HashSet<(usize, String, usize, bool)> = HashSet::new();
                 let mut upstream_edges: VecDeque<_> = workspace_graph.edges[member_idx]
                     .iter()
-                    .map(|&upstream_idx| (member_idx, task_name.clone(), upstream_idx))
+                    .map(|&upstream_idx| {
+                        (
+                            member_idx,
+                            task_name.clone(),
+                            upstream_idx,
+                            inherited_depends_on,
+                        )
+                    })
                     .collect();
-                while let Some((dependent_idx, dependent_task, upstream_idx)) =
+                while let Some((dependent_idx, dependent_task, upstream_idx, lenient)) =
                     upstream_edges.pop_front()
                 {
-                    direct_upstream_task_dependencies[dependent_idx]
-                        .entry(dependent_task.clone())
-                        .or_default()
-                        .insert(WorkspaceTaskRef {
-                            member_idx: upstream_idx,
-                            task_name: upstream_task.to_string(),
-                        });
-                    if !expanded_upstream.insert((upstream_idx, upstream_task.to_string())) {
-                        continue;
-                    }
+                    let edge_lenient = lenient
+                        || configs[dependent_idx]
+                            .as_ref()
+                            .and_then(|cfg| cfg.tasks().get(&dependent_task))
+                            .is_some_and(|task| task.inherited_depends_on);
                     ensure_workspace_member_task_config(
                         upstream_idx,
+                        workspace_root,
+                        root_lpm_config,
                         workspace_graph,
                         &mut package_scripts,
                         &mut configs,
@@ -224,18 +256,68 @@ fn build_workspace_task_schedule(
                         ))
                     })?;
                     if !upstream_config.has_task(upstream_task) {
+                        if edge_lenient {
+                            // Inherited `^task` skips upstream packages without the task
+                            // while recording them as source inputs and walking through
+                            // them to transitive upstreams.
+                            passthrough_upstream_members[dependent_idx]
+                                .entry(dependent_task.clone())
+                                .or_default()
+                                .insert(upstream_idx);
+                            if visited_passthrough.insert((
+                                dependent_idx,
+                                dependent_task.clone(),
+                                upstream_idx,
+                                edge_lenient,
+                            )) {
+                                upstream_edges.extend(
+                                    workspace_graph.edges[upstream_idx].iter().map(
+                                        |&transitive_idx| {
+                                            (
+                                                dependent_idx,
+                                                dependent_task.clone(),
+                                                transitive_idx,
+                                                edge_lenient,
+                                            )
+                                        },
+                                    ),
+                                );
+                            }
+                            continue;
+                        }
                         return Err(LpmError::Task(format!(
                             "task '{}:{dependent_task}' requires '^{upstream_task}', but workspace dependency '{}' does not define task '{upstream_task}'",
                             workspace_graph.members[dependent_idx].name,
                             workspace_graph.members[upstream_idx].name
                         )));
                     }
+                    direct_upstream_task_dependencies[dependent_idx]
+                        .entry(dependent_task.clone())
+                        .or_default()
+                        .insert(WorkspaceTaskRef {
+                            member_idx: upstream_idx,
+                            task_name: upstream_task.to_string(),
+                        });
+                    if !expanded_upstream.insert((
+                        upstream_idx,
+                        upstream_task.to_string(),
+                        edge_lenient,
+                    )) {
+                        continue;
+                    }
                     if scheduled_names[upstream_idx].insert(upstream_task.to_string()) {
                         scheduled_tasks[upstream_idx].push(upstream_task.to_string());
                         pending.push_back((upstream_idx, upstream_task.to_string()));
                     }
                     upstream_edges.extend(workspace_graph.edges[upstream_idx].iter().map(
-                        |&transitive_idx| (upstream_idx, upstream_task.to_string(), transitive_idx),
+                        |&transitive_idx| {
+                            (
+                                upstream_idx,
+                                upstream_task.to_string(),
+                                transitive_idx,
+                                edge_lenient,
+                            )
+                        },
                     ));
                 }
             } else {
@@ -246,6 +328,9 @@ fn build_workspace_task_schedule(
                     ))
                 })?;
                 if !config.has_task(&dependency) {
+                    if inherited_depends_on {
+                        continue;
+                    }
                     return Err(LpmError::Task(format!(
                         "task '{}:{task_name}' depends on '{dependency}', but that task is not defined",
                         workspace_graph.members[member_idx].name
@@ -285,12 +370,22 @@ fn build_workspace_task_schedule(
         let direct_workspace_task_dependencies = sort_direct_workspace_task_dependencies(
             std::mem::take(&mut direct_upstream_task_dependencies[member_idx]),
         );
+        let member_passthrough_upstreams: HashMap<String, Vec<usize>> =
+            std::mem::take(&mut passthrough_upstream_members[member_idx])
+                .into_iter()
+                .map(|(task_name, members)| {
+                    let mut list: Vec<usize> = members.into_iter().collect();
+                    list.sort_unstable();
+                    (task_name, list)
+                })
+                .collect();
         plans.push(Some(Arc::new(WorkspaceMemberTaskPlan {
             config,
             requested_tasks,
             task_levels,
             sequential_tasks,
             direct_workspace_task_dependencies,
+            passthrough_upstream_members: member_passthrough_upstreams,
         })));
     }
 
@@ -302,30 +397,81 @@ fn resolve_workspace_dependency_identities(
     workspace_graph: &lpm_task::graph::WorkspaceGraph,
     completed_task_identities: &[Option<HashMap<String, Arc<CompletedTaskCacheIdentity>>>],
 ) -> WorkspaceDependencyIdentities {
-    let mut resolved =
-        HashMap::with_capacity(member_task_plan.direct_workspace_task_dependencies.len());
-    for (task_name, dependencies) in &member_task_plan.direct_workspace_task_dependencies {
-        let mut identities = dependencies
-            .iter()
-            .map(|dependency| {
-                completed_task_identities
+    let mut task_names: HashSet<&str> = HashSet::new();
+    task_names.extend(
+        member_task_plan
+            .direct_workspace_task_dependencies
+            .keys()
+            .map(String::as_str),
+    );
+    task_names.extend(
+        member_task_plan
+            .passthrough_upstream_members
+            .keys()
+            .map(String::as_str),
+    );
+    let mut resolved = HashMap::with_capacity(task_names.len());
+    let mut source_identities: HashMap<usize, Option<Arc<CompletedTaskCacheIdentity>>> =
+        HashMap::new();
+    for task_name in task_names {
+        let mut identities = Vec::new();
+        let mut missing_identity = false;
+        if let Some(dependencies) = member_task_plan
+            .direct_workspace_task_dependencies
+            .get(task_name)
+        {
+            for dependency in dependencies {
+                let Some(identity) = completed_task_identities
                     .get(dependency.member_idx)
                     .and_then(Option::as_ref)
                     .and_then(|identities| identities.get(&dependency.task_name))
-                    .map(|identity| TaskDependencyIdentity {
-                        label: format!(
-                            "workspace:{}#{}",
-                            workspace_graph.members[dependency.member_idx].name,
-                            dependency.task_name
-                        ),
-                        node: Arc::clone(identity),
-                    })
-            })
-            .collect::<Option<Vec<_>>>();
-        if let Some(identities) = &mut identities {
-            identities.sort_unstable_by(|left, right| left.label.cmp(&right.label));
+                else {
+                    missing_identity = true;
+                    break;
+                };
+                identities.push(TaskDependencyIdentity {
+                    label: format!(
+                        "workspace:{}#{}",
+                        workspace_graph.members[dependency.member_idx].name, dependency.task_name
+                    ),
+                    node: Arc::clone(identity),
+                });
+            }
         }
-        resolved.insert(task_name.clone(), identities);
+        if !missing_identity
+            && let Some(passthrough_members) =
+                member_task_plan.passthrough_upstream_members.get(task_name)
+        {
+            for &upstream_idx in passthrough_members {
+                let source_identity = source_identities
+                    .entry(upstream_idx)
+                    .or_insert_with(|| {
+                        CompletedTaskCacheIdentity::from_package_source(
+                            &workspace_graph.members[upstream_idx].path,
+                        )
+                        .ok()
+                    })
+                    .as_ref()
+                    .map(Arc::clone);
+                let Some(identity) = source_identity else {
+                    missing_identity = true;
+                    break;
+                };
+                identities.push(TaskDependencyIdentity {
+                    label: format!(
+                        "workspace-source:{}",
+                        workspace_graph.members[upstream_idx].name
+                    ),
+                    node: identity,
+                });
+            }
+        }
+        if missing_identity {
+            resolved.insert(task_name.to_string(), None);
+        } else {
+            identities.sort_unstable_by(|left, right| left.label.cmp(&right.label));
+            resolved.insert(task_name.to_string(), Some(identities));
+        }
     }
     resolved
 }
@@ -498,13 +644,20 @@ pub async fn run_workspace(
             )
         })
         .collect();
+    let root_lpm_config = super::read_workspace_root_tasks_config(&workspace.root)?;
     let package_scripts: Vec<HashMap<String, String>> = workspace
         .members
         .into_iter()
         .map(|member| member.package.scripts)
         .collect();
-    let member_task_plans =
-        build_workspace_task_schedule(&ws_graph, package_scripts, &target_set, scripts)?;
+    let member_task_plans = build_workspace_task_schedule(
+        &workspace.root,
+        root_lpm_config.as_ref(),
+        &ws_graph,
+        package_scripts,
+        &target_set,
+        scripts,
+    )?;
     let mut no_cache = no_cache;
     let caches_a_task = member_task_plans.iter().flatten().any(|plan| {
         plan.task_levels
@@ -627,6 +780,7 @@ pub async fn run_workspace(
     // they don't run on stale copies.
     let stale_consumers: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     let injected_copies: Arc<Mutex<super::sync_injected::RefreshReport>> = Arc::default();
+    let mut failed_task_summaries: Vec<serde_json::Value> = Vec::new();
 
     if total > 0 {
         let runnable_dag = (workspace_concurrency > 1)
@@ -703,6 +857,14 @@ pub async fn run_workspace(
                     continue_on_error,
                 )?;
                 completed_task_states[idx] = Some(member_task_states(&report, refreshed));
+                collect_failed_task_summaries(
+                    &mut failed_task_summaries,
+                    &ws_graph.members[idx].name,
+                    &report,
+                    refreshed,
+                    env_mode,
+                    extra_args,
+                );
                 if report.is_successful() && refreshed {
                     succeeded.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -804,6 +966,14 @@ pub async fn run_workspace(
                 |idx, (report, identities, refreshed), (completed_identities, completed_states)| {
                     completed_identities[idx] = identities;
                     completed_states[idx] = Some(member_task_states(&report, refreshed));
+                    collect_failed_task_summaries(
+                        &mut failed_task_summaries,
+                        &ws_graph.members[idx].name,
+                        &report,
+                        refreshed,
+                        env_mode,
+                        extra_args,
+                    );
                     if report.is_successful() && refreshed {
                         succeeded.fetch_add(1, Ordering::Relaxed);
                         true
@@ -826,6 +996,20 @@ pub async fn run_workspace(
             "succeeded": total_succeeded,
             "duration_ms": elapsed.as_millis() as u64,
         });
+        if !failed_task_summaries.is_empty() {
+            failed_task_summaries.sort_by(|a, b| {
+                let a_key = (
+                    a["package"].as_str().unwrap_or(""),
+                    a["task"].as_str().unwrap_or(""),
+                );
+                let b_key = (
+                    b["package"].as_str().unwrap_or(""),
+                    b["task"].as_str().unwrap_or(""),
+                );
+                a_key.cmp(&b_key)
+            });
+            json["failed_tasks"] = serde_json::Value::Array(failed_task_summaries);
+        }
         let injected_copies = std::mem::take(
             &mut *injected_copies
                 .lock()
@@ -834,6 +1018,7 @@ pub async fn run_workspace(
         if !injected_copies.is_empty() {
             json["injected_copies"] = injected_copies.to_json();
         }
+        lpm_common::secret_mask::mask_json_values_only(&mut json);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     } else {
         install_ui::done_untrusted(&format!(
@@ -907,6 +1092,54 @@ fn block_stale_consumer(
     }
 }
 
+fn collect_failed_task_summaries(
+    out: &mut Vec<serde_json::Value>,
+    member_name: &str,
+    report: &TaskRunReport,
+    refreshed: bool,
+    env_mode: Option<&str>,
+    extra_args: &[String],
+) {
+    let mut added_any = false;
+    for result in report.results() {
+        if !result.success && !result.skipped {
+            let mut item = serde_json::json!({
+                "package": member_name,
+                "task": result.name,
+            });
+            if !lpm_runner::script::is_hidden_script_name(&result.name) {
+                let rerun_argv = super::format::build_rerun_argv(
+                    Some(member_name),
+                    &result.name,
+                    env_mode,
+                    extra_args,
+                );
+                let rerun_command = super::format::format_rerun_command(&rerun_argv);
+                item["rerun_command"] = rerun_command.into();
+                item["rerun_argv"] = serde_json::json!(rerun_argv);
+            }
+            if let Some(code) = result.exit_code {
+                item["exit_code"] = code.into();
+            }
+            if let Some(phase) = &result.phase {
+                item["phase"] = phase.clone().into();
+            }
+            if let Some(tail) = &result.failure_tail {
+                item["failure_tail"] = tail.clone().into();
+            }
+            out.push(item);
+            added_any = true;
+        }
+    }
+    if !refreshed && !added_any {
+        out.push(serde_json::json!({
+            "package": member_name,
+            "task": "sync-injected-copies",
+            "failure_tail": "failed to refresh injected workspace copies after task completion",
+        }));
+    }
+}
+
 /// The states of `report`'s tasks as a dependent sees them: all failed when
 /// the member's copies couldn't be refreshed after them.
 fn member_task_states(report: &TaskRunReport, refreshed: bool) -> HashMap<String, bool> {
@@ -964,7 +1197,7 @@ fn run_workspace_package(
         )
     {
         let start = std::time::Instant::now();
-        let success = match run_task(
+        let (success, exit_code, phase, failure_tail) = match run_task(
             member_dir,
             &scripts[0],
             extra_args,
@@ -973,20 +1206,37 @@ fn run_workspace_package(
             bin_hint,
             lpm_config,
         ) {
-            Ok(()) => true,
+            Ok(()) => (true, None, None, None),
             Err(e) => {
+                let (code, phase) = super::format::task_failure(&e);
+                let tail = super::format::failure_tail_from_error(&e);
                 install_ui::detail_line(format_run_failure_detail(member_name, e));
-                false
+                (false, code, phase, tail)
             }
+        };
+        let (rerun_command, rerun_argv) = if !success {
+            let argv = super::format::build_rerun_argv(
+                Some(member_name),
+                &scripts[0],
+                env_mode,
+                extra_args,
+            );
+            let cmd = super::format::format_rerun_command(&argv);
+            (Some(cmd), Some(argv))
+        } else {
+            (None, None)
         };
         return Ok(TaskRunReport::new(vec![TaskResult {
             name: scripts[0].clone(),
             success,
-            exit_code: None,
-            phase: None,
+            exit_code,
+            phase,
             duration: start.elapsed(),
             cached: false,
             skipped: false,
+            failure_tail,
+            rerun_command,
+            rerun_argv,
         }]));
     }
 

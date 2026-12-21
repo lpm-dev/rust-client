@@ -206,6 +206,9 @@ fn sequential_excludes_skipped() {
             duration: std::time::Duration::from_secs(5),
             cached: false,
             skipped: false,
+            failure_tail: None,
+            rerun_command: None,
+            rerun_argv: None,
         },
         TaskResult {
             name: "test".into(),
@@ -215,6 +218,9 @@ fn sequential_excludes_skipped() {
             duration: std::time::Duration::from_secs(3),
             cached: false,
             skipped: false,
+            failure_tail: None,
+            rerun_command: None,
+            rerun_argv: None,
         },
         TaskResult {
             name: "deploy".into(),
@@ -224,6 +230,9 @@ fn sequential_excludes_skipped() {
             duration: std::time::Duration::ZERO,
             cached: false,
             skipped: true,
+            failure_tail: None,
+            rerun_command: None,
+            rerun_argv: None,
         },
     ];
 
@@ -890,6 +899,9 @@ fn json_summary_format() {
             duration: std::time::Duration::from_millis(100),
             cached: false,
             skipped: false,
+            failure_tail: None,
+            rerun_command: None,
+            rerun_argv: None,
         },
         TaskResult {
             name: "test".into(),
@@ -899,6 +911,9 @@ fn json_summary_format() {
             duration: std::time::Duration::from_millis(200),
             cached: false,
             skipped: false,
+            failure_tail: Some("assertion failed".into()),
+            rerun_command: Some("lpm run test".into()),
+            rerun_argv: Some(vec!["lpm".into(), "run".into(), "test".into()]),
         },
         TaskResult {
             name: "deploy".into(),
@@ -908,6 +923,9 @@ fn json_summary_format() {
             duration: std::time::Duration::ZERO,
             cached: false,
             skipped: true,
+            failure_tail: None,
+            rerun_command: None,
+            rerun_argv: None,
         },
     ];
 
@@ -1026,6 +1044,9 @@ fn sequential_failure_exit_code_is_failure_count() {
             duration: std::time::Duration::from_millis(100),
             cached: false,
             skipped: false,
+            failure_tail: None,
+            rerun_command: None,
+            rerun_argv: None,
         },
         TaskResult {
             name: "test".into(),
@@ -1035,6 +1056,9 @@ fn sequential_failure_exit_code_is_failure_count() {
             duration: std::time::Duration::ZERO,
             cached: false,
             skipped: true,
+            failure_tail: None,
+            rerun_command: None,
+            rerun_argv: None,
         },
     ];
 

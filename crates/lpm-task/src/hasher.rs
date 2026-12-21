@@ -364,15 +364,10 @@ fn compute_workspace_contract_fingerprint_inner(
     workspace_root: &Path,
 ) -> Result<WorkspaceContractFingerprint, LpmError> {
     let mut hasher = Sha256::new();
-    hash_record(&mut hasher, 0, &[b"workspace-contract-v1"]);
+    hash_record(&mut hasher, 0, &[b"workspace-contract-v2"]);
     let workspace = open_project_directory(workspace_root)?;
     let mut read_buf = Vec::new();
-    for name in [
-        "package.json",
-        "lpm.json",
-        "pnpm-workspace.yaml",
-        ".yarnrc.yml",
-    ] {
+    for name in ["package.json", "pnpm-workspace.yaml", ".yarnrc.yml"] {
         hash_implicit_project_file(
             &mut hasher,
             &workspace,
@@ -381,6 +376,7 @@ fn compute_workspace_contract_fingerprint_inner(
             &mut read_buf,
         )?;
     }
+    hash_workspace_root_lpm_json(&mut hasher, &workspace, &mut read_buf)?;
     hash_implicit_project_file(
         &mut hasher,
         &workspace,
@@ -400,11 +396,95 @@ fn compute_workspace_contract_fingerprint_inner(
     Ok(WorkspaceContractFingerprint(hasher.finalize().into()))
 }
 
+/// Hash the workspace root's `lpm.json` excluding top-level `tasks`.
+///
+/// Effective per-task configs (merged from root + member) are hashed into each
+/// member task's cache key instead, so editing `tasks.test` at the root does
+/// not invalidate member `build` or `lint` cache entries.
+fn hash_workspace_root_lpm_json(
+    hasher: &mut Sha256,
+    workspace: &Dir,
+    read_buf: &mut Vec<u8>,
+) -> Result<(), LpmError> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+    let file = match workspace.open_with("lpm.json", &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(LpmError::Task(format!(
+                "failed to open task cache workspace-config file 'lpm.json' without following links: {error}"
+            )));
+        }
+    };
+    let mut file = file.into_std();
+    let metadata = file.metadata().map_err(|error| {
+        LpmError::Task(format!(
+            "failed to inspect task cache workspace-config file 'lpm.json': {error}"
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(LpmError::Task(
+            "task cache workspace-config file 'lpm.json' is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
+        use std::io::Read as _;
+        use std::io::Seek as _;
+        read_buf.clear();
+        (&mut file)
+            .take(lpm_common::CONFIG_FILE_SIZE_CAP_BYTES + 1)
+            .read_to_end(read_buf)
+            .map_err(|error| {
+                LpmError::Task(format!(
+                    "failed to read task cache workspace-config file 'lpm.json': {error}"
+                ))
+            })?;
+        if (read_buf.len() as u64) <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
+            if let Ok(text) = std::str::from_utf8(read_buf)
+                && let Ok(mut value) =
+                    serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(text))
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.remove("tasks");
+                let canonical = serde_json::to_string(&canonicalize_value(&value))
+                    .unwrap_or_else(|_| text.to_string());
+                let hash = hex::encode(Sha256::digest(canonical.as_bytes()));
+                hash_implicit_file_value(hasher, "workspace-config", "lpm.json", &hash);
+                return Ok(());
+            }
+            let hash = hex::encode(Sha256::digest(&*read_buf));
+            hash_implicit_file_value(hasher, "workspace-config", "lpm.json", &hash);
+            return Ok(());
+        }
+        let _ = file.rewind();
+    }
+    let hash =
+        file_content_hash_with_metadata(&mut file, &metadata, read_buf).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to hash task cache workspace-config file 'lpm.json': {error}"
+            ))
+        })?;
+    hash_implicit_file_value(hasher, "workspace-config", "lpm.json", &hash);
+    Ok(())
+}
+
 pub fn capture_task_output_validation(
     project_dir: &Path,
     output_globs: &[String],
 ) -> Result<FilesystemValidation, LpmError> {
     capture_filesystem_validation(project_dir, Vec::new(), output_globs.to_vec())
+}
+
+/// Capture a content fingerprint and validation handle for all non-ignored source
+/// files in a workspace package directory (used when an inherited `^task` skips
+/// over a scriptless source-only upstream package).
+pub fn capture_package_source_validation(
+    project_dir: &Path,
+) -> Result<(String, FilesystemValidation), LpmError> {
+    let validation = capture_cache_input_validation(project_dir, &["**/*".to_string()])?;
+    let fingerprint = hex::encode(validation.fingerprint);
+    Ok((fingerprint, validation))
 }
 
 struct CapturedInputEntry {
@@ -3241,5 +3321,85 @@ mod tests {
                 assert_eq!(crate::hash_cache::take_hash_cache_hits(), expected_hits);
             }
         });
+    }
+
+    #[test]
+    fn workspace_contract_ignores_root_tasks_edits_and_tracks_non_task_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"mono","private":true}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.path().join("lpm.json"),
+            r#"{"runtime":{"node":"22"},"tasks":{"build":{"cache":true,"outputs":["dist/**"]}}}"#,
+        )
+        .unwrap();
+        let fp_initial = compute_workspace_contract_fingerprint(dir.path()).unwrap();
+
+        fs::write(
+            dir.path().join("lpm.json"),
+            r#"{"runtime":{"node":"22"},"tasks":{"build":{"cache":true,"outputs":["dist/**"]},"test":{"cache":true,"outputs":["coverage/**"]}}}"#,
+        )
+        .unwrap();
+        let fp_after_task_edit = compute_workspace_contract_fingerprint(dir.path()).unwrap();
+        assert_eq!(
+            fp_initial, fp_after_task_edit,
+            "editing root lpm.json > tasks must not invalidate unrelated workspace contract hashes"
+        );
+
+        fs::write(
+            dir.path().join("lpm.json"),
+            r#"{"runtime":{"node":"24"},"tasks":{"build":{"cache":true,"outputs":["dist/**"]}}}"#,
+        )
+        .unwrap();
+        let fp_after_runtime_edit = compute_workspace_contract_fingerprint(dir.path()).unwrap();
+        assert_ne!(
+            fp_initial, fp_after_runtime_edit,
+            "editing non-task fields in root lpm.json must still invalidate workspace contract"
+        );
+    }
+
+    #[test]
+    fn identical_projects_at_distinct_worktree_paths_produce_identical_cache_keys() {
+        let wt_a = tempfile::tempdir().unwrap();
+        let wt_b = tempfile::tempdir().unwrap();
+        for dir in [wt_a.path(), wt_b.path()] {
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(
+                dir.join("package.json"),
+                r#"{"name":"@mono/ui","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            fs::write(dir.join("src/index.ts"), "export const x = 1;\n").unwrap();
+        }
+        let globs = vec!["src/**".to_string()];
+        let env = HashMap::new();
+        let key_a = super::compute_cache_key(
+            wt_a.path(),
+            "tsc",
+            &[],
+            &[("node".into(), "22.0.0".into())],
+            &globs,
+            &env,
+            r#"{"name":"@mono/ui","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let key_b = super::compute_cache_key(
+            wt_b.path(),
+            "tsc",
+            &[],
+            &[("node".into(), "22.0.0".into())],
+            &globs,
+            &env,
+            r#"{"name":"@mono/ui","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            key_a, key_b,
+            "task cache key must be independent of worktree checkout path"
+        );
     }
 }

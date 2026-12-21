@@ -1,5 +1,5 @@
 ---
-source: tests/workflows/tests/install_firewall_output.rs
+source: tests/workflows/tests/harnesses/../install_firewall_output.rs
 expression: envelope
 ---
 {
@@ -52,5 +52,9 @@ expression: envelope
     "bypassed": [],
     "bypass_command": null,
     "bypass_unavailable_reason": null
+  },
+  "remediation": {
+    "actor": "human",
+    "summary": "Review the firewall block report and explicitly approve a bypass if intended."
   }
 }

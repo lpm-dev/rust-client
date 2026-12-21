@@ -1,6 +1,5 @@
 ---
-source: tests/workflows/tests/npm_lifecycle_contract.rs
-assertion_line: 450
+source: tests/workflows/tests/harnesses/../npm_lifecycle_contract.rs
 expression: envelope
 ---
 {
@@ -13,7 +12,13 @@ expression: envelope
       "skipped": false,
       "duration_ms": "<ms>",
       "exit_code": 42,
-      "phase": "preprobe"
+      "phase": "preprobe",
+      "rerun_command": "lpm run probe",
+      "rerun_argv": [
+        "lpm",
+        "run",
+        "probe"
+      ]
     }
   ],
   "total": 1,

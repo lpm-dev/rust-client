@@ -1,5 +1,5 @@
 ---
-source: tests/workflows/tests/registry_faults.rs
+source: tests/workflows/tests/harnesses/../registry_faults.rs
 expression: envelope
 ---
 {
@@ -21,5 +21,10 @@ expression: envelope
       "description": "Update the pin in a mutable development environment",
       "command": "lpm upgrade local-artifact"
     }
-  ]
+  ],
+  "remediation": {
+    "actor": "agent",
+    "summary": "Update the locked package pin in a mutable development environment.",
+    "command": "lpm upgrade local-artifact"
+  }
 }

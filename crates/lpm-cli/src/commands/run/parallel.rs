@@ -5,12 +5,15 @@ use super::cache::{
     watch_task,
 };
 use super::format::{
-    TaskOutputPolicy, TaskResult, TaskRunReport, format_failed_task_output_footer,
-    format_failed_task_output_header, format_run_failure_detail, print_captured_stderr,
-    print_json_summary, print_results_summary, print_task_result_as, print_task_stdout,
-    task_failure,
+    TaskOutputPolicy, TaskResult, TaskRunReport, build_rerun_argv, compact_failure_tail,
+    failure_tail_from_error, format_failed_task_output_footer, format_failed_task_output_header,
+    format_rerun_command, format_run_failure_detail, print_captured_stderr, print_json_summary,
+    print_results_summary, print_task_result_as, print_task_stdout, task_failure,
 };
-use super::task::{is_meta_task, run_task, run_task_captured_with_reserved_stdout};
+use super::task::{
+    is_meta_task, run_task, run_task_captured_with_reserved_stdout,
+    run_task_captured_with_reserved_stdout_retaining_error,
+};
 use crate::install_ui;
 use lpm_common::LpmError;
 use lpm_runner::bin_path::ManagedRuntimeHint;
@@ -137,6 +140,9 @@ pub(super) fn run_tasks_parallel(
                     duration: std::time::Duration::ZERO,
                     cached: false,
                     skipped: true,
+                    failure_tail: None,
+                    rerun_command: None,
+                    rerun_argv: None,
                 });
                 print_result(all_results.last().unwrap());
                 failed_tasks.insert(task.clone());
@@ -178,6 +184,9 @@ pub(super) fn run_tasks_parallel(
                     duration: start.elapsed(),
                     cached: false,
                     skipped: false,
+                    failure_tail: None,
+                    rerun_command: None,
+                    rerun_argv: None,
                 });
                 print_result(all_results.last().unwrap());
                 continue;
@@ -221,6 +230,9 @@ pub(super) fn run_tasks_parallel(
                     duration: start.elapsed(),
                     cached: true,
                     skipped: false,
+                    failure_tail: None,
+                    rerun_command: None,
+                    rerun_argv: None,
                 });
                 let context = cache_context.as_ref().ok_or_else(|| {
                     LpmError::Task(format!("cache context missing for task '{task_name}'"))
@@ -246,15 +258,15 @@ pub(super) fn run_tasks_parallel(
             let caching_enabled = cache_context.is_some();
             let task_marker = caching_enabled.then(watch_task).transpose()?;
 
-            if caching_enabled || json_output {
-                match run_task_captured_with_reserved_stdout(
+            if json_output {
+                match run_task_captured_with_reserved_stdout_retaining_error(
                     project_dir,
                     task_name,
                     extra_args,
                     env_mode,
                     tasks,
                     bin_hint,
-                    json_output,
+                    true,
                     lpm_config,
                 ) {
                     Ok(output) => {
@@ -287,11 +299,23 @@ pub(super) fn run_tasks_parallel(
                             duration: start.elapsed(),
                             cached: false,
                             skipped: false,
+                            failure_tail: None,
+                            rerun_command: None,
+                            rerun_argv: None,
                         });
                         print_result(all_results.last().unwrap());
                     }
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
+                        let failure_tail = failure_tail_from_error(&error);
+                        let (rerun_command, rerun_argv) =
+                            if lpm_runner::script::is_hidden_script_name(task_name) {
+                                (None, None)
+                            } else {
+                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let cmd = format_rerun_command(&argv);
+                                (Some(cmd), Some(argv))
+                            };
                         install_ui::detail_line(format_run_failure_detail(task_name, &error));
                         all_results.push(TaskResult {
                             name: task_name.clone(),
@@ -301,6 +325,84 @@ pub(super) fn run_tasks_parallel(
                             duration: start.elapsed(),
                             cached: false,
                             skipped: false,
+                            failure_tail,
+                            rerun_command,
+                            rerun_argv,
+                        });
+                        print_result(all_results.last().unwrap());
+                        failed_tasks.insert(task_name.clone());
+                    }
+                }
+            } else if caching_enabled {
+                match run_task_captured_with_reserved_stdout(
+                    project_dir,
+                    task_name,
+                    extra_args,
+                    env_mode,
+                    tasks,
+                    bin_hint,
+                    false,
+                    lpm_config,
+                ) {
+                    Ok(output) => {
+                        let duration_ms = start.elapsed().as_millis() as u64;
+                        if let (Some(context), Some(task)) = (&cache_context, &task_marker)
+                            && let Some(identity) = try_cache_store_with_context(
+                                CacheStoreRequest {
+                                    task,
+                                    project_dir,
+                                    workspace_contract: workspace_contract.as_ref(),
+                                    script_name: task_name,
+                                    env_mode,
+                                    extra_args,
+                                    bin_hint,
+                                    duration_ms,
+                                    stdout: &output.stdout,
+                                    stderr: &output.stderr,
+                                },
+                                context,
+                            )
+                        {
+                            cache_identities.insert(task_name.clone(), identity);
+                        }
+                        env_access.check()?;
+                        all_results.push(TaskResult {
+                            name: task_name.clone(),
+                            success: true,
+                            exit_code: None,
+                            phase: None,
+                            duration: start.elapsed(),
+                            cached: false,
+                            skipped: false,
+                            failure_tail: None,
+                            rerun_command: None,
+                            rerun_argv: None,
+                        });
+                        print_result(all_results.last().unwrap());
+                    }
+                    Err(error) => {
+                        let (exit_code, phase) = task_failure(&error);
+                        let failure_tail = failure_tail_from_error(&error);
+                        let (rerun_command, rerun_argv) =
+                            if lpm_runner::script::is_hidden_script_name(task_name) {
+                                (None, None)
+                            } else {
+                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let cmd = format_rerun_command(&argv);
+                                (Some(cmd), Some(argv))
+                            };
+                        install_ui::detail_line(format_run_failure_detail(task_name, &error));
+                        all_results.push(TaskResult {
+                            name: task_name.clone(),
+                            success: false,
+                            exit_code,
+                            phase,
+                            duration: start.elapsed(),
+                            cached: false,
+                            skipped: false,
+                            failure_tail,
+                            rerun_command,
+                            rerun_argv,
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -325,11 +427,23 @@ pub(super) fn run_tasks_parallel(
                             duration: start.elapsed(),
                             cached: false,
                             skipped: false,
+                            failure_tail: None,
+                            rerun_command: None,
+                            rerun_argv: None,
                         });
                         print_result(all_results.last().unwrap());
                     }
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
+                        let failure_tail = failure_tail_from_error(&error);
+                        let (rerun_command, rerun_argv) =
+                            if lpm_runner::script::is_hidden_script_name(task_name) {
+                                (None, None)
+                            } else {
+                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let cmd = format_rerun_command(&argv);
+                                (Some(cmd), Some(argv))
+                            };
                         install_ui::detail_line(format_run_failure_detail(task_name, &error));
                         all_results.push(TaskResult {
                             name: task_name.clone(),
@@ -339,6 +453,9 @@ pub(super) fn run_tasks_parallel(
                             duration: start.elapsed(),
                             cached: false,
                             skipped: false,
+                            failure_tail,
+                            rerun_command,
+                            rerun_argv,
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -413,6 +530,9 @@ pub(super) fn run_tasks_parallel(
                                         duration: start.elapsed(),
                                         cached: false,
                                         skipped: false,
+                                        failure_tail: None,
+                                        rerun_command: None,
+                                        rerun_argv: None,
                                     },
                                     String::new(),
                                     String::new(),
@@ -465,6 +585,9 @@ pub(super) fn run_tasks_parallel(
                                         duration: start.elapsed(),
                                         cached: true,
                                         skipped: false,
+                                        failure_tail: None,
+                                        rerun_command: None,
+                                        rerun_argv: None,
                                     },
                                     hit.stdout,
                                     hit.stderr,
@@ -562,6 +685,9 @@ pub(super) fn run_tasks_parallel(
                                             duration: start.elapsed(),
                                             cached: false,
                                             skipped: false,
+                                            failure_tail: None,
+                                            rerun_command: None,
+                                            rerun_argv: None,
                                         },
                                         truncate_output(output.stdout),
                                         truncate_output(output.stderr),
@@ -585,6 +711,20 @@ pub(super) fn run_tasks_parallel(
                                             }
                                         }
                                     };
+                                    let failure_tail = compact_failure_tail(&stdout, &stderr);
+                                    let (rerun_command, rerun_argv) =
+                                        if lpm_runner::script::is_hidden_script_name(&name) {
+                                            (None, None)
+                                        } else {
+                                            let argv = build_rerun_argv(
+                                                None,
+                                                &name,
+                                                mode.as_deref(),
+                                                &args,
+                                            );
+                                            let cmd = format_rerun_command(&argv);
+                                            (Some(cmd), Some(argv))
+                                        };
                                     Ok((
                                         TaskResult {
                                             name,
@@ -594,6 +734,9 @@ pub(super) fn run_tasks_parallel(
                                             duration: start.elapsed(),
                                             cached: false,
                                             skipped: false,
+                                            failure_tail,
+                                            rerun_command,
+                                            rerun_argv,
                                         },
                                         truncate_output(stdout),
                                         truncate_output(stderr),
@@ -653,14 +796,25 @@ pub(super) fn run_tasks_parallel(
                                 "thread panicked",
                             ));
                             failed_tasks.insert(name.clone());
+                            let (rerun_command, rerun_argv) =
+                                if lpm_runner::script::is_hidden_script_name(&name) {
+                                    (None, None)
+                                } else {
+                                    let argv = build_rerun_argv(None, &name, env_mode, extra_args);
+                                    let cmd = format_rerun_command(&argv);
+                                    (Some(cmd), Some(argv))
+                                };
                             all_results.push(TaskResult {
-                                name,
+                                name: name.clone(),
                                 success: false,
                                 exit_code: None,
                                 phase: None,
                                 cached: false,
                                 duration: std::time::Duration::ZERO,
                                 skipped: false,
+                                failure_tail: Some("thread panicked".to_string()),
+                                rerun_command,
+                                rerun_argv,
                             });
                         }
                     }
@@ -699,6 +853,9 @@ pub(super) fn run_tasks_parallel(
                         duration: std::time::Duration::ZERO,
                         cached: false,
                         skipped: true,
+                        failure_tail: None,
+                        rerun_command: None,
+                        rerun_argv: None,
                     });
                     print_result(all_results.last().unwrap());
                 }

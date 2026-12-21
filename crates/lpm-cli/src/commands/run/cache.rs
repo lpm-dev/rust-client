@@ -129,6 +129,17 @@ impl CompletedTaskCacheIdentity {
         }))
     }
 
+    pub(super) fn from_package_source(project_dir: &Path) -> Result<Arc<Self>, LpmError> {
+        let (fingerprint, validation) =
+            lpm_task::hasher::capture_package_source_validation(project_dir)?;
+        Ok(Arc::new(Self {
+            value: fingerprint,
+            output_validation: Some(validation),
+            dependencies: Vec::new(),
+            local_only: false,
+        }))
+    }
+
     pub(super) fn meta(dependencies: &[TaskDependencyIdentity]) -> Arc<Self> {
         Arc::new(Self {
             value: lpm_task::hasher::compute_dependency_fingerprint(&dependency_identity_pairs(
@@ -345,6 +356,47 @@ pub(super) fn build_cache_context(
     )
 }
 
+fn read_effective_lpm_json_with_workspace_root(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    let member_cfg = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let Some(ws_root) = workspace_root else {
+        return Ok(member_cfg);
+    };
+    if lpm_workspace::is_same_directory(ws_root, project_dir) {
+        return Ok(member_cfg);
+    }
+    let Some(location) = lpm_workspace::find_workspace_location(project_dir)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    else {
+        return Ok(member_cfg);
+    };
+    if location.undeclared_project.is_some()
+        || !location
+            .member
+            .is_some_and(|member_dir| lpm_workspace::is_same_directory(member_dir, project_dir))
+    {
+        return Ok(member_cfg);
+    }
+    let Some(root_cfg) = super::read_workspace_root_tasks_config(ws_root)? else {
+        return Ok(member_cfg);
+    };
+    let member_scripts = project_dir
+        .join("package.json")
+        .exists()
+        .then(|| lpm_workspace::read_package_json(&project_dir.join("package.json")).ok())
+        .flatten()
+        .map(|pkg| pkg.scripts)
+        .unwrap_or_default();
+    Ok(lpm_runner::lpm_json::inherit_workspace_root_tasks(
+        ws_root,
+        &root_cfg,
+        member_cfg,
+        &member_scripts,
+    ))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "cache context preserves distinct execution inputs"
@@ -366,22 +418,56 @@ fn build_task_context(
         if !is_task_cached_with_config(script_name, Some(provided_config)) {
             return Ok(None);
         }
-        let captured_sources_unchanged = provided_config
-            .env_schema_resolution
-            .as_ref()
-            .is_some_and(|snapshot| {
+        let root_lpm_unchanged = match (
+            provided_config.inherited_from_workspace_root.as_deref(),
+            provided_config.inherited_root_content_digest,
+        ) {
+            (Some(ws_root), Some(expected_digest)) => {
+                use sha2::Digest as _;
+                lpm_common::read_text_file_capped(
+                    &ws_root.join("lpm.json"),
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                )
+                .is_ok_and(|content| {
+                    let digest: [u8; 32] = sha2::Sha256::digest(content.as_bytes()).into();
+                    digest == expected_digest
+                })
+            }
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let member_lpm_unchanged = match (
+            provided_config.env_schema_resolution.as_ref(),
+            provided_config.root_content_digest,
+        ) {
+            (Some(snapshot), _) => lpm_common::read_text_file_capped(
+                &project_dir.join("lpm.json"),
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            )
+            .is_ok_and(|content| {
+                snapshot.matches_root_content(content.as_bytes())
+                    && snapshot.verify_dependencies().is_ok()
+            }),
+            (None, Some(expected_digest)) => {
+                use sha2::Digest as _;
                 lpm_common::read_text_file_capped(
                     &project_dir.join("lpm.json"),
                     lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
                 )
                 .is_ok_and(|content| {
-                    snapshot.matches_root_content(content.as_bytes())
-                        && snapshot.verify_dependencies().is_ok()
+                    let digest: [u8; 32] = sha2::Sha256::digest(content.as_bytes()).into();
+                    digest == expected_digest
                 })
-            });
+            }
+            (None, None) => !project_dir.join("lpm.json").exists(),
+        };
+        let captured_sources_unchanged = root_lpm_unchanged && member_lpm_unchanged;
         if !captured_sources_unchanged {
-            let current_config =
-                lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+            let ws_root = provided_config
+                .inherited_from_workspace_root
+                .as_deref()
+                .or_else(|| workspace_contract.map(|c| c.root.as_path()));
+            let current_config = read_effective_lpm_json_with_workspace_root(project_dir, ws_root)?;
             if current_config
                 .as_ref()
                 .and_then(|config| config.env_schema_resolution.as_ref())
@@ -412,7 +498,8 @@ fn build_task_context(
     let config_ref = if let Some(cfg) = lpm_config {
         Some(cfg)
     } else {
-        owned_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+        let ws_root = workspace_contract.map(|c| c.root.as_path());
+        owned_config = read_effective_lpm_json_with_workspace_root(project_dir, ws_root)?;
         owned_config.as_ref()
     };
 
@@ -721,6 +808,10 @@ fn build_task_context(
             hex::encode(snapshot.fingerprint),
         ));
     }
+    dependency_pairs.push((
+        "lpm-effective-task-config:v1".into(),
+        task_config.canonical_cache_identity_json(),
+    ));
     let cache_snapshot = lpm_task::hasher::compute_cache_key_snapshot_with_workspace_contract(
         project_dir,
         workspace_contract.map(|contract| &contract.fingerprint),

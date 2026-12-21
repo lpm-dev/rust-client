@@ -5,10 +5,14 @@ use super::cache::{
     watch_task,
 };
 use super::format::{
-    TaskOutputPolicy, TaskResult, TaskRunReport, format_run_failure_detail, print_captured_stderr,
-    print_json_summary, print_results_summary, print_task_result, print_task_stdout, task_failure,
+    TaskOutputPolicy, TaskResult, TaskRunReport, build_rerun_argv, failure_tail_from_error,
+    format_rerun_command, format_run_failure_detail, print_captured_stderr, print_json_summary,
+    print_results_summary, print_task_result, print_task_stdout, task_failure,
 };
-use super::task::{is_meta_task, run_task, run_task_captured_with_reserved_stdout};
+use super::task::{
+    is_meta_task, run_task, run_task_captured_with_reserved_stdout,
+    run_task_captured_with_reserved_stdout_retaining_error,
+};
 use crate::install_ui;
 use lpm_common::LpmError;
 use lpm_runner::bin_path::ManagedRuntimeHint;
@@ -62,6 +66,9 @@ pub(super) fn run_tasks_sequential(
                 duration: std::time::Duration::ZERO,
                 cached: false,
                 skipped: true,
+                failure_tail: None,
+                rerun_command: None,
+                rerun_argv: None,
             });
             print_task_result(results.last().unwrap());
             failed_tasks.insert(script.clone());
@@ -96,6 +103,9 @@ pub(super) fn run_tasks_sequential(
                 duration: start.elapsed(),
                 cached: false,
                 skipped: false,
+                failure_tail: None,
+                rerun_command: None,
+                rerun_argv: None,
             });
             print_task_result(results.last().unwrap());
             continue;
@@ -139,6 +149,9 @@ pub(super) fn run_tasks_sequential(
                 duration: start.elapsed(),
                 cached: true,
                 skipped: false,
+                failure_tail: None,
+                rerun_command: None,
+                rerun_argv: None,
             });
             let context = cache_context.as_ref().ok_or_else(|| {
                 LpmError::Task(format!("cache context missing for task '{script}'"))
@@ -165,7 +178,43 @@ pub(super) fn run_tasks_sequential(
         let task_start = std::time::Instant::now();
 
         // Resolve command: lpm.json task command > package.json script
-        let run_result = if caching_enabled || json_output {
+        let run_result = if json_output {
+            match run_task_captured_with_reserved_stdout_retaining_error(
+                project_dir,
+                script,
+                extra_args,
+                env_mode,
+                tasks,
+                bin_hint,
+                true,
+                lpm_config,
+            ) {
+                Ok(captured) => {
+                    let duration_ms = task_start.elapsed().as_millis() as u64;
+                    if let (Some(context), Some(task)) = (&cache_context, &task_marker)
+                        && let Some(identity) = try_cache_store_with_context(
+                            CacheStoreRequest {
+                                task,
+                                project_dir,
+                                workspace_contract,
+                                script_name: script,
+                                env_mode,
+                                extra_args,
+                                bin_hint,
+                                duration_ms,
+                                stdout: &captured.stdout,
+                                stderr: &captured.stderr,
+                            },
+                            context,
+                        )
+                    {
+                        cache_identities.insert(script.clone(), identity);
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        } else if caching_enabled {
             match run_task_captured_with_reserved_stdout(
                 project_dir,
                 script,
@@ -173,7 +222,7 @@ pub(super) fn run_tasks_sequential(
                 env_mode,
                 tasks,
                 bin_hint,
-                json_output,
+                false,
                 lpm_config,
             ) {
                 Ok(captured) => {
@@ -224,11 +273,23 @@ pub(super) fn run_tasks_sequential(
                     duration: start.elapsed(),
                     cached: false,
                     skipped: false,
+                    failure_tail: None,
+                    rerun_command: None,
+                    rerun_argv: None,
                 });
                 print_task_result(results.last().unwrap());
             }
             Err(error) => {
                 let (exit_code, phase) = task_failure(&error);
+                let failure_tail = failure_tail_from_error(&error);
+                let (rerun_command, rerun_argv) =
+                    if lpm_runner::script::is_hidden_script_name(script) {
+                        (None, None)
+                    } else {
+                        let argv = build_rerun_argv(None, script, env_mode, extra_args);
+                        let cmd = format_rerun_command(&argv);
+                        (Some(cmd), Some(argv))
+                    };
                 install_ui::detail_line(format_run_failure_detail(script, &error));
                 results.push(TaskResult {
                     name: script.clone(),
@@ -238,6 +299,9 @@ pub(super) fn run_tasks_sequential(
                     duration: start.elapsed(),
                     cached: false,
                     skipped: false,
+                    failure_tail,
+                    rerun_command,
+                    rerun_argv,
                 });
                 print_task_result(results.last().unwrap());
                 failed_tasks.insert(script.clone());
@@ -253,6 +317,9 @@ pub(super) fn run_tasks_sequential(
                             duration: std::time::Duration::ZERO,
                             cached: false,
                             skipped: true,
+                            failure_tail: None,
+                            rerun_command: None,
+                            rerun_argv: None,
                         });
                         print_task_result(results.last().unwrap());
                     }

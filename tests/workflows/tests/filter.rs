@@ -324,3 +324,63 @@ fn filter_explain_mode_renders_per_package_trace() {
         "explain mode must show the match reason, got:\n{stdout}",
     );
 }
+
+#[test]
+fn filter_json_envelope_includes_success_true_and_matches_contract_snapshot() {
+    let project = TempProject::from_fixture("workspace-monorepo");
+
+    let output = lpm(&project)
+        .args(["--json", "filter", "@test/utils"])
+        .output()
+        .expect("failed to run lpm filter --json");
+    assert!(output.status.success(), "filter --json must succeed");
+
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["success"], serde_json::json!(true));
+    assert_eq!(envelope["selected_count"], serde_json::json!(1));
+    insta::assert_json_snapshot!(envelope, @r###"
+    {
+      "success": true,
+      "input": [
+        "@test/utils"
+      ],
+      "selected": [
+        "@test/utils"
+      ],
+      "selected_count": 1,
+      "total_members": 3,
+      "traces": [
+        {
+          "package": "@test/utils",
+          "package_id": 2,
+          "reason": {
+            "type": "direct_match",
+            "filter": "@test/utils",
+            "kind": "exact_name"
+          }
+        }
+      ],
+      "notes": []
+    }
+    "###);
+}
+
+#[test]
+fn filter_json_fail_if_no_match_emits_single_error_envelope() {
+    let project = TempProject::from_fixture("workspace-monorepo");
+
+    let output = lpm(&project)
+        .args(["--json", "filter", "nonexistent-pkg", "--fail-if-no-match"])
+        .output()
+        .expect("failed to run lpm filter --json --fail-if-no-match");
+    assert!(!output.status.success());
+
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be a single valid JSON error envelope ({e}):\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(envelope["success"], serde_json::json!(false));
+    assert_eq!(envelope["error_code"], serde_json::json!("workspace"));
+}

@@ -122,11 +122,20 @@ pub async fn run(
     // Populate the input field that the engine leaves empty.
     explain.input = combined_filter_inputs(exprs, filter_prod);
 
+    if explain.selected.is_empty() && fail_if_no_match {
+        if !json_output {
+            if explain_mode {
+                render_human_explain(&graph, &explain);
+            } else {
+                render_human_terse(&graph, &explain);
+            }
+        }
+        return Err(LpmError::Workspace(
+            "no workspace packages matched the filter (--fail-if-no-match)".into(),
+        ));
+    }
+
     if json_output {
-        // Stable JSON shape for agents. Always includes the full trace
-        // because JSON is structured output — `--explain` only affects
-        // human rendering. (`--report-json`) will formalize the
-        // schema version field.
         let traces: Vec<serde_json::Value> = explain
             .traces
             .iter()
@@ -148,6 +157,7 @@ pub async fn run(
             .map(|&id| graph.members.get(id).map_or("?", |m| m.name.as_str()))
             .collect();
         let payload = serde_json::json!({
+            "success": true,
             "input": explain.input,
             "selected": selected_names,
             "selected_count": explain.selected.len(),
@@ -163,12 +173,6 @@ pub async fn run(
         render_human_explain(&graph, &explain);
     } else {
         render_human_terse(&graph, &explain);
-    }
-
-    if explain.selected.is_empty() && fail_if_no_match {
-        return Err(LpmError::Workspace(
-            "no workspace packages matched the filter (--fail-if-no-match)".into(),
-        ));
     }
 
     Ok(())

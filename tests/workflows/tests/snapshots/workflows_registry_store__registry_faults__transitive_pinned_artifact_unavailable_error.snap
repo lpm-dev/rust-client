@@ -1,5 +1,5 @@
 ---
-source: tests/workflows/tests/registry_faults.rs
+source: tests/workflows/tests/harnesses/../registry_faults.rs
 expression: envelope
 ---
 {
@@ -15,5 +15,9 @@ expression: envelope
     "kind": "pinned",
     "lockfiles_preserved": true,
     "suggested_command": null
+  },
+  "remediation": {
+    "actor": "agent",
+    "summary": "Update the locked package pin in a mutable development environment."
   }
 }

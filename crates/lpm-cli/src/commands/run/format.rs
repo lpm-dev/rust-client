@@ -23,6 +23,298 @@ pub(super) struct TaskResult {
     pub(super) duration: std::time::Duration,
     pub(super) cached: bool,
     pub(super) skipped: bool,
+    pub(super) failure_tail: Option<String>,
+    pub(super) rerun_command: Option<String>,
+    pub(super) rerun_argv: Option<Vec<String>>,
+}
+
+const FAILURE_TAIL_MAX_LINES: usize = 30;
+const FAILURE_TAIL_MAX_BYTES: usize = 4096;
+
+pub(crate) fn shell_quote_arg(arg: &str) -> String {
+    let is_safe_bare = !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'_' | b'.' | b'-' | b':')
+        });
+    if is_safe_bare {
+        return arg.to_string();
+    }
+    #[cfg(windows)]
+    {
+        let escaped = arg.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+    #[cfg(not(windows))]
+    {
+        let escaped = arg.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
+}
+
+fn split_identifier_words(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim_start_matches('-');
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in trimmed.chars() {
+        if ch == '-' || ch == '_' || ch == '.' {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn looks_like_sensitive_name(raw: &str) -> bool {
+    let words = split_identifier_words(raw);
+    let Some(last) = words.last().map(String::as_str) else {
+        return false;
+    };
+    if matches!(
+        last,
+        "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "bearer"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "apikey"
+            | "auth"
+    ) {
+        return true;
+    }
+    if last == "key" {
+        if words.len() == 1 {
+            return true;
+        }
+        let prev = words[words.len() - 2].as_str();
+        return matches!(
+            prev,
+            "api"
+                | "private"
+                | "secret"
+                | "access"
+                | "signing"
+                | "auth"
+                | "encryption"
+                | "session"
+                | "master"
+                | "client"
+                | "ssh"
+                | "gpg"
+        );
+    }
+    false
+}
+
+fn is_header_flag(arg: &str) -> bool {
+    matches!(arg, "-H" | "--header" | "--headers")
+}
+
+fn redact_header_value(value: &str) -> String {
+    if let Some((header_name, _)) = value.split_once(':') {
+        let lower = header_name.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "x-auth-token"
+                | "x-access-token"
+        ) || looks_like_sensitive_name(&lower)
+        {
+            return format!("{header_name}: [REDACTED]");
+        }
+    }
+    redact_url_userinfo_in_arg(value)
+}
+
+fn redact_url_userinfo_in_arg(arg: &str) -> String {
+    let Some(scheme_pos) = arg.find("://") else {
+        return arg.to_string();
+    };
+    let rest_start = scheme_pos + 3;
+    let rest = &arg[rest_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return arg.to_string();
+    };
+    format!("{}[REDACTED]@{}", &arg[..rest_start], &rest[at_pos + 1..])
+}
+
+fn sanitize_extra_args_for_rerun(extra_args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(extra_args.len());
+    let mut redact_next = false;
+    let mut header_next = false;
+    for arg in extra_args {
+        if redact_next {
+            if arg.starts_with('-') {
+                // Next token is another flag (e.g. `--auth --watch`), not a secret value.
+                redact_next = false;
+            } else {
+                out.push("[REDACTED]".to_string());
+                redact_next = false;
+                continue;
+            }
+        }
+        if header_next {
+            header_next = false;
+            if !arg.starts_with('-') {
+                out.push(redact_header_value(arg));
+                continue;
+            }
+        }
+        if let Some((lhs, value)) = arg.split_once('=') {
+            if is_header_flag(lhs) {
+                out.push(format!("{lhs}={}", redact_header_value(value)));
+                continue;
+            }
+            if looks_like_sensitive_name(lhs) {
+                out.push(format!("{lhs}=[REDACTED]"));
+                continue;
+            }
+            out.push(format!("{lhs}={}", redact_url_userinfo_in_arg(value)));
+            continue;
+        }
+        if is_header_flag(arg) {
+            out.push(arg.clone());
+            header_next = true;
+            continue;
+        }
+        if arg.starts_with('-') && looks_like_sensitive_name(arg) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        out.push(redact_url_userinfo_in_arg(arg));
+    }
+    out
+}
+
+pub(crate) fn build_rerun_argv(
+    filter: Option<&str>,
+    task_name: &str,
+    env_mode: Option<&str>,
+    extra_args: &[String],
+) -> Vec<String> {
+    let mut argv = vec!["lpm".to_string(), "run".to_string()];
+    if let Some(filter) = filter {
+        argv.push("--filter".to_string());
+        argv.push(filter.to_string());
+    }
+    if let Some(env_mode) = env_mode {
+        argv.push("--env".to_string());
+        argv.push(env_mode.to_string());
+    }
+    argv.push(task_name.to_string());
+    if !extra_args.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(sanitize_extra_args_for_rerun(extra_args));
+    }
+    argv
+}
+
+pub(crate) fn format_rerun_command(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| shell_quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_tail_lines(raw: &str, max_lines: usize, max_bytes: usize) -> String {
+    if raw.trim().is_empty() || max_lines == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    // Mask secrets BEFORE slicing/truncating so a cut never splits a secret in half.
+    let masked = lpm_common::secret_mask::mask_active_str(raw);
+    let mut collected: Vec<&str> = Vec::with_capacity(max_lines);
+    let mut byte_count = 0usize;
+    for line in masked.rsplit('\n') {
+        if collected.is_empty() && line.trim().is_empty() {
+            continue;
+        }
+        collected.push(line);
+        byte_count = byte_count.saturating_add(line.len() + 1);
+        if collected.len() >= max_lines || byte_count >= max_bytes {
+            break;
+        }
+    }
+    collected.reverse();
+    let joined = collected.join("\n");
+    let sanitized = lpm_common::sanitize_terminal_multiline(&joined);
+    if sanitized.len() <= max_bytes {
+        return sanitized.trim().to_string();
+    }
+    let mut cut = sanitized.len() - max_bytes;
+    while cut < sanitized.len() && !sanitized.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let sliced = &sanitized[cut..];
+    // Drop a partial leading line when byte-cap cut lands mid-line.
+    let aligned = sliced
+        .find('\n')
+        .map_or(sliced, |newline| &sliced[newline + 1..]);
+    aligned.trim().to_string()
+}
+
+pub(crate) fn compact_failure_tail(stdout: &str, stderr: &str) -> Option<String> {
+    let has_stderr = !stderr.trim().is_empty();
+    let has_stdout = !stdout.trim().is_empty();
+    if !has_stderr && !has_stdout {
+        return None;
+    }
+    let result = if has_stderr && !has_stdout {
+        extract_tail_lines(stderr, FAILURE_TAIL_MAX_LINES, FAILURE_TAIL_MAX_BYTES)
+    } else if !has_stderr && has_stdout {
+        extract_tail_lines(stdout, FAILURE_TAIL_MAX_LINES, FAILURE_TAIL_MAX_BYTES)
+    } else {
+        // Both streams are non-empty: keep stderr tail first, and if stderr is
+        // short (e.g. a Node ExperimentalWarning while `tsc` wrote errors to
+        // stdout), allocate the remaining budget to stdout tail.
+        let stderr_tail =
+            extract_tail_lines(stderr, FAILURE_TAIL_MAX_LINES, FAILURE_TAIL_MAX_BYTES);
+        let stderr_lines = stderr_tail.lines().count();
+        let remaining_lines = FAILURE_TAIL_MAX_LINES.saturating_sub(stderr_lines);
+        let remaining_bytes = FAILURE_TAIL_MAX_BYTES.saturating_sub(stderr_tail.len() + 1);
+        if remaining_lines >= 4 && remaining_bytes >= 256 {
+            let stdout_tail = extract_tail_lines(stdout, remaining_lines, remaining_bytes);
+            if stdout_tail.is_empty() {
+                stderr_tail
+            } else {
+                format!("{stdout_tail}\n{stderr_tail}")
+            }
+        } else {
+            stderr_tail
+        }
+    };
+    let trimmed = result.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub(super) fn failure_tail_from_error(error: &LpmError) -> Option<String> {
+    match error {
+        LpmError::ScriptWithOutput { stdout, stderr, .. }
+        | LpmError::ScriptPhase { stdout, stderr, .. } => compact_failure_tail(stdout, stderr),
+        LpmError::ExitCode(_) => None,
+        other => compact_failure_tail("", &other.to_string()),
+    }
 }
 
 pub(super) struct TaskRunReport {
@@ -50,6 +342,10 @@ impl TaskRunReport {
 
     pub(super) fn is_successful(&self) -> bool {
         self.results.iter().all(|result| result.success)
+    }
+
+    pub(super) fn results(&self) -> &[TaskResult] {
+        &self.results
     }
 
     /// The tasks that succeeded.
@@ -297,6 +593,15 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
             }
             if let Some(phase) = &r.phase {
                 task["phase"] = phase.clone().into();
+            }
+            if let Some(failure_tail) = &r.failure_tail {
+                task["failure_tail"] = failure_tail.clone().into();
+            }
+            if let Some(rerun_command) = &r.rerun_command {
+                task["rerun_command"] = rerun_command.clone().into();
+            }
+            if let Some(rerun_argv) = &r.rerun_argv {
+                task["rerun_argv"] = serde_json::json!(rerun_argv);
             }
             task
         })
