@@ -1262,7 +1262,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/env/inventory.rs",
+            "crates/lpm-cli-env/src/inventory.rs",
             "tests/workflows/tests/env_local.rs",
         ],
     },
@@ -2270,7 +2270,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/env/history.rs",
+            "crates/lpm-cli-env/src/history.rs",
             "crates/lpm-vault/src/history/tests.rs",
             "tests/workflows/tests/env_history.rs",
         ],
@@ -2284,7 +2284,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/env/history.rs",
+            "crates/lpm-cli-env/src/history.rs",
             "crates/lpm-env-companion/src/history/rebuild/tests.rs",
             "tests/workflows/tests/env_history.rs",
         ],
@@ -2298,7 +2298,7 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         cli_binary: false,
         json_contract: JsonContractStatus::Covered,
         references: &[
-            "crates/lpm-cli/src/commands/env/links.rs",
+            "crates/lpm-cli-env/src/links.rs",
             "crates/lpm-vault/src/links.rs",
             "tests/workflows/tests/env_folder_links.rs",
         ],

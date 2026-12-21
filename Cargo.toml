@@ -5,6 +5,7 @@ members = [
     "crates/lpm-cli-approval",
     "crates/lpm-cli-cache",
     "crates/lpm-cli-config",
+    "crates/lpm-cli-env",
     "crates/lpm-cli-infra",
     "crates/lpm-cli-mcp",
     "crates/lpm-cli-self-update",
@@ -84,6 +85,7 @@ repository = "https://github.com/lpm-dev/rust-client"
 lpm-cli-approval = { path = "crates/lpm-cli-approval" }
 lpm-cli-cache = { path = "crates/lpm-cli-cache" }
 lpm-cli-config = { path = "crates/lpm-cli-config" }
+lpm-cli-env = { path = "crates/lpm-cli-env" }
 lpm-cli-infra = { path = "crates/lpm-cli-infra" }
 lpm-cli-mcp = { path = "crates/lpm-cli-mcp" }
 lpm-cli-self-update = { path = "crates/lpm-cli-self-update" }
@@ -336,6 +338,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.lpm-cert]
+opt-level = "z"
+
+[profile.release.package.lpm-cli-env]
 opt-level = "z"
 
 [profile.release.package.lpm-cli-infra]

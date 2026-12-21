@@ -846,6 +846,7 @@ dependencies = [
  "memchr",
  "miette",
  "open",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",

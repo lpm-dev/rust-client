@@ -15,6 +15,7 @@ path = "src/main.rs"
 lpm-cli-approval = { workspace = true }
 lpm-cli-cache = { workspace = true }
 lpm-cli-config = { workspace = true }
+lpm-cli-env = { workspace = true }
 lpm-cli-infra = { workspace = true }
 lpm-cli-mcp = { workspace = true }
 lpm-cli-self-update = { workspace = true }
@@ -24,7 +25,6 @@ lpm-common = { workspace = true }
 lpm-auth = { workspace = true }
 lpm-http = { workspace = true }
 lpm-env = { workspace = true }
-lpm-env-codegen.workspace = true
 lpm-env-source.workspace = true
 lpm-global = { workspace = true }
 lpm-semver = { workspace = true }
@@ -101,7 +101,6 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 base64 = { workspace = true }
-crypto_box = { workspace = true }
 hex = { workspace = true }
 subtle = { workspace = true }
 secrecy = { workspace = true }
@@ -142,7 +141,6 @@ rayon = { workspace = true }
 # X.509 cert parsing for Swift registry package signing.
 x509-parser = "0.18"
 
-thiserror = { workspace = true }
 roxmltree = "=0.21.2"
 spdx = { version = "0.13.5", default-features = false }
 
@@ -162,7 +160,6 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
-    "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
@@ -203,6 +200,7 @@ internal-test-sigstore-mock = ["lpm-sigstore/internal-test-sigstore-mock"]
 # Compile release-only storage isolation hooks for the acceptance harness.
 acceptance-test-hooks = [
 	"lpm-auth/acceptance-test-hooks",
+	"lpm-cli-env/acceptance-test-hooks",
 	"lpm-vault/acceptance-test-hooks",
 ]
 [dependencies.dhat]

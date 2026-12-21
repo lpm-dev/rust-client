@@ -12,6 +12,7 @@ pub mod browser;
 pub mod child_env;
 pub mod color;
 pub mod command_name;
+pub mod directory_transaction;
 pub mod error;
 pub mod git_directory;
 pub mod global_fs;
@@ -202,6 +203,72 @@ pub const DEFAULT_REGISTRY_URL: &str = "https://lpm.dev";
 
 /// Default npm upstream registry URL.
 pub const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org";
+
+/// The path of the vault's OIDC exchange on a registry.
+pub const VAULT_OIDC_EXCHANGE_PATH: &str = "/api/vault/oidc";
+
+/// `value` as a server-issued policy ID: a version 4 UUID, lowercased.
+pub fn normalize_policy_id(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    if bytes.len() != 36
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+        || bytes[14] != b'4'
+        || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+    {
+        return None;
+    }
+    if bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| !matches!(index, 8 | 13 | 18 | 23) && !byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// `typed`, a relative path a user gave in `invocation_dir`, as a path
+/// relative to `project_dir`, which holds `invocation_dir`. Leading `..`
+/// leave `invocation_dir` for its parent, as the operating system resolves
+/// them from a working directory; `..` past `project_dir` are kept, for the
+/// command to refuse. A rooted path is returned as it is.
+pub fn project_relative_path(
+    invocation_dir: &std::path::Path,
+    project_dir: &std::path::Path,
+    typed: &std::path::Path,
+) -> std::path::PathBuf {
+    use std::path::Component;
+
+    if matches!(
+        typed.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        return typed.to_path_buf();
+    }
+    let Ok(invocation) = invocation_dir.strip_prefix(project_dir) else {
+        return invocation_dir.join(typed);
+    };
+    let mut base: Vec<_> = invocation.components().collect();
+    let mut escaped = 0usize;
+    let mut rest = typed.components().peekable();
+    while let Some(component @ (Component::ParentDir | Component::CurDir)) = rest.peek().copied() {
+        rest.next();
+        if component == Component::ParentDir && base.pop().is_none() {
+            escaped += 1;
+        }
+    }
+    let mut relative = std::path::PathBuf::new();
+    for _ in 0..escaped {
+        relative.push("..");
+    }
+    relative.extend(base);
+    relative.extend(rest);
+    relative
+}
 
 /// Maximum bytes retained from one task output stream before a truncation marker.
 pub const TASK_OUTPUT_CAPTURE_BYTES: usize = 10 * 1024 * 1024;
@@ -1710,6 +1777,58 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "{:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn normalize_policy_id_accepts_v4_uuids_and_rejects_invalid_variants() {
+        assert_eq!(
+            normalize_policy_id("  3F2B8C1E-9A4D-4C6B-8E21-5D7F0A9B1C23 \n").as_deref(),
+            Some("3f2b8c1e-9a4d-4c6b-8e21-5d7f0a9b1c23")
+        );
+        assert_eq!(
+            normalize_policy_id("3f2b8c1e-9a4d-1c6b-8e21-5d7f0a9b1c23"),
+            None,
+            "non-v4 UUID must be rejected"
+        );
+        assert_eq!(
+            normalize_policy_id("3f2b8c1e-9a4d-4c6b-ce21-5d7f0a9b1c23"),
+            None,
+            "non-RFC4122 variant must be rejected"
+        );
+        assert_eq!(
+            normalize_policy_id("3f2b8c1e-9a4d-4c6b-8e21-5d7f0a9b1c2z"),
+            None,
+            "non-hex digit must be rejected"
+        );
+        assert_eq!(normalize_policy_id("not-a-uuid"), None);
+    }
+
+    #[test]
+    fn project_relative_path_resolves_subdirectory_and_preserves_escapes_and_roots() {
+        use std::path::{Path, PathBuf};
+
+        let project = Path::new("/repo");
+        let nested = Path::new("/repo/apps/web");
+        assert_eq!(
+            project_relative_path(nested, project, Path::new(".env.local")),
+            PathBuf::from("apps/web/.env.local")
+        );
+        assert_eq!(
+            project_relative_path(nested, project, Path::new("../shared/.env")),
+            PathBuf::from("apps/shared/.env")
+        );
+        assert_eq!(
+            project_relative_path(nested, project, Path::new("../../../outside/.env")),
+            PathBuf::from("../outside/.env")
+        );
+        assert_eq!(
+            project_relative_path(nested, project, Path::new("/abs/secret.env")),
+            PathBuf::from("/abs/secret.env")
+        );
+        assert_eq!(
+            project_relative_path(Path::new("/elsewhere"), project, Path::new(".env")),
+            PathBuf::from("/elsewhere/.env")
         );
     }
 }

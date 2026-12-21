@@ -14,7 +14,6 @@ pub mod build_state;
 mod cli;
 mod commands;
 mod dependency_skills;
-mod directory_transaction;
 pub mod doctor_catalog;
 pub mod editor_skills;
 pub mod engine_check;
@@ -61,7 +60,6 @@ pub mod security_check;
 mod sigstore_verify;
 mod socket_dev;
 mod source_analysis_config;
-mod step_up;
 mod swift_manifest;
 mod tool_pin_validation;
 pub mod triage_advisor_session;
@@ -91,6 +89,7 @@ pub(crate) use lpm_cli_infra::{relay_trust, tunnel_session_auth, vercel};
 pub(crate) use lpm_cli_self_update::{
     build_version, release_channel, release_lookup, update_check,
 };
+pub(crate) use lpm_common::directory_transaction;
 #[cfg(test)]
 pub(crate) mod test_env {
     use std::ffi::OsString;
@@ -137,8 +136,7 @@ pub(crate) mod test_env {
 }
 pub use lpm_cli_ui::install_ui;
 pub(crate) use lpm_cli_ui::{
-    color_policy, hidden_prompt, json_contract, json_stream, live_region, output, prompt,
-    terminal_output,
+    color_policy, json_contract, json_stream, live_region, output, prompt, terminal_output,
 };
 pub(crate) use lpm_sigstore::{provenance, provenance_bundle, sigstore};
 #[cfg(test)]
