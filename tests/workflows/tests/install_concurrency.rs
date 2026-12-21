@@ -1316,7 +1316,7 @@ fn assert_lockfile_well_formed_or_absent(project_dir: &std::path::Path, context:
 /// NOT — Rust's default `panic = "unwind"` runs every Drop on the
 /// stack during the unwind. The
 /// [`ManifestTransaction`](../../../crates/lpm-cli-install/src/manifest_tx.rs)
-/// guard at [install.rs:10863](../../../crates/lpm-cli/src/commands/install.rs#L10863)
+/// guard at [install/mod.rs](../../../crates/lpm-cli-install/src/install/mod.rs)
 /// snapshots `package.json` + `lpm.lock` + `lpm.lockb` at construction
 /// and restores them in its `Drop` impl unless `tx.commit()` ran. A
 /// panic between snapshot and commit MUST trigger that rollback.
@@ -1324,7 +1324,7 @@ fn assert_lockfile_well_formed_or_absent(project_dir: &std::path::Path, context:
 /// **Pre-test hook.** Recoverable errors fire `?`-rollback, but there
 /// was no deterministic way to trigger a panic inside the install pipeline
 /// from a workflow test. The
-/// `maybe_test_panic(stage)` hook at [install.rs](../../../crates/lpm-cli/src/commands/install.rs)
+/// `maybe_test_panic(stage)` hook at [install/mod.rs](../../../crates/lpm-cli-install/src/install/mod.rs)
 /// reads `LPM_TEST_PANIC_AT` and panics deterministically when the
 /// stage matches. The hook is honored only by debug builds so
 /// production is immune. Wired stages: `after-snapshot`, `after-stage`,

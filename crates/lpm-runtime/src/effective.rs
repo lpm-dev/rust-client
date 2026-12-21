@@ -1,7 +1,7 @@
 //! Resolve Node.js versions from managed-runtime selectors or an explicit
 //! script `PATH`.
 //!
-//! Used by the engine-strict gate (`crates/lpm-cli/src/engine_check.rs`)
+//! Used by the engine-strict gate (`crates/lpm-cli-install/src/engine_check.rs`)
 //! to validate `engines.node` against the first Node on the final script
 //! `PATH`, including project-local `node_modules/.bin` entries.
 //!

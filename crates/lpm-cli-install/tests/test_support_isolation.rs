@@ -9,10 +9,14 @@ fn test_support_overrides_stay_inactive_until_explicit_opt_in() {
     let home = tempfile::tempdir().expect("isolated LPM_HOME tempdir");
     std::fs::write(home.path().join("config.toml"), "linker = \"isolated\"\n")
         .expect("write isolated global config.toml");
-    let _env = lpm_cli_test_support::test_env::ScopedEnv::update([(
-        "LPM_HOME",
-        Some(home.path().as_os_str().to_owned()),
-    )]);
+    let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
+        ("LPM_HOME", Some(home.path().as_os_str().to_owned())),
+        ("LPM_LINKER", None),
+        ("LPM_V2_OBJECT_INTEGRITY", None),
+        ("LPM_STORE_VERSION", None),
+        ("LPM_RESOLUTION_MODE", None),
+        ("LPM_SOURCE_ANALYSIS", None),
+    ]);
 
     assert!(
         recorded_node_versions().is_some(),
