@@ -1111,7 +1111,7 @@ pub async fn run_with_options_with_lpm_root(
         )
     })
     .await?;
-    let pipeline = boxed_future(|| {
+    let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
         run_install_pipeline(
             client,
             project_dir,
@@ -1148,7 +1148,7 @@ pub async fn run_with_options_with_lpm_root(
             caller_context,
             lpm_root,
         )
-    });
+    }));
     if dependency_skills_deferred() {
         let result = pipeline.await;
         return boxed_future(|| {
@@ -1291,7 +1291,7 @@ pub async fn relink_local_copies(
     // capture keeps its warnings, which the next install reports.
     let pipeline = report_capture::scope(
         report_capture::new_capture(),
-        Box::pin(run_install_pipeline(
+        workspace_lockfile::scope_standalone_repaired(Box::pin(run_install_pipeline(
             client,
             project_dir,
             true, // json_output
@@ -1326,7 +1326,7 @@ pub async fn relink_local_copies(
             false, // reserve_stdout
             None,  // caller_context
             lpm_root,
-        )),
+        ))),
     );
     let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let installed = workspace_lockfile::without_waiting_for_install_lock(
@@ -1700,6 +1700,8 @@ async fn run_install_pipeline(
     );
     // The transaction verifies the libc rows of the lockfiles it loads, under
     // its lock and before its coordinator snapshots them.
+    let allow_member_conflict_repair = frozen_lockfile != FrozenLockfileMode::Always
+        && !(frozen_lockfile == FrozenLockfileMode::Auto && validation::install_running_in_ci());
     let verified: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<InstallCompletion, LpmError>> + Send + '_>,
     > = Box::pin(lockfile_libc::scope_verification(
@@ -1707,10 +1709,15 @@ async fn run_install_pipeline(
         verification_route_table.as_ref(),
         offline,
         json_output,
-        crate::trust_snapshot::scope_install(workspace_lockfile::scope_member_install(
-            project_dir,
-            install,
-        )),
+        crate::trust_snapshot::scope_install(
+            workspace_lockfile::scope_member_install_with_options(
+                project_dir,
+                install,
+                true,
+                allow_member_conflict_repair,
+                json_output,
+            ),
+        ),
     ));
     replay::with_install_options(recorded_options, verified).await
 }
@@ -2430,6 +2437,7 @@ async fn run_with_options_under_store_lock(
         auto_install_peers,
         frozen_lockfile_active,
         force,
+        json_output,
     })?;
 
     if !omit_policy.is_default() {

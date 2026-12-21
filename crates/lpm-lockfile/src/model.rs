@@ -385,7 +385,7 @@ pub struct ImporterSnapshot {
 }
 
 impl ImporterSnapshot {
-    fn without_projection(&self) -> Self {
+    pub fn without_projection(&self) -> Self {
         let Self {
             dependencies,
             dev_dependencies,
@@ -444,7 +444,7 @@ impl ImporterSnapshot {
     }
 }
 
-fn validate_importer_path(importer: &str) -> Result<(), LockfileError> {
+pub(crate) fn validate_importer_path(importer: &str) -> Result<(), LockfileError> {
     if importer == "." {
         return Ok(());
     }
@@ -627,7 +627,7 @@ pub(crate) fn workspace_package_id_for_version(
     id
 }
 
-fn workspace_package_id_matches_for_version(
+pub(crate) fn workspace_package_id_matches_for_version(
     package: &LockedPackage,
     lockfile_version: u32,
     expected: &str,
@@ -1629,7 +1629,7 @@ impl Lockfile {
         }
     }
 
-    fn downgrade_package_to_version(package: &mut LockedPackage, lockfile_version: u32) {
+    pub(crate) fn downgrade_package_to_version(package: &mut LockedPackage, lockfile_version: u32) {
         if lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_PEER_EDGES {
             for edge in &mut package.peer_edges {
                 edge.optional = false;
@@ -1740,7 +1740,7 @@ impl Lockfile {
         Ok(self.project_importer_metadata_from_snapshot(&ImporterSnapshot::default()))
     }
 
-    fn project_validated_importer(&self, importer: &str) -> Result<Self, LockfileError> {
+    pub(crate) fn project_validated_importer(&self, importer: &str) -> Result<Self, LockfileError> {
         self.project_importer_impl(importer, false)
     }
 

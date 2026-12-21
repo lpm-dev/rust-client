@@ -6,7 +6,9 @@
 //! - Includes integrity hashes for verification
 //! - Schema-versioned (`lockfile-version`), not tool-versioned
 
+mod conflict;
 mod error;
+mod fixed_point;
 mod io;
 mod libc_verification;
 mod model;
@@ -15,7 +17,13 @@ pub mod source;
 mod toml_reader;
 mod toml_writer;
 
+pub use conflict::{
+    ConflictedLockfileRepair, SplitConflictedLockfile, file_has_git_conflict_markers,
+    has_git_conflict_markers, is_fatal_conflict_repair_error, read_conflicted_lockfile_text,
+    repair_conflicted_lockfile, repair_conflicted_lockfile_with_selector, split_git_conflict_sides,
+};
 pub use error::LockfileError;
+pub use fixed_point::{verify_frozen_fixed_point, verify_frozen_fixed_point_for_layout};
 pub use io::{
     ProjectLockfile, ProjectLockfileView, lockfile_version_from_header,
     read_lockfile_version_from_header, remove_obsolete_binary_lockfile,

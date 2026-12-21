@@ -12565,3 +12565,283 @@ async fn a_dependency_also_listed_as_a_dev_dependency_drops_its_edge_when_its_wi
         "the dependency's spec wins over the dev dependency's and no longer reaches the helper",
     );
 }
+
+#[tokio::test]
+async fn install_automatically_repairs_conflicted_workspace_lockfile_preserving_both_sides_while_frozen_rejects_with_agent_remediation()
+ {
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(
+        &mock,
+        &[
+            ("pkg-a", "1.0.0"),
+            ("pkg-b", "1.0.0"),
+            ("pkg-shared", "1.0.0"),
+        ],
+    )
+    .await;
+
+    let make_ws = |a_deps: &str, b_deps: &str| {
+        let project = TempProject::empty(
+            r#"{
+  "name": "conflict-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+        );
+        write_members(
+            &project,
+            &[
+                (
+                    "a",
+                    &format!(
+                        r#"{{ "name": "@ws/a", "version": "1.0.0", "dependencies": {a_deps} }}"#
+                    ),
+                    "module.exports = 'a';\n",
+                ),
+                (
+                    "b",
+                    &format!(
+                        r#"{{ "name": "@ws/b", "version": "1.0.0", "dependencies": {b_deps} }}"#
+                    ),
+                    "module.exports = 'b';\n",
+                ),
+            ],
+        );
+        project
+    };
+
+    // Base has pkg-shared@1.0.0 in both members.
+    let base_ws = make_ws(r#"{"pkg-shared":"^1.0.0"}"#, r#"{"pkg-shared":"^1.0.0"}"#);
+    install_in(&base_ws, &mock, "", &["--recursive"]);
+    let base_lock = base_ws.read_file(lpm_lockfile::LOCKFILE_NAME);
+
+    // Branch A adds pkg-a@^1.0.0 to packages/a.
+    let branch_a = make_ws(r#"{"pkg-a":"^1.0.0"}"#, r#"{"pkg-shared":"^1.0.0"}"#);
+    install_in(&branch_a, &mock, "", &["--recursive"]);
+    let ours_lock = branch_a.read_file(lpm_lockfile::LOCKFILE_NAME);
+
+    // Branch B adds pkg-b@^1.0.0 to packages/b.
+    let branch_b = make_ws(r#"{"pkg-shared":"^1.0.0"}"#, r#"{"pkg-b":"^1.0.0"}"#);
+    install_in(&branch_b, &mock, "", &["--recursive"]);
+    let theirs_lock = branch_b.read_file(lpm_lockfile::LOCKFILE_NAME);
+
+    // Reset the mock registry and publish 1.5.0 alongside 1.0.0 tarballs so a
+    // fresh resolution picks 1.5.0 while locked 1.0.0 pins stay downloadable.
+    mock.server().reset().await;
+    let mut multi_batch = Vec::new();
+    for name in ["pkg-a", "pkg-b", "pkg-shared"] {
+        let tb1 = make_tarball(name, "1.0.0");
+        let tb2 = make_tarball(name, "1.5.0");
+        let i1 = compute_integrity(&tb1);
+        let i2 = compute_integrity(&tb2);
+        let url1 = mock.tarball_url(name, "1.0.0");
+        let url2 = mock.tarball_url(name, "1.5.0");
+        for (ver, tb) in [("1.0.0", tb1), ("1.5.0", tb2)] {
+            Mock::given(matchers::method("GET"))
+                .and(matchers::path(MockRegistry::tarball_path(name, ver)))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(tb))
+                .mount(mock.server())
+                .await;
+        }
+        let packument = serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.5.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": name,
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": url1,
+                        "integrity": i1,
+                    },
+                    "dependencies": {}
+                },
+                "1.5.0": {
+                    "name": name,
+                    "version": "1.5.0",
+                    "dist": {
+                        "tarball": url2,
+                        "integrity": i2,
+                    },
+                    "dependencies": {}
+                }
+            },
+            "time": { "1.0.0": "2025-01-01T00:00:00.000Z", "1.5.0": "2025-02-01T00:00:00.000Z" }
+        });
+        for route in [format!("/{name}"), format!("/registry/{name}")] {
+            Mock::given(matchers::method("GET"))
+                .and(matchers::path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&packument))
+                .mount(mock.server())
+                .await;
+        }
+        multi_batch.push(packument);
+    }
+    mock.with_batch_metadata(multi_batch).await;
+
+    // Control check: an unlocked fresh install MUST resolve 1.5.0.
+    let control = make_ws(r#"{"pkg-a":"^1.0.0"}"#, r#"{"pkg-b":"^1.0.0"}"#);
+    install_in(&control, &mock, "", &["--recursive"]);
+    let control_lock =
+        lpm_lockfile::Lockfile::read_from_file(&control.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("control lockfile");
+    assert_eq!(
+        control_lock.importers["packages/a"].root_resolutions["pkg-a"].version, "1.5.0",
+        "control install must resolve newly published 1.5.0"
+    );
+
+    // Produce a real `git merge-file` conflict between ours, base, and theirs
+    // (falling back to a synthetic conflict block only if git merged cleanly).
+    let merge_tmp = tempfile::tempdir().unwrap();
+    let base_p = merge_tmp.path().join("base.lock");
+    let ours_p = merge_tmp.path().join("ours.lock");
+    let theirs_p = merge_tmp.path().join("theirs.lock");
+    std::fs::write(&base_p, &base_lock).unwrap();
+    std::fs::write(&ours_p, &ours_lock).unwrap();
+    std::fs::write(&theirs_p, &theirs_lock).unwrap();
+    let git_merge = std::process::Command::new("git")
+        .args(["merge-file", "-p"])
+        .arg(&ours_p)
+        .arg(&base_p)
+        .arg(&theirs_p)
+        .output()
+        .expect("git merge-file");
+    let git_merged = String::from_utf8(git_merge.stdout).unwrap();
+    let conflicted = if lpm_lockfile::has_git_conflict_markers(&git_merged) {
+        git_merged
+    } else {
+        format!("<<<<<<< HEAD\n{ours_lock}=======\n{theirs_lock}>>>>>>> feature-b\n")
+    };
+
+    // Merged working tree has BOTH branches' manifest changes and a git-conflicted lpm.lock.
+    let merged = make_ws(r#"{"pkg-a":"^1.0.0"}"#, r#"{"pkg-b":"^1.0.0"}"#);
+    merged.write_file(lpm_lockfile::LOCKFILE_NAME, &conflicted);
+
+    // Frozen mode must reject conflict markers with agent-actionable remediation and leave lpm.lock untouched.
+    let frozen = install_output(
+        &merged,
+        &mock,
+        "",
+        &["--recursive", "--frozen-lockfile", "--json"],
+    );
+    assert!(
+        !frozen.status.success(),
+        "frozen install must reject conflict markers"
+    );
+    let frozen_json: serde_json::Value = serde_json::from_slice(&frozen.stdout).unwrap();
+    assert_eq!(frozen_json["error_code"], "lockfile", "{frozen_json}");
+    assert_eq!(
+        frozen_json["remediation"]["actor"], "agent",
+        "{frozen_json}"
+    );
+    assert_eq!(
+        frozen_json["remediation"]["command"], "lpm install",
+        "{frozen_json}"
+    );
+    assert!(
+        lpm_lockfile::has_git_conflict_markers(&merged.read_file(lpm_lockfile::LOCKFILE_NAME)),
+        "frozen install must not mutate conflicted lpm.lock"
+    );
+
+    // Mutable install repairs lpm.lock automatically from both sides.
+    let repaired = install_output(&merged, &mock, "", &["--recursive"]);
+    assert_install_succeeded(
+        &repaired,
+        "mutable workspace install repairs conflicted lpm.lock",
+    );
+    let repaired_text = merged.read_file(lpm_lockfile::LOCKFILE_NAME);
+    assert!(
+        !lpm_lockfile::has_git_conflict_markers(&repaired_text),
+        "repaired lpm.lock must have no conflict markers"
+    );
+    let repaired_lock =
+        lpm_lockfile::Lockfile::read_from_file(&merged.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .expect("repaired lpm.lock must parse cleanly");
+    assert_eq!(
+        repaired_lock
+            .importers
+            .get("packages/a")
+            .and_then(|imp| imp.root_resolutions.get("pkg-a"))
+            .map(|r| r.version.as_str()),
+        Some("1.0.0"),
+        "packages/a must retain its locked 1.0.0 from ours"
+    );
+    assert_eq!(
+        repaired_lock
+            .importers
+            .get("packages/b")
+            .and_then(|imp| imp.root_resolutions.get("pkg-b"))
+            .map(|r| r.version.as_str()),
+        Some("1.0.0"),
+        "packages/b must retain its locked 1.0.0 from theirs"
+    );
+
+    // Cold frozen checkout (no node_modules, no .lpm) must pass cleanly.
+    for rel in [
+        "node_modules",
+        "packages/a/node_modules",
+        "packages/b/node_modules",
+        ".lpm",
+        "packages/a/.lpm",
+        "packages/b/.lpm",
+    ] {
+        let p = merged.path().join(rel);
+        if p.exists() {
+            std::fs::remove_dir_all(p).unwrap();
+        }
+    }
+    let frozen_after = install_output(&merged, &mock, "", &["--recursive", "--frozen-lockfile"]);
+    assert_install_succeeded(
+        &frozen_after,
+        "cold frozen workspace install succeeds after conflict repair",
+    );
+}
+
+#[tokio::test]
+async fn frozen_lockfile_rejects_silent_clean_git_merge_with_ghost_workspace_importer() {
+    let mock = MockRegistry::start().await;
+    mount_registry_packages(&mock, &[("pkg-a", "1.0.0"), ("pkg-ghost", "1.0.0")]).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "ghost-importer-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{ "name": "@ws/a", "version": "1.0.0", "dependencies": { "pkg-a": "^1.0.0" } }"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "ghost",
+                r#"{ "name": "@ws/ghost", "version": "1.0.0", "dependencies": { "pkg-ghost": "^1.0.0" } }"#,
+                "module.exports = 'ghost';\n",
+            ),
+        ],
+    );
+    install_in(&project, &mock, "", &["--recursive"]);
+
+    // Simulate a clean git merge where packages/ghost was deleted from disk
+    // while its importer survived in lpm.lock without conflict markers.
+    std::fs::remove_dir_all(project.path().join("packages/ghost")).unwrap();
+
+    let frozen = install_output(
+        &project,
+        &mock,
+        "",
+        &["--recursive", "--frozen-lockfile", "--json"],
+    );
+    assert!(
+        !frozen.status.success(),
+        "frozen install must reject ghost workspace importer"
+    );
+    let frozen_json: serde_json::Value = serde_json::from_slice(&frozen.stdout).unwrap();
+    assert_eq!(frozen_json["error_code"], "lockfile", "{frozen_json}");
+}
