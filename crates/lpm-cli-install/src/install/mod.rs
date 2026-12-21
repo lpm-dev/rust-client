@@ -1111,6 +1111,10 @@ pub async fn run_with_options_with_lpm_root(
         )
     })
     .await?;
+    let capture_only = caller_context
+        .as_ref()
+        .and_then(|context| context.dedupe_options.as_ref())
+        .is_some_and(|opts| opts.output_mode == InstallOutputMode::CaptureOnly);
     let pipeline = boxed_future(|| {
         run_install_pipeline(
             client,
@@ -1148,6 +1152,23 @@ pub async fn run_with_options_with_lpm_root(
             caller_context,
             lpm_root,
         )
+    });
+    let pipeline = workspace_lockfile::scope_standalone_repaired(async move {
+        let outcome = pipeline.await;
+        if outcome.is_ok()
+            && !capture_only
+            && let Some((repaired_path, repaired_lf)) =
+                workspace_lockfile::take_standalone_repaired()
+            && lpm_lockfile::file_has_git_conflict_markers(&repaired_path)
+        {
+            repaired_lf.write_all(&repaired_path).map_err(|err| {
+                LpmError::Lockfile(format!(
+                    "failed to write repaired lockfile {}: {err}",
+                    repaired_path.display()
+                ))
+            })?;
+        }
+        outcome
     });
     if dependency_skills_deferred() {
         let result = pipeline.await;

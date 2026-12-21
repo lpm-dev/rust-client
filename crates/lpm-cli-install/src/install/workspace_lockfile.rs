@@ -46,20 +46,102 @@ pub(super) struct WorkspaceLockfileCoordinator {
     projection_materializations: AtomicUsize,
 }
 
+fn merged_string_map<'a>(
+    root: Option<impl Iterator<Item = (&'a String, &'a String)>>,
+    member: Option<impl Iterator<Item = (&'a String, &'a String)>>,
+) -> BTreeMap<&'a str, &'a str> {
+    let mut merged = BTreeMap::new();
+    if let Some(iter) = root {
+        for (k, v) in iter {
+            merged.insert(k.as_str(), v.as_str());
+        }
+    }
+    if let Some(iter) = member {
+        for (k, v) in iter {
+            merged.insert(k.as_str(), v.as_str());
+        }
+    }
+    merged
+}
+
+fn canonical_resolution_mode_for_snapshot(raw: Option<&str>) -> Option<&'static str> {
+    let mode = raw.and_then(|value| lpm_resolver::ResolutionMode::parse_str(value).ok())?;
+    (mode != lpm_resolver::ResolutionMode::Highest).then(|| mode.as_str())
+}
+
 fn importer_side_prefers_theirs(
     workspace_root: &Path,
+    root_pkg: Option<&lpm_workspace::PackageJson>,
     importer: &str,
     ours: &lpm_lockfile::ImporterSnapshot,
     theirs: &lpm_lockfile::ImporterSnapshot,
 ) -> bool {
-    let dir = if importer == "." {
-        workspace_root.to_path_buf()
+    let is_root = importer == ".";
+    let member_pkg;
+    let pkg = if is_root {
+        match root_pkg {
+            Some(pkg) => pkg,
+            None => return false,
+        }
     } else {
-        workspace_root.join(importer)
+        let Ok(loaded) =
+            lpm_workspace::read_package_json(&workspace_root.join(importer).join("package.json"))
+        else {
+            return false;
+        };
+        member_pkg = loaded;
+        &member_pkg
     };
-    let Ok(pkg) = lpm_workspace::read_package_json(&dir.join("package.json")) else {
-        return false;
-    };
+    let inherited_root = (!is_root).then_some(root_pkg).flatten();
+    let expected_lpm_overrides = merged_string_map(
+        inherited_root
+            .and_then(|r| r.lpm.as_ref())
+            .map(|lpm| lpm.overrides.iter()),
+        pkg.lpm.as_ref().map(|lpm| lpm.overrides.iter()),
+    );
+    let expected_overrides = merged_string_map(
+        inherited_root.map(|r| r.overrides.iter()),
+        Some(pkg.overrides.iter()),
+    );
+    let expected_resolutions = merged_string_map(
+        inherited_root.map(|r| r.resolutions.iter()),
+        Some(pkg.resolutions.iter()),
+    );
+    let mut expected_pnpm_overrides: BTreeMap<&str, &str> = BTreeMap::new();
+    if let Some(overrides) = inherited_root
+        .and_then(|r| r.pnpm.as_ref())
+        .and_then(|pnpm| pnpm.overrides.as_object())
+    {
+        for (k, v) in overrides {
+            if let Some(s) = v.as_str() {
+                expected_pnpm_overrides.insert(k.as_str(), s);
+            }
+        }
+    }
+    if let Some(overrides) = pkg
+        .pnpm
+        .as_ref()
+        .and_then(|pnpm| pnpm.overrides.as_object())
+    {
+        for (k, v) in overrides {
+            if let Some(s) = v.as_str() {
+                expected_pnpm_overrides.insert(k.as_str(), s);
+            }
+        }
+    }
+    let expected_resolution_mode = canonical_resolution_mode_for_snapshot(
+        pkg.lpm
+            .as_ref()
+            .and_then(|lpm| lpm.resolution_mode.as_ref())
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                inherited_root
+                    .and_then(|r| r.lpm.as_ref())
+                    .and_then(|lpm| lpm.resolution_mode.as_ref())
+                    .and_then(|v| v.as_str())
+            }),
+    );
+
     let deps_and_policy_match = |snap: &lpm_lockfile::ImporterSnapshot| {
         let deps_ok = snap.dependencies.len() == pkg.dependencies.len()
             && snap
@@ -84,46 +166,27 @@ fn importer_side_prefers_theirs(
         if !deps_ok {
             return false;
         }
-        let lpm_overrides_ok = pkg
-            .lpm
-            .as_ref()
-            .map_or(snap.lpm_overrides.is_empty(), |lpm| {
-                snap.lpm_overrides.len() == lpm.overrides.len()
-                    && snap
-                        .lpm_overrides
-                        .iter()
-                        .all(|(k, v)| lpm.overrides.get(k) == Some(v))
-            });
-        let overrides_ok = snap.overrides.len() == pkg.overrides.len()
+        let lpm_overrides_ok = snap.lpm_overrides.len() == expected_lpm_overrides.len()
+            && snap
+                .lpm_overrides
+                .iter()
+                .all(|(k, v)| expected_lpm_overrides.get(k.as_str()) == Some(&v.as_str()));
+        let overrides_ok = snap.overrides.len() == expected_overrides.len()
             && snap
                 .overrides
                 .iter()
-                .all(|(k, v)| pkg.overrides.get(k) == Some(v));
-        let resolutions_ok = snap.resolutions.len() == pkg.resolutions.len()
+                .all(|(k, v)| expected_overrides.get(k.as_str()) == Some(&v.as_str()));
+        let resolutions_ok = snap.resolutions.len() == expected_resolutions.len()
             && snap
                 .resolutions
                 .iter()
-                .all(|(k, v)| pkg.resolutions.get(k) == Some(v));
-        let pnpm_overrides_ok = pkg
-            .pnpm
-            .as_ref()
-            .and_then(|pnpm| pnpm.overrides.as_object())
-            .map_or(snap.pnpm_overrides.is_empty(), |overrides| {
-                snap.pnpm_overrides.len() == overrides.len()
-                    && snap
-                        .pnpm_overrides
-                        .iter()
-                        .all(|(k, v)| overrides.get(k).and_then(|val| val.as_str()) == Some(v))
-            });
-        let resolution_mode_ok = match pkg
-            .lpm
-            .as_ref()
-            .and_then(|lpm| lpm.resolution_mode.as_ref())
-            .and_then(|v| v.as_str())
-        {
-            Some(mode) => snap.resolution_mode.as_deref() == Some(mode),
-            None => true,
-        };
+                .all(|(k, v)| expected_resolutions.get(k.as_str()) == Some(&v.as_str()));
+        let pnpm_overrides_ok = snap.pnpm_overrides.len() == expected_pnpm_overrides.len()
+            && snap
+                .pnpm_overrides
+                .iter()
+                .all(|(k, v)| expected_pnpm_overrides.get(k.as_str()) == Some(&v.as_str()));
+        let resolution_mode_ok = snap.resolution_mode.as_deref() == expected_resolution_mode;
         lpm_overrides_ok
             && overrides_ok
             && resolutions_ok
@@ -162,10 +225,18 @@ impl WorkspaceLockfileCoordinator {
                                 path.display()
                             )));
                         }
+                        let root_pkg =
+                            lpm_workspace::read_package_json(&root.join("package.json")).ok();
                         let repaired = lpm_lockfile::repair_conflicted_lockfile_with_selector(
                             &raw,
                             |importer, ours_snap, theirs_snap| {
-                                importer_side_prefers_theirs(root, importer, ours_snap, theirs_snap)
+                                importer_side_prefers_theirs(
+                                    root,
+                                    root_pkg.as_ref(),
+                                    importer,
+                                    ours_snap,
+                                    theirs_snap,
+                                )
                             },
                         )
                         .map_err(|repair_err| {
@@ -1465,6 +1536,49 @@ tokio::task_local! {
     static ACTIVE_TRANSACTION: WorkspaceLockfileTransaction;
     static ACTIVE_PROJECT_INSTALL_ROOT: PathBuf;
     static NEVER_WAIT_FOR_INSTALL_LOCK: Arc<std::sync::atomic::AtomicBool>;
+    static STANDALONE_REPAIRED: Mutex<Option<(PathBuf, Arc<lpm_lockfile::Lockfile>)>>;
+}
+
+pub(super) async fn scope_standalone_repaired<F: Future>(future: F) -> F::Output {
+    STANDALONE_REPAIRED.scope(Mutex::new(None), future).await
+}
+
+pub(super) fn set_standalone_repaired(path: &Path, lockfile: Arc<lpm_lockfile::Lockfile>) {
+    let canonical = crate::workspace_discovery_cache::canonicalize_or_original(path);
+    let _ = STANDALONE_REPAIRED.try_with(|slot| {
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((canonical, lockfile));
+    });
+}
+
+pub(super) fn has_standalone_repaired(path: &Path) -> bool {
+    get_standalone_repaired(path).is_some()
+}
+
+pub(super) fn take_standalone_repaired() -> Option<(PathBuf, Arc<lpm_lockfile::Lockfile>)> {
+    STANDALONE_REPAIRED
+        .try_with(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        })
+        .ok()
+        .flatten()
+}
+
+fn get_standalone_repaired(path: &Path) -> Option<Arc<lpm_lockfile::Lockfile>> {
+    let canonical = crate::workspace_discovery_cache::canonicalize_or_original(path);
+    STANDALONE_REPAIRED
+        .try_with(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|(stored_path, _)| *stored_path == canonical)
+                .map(|(_, lockfile)| Arc::clone(lockfile))
+        })
+        .ok()
+        .flatten()
 }
 
 /// Runs the install `future` so it never waits for another install to
@@ -2218,21 +2332,31 @@ pub(super) fn active() -> bool {
 pub fn read_metadata_shared(
     fallback_path: &Path,
 ) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
-    ACTIVE_TARGET
-        .try_with(|target| {
-            target
-                .coordinator
-                .projection_metadata_shared(&target.importer)
-        })
-        .unwrap_or_else(|_| lpm_lockfile::Lockfile::read_shared(fallback_path))
+    if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
+        target
+            .coordinator
+            .projection_metadata_shared(&target.importer)
+    }) {
+        return result;
+    }
+    if let Some(repaired) = get_standalone_repaired(fallback_path) {
+        return Ok(repaired);
+    }
+    lpm_lockfile::Lockfile::read_shared(fallback_path)
 }
 
 pub fn read_full_shared(
     fallback_path: &Path,
 ) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
-    ACTIVE_TARGET
-        .try_with(|target| target.coordinator.projection_shared(&target.importer))
-        .unwrap_or_else(|_| lpm_lockfile::Lockfile::read_shared(fallback_path))
+    if let Ok(result) =
+        ACTIVE_TARGET.try_with(|target| target.coordinator.projection_shared(&target.importer))
+    {
+        return result;
+    }
+    if let Some(repaired) = get_standalone_repaired(fallback_path) {
+        return Ok(repaired);
+    }
+    lpm_lockfile::Lockfile::read_shared(fallback_path)
 }
 
 pub fn with_package_rows<R>(
@@ -2246,7 +2370,11 @@ pub fn with_package_rows<R>(
                 .with_projection_packages(&target.importer, inspect)
         });
     }
-    let lockfile = lpm_lockfile::Lockfile::read_shared(fallback_path)?;
+    let lockfile = if let Some(repaired) = get_standalone_repaired(fallback_path) {
+        repaired
+    } else {
+        lpm_lockfile::Lockfile::read_shared(fallback_path)?
+    };
     let packages = lockfile.packages.iter().collect::<Vec<_>>();
     Ok(inspect(Arc::clone(&lockfile), &packages))
 }
@@ -2270,6 +2398,10 @@ pub fn read_project(
     }) {
         return result;
     }
+    if let Some(repaired) = get_standalone_repaired(&project_dir.join(lpm_lockfile::LOCKFILE_NAME))
+    {
+        return Ok(repaired.as_ref().clone());
+    }
     lpm_lockfile::Lockfile::read_project_view(project_dir)
 }
 
@@ -2291,6 +2423,10 @@ pub fn read_project_metadata_shared(
             .projection_metadata_shared(&importer)
     }) {
         return result;
+    }
+    if let Some(repaired) = get_standalone_repaired(&project_dir.join(lpm_lockfile::LOCKFILE_NAME))
+    {
+        return Ok(repaired);
     }
     lpm_lockfile::Lockfile::read_project_metadata_view(project_dir).map(Arc::new)
 }

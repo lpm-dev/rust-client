@@ -1562,6 +1562,7 @@ fn rewrite_fast_path_lockfile_if_needed(
         importer_snapshot_changed: lockfile.importers.get(".") != Some(current_importer_snapshot),
         patch_records_changed: lockfile.patches != *current_lockfile_patches,
         schema_version_changed: lockfile_version > lockfile.metadata.lockfile_version,
+        conflict_repaired: workspace_lockfile::has_standalone_repaired(lockfile_path),
     };
 
     if !reasons.requires_write() {
@@ -1628,6 +1629,7 @@ struct FastPathLockfileRewriteReasons {
     importer_snapshot_changed: bool,
     patch_records_changed: bool,
     schema_version_changed: bool,
+    conflict_repaired: bool,
 }
 
 impl FastPathLockfileRewriteReasons {
@@ -1638,6 +1640,7 @@ impl FastPathLockfileRewriteReasons {
             || self.importer_snapshot_changed
             || self.patch_records_changed
             || self.schema_version_changed
+            || self.conflict_repaired
     }
 }
 

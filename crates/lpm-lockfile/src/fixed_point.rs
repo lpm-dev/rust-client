@@ -3,12 +3,14 @@
 //! Catches silent bad clean git text merges where `lpm.lock` parses as valid
 //! TOML with no conflict markers, yet mixes standalone and workspace-union
 //! sections, carries stray importers in a standalone project, or records
-//! conflicting integrity/tarball metadata for the same artifact.
+//! contradictory integrity digests for the same artifact.
 
 use std::collections::HashMap;
 
 use crate::error::LockfileError;
 use crate::model::{LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES, LockedPackage, Lockfile};
+
+const DEFAULT_REGISTRY_SOURCE: &str = "registry+https://registry.npmjs.org";
 
 /// Verify that a parsed lockfile satisfies canonical fixed-point invariants.
 pub fn verify_frozen_fixed_point(lockfile: &Lockfile) -> Result<(), LockfileError> {
@@ -50,7 +52,7 @@ pub fn verify_frozen_fixed_point_for_layout(
         }
     }
 
-    if lockfile.has_workspace_projections() {
+    if lockfile.has_workspace_projections() || expect_workspace == Some(true) {
         let mut mixed_sections: Vec<&'static str> = Vec::new();
         if !lockfile.packages.is_empty() {
             mixed_sections.push("[[packages]]");
@@ -86,7 +88,8 @@ pub fn verify_frozen_fixed_point_for_layout(
         return Ok(());
     }
 
-    if let Some(root_snapshot) = lockfile.importers.get(".")
+    if expect_workspace != Some(true)
+        && let Some(root_snapshot) = lockfile.importers.get(".")
         && *root_snapshot != root_snapshot.without_projection()
     {
         return Err(LockfileError::Deserialize(
@@ -97,49 +100,57 @@ pub fn verify_frozen_fixed_point_for_layout(
     Ok(())
 }
 
-type ArtifactKey<'a> = (&'a str, &'a str, Option<&'a str>);
-type ArtifactPin<'a> = (Option<&'a str>, Option<&'a str>);
+type ArtifactKey<'a> = (&'a str, &'a str, &'a str);
 
-/// Reject lockfiles where two rows representing the exact same artifact
-/// `(name, version, source)` disagree on recorded `integrity` or `tarball`.
+/// Reject lockfiles where two rows representing the exact same remote/registry
+/// artifact `(name, version, normalized_source)` record contradictory integrity
+/// digests for the same SRI algorithm.
+///
+/// Member-relative local tarballs (`tarball+file:`) are excluded because two
+/// workspace members can legitimately declare `file:./vendor.tgz` pointing to
+/// distinct local files.
 pub(crate) fn verify_artifact_consistency<'a>(
     packages: impl IntoIterator<Item = &'a LockedPackage>,
 ) -> Result<(), LockfileError> {
-    let mut seen: HashMap<ArtifactKey<'a>, ArtifactPin<'a>> = HashMap::new();
-    for pkg in packages {
-        let key = (
-            pkg.name.as_str(),
-            pkg.version.as_str(),
-            pkg.source.as_deref(),
-        );
-        let integrity = pkg.integrity.as_deref().filter(|s| !s.is_empty());
-        let tarball = pkg.tarball.as_deref().filter(|s| !s.is_empty());
-        match seen.entry(key) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert((integrity, tarball));
+    let iter = packages.into_iter();
+    let mut seen: HashMap<ArtifactKey<'a>, Vec<(&'a str, &'a str)>> =
+        HashMap::with_capacity(iter.size_hint().0);
+    for pkg in iter {
+        let normalized_source = pkg
+            .source
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_REGISTRY_SOURCE);
+        if normalized_source.starts_with("tarball+file:")
+            || normalized_source.starts_with("directory+")
+            || normalized_source.starts_with("link+")
+        {
+            continue;
+        }
+        let Some(integrity) = pkg.integrity.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let key = (pkg.name.as_str(), pkg.version.as_str(), normalized_source);
+        let recorded = seen.entry(key).or_default();
+        for token in integrity.split_ascii_whitespace() {
+            let Some((algo, digest)) = token.split_once('-') else {
+                continue;
+            };
+            if algo.is_empty() || digest.is_empty() {
+                continue;
             }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let (prev_integrity, prev_tarball) = slot.get_mut();
-                match (*prev_integrity, integrity) {
-                    (Some(a), Some(b)) if a != b => {
-                        return Err(LockfileError::Deserialize(format!(
-                            "Frozen lockfile fixed-point check failed: package {}@{} has conflicting integrity hashes ({a} vs {b}). Run `lpm install` to regenerate lpm.lock.",
-                            pkg.name, pkg.version
-                        )));
-                    }
-                    (None, Some(b)) => *prev_integrity = Some(b),
-                    _ => {}
+            if let Some((_, prev_digest)) = recorded
+                .iter()
+                .find(|(prev_algo, _)| prev_algo.eq_ignore_ascii_case(algo))
+            {
+                if *prev_digest != digest {
+                    return Err(LockfileError::Deserialize(format!(
+                        "Frozen lockfile fixed-point check failed: package {}@{} has conflicting {algo} integrity hashes. Run `lpm install` to regenerate lpm.lock.",
+                        pkg.name, pkg.version
+                    )));
                 }
-                match (*prev_tarball, tarball) {
-                    (Some(a), Some(b)) if a != b => {
-                        return Err(LockfileError::Deserialize(format!(
-                            "Frozen lockfile fixed-point check failed: package {}@{} has conflicting tarball URLs ({a} vs {b}). Run `lpm install` to regenerate lpm.lock.",
-                            pkg.name, pkg.version
-                        )));
-                    }
-                    (None, Some(b)) => *prev_tarball = Some(b),
-                    _ => {}
-                }
+            } else {
+                recorded.push((algo, digest));
             }
         }
     }
@@ -153,7 +164,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn sample_pkg(name: &str, version: &str, path: &str) -> LockedPackage {
-        let source = "registry+https://registry.npmjs.org";
+        let source = DEFAULT_REGISTRY_SOURCE;
         LockedPackage {
             instance_id: Some(lpm_common::PackageInstanceId::derive(
                 name, version, source, path,
@@ -249,14 +260,14 @@ mod tests {
         lf_a.packages[0].instance_id = Some(lpm_common::PackageInstanceId::derive(
             "alpha",
             "1.0.0",
-            "registry+https://registry.npmjs.org",
+            DEFAULT_REGISTRY_SOURCE,
             "root/a/alpha",
         ));
         lf_a.root_resolutions.get_mut("alpha").unwrap().instance_id = lf_a.packages[0].instance_id;
         lf_b.packages[0].instance_id = Some(lpm_common::PackageInstanceId::derive(
             "alpha",
             "1.0.0",
-            "registry+https://registry.npmjs.org",
+            DEFAULT_REGISTRY_SOURCE,
             "root/b/alpha",
         ));
         lf_b.root_resolutions.get_mut("alpha").unwrap().instance_id = lf_b.packages[0].instance_id;
@@ -267,6 +278,57 @@ mod tests {
         let err = verify_frozen_fixed_point_for_layout(&union, Some(true))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("conflicting integrity hashes"), "{err}");
+        assert!(err.contains("conflicting sha512 integrity hashes"), "{err}");
+    }
+
+    #[test]
+    fn member_relative_local_tarballs_with_distinct_hashes_pass_fixed_point_check() {
+        let mut pkg_a = sample_pkg("vendor", "1.0.0", "root/a/vendor");
+        pkg_a.source = Some("tarball+file:./vendor.tgz".to_string());
+        let mut pkg_b = sample_pkg("vendor", "1.0.0", "root/b/vendor");
+        pkg_b.source = Some("tarball+file:./vendor.tgz".to_string());
+        pkg_b.integrity = Some(
+            "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+                .to_string(),
+        );
+        verify_artifact_consistency([&pkg_a, &pkg_b])
+            .expect("distinct member-relative local tarballs must not conflict");
+    }
+
+    #[test]
+    fn omitted_source_normalizes_to_default_npm_registry_for_consistency() {
+        let mut pkg_a = sample_pkg("alpha", "1.0.0", "root/a/alpha");
+        pkg_a.source = None;
+        let mut pkg_b = sample_pkg("alpha", "1.0.0", "root/b/alpha");
+        pkg_b.integrity = Some(
+            "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+                .to_string(),
+        );
+        let err = verify_artifact_consistency([&pkg_a, &pkg_b])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("conflicting sha512 integrity hashes"), "{err}");
+    }
+
+    #[test]
+    fn mixed_sri_algorithms_do_not_falsely_contradict_and_different_tarball_hints_pass() {
+        let mut pkg_a = sample_pkg("alpha", "1.0.0", "root/a/alpha");
+        pkg_a.integrity = Some("sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string());
+        pkg_a.tarball = Some("https://mirror-a.example/alpha-1.0.0.tgz?sig=secret".to_string());
+        let mut pkg_b = sample_pkg("alpha", "1.0.0", "root/b/alpha");
+        pkg_b.tarball = Some("https://mirror-b.example/alpha-1.0.0.tgz".to_string());
+        verify_artifact_consistency([&pkg_a, &pkg_b])
+            .expect("upgraded sha1->sha512 and differing mirror tarball hints must pass");
+    }
+
+    #[test]
+    fn empty_workspace_union_with_root_projection_metadata_passes_when_workspace_expected() {
+        let mut lf = Lockfile::new();
+        let mut snap = ImporterSnapshot::default();
+        snap.root_aliases
+            .insert("alias".to_string(), "target".to_string());
+        lf.importers.insert(".".to_string(), snap);
+        verify_frozen_fixed_point_for_layout(&lf, Some(true))
+            .expect("single-importer workspace union with projection metadata must pass");
     }
 }

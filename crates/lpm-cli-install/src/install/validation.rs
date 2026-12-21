@@ -319,6 +319,10 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
     if force {
         return Err(frozen_force_refusal());
     }
+    if !workspace_lockfile::active() {
+        lpm_lockfile::verify_frozen_fixed_point_for_layout(lockfile, Some(false))
+            .map_err(|e| LpmError::Lockfile(e.to_string()))?;
+    }
     validate_frozen_importer_snapshot(lockfile_path, lockfile, &current.importer_snapshot)
 }
 
@@ -421,7 +425,6 @@ pub(super) fn validate_install_lockfile_state(
         input.resolution_mode,
         input.auto_install_peers,
     )?;
-    let mut repaired_conflict = false;
     let lockfile_for_validation = if workspace_lockfile::exists(input.lockfile_path)
         || input.frozen_lockfile_active
     {
@@ -434,49 +437,55 @@ pub(super) fn validate_install_lockfile_state(
                 if let Ok(raw) = lpm_lockfile::read_conflicted_lockfile_text(input.lockfile_path)
                     && lpm_lockfile::has_git_conflict_markers(&raw)
                 {
-                    let repaired = lpm_lockfile::repair_conflicted_lockfile_with_selector(
+                    match lpm_lockfile::repair_conflicted_lockfile_with_selector(
                         &raw,
                         |_, ours_snap, theirs_snap| {
                             *theirs_snap == current.importer_snapshot
                                 && *ours_snap != current.importer_snapshot
                         },
-                    )
-                    .map_err(|repair_err| {
-                        LpmError::Lockfile(format!(
-                            "failed to repair git merge conflicts in {}: {repair_err}",
-                            input.lockfile_path.display()
-                        ))
-                    })?;
-                    // Persist the conflict-free merged lockfile so downstream
-                    // resolution and integrity checks reuse the surviving pins
-                    // instead of re-reading conflict markers from disk.
-                    repaired
-                        .merged_lockfile
-                        .as_lockfile()
-                        .write_to_file(input.lockfile_path)
-                        .map_err(|write_err| {
-                            LpmError::Lockfile(format!(
-                                "failed to write repaired lockfile {}: {write_err}",
-                                input.lockfile_path.display()
-                            ))
-                        })?;
-                    repaired_conflict = true;
-                    if !input.json_output {
-                        if let Some(note) = &repaired.dropped_side_note {
-                            crate::output::warn(&format!(
-                                "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving.",
-                                repaired.hunk_count,
-                                input.lockfile_path.display()
-                            ));
-                        } else {
-                            crate::output::info(&format!(
-                                "Detected {} git merge conflict hunk(s) in {}; repaired from both sides and re-resolving.",
-                                repaired.hunk_count,
-                                input.lockfile_path.display()
-                            ));
+                    ) {
+                        Ok(repaired) => {
+                            let repaired_arc = repaired.merged_lockfile.as_arc();
+                            // Keep repaired lockfile in memory so read-only checks and failed
+                            // installs never destroy conflict markers on disk before commit.
+                            workspace_lockfile::set_standalone_repaired(
+                                input.lockfile_path,
+                                Arc::clone(&repaired_arc),
+                            );
+                            if !input.json_output {
+                                if let Some(note) = &repaired.dropped_side_note {
+                                    crate::output::warn(&format!(
+                                        "Detected {} git merge conflict hunk(s) in {}; repaired ({note}) and continuing.",
+                                        repaired.hunk_count,
+                                        input.lockfile_path.display()
+                                    ));
+                                } else {
+                                    crate::output::info(&format!(
+                                        "Detected {} git merge conflict hunk(s) in {}; repaired from both sides and continuing.",
+                                        repaired.hunk_count,
+                                        input.lockfile_path.display()
+                                    ));
+                                }
+                            }
+                            Some(repaired_arc)
+                        }
+                        Err(repair_err) => {
+                            if !current.lockfile_patches.is_empty() {
+                                return Err(LpmError::Lockfile(format!(
+                                    "Patch lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        resolve the git merge conflict in lpm.lock and run `lpm install`",
+                                    input.lockfile_path.display(),
+                                    repair_err,
+                                )));
+                            }
+                            if !input.json_output {
+                                crate::output::warn(&format!(
+                                    "Detected git merge conflict markers in {} that could not be merged cleanly ({repair_err}); resolving freshly from package.json.",
+                                    input.lockfile_path.display()
+                                ));
+                            }
+                            None
                         }
                     }
-                    Some(repaired.merged_lockfile.as_arc())
                 } else if !current.lockfile_patches.is_empty() {
                     return Err(LpmError::Lockfile(format!(
                         "Patch lockfile mismatch\n  lockfile    {}\n  error       {}\n  hint        run `lpm install` after restoring a readable lpm.lock",
@@ -518,7 +527,9 @@ pub(super) fn validate_install_lockfile_state(
         // Workspace targets receive a package-stripped metadata projection here;
         // the enclosing WorkspaceLockfileCoordinator already verifies the
         // complete union once in `validate_frozen_preflight`.
-        if !workspace_lockfile::active() {
+        if workspace_lockfile::active() {
+            workspace_lockfile::validate_active_frozen_preflight()?;
+        } else {
             lpm_lockfile::verify_frozen_fixed_point_for_layout(lockfile, Some(false))
                 .map_err(|e| LpmError::Lockfile(e.to_string()))?;
         }
@@ -546,8 +557,7 @@ pub(super) fn validate_install_lockfile_state(
     let locked_importer = lockfile_for_validation
         .as_ref()
         .and_then(|lockfile| lockfile.importers.get("."));
-    let importer_snapshot_changed =
-        repaired_conflict || locked_importer != Some(&current_importer_snapshot);
+    let importer_snapshot_changed = locked_importer != Some(&current_importer_snapshot);
     let overrides_match_lockfile = locked_importer
         .filter(|locked| importer_snapshot_is_authoritative(locked))
         .map(|locked| importer_overrides_match(locked, &current_importer_snapshot));
