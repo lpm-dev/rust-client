@@ -18,6 +18,7 @@ members = [
     "crates/lpm-extractor",
     "crates/lpm-workspace",
     "crates/lpm-security",
+    "crates/lpm-sigstore",
     "crates/lpm-skill",
     "crates/lpm-source-config",
     "crates/lpm-skill-wasm",
@@ -93,6 +94,7 @@ lpm-lockfile = { path = "crates/lpm-lockfile" }
 lpm-extractor = { path = "crates/lpm-extractor" }
 lpm-workspace = { path = "crates/lpm-workspace" }
 lpm-security = { path = "crates/lpm-security" }
+lpm-sigstore = { path = "crates/lpm-sigstore" }
 lpm-skill = { path = "crates/lpm-skill" }
 lpm-sandbox = { path = "crates/lpm-sandbox" }
 lpm-runner = { path = "crates/lpm-runner" }
@@ -386,6 +388,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.lpm-sessions]
+opt-level = "z"
+
+[profile.release.package.lpm-sigstore]
 opt-level = "z"
 
 [profile.release.package.lpm-skill]

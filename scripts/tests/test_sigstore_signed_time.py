@@ -14,7 +14,7 @@ spec = importlib.util.spec_from_file_location(
 signed_time = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(signed_time)
 
-FIXTURES = ROOT / 'crates' / 'lpm-cli' / 'tests' / 'fixtures'
+FIXTURES = ROOT / 'crates' / 'lpm-sigstore' / 'tests' / 'fixtures'
 
 
 def bundle(path):

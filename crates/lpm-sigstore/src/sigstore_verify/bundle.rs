@@ -101,7 +101,7 @@ impl IdentityExpectations {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct VerifiedProvenance {
-    pub snapshot: lpm_workspace::ProvenanceSnapshot,
+    pub snapshot: lpm_common::ProvenanceSnapshot,
     pub build: CertificateBuildClaims,
     pub statement: serde_json::Value,
     /// When the signature was made, as far as signed evidence shows: the
@@ -706,7 +706,7 @@ pub(super) fn dsse_signature(envelope: &DsseEnvelope) -> Result<Vec<u8>, VerifyE
         .map_err(|e| VerifyError::DsseSignature(format!("signature not valid base64: {e}")))
 }
 
-pub(crate) fn extract_subject_digest_from_statement(
+pub fn extract_subject_digest_from_statement(
     statement: &serde_json::Value,
     algorithm: &str,
     require_exactly_one_subject: bool,
@@ -936,10 +936,10 @@ fn extract_leaf_san_uri(leaf: &X509Certificate<'_>) -> Option<String> {
 fn build_provenance_snapshot(
     leaf: &X509Certificate<'_>,
     leaf_cert_sha256: &str,
-) -> lpm_workspace::ProvenanceSnapshot {
+) -> lpm_common::ProvenanceSnapshot {
     let san_uri = extract_leaf_san_uri(leaf);
     let identity = san_uri.as_deref().and_then(parse_github_actions_identity);
-    lpm_workspace::ProvenanceSnapshot {
+    lpm_common::ProvenanceSnapshot {
         present: true,
         publisher: identity.as_ref().map(|(p, _, _)| p.clone()),
         workflow_path: identity.as_ref().map(|(_, w, _)| w.clone()),

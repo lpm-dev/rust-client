@@ -1793,11 +1793,13 @@ const V0_84_0_SOURCE_COMMIT: &str = "35edeab28d25a6851519629e99e478c3cd810c3a";
 /// The published v0.84.0 `SHA256SUMS.txt` and its Sigstore bundle,
 /// signed by `release.yml` at `refs/heads/main`.
 fn v0_84_0_release_assets() -> (std::path::PathBuf, std::path::PathBuf) {
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let cli_fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/lpm-cli/tests/fixtures");
+    let sigstore_fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/lpm-sigstore/tests/fixtures");
     (
-        fixtures.join("release_manifests/lpm-v0.84.0-SHA256SUMS.txt"),
-        fixtures.join("sigstore_bundles/21-real-lpm-release-v0.84.0.json"),
+        cli_fixtures.join("release_manifests/lpm-v0.84.0-SHA256SUMS.txt"),
+        sigstore_fixtures.join("sigstore_bundles/21-real-lpm-release-v0.84.0.json"),
     )
 }
 

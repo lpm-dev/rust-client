@@ -898,7 +898,7 @@ pub async fn run(
                     None,  // min_release_age_override: `lpm upgrade` uses the chain
                     &[],
                     crate::provenance_fetch::DriftIgnorePolicy::default(),
-                    crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+                    crate::provenance_fetch::resolve_verify_policy_no_cli(),
                     crate::commands::install::InstallOmitPolicy::default(),
                     false, // strict_sandbox
                     false, // no_sandbox

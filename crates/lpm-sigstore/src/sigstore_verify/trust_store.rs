@@ -656,8 +656,8 @@ fn repository_from_override(value: Option<String>) -> Repository {
     if value.eq_ignore_ascii_case("off") {
         return Repository::Disabled;
     }
-    let shown = crate::install_ui::safe_url_origin(&value);
-    if crate::release_lookup::accept_override(&value) {
+    let shown = lpm_common::safe_url_origin(&value);
+    if lpm_http::accept_https_or_loopback_http_override(&value) {
         tracing::warn!(
             env_var = REPOSITORY_URL_OVERRIDE_ENV,
             override_url = %shown,

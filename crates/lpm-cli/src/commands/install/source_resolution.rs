@@ -1604,13 +1604,7 @@ pub(crate) fn registry_source_url_for(
     route_table: &RouteTable,
     client: &RegistryClient,
 ) -> String {
-    match route_table.route_for_package(name) {
-        UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => client.base_url().to_string(),
-        UpstreamRoute::LpmWorker | UpstreamRoute::NpmDirect => {
-            client.npm_registry_url().to_string()
-        }
-        UpstreamRoute::Custom { target, .. } => target.base_url.as_ref().to_string(),
-    }
+    lpm_registry::registry_source_url_for(name, route_table, client)
 }
 
 /// `true` iff `project_dir` is on a legacy v1 project layout that must be

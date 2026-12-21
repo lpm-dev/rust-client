@@ -3787,7 +3787,7 @@ fn placeholder_fixtures_never_verify_against_embedded_trust_root() {
 //
 //   curl -fsS \
 //     https://registry.npmjs.org/-/npm/v1/attestations/<name>@<version> \
-//     -o crates/lpm-cli/tests/fixtures/sigstore_bundles/20-real-npm-<name>-<version>.json
+//     -o crates/lpm-sigstore/tests/fixtures/sigstore_bundles/20-real-npm-<name>-<version>.json
 //
 // then rename the constants below and re-run the suite.
 

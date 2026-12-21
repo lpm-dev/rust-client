@@ -602,7 +602,7 @@ async fn migrate_and_install(
                         min_release_age_exclude: Vec::new(),
                         resolution_mode_override: None,
                         drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
-                        verify_policy: crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+                        verify_policy: crate::provenance_fetch::resolve_verify_policy_no_cli(),
                         omit_policy: super::install::InstallOmitPolicy::default(),
                         strict_sandbox: false,
                         no_sandbox: false,
@@ -646,7 +646,7 @@ async fn migrate_and_install(
                     None,  // min_release_age_override: `lpm migrate` uses the chain
                     &[],
                     crate::provenance_fetch::DriftIgnorePolicy::default(), // drift-ignore: `lpm migrate` enforces drift
-                    crate::provenance_fetch::VerifyPolicy::resolve_no_cli(), // verify-policy: `lpm migrate` honors env + config posture chain
+                    crate::provenance_fetch::resolve_verify_policy_no_cli(), // verify-policy: `lpm migrate` honors env + config posture chain
                     crate::commands::install::InstallOmitPolicy::default(),
                     // `lpm migrate` does not surface its
                     // own sandbox-mode flags. The env / config / default

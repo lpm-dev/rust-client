@@ -585,7 +585,7 @@ test("lpm-rs unit tests run in parallel processes, never serially in one", () =>
     .filter((name) => name.startsWith("lpm-cli-") && fs.existsSync(path.join(repoRoot, "crates", name, "Cargo.toml")))
     .sort();
   assert.ok(cliLibCrates.length > 0, "expected extracted lpm-cli-* workspace crates");
-  for (const crateName of cliLibCrates) {
+  for (const crateName of [...cliLibCrates, "lpm-sigstore"]) {
     assert.match(
       cliLibStep,
       new RegExp(`-p ${crateName}(?![\\w-])`),
@@ -731,12 +731,15 @@ test("release verification runs what pull requests leave out", () => {
   );
 });
 
-test("Linux runs the lpm-rs unit tests built as they ship, without the Sigstore mock", () => {
+test("Linux runs the lpm-rs and lpm-sigstore unit tests built as they ship, without the Sigstore mock", () => {
   const job = ciJob(readCiWorkflow(), "special-tests");
   assert.ok(job, "missing Linux special-environment tests");
-  const step = ciStep(job, "CLI unit tests without the Sigstore mock") ?? "";
-  assert.match(step, /^        run: python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast /m);
-  assert.doesNotMatch(step, /--features|with-hermetic-workflow-cli/, "the shipped build's own rejection paths only compile without the mock");
+  const cliStep = ciStep(job, "CLI unit tests without the Sigstore mock") ?? "";
+  assert.match(cliStep, /^        run: python3 scripts\/ci\/nextest-run\.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast /m);
+  assert.doesNotMatch(cliStep, /--features|with-hermetic-workflow-cli/, "the shipped build's own rejection paths only compile without the mock");
+  const sigstoreStep = ciStep(job, "Sigstore unit tests without the Sigstore mock") ?? "";
+  assert.match(sigstoreStep, /^        run: python3 scripts\/ci\/nextest-run\.py --locked -p lpm-sigstore --lib --no-fail-fast /m);
+  assert.doesNotMatch(sigstoreStep, /--features|with-hermetic-workflow-cli/, "the shipped sigstore rejection paths only compile without the mock");
 });
 
 test("each cargo build cache belongs to one job, so one job's first save can't freeze another's build", () => {

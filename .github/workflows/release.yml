@@ -418,6 +418,9 @@ jobs:
       - name: CLI unit tests without the Sigstore mock
         run: python3 scripts/ci/nextest-run.py --locked -p lpm-cli --bin lpm-rs --no-fail-fast --status-level slow --final-status-level fail
 
+      - name: Sigstore unit tests without the Sigstore mock
+        run: python3 scripts/ci/nextest-run.py --locked -p lpm-sigstore --lib --no-fail-fast --status-level slow --final-status-level fail
+
       - name: Audit-scale workflow fixtures
         run: cargo nextest run --locked -P audit -p lpm-workflows --test workflows_macos -E 'default() & test(/^install_realworld::/)' --run-ignored only --no-fail-fast --status-level slow --final-status-level fail
 

@@ -1,4 +1,9 @@
-use crate::oidc::CiEnvironment;
+/// Provider tag used by the SLSA provenance builder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CiEnvironment {
+    GitHubActions,
+    GitLabCI,
+}
 
 /// Build an npm-compatible provenance statement for a package publish.
 ///
@@ -245,7 +250,7 @@ fn gitlab_parameters() -> serde_json::Map<String, serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::ScopedEnv;
+    use lpm_cli_test_support::test_env::ScopedEnv;
 
     #[test]
     fn slsa_statement_structure() {

@@ -19,6 +19,40 @@ use reqwest::redirect::Policy;
 /// Reqwest's default maximum number of automatically followed redirects.
 pub const DEFAULT_REDIRECT_LIMIT: usize = 10;
 
+/// Accept an override URL if it is HTTPS (any host) or HTTP pointed at
+/// a loopback address (tests and local dev mirrors). Rejects URLs with
+/// embedded credentials, non-loopback HTTP, unsupported schemes, or
+/// malformed syntax.
+pub fn accept_https_or_loopback_http_override(url: &str) -> bool {
+    let parsed = match reqwest::Url::parse(url) {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => true,
+        "http" => parsed.host_str().is_some_and(is_loopback_override_host),
+        _ => false,
+    }
+}
+
+fn is_loopback_override_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(addr) = host.parse::<std::net::IpAddr>() {
+        return addr.is_loopback();
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(addr) = inner.parse::<std::net::IpAddr>()
+    {
+        return addr.is_loopback();
+    }
+    false
+}
+
 /// Stable user-facing error for a redirect that would weaken transport security.
 pub const HTTPS_DOWNGRADE_REFUSAL: &str = "refused HTTPS-to-HTTP redirect";
 

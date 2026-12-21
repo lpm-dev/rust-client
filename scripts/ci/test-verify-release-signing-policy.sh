@@ -10,9 +10,10 @@ fi
 repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 binary=$1
 gate="$repo_root/scripts/ci/verify-release-signing-policy.sh"
-fixtures="$repo_root/crates/lpm-cli/tests/fixtures"
-manifest="$fixtures/release_manifests/lpm-v0.84.0-SHA256SUMS.txt"
-bundle="$fixtures/sigstore_bundles/21-real-lpm-release-v0.84.0.json"
+cli_fixtures="$repo_root/crates/lpm-cli/tests/fixtures"
+sigstore_fixtures="$repo_root/crates/lpm-sigstore/tests/fixtures"
+manifest="$cli_fixtures/release_manifests/lpm-v0.84.0-SHA256SUMS.txt"
+bundle="$sigstore_fixtures/sigstore_bundles/21-real-lpm-release-v0.84.0.json"
 source_commit=35edeab28d25a6851519629e99e478c3cd810c3a
 published_at=2026-11-02T04:06:07Z
 

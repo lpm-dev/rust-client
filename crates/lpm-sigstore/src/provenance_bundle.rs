@@ -7,8 +7,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use lpm_common::LpmError;
-use lpm_workspace::ProvenanceSnapshot;
+use lpm_common::{LpmError, ProvenanceSnapshot};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,12 +38,12 @@ const FETCH_TIMEOUT_SECS: u64 = 15;
 const MAX_CACHE_ENTRY_BYTES: u64 = (CACHE_HEADER_BYTES + MAX_BUNDLE_BYTES) as u64;
 
 #[derive(Clone)]
-pub(crate) struct ProvenanceHttpClient {
+pub struct ProvenanceHttpClient {
     inner: reqwest::Client,
 }
 
 impl ProvenanceHttpClient {
-    pub(crate) fn build() -> Result<Self, reqwest::Error> {
+    pub fn build() -> Result<Self, reqwest::Error> {
         lpm_http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -143,7 +142,7 @@ pub(crate) enum FetchBundleError {
 
 // ── Cache primitives ────────────────────────────────────────────
 
-pub(crate) type VerifiedNpmProvenance = lpm_lockfile::LockedProvenance;
+pub type VerifiedNpmProvenance = lpm_lockfile::LockedProvenance;
 
 fn hash_provenance_field(hasher: &mut Sha256, value: &str) {
     hasher.update((value.len() as u64).to_be_bytes());
@@ -160,7 +159,7 @@ fn hash_optional_provenance_field(hasher: &mut Sha256, value: Option<&str>) {
     }
 }
 
-pub(crate) fn verified_provenance_digest(
+pub fn verified_provenance_digest(
     snapshot: &ProvenanceSnapshot,
     subject_name: &str,
     subject_sha512: &str,
@@ -221,7 +220,7 @@ impl NpmArtifactExpectation {
     }
 }
 
-pub(crate) fn validate_locked_provenance(
+pub fn validate_locked_provenance(
     name: &str,
     version: &str,
     integrity: Option<&str>,
@@ -247,7 +246,7 @@ pub(crate) fn validate_locked_provenance(
 /// Offline digest validation catches lockfile fields inconsistent with the
 /// recorded digest (such as an edited publisher), but does not re-verify the
 /// upstream Sigstore transparency log.
-pub(crate) fn validate_locked_provenance_with_digest(
+pub fn validate_locked_provenance_with_digest(
     name: &str,
     version: &str,
     integrity: Option<&str>,

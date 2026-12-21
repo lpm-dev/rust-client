@@ -290,7 +290,7 @@ pub async fn run(
         // `--unverified-provenance{,-all}` flags. Honors the
         // operator-persistent posture chain (env + `[sigstore]
         // verify` config) for uniformity with `lpm install`.
-        crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+        crate::provenance_fetch::resolve_verify_policy_no_cli(),
         crate::commands::install::InstallOmitPolicy {
             dev: false,
             optional: no_optional,

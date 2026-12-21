@@ -423,7 +423,7 @@ pub(crate) async fn run_silent_for_audit_fix(
         None,
         &[],
         crate::provenance_fetch::DriftIgnorePolicy::default(),
-        crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+        crate::provenance_fetch::resolve_verify_policy_no_cli(),
         InstallOmitPolicy::default(),
         false,
         false,
@@ -1303,7 +1303,7 @@ pub(crate) async fn relink_local_copies(
             None, // min_release_age_override
             &[],
             crate::provenance_fetch::DriftIgnorePolicy::default(),
-            crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+            crate::provenance_fetch::resolve_verify_policy_no_cli(),
             InstallOmitPolicy::default(),
             options.strict_sandbox,
             options.no_sandbox,

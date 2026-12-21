@@ -152,12 +152,7 @@ impl OidcToken {
     }
 }
 
-/// Provider tag used by the SLSA provenance builder.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CiEnvironment {
-    GitHubActions,
-    GitLabCI,
-}
+pub use lpm_sigstore::provenance::CiEnvironment;
 
 /// Source for an npm Trusted Publishing OIDC token.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

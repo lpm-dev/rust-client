@@ -39,7 +39,7 @@ mod trust_root;
 mod trust_store;
 pub(crate) mod tuf;
 
-pub(crate) use self::bundle::extract_subject_digest_from_statement;
+pub use self::bundle::extract_subject_digest_from_statement;
 pub use self::bundle::{
     CertificateBuildClaims, IdentityExpectations, VerifiedProvenance, VerifyOptions,
     verify_sigstore_bundle,

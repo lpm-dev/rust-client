@@ -5304,12 +5304,16 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
     /// signed by `release.yml` at `refs/heads/main`. Refresh with
     /// `gh release download v0.84.0 -R lpm-dev/rust-client -p 'SHA256SUMS.txt*'`.
     fn real_v0_84_0_release_assets() -> (Vec<u8>, Vec<u8>) {
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let manifest = std::fs::read(fixtures.join("release_manifests/lpm-v0.84.0-SHA256SUMS.txt"))
-            .expect("v0.84.0 manifest fixture must exist");
-        let bundle =
-            std::fs::read(fixtures.join("sigstore_bundles/21-real-lpm-release-v0.84.0.json"))
-                .expect("v0.84.0 bundle fixture must exist");
+        let cli_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let sigstore_fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../lpm-sigstore/tests/fixtures");
+        let manifest =
+            std::fs::read(cli_fixtures.join("release_manifests/lpm-v0.84.0-SHA256SUMS.txt"))
+                .expect("v0.84.0 manifest fixture must exist");
+        let bundle = std::fs::read(
+            sigstore_fixtures.join("sigstore_bundles/21-real-lpm-release-v0.84.0.json"),
+        )
+        .expect("v0.84.0 bundle fixture must exist");
         (manifest, bundle)
     }
 
@@ -5344,11 +5348,13 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
     /// Real published release assets: `(manifest, bundle)`. Refresh with
     /// `gh release download <tag> -R lpm-dev/rust-client -p 'SHA256SUMS.txt*'`.
     fn real_release_assets(manifest: &str, bundle: &str) -> (Vec<u8>, Vec<u8>) {
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let cli_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let sigstore_fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../lpm-sigstore/tests/fixtures");
         (
-            std::fs::read(fixtures.join("release_manifests").join(manifest))
+            std::fs::read(cli_fixtures.join("release_manifests").join(manifest))
                 .expect("manifest fixture must exist"),
-            std::fs::read(fixtures.join("sigstore_bundles").join(bundle))
+            std::fs::read(sigstore_fixtures.join("sigstore_bundles").join(bundle))
                 .expect("bundle fixture must exist"),
         )
     }
@@ -5844,11 +5850,11 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
     /// is load-bearing for the C2 path.
     #[tokio::test]
     async fn standalone_update_refuses_when_bundle_identity_does_not_match_lpm_dev_rust_client() {
-        let axios_bundle = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json"),
-        )
-        .expect("axios fixture must exist");
+        let axios_bundle =
+            std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../lpm-sigstore/tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json",
+            ))
+            .expect("axios fixture must exist");
         let (platform, ext) = detect_platform().expect("platform must be supported");
         let asset_name = standalone_asset_name_for(std::env::consts::OS, platform, ext);
         let asset_path = format!("/download/v0.42.0/{asset_name}");
@@ -5907,11 +5913,11 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
     /// computed and the update must refuse rather than fall through.
     #[tokio::test]
     async fn standalone_update_refuses_when_published_at_is_missing() {
-        let axios_bundle = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json"),
-        )
-        .expect("axios fixture must exist");
+        let axios_bundle =
+            std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../lpm-sigstore/tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json",
+            ))
+            .expect("axios fixture must exist");
 
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -5959,11 +5965,11 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
     /// generic network error.
     #[tokio::test]
     async fn standalone_update_refuses_when_release_tag_endpoint_is_404() {
-        let axios_bundle = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json"),
-        )
-        .expect("axios fixture must exist");
+        let axios_bundle =
+            std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../lpm-sigstore/tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json",
+            ))
+            .expect("axios fixture must exist");
 
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))

@@ -167,7 +167,9 @@ pub use project_state::{
     keep_lpm_home_private_in, keep_state_dir_ignored_or_warn, project_package_dirs,
     project_state_dir, remove_project_state_file_nofollow,
 };
-pub use provenance::{ProvenanceSnapshot, ProvenanceStatus, npm_package_purl};
+pub use provenance::{
+    EnforceMode, EnforceModeSource, ProvenanceSnapshot, ProvenanceStatus, npm_package_purl,
+};
 pub use registry_http::{
     REGISTRY_MESSAGE_MAX_CHARS, RegistryBodyKind, RegistryHttpError, RegistryKind,
     registry_error_body_message, registry_error_body_text,

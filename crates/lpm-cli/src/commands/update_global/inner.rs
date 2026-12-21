@@ -38,7 +38,7 @@ pub(super) async fn do_install_upgrade(
             min_release_age_exclude: &[],
             before_cutoff_nanos: None,
             drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
-            verify_policy: crate::provenance_fetch::VerifyPolicy::resolve_no_cli(),
+            verify_policy: crate::provenance_fetch::resolve_verify_policy_no_cli(),
         },
     )
     .await

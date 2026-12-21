@@ -219,8 +219,9 @@ mod tests {
     async fn signed_key_list_rejects_forged_and_unrelated_bundles() {
         let bytes = serde_json::to_vec(&manifest()).unwrap();
         assert!(verify_approved_pins(&bytes, b"{}", NOW).await.is_err());
-        let fixture =
-            include_bytes!("../tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json");
+        let fixture = include_bytes!(
+            "../../lpm-sigstore/tests/fixtures/sigstore_bundles/20-real-npm-axios-1.14.0.json"
+        );
         assert!(verify_approved_pins(&bytes, fixture, NOW).await.is_err());
     }
 

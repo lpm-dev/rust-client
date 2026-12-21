@@ -42,6 +42,10 @@ mod projection;
 mod public_npm;
 mod release_time_stream;
 mod second_factor;
+mod server_text;
+pub use self::server_text::{
+    KnownSecrets, SERVER_TEXT_SCANNED_BYTES, SERVER_TEXT_SHOWN_CHARS, scanned_text, server_text,
+};
 mod state;
 mod tarball;
 #[cfg(test)]
