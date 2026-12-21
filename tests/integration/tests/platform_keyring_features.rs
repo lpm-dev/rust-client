@@ -11,8 +11,10 @@ const WINDOWS: &str = "cfg(windows)";
 const CREDENTIAL_CRATES: [&str; 3] = [
     "crates/lpm-auth/Cargo.toml",
     "crates/lpm-vault/Cargo.toml",
-    "crates/lpm-cli/Cargo.toml",
+    "crates/lpm-cli-approval/Cargo.toml",
 ];
+
+const NO_DIRECT_KEYRING_CRATES: [&str; 1] = ["crates/lpm-cli/Cargo.toml"];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -102,6 +104,18 @@ fn credential_crates_reach_the_store_only_through_lpm_keyring() {
             "{path} must depend on lpm-keyring"
         );
         for (name, table) in &tables {
+            for direct in ["keyring", "keyring-core"] {
+                assert!(
+                    !table.contains_key(direct),
+                    "{path} {name} must reach the credential store through lpm-keyring, not {direct}"
+                );
+            }
+        }
+    }
+
+    for path in NO_DIRECT_KEYRING_CRATES {
+        let manifest = manifest(path);
+        for (name, table) in dependency_tables(&manifest) {
             for direct in ["keyring", "keyring-core"] {
                 assert!(
                     !table.contains_key(direct),

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lpm-cli",
+    "crates/lpm-cli-approval",
     "crates/lpm-cli-cache",
     "crates/lpm-cli-config",
     "crates/lpm-cli-mcp",
@@ -78,6 +79,7 @@ repository = "https://github.com/lpm-dev/rust-client"
 
 [workspace.dependencies]
 # Internal crates
+lpm-cli-approval = { path = "crates/lpm-cli-approval" }
 lpm-cli-cache = { path = "crates/lpm-cli-cache" }
 lpm-cli-config = { path = "crates/lpm-cli-config" }
 lpm-cli-mcp = { path = "crates/lpm-cli-mcp" }

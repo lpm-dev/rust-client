@@ -10,14 +10,14 @@
 //! - JSON-mode callers can inspect the suppression list via the
 //!   `security_posture` envelope rather than scraping stderr.
 
-use crate::commands::config::GlobalConfig;
-use crate::output;
-use crate::precedence::PurePolicyKnob;
-use crate::provenance_fetch::EnforceMode;
-use crate::release_age_config::{DEFAULT_MIN_RELEASE_AGE_SECS, ReleaseAgePolicy};
-use crate::sandbox_config::ResolvedSandboxMode;
-use crate::script_policy_config::ScriptPolicy;
 use crate::security_approval::PersistentSecuritySetting;
+use lpm_cli_config::global_config::GlobalConfig;
+use lpm_cli_config::precedence::PurePolicyKnob;
+use lpm_cli_config::release_age_config::{DEFAULT_MIN_RELEASE_AGE_SECS, ReleaseAgePolicy};
+use lpm_cli_config::sandbox_config::ResolvedSandboxMode;
+use lpm_cli_config::script_policy_config::ScriptPolicy;
+use lpm_cli_ui::output;
+use lpm_common::EnforceMode;
 use lpm_common::LpmError;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -191,7 +191,7 @@ pub fn record_suppression(record: SuppressionRecord, json_output: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn recorded_suppressions() -> Vec<SuppressionRecord> {
     suppression_state()
         .lock()
@@ -228,7 +228,7 @@ pub fn attach_security_posture(json: &mut serde_json::Value, force_security_floo
     });
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn clear_recorded_suppressions_for_tests() {
     clear_recorded_suppressions();
 }
@@ -245,7 +245,7 @@ pub fn current_release_age_floor_secs(global: &GlobalConfig) -> u64 {
 
 pub fn current_release_age_policy_floor(global: &GlobalConfig) -> ReleaseAgePolicy {
     global
-        .get_str(crate::release_age_config::GLOBAL_POLICY_KEY)
+        .get_str(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY)
         .and_then(|raw| ReleaseAgePolicy::parse("release-age-policy", raw).ok())
         .unwrap_or_default()
 }
@@ -316,7 +316,7 @@ fn reject_below_floor(
                 return Ok(());
             }
             (
-                crate::release_age_config::GLOBAL_POLICY_KEY,
+                lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY,
                 requested.as_str(),
                 floor.as_str().to_owned(),
             )
@@ -346,12 +346,12 @@ fn reject_below_floor(
         Setting::TyposquatGuard(requested) => {
             let floor = global
                 .get_typosquat_guard_mode()
-                .unwrap_or(crate::commands::config::TyposquatGuardSelection::Default);
+                .unwrap_or(lpm_cli_config::typosquat_config::TyposquatGuardSelection::Default);
             if !requested.loosens(floor) {
                 return Ok(());
             }
             (
-                crate::commands::config::TYPOSQUAT_GUARD_KEY,
+                lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY,
                 requested.as_str(),
                 floor.as_str().to_owned(),
             )
@@ -362,29 +362,31 @@ fn reject_below_floor(
                 return Ok(());
             }
             (
-                crate::npm_firewall_config::FIREWALL_CONFIG_PATH,
+                lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH,
                 requested.as_str(),
                 floor.as_str().to_owned(),
             )
         }
         Setting::InstallTimeSourceAnalysis(requested) => {
             if requested
-                || !crate::source_analysis_config::read_install_time_source_analysis(global)?
+                || !lpm_cli_config::source_analysis_config::read_install_time_source_analysis(
+                    global,
+                )?
             {
                 return Ok(());
             }
             (
-                crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY,
+                lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY,
                 "false",
                 "true".to_owned(),
             )
         }
         Setting::SocketFirewall(requested) => {
-            if requested || !crate::socket_config::read_firewall(global)? {
+            if requested || !lpm_cli_config::socket_config::read_firewall(global)? {
                 return Ok(());
             }
             (
-                crate::socket_config::FIREWALL_SETTING,
+                lpm_cli_config::socket_config::FIREWALL_SETTING,
                 "false",
                 "true".to_owned(),
             )
@@ -393,7 +395,7 @@ fn reject_below_floor(
             if requested.is_no_downgrade() {
                 return Ok(());
             }
-            let config_floor = crate::trust_policy_config::read_trust_policy(global)?;
+            let config_floor = lpm_cli_config::trust_policy_config::read_trust_policy(global)?;
             let enforced = config_floor.is_no_downgrade()
                 || crate::security_approval::load_effective_authorized_posture()?
                     .posture
@@ -406,44 +408,48 @@ fn reject_below_floor(
                 return Ok(());
             }
             (
-                crate::trust_policy_config::TRUST_POLICY_KEY,
+                lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY,
                 requested.as_str(),
-                lpm_resolver::TrustPolicyMode::NoDowngrade
-                    .as_str()
-                    .to_owned(),
+                lpm_common::TrustPolicyMode::NoDowngrade.as_str().to_owned(),
             )
         }
         Setting::TrustPolicyIgnoreAfterSecs(requested) => {
             if requested.is_none() {
                 return Ok(());
             }
-            let config_req = crate::trust_policy_config::trust_policy_ignore_after_request(global)?;
+            let config_req =
+                lpm_cli_config::trust_policy_config::trust_policy_ignore_after_request(global)?;
             let posture_floor = crate::security_approval::load_effective_authorized_posture()?
                 .posture
                 .trust_policy_ignore_after_secs();
             let floor = match config_req.source {
-                crate::trust_policy_config::TrustPolicyRequestSource::Default => posture_floor,
-                crate::trust_policy_config::TrustPolicyRequestSource::Config => {
+                lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Default => {
+                    posture_floor
+                }
+                lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Config => {
                     match (config_req.secs, posture_floor) {
                         (None, _) | (_, None) => None,
                         (Some(a), Some(b)) => Some(a.max(b)),
                     }
                 }
             };
-            if !crate::trust_policy_config::trust_policy_ignore_after_loosens(requested, floor) {
+            if !lpm_cli_config::trust_policy_config::trust_policy_ignore_after_loosens(
+                requested, floor,
+            ) {
                 return Ok(());
             }
             return Err(security_floor_write_error(
-                crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
-                crate::trust_policy_config::format_trust_policy_ignore_after(requested),
-                crate::trust_policy_config::format_trust_policy_ignore_after(floor),
+                lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+                lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(requested),
+                lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(floor),
             ));
         }
         Setting::BlockExoticSubdeps(requested) => {
-            let config_floor = crate::exotic_subdeps_config::read_block_exotic_subdeps(global)?;
+            let config_floor =
+                lpm_cli_config::exotic_subdeps_config::read_block_exotic_subdeps(global)?;
             let posture_floor = crate::security_approval::load_effective_authorized_posture()
                 .map_or(
-                    crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS,
+                    lpm_cli_config::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS,
                     |effective| effective.posture.block_exotic_subdeps(),
                 );
             let floor = config_floor || posture_floor;
@@ -451,7 +457,7 @@ fn reject_below_floor(
                 return Ok(());
             }
             (
-                crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
+                lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
                 "false",
                 "true".to_owned(),
             )
@@ -462,7 +468,7 @@ fn reject_below_floor(
 
 pub fn reject_looser_typosquat_guard_write(
     global: &GlobalConfig,
-    requested: crate::commands::config::TyposquatGuardSelection,
+    requested: lpm_cli_config::typosquat_config::TyposquatGuardSelection,
 ) -> Result<(), LpmError> {
     reject_looser_writes(
         global,
@@ -536,7 +542,7 @@ pub fn reject_looser_socket_firewall_write(
 
 pub fn reject_looser_trust_policy_write(
     global: &GlobalConfig,
-    requested: lpm_resolver::TrustPolicyMode,
+    requested: lpm_common::TrustPolicyMode,
 ) -> Result<(), LpmError> {
     reject_looser_writes(global, &[PersistentSecuritySetting::TrustPolicy(requested)])
 }
@@ -575,13 +581,13 @@ pub fn reject_looser_block_exotic_subdeps_write(
 
 pub fn current_firewall_floor(
     global: &GlobalConfig,
-) -> Result<crate::npm_firewall_config::NpmFirewallMode, LpmError> {
-    Ok(crate::npm_firewall_config::config_mode(global)?.unwrap_or_default())
+) -> Result<lpm_cli_config::npm_firewall_config::NpmFirewallMode, LpmError> {
+    Ok(lpm_cli_config::npm_firewall_config::config_mode(global)?.unwrap_or_default())
 }
 
 pub fn reject_looser_firewall_mode_write(
     global: &GlobalConfig,
-    requested: crate::npm_firewall_config::NpmFirewallMode,
+    requested: lpm_cli_config::npm_firewall_config::NpmFirewallMode,
 ) -> Result<(), LpmError> {
     reject_looser_writes(
         global,
@@ -595,7 +601,7 @@ pub fn reject_looser_firewall_mode_write(
 /// recorded, and the floor's advice then always passes the policy.
 pub fn reject_firewall_policy_save(
     global: &GlobalConfig,
-    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    requested: &lpm_common::NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
     crate::security_approval::reject_firewall_policies_a_managed_policy_holds(requested)?;
     reject_looser_firewall_policy_write(global, requested)
@@ -609,20 +615,20 @@ pub fn reject_firewall_policy_save(
 /// posture counts because it binds again once a managed policy goes away.
 pub fn reject_looser_firewall_policy_write(
     global: &GlobalConfig,
-    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    requested: &lpm_common::NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
     if !force_security_floor_enabled(global) {
         return Ok(());
     }
     let effective = crate::security_approval::load_effective_authorized_posture()?;
-    let enforced = crate::npm_firewall_config::enforced_policy_profile(global, &effective)?;
+    let enforced = crate::npm_firewall_runtime::enforced_policy_profile(global, &effective)?;
     // An editor save also sets `enforce`, so its profile takes effect at once
     // and is measured against what installs do now, at the mode they run.
     let installs_mode = installs_firewall_mode(global, &effective)?;
     let local = crate::security_approval::load_authorized_posture()?;
     let local_profile = local.firewall_policy_profile();
     reject_policy_below_floors(
-        crate::npm_firewall_config::NpmFirewallMode::Enforce,
+        lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce,
         requested,
         &[
             PolicyFloor {
@@ -646,24 +652,24 @@ pub fn reject_looser_firewall_policy_write(
 /// doing, and restoring one group never waits on another that is still loose.
 pub fn reject_looser_firewall_policy_delete(
     global: &GlobalConfig,
-    after: &lpm_registry::client::NpmFirewallPolicyProfile,
+    after: &lpm_common::NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
     if !force_security_floor_enabled(global) {
         return Ok(());
     }
     let effective = crate::security_approval::load_effective_authorized_posture()?;
-    let current = crate::npm_firewall_config::runtime_policy_profile(
-        crate::npm_firewall_config::runtime_policy_request(global, &effective)?,
+    let current = crate::npm_firewall_runtime::runtime_policy_profile(
+        crate::npm_firewall_runtime::runtime_policy_request(global, &effective)?,
         &effective,
     );
-    let floor = crate::npm_firewall_config::enforced_policy_profile(global, &effective)?;
+    let floor = crate::npm_firewall_runtime::enforced_policy_profile(global, &effective)?;
     let installs_mode = installs_firewall_mode(global, &effective)?;
     let mut changed = floor;
-    for key in crate::npm_firewall_config::POLICY_KEYS {
-        let after_action = crate::npm_firewall_config::policy_action(after, key);
-        if after_action != crate::npm_firewall_config::policy_action(&current, key)
+    for key in lpm_cli_config::npm_firewall_config::POLICY_KEYS {
+        let after_action = lpm_cli_config::npm_firewall_config::policy_action(after, key);
+        if after_action != lpm_cli_config::npm_firewall_config::policy_action(&current, key)
             && let (Some(slot), Some(action)) = (
-                crate::npm_firewall_config::policy_action_mut(&mut changed, key),
+                lpm_cli_config::npm_firewall_config::policy_action_mut(&mut changed, key),
                 after_action,
             )
         {
@@ -686,13 +692,15 @@ pub fn reject_looser_firewall_policy_delete(
 fn installs_firewall_mode(
     global: &GlobalConfig,
     effective: &crate::security_approval::EffectiveAuthorizedPosture,
-) -> Result<crate::npm_firewall_config::NpmFirewallMode, LpmError> {
-    Ok(crate::npm_firewall_config::runtime_request_mode(global)?
-        .map_or_else(
-            || effective.posture.firewall_mode(),
-            |request| request.mode(),
-        )
-        .stricter(effective.posture.firewall_mode()))
+) -> Result<lpm_cli_config::npm_firewall_config::NpmFirewallMode, LpmError> {
+    Ok(
+        lpm_cli_config::npm_firewall_config::runtime_request_mode(global)?
+            .map_or_else(
+                || effective.posture.firewall_mode(),
+                |request| request.mode(),
+            )
+            .stricter(effective.posture.firewall_mode()),
+    )
 }
 
 /// Where a policy floor comes from, as its error names it.
@@ -716,8 +724,8 @@ impl PolicyFloorSource {
 /// A profile a policy write may not drop below while `force-security-floor =
 /// true` is active, and the mode its actions are measured at.
 struct PolicyFloor<'a> {
-    mode: crate::npm_firewall_config::NpmFirewallMode,
-    profile: &'a lpm_registry::client::NpmFirewallPolicyProfile,
+    mode: lpm_cli_config::npm_firewall_config::NpmFirewallMode,
+    profile: &'a lpm_common::NpmFirewallPolicyProfile,
     source: PolicyFloorSource,
 }
 
@@ -727,15 +735,15 @@ struct PolicyFloor<'a> {
 /// passes every floor, named with the floor that needs it, or to lift the
 /// forced floor.
 fn reject_policy_below_floors(
-    requested_mode: crate::npm_firewall_config::NpmFirewallMode,
-    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    requested_mode: lpm_cli_config::npm_firewall_config::NpmFirewallMode,
+    requested: &lpm_common::NpmFirewallPolicyProfile,
     floors: &[PolicyFloor<'_>],
 ) -> Result<(), LpmError> {
-    use crate::npm_firewall_config::{
+    use lpm_cli_config::npm_firewall_config::{
         action_strictness, loosest_action_meeting, policy_action, policy_action_loosens,
     };
-    use lpm_registry::client::NpmFirewallPolicyAction;
-    for key in crate::npm_firewall_config::POLICY_KEYS {
+    use lpm_common::NpmFirewallPolicyAction;
+    for key in lpm_cli_config::npm_firewall_config::POLICY_KEYS {
         let Some(requested_action) = policy_action(requested, key) else {
             continue;
         };
@@ -765,7 +773,7 @@ fn reject_policy_below_floors(
             "setting `{}.{}` to `{}` would loosen the `{}` {} for it while \
              `force-security-floor = true` is active. Keep it at `{}` or stricter, or remove \
              `force-security-floor` first.",
-            crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+            lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
             key,
             requested_action.as_str(),
             floor_action.as_str(),
@@ -945,24 +953,24 @@ mod tests {
     }
 
     fn malware_floor(
-        action: lpm_registry::client::NpmFirewallPolicyAction,
-    ) -> lpm_registry::client::NpmFirewallPolicyProfile {
-        lpm_registry::client::NpmFirewallPolicyProfile {
+        action: lpm_common::NpmFirewallPolicyAction,
+    ) -> lpm_common::NpmFirewallPolicyProfile {
+        lpm_common::NpmFirewallPolicyProfile {
             lpm_ai_confirmed_malware: action,
-            ..lpm_registry::client::NpmFirewallPolicyProfile::default()
+            ..lpm_common::NpmFirewallPolicyProfile::default()
         }
     }
 
     #[test]
     fn forced_floor_refuses_a_looser_firewall_policy_write() {
-        let requested = malware_floor(lpm_registry::client::NpmFirewallPolicyAction::Allow);
+        let requested = malware_floor(lpm_common::NpmFirewallPolicyAction::Allow);
 
         let err = reject_policy_below_floors(
-            crate::npm_firewall_config::NpmFirewallMode::Enforce,
+            lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce,
             &requested,
             &[PolicyFloor {
-                mode: crate::npm_firewall_config::NpmFirewallMode::Enforce,
-                profile: &malware_floor(lpm_registry::client::NpmFirewallPolicyAction::Block),
+                mode: lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce,
+                profile: &malware_floor(lpm_common::NpmFirewallPolicyAction::Block),
                 source: PolicyFloorSource::Enforced,
             }],
         )
@@ -983,11 +991,11 @@ mod tests {
     #[test]
     fn forced_floor_names_the_weakest_action_that_passes_at_the_floor_mode() {
         let err = reject_policy_below_floors(
-            crate::npm_firewall_config::NpmFirewallMode::Enforce,
-            &malware_floor(lpm_registry::client::NpmFirewallPolicyAction::Allow),
+            lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce,
+            &malware_floor(lpm_common::NpmFirewallPolicyAction::Allow),
             &[PolicyFloor {
-                mode: crate::npm_firewall_config::NpmFirewallMode::Monitor,
-                profile: &malware_floor(lpm_registry::client::NpmFirewallPolicyAction::Block),
+                mode: lpm_cli_config::npm_firewall_config::NpmFirewallMode::Monitor,
+                profile: &malware_floor(lpm_common::NpmFirewallPolicyAction::Block),
                 source: PolicyFloorSource::ApprovedPosture,
             }],
         )
@@ -1003,15 +1011,15 @@ mod tests {
 
     #[test]
     fn forced_floor_accepts_a_stricter_firewall_policy_write() {
-        let requested = lpm_registry::client::NpmFirewallPolicyProfile::default();
+        let requested = lpm_common::NpmFirewallPolicyProfile::default();
 
         assert!(
             reject_policy_below_floors(
-                crate::npm_firewall_config::NpmFirewallMode::Enforce,
+                lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce,
                 &requested,
                 &[PolicyFloor {
-                    mode: crate::npm_firewall_config::NpmFirewallMode::Enforce,
-                    profile: &malware_floor(lpm_registry::client::NpmFirewallPolicyAction::Warn),
+                    mode: lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce,
+                    profile: &malware_floor(lpm_common::NpmFirewallPolicyAction::Warn),
                     source: PolicyFloorSource::Enforced,
                 }],
             )

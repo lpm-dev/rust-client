@@ -141,7 +141,10 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "refresh_dependency_install",
     ),
     // `sudo` / platform elevation helper before Vault env loading.
-    ("crates/lpm-cli/src/elevation.rs", "run_platform_helper"),
+    (
+        "crates/lpm-cli-approval/src/elevation.rs",
+        "run_platform_helper",
+    ),
     // Nested package-manager shim runs INSIDE an already-interposed child process.
     (
         "crates/lpm-cli/src/commands/run/nested_pm.rs",
@@ -213,7 +216,7 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // OS native security approval helper (TouchID/Polkit/Hello), no Vault env.
     (
-        "crates/lpm-cli/src/security_approval/native_auth.rs",
+        "crates/lpm-cli-approval/src/security_approval/native_auth.rs",
         "run_native_auth_command",
     ),
     // Swift manifest parser subprocess (`swift package dump-package`), no Vault env.

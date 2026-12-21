@@ -163,7 +163,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "writes a pinned Swift signing root to an exclusively created NamedTempFile in the roots directory's parent and persists it into the roots directory under the roots lock; SwiftPM reads every file in that directory as a trusted root, so a temporary file there, partial or left by a crash, would fail its signature checks",
     ),
     (
-        "crates/lpm-cli/src/security_approval/managed_policy.rs::set_aside_windows_policy_entry",
+        "crates/lpm-cli-approval/src/security_approval/managed_policy.rs::set_aside_windows_policy_entry",
         "renames a Windows managed policy, or its directory, that fails the policy's own checks to a fresh `.untrusted-<time>` name beside it, keeping it for the administrator, before LPM makes or writes its own; the name's nanosecond time is one nobody can have taken beforehand",
     ),
     (
@@ -299,7 +299,7 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "writes are inside an exclusively created temporary directory that is published as a directory transaction",
     ),
     (
-        "crates/lpm-cli/src/security_approval/signed_store.rs::quarantine_security_state_file",
+        "crates/lpm-cli-approval/src/security_approval/signed_store.rs::quarantine_security_state_file",
         "moves an existing unverified state file to a fresh quarantine name without writing a temporary leaf",
     ),
     (

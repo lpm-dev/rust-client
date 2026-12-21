@@ -19,7 +19,7 @@ const AUDITED_CONFIGURATION_LOADERS: &[&str] = &[
     "crates/lpm-cert/src/trust.rs",
     "crates/lpm-cli/src/added_sources_state.rs",
     "crates/lpm-cli/src/build_state.rs",
-    "crates/lpm-cli/src/capability.rs",
+    "crates/lpm-cli-approval/src/capability.rs",
     "crates/lpm-cli/src/cli/dispatch.rs",
     "crates/lpm-cli/src/commands/add/dependencies.rs",
     "crates/lpm-cli/src/commands/add/project.rs",
@@ -99,10 +99,10 @@ const AUDITED_CONFIGURATION_LOADERS: &[&str] = &[
     "crates/lpm-cli/src/sandbox_config.rs",
     "crates/lpm-cli/src/save_config.rs",
     "crates/lpm-cli/src/script_policy_config.rs",
-    "crates/lpm-cli/src/security_approval/managed_policy.rs",
-    "crates/lpm-cli/src/security_approval/project_state.rs",
-    "crates/lpm-cli/src/security_approval/signed_store.rs",
-    "crates/lpm-cli/src/trust_snapshot.rs",
+    "crates/lpm-cli-approval/src/security_approval/managed_policy.rs",
+    "crates/lpm-cli-approval/src/security_approval/project_state.rs",
+    "crates/lpm-cli-approval/src/security_approval/signed_store.rs",
+    "crates/lpm-cli-approval/src/trust_snapshot.rs",
     "crates/lpm-cli/src/typosquat_guard.rs",
     "crates/lpm-linker/src/v1_hoisted.rs",
     "crates/lpm-linker/src/v1_isolated.rs",
@@ -268,7 +268,7 @@ impl RawReadAudit {
                 "check_install_state_with_linker_integrity_and_dependency_engine",
                 "std::fs::read_to_string"
             ) | (
-                "crates/lpm-cli/src/security_approval/signed_store.rs",
+                "crates/lpm-cli-approval/src/security_approval/signed_store.rs",
                 "audit_log_unverified_reason",
                 "std::fs::read_to_string"
             ) | (

@@ -376,7 +376,7 @@ pub(super) fn prompt_for_unlock(
     packages: &[String],
     message: &str,
 ) -> Result<(), LpmError> {
-    crate::output::warn(message);
+    lpm_cli_ui::output::warn(message);
     let prompt = format!(
         "Approve {} for this project for {}?",
         scope.as_str(),
@@ -414,7 +414,7 @@ pub(super) fn prompt_for_unlock(
             .unlock_id(grant.id)
             .detail(format!("temporary unlock granted for {}", scope.as_str())),
     );
-    crate::output::success(&format!(
+    lpm_cli_ui::output::success(&format!(
         "Approved {} for this project for {}.",
         scope.as_str(),
         format_unlock_duration(ttl_secs),
@@ -453,7 +453,7 @@ pub fn approve_project_runtime_override(
         ));
     }
 
-    crate::output::warn(message);
+    lpm_cli_ui::output::warn(message);
     let prompt = if target == UnlockTargetKind::Global {
         format!("Approve {} for this global install?", scope.as_str())
     } else {
@@ -474,7 +474,7 @@ pub fn approve_project_runtime_override(
     } else {
         "this install"
     };
-    crate::output::success(&format!("Approved {} for {target_label}.", scope.as_str(),));
+    lpm_cli_ui::output::success(&format!("Approved {} for {target_label}.", scope.as_str(),));
     Ok(())
 }
 
@@ -605,7 +605,7 @@ fn prompt_for_global_unlock(
     packages: &[String],
     message: &str,
 ) -> Result<(), LpmError> {
-    crate::output::warn(message);
+    lpm_cli_ui::output::warn(message);
     let prompt = format!(
         "Approve {} globally for {}?",
         scope.as_str(),
@@ -644,7 +644,7 @@ fn prompt_for_global_unlock(
                 scope.as_str()
             )),
     );
-    crate::output::success(&format!(
+    lpm_cli_ui::output::success(&format!(
         "Approved {} globally for {}.",
         scope.as_str(),
         format_unlock_duration(ttl_secs),
@@ -739,7 +739,7 @@ pub fn unlock_scopes_command(
         ));
     }
 
-    crate::output::warn(&format!(
+    lpm_cli_ui::output::warn(&format!(
         "{selector} will be allowed for this project for {} if you approve.",
         format_unlock_duration(ttl_secs),
     ));
@@ -815,7 +815,7 @@ pub fn unlock_global_scopes_command(
         ));
     }
 
-    crate::output::warn(&format!(
+    lpm_cli_ui::output::warn(&format!(
         "{selector} will be allowed globally for {} if you approve.",
         format_unlock_duration(ttl_secs),
     ));

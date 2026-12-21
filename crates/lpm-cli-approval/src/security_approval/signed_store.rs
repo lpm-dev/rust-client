@@ -58,7 +58,6 @@ fn random_signing_secret() -> [u8; SIGNING_SECRET_BYTES] {
     secret
 }
 
-#[cfg(not(test))]
 static SIGNING_SECRET_CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
     std::sync::OnceLock::new();
 
@@ -78,27 +77,23 @@ fn signing_secret_cache_key() -> Result<Option<String>, SigningSecretReadError> 
     Ok(Some(format!("keyring:{KEYRING_SERVICE}:{account}")))
 }
 
-#[cfg(not(test))]
 fn cached_signing_secret(cache_key: &str) -> Option<Vec<u8>> {
+    if crate::test_overrides_enabled() {
+        return None;
+    }
     let cache = SIGNING_SECRET_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
     cache.lock().ok()?.get(cache_key).cloned()
 }
 
-#[cfg(test)]
-fn cached_signing_secret(_cache_key: &str) -> Option<Vec<u8>> {
-    None
-}
-
-#[cfg(not(test))]
 fn remember_signing_secret(cache_key: &str, secret: &[u8]) {
+    if crate::test_overrides_enabled() {
+        return;
+    }
     let cache = SIGNING_SECRET_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
     if let Ok(mut cache) = cache.lock() {
         cache.insert(cache_key.to_string(), secret.to_vec());
     }
 }
-
-#[cfg(test)]
-fn remember_signing_secret(_cache_key: &str, _secret: &[u8]) {}
 
 fn read_file_signing_secret(path: &Path) -> Result<Vec<u8>, SigningSecretReadError> {
     let raw =

@@ -2313,8 +2313,8 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         json_contract: JsonContractStatus::Covered,
         references: &[
             "crates/lpm-cli/src/commands/firewall.rs",
-            "crates/lpm-cli/src/firewall_bypass.rs",
-            "crates/lpm-cli/src/security_approval/firewall_bypass.rs",
+            "crates/lpm-cli-approval/src/firewall_bypass.rs",
+            "crates/lpm-cli-approval/src/security_approval/firewall_bypass.rs",
             "tests/workflows/tests/firewall_bypass.rs",
         ],
     },

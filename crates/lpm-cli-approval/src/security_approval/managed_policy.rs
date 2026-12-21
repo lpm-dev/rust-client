@@ -3,15 +3,18 @@ use super::types::ManagedProtectionAction;
 
 pub(super) const MIN_LPM_VERSION_POLICY_KEY: &str = "min-lpm-version";
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "test-support"))]
 fn managed_policy_path_override() -> Option<PathBuf> {
+    if !(cfg!(debug_assertions) || crate::test_overrides_enabled()) {
+        return None;
+    }
     std::env::var(SECURITY_POLICY_PATH_ENV)
         .ok()
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
 }
 
-#[cfg(not(any(debug_assertions, test)))]
+#[cfg(not(any(debug_assertions, test, feature = "test-support")))]
 fn managed_policy_path_override() -> Option<PathBuf> {
     None
 }
@@ -47,7 +50,7 @@ fn managed_protection_status(
     }
 }
 
-pub(crate) fn load_managed_protection_status() -> Result<ManagedProtectionStatus, LpmError> {
+pub fn load_managed_protection_status() -> Result<ManagedProtectionStatus, LpmError> {
     let path = managed_policy_path();
     let policy = load_managed_policy()?;
     Ok(managed_protection_status(&path, policy))
@@ -105,6 +108,9 @@ fn canonical_policy_parent(path: &Path, default_path: &Path) -> Result<PathBuf, 
 
 #[cfg(all(unix, not(any(debug_assertions, test))))]
 fn validate_managed_policy_parent_authority(path: &Path) -> Result<(), LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(());
+    }
     let default_path = Path::new(DEFAULT_SECURITY_POLICY_PATH);
     let parent = canonical_policy_parent(path, default_path)?;
     let mut current = Some(parent.as_path());
@@ -117,6 +123,9 @@ fn validate_managed_policy_parent_authority(path: &Path) -> Result<(), LpmError>
 
 #[cfg(all(windows, not(any(debug_assertions, test))))]
 fn validate_managed_policy_parent_authority(path: &Path) -> Result<(), LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(());
+    }
     let default_path = PathBuf::from(DEFAULT_SECURITY_POLICY_PATH);
     if path != default_path {
         return Err(managed_policy_error(
@@ -160,25 +169,25 @@ const WINDOWS_POLICY_DIRECTORY_SECURITY: &str =
 
 fn ensure_policy_parent_for_write(path: &Path) -> Result<(), LpmError> {
     #[cfg(all(windows, not(any(debug_assertions, test))))]
-    reclaim_windows_policy_location(path, true)?;
-    #[cfg(not(all(windows, not(any(debug_assertions, test)))))]
-    {
-        let Some(parent) = path.parent() else {
-            return Err(managed_policy_error(
-                path,
-                "must have a managed parent directory",
-            ));
-        };
-        #[cfg(unix)]
-        let parent_existed = parent.exists();
-        std::fs::create_dir_all(parent)
-            .map_err(|err| privileged_policy_io_error(path, "prepare", err))?;
-        #[cfg(unix)]
-        if !parent_existed {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
-                .map_err(|err| privileged_policy_io_error(path, "secure parent for", err))?;
-        }
+    if !crate::test_overrides_enabled() {
+        reclaim_windows_policy_location(path, true)?;
+        return validate_managed_policy_parent_authority(path);
+    }
+    let Some(parent) = path.parent() else {
+        return Err(managed_policy_error(
+            path,
+            "must have a managed parent directory",
+        ));
+    };
+    #[cfg(unix)]
+    let parent_existed = parent.exists();
+    std::fs::create_dir_all(parent)
+        .map_err(|err| privileged_policy_io_error(path, "prepare", err))?;
+    #[cfg(unix)]
+    if !parent_existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
+            .map_err(|err| privileged_policy_io_error(path, "secure parent for", err))?;
     }
     validate_managed_policy_parent_authority(path)
 }
@@ -403,7 +412,7 @@ fn with_set_aside(error: LpmError, set_aside: &[String]) -> LpmError {
         set_aside.join(", ")
     ));
     if let Some(note) = unreported {
-        crate::output::warn(&note);
+        lpm_cli_ui::output::warn(&note);
     }
     error
 }
@@ -438,7 +447,9 @@ fn give_windows_policy_to_administrators(path: &Path) -> Result<(), LpmError> {
 )]
 fn prepare_policy_location(path: &Path) -> Result<(), LpmError> {
     #[cfg(all(windows, not(any(debug_assertions, test))))]
-    reclaim_windows_policy_location(path, false)?;
+    if !crate::test_overrides_enabled() {
+        reclaim_windows_policy_location(path, false)?;
+    }
     #[cfg(not(all(windows, not(any(debug_assertions, test)))))]
     let _ = path;
     Ok(())
@@ -529,15 +540,15 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
     let Some(table) = value.as_table() else {
         return false;
     };
-    table.contains_key(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
-        || table.contains_key(crate::trust_policy_config::TRUST_POLICY_KEY)
-        || table.contains_key(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
-        || table.contains_key(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+    table.contains_key(lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
+        || table.contains_key(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY)
+        || table.contains_key(lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
+        || table.contains_key(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
         || table.contains_key(MIN_LPM_VERSION_POLICY_KEY)
         || table.contains_key("script-policy")
         || table.contains_key("minimum-release-age-secs")
-        || table.contains_key(crate::release_age_config::GLOBAL_POLICY_KEY)
-        || table.contains_key(crate::commands::config::TYPOSQUAT_GUARD_KEY)
+        || table.contains_key(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY)
+        || table.contains_key(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY)
         || table
             .get("sandbox")
             .and_then(toml::Value::as_table)
@@ -549,18 +560,18 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
             .and_then(toml::Value::as_table)
             .is_some_and(|sigstore| sigstore.contains_key("verify"))
         || table
-            .get(crate::npm_firewall_config::FIREWALL_CONFIG_SECTION)
+            .get(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_SECTION)
             .and_then(toml::Value::as_table)
             .is_some_and(|firewall| {
-                firewall.contains_key(crate::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY)
+                firewall.contains_key(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY)
                     || firewall.contains_key("bypass")
                     || firewall.contains_key("bypass-malware")
                     || firewall
-                        .get(crate::npm_firewall_config::FIREWALL_NPM_CONFIG_SECTION)
+                        .get(lpm_cli_config::npm_firewall_config::FIREWALL_NPM_CONFIG_SECTION)
                         .and_then(toml::Value::as_table)
                         .is_some_and(|npm| {
                             npm.contains_key(
-                                crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_SECTION,
+                                lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_SECTION,
                             )
                         })
             })
@@ -593,28 +604,30 @@ fn write_managed_policy_value(path: &Path, value: &toml::Value) -> Result<(), Lp
     )
     .map_err(|err| privileged_policy_io_error(path, "write", err))?;
     #[cfg(all(windows, not(any(debug_assertions, test))))]
-    give_windows_policy_to_administrators(path)?;
+    if !crate::test_overrides_enabled() {
+        give_windows_policy_to_administrators(path)?;
+    }
     validate_managed_policy_authority(path)
 }
 
 /// The firewall modes a managed policy can protect: `off` would not protect
 /// against an `LPM_HOME` bypass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProtectedFirewallMode {
+pub enum ProtectedFirewallMode {
     Monitor,
     Enforce,
 }
 
 impl ProtectedFirewallMode {
-    const fn firewall_mode(self) -> crate::npm_firewall_config::NpmFirewallMode {
+    const fn firewall_mode(self) -> lpm_cli_config::npm_firewall_config::NpmFirewallMode {
         match self {
-            Self::Monitor => crate::npm_firewall_config::NpmFirewallMode::Monitor,
-            Self::Enforce => crate::npm_firewall_config::NpmFirewallMode::Enforce,
+            Self::Monitor => lpm_cli_config::npm_firewall_config::NpmFirewallMode::Monitor,
+            Self::Enforce => lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce,
         }
     }
 }
 
-pub(crate) fn install_managed_firewall_protection(
+pub fn install_managed_firewall_protection(
     mode: ProtectedFirewallMode,
 ) -> Result<ManagedProtectionReport, LpmError> {
     let mode = mode.firewall_mode();
@@ -625,15 +638,15 @@ pub(crate) fn install_managed_firewall_protection(
     let metadata_changed = ensure_protect_policy_metadata(top, &path)?;
     let firewall = child_table_mut(
         top,
-        crate::npm_firewall_config::FIREWALL_CONFIG_SECTION,
+        lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_SECTION,
         &path,
     )?;
     let previous_mode = firewall
-        .get(crate::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY)
+        .get(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY)
         .and_then(toml::Value::as_str)
-        .and_then(crate::npm_firewall_config::NpmFirewallMode::parse);
+        .and_then(lpm_cli_config::npm_firewall_config::NpmFirewallMode::parse);
     firewall.insert(
-        crate::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY.to_string(),
+        lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY.to_string(),
         toml::Value::String(mode.as_str().to_string()),
     );
     let changed = metadata_changed || previous_mode != Some(mode);
@@ -651,7 +664,7 @@ pub(crate) fn install_managed_firewall_protection(
     })
 }
 
-pub(crate) fn remove_managed_firewall_protection() -> Result<ManagedProtectionReport, LpmError> {
+pub fn remove_managed_firewall_protection() -> Result<ManagedProtectionReport, LpmError> {
     let path = managed_policy_path();
     prepare_policy_location(&path)?;
     if !path.exists() {
@@ -668,7 +681,7 @@ pub(crate) fn remove_managed_firewall_protection() -> Result<ManagedProtectionRe
             "must be a TOML table at the top level",
         ));
     };
-    if crate::npm_firewall_config::firewall_policy_table(top)
+    if lpm_cli_config::npm_firewall_config::firewall_policy_table(top)
         .map_err(|message| managed_policy_error(&path, format!("is invalid: {message}")))?
         .is_some()
     {
@@ -678,9 +691,11 @@ pub(crate) fn remove_managed_firewall_protection() -> Result<ManagedProtectionRe
         ));
     }
     let removed = top
-        .get_mut(crate::npm_firewall_config::FIREWALL_CONFIG_SECTION)
+        .get_mut(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_SECTION)
         .and_then(toml::Value::as_table_mut)
-        .and_then(|firewall| firewall.remove(crate::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY))
+        .and_then(|firewall| {
+            firewall.remove(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY)
+        })
         .is_some();
     if !removed {
         return Ok(ManagedProtectionReport {
@@ -689,7 +704,10 @@ pub(crate) fn remove_managed_firewall_protection() -> Result<ManagedProtectionRe
             set_aside: Vec::new(),
         });
     }
-    remove_empty_table(top, crate::npm_firewall_config::FIREWALL_CONFIG_SECTION);
+    remove_empty_table(
+        top,
+        lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_SECTION,
+    );
     if policy_value_has_enforced_controls(&value) {
         write_managed_policy_value(&path, &value)?;
     } else {
@@ -720,9 +738,9 @@ fn apply_managed_protection_action(
 
 /// The privileged helper. On Windows, given the caller's `run`, it records
 /// what it moved aside, whether or not the change succeeded (see
-/// [`record_windows_policy_set_aside`]). The record is a courtesy: a change
+/// `record_windows_policy_set_aside`). The record is a courtesy: a change
 /// made stays made, and reported as such, if it can't be written.
-pub(crate) fn run_internal_managed_protection(
+pub fn run_internal_managed_protection(
     action: ManagedProtectionAction,
     run: Option<&str>,
 ) -> Result<(), LpmError> {
@@ -743,7 +761,7 @@ pub(crate) fn run_internal_managed_protection(
     applied
 }
 
-pub(crate) fn apply_managed_protection_with_privilege(
+pub fn apply_managed_protection_with_privilege(
     action: ManagedProtectionAction,
 ) -> Result<ManagedProtectionReport, LpmError> {
     #[cfg(debug_assertions)]
@@ -879,6 +897,9 @@ fn validate_root_owned_path(path: &Path, expect_dir: bool) -> Result<(), LpmErro
 
 #[cfg(all(unix, not(any(debug_assertions, test))))]
 fn validate_managed_policy_authority(path: &Path) -> Result<(), LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(());
+    }
     let default_path = Path::new(DEFAULT_SECURITY_POLICY_PATH);
     let canonical = canonical_policy_path(path, default_path)?;
 
@@ -1085,6 +1106,9 @@ fn validate_windows_admin_owned_path(path: &Path, expect_dir: bool) -> Result<()
 
 #[cfg(all(windows, not(any(debug_assertions, test))))]
 fn validate_managed_policy_authority(path: &Path) -> Result<(), LpmError> {
+    if crate::test_overrides_enabled() {
+        return Ok(());
+    }
     let canonical = std::fs::canonicalize(path)?;
     let default_path = PathBuf::from(DEFAULT_SECURITY_POLICY_PATH);
     let canonical_default = std::fs::canonicalize(&default_path)?;
@@ -1124,11 +1148,13 @@ fn parse_policy_u64(path: &Path, key: &str, value: &toml::Value) -> Result<Optio
         toml::Value::Integer(raw) => u64::try_from(*raw)
             .map(Some)
             .map_err(|_| managed_policy_error(path, format!("has invalid `{key}` value `{raw}`"))),
-        toml::Value::String(raw) => crate::release_age_config::parse_strict_u64_string(raw)
-            .map(Some)
-            .ok_or_else(|| {
-                managed_policy_error(path, format!("has invalid `{key}` value `{raw}`"))
-            }),
+        toml::Value::String(raw) => {
+            lpm_cli_config::release_age_config::parse_strict_u64_string(raw)
+                .map(Some)
+                .ok_or_else(|| {
+                    managed_policy_error(path, format!("has invalid `{key}` value `{raw}`"))
+                })
+        }
         _ => Err(managed_policy_error(
             path,
             format!("must set `{key}` to a non-negative integer second count"),
@@ -1151,8 +1177,8 @@ fn parse_policy_sigstore(path: &Path, raw: &str) -> Result<EnforceMode, LpmError
 fn parse_policy_firewall(
     path: &Path,
     raw: &str,
-) -> Result<crate::npm_firewall_config::NpmFirewallMode, LpmError> {
-    crate::npm_firewall_config::NpmFirewallMode::parse(raw).ok_or_else(|| {
+) -> Result<lpm_cli_config::npm_firewall_config::NpmFirewallMode, LpmError> {
+    lpm_cli_config::npm_firewall_config::NpmFirewallMode::parse(raw).ok_or_else(|| {
         managed_policy_error(path, format!("has invalid `[firewall].mode` value `{raw}`"))
     })
 }
@@ -1241,7 +1267,7 @@ impl ManagedPolicyStamp {
 }
 
 #[derive(Default)]
-pub(crate) struct ManagedPolicyCache {
+pub struct ManagedPolicyCache {
     #[cfg(unix)]
     entries:
         std::sync::Mutex<std::collections::HashMap<PathBuf, (ManagedPolicyStamp, ManagedPolicy)>>,
@@ -1253,17 +1279,17 @@ tokio::task_local! {
     static SCOPED_MANAGED_POLICY_CACHE: std::sync::Arc<ManagedPolicyCache>;
 }
 
-pub(crate) fn new_managed_policy_cache() -> std::sync::Arc<ManagedPolicyCache> {
+pub fn new_managed_policy_cache() -> std::sync::Arc<ManagedPolicyCache> {
     std::sync::Arc::new(ManagedPolicyCache::default())
 }
 
-pub(crate) fn current_or_new_managed_policy_cache() -> std::sync::Arc<ManagedPolicyCache> {
+pub fn current_or_new_managed_policy_cache() -> std::sync::Arc<ManagedPolicyCache> {
     SCOPED_MANAGED_POLICY_CACHE
         .try_with(std::sync::Arc::clone)
         .unwrap_or_else(|_| new_managed_policy_cache())
 }
 
-pub(crate) async fn scope_managed_policy_cache<F>(
+pub async fn scope_managed_policy_cache<F>(
     cache: std::sync::Arc<ManagedPolicyCache>,
     future: F,
 ) -> F::Output
@@ -1401,7 +1427,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         .flatten();
 
     let release_age_policy = table
-        .get(crate::release_age_config::GLOBAL_POLICY_KEY)
+        .get(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY)
         .map(|value| {
             value.as_str().ok_or_else(|| {
                 managed_policy_error(&path, "must set `release-age-policy` to a string")
@@ -1465,7 +1491,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         .transpose()?;
 
     let typosquat_guard = table
-        .get(crate::commands::config::TYPOSQUAT_GUARD_KEY)
+        .get(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY)
         .map(|value| {
             value.as_str().ok_or_else(|| {
                 managed_policy_error(&path, "must set `typosquat-guard` to a string")
@@ -1473,7 +1499,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         })
         .transpose()?
         .map(|raw| {
-            crate::commands::config::TyposquatGuardSelection::parse(raw).ok_or_else(|| {
+            lpm_cli_config::typosquat_config::TyposquatGuardSelection::parse(raw).ok_or_else(|| {
                 managed_policy_error(
                     &path,
                     format!("has invalid `typosquat-guard` value `{raw}`"),
@@ -1483,7 +1509,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         .transpose()?;
 
     let firewall = table
-        .get(crate::npm_firewall_config::FIREWALL_CONFIG_SECTION)
+        .get(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_SECTION)
         .map(|value| {
             value
                 .as_table()
@@ -1491,7 +1517,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         })
         .transpose()?;
     let firewall_mode = firewall
-        .and_then(|tbl| tbl.get(crate::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY))
+        .and_then(|tbl| tbl.get(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_MODE_KEY))
         .map(|value| {
             value.as_str().ok_or_else(|| {
                 managed_policy_error(&path, "must set `[firewall].mode` to a string")
@@ -1501,10 +1527,10 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         .map(|raw| parse_policy_firewall(&path, raw))
         .transpose()?;
     let firewall_bypass = parse_managed_firewall_bypass(&path, firewall)?;
-    let firewall_policies = crate::npm_firewall_config::firewall_policy_table(table)
+    let firewall_policies = lpm_cli_config::npm_firewall_config::firewall_policy_table(table)
         .and_then(|policies| {
             policies
-                .map(crate::npm_firewall_config::parse_policy_table)
+                .map(lpm_cli_config::npm_firewall_config::parse_policy_table)
                 .transpose()
         })
         .map_err(|message| managed_policy_error(&path, format!("is invalid: {message}")))?;
@@ -1515,28 +1541,28 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         ));
     }
     let install_time_source_analysis = table
-        .get(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
+        .get(lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
         .map(|value| {
             value.as_bool().ok_or_else(|| {
                 managed_policy_error(
                     &path,
                     format!(
                         "must set `{}` to a boolean",
-                        crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY
+                        lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY
                     ),
                 )
             })
         })
         .transpose()?;
     let socket_firewall = table
-        .get(crate::socket_config::SOCKET_TABLE)
+        .get(lpm_cli_config::socket_config::SOCKET_TABLE)
         .map(|value| {
             value
                 .as_table()
                 .ok_or_else(|| managed_policy_error(&path, "must set `[socket]` to a TOML table"))
         })
         .transpose()?
-        .and_then(|socket| socket.get(crate::socket_config::FIREWALL_KEY))
+        .and_then(|socket| socket.get(lpm_cli_config::socket_config::FIREWALL_KEY))
         .map(|value| {
             value.as_bool().ok_or_else(|| {
                 managed_policy_error(&path, "must set `[socket].firewall` to a boolean")
@@ -1544,64 +1570,66 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         })
         .transpose()?;
     let trust_policy = table
-        .get(crate::trust_policy_config::TRUST_POLICY_KEY)
+        .get(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY)
         .map(|value| {
             let raw = value.as_str().ok_or_else(|| {
                 managed_policy_error(
                     &path,
                     format!(
                         "must set `{}` to a string",
-                        crate::trust_policy_config::TRUST_POLICY_KEY
+                        lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY
                     ),
                 )
             })?;
-            lpm_resolver::TrustPolicyMode::parse(raw).ok_or_else(|| {
+            lpm_common::TrustPolicyMode::parse(raw).ok_or_else(|| {
                 managed_policy_error(
                     &path,
                     format!(
                         "has invalid `{}` `{raw}`; expected off or no-downgrade",
-                        crate::trust_policy_config::TRUST_POLICY_KEY
+                        lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY
                     ),
                 )
             })
         })
         .transpose()?;
     let trust_policy_ignore_after_secs = table
-        .get(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
+        .get(lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
         .map(|value| match value {
             toml::Value::Integer(n) if *n >= 0 => {
                 let secs = *n as u64;
                 Ok((secs > 0).then_some(secs))
             }
             toml::Value::String(raw) => {
-                crate::trust_policy_config::parse_trust_policy_ignore_after(raw).map_err(|_| {
-                    managed_policy_error(
-                        &path,
-                        format!(
-                            "has invalid `{}` `{raw}`",
-                            crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY
-                        ),
-                    )
-                })
+                lpm_cli_config::trust_policy_config::parse_trust_policy_ignore_after(raw).map_err(
+                    |_| {
+                        managed_policy_error(
+                            &path,
+                            format!(
+                                "has invalid `{}` `{raw}`",
+                                lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY
+                            ),
+                        )
+                    },
+                )
             }
             _ => Err(managed_policy_error(
                 &path,
                 format!(
                     "must set `{}` to a non-negative integer or duration string",
-                    crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY
+                    lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY
                 ),
             )),
         })
         .transpose()?;
     let block_exotic_subdeps = table
-        .get(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+        .get(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
         .map(|value| {
             value.as_bool().ok_or_else(|| {
                 managed_policy_error(
                     &path,
                     format!(
                         "must set `{}` to a boolean",
-                        crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY
+                        lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY
                     ),
                 )
             })
@@ -1644,7 +1672,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         enforced_controls.push("minimum-release-age-secs".to_string());
     }
     if release_age_policy.is_some() {
-        enforced_controls.push(crate::release_age_config::GLOBAL_POLICY_KEY.to_string());
+        enforced_controls.push(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY.to_string());
     }
     if sandbox_mode.is_some() {
         enforced_controls.push("sandbox.mode".to_string());
@@ -1656,7 +1684,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         enforced_controls.push("sigstore.verify".to_string());
     }
     if typosquat_guard.is_some() {
-        enforced_controls.push(crate::commands::config::TYPOSQUAT_GUARD_KEY.to_string());
+        enforced_controls.push(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY.to_string());
     }
     if firewall_mode.is_some() {
         enforced_controls.push("firewall.mode".to_string());
@@ -1668,21 +1696,23 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         enforced_controls.push("firewall.bypass".to_string());
     }
     if install_time_source_analysis.is_some() {
-        enforced_controls
-            .push(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY.to_string());
+        enforced_controls.push(
+            lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY.to_string(),
+        );
     }
     if socket_firewall.is_some() {
-        enforced_controls.push(crate::socket_config::FIREWALL_SETTING.to_string());
+        enforced_controls.push(lpm_cli_config::socket_config::FIREWALL_SETTING.to_string());
     }
     if trust_policy.is_some() {
-        enforced_controls.push(crate::trust_policy_config::TRUST_POLICY_KEY.to_string());
+        enforced_controls.push(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY.to_string());
     }
     if trust_policy_ignore_after_secs.is_some() {
         enforced_controls
-            .push(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY.to_string());
+            .push(lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY.to_string());
     }
     if block_exotic_subdeps.is_some() {
-        enforced_controls.push(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string());
+        enforced_controls
+            .push(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string());
     }
     if min_lpm_version.is_some() {
         enforced_controls.push(MIN_LPM_VERSION_POLICY_KEY.to_string());
@@ -2113,7 +2143,7 @@ mod access_tests {
     async fn scoped_managed_policy_cache_validates_file_stamp_and_does_not_cache_absence() {
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("security-policy.toml");
-        let _env = crate::test_env::ScopedEnv::update([(
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([(
             super::SECURITY_POLICY_PATH_ENV,
             Some(policy_path.as_os_str().to_os_string()),
         )]);

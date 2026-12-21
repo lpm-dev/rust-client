@@ -9,12 +9,12 @@ thread_local! {
     static AUTHORIZED_POSTURE_TRANSACTION: std::cell::RefCell<Option<AuthorizedPostureTransactionState>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) struct AuthorizedPostureTransaction {
+pub struct AuthorizedPostureTransaction {
     active: bool,
 }
 
 impl AuthorizedPostureTransaction {
-    pub(crate) fn commit(mut self) -> Result<(), LpmError> {
+    pub fn commit(mut self) -> Result<(), LpmError> {
         let state =
             AUTHORIZED_POSTURE_TRANSACTION.with(|transaction| transaction.borrow_mut().take());
         self.active = false;
@@ -43,8 +43,7 @@ impl Drop for AuthorizedPostureTransaction {
     }
 }
 
-pub(crate) fn begin_authorized_posture_transaction()
--> Result<AuthorizedPostureTransaction, LpmError> {
+pub fn begin_authorized_posture_transaction() -> Result<AuthorizedPostureTransaction, LpmError> {
     AUTHORIZED_POSTURE_TRANSACTION.with(|transaction| {
         let mut transaction = transaction.borrow_mut();
         if transaction.is_some() {
@@ -131,7 +130,7 @@ pub fn load_effective_authorized_posture() -> Result<EffectiveAuthorizedPosture,
         }
         if let Some(firewall_policies) = policy.firewall_policies.as_ref() {
             posture.firewall_policies =
-                crate::npm_firewall_config::policy_profile_overrides(firewall_policies);
+                lpm_cli_config::npm_firewall_config::policy_profile_overrides(firewall_policies);
             sources.firewall_policies = PostureSourceKind::ManagedPolicy;
         }
         if let Some(install_time_source_analysis) = policy.install_time_source_analysis {
@@ -220,28 +219,25 @@ fn active_runtime_overrides(
     effective: &EffectiveAuthorizedPosture,
 ) -> Result<Vec<RuntimeOverride>, LpmError> {
     let env_value = std::env::var("LPM_PROVENANCE_ENFORCE").ok();
-    let global = crate::commands::config::GlobalConfig::load_checked()?;
+    let global = lpm_cli_config::global_config::GlobalConfig::load_checked()?;
     let mut overrides = Vec::new();
     let (mode, source) =
         EnforceMode::resolve_from_chain(env_value.as_deref(), || global.get_sigstore_verify());
     let effective_mode = effective.posture.sigstore_verify();
     if matches!(
         source,
-        crate::provenance_fetch::EnforceModeSource::Env
-            | crate::provenance_fetch::EnforceModeSource::Config
+        lpm_common::EnforceModeSource::Env | lpm_common::EnforceModeSource::Config
     ) && mode != effective_mode
     {
         overrides.push(RuntimeOverride {
             control: "sigstore.verify".to_string(),
             value: crate::security_floor::sigstore_mode_name(mode).to_string(),
             source: match source {
-                crate::provenance_fetch::EnforceModeSource::Env => {
-                    "LPM_PROVENANCE_ENFORCE".to_string()
-                }
-                crate::provenance_fetch::EnforceModeSource::Config => {
+                lpm_common::EnforceModeSource::Env => "LPM_PROVENANCE_ENFORCE".to_string(),
+                lpm_common::EnforceModeSource::Config => {
                     "~/.lpm/config.toml [sigstore].verify".to_string()
                 }
-                crate::provenance_fetch::EnforceModeSource::Default => unreachable!(),
+                lpm_common::EnforceModeSource::Default => unreachable!(),
             },
         });
     }
@@ -250,94 +246,98 @@ fn active_runtime_overrides(
         && config_typosquat != effective_typosquat
     {
         overrides.push(RuntimeOverride {
-            control: crate::commands::config::TYPOSQUAT_GUARD_KEY.to_string(),
+            control: lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY.to_string(),
             value: config_typosquat.as_str().to_string(),
             source: "~/.lpm/config.toml typosquat-guard".to_string(),
         });
     }
     let effective_firewall = effective.posture.firewall_mode();
-    if let Some(request_firewall) = crate::npm_firewall_config::runtime_request_mode(&global)?
+    if let Some(request_firewall) =
+        lpm_cli_config::npm_firewall_config::runtime_request_mode(&global)?
         && request_firewall.mode() != effective_firewall
     {
         overrides.push(RuntimeOverride {
-            control: crate::npm_firewall_config::FIREWALL_CONFIG_PATH.to_string(),
+            control: lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH.to_string(),
             value: request_firewall.mode().as_str().to_string(),
             source: request_firewall.source_label().to_string(),
         });
     }
     if let Some(request_policies) =
-        crate::npm_firewall_config::runtime_policy_request(&global, effective)?
+        crate::npm_firewall_runtime::runtime_policy_request(&global, effective)?
     {
         let changed = changed_policy_entries(
             &request_policies,
-            &crate::npm_firewall_config::runtime_policy_profile(None, effective),
+            &crate::npm_firewall_runtime::runtime_policy_profile(None, effective),
             &effective.posture.firewall_policy_profile(),
         );
         if !changed.is_empty() {
             overrides.push(RuntimeOverride {
-                control: crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH.to_string(),
+                control: lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH
+                    .to_string(),
                 value: changed,
                 source: "~/.lpm/config.toml [firewall.npm.policies]".to_string(),
             });
         }
     }
     let requested_source_analysis =
-        crate::source_analysis_config::read_install_time_source_analysis(&global)?;
+        lpm_cli_config::source_analysis_config::read_install_time_source_analysis(&global)?;
     if requested_source_analysis != effective.posture.install_time_source_analysis() {
         overrides.push(RuntimeOverride {
-            control: crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY.to_string(),
+            control: lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY
+                .to_string(),
             value: requested_source_analysis.to_string(),
             source: "~/.lpm/config.toml install-time-source-analysis".to_string(),
         });
     }
-    let requested_socket_firewall = crate::socket_config::firewall_request(&global)?;
+    let requested_socket_firewall = lpm_cli_config::socket_config::firewall_request(&global)?;
     let socket_firewall_source = match requested_socket_firewall.source {
-        crate::socket_config::FirewallRequestSource::Env => {
-            Some(crate::socket_config::FIREWALL_ENV)
+        lpm_cli_config::socket_config::FirewallRequestSource::Env => {
+            Some(lpm_cli_config::socket_config::FIREWALL_ENV)
         }
-        crate::socket_config::FirewallRequestSource::Config => {
+        lpm_cli_config::socket_config::FirewallRequestSource::Config => {
             Some("~/.lpm/config.toml [socket].firewall")
         }
-        crate::socket_config::FirewallRequestSource::Default => None,
+        lpm_cli_config::socket_config::FirewallRequestSource::Default => None,
     };
     if let Some(source) = socket_firewall_source
         && requested_socket_firewall.enabled != effective.posture.socket_firewall()
     {
         overrides.push(RuntimeOverride {
-            control: crate::socket_config::FIREWALL_SETTING.to_string(),
+            control: lpm_cli_config::socket_config::FIREWALL_SETTING.to_string(),
             value: requested_socket_firewall.enabled.to_string(),
             source: source.to_string(),
         });
     }
-    let requested_trust_policy = crate::trust_policy_config::trust_policy_request(&global)?;
+    let requested_trust_policy =
+        lpm_cli_config::trust_policy_config::trust_policy_request(&global)?;
     if matches!(
         requested_trust_policy.source,
-        crate::trust_policy_config::TrustPolicyRequestSource::Config
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Config
     ) && requested_trust_policy.mode != effective.posture.trust_policy()
     {
         overrides.push(RuntimeOverride {
-            control: crate::trust_policy_config::TRUST_POLICY_KEY.to_string(),
+            control: lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY.to_string(),
             value: requested_trust_policy.mode.as_str().to_string(),
             source: "~/.lpm/config.toml trust-policy".to_string(),
         });
     }
     let requested_ignore_after =
-        crate::trust_policy_config::trust_policy_ignore_after_request(&global)?;
+        lpm_cli_config::trust_policy_config::trust_policy_ignore_after_request(&global)?;
     if matches!(
         requested_ignore_after.source,
-        crate::trust_policy_config::TrustPolicyRequestSource::Config
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Config
     ) && requested_ignore_after.secs != effective.posture.trust_policy_ignore_after_secs()
     {
         overrides.push(RuntimeOverride {
-            control: crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY.to_string(),
-            value: crate::trust_policy_config::format_trust_policy_ignore_after(
+            control: lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY.to_string(),
+            value: lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(
                 requested_ignore_after.secs,
             ),
             source: "~/.lpm/config.toml trust-policy-ignore-after-secs".to_string(),
         });
     }
     let configured_excludes =
-        crate::trust_policy_config::read_trust_policy_excludes_strings(&global)?;
+        lpm_cli_config::trust_policy_config::read_trust_policy_excludes_strings(&global)?;
     let approved_excludes: std::collections::HashSet<&str> = effective
         .posture
         .trust_policy_exclude
@@ -350,19 +350,20 @@ fn active_runtime_overrides(
         .collect();
     if !unapproved_excludes.is_empty() {
         overrides.push(RuntimeOverride {
-            control: crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY.to_string(),
+            control: lpm_cli_config::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY.to_string(),
             value: unapproved_excludes.join(", "),
             source: "~/.lpm/config.toml trust-policy-exclude".to_string(),
         });
     }
-    let requested_exotic_subdeps = crate::exotic_subdeps_config::exotic_subdeps_request(&global)?;
+    let requested_exotic_subdeps =
+        lpm_cli_config::exotic_subdeps_config::exotic_subdeps_request(&global)?;
     if matches!(
         requested_exotic_subdeps.source,
-        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Config
+        lpm_cli_config::exotic_subdeps_config::ExoticSubdepsRequestSource::Config
     ) && requested_exotic_subdeps.enabled != effective.posture.block_exotic_subdeps()
     {
         overrides.push(RuntimeOverride {
-            control: crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string(),
+            control: lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string(),
             value: requested_exotic_subdeps.enabled.to_string(),
             source: "~/.lpm/config.toml block-exotic-subdeps".to_string(),
         });
@@ -374,12 +375,12 @@ fn active_runtime_overrides(
 /// group it leaves out never counting as config's doing, that also differ
 /// from the approved action.
 fn changed_policy_entries(
-    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
-    tableless: &lpm_registry::client::NpmFirewallPolicyProfile,
-    approved: &lpm_registry::client::NpmFirewallPolicyProfile,
+    requested: &lpm_common::NpmFirewallPolicyProfile,
+    tableless: &lpm_common::NpmFirewallPolicyProfile,
+    approved: &lpm_common::NpmFirewallPolicyProfile,
 ) -> String {
-    use crate::npm_firewall_config::policy_action;
-    crate::npm_firewall_config::POLICY_KEYS
+    use lpm_cli_config::npm_firewall_config::policy_action;
+    lpm_cli_config::npm_firewall_config::POLICY_KEYS
         .iter()
         .filter_map(|key| {
             let action = policy_action(requested, key)?;

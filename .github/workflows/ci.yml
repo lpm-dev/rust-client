@@ -228,6 +228,7 @@ jobs:
           cargo check --locked -p lpm-keyring
           cargo check --locked -p lpm-auth
           cargo check --locked -p lpm-vault
+          cargo check --locked -p lpm-cli-approval
 
       # --all-targets covers library, binary, test, example, and bench
       # targets. The bare `--workspace` variant misses lints in test
@@ -250,7 +251,7 @@ jobs:
       - name: Committed Windows bindings match their generator
         run: |
           cargo run --locked -p lpm-windows-bindgen
-          git diff --exit-code -- crates/lpm-cli/src/security_approval/windows_hello_bindings.rs
+          git diff --exit-code -- crates/lpm-cli-approval/src/security_approval/windows_hello_bindings.rs
 
       # fuzz/ is a workspace of its own, so a manifest change in a crate it
       # reaches must refresh fuzz/Cargo.lock too. Fuzz smoke only runs weekly.
@@ -649,6 +650,7 @@ jobs:
           cargo check --locked -p lpm-keyring
           cargo check --locked -p lpm-auth
           cargo check --locked -p lpm-vault
+          cargo check --locked -p lpm-cli-approval
 
       - name: Credential store compatibility with keyring 3
         run: cargo test --locked -p lpm-keyring --test keyring3_compatibility -- --ignored
@@ -887,6 +889,7 @@ jobs:
           cargo check --locked -p lpm-keyring
           cargo check --locked -p lpm-auth
           cargo check --locked -p lpm-vault
+          cargo check --locked -p lpm-cli-approval
 
       - name: Credential store compatibility with keyring 3
         run: cargo test --locked -p lpm-keyring --test keyring3_compatibility -- --ignored

@@ -22,11 +22,11 @@ pub enum PersistentSecuritySetting {
     ReleaseAgePolicy(ReleaseAgePolicy),
     SandboxMode(ResolvedSandboxMode),
     SigstoreVerify(EnforceMode),
-    TyposquatGuard(crate::commands::config::TyposquatGuardSelection),
-    FirewallMode(crate::npm_firewall_config::NpmFirewallMode),
+    TyposquatGuard(lpm_cli_config::typosquat_config::TyposquatGuardSelection),
+    FirewallMode(lpm_cli_config::npm_firewall_config::NpmFirewallMode),
     InstallTimeSourceAnalysis(bool),
     SocketFirewall(bool),
-    TrustPolicy(lpm_resolver::TrustPolicyMode),
+    TrustPolicy(lpm_common::TrustPolicyMode),
     TrustPolicyIgnoreAfterSecs(Option<u64>),
     BlockExoticSubdeps(bool),
 }
@@ -79,7 +79,7 @@ impl PersistentSecuritySetting {
                 sources.trust_policy,
             ),
             Self::TrustPolicyIgnoreAfterSecs(requested) => (
-                crate::trust_policy_config::trust_policy_ignore_after_loosens(
+                lpm_cli_config::trust_policy_config::trust_policy_ignore_after_loosens(
                     requested,
                     posture.trust_policy_ignore_after_secs(),
                 ),
@@ -125,7 +125,7 @@ impl PersistentSecuritySetting {
                 posture.minimum_release_age_secs().to_string(),
             ),
             Self::ReleaseAgePolicy(requested) => (
-                crate::release_age_config::GLOBAL_POLICY_KEY,
+                lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY,
                 requested.as_str().to_owned(),
                 posture.release_age_policy().as_str().to_owned(),
             ),
@@ -140,39 +140,39 @@ impl PersistentSecuritySetting {
                 crate::security_floor::sigstore_mode_name(posture.sigstore_verify()).to_owned(),
             ),
             Self::TyposquatGuard(requested) => (
-                crate::commands::config::TYPOSQUAT_GUARD_KEY,
+                lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY,
                 requested.as_str().to_owned(),
                 posture.typosquat_guard().as_str().to_owned(),
             ),
             Self::FirewallMode(requested) => (
-                crate::npm_firewall_config::FIREWALL_CONFIG_PATH,
+                lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH,
                 requested.as_str().to_owned(),
                 posture.firewall_mode().as_str().to_owned(),
             ),
             Self::InstallTimeSourceAnalysis(requested) => (
-                crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY,
+                lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY,
                 requested.to_string(),
                 posture.install_time_source_analysis().to_string(),
             ),
             Self::SocketFirewall(requested) => (
-                crate::socket_config::FIREWALL_SETTING,
+                lpm_cli_config::socket_config::FIREWALL_SETTING,
                 requested.to_string(),
                 posture.socket_firewall().to_string(),
             ),
             Self::TrustPolicy(requested) => (
-                crate::trust_policy_config::TRUST_POLICY_KEY,
+                lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY,
                 requested.as_str().to_owned(),
                 posture.trust_policy().as_str().to_owned(),
             ),
             Self::TrustPolicyIgnoreAfterSecs(requested) => (
-                crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
-                crate::trust_policy_config::format_trust_policy_ignore_after(requested),
-                crate::trust_policy_config::format_trust_policy_ignore_after(
+                lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+                lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(requested),
+                lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(
                     posture.trust_policy_ignore_after_secs(),
                 ),
             ),
             Self::BlockExoticSubdeps(requested) => (
-                crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
+                lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
                 requested.to_string(),
                 posture.block_exotic_subdeps().to_string(),
             ),
@@ -281,7 +281,7 @@ pub(super) fn managed_policy_blocks_scope(
                 PostureSourceKind::ManagedPolicy
             ) =>
         {
-            Some(crate::commands::config::TYPOSQUAT_GUARD_KEY)
+            Some(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY)
         }
         ApprovalScope::FirewallDisable
             if matches!(
@@ -289,7 +289,7 @@ pub(super) fn managed_policy_blocks_scope(
                 PostureSourceKind::ManagedPolicy
             ) =>
         {
-            Some(crate::npm_firewall_config::FIREWALL_CONFIG_PATH)
+            Some(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH)
         }
         ApprovalScope::SourceAnalysisDisable
             if matches!(
@@ -297,7 +297,7 @@ pub(super) fn managed_policy_blocks_scope(
                 PostureSourceKind::ManagedPolicy
             ) =>
         {
-            Some(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
+            Some(lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
         }
         ApprovalScope::SocketFirewallDisable
             if matches!(
@@ -305,7 +305,7 @@ pub(super) fn managed_policy_blocks_scope(
                 PostureSourceKind::ManagedPolicy
             ) =>
         {
-            Some(crate::socket_config::FIREWALL_SETTING)
+            Some(lpm_cli_config::socket_config::FIREWALL_SETTING)
         }
         ApprovalScope::TrustPolicyDisable
             if matches!(
@@ -313,7 +313,7 @@ pub(super) fn managed_policy_blocks_scope(
                 PostureSourceKind::ManagedPolicy
             ) =>
         {
-            Some(crate::trust_policy_config::TRUST_POLICY_KEY)
+            Some(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY)
         }
         ApprovalScope::TrustPolicyDisable
             if matches!(
@@ -321,7 +321,7 @@ pub(super) fn managed_policy_blocks_scope(
                 PostureSourceKind::ManagedPolicy
             ) =>
         {
-            Some(crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
+            Some(lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
         }
         ApprovalScope::ExoticSubdepsDisable
             if matches!(
@@ -329,7 +329,7 @@ pub(super) fn managed_policy_blocks_scope(
                 PostureSourceKind::ManagedPolicy
             ) =>
         {
-            Some(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+            Some(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
         }
         ApprovalScope::PackageManagerDowngrade => {
             Some(if effective.managed_min_lpm_version.is_some() {
@@ -376,26 +376,26 @@ pub(super) fn managed_policy_blocks_scope_direct(
             Some("sigstore.verify")
         }
         ApprovalScope::TyposquatDisable if policy.typosquat_guard.is_some() => {
-            Some(crate::commands::config::TYPOSQUAT_GUARD_KEY)
+            Some(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY)
         }
         ApprovalScope::FirewallDisable if policy.firewall_mode.is_some() => {
-            Some(crate::npm_firewall_config::FIREWALL_CONFIG_PATH)
+            Some(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH)
         }
         ApprovalScope::SourceAnalysisDisable if policy.install_time_source_analysis.is_some() => {
-            Some(crate::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
+            Some(lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
         }
         ApprovalScope::SocketFirewallDisable if policy.socket_firewall.is_some() => {
-            Some(crate::socket_config::FIREWALL_SETTING)
+            Some(lpm_cli_config::socket_config::FIREWALL_SETTING)
         }
         ApprovalScope::TrustPolicyDisable
             if policy
                 .trust_policy
                 .is_some_and(|mode| mode.is_no_downgrade()) =>
         {
-            Some(crate::trust_policy_config::TRUST_POLICY_KEY)
+            Some(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY)
         }
         ApprovalScope::ExoticSubdepsDisable if policy.block_exotic_subdeps.is_some() => {
-            Some(crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+            Some(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
         }
         ApprovalScope::PackageManagerDowngrade => Some(if policy.min_lpm_version.is_some() {
             super::managed_policy::MIN_LPM_VERSION_POLICY_KEY
@@ -412,13 +412,11 @@ pub(super) fn managed_policy_blocks_scope_direct(
     ))
 }
 
-fn approval_source_for_enforce_source(
-    source: crate::provenance_fetch::EnforceModeSource,
-) -> ApprovalSource {
+fn approval_source_for_enforce_source(source: lpm_common::EnforceModeSource) -> ApprovalSource {
     match source {
-        crate::provenance_fetch::EnforceModeSource::Env => ApprovalSource::EnvVar,
-        crate::provenance_fetch::EnforceModeSource::Config => ApprovalSource::GlobalConfig,
-        crate::provenance_fetch::EnforceModeSource::Default => ApprovalSource::SecurityCommand,
+        lpm_common::EnforceModeSource::Env => ApprovalSource::EnvVar,
+        lpm_common::EnforceModeSource::Config => ApprovalSource::GlobalConfig,
+        lpm_common::EnforceModeSource::Default => ApprovalSource::SecurityCommand,
     }
 }
 
@@ -591,7 +589,7 @@ pub fn record_project_scope_candidate_narrowing(
     Ok(())
 }
 
-pub(crate) fn record_project_trust_candidate_authorized_from_managed_flow(
+pub fn record_project_trust_candidate_authorized_from_managed_flow(
     project_dir: &Path,
     trusted: &lpm_workspace::TrustedDependencies,
     source: ApprovalSource,
@@ -702,7 +700,7 @@ fn confirm_persistent_weakening(
         ));
     }
 
-    crate::output::warn(message);
+    lpm_cli_ui::output::warn(message);
     let confirmed =
         request_native_approval("Approve this persistent machine-level security change now?")?;
     if !confirmed {
@@ -970,7 +968,7 @@ pub fn authorize_persistent_sigstore(
 }
 
 pub fn authorize_persistent_typosquat_guard(
-    requested: crate::commands::config::TyposquatGuardSelection,
+    requested: lpm_cli_config::typosquat_config::TyposquatGuardSelection,
     json_output: bool,
     command_hint: &str,
 ) -> Result<(), LpmError> {
@@ -987,7 +985,7 @@ pub fn authorize_persistent_typosquat_guard(
             command_hint,
             &format!(
                 "Persisting `{} = {}` weakens the approved machine posture.",
-                crate::commands::config::TYPOSQUAT_GUARD_KEY,
+                lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY,
                 requested.as_str()
             ),
         )?;
@@ -1007,7 +1005,7 @@ pub fn authorize_persistent_typosquat_guard(
 }
 
 pub fn authorize_persistent_npm_firewall_mode(
-    requested: crate::npm_firewall_config::NpmFirewallMode,
+    requested: lpm_cli_config::npm_firewall_config::NpmFirewallMode,
     json_output: bool,
     command_hint: &str,
 ) -> Result<(), LpmError> {
@@ -1024,7 +1022,7 @@ pub fn authorize_persistent_npm_firewall_mode(
             command_hint,
             &format!(
                 "Persisting `{}` = \"{}\" weakens the approved machine posture.",
-                crate::npm_firewall_config::FIREWALL_CONFIG_PATH,
+                lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH,
                 requested.as_str(),
             ),
         )?;
@@ -1049,15 +1047,15 @@ pub fn authorize_persistent_npm_firewall_mode(
 /// policy holds one, the save is refused, naming the policy, and the attempt
 /// is recorded.
 fn loosenings_a_managed_policy_allows(
-    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    requested: &lpm_common::NpmFirewallPolicyProfile,
     effective: &EffectiveAuthorizedPosture,
-) -> Result<Vec<crate::npm_firewall_config::LoosenedFirewallPolicy>, LpmError> {
-    let enforce = crate::npm_firewall_config::NpmFirewallMode::Enforce;
+) -> Result<Vec<lpm_cli_config::npm_firewall_config::LoosenedFirewallPolicy>, LpmError> {
+    let enforce = lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce;
     let policies_managed = matches!(
         effective.sources.firewall_policies,
         PostureSourceKind::ManagedPolicy
     );
-    let weakened = crate::npm_firewall_config::loosened_firewall_policies(
+    let weakened = lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
         enforce,
         requested,
         if policies_managed {
@@ -1080,7 +1078,7 @@ fn loosenings_a_managed_policy_allows(
             .expect("managed policy source must include status metadata");
         let knob = format!(
             "{}.{}",
-            crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+            lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
             first.key
         );
         let err = if policies_managed {
@@ -1099,8 +1097,12 @@ fn loosenings_a_managed_policy_allows(
                  stricter, and at `{mode}` `{knob}` can't be looser than `{}`. Update that \
                  higher-authority policy before setting `{knob}` to `{}` here.",
                 managed_policy.path,
-                crate::npm_firewall_config::loosest_action_meeting(enforce, mode, first.approved)
-                    .as_str(),
+                lpm_cli_config::npm_firewall_config::loosest_action_meeting(
+                    enforce,
+                    mode,
+                    first.approved
+                )
+                .as_str(),
                 first.requested.as_str(),
                 mode = mode.as_str(),
             ))
@@ -1114,7 +1116,7 @@ fn loosenings_a_managed_policy_allows(
 /// Refuses an editor save of `requested` that loosens what a managed security
 /// policy holds, recording the attempt, before any other check can stop it.
 pub fn reject_firewall_policies_a_managed_policy_holds(
-    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    requested: &lpm_common::NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     loosenings_a_managed_policy_allows(requested, &effective).map(drop)
@@ -1123,17 +1125,17 @@ pub fn reject_firewall_policies_a_managed_policy_holds(
 /// Approves `requested` as the machine's npm firewall policy profile, with the
 /// firewall in enforce mode, as `lpm config firewall` saves a custom profile.
 pub fn authorize_persistent_npm_firewall_policies(
-    requested: &lpm_registry::client::NpmFirewallPolicyProfile,
+    requested: &lpm_common::NpmFirewallPolicyProfile,
     json_output: bool,
     command_hint: &str,
 ) -> Result<(), LpmError> {
-    let enforce = crate::npm_firewall_config::NpmFirewallMode::Enforce;
+    let enforce = lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce;
     let effective = load_effective_authorized_posture()?;
     let mut weakened = loosenings_a_managed_policy_allows(requested, &effective)?;
     // The save rewrites the local posture, which binds again once a managed
     // policy goes away, so a group it loosens there needs approval too.
     let mut posture = load_authorized_posture()?;
-    for entry in crate::npm_firewall_config::loosened_firewall_policies(
+    for entry in lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
         enforce,
         requested,
         posture.firewall_mode(),
@@ -1150,13 +1152,13 @@ pub fn authorize_persistent_npm_firewall_policies(
             command_hint,
             &format!(
                 "Persisting `{}` with {} weakens the approved machine posture.",
-                crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
-                crate::npm_firewall_config::describe_loosened_policies(&weakened),
+                lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+                lpm_cli_config::npm_firewall_config::describe_loosened_policies(&weakened),
             ),
         )?;
     }
 
-    let policies = crate::npm_firewall_config::policy_profile_overrides(requested);
+    let policies = lpm_cli_config::npm_firewall_config::policy_profile_overrides(requested);
     if posture.firewall_mode() == enforce && posture.firewall_policies == policies {
         return Ok(());
     }
@@ -1169,15 +1171,17 @@ pub fn authorize_persistent_npm_firewall_policies(
 /// is stricter, as saving a firewall mode or deleting `[firewall.npm.policies]`
 /// does. It never loosens a group, so it asks for nothing.
 pub fn tighten_persistent_npm_firewall_policies(
-    config_profile: &lpm_registry::client::NpmFirewallPolicyProfile,
+    config_profile: &lpm_common::NpmFirewallPolicyProfile,
 ) -> Result<(), LpmError> {
     let mut posture = load_authorized_posture()?;
     let current = posture.firewall_policy_profile();
-    let tightened = crate::npm_firewall_config::stricter_policy_profile(&current, config_profile);
+    let tightened =
+        lpm_cli_config::npm_firewall_config::stricter_policy_profile(&current, config_profile);
     if tightened == current {
         return Ok(());
     }
-    posture.firewall_policies = crate::npm_firewall_config::policy_profile_overrides(&tightened);
+    posture.firewall_policies =
+        lpm_cli_config::npm_firewall_config::policy_profile_overrides(&tightened);
     persist_authorized_posture(&posture)
 }
 
@@ -1252,7 +1256,7 @@ pub fn authorize_persistent_socket_firewall(
 pub fn resolve_runtime_socket_firewall(
     project_dir: &Path,
     json_output: bool,
-    request: crate::socket_config::FirewallRequest,
+    request: lpm_cli_config::socket_config::FirewallRequest,
 ) -> Result<bool, LpmError> {
     let effective = load_effective_authorized_posture()?;
     resolve_runtime_socket_firewall_with_effective(&effective, project_dir, json_output, request)
@@ -1262,14 +1266,16 @@ pub fn resolve_runtime_socket_firewall_with_effective(
     effective: &EffectiveAuthorizedPosture,
     project_dir: &Path,
     json_output: bool,
-    request: crate::socket_config::FirewallRequest,
+    request: lpm_cli_config::socket_config::FirewallRequest,
 ) -> Result<bool, LpmError> {
     let approved = effective.posture.socket_firewall();
     let source = match request.source {
-        crate::socket_config::FirewallRequestSource::Default => return Ok(approved),
+        lpm_cli_config::socket_config::FirewallRequestSource::Default => return Ok(approved),
         _ if request.enabled || !approved => return Ok(request.enabled),
-        crate::socket_config::FirewallRequestSource::Env => ApprovalSource::EnvVar,
-        crate::socket_config::FirewallRequestSource::Config => ApprovalSource::GlobalConfig,
+        lpm_cli_config::socket_config::FirewallRequestSource::Env => ApprovalSource::EnvVar,
+        lpm_cli_config::socket_config::FirewallRequestSource::Config => {
+            ApprovalSource::GlobalConfig
+        }
     };
     let message = if source == ApprovalSource::EnvVar {
         "LPM_SOCKET_FIREWALL turns the Socket.dev firewall off for this project."
@@ -1303,8 +1309,8 @@ pub fn resolve_runtime_socket_firewall_with_effective(
 }
 
 pub fn authorize_persistent_trust_policy(
-    requested: lpm_resolver::TrustPolicyMode,
-    current_config_mode: Option<lpm_resolver::TrustPolicyMode>,
+    requested: lpm_common::TrustPolicyMode,
+    current_config_mode: Option<lpm_common::TrustPolicyMode>,
     json_output: bool,
     command_hint: &str,
 ) -> Result<(), LpmError> {
@@ -1319,7 +1325,7 @@ pub fn authorize_persistent_trust_policy(
     };
     let local_mode = posture.trust_policy();
     let config_mode =
-        current_config_mode.unwrap_or(crate::trust_policy_config::DEFAULT_TRUST_POLICY);
+        current_config_mode.unwrap_or(lpm_cli_config::trust_policy_config::DEFAULT_TRUST_POLICY);
     let weakens = requested.loosens(current)
         || requested.loosens(local_mode)
         || requested.loosens(config_mode);
@@ -1331,7 +1337,7 @@ pub fn authorize_persistent_trust_policy(
             "Disabling trust-policy downgrade protection weakens the approved machine posture.",
         )?;
     } else if local_mode == requested
-        && (requested == crate::trust_policy_config::DEFAULT_TRUST_POLICY
+        && (requested == lpm_cli_config::trust_policy_config::DEFAULT_TRUST_POLICY
             || matches!(
                 effective.approved_posture_source,
                 PostureSourceKind::ApprovedStore
@@ -1343,15 +1349,15 @@ pub fn authorize_persistent_trust_policy(
     persist_authorized_posture(&posture)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_runtime_trust_policy(
     project_dir: &Path,
     json_output: bool,
-    request: crate::trust_policy_config::TrustPolicyRequest,
-) -> Result<lpm_resolver::TrustPolicyMode, LpmError> {
+    request: lpm_cli_config::trust_policy_config::TrustPolicyRequest,
+) -> Result<lpm_common::TrustPolicyMode, LpmError> {
     if matches!(
         request.source,
-        crate::trust_policy_config::TrustPolicyRequestSource::Config
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Config
     ) && request.mode.is_no_downgrade()
     {
         return Ok(request.mode);
@@ -1364,17 +1370,19 @@ pub fn resolve_runtime_trust_policy_with_effective(
     effective: &EffectiveAuthorizedPosture,
     project_dir: &Path,
     json_output: bool,
-    request: crate::trust_policy_config::TrustPolicyRequest,
-) -> Result<lpm_resolver::TrustPolicyMode, LpmError> {
+    request: lpm_cli_config::trust_policy_config::TrustPolicyRequest,
+) -> Result<lpm_common::TrustPolicyMode, LpmError> {
     let approved = effective.posture.trust_policy();
     match request.source {
-        crate::trust_policy_config::TrustPolicyRequestSource::Default => return Ok(approved),
-        crate::trust_policy_config::TrustPolicyRequestSource::Config
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Default => {
+            return Ok(approved);
+        }
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Config
             if !request.mode.loosens(approved) =>
         {
             return Ok(request.mode);
         }
-        crate::trust_policy_config::TrustPolicyRequestSource::Config => {}
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Config => {}
     }
     if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::TrustPolicyDisable) {
         record_audit_event(
@@ -1424,7 +1432,7 @@ pub fn authorize_persistent_block_exotic_subdeps(
         && (matches!(
             effective.approved_posture_source,
             PostureSourceKind::ApprovedStore
-        ) || (requested == crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS
+        ) || (requested == lpm_cli_config::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS
             && effective.sources.block_exotic_subdeps != PostureSourceKind::ManagedPolicy))
     {
         return Ok(());
@@ -1433,11 +1441,11 @@ pub fn authorize_persistent_block_exotic_subdeps(
     persist_authorized_posture(&posture)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_runtime_block_exotic_subdeps(
     project_dir: &Path,
     json_output: bool,
-    request: crate::exotic_subdeps_config::ExoticSubdepsRequest,
+    request: lpm_cli_config::exotic_subdeps_config::ExoticSubdepsRequest,
 ) -> Result<bool, LpmError> {
     let effective = load_effective_authorized_posture()?;
     resolve_runtime_block_exotic_subdeps_with_effective(
@@ -1452,17 +1460,19 @@ pub fn resolve_runtime_block_exotic_subdeps_with_effective(
     effective: &EffectiveAuthorizedPosture,
     project_dir: &Path,
     json_output: bool,
-    request: crate::exotic_subdeps_config::ExoticSubdepsRequest,
+    request: lpm_cli_config::exotic_subdeps_config::ExoticSubdepsRequest,
 ) -> Result<bool, LpmError> {
     let approved = effective.posture.block_exotic_subdeps();
     match request.source {
-        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Default => return Ok(approved),
-        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Config
+        lpm_cli_config::exotic_subdeps_config::ExoticSubdepsRequestSource::Default => {
+            return Ok(approved);
+        }
+        lpm_cli_config::exotic_subdeps_config::ExoticSubdepsRequestSource::Config
             if request.enabled || !approved =>
         {
             return Ok(request.enabled);
         }
-        crate::exotic_subdeps_config::ExoticSubdepsRequestSource::Config => {}
+        lpm_cli_config::exotic_subdeps_config::ExoticSubdepsRequestSource::Config => {}
     }
     if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::ExoticSubdepsDisable) {
         record_audit_event(
@@ -1500,7 +1510,7 @@ pub fn authorize_persistent_trust_policy_ignore_after(
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.trust_policy_ignore_after_secs();
     let weakens_current =
-        crate::trust_policy_config::trust_policy_ignore_after_loosens(requested, current);
+        lpm_cli_config::trust_policy_config::trust_policy_ignore_after_loosens(requested, current);
     PersistentSecuritySetting::TrustPolicyIgnoreAfterSecs(requested)
         .refuse_where_managed(&effective)?;
     if weakens_current
@@ -1521,13 +1531,18 @@ pub fn authorize_persistent_trust_policy_ignore_after(
         effective.posture.clone()
     };
     let local_window = posture.trust_policy_ignore_after_secs();
-    let weakens_local =
-        crate::trust_policy_config::trust_policy_ignore_after_loosens(requested, local_window);
+    let weakens_local = lpm_cli_config::trust_policy_config::trust_policy_ignore_after_loosens(
+        requested,
+        local_window,
+    );
     let weakens_config = current_config.is_some_and(|configured| {
-        crate::trust_policy_config::trust_policy_ignore_after_loosens(requested, configured)
+        lpm_cli_config::trust_policy_config::trust_policy_ignore_after_loosens(
+            requested, configured,
+        )
     });
     if weakens_current || weakens_local || weakens_config {
-        let formatted = crate::trust_policy_config::format_trust_policy_ignore_after(requested);
+        let formatted =
+            lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(requested);
         confirm_persistent_weakening(
             ApprovalScope::TrustPolicyDisable,
             json_output,
@@ -1609,11 +1624,11 @@ pub fn authorize_persistent_trust_policy_exclude_clear() -> Result<(), LpmError>
     persist_authorized_posture(&posture)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_runtime_trust_policy_ignore_after(
     project_dir: &Path,
     json_output: bool,
-    request: crate::trust_policy_config::TrustPolicyIgnoreAfterRequest,
+    request: lpm_cli_config::trust_policy_config::TrustPolicyIgnoreAfterRequest,
 ) -> Result<Option<u64>, LpmError> {
     let effective = load_effective_authorized_posture()?;
     resolve_runtime_trust_policy_ignore_after_with_effective(
@@ -1628,20 +1643,22 @@ pub fn resolve_runtime_trust_policy_ignore_after_with_effective(
     effective: &EffectiveAuthorizedPosture,
     project_dir: &Path,
     json_output: bool,
-    request: crate::trust_policy_config::TrustPolicyIgnoreAfterRequest,
+    request: lpm_cli_config::trust_policy_config::TrustPolicyIgnoreAfterRequest,
 ) -> Result<Option<u64>, LpmError> {
     let approved = effective.posture.trust_policy_ignore_after_secs();
     let requested = request.secs.filter(|&v| v > 0);
     match request.source {
-        crate::trust_policy_config::TrustPolicyRequestSource::Default => return Ok(approved),
-        crate::trust_policy_config::TrustPolicyRequestSource::Config
-            if !crate::trust_policy_config::trust_policy_ignore_after_loosens(
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Default => {
+            return Ok(approved);
+        }
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Config
+            if !lpm_cli_config::trust_policy_config::trust_policy_ignore_after_loosens(
                 requested, approved,
             ) =>
         {
             return Ok(requested);
         }
-        crate::trust_policy_config::TrustPolicyRequestSource::Config => {}
+        lpm_cli_config::trust_policy_config::TrustPolicyRequestSource::Config => {}
     }
     if effective.sources.trust_policy_ignore_after_secs == PostureSourceKind::ManagedPolicy
         && let Some(policy) = effective.managed_policy.as_ref()
@@ -1649,7 +1666,7 @@ pub fn resolve_runtime_trust_policy_ignore_after_with_effective(
         let err = managed_policy_scope_error(
             policy,
             ApprovalScope::TrustPolicyDisable,
-            crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+            lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
         );
         record_audit_event(
             AuditRecord::new(
@@ -1688,7 +1705,7 @@ pub fn resolve_runtime_trust_policy_ignore_after_with_effective(
     Ok(requested)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn ensure_runtime_trust_policy_excludes_authorized(
     project_dir: &Path,
     json_output: bool,
@@ -1807,7 +1824,7 @@ pub fn ensure_runtime_install_time_source_analysis_authorized_with_effective(
 pub fn ensure_runtime_typosquat_guard_config_authorized(
     project_dir: &Path,
     json_output: bool,
-    requested: crate::commands::config::TyposquatGuardSelection,
+    requested: lpm_cli_config::typosquat_config::TyposquatGuardSelection,
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let approved = effective.posture.typosquat_guard();
@@ -1838,30 +1855,30 @@ pub fn ensure_runtime_typosquat_guard_config_authorized(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn ensure_runtime_npm_firewall_config_authorized(
+#[cfg(any(test, feature = "test-support"))]
+pub fn ensure_runtime_npm_firewall_config_authorized(
     project_dir: &Path,
     json_output: bool,
-    requested: crate::npm_firewall_config::NpmFirewallMode,
+    requested: lpm_cli_config::npm_firewall_config::NpmFirewallMode,
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     ensure_runtime_npm_firewall_config_authorized_with_effective(
         &effective,
         project_dir,
         json_output,
-        Some(crate::npm_firewall_config::NpmFirewallModeRequest::from_config(requested)),
+        Some(lpm_cli_config::npm_firewall_config::NpmFirewallModeRequest::from_config(requested)),
         None,
     )
 }
 
 const FIREWALL_POLICIES_APPROVAL_COMMAND: &str = "lpm config firewall";
 
-pub(crate) fn ensure_runtime_npm_firewall_config_authorized_with_effective(
+pub fn ensure_runtime_npm_firewall_config_authorized_with_effective(
     effective: &EffectiveAuthorizedPosture,
     project_dir: &Path,
     json_output: bool,
-    mode_request: Option<crate::npm_firewall_config::NpmFirewallModeRequest>,
-    policy_request: Option<&lpm_registry::client::NpmFirewallPolicyProfile>,
+    mode_request: Option<lpm_cli_config::npm_firewall_config::NpmFirewallModeRequest>,
+    policy_request: Option<&lpm_common::NpmFirewallPolicyProfile>,
 ) -> Result<(), LpmError> {
     let approved_mode = effective.posture.firewall_mode();
     let requested_mode = mode_request.map_or(approved_mode, |request| request.mode());
@@ -1871,13 +1888,13 @@ pub(crate) fn ensure_runtime_npm_firewall_config_authorized_with_effective(
         PostureSourceKind::ManagedPolicy
     );
     let (policy_requested_mode, policy_approved_mode) =
-        crate::npm_firewall_config::policy_comparison_modes(
+        lpm_cli_config::npm_firewall_config::policy_comparison_modes(
             requested_mode,
             approved_mode,
             policies_managed,
         );
     let loosened_policies = policy_request.map_or_else(Vec::new, |requested| {
-        crate::npm_firewall_config::loosened_firewall_policies(
+        lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
             policy_requested_mode,
             requested,
             policy_approved_mode,
@@ -1889,14 +1906,14 @@ pub(crate) fn ensure_runtime_npm_firewall_config_authorized_with_effective(
     }
 
     let source = match mode_request {
-        Some(request) if mode_loosens => crate::npm_firewall_config::approval_source(request),
+        Some(request) if mode_loosens => crate::npm_firewall_runtime::approval_source(request),
         _ => ApprovalSource::GlobalConfig,
     };
     let policies_message = (!loosened_policies.is_empty()).then(|| {
         format!(
             "The `{}` settings in ~/.lpm/config.toml handle npm firewall verdicts more leniently than the approved policy: {}.",
-            crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
-            crate::npm_firewall_config::describe_loosened_policies(&loosened_policies),
+            lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+            lpm_cli_config::npm_firewall_config::describe_loosened_policies(&loosened_policies),
         )
     });
     let mut message = String::new();
@@ -1930,7 +1947,7 @@ pub(crate) fn ensure_runtime_npm_firewall_config_authorized_with_effective(
             managed_policy_scope_error(
                 managed_policy,
                 ApprovalScope::FirewallDisable,
-                crate::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+                lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
             )
         })
     });
@@ -1972,7 +1989,7 @@ pub(crate) fn ensure_runtime_npm_firewall_config_authorized_with_effective(
 }
 
 /// Inspect a proposed project Sigstore posture without prompting or changing signed state.
-pub(crate) fn check_runtime_sigstore_posture(
+pub fn check_runtime_sigstore_posture(
     project_dir: &Path,
     requested: EnforceMode,
 ) -> Result<(), LpmError> {
@@ -2015,7 +2032,7 @@ pub fn ensure_runtime_sigstore_posture(
     project_dir: &Path,
     json_output: bool,
     requested: EnforceMode,
-    source: crate::provenance_fetch::EnforceModeSource,
+    source: lpm_common::EnforceModeSource,
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let approved = effective.posture.sigstore_verify();
@@ -2024,8 +2041,7 @@ pub fn ensure_runtime_sigstore_posture(
     }
     if matches!(
         source,
-        crate::provenance_fetch::EnforceModeSource::Env
-            | crate::provenance_fetch::EnforceModeSource::Config
+        lpm_common::EnforceModeSource::Env | lpm_common::EnforceModeSource::Config
     ) {
         if let Some(err) =
             managed_policy_blocks_scope(&effective, ApprovalScope::ProvenanceUnverified)
@@ -2051,13 +2067,13 @@ pub fn ensure_runtime_sigstore_posture(
             json_output,
             approval_source_for_enforce_source(source),
             match source {
-                crate::provenance_fetch::EnforceModeSource::Env => {
+                lpm_common::EnforceModeSource::Env => {
                     "This command weakens Sigstore verification via LPM_PROVENANCE_ENFORCE for this project."
                 }
-                crate::provenance_fetch::EnforceModeSource::Config => {
+                lpm_common::EnforceModeSource::Config => {
                     "The persisted global [sigstore].verify setting weakens Sigstore verification for this project."
                 }
-                crate::provenance_fetch::EnforceModeSource::Default => unreachable!(),
+                lpm_common::EnforceModeSource::Default => unreachable!(),
             },
             None,
             &[],
@@ -2069,7 +2085,7 @@ pub fn ensure_runtime_sigstore_posture(
 pub fn ensure_runtime_sigstore_posture_for_global(
     json_output: bool,
     requested: EnforceMode,
-    source: crate::provenance_fetch::EnforceModeSource,
+    source: lpm_common::EnforceModeSource,
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let approved = effective.posture.sigstore_verify();
@@ -2078,8 +2094,7 @@ pub fn ensure_runtime_sigstore_posture_for_global(
     }
     if matches!(
         source,
-        crate::provenance_fetch::EnforceModeSource::Env
-            | crate::provenance_fetch::EnforceModeSource::Config
+        lpm_common::EnforceModeSource::Env | lpm_common::EnforceModeSource::Config
     ) {
         if let Some(err) =
             managed_policy_blocks_scope(&effective, ApprovalScope::ProvenanceUnverified)
@@ -2103,13 +2118,13 @@ pub fn ensure_runtime_sigstore_posture_for_global(
             json_output,
             approval_source_for_enforce_source(source),
             match source {
-                crate::provenance_fetch::EnforceModeSource::Env => {
+                lpm_common::EnforceModeSource::Env => {
                     "This command weakens Sigstore verification via LPM_PROVENANCE_ENFORCE globally."
                 }
-                crate::provenance_fetch::EnforceModeSource::Config => {
+                lpm_common::EnforceModeSource::Config => {
                     "The persisted global [sigstore].verify setting weakens Sigstore verification globally."
                 }
-                crate::provenance_fetch::EnforceModeSource::Default => unreachable!(),
+                lpm_common::EnforceModeSource::Default => unreachable!(),
             },
             &[],
         )?;
@@ -2159,7 +2174,7 @@ pub fn minimum_lpm_version_for_posture(posture: &AuthorizedPosture) -> lpm_semve
         (
             !matches!(
                 posture.firewall_mode(),
-                crate::npm_firewall_config::NpmFirewallMode::Off
+                lpm_cli_config::npm_firewall_config::NpmFirewallMode::Off
             ),
             "0.88.0",
         ),
@@ -2188,11 +2203,11 @@ pub fn minimum_lpm_version_for_posture(posture: &AuthorizedPosture) -> lpm_semve
 ///    `force-security-floor = true`, or unknown future posture fields, and
 ///    otherwise requires an active explicit `PackageManagerDowngrade` global
 ///    unlock grant (which is excluded from `DEFAULT_UNLOCK_SCOPES`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn authorize_package_manager_auto_switch(
     target: &lpm_semver::Version,
     current: &lpm_semver::Version,
-    global: &crate::commands::config::GlobalConfig,
+    global: &lpm_cli_config::global_config::GlobalConfig,
 ) -> Result<(), LpmError> {
     authorize_package_manager_auto_switch_with_audit(target, current, global, true)
 }
@@ -2200,7 +2215,7 @@ pub fn authorize_package_manager_auto_switch(
 pub fn authorize_package_manager_auto_switch_with_audit(
     target: &lpm_semver::Version,
     current: &lpm_semver::Version,
-    global: &crate::commands::config::GlobalConfig,
+    global: &lpm_cli_config::global_config::GlobalConfig,
     record_allow_audit: bool,
 ) -> Result<(), LpmError> {
     let effective = super::posture::load_effective_authorized_posture()?;

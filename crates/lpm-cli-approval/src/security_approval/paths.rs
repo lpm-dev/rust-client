@@ -1,8 +1,9 @@
 use super::prelude::*;
 
 pub fn security_dir() -> Result<PathBuf, LpmError> {
-    #[cfg(test)]
-    if let Ok(path) = std::env::var(SECURITY_DIR_ENV)
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::test_overrides_enabled()
+        && let Ok(path) = std::env::var(SECURITY_DIR_ENV)
         && !path.trim().is_empty()
     {
         return Ok(PathBuf::from(path));
