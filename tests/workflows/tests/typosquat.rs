@@ -93,7 +93,12 @@ fn install_json_rejects_new_cli_arg_typosquat_before_manifest_mutation() {
               "description": "Install the suggested package",
               "command": "lpm install axios"
             }
-          ]
+          ],
+          "remediation": {
+            "actor": "human",
+            "summary": "Verify the intended package name before installing or allowlisting it.",
+            "command": "lpm install axios"
+          }
         }
         "###);
 }

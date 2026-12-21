@@ -1,5 +1,5 @@
 ---
-source: tests/workflows/tests/doctor_fix.rs
+source: tests/workflows/tests/harnesses/../doctor_fix.rs
 expression: envelope
 ---
 {
@@ -11,5 +11,9 @@ expression: envelope
     "message": "`lpm doctor` needs `--yes` to apply 1 automatic fix without asking",
     "command": "lpm doctor",
     "help": "Review what it fixes with `lpm doctor`, then run it again with `--fix --yes`. It asks only in an interactive terminal, and never with `--json`."
+  },
+  "remediation": {
+    "actor": "human",
+    "summary": "Confirm this operation interactively or pass an explicit approval flag."
   }
 }

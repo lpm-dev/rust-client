@@ -1720,7 +1720,12 @@ async fn standalone_install_outside_the_installer_layout_names_the_installer_for
                   "description": "Reinstall LPM CLI with the official installer, which verifies the release itself and keeps your settings",
                   "command": "curl -fsSL https://cli.lpm.dev/install | LPM_INSTALL_CHANNEL=stable sh"
                 }
-              ]
+              ],
+              "remediation": {
+                "actor": "human",
+                "summary": "Reinstall LPM CLI with the official installer, which verifies the release itself and keeps your settings",
+                "command": "curl -fsSL https://cli.lpm.dev/install | LPM_INSTALL_CHANNEL=stable sh"
+              }
             }
             "#);
         }
@@ -1780,7 +1785,12 @@ async fn standalone_release_refused_by_verification_names_an_installer_that_auth
               "description": "If this release keeps failing verification, install cosign and reinstall LPM CLI with the official installer, which then checks the release's signature itself and keeps your settings",
               "command": "curl -fsSL https://cli.lpm.dev/install | LPM_INSTALL_CHANNEL=stable LPM_INSTALL_REQUIRE_SIGSTORE=1 sh"
             }
-          ]
+          ],
+          "remediation": {
+            "actor": "human",
+            "summary": "If this release keeps failing verification, install cosign and reinstall LPM CLI with the official installer, which then checks the release's signature itself and keeps your settings",
+            "command": "curl -fsSL https://cli.lpm.dev/install | LPM_INSTALL_CHANNEL=stable LPM_INSTALL_REQUIRE_SIGSTORE=1 sh"
+          }
         }
         "#);
     }
