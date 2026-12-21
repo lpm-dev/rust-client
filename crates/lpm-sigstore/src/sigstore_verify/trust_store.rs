@@ -111,6 +111,35 @@ fn verify_cpu_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     })
 }
 
+/// When set by a downstream unit-test harness (such as `lpm-cli`'s unit
+/// tests), the shared global `TrustStore` behaves as in `cfg!(test)` — never
+/// touching the developer's cache or Sigstore's live TUF CDN. Kept opt-in via
+/// an explicit runtime call rather than `cfg!(feature = "test-support")`
+/// alone because Cargo unifies dev-dependency features into the `lpm-rs`
+/// binary during `--workspace` test runs.
+#[cfg(feature = "test-support")]
+static GLOBAL_TRUST_STORE_IO_DISABLED_FOR_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Isolate the process-global Sigstore `TrustStore` from disk cache and live
+/// TUF network traffic for downstream unit tests. Must be called before the
+/// first verification in the test process.
+#[cfg(feature = "test-support")]
+pub fn disable_global_trust_store_io_for_tests() {
+    GLOBAL_TRUST_STORE_IO_DISABLED_FOR_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn trust_store_io_disabled() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    #[cfg(feature = "test-support")]
+    if GLOBAL_TRUST_STORE_IO_DISABLED_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    false
+}
+
 /// The store every verification in this process shares.
 pub(crate) fn global() -> &'static TrustStore {
     static STORE: OnceLock<TrustStore> = OnceLock::new();
@@ -144,7 +173,7 @@ impl TrustStore {
     fn from_environment() -> Self {
         // Unit tests build their own stores; the shared one must not read
         // the developer's cache, so it verifies with the built-in root.
-        let cache_file = (!cfg!(test))
+        let cache_file = (!trust_store_io_disabled())
             .then(|| lpm_common::LpmRoot::from_env().ok())
             .flatten()
             .map(|root| root.cache_metadata().join(CACHE_FILE_NAME));
@@ -643,7 +672,7 @@ fn usable_trust_root(bytes: &[u8], now: SystemTime) -> Result<TrustRoot, String>
 fn repository_from_environment() -> Repository {
     // Unit tests build their own stores; the shared one never reaches the
     // network.
-    if cfg!(test) {
+    if trust_store_io_disabled() {
         return Repository::Disabled;
     }
     repository_from_override(std::env::var(REPOSITORY_URL_OVERRIDE_ENV).ok())

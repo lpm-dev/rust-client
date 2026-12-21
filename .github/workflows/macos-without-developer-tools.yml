@@ -20,6 +20,7 @@ on:
       - 'crates/lpm-sigstore/src/sigstore*'
       - 'crates/lpm-sigstore/src/sigstore_verify/**'
       - 'crates/lpm-common/src/process_output*'
+      - 'crates/lpm-http/src/lib.rs'
       - 'crates/lpm-cli/src/release_lookup.rs'
       - 'install.sh'
       - 'tests/install-sh/**'

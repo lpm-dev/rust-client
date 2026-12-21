@@ -142,7 +142,7 @@ pub(crate) enum FetchBundleError {
 
 // ── Cache primitives ────────────────────────────────────────────
 
-pub type VerifiedNpmProvenance = lpm_lockfile::LockedProvenance;
+pub type VerifiedNpmProvenance = lpm_common::LockedProvenance;
 
 fn hash_provenance_field(hasher: &mut Sha256, value: &str) {
     hasher.update((value.len() as u64).to_be_bytes());

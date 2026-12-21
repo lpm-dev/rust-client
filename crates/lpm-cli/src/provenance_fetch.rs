@@ -1,4 +1,55 @@
+#[cfg(not(test))]
 pub(crate) use lpm_sigstore::provenance_fetch::*;
+
+#[cfg(test)]
+pub(crate) use lpm_sigstore::provenance_fetch::{
+    AvailabilityMode, DriftIgnorePolicy, EnforceMode, EnforceModeSource, ProvenanceArtifactKey,
+    ProvenanceFetch, ProvenanceFetchRequest, ProvenanceTimings, SkipPolicy, VerificationScope,
+    VerifyPolicy, fetch_unverified_snapshot, map_fetch_result_to_status,
+    provenance_batch_call_count, read_cached_provenance_snapshot,
+    relabel_skip_status_for_enforce_mode, reset_provenance_batch_call_count,
+};
+
+#[cfg(test)]
+pub(crate) async fn fetch_provenance_snapshot(
+    http: &crate::provenance_bundle::ProvenanceHttpClient,
+    cache_root: &std::path::Path,
+    request: ProvenanceFetchRequest<'_>,
+    timings: Option<&ProvenanceTimings>,
+) -> Result<Option<lpm_common::ProvenanceSnapshot>, lpm_common::LpmError> {
+    lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
+    lpm_sigstore::provenance_fetch::fetch_provenance_snapshot(http, cache_root, request, timings)
+        .await
+}
+
+#[cfg(test)]
+pub(crate) async fn fetch_provenance_evidence(
+    http: &crate::provenance_bundle::ProvenanceHttpClient,
+    cache_root: &std::path::Path,
+    request: ProvenanceFetchRequest<'_>,
+    timings: Option<&ProvenanceTimings>,
+) -> Result<ProvenanceFetch, lpm_common::LpmError> {
+    lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
+    lpm_sigstore::provenance_fetch::fetch_provenance_evidence(http, cache_root, request, timings)
+        .await
+}
+
+#[cfg(test)]
+pub(crate) async fn fetch_provenance_for_artifacts(
+    registry: &lpm_registry::RegistryClient,
+    routes: &lpm_registry::RouteTable,
+    pkgs: &[ProvenanceArtifactKey],
+    verify_policy: &VerifyPolicy,
+) -> std::collections::HashMap<ProvenanceArtifactKey, lpm_common::ProvenanceStatus> {
+    lpm_sigstore::sigstore_verify::disable_global_trust_store_io_for_tests();
+    lpm_sigstore::provenance_fetch::fetch_provenance_for_artifacts(
+        registry,
+        routes,
+        pkgs,
+        verify_policy,
+    )
+    .await
+}
 
 /// Resolve the operator-persistent posture for commands that do not surface
 /// their own `--unverified-provenance{,-all}` flags, reading

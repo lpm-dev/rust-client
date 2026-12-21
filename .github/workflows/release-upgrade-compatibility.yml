@@ -7,6 +7,7 @@ on:
       - 'crates/lpm-auth/**'
       - 'crates/lpm-cli/src/commands/self_update*'
       - 'crates/lpm-cli/src/commands/self_update/**'
+      - 'crates/lpm-http/src/lib.rs'
       - 'crates/lpm-cli/src/release_lookup.rs'
       - 'crates/lpm-cli/tests/fixtures/release_manifests/**'
       - 'crates/lpm-sigstore/tests/fixtures/sigstore_bundles/21-real-lpm-release-*'

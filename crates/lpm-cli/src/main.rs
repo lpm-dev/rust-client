@@ -71,6 +71,7 @@ mod script_policy_config;
 mod security_approval;
 pub mod security_check;
 mod security_floor;
+mod sigstore_verify;
 mod socket_config;
 mod socket_dev;
 mod source_analysis_config;
@@ -106,7 +107,7 @@ pub(crate) use lpm_cli_ui::{
     color_policy, hidden_prompt, json_contract, json_stream, live_region, output, prompt,
     terminal_output,
 };
-pub(crate) use lpm_sigstore::{provenance, provenance_bundle, sigstore, sigstore_verify};
+pub(crate) use lpm_sigstore::{provenance, provenance_bundle, sigstore};
 #[cfg(test)]
 pub(crate) mod test_tracing {
     pub(crate) use lpm_cli_test_support::test_tracing::with_default;

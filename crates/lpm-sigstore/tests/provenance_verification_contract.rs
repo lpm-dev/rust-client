@@ -1,4 +1,4 @@
-//! Cli-binary tier — parser/schema corpus. Iterates the committed
+//! Sigstore bundle parser/schema corpus. Iterates the committed
 //! JSON fixtures under `tests/fixtures/sigstore_bundles/` and pins
 //! the wire-shape inventory the parser must continue to recognise.
 //!
@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 /// The wire shapes the production parser at
-/// `crate::sigstore_verify::parse_bundle_components` recognises. Adding
+/// `lpm_sigstore::sigstore_verify::bundle::parse_bundle_components` recognises. Adding
 /// a variant here is the contract change that says "the install path
 /// now accepts a new registry-side bundle layout."
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

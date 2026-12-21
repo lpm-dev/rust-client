@@ -691,24 +691,7 @@ pub struct LockedRegistrySignature {
     pub sig: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LockedProvenance {
-    pub snapshot: lpm_common::ProvenanceSnapshot,
-    #[serde(rename = "subject-name")]
-    pub subject_name: String,
-    #[serde(rename = "subject-sha512")]
-    pub subject_sha512: String,
-    #[serde(rename = "integrated-time-secs")]
-    pub integrated_time_secs: u64,
-    #[serde(rename = "log-id")]
-    pub log_id: String,
-    #[serde(rename = "log-index")]
-    pub log_index: i64,
-    /// Deterministic digest of the verified, artifact-bound bundle evidence.
-    /// The serialized key retains its original name for lockfile compatibility.
-    #[serde(rename = "bundle-sha256")]
-    pub bundle_sha256: String,
-}
+pub use lpm_common::LockedProvenance;
 
 /// The full lockfile structure.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

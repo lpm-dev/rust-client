@@ -25,17 +25,57 @@ use serde::{Deserialize, Serialize};
 /// [`Self::resolve_from_chain`] (the env var
 /// `LPM_PROVENANCE_ENFORCE`, then `[sigstore] verify` in
 /// `~/.lpm/config.toml`, then the fail-closed default).
+///
+/// Honored end-to-end at:
+/// - **Approval-capture path**: under `Warn`, a `VerificationRejected`
+///   records the binding with `provenance_at_approval: None` instead of
+///   refusing the approval; under `Deny`, the typed error refuses the
+///   binding so the prior `provenance_at_approval` stays intact.
+/// - **Install-time drift gate**: under `Warn`, a verifier rejection logs
+///   a warning and degrades the per-package status to `NoDrift` so the
+///   install proceeds; under `Deny`, the typed error propagates and the
+///   install fails. The per-package opt-out (`--unverified-provenance`) is
+///   orthogonal to this global mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EnforceMode {
     /// Fail-closed: a verifier rejection refuses the approval.
     #[default]
     Deny,
     /// A verifier rejection logs loudly via `output::warn` +
-    /// `tracing::warn` but does not block the approval.
+    /// `tracing::warn` but does not block the approval. The trust binding's
+    /// `provenance_at_approval` is recorded as `None` (same effect as a
+    /// transport-degraded fetch). Operators who set this must monitor the
+    /// warn log line and either remediate the registry compromise or
+    /// re-approve once the verifier accepts the bundle.
     Warn,
-    /// Operator opt-out, fleet-wide: skip the verification path
-    /// entirely and emit a loud warning naming the source.
+    /// Operator opt-out, fleet-wide: skip the verification path entirely
+    /// (don't fetch, parse, or verify bundles) and fall back to registry
+    /// metadata identity. Persists via `[sigstore] verify = "off"` or
+    /// `LPM_PROVENANCE_ENFORCE=off`. Emits one loud warning per run naming
+    /// the source and re-enable command; `lpm doctor` flags the degraded
+    /// posture; JSON output reports `verified: "disabled"` per package.
     Off,
+}
+
+/// Cryptographically verified, artifact-bound provenance evidence persisted
+/// in lockfiles and validated offline or online against package integrity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedProvenance {
+    pub snapshot: ProvenanceSnapshot,
+    #[serde(rename = "subject-name")]
+    pub subject_name: String,
+    #[serde(rename = "subject-sha512")]
+    pub subject_sha512: String,
+    #[serde(rename = "integrated-time-secs")]
+    pub integrated_time_secs: u64,
+    #[serde(rename = "log-id")]
+    pub log_id: String,
+    #[serde(rename = "log-index")]
+    pub log_index: i64,
+    /// Deterministic digest of the verified, artifact-bound bundle evidence.
+    /// The serialized key retains its original name for lockfile compatibility.
+    #[serde(rename = "bundle-sha256")]
+    pub bundle_sha256: String,
 }
 
 impl EnforceMode {

@@ -4599,7 +4599,6 @@ dependencies = [
  "lpm-cli-test-support",
  "lpm-common",
  "lpm-http",
- "lpm-lockfile",
  "lpm-registry",
  "p256",
  "p384",

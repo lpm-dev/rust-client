@@ -390,9 +390,6 @@ opt-level = "z"
 [profile.release.package.lpm-sessions]
 opt-level = "z"
 
-[profile.release.package.lpm-sigstore]
-opt-level = "z"
-
 [profile.release.package.lpm-skill]
 opt-level = "z"
 

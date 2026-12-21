@@ -168,7 +168,8 @@ pub use project_state::{
     project_state_dir, remove_project_state_file_nofollow,
 };
 pub use provenance::{
-    EnforceMode, EnforceModeSource, ProvenanceSnapshot, ProvenanceStatus, npm_package_purl,
+    EnforceMode, EnforceModeSource, LockedProvenance, ProvenanceSnapshot, ProvenanceStatus,
+    npm_package_purl,
 };
 pub use registry_http::{
     REGISTRY_MESSAGE_MAX_CHARS, RegistryBodyKind, RegistryHttpError, RegistryKind,

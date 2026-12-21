@@ -4133,7 +4133,7 @@ fn verifies_real_npm_attestation_list_wrapper() {
 //
 // Invocation:
 //
-//   cargo test --release -p lpm-cli --bin lpm-rs \
+//   cargo test --release -p lpm-sigstore --lib \
 //     sigstore_verify::tests::microbench_per_step_primitive_timings \
 //     -- --ignored --nocapture
 //

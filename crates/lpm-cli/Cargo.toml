@@ -141,11 +141,9 @@ futures = { workspace = true }
 # `build_state::compute_blocked_packages_with_metadata`.
 rayon = { workspace = true }
 
-# x509 cert parsing for attestation SAN extraction and relay trust.
+# X.509 cert parsing for Swift registry package signing.
 x509-parser = "0.18"
 
-# Typed errors for the C1 Sigstore verifier (`sigstore_verify.rs`).
-# Matches the workspace-wide convention (`lpm_common::LpmError`).
 thiserror = { workspace = true }
 roxmltree = "=0.21.2"
 spdx = { version = "0.13.5", default-features = false }

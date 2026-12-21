@@ -60,6 +60,8 @@ pub use self::sct::verify_embedded_sct;
 pub use self::trust_root::{
     CtLogKey, FulcioRoot, RekorKey, TimestampAuthority, TrustRoot, trust_root,
 };
+#[cfg(feature = "test-support")]
+pub use self::trust_store::disable_global_trust_store_io_for_tests;
 pub use self::trust_store::{
     TrustRefresh, verify_sigstore_bundle_refreshing,
     verify_sigstore_bundle_with_built_in_trust_root,

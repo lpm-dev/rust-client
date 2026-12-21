@@ -740,6 +740,17 @@ test("Linux runs the lpm-rs and lpm-sigstore unit tests built as they ship, with
   const sigstoreStep = ciStep(job, "Sigstore unit tests without the Sigstore mock") ?? "";
   assert.match(sigstoreStep, /^        run: python3 scripts\/ci\/nextest-run\.py --locked -p lpm-sigstore --lib --no-fail-fast /m);
   assert.doesNotMatch(sigstoreStep, /--features|with-hermetic-workflow-cli/, "the shipped sigstore rejection paths only compile without the mock");
+
+  for (const dir of fs.readdirSync(path.join(repoRoot, "crates"))) {
+    const manifest = path.join(repoRoot, "crates", dir, "Cargo.toml");
+    if (!fs.existsSync(manifest) || dir === "lpm-cli" || dir === "lpm-sigstore") continue;
+    const text = fs.readFileSync(manifest, "utf8");
+    assert.doesNotMatch(
+      text,
+      /internal-test-sigstore-mock/,
+      `only lpm-cli may forward lpm-sigstore/internal-test-sigstore-mock (found in crates/${dir}/Cargo.toml)`,
+    );
+  }
 });
 
 test("each cargo build cache belongs to one job, so one job's first save can't freeze another's build", () => {

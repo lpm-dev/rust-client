@@ -874,6 +874,7 @@ impl ChildIoAudit {
             in_sandbox: relative.starts_with("crates/lpm-sandbox/src/"),
             in_runner: relative.starts_with("crates/lpm-runner/src/"),
             in_cli: relative.starts_with("crates/lpm-cli/src/")
+                || relative.starts_with("crates/lpm-sigstore/src/")
                 || (relative.starts_with("crates/lpm-cli-")
                     && !relative.starts_with("crates/lpm-cli-test-support/")),
             relative,
@@ -1515,6 +1516,12 @@ fn guard_audits_extracted_cli_crates_and_skips_cli_test_support() {
     assert!(
         !extracted.is_empty(),
         "extracted CLI crates must enforce CLI command-launch auditing"
+    );
+
+    let sigstore = audit_snippet("crates/lpm-sigstore/src/fake.rs", snippet);
+    assert!(
+        !sigstore.is_empty(),
+        "extracted lpm-sigstore crate must enforce CLI command-launch auditing"
     );
 
     let test_support = audit_snippet("crates/lpm-cli-test-support/src/fake.rs", snippet);

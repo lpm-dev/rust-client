@@ -504,7 +504,7 @@ struct ProvenancePackageTiming {
     reason = "boxing verified evidence would add one allocation per verified package"
 )]
 pub enum ProvenanceFetch {
-    Verified(lpm_lockfile::LockedProvenance),
+    Verified(lpm_common::LockedProvenance),
     Absent,
     TransportDegraded,
 }
