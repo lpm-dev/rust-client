@@ -112,6 +112,7 @@ echo "▶ pass 1: instrumented build (lto=$PASS1_LTO on the CLI)"
 # build-time helpers neither pollute the training profile nor collide.
 CARGO_TARGET_DIR="$PASS1_TARGET_DIR" \
 	LLVM_PROFILE_FILE="$BUILD_PROFRAW_DIR/build-%p-%m.profraw" \
+	LPM_DISABLE_MACOS_DELAY_LOAD=1 \
 	RUSTFLAGS="$PASS1_RUSTFLAGS" \
 	cargo rustc "${CARGO_ARGS[@]}" -- -Clto="$PASS1_LTO"
 rm -rf "$BUILD_PROFRAW_DIR"
@@ -168,6 +169,9 @@ fi
 if [[ ! -x "$FINAL_BIN" ]]; then
 	echo "error: Pass 2 binary missing at $FINAL_BIN" >&2
 	exit 1
+fi
+if [[ "$EFFECTIVE_TARGET" == *-apple-darwin ]]; then
+	bash "$REPO_ROOT/scripts/ci/check-macos-ui-frameworks.sh" "$FINAL_BIN"
 fi
 
 mkdir -p "$OUT_DIR/release"

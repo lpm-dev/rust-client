@@ -90,6 +90,32 @@ version_lt() {
   return 1
 }
 
+# POSIX dotted-numeric macOS version comparator (major.minor.patch).
+# Returns 0 (true) if $1 < $2, non-zero otherwise.
+macos_version_lt() {
+  mv1_major_="${1%%.*}"
+  mv1_rest_="${1#"$mv1_major_"}"
+  mv1_rest_="${mv1_rest_#.}"
+  mv1_minor_="${mv1_rest_%%.*}"
+  mv1_rest_="${mv1_rest_#"$mv1_minor_"}"
+  mv1_rest_="${mv1_rest_#.}"
+  mv1_patch_="${mv1_rest_%%.*}"
+  mv2_major_="${2%%.*}"
+  mv2_rest_="${2#"$mv2_major_"}"
+  mv2_rest_="${mv2_rest_#.}"
+  mv2_minor_="${mv2_rest_%%.*}"
+  mv2_rest_="${mv2_rest_#"$mv2_minor_"}"
+  mv2_rest_="${mv2_rest_#.}"
+  mv2_patch_="${mv2_rest_%%.*}"
+  mv1_major_="${mv1_major_:-0}"; mv1_minor_="${mv1_minor_:-0}"; mv1_patch_="${mv1_patch_:-0}"
+  mv2_major_="${mv2_major_:-0}"; mv2_minor_="${mv2_minor_:-0}"; mv2_patch_="${mv2_patch_:-0}"
+  if [ "$mv1_major_" -lt "$mv2_major_" ]; then return 0; fi
+  if [ "$mv1_major_" -gt "$mv2_major_" ]; then return 1; fi
+  if [ "$mv1_minor_" -lt "$mv2_minor_" ]; then return 0; fi
+  if [ "$mv1_minor_" -gt "$mv2_minor_" ]; then return 1; fi
+  [ "$mv1_patch_" -lt "$mv2_patch_" ]
+}
+
 # Detect platform
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -243,9 +269,10 @@ MACOS_CODESIGN_TOOL="/usr/bin/codesign"
 MACOS_DITTO_TOOL="/usr/bin/ditto"
 MACOS_OPENSSL_TOOL="/usr/bin/openssl"
 MACOS_PLISTBUDDY_TOOL="/usr/libexec/PlistBuddy"
+MACOS_SW_VERS_TOOL="/usr/bin/sw_vers"
 MACOS_UNZIP_TOOL="/usr/bin/unzip"
 
-if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}" ]; then
+if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}${LPM_INSTALL_TEST_MACOS_VERSION:-}" ]; then
   if [ "$OS" != "Darwin" ] || \
      [ -z "${LPM_INSTALL_TEST_API_URL:-}" ] || \
      [ -z "${LPM_INSTALL_TEST_DOWNLOAD_BASE:-}" ]; then
@@ -783,6 +810,33 @@ validate_macos_bundle() {
        ! cmp -s "$validated_bundle/Contents/CodeResources" "$app_ticket"; }; then
     echo "ERROR: $app_label differs from the downloaded bundle that was validated."
     return 1
+  fi
+
+  declared_min_macos=$("$MACOS_PLISTBUDDY_TOOL" -c 'Print :LSMinimumSystemVersion' "$app_contents/Info.plist" 2>/dev/null || true)
+  if [ -n "$declared_min_macos" ]; then
+    case "$declared_min_macos" in
+      ''|*[!0-9.]*|.*|*.|*..*)
+        echo "ERROR: $app_label declares an invalid LSMinimumSystemVersion ('$declared_min_macos')."
+        return 1
+        ;;
+    esac
+    if [ -n "${LPM_INSTALL_TEST_MACOS_VERSION:-}" ]; then
+      host_macos_version="$LPM_INSTALL_TEST_MACOS_VERSION"
+    elif [ -x "$MACOS_SW_VERS_TOOL" ]; then
+      host_macos_version="$(SYSTEM_VERSION_COMPAT=0 "$MACOS_SW_VERS_TOOL" -productVersion 2>/dev/null || true)"
+    else
+      host_macos_version=""
+    fi
+    case "$host_macos_version" in
+      ''|*[!0-9.]*|.*|*.|*..*)
+        echo "ERROR: could not determine macOS version (got '${host_macos_version:-unknown}'); LPM CLI $VERSION requires macOS $declared_min_macos or newer."
+        return 1
+        ;;
+    esac
+    if macos_version_lt "$host_macos_version" "$declared_min_macos"; then
+      echo "ERROR: LPM CLI $VERSION requires macOS $declared_min_macos or newer (detected macOS $host_macos_version)."
+      return 1
+    fi
   fi
 }
 

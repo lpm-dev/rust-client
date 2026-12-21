@@ -13,6 +13,7 @@ import {
   waitThroughConsoleInterrupts,
 } from "../bin/native.js";
 import {
+  UnsupportedMacosError,
   installNativeBinaries,
   isSudoTransition,
 } from "../scripts/install-binary.js";
@@ -643,6 +644,87 @@ function makeRecorderBinary() {
   fs.chmodSync(binaryPath, 0o755);
   return { binaryPath, outputPath };
 }
+
+test("installNativeBinaries refuses macOS older than Sequoia (Darwin 24) before probing the binary", () => {
+  assert.throws(
+    () =>
+      installNativeBinaries({
+        platform: "darwin",
+        arch: "arm64",
+        osRelease: "23.6.0",
+        env: {},
+        geteuid: () => 501,
+        requireFn: createThrowingRequire(),
+      }),
+    (error) =>
+      error instanceof UnsupportedMacosError &&
+      error.message.includes("requires macOS 15 (Sequoia) or newer") &&
+      error.message.includes("Darwin 23.6.0"),
+  );
+});
+
+test("installNativeBinaries allows macOS 15 Sequoia (Darwin 24.0.0) past the OS version check", () => {
+  assert.throws(
+    () =>
+      installNativeBinaries({
+        platform: "darwin",
+        arch: "arm64",
+        osRelease: "24.0.0",
+        env: {},
+        geteuid: () => 501,
+        requireFn: createThrowingRequire(),
+      }),
+    (error) =>
+      !(error instanceof UnsupportedMacosError) &&
+      error instanceof LpmWrapperError,
+  );
+});
+
+test("installNativeBinaries honors LPM_BINARY_PATH override on macOS older than Sequoia", () => {
+  assert.throws(
+    () =>
+      installNativeBinaries({
+        platform: "darwin",
+        arch: "arm64",
+        osRelease: "23.6.0",
+        env: { LPM_BINARY_PATH: "/nonexistent/custom-lpm" },
+        geteuid: () => 501,
+        requireFn: createThrowingRequire(),
+        spawnSyncFn: () => ({ status: 1, stdout: "", stderr: "probe failed" }),
+      }),
+    (error) =>
+      !(error instanceof UnsupportedMacosError) &&
+      error.message.includes("/nonexistent/custom-lpm"),
+  );
+});
+
+test("resolveNativeBinary enforces macOS 15 for JS launcher installs while honoring LPM_BINARY_PATH", () => {
+  assert.throws(
+    () =>
+      resolveNativeBinary({
+        command: "lpm",
+        platform: "darwin",
+        arch: "arm64",
+        osRelease: "23.6.0",
+        env: {},
+        requireFn: createThrowingRequire(),
+      }),
+    (error) =>
+      error instanceof UnsupportedMacosError &&
+      error.message.includes("requires macOS 15 (Sequoia) or newer"),
+  );
+
+  const override = resolveNativeBinary({
+    command: "lpm",
+    platform: "darwin",
+    arch: "arm64",
+    osRelease: "23.6.0",
+    env: { LPM_BINARY_PATH: "/custom/lpm" },
+    requireFn: createThrowingRequire(),
+  });
+  assert.equal(override.path, "/custom/lpm");
+  assert.equal(override.source, "env");
+});
 
 test("the wrapper waits through console interrupts on Windows only", () => {
   const before = process.listenerCount("SIGINT");

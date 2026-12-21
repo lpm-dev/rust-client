@@ -98,6 +98,21 @@ fn describe_in(error: Error, denial: Option<lpm_common::platform::MacosKeychainD
     }
 }
 
+#[link(name = "LocalAuthentication", kind = "framework")]
+unsafe extern "C" {
+    static LAErrorDomain: *const std::ffi::c_void;
+}
+
+/// Forces `LocalAuthentication.framework` to initialize before `objc2` looks up
+/// `LAContext` via `objc_getClass`, which does not trigger `-delay_framework`.
+#[inline(never)]
+fn ensure_local_authentication_loaded() {
+    // SAFETY: `LAErrorDomain` is an immortal framework global; a volatile read
+    // forces dyld's delay-init helper to run before `objc_getClass` and
+    // prevents the optimizer from reordering the lookup ahead of it.
+    let _ = unsafe { std::ptr::read_volatile(&raw const LAErrorDomain) };
+}
+
 pub(super) fn read(
     service: &str,
     account: &str,
@@ -113,6 +128,7 @@ pub(super) fn read(
         )
     });
     if !interactive {
+        ensure_local_authentication_loaded();
         // SAFETY: LAContext is retained until the query releases its CFType reference.
         let context = unsafe { objc2_local_authentication::LAContext::new() };
         unsafe { context.setInteractionNotAllowed(true) };

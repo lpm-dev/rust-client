@@ -646,6 +646,7 @@ jobs:
 
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
+            LPM_DISABLE_MACOS_DELAY_LOAD=1 \
             RUSTFLAGS="$PASS1_RUSTFLAGS" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin
 
@@ -673,6 +674,47 @@ jobs:
           env ${PASS2_ENV[@]+"${PASS2_ENV[@]}"} \
             RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
             cargo build --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs
+
+          if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
+            SMOKE_BIN="$PWD/target/${MATRIX_TARGET}/release/lpm-rs"
+            bash scripts/ci/check-macos-ui-frameworks.sh "$SMOKE_BIN"
+            SMOKE_DIR="$(mktemp -d)"
+            mkdir -p "$SMOKE_DIR/home" "$SMOKE_DIR/proj"
+            printf '{"name":"delay-load-smoke","version":"0.1.0"}\n' > "$SMOKE_DIR/proj/package.json"
+            printf '{"vault":"delay-load-probe-00000000"}\n' > "$SMOKE_DIR/proj/lpm.json"
+            printf '{"version":1,"credentials":{"41c1b09ae272839b0a1fd749b7a4aa267af0170297f6b5b887c2b1157efb9c93":{"state":"active","backend":"shared_keychain","credential_digest":"0000000000000000000000000000000000000000000000000000000000000000","stale_file_cleanup_pending":false,"legacy_keychain_cleanup_pending":false}}}\n' > "$SMOKE_DIR/home/.credential-authority.json"
+
+            # Verify --version keeps CoreFoundation deferred.
+            VERSION_OUT="$(env -i PATH="$PATH" DYLD_PRINT_INITIALIZERS=1 "$SMOKE_BIN" --version 2>&1)"
+            if [[ "$VERSION_OUT" == *"CoreFoundation.framework"* ]]; then
+              echo "error: --version eagerly initialized CoreFoundation.framework" >&2
+              printf '%s\n' "$VERSION_OUT" >&2
+              rm -rf "$SMOKE_DIR"
+              exit 1
+            fi
+
+            # Verify delayed LocalAuthentication initializes cleanly on both lpm-auth and lpm-vault paths.
+            WHOAMI_RC=0
+            WHOAMI_OUT="$(cd "$SMOKE_DIR/proj" && env -i PATH="$PATH" HOME="$SMOKE_DIR/home" LPM_HOME="$SMOKE_DIR/home" LPM_NO_UPDATE_CHECK=1 LPM_DISABLE_TELEMETRY=1 "$SMOKE_BIN" whoami --json 2>&1)" || WHOAMI_RC=$?
+            if [[ "$WHOAMI_RC" -eq 101 || "$WHOAMI_RC" -ge 126 || "$WHOAMI_OUT" == *"LAContext"* || "$WHOAMI_OUT" == *"keychain access panicked"* ]] || \
+               [[ "$WHOAMI_OUT" != *'"error_code": "credential_storage"'* && "$WHOAMI_OUT" != *'"error_code": "credential_storage_locked"'* && "$WHOAMI_OUT" != *'"success": true'* ]]; then
+              echo "error: delayed LocalAuthentication smoke failed for whoami (rc=$WHOAMI_RC)" >&2
+              printf '%s\n' "$WHOAMI_OUT" >&2
+              rm -rf "$SMOKE_DIR"
+              exit 1
+            fi
+
+            ENV_RC=0
+            ENV_OUT="$(cd "$SMOKE_DIR/proj" && env -i PATH="$PATH" HOME="$SMOKE_DIR/home" LPM_HOME="$SMOKE_DIR/home" LPM_NO_UPDATE_CHECK=1 LPM_DISABLE_TELEMETRY=1 "$SMOKE_BIN" env list --json 2>&1)" || ENV_RC=$?
+            if [[ "$ENV_RC" -eq 101 || "$ENV_RC" -ge 126 || "$ENV_OUT" == *"LAContext"* || "$ENV_OUT" == *"panicked"* ]] || \
+               [[ "$ENV_OUT" != *'"error_code": "env"'* && "$ENV_OUT" != *'"success": true'* ]]; then
+              echo "error: delayed LocalAuthentication smoke failed for env list (rc=$ENV_RC)" >&2
+              printf '%s\n' "$ENV_OUT" >&2
+              rm -rf "$SMOKE_DIR"
+              exit 1
+            fi
+            rm -rf "$SMOKE_DIR"
+          fi
 
       - name: Preserve app-bundle macOS binary
         id: upload

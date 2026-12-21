@@ -390,7 +390,60 @@ fn install_masking_panic_hook() {
     }));
 }
 
+#[cfg(any(all(target_os = "macos", lpm_macos_min_15), test))]
+fn darwin_release_meets_macos_15_minimum(release: &str) -> bool {
+    // Darwin 24.x corresponds to macOS 15 (Sequoia).
+    const MIN_DARWIN_MAJOR: u32 = 24;
+    release
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= MIN_DARWIN_MAJOR)
+}
+
+/// Fail closed at process startup on macOS older than 15 (Sequoia) when this
+/// binary was built for macOS 15+. Direct execution (including `--version`
+/// probes from already-shipped `lpm self-update` binaries) bypasses
+/// LaunchServices' `LSMinimumSystemVersion` check, so enforcing it here
+/// prevents older installations from upgrading onto an unsupported build.
+#[cfg(all(target_os = "macos", lpm_macos_min_15))]
+fn enforce_macos_minimum_version() {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: `kern.osrelease` is a NUL-terminated static name and `buf` is
+    // zero-initialized writable storage of `len` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.osrelease".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        // Fail open if a restrictive sandbox denies `kern.osrelease` so
+        // supported macOS hosts are not blocked.
+        return;
+    }
+    let slice = &buf[..len.min(buf.len())];
+    let text = match slice.iter().position(|&b| b == 0) {
+        Some(nul) => std::str::from_utf8(&slice[..nul]).ok(),
+        None => std::str::from_utf8(slice).ok(),
+    };
+    if let Some(release) = text
+        && !darwin_release_meets_macos_15_minimum(release)
+    {
+        write_raw_stderr(b"error: LPM CLI requires macOS 15 (Sequoia) or newer.\n");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(all(target_os = "macos", lpm_macos_min_15)))]
+fn enforce_macos_minimum_version() {}
+
 fn main() -> Result<()> {
+    enforce_macos_minimum_version();
     configure_process_allocator();
     install_masking_panic_hook();
 
@@ -430,6 +483,22 @@ mod panic_hook_tests {
             rendered.contains("[hidden:PANIC_SECRET]"),
             "panic formatter must replace secret with hidden marker: {rendered}"
         );
+    }
+}
+
+#[cfg(test)]
+mod macos_minimum_version_tests {
+    use super::darwin_release_meets_macos_15_minimum;
+
+    #[test]
+    fn darwin_release_minimum_rejects_pre_sequoia_and_accepts_sequoia_and_newer() {
+        assert!(!darwin_release_meets_macos_15_minimum("20.6.0"));
+        assert!(!darwin_release_meets_macos_15_minimum("23.6.0"));
+        assert!(!darwin_release_meets_macos_15_minimum(""));
+        assert!(!darwin_release_meets_macos_15_minimum("invalid"));
+        assert!(darwin_release_meets_macos_15_minimum("24.0.0"));
+        assert!(darwin_release_meets_macos_15_minimum("25.1.0"));
+        assert!(darwin_release_meets_macos_15_minimum("27.2.0"));
     }
 }
 

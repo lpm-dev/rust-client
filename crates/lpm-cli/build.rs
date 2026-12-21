@@ -27,6 +27,15 @@ fn compress_embedded_asset(relative_src: &str, output_name: &str) {
         .unwrap_or_else(|error| panic!("failed to write compressed asset {output_name}: {error}"));
 }
 
+fn macos_deployment_target_major() -> Option<u32> {
+    std::env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     compress_embedded_asset(
@@ -54,17 +63,45 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608");
         }
     }
+    println!("cargo:rustc-check-cfg=cfg(lpm_macos_delay_load)");
+    println!("cargo:rustc-check-cfg=cfg(lpm_macos_min_15)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+        println!("cargo:rerun-if-env-changed=LPM_DISABLE_MACOS_DELAY_LOAD");
         // Drop unused system dylib load commands (such as libiconv.2.dylib);
-        // `native_auth::ensure_local_authentication_framework_linked` holds a
-        // direct `LAErrorDomain` symbol reference so LocalAuthentication stays
-        // linked across all Apple ld64 / ld_prime versions.
+        // our LocalAuthentication loader holds a direct `LAErrorDomain` symbol
+        // reference so LocalAuthentication stays linked across Apple linkers.
         println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+        let targets_macos_15_or_newer =
+            macos_deployment_target_major().is_some_and(|major| major >= 15);
+        if targets_macos_15_or_newer {
+            println!("cargo:rustc-cfg=lpm_macos_min_15");
+        }
+        let delay_load_disabled =
+            std::env::var("LPM_DISABLE_MACOS_DELAY_LOAD").as_deref() == Ok("1");
+        if !delay_load_disabled
+            && std::env::var("PROFILE").as_deref() == Ok("release")
+            && targets_macos_15_or_newer
+        {
+            println!("cargo:rustc-cfg=lpm_macos_delay_load");
+            // Defer Apple frameworks that trigger ~380 dyld initializers (including
+            // CoreFoundation/Network) until a command actually calls into Keychain,
+            // TLS trust, FSEvents, or Touch ID. Gated on release builds (and
+            // opt-out for instrumented PGO pass 1) because oversized `__TEXT,__text`
+            // exceeds ARM64's ±128 MiB BL range for ld_prime GOT delay helpers.
+            for framework in [
+                "CoreFoundation",
+                "Security",
+                "CoreServices",
+                "LocalAuthentication",
+            ] {
+                println!("cargo:rustc-link-arg-bins=-Wl,-delay_framework,{framework}");
+            }
+        }
     }
-    // Rust's arm64 macOS deployment target (11.0) leaves ld64 writing classic
-    // rebase opcodes, which dyld applies to ~72k pointers at every launch.
-    // Chained fixups, which arm64 macOS 11 supports, cost a fraction of that
-    // and are applied lazily at page-in from macOS 13.
+    // Chained fixups are default at macOS 15+, but keeping `-fixup_chains`
+    // explicitly ensures builds with an older deployment target (such as
+    // `cargo install --git` outside `.cargo/config.toml`) still emit them.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
     {

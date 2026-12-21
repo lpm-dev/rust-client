@@ -213,7 +213,7 @@ test("macOS release workflow provisions, notarizes, staples, and executes the bu
     "utf8",
   );
 
-  assert.match(infoPlist, /<key>LSMinimumSystemVersion<\/key>\s*<string>11\.0<\/string>/);
+  assert.match(infoPlist, /<key>LSMinimumSystemVersion<\/key>\s*<string>15\.0<\/string>/);
   assert.match(localBuild, /Entitlements:com\.apple\.application-identifier/);
   assert.match(localBuild, /EXPECTED_PROFILE_ACCESS_GROUP="\$EXPECTED_TEAM_ID\.\*"/);
   assert.match(releaseWorkflow, /Contents\/embedded\.provisionprofile/);

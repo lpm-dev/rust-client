@@ -154,6 +154,7 @@ write_release_asset() {
   executable_bytes="$2"
   include_macos_icon="${3:-1}"
   reported_version="${4:-$FIXTURE_VERSION}"
+  min_macos="${5:-15.0}"
   if [ "$HOST_OS" != "Darwin" ]; then
     fixture_executable "$executable_bytes" "$reported_version" > "$destination_dir/$RELEASE_ASSET"
     LAST_FIXTURE_EXECUTABLE="$destination_dir/$RELEASE_ASSET"
@@ -166,10 +167,10 @@ write_release_asset() {
   fixture_executable "$executable_bytes" "$reported_version" > "$fixture_app/Contents/MacOS/lpm-rs"
   chmod 755 "$fixture_app/Contents/MacOS/lpm-rs"
   if [ "$include_macos_icon" = "1" ]; then
-    printf '<plist><dict><key>CFBundleIdentifier</key><string>dev.lpm.cli</string><key>CFBundleIconFile</key><string>LPMCLI.icns</string></dict></plist>\n' \
+    printf '<plist><dict><key>CFBundleIdentifier</key><string>dev.lpm.cli</string><key>CFBundleIconFile</key><string>LPMCLI.icns</string><key>LSMinimumSystemVersion</key><string>%s</string></dict></plist>\n' "$min_macos" \
       > "$fixture_app/Contents/Info.plist"
   else
-    printf '<plist><dict><key>CFBundleIdentifier</key><string>dev.lpm.cli</string></dict></plist>\n' \
+    printf '<plist><dict><key>CFBundleIdentifier</key><string>dev.lpm.cli</string><key>LSMinimumSystemVersion</key><string>%s</string></dict></plist>\n' "$min_macos" \
       > "$fixture_app/Contents/Info.plist"
   fi
   printf 'fixture-profile' > "$fixture_app/Contents/embedded.provisionprofile"
@@ -306,6 +307,7 @@ run_install_sh() {
     LPM_INSTALL_TEST_DOWNLOAD_BASE="http://127.0.0.1:$SERVER_PORT" \
     LPM_INSTALL_TEST_CODESIGN="$test_codesign" \
     LPM_INSTALL_TEST_OPENSSL="$test_openssl" \
+    LPM_INSTALL_TEST_MACOS_VERSION="${LPM_INSTALL_TEST_MACOS_VERSION:-}" \
     LPM_INSTALL_TEST_INTERRUPT_AFTER="${LPM_INSTALL_TEST_INTERRUPT_AFTER:-}" \
     LPM_MV_FAILURE_COUNT_FILE="${LPM_MV_FAILURE_COUNT_FILE:-}" \
     LPM_TEST_TOOL_STATE="${LPM_TEST_TOOL_STATE:-}" \
@@ -540,7 +542,7 @@ do
     echo "$out" | grep -q "must point at 127.0.0.1" || fail "$override accepted $spoofed_url: $out"
   done
 done
-for override in LPM_INSTALL_TEST_CODESIGN LPM_INSTALL_TEST_OPENSSL; do
+for override in LPM_INSTALL_TEST_CODESIGN LPM_INSTALL_TEST_OPENSSL LPM_INSTALL_TEST_MACOS_VERSION; do
   actual_exit=0
   out="$(env "$override=/tmp/fake-tool" sh "$INSTALL_SH" 2>&1)" || actual_exit=$?
   [ "$actual_exit" -ne 0 ] || fail "$override should require loopback endpoints"
@@ -548,6 +550,52 @@ for override in LPM_INSTALL_TEST_CODESIGN LPM_INSTALL_TEST_OPENSSL; do
     || fail "$override failure did not explain the loopback requirement: $out"
 done
 pass "test-override env vars are loopback-gated"
+
+# ── Case 4b: macOS minimum version gate ────────────────────────
+if [ "$(uname -s)" = "Darwin" ]; then
+  make_happy_fixture
+  trap 'stop_server' EXIT
+  start_server "$FIXTURE_DIR"
+  LPM_INSTALL_TEST_MACOS_VERSION="14.7.1" run_install_sh
+  unset LPM_INSTALL_TEST_MACOS_VERSION
+  [ "$RUN_RC" -ne 0 ] || fail "install.sh must refuse macOS 14.7.1 for a 15.0 bundle"
+  echo "$RUN_OUT" | grep -q "requires macOS 15.0 or newer (detected macOS 14.7.1)" \
+    || fail "macOS 14.7.1 refusal did not explain macOS 15.0 requirement: $RUN_OUT"
+  [ ! -e "$RUN_INSTALL_DIR/lpm" ] || fail "macOS version refusal left an executable behind"
+
+  LPM_INSTALL_TEST_MACOS_VERSION="10.15.7" run_install_sh
+  unset LPM_INSTALL_TEST_MACOS_VERSION
+  [ "$RUN_RC" -ne 0 ] || fail "install.sh must refuse macOS 10.15.7 for a 15.0 bundle"
+  echo "$RUN_OUT" | grep -q "requires macOS 15.0 or newer (detected macOS 10.15.7)" \
+    || fail "macOS 10.15.7 refusal did not explain macOS 15.0 requirement: $RUN_OUT"
+
+  LPM_INSTALL_TEST_MACOS_VERSION="not-a-version" run_install_sh
+  unset LPM_INSTALL_TEST_MACOS_VERSION
+  [ "$RUN_RC" -ne 0 ] || fail "install.sh must fail closed on unparseable macOS version"
+  echo "$RUN_OUT" | grep -q "could not determine macOS version" \
+    || fail "unparseable macOS version refusal lacked diagnostic: $RUN_OUT"
+
+  LPM_INSTALL_TEST_MACOS_VERSION="15.0" run_install_sh
+  unset LPM_INSTALL_TEST_MACOS_VERSION
+  stop_server
+  trap - EXIT
+  [ "$RUN_RC" -eq 0 ] || fail "install.sh must accept exact boundary macOS 15.0: $RUN_OUT"
+  [ -x "$RUN_INSTALL_DIR/lpm" ] || fail "boundary macOS 15.0 install did not produce executable"
+
+  # Older bundles declaring LSMinimumSystemVersion 11.0 still install on macOS 14.
+  make_happy_fixture
+  write_release_asset "$FIXTURE_DIR" "fake-lpm-binary-payload-v11" 1 "$FIXTURE_VERSION" "11.0"
+  older_sha="$($SHA_TOOL "$FIXTURE_DIR/$RELEASE_ASSET" | awk '{print $1}')"
+  printf '%s  %s\n' "$older_sha" "$RELEASE_ASSET" > "$FIXTURE_DIR/SHA256SUMS.txt"
+  trap 'stop_server' EXIT
+  start_server "$FIXTURE_DIR"
+  LPM_INSTALL_TEST_MACOS_VERSION="14.7.1" run_install_sh
+  unset LPM_INSTALL_TEST_MACOS_VERSION
+  stop_server
+  trap - EXIT
+  [ "$RUN_RC" -eq 0 ] || fail "install.sh must allow macOS 11.0 bundles on macOS 14.7.1: $RUN_OUT"
+  pass "macOS minimum version gate enforces Info.plist LSMinimumSystemVersion"
+fi
 
 # ── Case 5: happy path ─────────────────────────────────────────
 make_happy_fixture

@@ -5,6 +5,30 @@ import os from "node:os";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
+const minMacosDarwinMajor = 24; // Darwin 24.x == macOS 15 (Sequoia)
+
+export class UnsupportedMacosError extends Error {
+  constructor(darwinRelease) {
+    super(
+      `LPM CLI requires macOS 15 (Sequoia) or newer (detected Darwin ${darwinRelease}).`,
+    );
+    this.name = "UnsupportedMacosError";
+  }
+}
+
+export function assertSupportedMacosVersion({
+  platform = process.platform,
+  osRelease,
+} = {}) {
+  const effectiveRelease =
+    osRelease ?? (platform === process.platform ? os.release() : undefined);
+  if (platform === "darwin" && typeof effectiveRelease === "string") {
+    const darwinMajor = Number.parseInt(effectiveRelease.split(".")[0], 10);
+    if (Number.isInteger(darwinMajor) && darwinMajor < minMacosDarwinMajor) {
+      throw new UnsupportedMacosError(effectiveRelease);
+    }
+  }
+}
 
 export const PLATFORMS = Object.freeze({
   "darwin-arm64": {
@@ -80,6 +104,8 @@ export function resolveNativeBinary(options = {}) {
       argsPrefix: command === "lpx" ? ["dlx"] : [],
     };
   }
+
+  assertSupportedMacosVersion({ platform, osRelease: options.osRelease });
 
   const key = platformKey(platform, arch, libc);
   const spec = PLATFORMS[key];

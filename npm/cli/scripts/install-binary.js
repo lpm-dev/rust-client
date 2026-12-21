@@ -7,10 +7,14 @@ import { fileURLToPath } from "node:url";
 import {
   LpmWrapperError,
   PLATFORMS,
+  UnsupportedMacosError,
+  assertSupportedMacosVersion,
   detectLinuxLibc,
   platformKey,
   resolveNativeBinary,
 } from "../bin/native.js";
+
+export { UnsupportedMacosError };
 
 const require = createRequire(import.meta.url);
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +51,10 @@ export function installNativeBinaries(options = {}) {
     throw new SudoInstallError();
   }
 
+  if (!env.LPM_BINARY_PATH) {
+    assertSupportedMacosVersion({ platform, osRelease: options.osRelease });
+  }
+
   const key = platformKey(platform, arch, libc);
   const spec = PLATFORMS[key];
   if (!spec) {
@@ -62,6 +70,7 @@ export function installNativeBinaries(options = {}) {
     platform,
     arch,
     libc,
+    osRelease: options.osRelease,
     env,
     requireFn,
   });
@@ -85,6 +94,7 @@ export function installNativeBinaries(options = {}) {
             platform,
             arch,
             libc,
+            osRelease: options.osRelease,
             env,
             requireFn,
           });
@@ -276,7 +286,7 @@ function unlinkIfExists(filePath, fsModule) {
 }
 
 function printInstallError(error) {
-  if (error instanceof SudoInstallError) {
+  if (error instanceof SudoInstallError || error instanceof UnsupportedMacosError) {
     console.error(`[lpm] ${error.message}`);
     return;
   }

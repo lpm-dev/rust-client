@@ -37,7 +37,7 @@ matching platform package, such as
 `@lpm-registry/cli-linux-x64-musl`. The `postinstall` script validates the native
 program and connects `lpm` and `lpx` directly to it.
 
-On macOS, the platform package contains a signed `LPM CLI.app`. The direct
+On macOS (15 Sequoia or newer), the platform package contains a signed `LPM CLI.app`. The direct
 commands run `LPM CLI.app/Contents/MacOS/lpm-rs`. They do not start Node or a
 shell. LPM CLI runs when LPM Vault is not installed or not open.
 
