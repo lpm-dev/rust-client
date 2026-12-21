@@ -129,8 +129,12 @@ impl NpmFirewallPreflightClient {
     }
 }
 
-impl NpmFirewallMode {
-    pub(super) fn auth_posture(self) -> AuthPosture {
+pub(super) trait NpmFirewallModeAuthPosture {
+    fn auth_posture(self) -> AuthPosture;
+}
+
+impl NpmFirewallModeAuthPosture for NpmFirewallMode {
+    fn auth_posture(self) -> AuthPosture {
         match self {
             Self::Off => AuthPosture::AnonymousPreferred,
             Self::Monitor | Self::Enforce => AuthPosture::AuthRequired,

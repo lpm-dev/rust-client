@@ -1,19 +1,18 @@
-use lpm_common::{LpmError, LpmRoot};
+use lpm_common::{LpmError, LpmRoot, ObjectIntegrityPolicy, TrustPolicyMode};
 
-use super::io::read_config;
-use super::wizards::{
-    INTEGRITY_KEY, INTEGRITY_VALUES, TRUST_POLICY_KEY, TYPOSQUAT_GUARD_KEY,
-    TyposquatGuardSelection, parse_integrity_policy_selection,
-};
+use crate::integrity_config::{INTEGRITY_KEY, INTEGRITY_VALUES, parse_integrity_policy_selection};
+use crate::io::read_config;
+use crate::trust_policy_config::TRUST_POLICY_KEY;
+use crate::typosquat_config::{TYPOSQUAT_GUARD_KEY, TyposquatGuardSelection};
 
 /// Read the global config file (~/.lpm/config.toml) once and provide
 /// typed accessors. Cheap to construct (one file read, cached in struct).
 pub struct GlobalConfig {
-    pub(in crate::commands::config) table: toml::map::Map<String, toml::Value>,
+    table: toml::map::Map<String, toml::Value>,
 }
 
 impl GlobalConfig {
-    pub(crate) fn from_value(value: toml::Value) -> Result<Self, LpmError> {
+    pub fn from_value(value: toml::Value) -> Result<Self, LpmError> {
         match value {
             toml::Value::Table(table) => {
                 let config = Self { table };
@@ -26,19 +25,19 @@ impl GlobalConfig {
         }
     }
 
-    pub(crate) fn table(&self) -> &toml::map::Map<String, toml::Value> {
+    pub fn table(&self) -> &toml::map::Map<String, toml::Value> {
         &self.table
     }
 
-    pub(crate) fn table_mut(&mut self) -> &mut toml::map::Map<String, toml::Value> {
+    pub fn table_mut(&mut self) -> &mut toml::map::Map<String, toml::Value> {
         &mut self.table
     }
 
-    pub(in crate::commands::config) fn into_value(self) -> toml::Value {
+    pub fn into_value(self) -> toml::Value {
         toml::Value::Table(self.table)
     }
 
-    pub(in crate::commands::config) fn into_table(self) -> toml::map::Map<String, toml::Value> {
+    pub fn into_table(self) -> toml::map::Map<String, toml::Value> {
         self.table
     }
 
@@ -68,7 +67,7 @@ impl GlobalConfig {
         Ok(config)
     }
 
-    pub(crate) fn validate_security_controls(&self) -> Result<(), LpmError> {
+    pub fn validate_security_controls(&self) -> Result<(), LpmError> {
         self.get_trust_policy()?;
         crate::trust_policy_config::read_trust_policy_ignore_after_secs(self)?;
         crate::trust_policy_config::validate_trust_policy_excludes(self)?;
@@ -84,20 +83,18 @@ impl GlobalConfig {
         Ok(())
     }
 
-    /// Construct an empty config — used by in-crate tests that need a
-    /// deterministic "no overrides" baseline without touching
-    /// `~/.lpm/config.toml`. `pub(crate)` because no external caller
-    /// has a legitimate use; `#[cfg(test)]` because no production code
-    /// path constructs an empty config — `load()` is the production
-    /// path and a missing file already produces an empty table.
-    pub(crate) fn empty() -> Self {
+    /// Construct an empty config.
+    pub fn empty() -> Self {
         Self {
             table: toml::map::Map::new(),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_table(table: toml::map::Map<String, toml::Value>) -> Self {
+    /// Construct a `GlobalConfig` directly from a TOML table without running
+    /// [`Self::validate_security_controls`]. Intended for single-key wizard
+    /// previews and unit tests; full config loads should use
+    /// [`Self::from_value`] or [`Self::load_checked`].
+    pub fn from_table(table: toml::map::Map<String, toml::Value>) -> Self {
         Self { table }
     }
 
@@ -136,7 +133,7 @@ impl GlobalConfig {
     /// Read `[sigstore] verify`. Returns the raw string (`"deny"`
     /// / `"warn"` / `"off"`) if present, or `None` for absent /
     /// non-table / non-string / unknown values. The parse happens
-    /// at the consumer ([`crate::provenance_fetch::EnforceMode::resolve_from_chain`])
+    /// at the consumer ([`lpm_common::EnforceMode::resolve_from_chain`])
     /// so unknown values fall back to the next tier in the
     /// precedence chain with a `tracing::debug` — the gap is
     /// diagnosable without crashing the install.
@@ -172,13 +169,13 @@ impl GlobalConfig {
             .map(String::from)
     }
 
-    pub fn get_trust_policy(&self) -> Result<Option<lpm_resolver::TrustPolicyMode>, LpmError> {
+    pub fn get_trust_policy(&self) -> Result<Option<TrustPolicyMode>, LpmError> {
         let Some(value) = self.get_value(TRUST_POLICY_KEY) else {
             return Ok(None);
         };
         value
             .as_str()
-            .and_then(lpm_resolver::TrustPolicyMode::parse)
+            .and_then(TrustPolicyMode::parse)
             .map(Some)
             .ok_or_else(|| invalid_security_control(TRUST_POLICY_KEY, "off or no-downgrade"))
     }
@@ -196,14 +193,12 @@ impl GlobalConfig {
         })
     }
 
-    pub(crate) fn get_typosquat_guard_mode(&self) -> Option<TyposquatGuardSelection> {
+    pub fn get_typosquat_guard_mode(&self) -> Option<TyposquatGuardSelection> {
         self.get_str(TYPOSQUAT_GUARD_KEY)
             .and_then(TyposquatGuardSelection::parse)
     }
 
-    pub(crate) fn get_integrity_policy(
-        &self,
-    ) -> Result<Option<lpm_store::v2::ObjectIntegrityPolicy>, LpmError> {
+    pub fn get_integrity_policy(&self) -> Result<Option<ObjectIntegrityPolicy>, LpmError> {
         let Some(value) = self.get_value(INTEGRITY_KEY) else {
             return Ok(None);
         };
@@ -273,7 +268,7 @@ impl GlobalConfig {
     }
 }
 
-pub(crate) fn parse_env_bool(value: &str) -> Option<bool> {
+pub fn parse_env_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
@@ -289,7 +284,7 @@ fn invalid_security_control(key: &str, expected: &str) -> LpmError {
     LpmError::Config(format!("{}: `{key}` must be {expected}", path.display()))
 }
 
-pub(crate) fn parse_user_bool(value: &str) -> Option<bool> {
+pub fn parse_user_bool(value: &str) -> Option<bool> {
     match value {
         "true" | "1" | "yes" | "on" | "enabled" => Some(true),
         "false" | "0" | "no" | "off" | "disabled" => Some(false),

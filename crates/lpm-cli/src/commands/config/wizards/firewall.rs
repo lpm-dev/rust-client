@@ -229,7 +229,7 @@ pub(in crate::commands::config) fn read_firewall_mode(
         toml::Value::Table(table) => table,
         _ => return Ok(None),
     };
-    crate::npm_firewall_config::config_mode(&GlobalConfig { table })
+    crate::npm_firewall_config::config_mode(&GlobalConfig::from_table(table))
 }
 
 pub(in crate::commands::config) fn persist_firewall_mode_in_config_value(

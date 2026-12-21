@@ -3,14 +3,14 @@ use std::path::Path;
 use lpm_common::LpmError;
 use lpm_workspace::PackageJson;
 
-use crate::commands::config::GlobalConfig;
+use crate::global_config::GlobalConfig;
 
-pub(crate) const VERIFY_DEPS_BEFORE_RUN_KEY: &str = "verify-deps-before-run";
-pub(crate) const VERIFY_DEPS_BEFORE_RUN_ENV: &str = "LPM_VERIFY_DEPS_BEFORE_RUN";
-pub(crate) const VERIFY_DEPS_BEFORE_RUN_JSON_KEY: &str = "verifyDepsBeforeRun";
+pub const VERIFY_DEPS_BEFORE_RUN_KEY: &str = "verify-deps-before-run";
+pub const VERIFY_DEPS_BEFORE_RUN_ENV: &str = "LPM_VERIFY_DEPS_BEFORE_RUN";
+pub const VERIFY_DEPS_BEFORE_RUN_JSON_KEY: &str = "verifyDepsBeforeRun";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VerifyDepsMode {
+pub enum VerifyDepsMode {
     Off,
     Warn,
     Error,
@@ -19,7 +19,7 @@ pub(crate) enum VerifyDepsMode {
 }
 
 impl VerifyDepsMode {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Warn => "warn",
@@ -29,7 +29,7 @@ impl VerifyDepsMode {
         }
     }
 
-    pub(crate) fn parse_str(raw: &str) -> Option<Self> {
+    pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "false" => Some(Self::Off),
             "warn" => Some(Self::Warn),
@@ -42,7 +42,7 @@ impl VerifyDepsMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VerifyDepsCommand {
+pub enum VerifyDepsCommand {
     Run,
     Exec,
     Test,
@@ -51,7 +51,7 @@ pub(crate) enum VerifyDepsCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VerifyDepsSource {
+pub enum VerifyDepsSource {
     Env,
     ProjectPackageJson,
     WorkspacePackageJson,
@@ -65,7 +65,7 @@ fn invalid_verify_deps_value(source: &str) -> LpmError {
     ))
 }
 
-pub(crate) fn parse_verify_deps_json_value(
+pub fn parse_verify_deps_json_value(
     value: &serde_json::Value,
     source: &str,
 ) -> Result<VerifyDepsMode, LpmError> {
@@ -78,7 +78,7 @@ pub(crate) fn parse_verify_deps_json_value(
     }
 }
 
-pub(crate) fn parse_verify_deps_toml_value(
+pub fn parse_verify_deps_toml_value(
     value: &toml::Value,
     source: &str,
 ) -> Result<VerifyDepsMode, LpmError> {
@@ -91,7 +91,7 @@ pub(crate) fn parse_verify_deps_toml_value(
     }
 }
 
-pub(crate) fn read_verify_deps_env() -> Result<Option<VerifyDepsMode>, LpmError> {
+pub fn read_verify_deps_env() -> Result<Option<VerifyDepsMode>, LpmError> {
     let Some(raw) = std::env::var_os(VERIFY_DEPS_BEFORE_RUN_ENV) else {
         return Ok(None);
     };
@@ -106,7 +106,7 @@ pub(crate) fn read_verify_deps_env() -> Result<Option<VerifyDepsMode>, LpmError>
         .ok_or_else(|| invalid_verify_deps_value(VERIFY_DEPS_BEFORE_RUN_ENV))
 }
 
-pub(crate) fn read_verify_deps_from_table(
+pub fn read_verify_deps_from_table(
     table: &toml::Table,
     source_path: &Path,
 ) -> Result<Option<VerifyDepsMode>, LpmError> {
@@ -116,7 +116,7 @@ pub(crate) fn read_verify_deps_from_table(
     parse_verify_deps_toml_value(value, &source_path.display().to_string()).map(Some)
 }
 
-pub(crate) fn resolve_configured_verify_deps_mode_without_global(
+pub fn resolve_configured_verify_deps_mode_without_global(
     project_dir: &Path,
     project_package: Option<&PackageJson>,
     workspace_root: Option<&Path>,
@@ -171,7 +171,7 @@ pub(crate) fn resolve_configured_verify_deps_mode_without_global(
     Ok(None)
 }
 
-pub(crate) fn resolve_configured_verify_deps_mode(
+pub fn resolve_configured_verify_deps_mode(
     project_dir: &Path,
     project_package: Option<&PackageJson>,
     workspace_root: Option<&Path>,
@@ -201,7 +201,7 @@ pub(crate) fn resolve_configured_verify_deps_mode(
     Ok(None)
 }
 
-pub(crate) fn default_verify_deps_mode(
+pub fn default_verify_deps_mode(
     command: VerifyDepsCommand,
     lpm_managed_hint: bool,
 ) -> VerifyDepsMode {
@@ -220,11 +220,11 @@ pub(crate) fn default_verify_deps_mode(
     }
 }
 
-pub(crate) fn load_global_config_lenient() -> GlobalConfig {
+pub fn load_global_config_lenient() -> GlobalConfig {
     GlobalConfig::load()
 }
 
-pub(crate) fn read_verify_deps_from_global_lenient()
+pub fn read_verify_deps_from_global_lenient()
 -> Result<(Option<VerifyDepsMode>, GlobalConfig), LpmError> {
     let global = load_global_config_lenient();
     let global_path = lpm_common::LpmRoot::from_env()?.root().join("config.toml");
@@ -233,7 +233,7 @@ pub(crate) fn read_verify_deps_from_global_lenient()
 }
 
 #[cfg(test)]
-pub(crate) fn resolve_effective_verify_deps_mode(
+fn resolve_effective_verify_deps_mode(
     command: VerifyDepsCommand,
     no_verify_deps: bool,
     project_dir: &Path,
@@ -258,7 +258,7 @@ pub(crate) fn resolve_effective_verify_deps_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::ScopedEnv;
+    use lpm_cli_test_support::test_env::ScopedEnv;
     use std::ffi::OsString;
     use tempfile::TempDir;
 

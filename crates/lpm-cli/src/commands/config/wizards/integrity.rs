@@ -1,7 +1,9 @@
 use super::prelude::*;
 
-pub(in crate::commands::config) const INTEGRITY_KEY: &str = "integrity";
-pub(in crate::commands::config) const INTEGRITY_VALUES: [&str; 2] = ["source", "tree"];
+pub(crate) use lpm_cli_config::resolve_object_integrity_policy;
+pub(in crate::commands::config) use lpm_cli_config::{
+    INTEGRITY_KEY, parse_integrity_policy_selection,
+};
 pub(in crate::commands::config) const INTEGRITY_GUIDED_MENU_LABEL: &str = "Store integrity";
 pub(in crate::commands::config) const INTEGRITY_WIZARD_PROMPT: &str =
     "How should LPM verify reused package store objects?";
@@ -9,17 +11,6 @@ pub(in crate::commands::config) const INTEGRITY_SOURCE_HINT: &str =
     "default; verify source identity without rehashing expanded files";
 pub(in crate::commands::config) const INTEGRITY_TREE_HINT: &str =
     "stricter; rehash expanded files to detect local store tampering/corruption";
-
-pub(in crate::commands::config) fn parse_integrity_policy_selection(
-    input: &str,
-) -> Result<lpm_store::v2::ObjectIntegrityPolicy, LpmError> {
-    lpm_store::v2::ObjectIntegrityPolicy::parse(input).ok_or_else(|| {
-        LpmError::Config(format!(
-            "invalid integrity mode '{input}'; must be one of: {}",
-            INTEGRITY_VALUES.join(" | ")
-        ))
-    })
-}
 
 pub(in crate::commands::config) async fn run_integrity_wizard(
     config_path: &std::path::Path,
@@ -61,20 +52,7 @@ pub(in crate::commands::config) fn read_integrity_policy(
         toml::Value::Table(table) => table,
         _ => return Ok(None),
     };
-    GlobalConfig { table }.get_integrity_policy()
-}
-
-pub(crate) fn resolve_object_integrity_policy(
-    global: &GlobalConfig,
-) -> Result<lpm_store::v2::ObjectIntegrityPolicy, LpmError> {
-    if let Ok(value) = std::env::var(lpm_store::v2::ENV_V2_OBJECT_INTEGRITY) {
-        return Ok(lpm_store::v2::ObjectIntegrityPolicy::from_env_value(Some(
-            value.as_str(),
-        )));
-    }
-    Ok(global
-        .get_integrity_policy()?
-        .unwrap_or(lpm_store::v2::ObjectIntegrityPolicy::Source))
+    GlobalConfig::from_table(table).get_integrity_policy()
 }
 
 pub(in crate::commands::config) async fn persist_integrity_policy(

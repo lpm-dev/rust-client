@@ -30,7 +30,7 @@ mod prelude {
     pub(in crate::commands::config) use lpm_common::color::Painted;
     pub(in crate::commands::config) use std::io::IsTerminal;
 
-    pub(in crate::commands::config) use super::super::global_config::GlobalConfig;
+    pub(in crate::commands::config) use super::super::GlobalConfig;
     pub(in crate::commands::config) use super::super::io::{read_config, update_config};
     pub(in crate::commands::config) use super::common::{
         SCRIPT_POLICY_KEY, SCRIPT_POLICY_VALUES, SIGNATURES_KEY, TRIAGE_ADVISOR_KEY,
@@ -64,7 +64,7 @@ pub(in crate::commands::config) use integrations::{
 pub(in crate::commands::config) use integrity::read_integrity_policy;
 pub(crate) use integrity::resolve_object_integrity_policy;
 pub(in crate::commands::config) use integrity::{
-    INTEGRITY_GUIDED_MENU_LABEL, INTEGRITY_KEY, INTEGRITY_VALUES, format_current_integrity_policy,
+    INTEGRITY_GUIDED_MENU_LABEL, INTEGRITY_KEY, format_current_integrity_policy,
     parse_integrity_policy_selection, run_integrity_wizard,
 };
 #[cfg(test)]

@@ -2,12 +2,12 @@ use super::*;
 use crate::commands::install::firewall::BypassedVerdict;
 use crate::commands::install::firewall::{
     DEFAULT_NPM_FIREWALL_CHUNK_SIZE, MAX_FIREWALL_BATCH_PACKAGES,
-    NpmFirewallChunkedPreflightConfig, NpmFirewallLookupMode, NpmFirewallPreflightResult,
-    NpmFirewallPreflightStats, PreflightSettings, finish_npm_firewall_preflight,
-    npm_firewall_chunk_size, npm_firewall_package, npm_firewall_package_from_selected_event,
-    npm_firewall_packages, request_npm_firewall_preflight,
-    request_npm_firewall_preflight_with_bypass, request_npm_firewall_preflight_with_force,
-    spawn_chunked_npm_firewall_preflight,
+    NpmFirewallChunkedPreflightConfig, NpmFirewallLookupMode, NpmFirewallModeAuthPosture as _,
+    NpmFirewallPreflightResult, NpmFirewallPreflightStats, PreflightSettings,
+    finish_npm_firewall_preflight, npm_firewall_chunk_size, npm_firewall_package,
+    npm_firewall_package_from_selected_event, npm_firewall_packages,
+    request_npm_firewall_preflight, request_npm_firewall_preflight_with_bypass,
+    request_npm_firewall_preflight_with_force, spawn_chunked_npm_firewall_preflight,
 };
 use crate::commands::install::firewall::{
     NpmFirewallMaterializationPackage, materialization_verdict_packages,

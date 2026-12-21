@@ -4,7 +4,7 @@ use std::path::Path;
 const PROJECT_KEY: &str = "workspace.changed-files-ignore-pattern";
 const TEST_PATTERN_PROJECT_KEY: &str = "workspace.test-pattern";
 
-pub(crate) fn resolve_changed_files_ignore_patterns(
+pub fn resolve_changed_files_ignore_patterns(
     workspace_root: &Path,
     cli_patterns: &[String],
 ) -> Result<Vec<String>, LpmError> {
@@ -15,7 +15,7 @@ pub(crate) fn resolve_changed_files_ignore_patterns(
     Ok(patterns)
 }
 
-pub(crate) fn resolve_test_patterns(
+pub fn resolve_test_patterns(
     workspace_root: &Path,
     cli_patterns: &[String],
 ) -> Result<Vec<String>, LpmError> {

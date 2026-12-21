@@ -124,7 +124,7 @@ pub struct SecurityPolicy {
 
 impl SecurityPolicy {
     /// Default minimum release age: 0 seconds, with no cooldown.
-    pub const DEFAULT_MIN_RELEASE_AGE: u64 = 0;
+    pub const DEFAULT_MIN_RELEASE_AGE: u64 = lpm_common::DEFAULT_MIN_RELEASE_AGE_SECS;
 
     /// Create a default policy with all dependency scripts blocked and no release cooldown.
     pub fn default_policy() -> Self {

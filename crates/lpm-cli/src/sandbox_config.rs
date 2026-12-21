@@ -45,6 +45,13 @@
 //! pick one posture for every contributor — exactly the wrong
 //! design lever.
 
+use lpm_cli_config::sandbox_config::{
+    RawSandboxKeys, SandboxModeKey, env_strict_sandbox_set, read_sandbox_keys_from_file,
+    read_sandbox_keys_from_table, sandbox_mode_key_name,
+};
+pub use lpm_cli_config::sandbox_config::{
+    ResolvedSandboxMode, dependency_builds_may_run_unsandboxed, project_sandbox_may_be_off,
+};
 use lpm_common::LpmError;
 use lpm_sandbox::{SandboxMode, SandboxOptions};
 use std::path::Path;
@@ -86,35 +93,6 @@ pub fn load_sandbox_options_with_mode(
     let global = read_sandbox_keys_from_file(&global_path)?;
 
     Ok(merge(project, global))
-}
-
-/// Whether dependency builds that take their sandbox from any of
-/// `project_dirs` may run without write containment: `--no-sandbox`, or a
-/// sandbox mode of `none` in the user's config or in one of their `lpm.toml`
-/// files, the only settings [`resolve_sandbox_mode_from_chain`] turns into no
-/// sandbox. An approved machine posture only allows that, so it isn't read.
-/// Reads only, and counts a setting it can't read as possibly `none`.
-pub fn dependency_builds_may_run_unsandboxed<'a>(
-    project_dirs: impl IntoIterator<Item = &'a Path>,
-    no_sandbox_flag: bool,
-    global_config: &crate::commands::config::GlobalConfig,
-) -> bool {
-    no_sandbox_flag
-        || sandbox_keys_may_turn_it_off(read_sandbox_keys_from_table(
-            global_config.table(),
-            "~/.lpm/config.toml",
-        ))
-        || project_dirs.into_iter().any(project_sandbox_may_be_off)
-}
-
-/// Whether the `lpm.toml` in `project_dir` may set the sandbox mode to
-/// `none`; see [`dependency_builds_may_run_unsandboxed`].
-pub fn project_sandbox_may_be_off(project_dir: &Path) -> bool {
-    sandbox_keys_may_turn_it_off(read_sandbox_keys_from_file(&project_dir.join("lpm.toml")))
-}
-
-fn sandbox_keys_may_turn_it_off(keys: Result<RawSandboxKeys, LpmError>) -> bool {
-    keys.map_or(true, |keys| keys.mode == Some(SandboxModeKey::None))
 }
 
 /// resolve the FULL precedence chain into a
@@ -422,109 +400,6 @@ fn resolve_chain(
     Ok(merge(project, global))
 }
 
-/// `true` when `LPM_STRICT_SANDBOX` is set to a value the user
-/// intended as "on" (`"1"`, `"true"`, `"yes"`, case-insensitively).
-/// Empty / unset / `"0"` / `"false"` / `"no"` are off. Any other
-/// value is treated as off too — magic-by-malformed-env is the
-/// kind of "what the user configured wins" violation the Q4
-/// redline rejected.
-fn env_strict_sandbox_set() -> bool {
-    std::env::var("LPM_STRICT_SANDBOX")
-        .ok()
-        .as_deref()
-        .and_then(crate::commands::config::parse_env_bool)
-        == Some(true)
-}
-
-/// Raw key snapshot from a single TOML file. `None` means the key is
-/// absent (fall through to the next tier); `Some` means the file
-/// explicitly set it.
-#[derive(Debug, Default, PartialEq, Eq, Clone)]
-struct RawSandboxKeys {
-    allow_degraded: Option<bool>,
-    /// `[sandbox] mode = "default" | "strict" |
-    /// "none"`. The wizard (`lpm config sandbox`) writes this key;
-    /// the install pipeline reads it and resolves the precedence
-    /// chain (CLI flag > env > project lpm.toml > user
-    /// config.toml > default). `None` means absent; resolution
-    /// falls through to the next tier or to the default.
-    ///
-    /// The value is normalised at parse time. Unknown strings
-    /// error out with a named-file diagnostic so the user knows
-    /// which file needs editing.
-    mode: Option<SandboxModeKey>,
-}
-
-/// Internal normalised representation of the `[sandbox] mode` TOML
-/// key. The CLI surface uses string-typed values for the wizard;
-/// this enum is what flows through the precedence chain.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum SandboxModeKey {
-    Default,
-    Strict,
-    None,
-}
-
-impl SandboxModeKey {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "default" => Some(Self::Default),
-            "strict" => Some(Self::Strict),
-            "none" => Some(Self::None),
-            _ => None,
-        }
-    }
-
-    fn loosens(self, floor: Self) -> bool {
-        self.rank() < floor.rank()
-    }
-
-    fn rank(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Default => 1,
-            Self::Strict => 2,
-        }
-    }
-}
-
-fn sandbox_mode_key_name(mode: SandboxModeKey) -> &'static str {
-    match mode {
-        SandboxModeKey::Default => "default",
-        SandboxModeKey::Strict => "strict",
-        SandboxModeKey::None => "none",
-    }
-}
-
-/// Read the sandbox keys from a single TOML file. Missing
-/// file → empty `RawSandboxKeys`. Malformed file or invalid value →
-/// error with the file path baked in for diagnostics.
-fn read_sandbox_keys_from_file(path: &Path) -> Result<RawSandboxKeys, LpmError> {
-    let raw = match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
-            return Ok(RawSandboxKeys::default());
-        }
-        Err(error) => return Err(LpmError::Config(error.to_string())),
-    };
-
-    let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|e| LpmError::Config(format!("failed to parse {}: {e}", path.display())))?;
-
-    let table = match parsed {
-        toml::Value::Table(t) => t,
-        _ => {
-            return Err(LpmError::Config(format!(
-                "{} must be a TOML table at the top level",
-                path.display()
-            )));
-        }
-    };
-
-    read_sandbox_keys_from_table(&table, &path.display().to_string())
-}
-
 pub(crate) fn load_sandbox_options_from_tables(
     project: &toml::map::Map<String, toml::Value>,
     global: &crate::commands::config::GlobalConfig,
@@ -535,60 +410,6 @@ pub(crate) fn load_sandbox_options_from_tables(
         read_sandbox_keys_from_table(project, project_source)?,
         read_sandbox_keys_from_table(global.table(), global_source)?,
     ))
-}
-
-fn read_sandbox_keys_from_table(
-    table: &toml::map::Map<String, toml::Value>,
-    source: &str,
-) -> Result<RawSandboxKeys, LpmError> {
-    let mut keys = RawSandboxKeys::default();
-
-    // The surface lives under `[sandbox]`. A bare
-    // top-level `allow-degraded = …` is NOT honored — pinning the
-    // namespace prevents accidental key-name collisions with other
-    // top-level config keys (e.g. `save-prefix`, `script-policy`).
-    if let Some(sandbox_section) = table.get("sandbox") {
-        let sb_table = sandbox_section.as_table().ok_or_else(|| {
-            LpmError::Config(format!(
-                "{}: `[sandbox]` must be a TOML table, got {sandbox_section}",
-                source,
-            ))
-        })?;
-
-        if let Some(value) = sb_table.get("allow-degraded") {
-            keys.allow_degraded = Some(coerce_bool(value).ok_or_else(|| {
-                LpmError::Config(format!(
-                    "{}: `[sandbox] allow-degraded` must be a boolean (`true`, `false`) or one \
-                     of the string aliases (\"true\", \"false\", \"1\", \"0\", \"yes\", \"no\"), \
-                     got {value}",
-                    source,
-                ))
-            })?);
-        }
-
-        // `[sandbox] mode = "default" | "strict"
-        // | "none"`. Reject unknown strings explicitly — silently
-        // ignoring would mask a typo and the user would never
-        // know why strict mode wasn't engaging.
-        if let Some(value) = sb_table.get("mode") {
-            let raw = value.as_str().ok_or_else(|| {
-                LpmError::Config(format!(
-                    "{}: `[sandbox] mode` must be a string, got {value}",
-                    source,
-                ))
-            })?;
-            let parsed = SandboxModeKey::parse(raw).ok_or_else(|| {
-                LpmError::Config(format!(
-                    "{}: `[sandbox] mode` must be one of \"default\", \"strict\", \"none\", \
-                     got {raw:?}",
-                    source,
-                ))
-            })?;
-            keys.mode = Some(parsed);
-        }
-    }
-
-    Ok(keys)
 }
 
 /// Merge project + global raw keys into the final [`SandboxOptions`].
@@ -627,94 +448,6 @@ fn merge(project: RawSandboxKeys, global: RawSandboxKeys) -> (SandboxOptions, Re
     (options, resolved)
 }
 
-/// the user-facing sandbox mode resolved from the
-/// precedence chain. The CLI surface speaks this enum; the
-/// constructor accepts the `(SandboxMode, SandboxOptions)` pair.
-///
-/// - `Default` → `SandboxMode::Enforce` + `deny_outbound_network = false`.
-/// - `Strict`  → `SandboxMode::Enforce` + `deny_outbound_network = true`.
-/// - `None`    → `SandboxMode::Disabled` (caller short-circuits to
-///   `NoopSandbox` and skips env scrubbing too — rework
-///   collapsed `--unsafe-full-env` into `--no-sandbox` of
-///   the DX redline).
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum ResolvedSandboxMode {
-    Default,
-    Strict,
-    None,
-}
-
-impl ResolvedSandboxMode {
-    /// User-visible name for diagnostic output (doctor, install
-    /// banner, debug logs).
-    #[allow(dead_code)]
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Strict => "strict",
-            Self::None => "none",
-        }
-    }
-
-    pub(crate) fn as_str(&self) -> &'static str {
-        self.name()
-    }
-
-    pub(crate) fn parse_for_security_floor(raw: &str) -> Option<Self> {
-        match raw {
-            "default" => Some(Self::Default),
-            "strict" => Some(Self::Strict),
-            "none" => Some(Self::None),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn loosens(self, floor: Self) -> bool {
-        self.rank() < floor.rank()
-    }
-
-    fn rank(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Default => 1,
-            Self::Strict => 2,
-        }
-    }
-}
-
-/// rework runtime collapse: turn the resolved sandbox
-/// mode + per-command CLI overrides into the `(SandboxMode, env_scrub)`
-/// pair the install/rebuild pipelines actually consume.
-///
-/// Centralised because the previous version of `rebuild::run_under_store_lock`
-/// computed `SandboxMode` from `no_sandbox` alone and discarded the
-/// resolved mode — so persistent `[sandbox] mode = "none"` (config /
-/// wizard) silently fell back to the enforced default. This helper
-/// + its unit tests pin the contract so a regression rebuilds the bug.
-///
-/// Precedence (CLI > config / env):
-///
-/// 1. `no_sandbox_flag` (CLI `--no-sandbox`) → [`SandboxMode::Disabled`]
-///    plus `env_scrub = false`. The legacy `--unsafe-full-env`
-///    partner was collapsed.
-/// 2. `sandbox_log_flag` (CLI `--sandbox-log`) → [`SandboxMode::LogOnly`]
-///    plus `env_scrub = true`. Diagnostic intent on the CLI wins
-///    over a persistent `mode = "none"` so the user can observe
-///    behaviour without changing their default posture.
-/// 3. Resolved [`ResolvedSandboxMode::None`] (from `[sandbox] mode = "none"`
-///    in `./lpm.toml` or `~/.lpm/config.toml`) → [`SandboxMode::Disabled`]
-///    plus `env_scrub = false`. Same shape as the CLI escape, just
-///    persistent — what `lpm config sandbox --set none` promises.
-/// 4. Resolved [`ResolvedSandboxMode::Default`] or
-///    [`ResolvedSandboxMode::Strict`] → [`SandboxMode::Enforce`]
-///    plus `env_scrub = true`. Strict is distinguished from default
-///    at the `SandboxOptions` layer (via `deny_outbound_network`),
-///    not here.
-///
-/// `env_scrub = true` means the install pipeline runs
-/// [`build_sanitized_env`](crate::commands::rebuild::build_sanitized_env)
-/// (strip credential env vars); `false` means pass the full
-/// `std::env::vars()` through.
 pub fn decide_runtime_sandbox_mode(
     no_sandbox_flag: bool,
     sandbox_log_flag: bool,
@@ -790,26 +523,6 @@ pub fn strict_banner_for_runtime(
              this run (filesystem + env containment also active).",
         ),
         ResolvedSandboxMode::Default | ResolvedSandboxMode::None => None,
-    }
-}
-
-/// Coerce a TOML value into a `bool` using the same string-alias rules
-/// that the global config reader uses for legacy string-coerced
-/// values. Native `Boolean(b)` is the preferred form; the string
-/// aliases exist because the generic `lpm config set <key> <value>`
-/// command writes every value as a TOML string regardless of the
-/// key's intended type (Finding A in [`crate::save_config`]) — without
-/// the alias set, the documented persistent-config path would fail
-/// for users who set the knob via that command.
-fn coerce_bool(value: &toml::Value) -> Option<bool> {
-    match value {
-        toml::Value::Boolean(b) => Some(*b),
-        toml::Value::String(s) => match s.as_str() {
-            "true" | "1" | "yes" => Some(true),
-            "false" | "0" | "no" => Some(false),
-            _ => None,
-        },
-        _ => None,
     }
 }
 

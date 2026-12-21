@@ -1,48 +1,7 @@
 use super::prelude::*;
 
-pub(crate) const TYPOSQUAT_GUARD_KEY: &str = "typosquat-guard";
-pub(in crate::commands::config) const TYPOSQUAT_GUARD_VALUES: &[&str] = &["default", "on", "off"];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TyposquatGuardSelection {
-    Default,
-    On,
-    Off,
-}
-
-impl TyposquatGuardSelection {
-    pub(crate) fn parse(input: &str) -> Option<Self> {
-        match input.trim().to_ascii_lowercase().as_str() {
-            "default" => Some(Self::Default),
-            "on" | "true" | "1" | "yes" | "enabled" => Some(Self::On),
-            "off" | "false" | "0" | "no" | "disabled" => Some(Self::Off),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::On => "on",
-            Self::Off => "off",
-        }
-    }
-
-    pub(crate) fn disables_guard(self) -> bool {
-        matches!(self, Self::Default | Self::Off)
-    }
-
-    pub(crate) fn loosens(self, floor: Self) -> bool {
-        self.rank() < floor.rank()
-    }
-
-    fn rank(self) -> u8 {
-        match self {
-            Self::Default | Self::Off => 0,
-            Self::On => 1,
-        }
-    }
-}
+pub(in crate::commands::config) use lpm_cli_config::TYPOSQUAT_GUARD_VALUES;
+pub(crate) use lpm_cli_config::{TYPOSQUAT_GUARD_KEY, TyposquatGuardSelection};
 
 pub(in crate::commands::config) async fn run_typosquat_wizard(
     config_path: &std::path::Path,
@@ -148,7 +107,7 @@ pub(in crate::commands::config) fn read_typosquat_guard_override(
         toml::Value::Table(table) => table,
         _ => return Ok(None),
     };
-    Ok(GlobalConfig { table }.get_typosquat_guard_mode())
+    Ok(GlobalConfig::from_table(table).get_typosquat_guard_mode())
 }
 
 pub(in crate::commands::config) fn format_current_typosquat_guard(

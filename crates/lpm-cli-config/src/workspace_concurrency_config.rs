@@ -2,12 +2,12 @@ use lpm_common::{LpmError, LpmRoot};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-pub(crate) fn default_workspace_concurrency() -> NonZeroUsize {
+pub fn default_workspace_concurrency() -> NonZeroUsize {
     std::thread::available_parallelism()
         .unwrap_or_else(|_| NonZeroUsize::new(4).expect("fallback concurrency is non-zero"))
 }
 
-pub(crate) fn parse_workspace_concurrency(value: &str) -> Result<NonZeroUsize, String> {
+pub fn parse_workspace_concurrency(value: &str) -> Result<NonZeroUsize, String> {
     if value.is_empty() || !value.as_bytes().iter().all(|byte| byte.is_ascii_digit()) {
         return Err("workspace concurrency must be a positive integer".to_string());
     }
@@ -19,7 +19,7 @@ pub(crate) fn parse_workspace_concurrency(value: &str) -> Result<NonZeroUsize, S
         .ok_or_else(|| "workspace concurrency must be greater than zero".to_string())
 }
 
-pub(crate) fn resolve_workspace_concurrency(
+pub fn resolve_workspace_concurrency(
     workspace_root: &Path,
     cli_value: Option<NonZeroUsize>,
 ) -> Result<NonZeroUsize, LpmError> {
@@ -40,9 +40,9 @@ pub(crate) fn resolve_workspace_concurrency(
     Ok(default_workspace_concurrency())
 }
 
-pub(crate) fn resolve_workspace_concurrency_from_tables(
+pub fn resolve_workspace_concurrency_from_tables(
     project: &toml::map::Map<String, toml::Value>,
-    global: &crate::commands::config::GlobalConfig,
+    global: &crate::global_config::GlobalConfig,
     project_source: &Path,
     global_source: &Path,
 ) -> Result<NonZeroUsize, LpmError> {
@@ -143,7 +143,7 @@ fn parse_config_value(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::ScopedEnv;
+    use lpm_cli_test_support::test_env::ScopedEnv;
     use std::ffi::OsString;
     use std::fs;
 

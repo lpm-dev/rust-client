@@ -3626,6 +3626,7 @@ dependencies = [
  "lpm-auth",
  "lpm-cert",
  "lpm-cli-cache",
+ "lpm-cli-config",
  "lpm-cli-mcp",
  "lpm-cli-sessions",
  "lpm-cli-test-support",
@@ -3747,6 +3748,24 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "lpm-cli-config"
+version = "0.90.0"
+dependencies = [
+ "libc",
+ "lpm-cli-test-support",
+ "lpm-common",
+ "lpm-semver",
+ "lpm-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "toml_edit",
+ "url",
 ]
 
 [[package]]

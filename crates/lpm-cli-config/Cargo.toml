@@ -1,0 +1,32 @@
+[package]
+name = "lpm-cli-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Global and project configuration schemas, precedence rules, and TOML I/O for LPM CLI"
+
+[features]
+test-support = []
+
+[dependencies]
+lpm-common = { workspace = true }
+lpm-semver = { workspace = true }
+lpm-workspace = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+url = "2"
+
+[dev-dependencies]
+lpm-cli-test-support = { workspace = true }
+tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

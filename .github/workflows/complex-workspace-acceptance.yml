@@ -9,6 +9,7 @@ on:
       - 'crates/lpm-cli/src/commands/install/**'
       - 'crates/lpm-cli/src/install_state.rs'
       - 'crates/lpm-cli/src/workspace*.rs'
+      - 'crates/lpm-cli-config/src/workspace*.rs'
       - 'crates/lpm-resolver/**'
       - 'crates/lpm-linker/**'
       - 'crates/lpm-lockfile/**'

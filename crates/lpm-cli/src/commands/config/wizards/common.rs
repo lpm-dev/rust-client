@@ -1,7 +1,7 @@
 use crate::install_ui;
 use lpm_common::LpmError;
 
-use super::super::global_config::GlobalConfig;
+use super::super::GlobalConfig;
 use super::super::io::{read_config, update_config};
 
 pub(in crate::commands::config) const SCRIPT_POLICY_KEY: &str = "script-policy";
@@ -29,7 +29,7 @@ pub(in crate::commands::config) fn read_bool_value(
         toml::Value::Table(table) => table,
         _ => return Ok(None),
     };
-    Ok(GlobalConfig { table }.get_bool(key))
+    Ok(GlobalConfig::from_table(table).get_bool(key))
 }
 
 pub(in crate::commands::config) async fn persist_bool(

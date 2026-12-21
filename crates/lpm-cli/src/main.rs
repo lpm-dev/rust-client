@@ -32,11 +32,8 @@ pub mod install_state;
 pub mod intelligence;
 mod linker_config;
 mod lpm_config;
-mod lpm_insights_config;
-mod lpm_skills_config;
 mod manifest_dependency;
 mod manifest_tx;
-pub mod migration_warnings;
 mod npm_firewall_config;
 mod npm_public_source;
 mod oidc;
@@ -49,7 +46,6 @@ pub mod patch_engine;
 mod patch_fs;
 pub mod patch_state;
 pub mod path_onboarding;
-pub mod precedence;
 mod prefer_offline_config;
 mod private_cache_dir;
 mod privilege;
@@ -72,7 +68,6 @@ mod security_approval;
 pub mod security_check;
 mod security_floor;
 mod sigstore_verify;
-mod socket_config;
 mod socket_dev;
 mod source_analysis_config;
 mod step_up;
@@ -89,17 +84,19 @@ pub mod upgrade_engine;
 mod user_service;
 mod vercel;
 mod verify_deps;
-mod verify_deps_config;
 pub mod version_diff;
-mod workspace_concurrency_config;
 mod workspace_discovery_cache;
-mod workspace_filter_config;
 pub mod workspace_select;
 mod xcode_project;
 
 #[cfg(all(target_os = "macos", not(feature = "dhat-heap")))]
 mod macos_allocator;
 
+pub(crate) use lpm_cli_config::{
+    lpm_insights_config, lpm_skills_config, socket_config, verify_deps_config,
+    workspace_concurrency_config, workspace_filter_config,
+};
+pub use lpm_cli_config::{migration_warnings, precedence};
 #[cfg(test)]
 pub(crate) use lpm_cli_test_support::test_env;
 pub use lpm_cli_ui::install_ui;

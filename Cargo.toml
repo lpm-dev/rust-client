@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/lpm-cli",
     "crates/lpm-cli-cache",
+    "crates/lpm-cli-config",
     "crates/lpm-cli-mcp",
     "crates/lpm-cli-sessions",
     "crates/lpm-cli-test-support",
@@ -78,6 +79,7 @@ repository = "https://github.com/lpm-dev/rust-client"
 [workspace.dependencies]
 # Internal crates
 lpm-cli-cache = { path = "crates/lpm-cli-cache" }
+lpm-cli-config = { path = "crates/lpm-cli-config" }
 lpm-cli-mcp = { path = "crates/lpm-cli-mcp" }
 lpm-cli-sessions = { path = "crates/lpm-cli-sessions" }
 lpm-cli-test-support = { path = "crates/lpm-cli-test-support" }

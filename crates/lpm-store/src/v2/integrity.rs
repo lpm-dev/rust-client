@@ -26,7 +26,7 @@ pub(crate) const OBJECT_INTEGRITY_FILENAME: &str = ".lpm-object-integrity";
 pub(crate) const TREE_SNAPSHOT_FILENAME: &str = ".lpm-tree-snapshot.json";
 const TREE_SNAPSHOT_MAX_BYTES: u64 = 4096;
 const OBJECT_SOURCE_SRI_MAX_BYTES: u64 = 1024;
-pub const ENV_V2_OBJECT_INTEGRITY: &str = "LPM_V2_OBJECT_INTEGRITY";
+pub use lpm_common::{ENV_V2_OBJECT_INTEGRITY, ObjectIntegrityPolicy};
 /// Explicit opt-in for ephemeral CI runners restoring `~/.lpm/store` from an
 /// archive (which bumps file `ctime`, truncates `mtime` subseconds, and alters
 /// directory `st_size` while preserving regular-file size, mode, and whole-second
@@ -118,44 +118,6 @@ pub fn trust_restored_store_enabled(policy: ObjectIntegrityPolicy) -> bool {
         });
     }
     enabled
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObjectIntegrityPolicy {
-    Tree,
-    Source,
-}
-
-impl ObjectIntegrityPolicy {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
-            value if value.eq_ignore_ascii_case("source") => Some(Self::Source),
-            value if value.eq_ignore_ascii_case("tree") => Some(Self::Tree),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Tree => "tree",
-            Self::Source => "source",
-        }
-    }
-
-    pub fn from_env_value(value: Option<&str>) -> Self {
-        match value.map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("tree") => Self::Tree,
-            Some(value)
-                if value.eq_ignore_ascii_case("source")
-                    || value.eq_ignore_ascii_case("sri")
-                    || value.eq_ignore_ascii_case("tarball") =>
-            {
-                Self::Source
-            }
-            None | Some("") => Self::Source,
-            _ => Self::Tree,
-        }
-    }
 }
 
 pub(crate) fn object_integrity_policy_from_env() -> ObjectIntegrityPolicy {

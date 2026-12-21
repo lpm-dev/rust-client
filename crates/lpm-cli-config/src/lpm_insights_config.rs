@@ -1,10 +1,10 @@
 use lpm_common::LpmError;
 
-use crate::commands::config::GlobalConfig;
+use crate::global_config::GlobalConfig;
 
-pub(crate) const FETCH_LPM_SECURITY_INSIGHTS_KEY: &str = "fetch-lpm-security-insights";
+pub const FETCH_LPM_SECURITY_INSIGHTS_KEY: &str = "fetch-lpm-security-insights";
 
-pub(crate) fn read_fetch_lpm_security_insights(config: &GlobalConfig) -> Result<bool, LpmError> {
+pub fn read_fetch_lpm_security_insights(config: &GlobalConfig) -> Result<bool, LpmError> {
     let Some(_) = config.get_value(FETCH_LPM_SECURITY_INSIGHTS_KEY) else {
         return Ok(true);
     };

@@ -1,31 +1,31 @@
 use lpm_common::LpmError;
 
-use crate::commands::config::GlobalConfig;
+use crate::global_config::GlobalConfig;
 
-pub(crate) const AUTO_INSTALL_LPM_SKILLS_KEY: &str = "auto-install-lpm-skills";
-pub(crate) const LEGACY_NO_SKILLS_KEY: &str = "noSkills";
+pub const AUTO_INSTALL_LPM_SKILLS_KEY: &str = "auto-install-lpm-skills";
+pub const LEGACY_NO_SKILLS_KEY: &str = "noSkills";
 /// The `[skills]` table in `~/.lpm/config.toml`.
-pub(crate) const SKILLS_TABLE: &str = "skills";
+pub const SKILLS_TABLE: &str = "skills";
 /// `[skills] lpm-dev-packages`: install the reviewed skills of `@lpm.dev/*`
 /// dependencies and link them for agents. Replaces the top-level
 /// `auto-install-lpm-skills`, which is still read when this key is absent,
 /// and `noSkills` before it.
-pub(crate) const LPM_DEV_PACKAGES_KEY: &str = "lpm-dev-packages";
+pub const LPM_DEV_PACKAGES_KEY: &str = "lpm-dev-packages";
 /// `[skills] other-packages`: link the skills of npm and other non-LPM.dev
 /// dependencies that a project allows.
-pub(crate) const OTHER_PACKAGES_KEY: &str = "other-packages";
+pub const OTHER_PACKAGES_KEY: &str = "other-packages";
 /// `[skills] security-provider`: the service that checks the skills of npm
 /// and other packages before they link, `none` by default.
-pub(crate) const SECURITY_PROVIDER_KEY: &str = "security-provider";
+pub const SECURITY_PROVIDER_KEY: &str = "security-provider";
 /// The dotted names `lpm config` uses for the settings.
-pub(crate) const LPM_DEV_PACKAGES_SETTING: &str = "skills.lpm-dev-packages";
-pub(crate) const OTHER_PACKAGES_SETTING: &str = "skills.other-packages";
-pub(crate) const SECURITY_PROVIDER_SETTING: &str = "skills.security-provider";
+pub const LPM_DEV_PACKAGES_SETTING: &str = "skills.lpm-dev-packages";
+pub const OTHER_PACKAGES_SETTING: &str = "skills.other-packages";
+pub const SECURITY_PROVIDER_SETTING: &str = "skills.security-provider";
 
 /// Who checks the skills of npm and other packages before LPM links them,
 /// besides LPM's own checks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SecurityProvider {
+pub enum SecurityProvider {
     /// No remote check.
     #[default]
     None,
@@ -34,7 +34,7 @@ pub(crate) enum SecurityProvider {
 }
 
 impl SecurityProvider {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "none" => Some(Self::None),
             "socket" => Some(Self::Socket),
@@ -42,7 +42,7 @@ impl SecurityProvider {
         }
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Socket => "socket",
@@ -52,7 +52,7 @@ impl SecurityProvider {
 
 /// Where the LPM.dev package-skills setting came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LpmDevSkillsSource {
+pub enum LpmDevSkillsSource {
     Skills,
     LegacyAutoInstall,
     LegacyNoSkills,
@@ -60,7 +60,7 @@ pub(crate) enum LpmDevSkillsSource {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum LpmSkillsPreference {
+pub enum LpmSkillsPreference {
     #[default]
     Config,
     Enabled,
@@ -68,7 +68,7 @@ pub(crate) enum LpmSkillsPreference {
 }
 
 impl LpmSkillsPreference {
-    pub(crate) fn from_cli(skills: bool, no_skills: bool) -> Self {
+    pub fn from_cli(skills: bool, no_skills: bool) -> Self {
         match (skills, no_skills) {
             (true, false) => Self::Enabled,
             (false, true) => Self::Disabled,
@@ -76,7 +76,7 @@ impl LpmSkillsPreference {
         }
     }
 
-    pub(crate) fn resolve(self, config: &GlobalConfig) -> Result<bool, LpmError> {
+    pub fn resolve(self, config: &GlobalConfig) -> Result<bool, LpmError> {
         match self {
             Self::Enabled => Ok(true),
             Self::Disabled => Ok(false),
@@ -107,7 +107,7 @@ fn resolve_from_config(config: &GlobalConfig) -> Result<bool, LpmError> {
 /// Whether the user lets projects link the skills of npm and other
 /// non-LPM.dev dependencies: `[skills] other-packages`, on by default. A
 /// project still has to allow each one.
-pub(crate) fn other_package_skills_enabled(config: &GlobalConfig) -> Result<bool, LpmError> {
+pub fn other_package_skills_enabled(config: &GlobalConfig) -> Result<bool, LpmError> {
     let Some(table) = skills_table(config)? else {
         return Ok(true);
     };
@@ -122,7 +122,7 @@ pub(crate) fn other_package_skills_enabled(config: &GlobalConfig) -> Result<bool
 }
 
 /// The security provider `config` names: `[skills] security-provider`.
-pub(crate) fn security_provider(config: &GlobalConfig) -> Result<SecurityProvider, LpmError> {
+pub fn security_provider(config: &GlobalConfig) -> Result<SecurityProvider, LpmError> {
     match skills_table(config)?.and_then(|table| table.get(SECURITY_PROVIDER_KEY)) {
         None => Ok(SecurityProvider::None),
         Some(value) => value
@@ -137,7 +137,7 @@ pub(crate) fn security_provider(config: &GlobalConfig) -> Result<SecurityProvide
 }
 
 /// Whether `config` sets `[skills] security-provider` itself.
-pub(crate) fn security_provider_configured(config: &GlobalConfig) -> bool {
+pub fn security_provider_configured(config: &GlobalConfig) -> bool {
     skills_table(config)
         .ok()
         .flatten()
@@ -145,7 +145,7 @@ pub(crate) fn security_provider_configured(config: &GlobalConfig) -> bool {
 }
 
 /// Writes `[skills] security-provider` into `table`, the whole user config.
-pub(crate) fn write_security_provider(
+pub fn write_security_provider(
     table: &mut toml::map::Map<String, toml::Value>,
     provider: SecurityProvider,
 ) -> Result<(), LpmError> {
@@ -157,7 +157,7 @@ pub(crate) fn write_security_provider(
 }
 
 /// Where the LPM.dev package-skills setting comes from in `config`.
-pub(crate) fn lpm_dev_skills_source(config: &GlobalConfig) -> LpmDevSkillsSource {
+pub fn lpm_dev_skills_source(config: &GlobalConfig) -> LpmDevSkillsSource {
     if skills_table(config)
         .ok()
         .flatten()
@@ -175,7 +175,7 @@ pub(crate) fn lpm_dev_skills_source(config: &GlobalConfig) -> LpmDevSkillsSource
 
 /// Writes the skill settings given into `table`, the whole user config, under
 /// `[skills]`. Writing the LPM.dev one removes the legacy keys it replaces.
-pub(crate) fn write_skill_settings(
+pub fn write_skill_settings(
     table: &mut toml::map::Map<String, toml::Value>,
     lpm_dev_packages: Option<bool>,
     other_packages: Option<bool>,
