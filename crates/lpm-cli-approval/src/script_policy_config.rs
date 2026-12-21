@@ -207,6 +207,10 @@ mod tests {
                 dir.join("security").as_os_str().to_owned(),
             ),
             (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.join("no-managed-policy.toml").into_os_string(),
+            ),
+            (
                 "LPM_TEST_SECURITY_SECRET_HEX",
                 std::ffi::OsString::from(
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

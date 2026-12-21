@@ -966,7 +966,14 @@ mod tests {
         let real_root = root.path().canonicalize().unwrap();
         let child = real_root.join("child");
         std::fs::create_dir(&child).unwrap();
-        let traversal = open_directory_nofollow(&child.join("..").join("child"));
+        // Append `..` via raw OsString so Windows verbatim paths (`\\?\...`)
+        // preserve the parent component instead of normalizing it during join.
+        let mut raw_traversal = child.as_os_str().to_os_string();
+        raw_traversal.push(std::path::MAIN_SEPARATOR_STR);
+        raw_traversal.push("..");
+        raw_traversal.push(std::path::MAIN_SEPARATOR_STR);
+        raw_traversal.push("child");
+        let traversal = open_directory_nofollow(std::path::Path::new(&raw_traversal));
         assert_eq!(
             traversal.err().map(|error| error.kind()),
             Some(std::io::ErrorKind::InvalidInput)
@@ -989,8 +996,10 @@ mod tests {
         let nested = target.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
 
+        // Relative target so `cap-std` would allow following it if
+        // `open_dir_nofollow` ever regressed to `open_dir`.
         let link = real_root.join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::os::unix::fs::symlink("target", &link).unwrap();
 
         assert!(
             open_directory_nofollow(&link).is_err(),

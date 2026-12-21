@@ -403,7 +403,7 @@ fn resolve_chain(
 /// Display-only merge of raw project and global `[sandbox]` tables (used by
 /// `lpm config effective`). This skips security approval and managed floor
 /// enforcement; callers enforcing sandbox posture must use
-/// [`resolve_sandbox_mode_from_chain`] or [`resolve_sandbox_mode_with_security`].
+/// [`resolve_sandbox_mode_from_chain`] or [`resolve_sandbox_mode_from_chain_with_global`].
 pub fn load_sandbox_options_from_tables(
     project: &toml::map::Map<String, toml::Value>,
     global: &lpm_cli_config::GlobalConfig,
@@ -571,6 +571,10 @@ mod tests {
             (
                 "LPM_SECURITY_DIR",
                 dir.path().join(".lpm").join("security").into_os_string(),
+            ),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path().join("no-managed-policy.toml").into_os_string(),
             ),
             (
                 "LPM_TEST_SECURITY_SECRET_HEX",
