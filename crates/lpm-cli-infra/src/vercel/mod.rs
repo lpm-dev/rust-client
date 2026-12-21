@@ -29,7 +29,7 @@ pub fn api_base() -> Result<String, String> {
     else {
         return Ok(API.to_string());
     };
-    if !lpm_cli_self_update::release_lookup::accept_override(&url) {
+    if !lpm_http::accept_https_or_loopback_http_override(&url) {
         return Err(format!(
             "{API_OVERRIDE} must be an HTTPS URL, or HTTP to a loopback address, without credentials"
         ));
@@ -155,23 +155,53 @@ pub struct TokenDescription {
     pub remote_cache: Option<String>,
 }
 
-static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+#[cfg(all(not(test), feature = "test-support"))]
+static DISABLE_POOLING_FOR_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Disables idle connection pooling on the shared Vercel HTTP client for
+/// unit tests in downstream crates. Each test runs its own Tokio runtime, and
+/// a later test's mock server can reuse an earlier port; keeping idle
+/// connections across dropped runtimes would fail requests that should have
+/// reached the new server.
+#[cfg(any(test, feature = "test-support"))]
+pub fn disable_client_pooling_for_tests() {
+    #[cfg(not(test))]
+    DISABLE_POOLING_FOR_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn build_client(disable_pooling: bool) -> Result<reqwest::Client, String> {
     let builder = lpm_http::client_builder()
         .user_agent(lpm_http::USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(REQUEST_TIMEOUT);
-    // Each test runs its own runtime, and a later test's mock server can take
-    // an earlier one's port: an idle connection kept from a runtime that's
-    // gone would then fail a request that should have reached it.
-    #[cfg(test)]
-    let builder = builder.pool_max_idle_per_host(0);
+    let builder = if disable_pooling {
+        builder.pool_max_idle_per_host(0)
+    } else {
+        builder
+    };
     builder
         .build()
         .map_err(|error| format!("failed to initialize the Vercel HTTP client: {error}"))
+}
+
+static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    // Each test runs its own runtime, and a later test's mock server can take
+    // an earlier one's port: an idle connection kept from a runtime that's
+    // gone would then fail a request that should have reached it.
+    build_client(cfg!(test))
 });
 
+#[cfg(all(not(test), feature = "test-support"))]
+static NO_POOL_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| build_client(true));
+
 pub fn client() -> Result<&'static reqwest::Client, String> {
+    #[cfg(all(not(test), feature = "test-support"))]
+    if DISABLE_POOLING_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return NO_POOL_CLIENT.as_ref().map_err(Clone::clone);
+    }
     CLIENT.as_ref().map_err(Clone::clone)
 }
 

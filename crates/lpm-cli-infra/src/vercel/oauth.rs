@@ -87,7 +87,7 @@ pub async fn start_device_login(base: &str, client_id: &str) -> Result<DeviceLog
         |name: &str, default: Duration| body[name].as_u64().map_or(default, Duration::from_secs);
     // The address is opened in the browser, so only a web page will do.
     let page = |uri: String| {
-        if lpm_cli_self_update::release_lookup::accept_override(&uri) {
+        if lpm_http::accept_https_or_loopback_http_override(&uri) {
             Ok(uri)
         } else {
             Err("Vercel's login answer names a page that isn't an HTTPS address".to_string())
@@ -349,7 +349,7 @@ impl OauthSession {
     /// Counts this session's refreshes on `refresh_exchanges` in place of
     /// the process's own tracker.
     #[cfg(test)]
-    pub fn counting_refreshes_on(
+    pub(crate) fn counting_refreshes_on(
         mut self,
         refresh_exchanges: &'static lpm_auth::RefreshExchanges,
     ) -> Self {

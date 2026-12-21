@@ -29,7 +29,6 @@ lpm-sessions = { workspace = true }
 lpm-sigstore = { workspace = true }
 lpm-task = { workspace = true }
 lpm-tunnel = { workspace = true }
-lpm-workspace = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
 cliclack = { workspace = true }
@@ -52,7 +51,6 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 shlex = { workspace = true }
 tempfile = "3"
-time = { workspace = true, features = ["local-offset"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
@@ -72,10 +70,14 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_Shell",
 ] }
 
+[features]
+test-support = []
+
 [dev-dependencies]
 lpm-cli-test-support = { workspace = true }
 lpm-common = { workspace = true, features = ["test-support"] }
 lpm-sigstore = { workspace = true, features = ["test-support"] }
+lpm-workspace = { workspace = true }
 insta = { version = "1", features = ["json"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

@@ -1333,10 +1333,21 @@ exit 0
             return;
         }
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "commands::proxy::proxy_platform::service_execution_tests::windows_uninstall_keeps_manager_progress_off_stdout", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
+            .args([
+                "--exact",
+                "proxy::proxy_platform::service_execution_tests::windows_uninstall_keeps_manager_progress_off_stdout",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
         assert!(output.status.success());
-        assert!(!String::from_utf8_lossy(&output.stdout).contains(MARKER));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("1 passed"),
+            "subprocess filter must execute the target test, got stdout:\n{stdout}"
+        );
+        assert!(!stdout.contains(MARKER));
     }
 }
 

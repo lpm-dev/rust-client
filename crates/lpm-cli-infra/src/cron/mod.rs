@@ -2,9 +2,9 @@
 //! per-user OS scheduler dispatcher (`dev.lpm.cron`, `lpm-cron.timer`, or
 //! `\LPM Cron (<SID>)`).
 
-pub mod ops;
+mod ops;
 pub mod platform;
-pub mod runner;
+mod runner;
 pub mod tick;
 
 use crate::cron_args::{

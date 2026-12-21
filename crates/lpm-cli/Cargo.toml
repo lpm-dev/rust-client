@@ -73,7 +73,6 @@ cvss = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 reqwest = { workspace = true }
-http = { workspace = true }
 httpdate = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
@@ -221,6 +220,7 @@ flate2 = { workspace = true }
 lpm-cli-test-support = { workspace = true }
 lpm-cli-approval = { workspace = true, features = ["test-support"] }
 lpm-cli-config = { workspace = true, features = ["test-support"] }
+lpm-cli-infra = { workspace = true, features = ["test-support"] }
 lpm-cli-self-update = { workspace = true, features = ["test-support"] }
 lpm-sigstore = { workspace = true, features = ["test-support"] }
 p256 = { workspace = true }

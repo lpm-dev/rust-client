@@ -307,13 +307,13 @@ pub struct InternalCertStoreArgs {
 /// What `internal-cert-store`'s arguments ask for.
 #[cfg(windows)]
 #[derive(Debug, PartialEq, Eq)]
-enum CertStoreRequest {
+pub enum CertStoreRequest {
     Add { der: Vec<u8>, sha256: String },
     Remove { sha1: String },
 }
 
 #[cfg(windows)]
-fn cert_store_request(
+pub fn cert_store_request(
     action: CertStoreAction,
     certificate: Option<&str>,
     sha256: Option<&str>,
@@ -373,7 +373,7 @@ pub fn change_windows_root_store_through_helper(
 /// elevated helper opens no file, which a link could lead to a network
 /// share where it would sign in as the administrator who approved it.
 #[cfg(windows)]
-fn internal_cert_store_args(
+pub fn internal_cert_store_args(
     change: &lpm_cert::trust::WindowsRootStoreChange,
 ) -> Result<Vec<String>, LpmError> {
     use base64::Engine as _;
@@ -584,7 +584,7 @@ mod tests {
     use super::*;
 
     /// The elevated helper gets back the change it was asked to make,
-    /// through ShellExecute's command line and LPM's own parsing.
+    /// through ShellExecute's command line and `InternalCertStoreArgs` parsing.
     #[cfg(windows)]
     #[test]
     fn the_cert_store_helper_gets_the_change_it_was_asked_for() {
