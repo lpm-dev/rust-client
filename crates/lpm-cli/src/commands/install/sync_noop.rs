@@ -276,7 +276,7 @@ pub(crate) fn is_up_to_date(
         Some(project_lockfile)
     };
 
-    crate::release_plan::ensure_no_pending_release_transaction(project_dir)?;
+    super::host::install_host().ensure_no_pending_release_transaction(project_dir)?;
     super::validation::validate_project_layout(project_dir)?;
     super::setup::check_project_policy(
         &global,
@@ -1906,7 +1906,7 @@ pub(crate) fn try_workspace_up_to_date(
         return Ok(None);
     }
 
-    crate::release_plan::ensure_no_pending_release_transaction(workspace_root)?;
+    super::host::install_host().ensure_no_pending_release_transaction(workspace_root)?;
     super::validation::validate_project_layout(workspace_root)?;
     super::setup::check_project_policy(
         &global,
@@ -2209,27 +2209,12 @@ fn skills_ready(
     global: &lpm_cli_config::GlobalConfig,
     importers: &[std::path::PathBuf],
 ) -> bool {
-    let Ok(settings) = crate::dependency_skills::Settings::from_config(global) else {
-        return false;
-    };
-    let lpm_dev_packages = settings.lpm_dev_packages;
-    (!lpm_dev_packages
-        || crate::commands::skills::package::materialization_complete(project_dir, package_json))
-        && crate::commands::skills::project_skills_ready(project_dir)
-        && importers
-            .iter()
-            .filter(|importer| importer.as_path() != project_dir)
-            .all(|member| {
-                (!lpm_dev_packages
-                    || crate::commands::skills::package::added_sources_materialized(member))
-                    && crate::commands::skills::project_skills_ready(member)
-            })
-        && crate::dependency_skills::links_ready_for_manifest_text(
-            project_dir,
-            package_json,
-            settings,
-            importers,
-        )
+    super::host::install_host().skills_ready_for_sync_noop(
+        project_dir,
+        package_json,
+        global,
+        importers,
+    )
 }
 
 #[cfg(test)]

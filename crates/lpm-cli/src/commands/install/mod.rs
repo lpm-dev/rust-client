@@ -33,6 +33,8 @@ mod fetch_overlap;
 mod firewall;
 mod github_source;
 mod gitignore;
+pub mod host;
+pub use host::register_install_host;
 mod lifecycle;
 mod linking;
 pub(crate) use linking::security_policy_with_workspace_denials;
@@ -57,12 +59,14 @@ pub(crate) mod root_versions;
 mod setup;
 mod skills;
 pub(crate) mod socket_firewall;
-pub(crate) use skills::{FetchedPackageSkills, fetch_published_skills};
+pub(crate) use crate::commands::install_host::{
+    FetchedPackageSkills, attach_dependency_skills, fetch_published_skills,
+    reconcile_dependency_skills,
+};
 mod source_resolution;
 pub(crate) use source_resolution::{LinkFolder, link_target};
 mod state;
 mod strict_deps;
-mod swift;
 pub(crate) mod sync_noop;
 mod test_support;
 #[cfg(test)]
@@ -76,8 +80,8 @@ mod workspace_project_state;
 mod workspace_resolution;
 pub use workspace_resolution::register_allocator_trimmer;
 
-pub(crate) use accounting::InstallCompletion;
 use accounting::*;
+pub(crate) use accounting::{InstallCompletion, PoolAttribution};
 use catalog::*;
 use concurrency::*;
 pub(crate) use fetch::resolve_tarball_url;
@@ -142,7 +146,6 @@ pub(crate) use source_resolution::registry_source_url_for;
 use source_resolution::*;
 use state::*;
 pub(crate) use state::{UnrepeatableInstall, dev_dependency_engine_key};
-use swift::*;
 use test_support::{
     maybe_test_audit_after_install_should_fail, maybe_test_panic,
     maybe_test_pause_before_local_materialization,
@@ -1171,15 +1174,19 @@ pub(crate) async fn run_with_options_with_lpm_root(
     .await;
     let report = report_capture::take(&capture);
     if let Ok(completion) = &result {
-        let reconciled =
-            reconcile_dependency_skills(project_dir, lpm_skills_preference, omit_policy, offline);
+        let reconciled = host::install_host().reconcile_dependency_skills(
+            project_dir,
+            lpm_skills_preference,
+            omit_policy,
+            offline,
+        );
         if completion.is_confirmed() {
             match report {
                 Some(mut report) => {
-                    attach_dependency_skills(&mut report, &reconciled);
+                    reconciled.attach_to_json(&mut report);
                     report_capture::emit_install_json(&report);
                 }
-                None if !json_output => crate::dependency_skills::print_report(&reconciled),
+                None if !json_output => reconciled.print(),
                 None => {}
             }
         }
@@ -1419,59 +1426,6 @@ pub(crate) fn dependency_skills_deferred() -> bool {
     DEPENDENCY_SKILLS_DEFERRED.try_with(|_| ()).is_ok()
 }
 
-/// Reconciles the dependency skills of the project at `project_dir`, at
-/// its workspace root in a workspace, after an install that left out
-/// `omitted` and ran `offline` or not. Never fails: what goes wrong is a
-/// warning in the report.
-pub(crate) fn reconcile_dependency_skills(
-    project_dir: &Path,
-    preference: crate::lpm_skills_config::LpmSkillsPreference,
-    omitted: InstallOmitPolicy,
-    offline: bool,
-) -> crate::dependency_skills::ReconcileReport {
-    let root = crate::dependency_skills::skills_root(project_dir);
-    if !crate::dependency_skills::may_have_skill_work(&root) {
-        return crate::dependency_skills::ReconcileReport::default();
-    }
-    match crate::dependency_skills::Settings::resolve(preference) {
-        Ok(Some(settings)) => crate::dependency_skills::reconcile_project(
-            &root,
-            settings.omitting(omitted).offline(offline),
-        ),
-        Ok(None) => crate::dependency_skills::ReconcileReport::default(),
-        Err(error) => crate::dependency_skills::ReconcileReport {
-            warnings: vec![format!("dependency skills were not linked: {error}")],
-            ..Default::default()
-        },
-    }
-}
-
-/// Adds what reconciling dependency skills did to a command's JSON
-/// `report`: a `dependency_skills` block when anything is linked or
-/// changed, and its warnings to the report's `warnings`.
-pub(crate) fn attach_dependency_skills(
-    report: &mut serde_json::Value,
-    reconciled: &crate::dependency_skills::ReconcileReport,
-) {
-    if !reconciled.is_quiet() || reconciled.unchanged > 0 {
-        report["dependency_skills"] = crate::dependency_skills::report_json(reconciled);
-    }
-    if reconciled.warnings.is_empty() {
-        return;
-    }
-    let warnings = reconciled
-        .warnings
-        .iter()
-        .map(|warning| serde_json::Value::String(warning.clone()));
-    match report
-        .get_mut("warnings")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        Some(existing) => existing.extend(warnings),
-        None => report["warnings"] = serde_json::Value::Array(warnings.collect()),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_install_pipeline(
     client: &RegistryClient,
@@ -1597,7 +1551,7 @@ async fn run_install_pipeline(
             )));
         }
     }
-    crate::release_plan::ensure_no_pending_release_transaction(&transaction_root)?;
+    host::install_host().ensure_no_pending_release_transaction(&transaction_root)?;
     validation::validate_project_layout(project_dir)?;
     if expectations
         .dedupe_options
@@ -4346,35 +4300,31 @@ async fn run_with_options_under_store_lock(
     // informational only, per the opt-in contract. Errors degrade to
     // `None` and the install pipeline carries on. The error is logged
     // for operators tailing `LPM_LOG`.
-    let audit_summary_for_envelope: Option<crate::commands::audit::AuditCounts> =
-        if audit_after_install {
-            let audit_start = std::time::Instant::now();
-            let summary = if maybe_test_audit_after_install_should_fail() {
-                tracing::warn!(
-                    "audit-after-install failed: test-injected failure \
+    let audit_summary_for_envelope: Option<host::InstallAuditSummary> = if audit_after_install {
+        let audit_start = std::time::Instant::now();
+        let summary = if maybe_test_audit_after_install_should_fail() {
+            tracing::warn!(
+                "audit-after-install failed: test-injected failure \
                  (LPM_TEST_AUDIT_AFTER_INSTALL_FAIL=1)"
-                );
-                None
-            } else {
-                match crate::commands::audit::run_install_summary(
-                    client,
-                    project_dir,
-                    store_version,
-                )
-                .await
-                {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        tracing::warn!("audit-after-install failed: {e}");
-                        None
-                    }
-                }
-            };
-            wf_tail_audit_after_install_ms = audit_start.elapsed().as_millis();
-            summary
-        } else {
+            );
             None
+        } else {
+            match host::install_host()
+                .run_audit_install_summary(client, project_dir, store_version)
+                .await
+            {
+                Ok(opt) => opt,
+                Err(e) => {
+                    tracing::warn!("audit-after-install failed: {e}");
+                    None
+                }
+            }
         };
+        wf_tail_audit_after_install_ms = audit_start.elapsed().as_millis();
+        summary
+    } else {
+        None
+    };
 
     let attribution = report_pool_install_attribution(
         arc_client.as_ref(),

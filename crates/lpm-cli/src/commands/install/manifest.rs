@@ -1388,40 +1388,70 @@ pub(super) async fn resolve_lpm_install_preflight(
     }
 }
 
-struct RoutedSwiftPackage {
-    name: lpm_common::PackageName,
-    version: String,
-    metadata: lpm_registry::VersionMetadata,
-    requirement: crate::swift_manifest::SwiftRequirement,
+fn intent_to_range_string(intent: &crate::save_spec::UserSaveIntent) -> String {
+    use crate::save_spec::UserSaveIntent;
+    match intent {
+        UserSaveIntent::Bare | UserSaveIntent::Wildcard => "*".to_string(),
+        UserSaveIntent::Exact(s)
+        | UserSaveIntent::Range(s)
+        | UserSaveIntent::DistTag(s)
+        | UserSaveIntent::Workspace(s) => s.clone(),
+    }
+}
+
+/// Resolve the user-specified version range against a package's available versions.
+///
+/// When the user specifies a version (e.g., `@1.0.0` or `@^2.0.0`), find the best
+/// matching version from metadata. When no version is specified (`*`), fall back to
+/// `latest_ver`.
+pub(super) fn resolve_version_from_spec<'a>(
+    range_spec: &str,
+    metadata: &'a lpm_registry::PackageMetadata,
+    latest_ver: &'a str,
+) -> Result<&'a str, LpmError> {
+    if range_spec == "*" {
+        return Ok(latest_ver);
+    }
+
+    if let Some(tagged_version) = metadata.dist_tags.get(range_spec) {
+        return Ok(tagged_version.as_str());
+    }
+
+    let range = lpm_semver::VersionReq::parse(range_spec).map_err(|_| {
+        LpmError::InvalidVersionRange(format!("invalid version range: {range_spec}"))
+    })?;
+
+    let mut parsed_versions: Vec<(lpm_semver::Version, &str)> = metadata
+        .versions
+        .keys()
+        .filter_map(|v_str| {
+            lpm_semver::Version::parse(v_str)
+                .ok()
+                .map(|v| (v, v_str.as_str()))
+        })
+        .collect();
+
+    parsed_versions.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let best = parsed_versions.iter().rev().find(|(v, _)| range.matches(v));
+
+    match best {
+        Some((_, ver_str)) => Ok(ver_str),
+        None => Err(LpmError::NotFound(format!(
+            "no version matching {range_spec} found (available: {})",
+            metadata
+                .versions
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
 }
 
 enum RoutedExplicitPackage {
     JavaScript(String),
-    Swift(Box<RoutedSwiftPackage>),
-}
-
-enum SwiftInstallLocation {
-    Spm { manifest_path: PathBuf },
-    Xcode { xcodeproj_path: PathBuf },
-}
-
-fn selected_swift_install_locations(
-    member_manifests: &[PathBuf],
-) -> Result<Vec<SwiftInstallLocation>, LpmError> {
-    let locations = member_manifests
-        .iter()
-        .map(|package_json| {
-            let root = crate::commands::install_targets::install_root_for(package_json);
-            let manifest_path = root.join("Package.swift");
-            if manifest_path.is_file() {
-                return Ok(Some(SwiftInstallLocation::Spm { manifest_path }));
-            }
-            crate::xcode_project::find_xcodeproj_in_directory(root).map(|project| {
-                project.map(|xcodeproj_path| SwiftInstallLocation::Xcode { xcodeproj_path })
-            })
-        })
-        .collect::<Result<Vec<_>, LpmError>>()?;
-    Ok(locations.into_iter().flatten().collect())
+    Swift(Box<super::host::RoutedSwiftPackage>),
 }
 
 fn matching_workspace_version(
@@ -1544,7 +1574,7 @@ async fn route_explicit_packages(
     save_flags: crate::save_spec::SaveFlags,
     source_targets: &[std::collections::HashSet<String>],
     before_cutoff_nanos: Option<i128>,
-) -> Result<(Vec<String>, Vec<RoutedSwiftPackage>), LpmError> {
+) -> Result<(Vec<String>, Vec<super::host::RoutedSwiftPackage>), LpmError> {
     use futures::{StreamExt as _, TryStreamExt as _};
 
     let packages = crate::save_spec::normalize_explicit_package_specs(packages)?;
@@ -1579,7 +1609,7 @@ async fn route_explicit_packages(
                     lpm_common::sanitize_terminal_inline(&name),
                 )));
             }
-            let requirement = swift_requirement_for_install(
+            super::host::install_host().validate_swift_requirement(
                 &intent,
                 &resolved_version,
                 save_flags,
@@ -1587,11 +1617,11 @@ async fn route_explicit_packages(
             )?;
             Ok((
                 index,
-                RoutedExplicitPackage::Swift(Box::new(RoutedSwiftPackage {
+                RoutedExplicitPackage::Swift(Box::new(super::host::RoutedSwiftPackage {
                     name: package_name,
                     version: resolved_version,
                     metadata: version_metadata.clone(),
-                    requirement,
+                    intent,
                 })),
             ))
         })
@@ -1713,81 +1743,23 @@ pub async fn run_add_packages(
         let swift_report = if swift_packages.is_empty() {
             None
         } else {
-            let manifest_path = crate::swift_manifest::find_package_swift(project_dir);
-            let xcodeproj_path = crate::xcode_project::find_xcodeproj(project_dir)?;
-            let mut required_paths = Vec::new();
-            let mut optional_paths = Vec::new();
-            let mut rollback_dirs = Vec::new();
-            if let Some(manifest) = manifest_path.as_ref() {
-                required_paths.push(manifest.clone());
-                optional_paths.push(manifest.with_file_name("Package.resolved"));
-            } else if let Some(xcodeproj) = xcodeproj_path.as_ref() {
-                required_paths.push(xcodeproj.join("project.pbxproj"));
-                optional_paths.extend([
-                    crate::xcode_project::project_backup_path(xcodeproj),
-                    crate::xcode_project::legacy_project_backup_path(xcodeproj),
-                ]);
-                optional_paths.extend(
-                    crate::xcode_project::native::containers(project_dir, xcodeproj)?
-                        .iter()
-                        .map(|container| container.lockfile()),
-                );
-                let project_root = xcodeproj.parent().unwrap_or(project_dir);
-                let wrapper_root = project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH);
-                optional_paths.push(wrapper_root.join("Package.swift"));
-                optional_paths.push(wrapper_root.join("Package.resolved"));
-                optional_paths.push(wrapper_root.join("Sources/LPMDependencies/Exports.swift"));
-                rollback_dirs.extend([
-                    wrapper_root.join("Sources/LPMDependencies"),
-                    wrapper_root.join("Sources"),
-                    wrapper_root.clone(),
-                    project_root.join("Packages"),
-                ]);
-            } else {
-                return Err(LpmError::ProjectFile(
-                    "No Package.swift or .xcodeproj found. Initialize a Swift project first."
-                        .into(),
-                ));
-            }
-            let required_refs = required_paths
-                .iter()
-                .map(PathBuf::as_path)
-                .collect::<Vec<_>>();
-            let optional_refs = optional_paths
-                .iter()
-                .map(PathBuf::as_path)
-                .collect::<Vec<_>>();
-            let mut transaction = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
-                &required_refs,
-                &optional_refs,
-                &[],
-            )?;
-            transaction.remove_dirs_on_rollback(rollback_dirs);
-            let requests = swift_packages
-                .iter()
-                .map(|package| SwiftInstallRequest {
-                    name: &package.name,
-                    version: &package.version,
-                    ver_meta: &package.metadata,
-                    requirement: package.requirement.clone(),
-                })
-                .collect::<Vec<_>>();
-            let installed = run_swift_install_batch(
-                project_dir,
-                &requests,
-                SwiftInstallOptions {
-                    yes,
-                    force,
-                    json_output,
-                    audit_after_install,
-                    client,
-                    before_cutoff_nanos: effective_before_cutoff_nanos,
-                },
-            )
-            .await?;
+            let installed = super::host::install_host()
+                .install_swift_in_project(
+                    project_dir,
+                    &swift_packages,
+                    super::host::SwiftBatchInstallOptions {
+                        save_flags,
+                        yes,
+                        force,
+                        json_output,
+                        audit_after_install,
+                        client,
+                        before_cutoff_nanos: effective_before_cutoff_nanos,
+                    },
+                )
+                .await?;
             completion.merge(installed.completion);
-
-            swift_transaction = Some(transaction);
+            swift_transaction = Some(installed.transaction);
             Some(installed.report)
         };
 
@@ -1991,7 +1963,7 @@ pub async fn run_add_packages(
         let (requested, javascript_completion) = javascript_result?;
         completion.merge(javascript_completion);
         let dependency_skills = reconciles_skills.then(|| {
-            super::reconcile_dependency_skills(
+            super::host::install_host().reconcile_dependency_skills(
                 project_dir,
                 lpm_skills_preference,
                 omit_policy,
@@ -2000,10 +1972,10 @@ pub async fn run_add_packages(
         });
         if !json_output && completion.is_confirmed() {
             if let Some(reconciled) = &dependency_skills {
-                crate::dependency_skills::print_report(reconciled);
+                reconciled.print();
             }
             let requested: Vec<&str> = requested.iter().map(String::as_str).collect();
-            crate::dependency_skills::print_unlinked_skill_hints(
+            super::host::install_host().print_unlinked_skill_hints(
                 project_dir,
                 &requested,
                 lpm_skills_preference,
@@ -2018,7 +1990,7 @@ pub async fn run_add_packages(
             if let (Some(report), Some(reconciled)) =
                 (javascript_report.as_mut(), dependency_skills.as_ref())
             {
-                super::attach_dependency_skills(report, reconciled);
+                reconciled.attach_to_json(report);
             }
             let report = match (swift_report, javascript_report) {
                 (Some(swift), Some(javascript)) => serde_json::json!({
@@ -2246,134 +2218,29 @@ pub async fn run_install_filtered_add(
             save_flags,
             &source_targets,
         )?;
-        let swift_locations = selected_swift_install_locations(&targets.member_manifests)?;
-        if !swift_packages.is_empty() && swift_locations.is_empty() {
-            return Err(LpmError::ProjectFile(
-            "the selected workspace targets do not contain a Package.swift or .xcodeproj for the requested Swift package"
-                .into(),
-        ));
-        }
-
-        if !swift_packages.is_empty() {
-            for location in &swift_locations {
-                match location {
-                    SwiftInstallLocation::Spm { manifest_path } => {
-                        crate::commands::swift_registry::preflight_configuration(
-                            client.base_url(),
-                            manifest_path.parent().unwrap_or(cwd),
-                        )?
-                    }
-                    SwiftInstallLocation::Xcode { xcodeproj_path } => {
-                        crate::commands::swift_registry::preflight_xcode_configuration(
-                            client.base_url(),
-                            &xcodeproj_path
-                                .parent()
-                                .unwrap_or(cwd)
-                                .join(crate::swift_manifest::LPM_DEPS_REL_PATH),
-                            &crate::xcode_project::native::containers(cwd, xcodeproj_path)?,
-                        )?
-                    }
-                }
-            }
-        }
-
-        let mut swift_transaction = if swift_packages.is_empty() {
-            None
-        } else {
-            let mut required_paths = Vec::new();
-            let mut optional_paths = Vec::new();
-            let mut rollback_dirs = Vec::new();
-            for location in &swift_locations {
-                match location {
-                    SwiftInstallLocation::Spm { manifest_path } => {
-                        required_paths.push(manifest_path.clone());
-                        optional_paths.push(manifest_path.with_file_name("Package.resolved"));
-                    }
-                    SwiftInstallLocation::Xcode { xcodeproj_path } => {
-                        required_paths.push(xcodeproj_path.join("project.pbxproj"));
-                        optional_paths.extend([
-                            crate::xcode_project::project_backup_path(xcodeproj_path),
-                            crate::xcode_project::legacy_project_backup_path(xcodeproj_path),
-                        ]);
-                        optional_paths.extend(
-                            crate::xcode_project::native::containers(cwd, xcodeproj_path)?
-                                .iter()
-                                .map(|container| container.lockfile()),
-                        );
-                        let project_root = xcodeproj_path.parent().unwrap_or(cwd);
-                        let wrapper_root =
-                            project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH);
-                        optional_paths.extend([
-                            wrapper_root.join("Package.swift"),
-                            wrapper_root.join("Package.resolved"),
-                            wrapper_root.join("Sources/LPMDependencies/Exports.swift"),
-                        ]);
-                        rollback_dirs.extend([
-                            wrapper_root.join("Sources/LPMDependencies"),
-                            wrapper_root.join("Sources"),
-                            wrapper_root,
-                            project_root.join("Packages"),
-                        ]);
-                    }
-                }
-            }
-            required_paths.sort();
-            required_paths.dedup();
-            optional_paths.sort();
-            optional_paths.dedup();
-            let required = required_paths
-                .iter()
-                .map(PathBuf::as_path)
-                .collect::<Vec<_>>();
-            let optional = optional_paths
-                .iter()
-                .map(PathBuf::as_path)
-                .collect::<Vec<_>>();
-            let mut transaction = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
-                &required,
-                &optional,
-                &[],
-            )?;
-            transaction.remove_dirs_on_rollback(rollback_dirs);
-            Some(transaction)
-        };
-        let requests = swift_packages
-            .iter()
-            .map(|package| SwiftInstallRequest {
-                name: &package.name,
-                version: &package.version,
-                ver_meta: &package.metadata,
-                requirement: package.requirement.clone(),
-            })
-            .collect::<Vec<_>>();
-        let options = SwiftInstallOptions {
-            yes,
-            force,
-            json_output,
-            audit_after_install,
-            client,
-            before_cutoff_nanos: effective_before_cutoff_nanos,
-        };
         let mut completion = InstallCompletion::confirmed();
-        let mut swift_reports = Vec::with_capacity(swift_locations.len());
-        for location in &swift_locations {
-            let installed = match location {
-                SwiftInstallLocation::Spm { manifest_path } => {
-                    let manifest_dir = manifest_path.parent().ok_or_else(|| {
-                        LpmError::Internal(format!(
-                            "selected Swift manifest has no parent directory: {}",
-                            manifest_path.display()
-                        ))
-                    })?;
-                    run_swift_install_spm_batch(manifest_dir, manifest_path, &requests, options)
-                        .await?
-                }
-                SwiftInstallLocation::Xcode { xcodeproj_path } => {
-                    run_swift_install_xcode_batch(cwd, xcodeproj_path, &requests, options).await?
-                }
-            };
+        let mut swift_transaction = None;
+        let mut swift_reports = Vec::new();
+        if !swift_packages.is_empty() {
+            let installed = super::host::install_host()
+                .install_swift_in_workspace_targets(
+                    cwd,
+                    &targets.member_manifests,
+                    &swift_packages,
+                    super::host::SwiftBatchInstallOptions {
+                        save_flags,
+                        yes,
+                        force,
+                        json_output,
+                        audit_after_install,
+                        client,
+                        before_cutoff_nanos: effective_before_cutoff_nanos,
+                    },
+                )
+                .await?;
             completion.merge(installed.completion);
-            swift_reports.push(installed.report);
+            swift_transaction = Some(installed.transaction);
+            swift_reports = installed.reports;
         }
 
         if js_packages.is_empty() {
@@ -2986,7 +2853,7 @@ pub async fn run_install_filtered_add(
             workspace_lockfile::commit_manifest_transaction(transaction);
         }
         let dependency_skills = reconciles_skills.then(|| {
-            super::reconcile_dependency_skills(
+            super::host::install_host().reconcile_dependency_skills(
                 &workspace_root_for_config,
                 lpm_skills_preference,
                 omit_policy,
@@ -3001,11 +2868,11 @@ pub async fn run_install_filtered_add(
                     "javascript": javascript_reports,
                 });
                 if let Some(reconciled) = &dependency_skills {
-                    super::attach_dependency_skills(&mut report, reconciled);
+                    reconciled.attach_to_json(&mut report);
                 }
                 report_capture::emit_install_json(&report);
             } else if let Some(reconciled) = &dependency_skills {
-                crate::dependency_skills::print_report(reconciled);
+                reconciled.print();
             }
         }
         Ok(completion)

@@ -42,7 +42,6 @@ pub(crate) use osv::query_vulnerable_versions;
 pub(crate) use policy::AuditLevel;
 pub use secrets::run_secrets;
 pub use signatures::run_signatures;
-pub use types::AuditCounts;
 
 /// Popular npm package names that could be confused with LPM package names.
 /// This is a curated list of the most-downloaded npm packages. A package

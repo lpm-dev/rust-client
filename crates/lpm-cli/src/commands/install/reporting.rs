@@ -32,7 +32,7 @@ pub(super) struct OnlineInstallReportInput<'a> {
     pub(super) blocked_capture: &'a crate::build_state::BlockedSetCapture,
     pub(super) install_provenance_status_map:
         &'a HashMap<(String, String), lpm_common::ProvenanceStatus>,
-    pub(super) audit_summary_for_envelope: &'a Option<crate::commands::audit::AuditCounts>,
+    pub(super) audit_summary_for_envelope: &'a Option<super::host::InstallAuditSummary>,
     pub(super) force_security_floor: bool,
     pub(super) timing_detail_mode: TimingDetailMode,
     pub(super) resolve_ms: u128,
@@ -687,8 +687,8 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
                 );
             }
         }
-        if let Some(counts) = audit_summary_for_envelope {
-            json["audit_summary"] = serde_json::to_value(counts).unwrap_or(serde_json::Value::Null);
+        if let Some(summary) = audit_summary_for_envelope {
+            json["audit_summary"] = summary.json.clone();
         }
         crate::security_floor::attach_security_posture(&mut json, force_security_floor);
         report_capture::emit_install_json(&json);
@@ -872,8 +872,8 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         // Audit-after-install advisory. Yellow `!` line; vulnerability
         // count goes red when non-zero. Computed above before the
         // human/JSON branch split so both surfaces agree.
-        if let Some(counts) = audit_summary_for_envelope {
-            crate::commands::audit::print_install_summary(counts, true);
+        if let Some(summary) = audit_summary_for_envelope {
+            summary.print(true);
         }
 
         if verbose {
