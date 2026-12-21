@@ -72,7 +72,7 @@ mod tests {
                 .path()
                 .join("cache/metadata/sigstore-trust.json")
                 .exists(),
-            "unit tests must not read or write the trust store cache file"
+            "isolated trust store must not write a cache file"
         );
     }
 }

@@ -64,6 +64,7 @@ jobs:
           cargo test --locked -p lpm-auth --lib lone_wrong_auth_key_does_not_claim_the_credential_store
       - name: Native updater tests
         if: always()
+        shell: bash
         run: |
           cargo test --locked -p lpm-cli-self-update --lib -- --test-threads=1
           cargo test --locked -p lpm-cli --bin lpm-rs self_update -- --test-threads=1

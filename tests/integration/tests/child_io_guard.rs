@@ -874,7 +874,8 @@ impl ChildIoAudit {
     fn new(relative: String) -> Self {
         Self {
             in_child_io: relative.starts_with("crates/lpm-runner/src/child_io/"),
-            in_sandbox: relative.starts_with("crates/lpm-sandbox/src/"),
+            in_sandbox: relative.starts_with("crates/lpm-sandbox/src/")
+                && relative != "crates/lpm-sandbox/src/process_tree.rs",
             in_runner: relative.starts_with("crates/lpm-runner/src/"),
             in_cli: relative.starts_with("crates/lpm-cli/src/")
                 || relative.starts_with("crates/lpm-sigstore/src/")
