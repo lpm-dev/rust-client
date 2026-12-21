@@ -5,10 +5,13 @@ use super::cache::{
     watch_task,
 };
 use super::format::{
-    TaskOutputPolicy, TaskResult, TaskRunReport, format_run_failure_detail, print_captured_stderr,
-    print_json_summary, print_results_summary, print_task_result, print_task_stdout, task_failure,
+    TaskOutputPolicy, TaskResult, TaskRunReport, failure_tail_from_error,
+    format_run_failure_detail, print_captured_stderr, print_json_summary, print_results_summary,
+    print_task_result, print_task_stdout, task_failure,
 };
-use super::task::{is_meta_task, run_task, run_task_captured_with_reserved_stdout};
+use super::task::{
+    is_meta_task, run_task, run_task_buffered_with_config, run_task_captured_with_reserved_stdout,
+};
 use crate::install_ui;
 use lpm_common::LpmError;
 use lpm_runner::bin_path::ManagedRuntimeHint;
@@ -62,6 +65,8 @@ pub(super) fn run_tasks_sequential(
                 duration: std::time::Duration::ZERO,
                 cached: false,
                 skipped: true,
+                failure_tail: None,
+                rerun_command: None,
             });
             print_task_result(results.last().unwrap());
             failed_tasks.insert(script.clone());
@@ -96,6 +101,8 @@ pub(super) fn run_tasks_sequential(
                 duration: start.elapsed(),
                 cached: false,
                 skipped: false,
+                failure_tail: None,
+                rerun_command: None,
             });
             print_task_result(results.last().unwrap());
             continue;
@@ -139,6 +146,8 @@ pub(super) fn run_tasks_sequential(
                 duration: start.elapsed(),
                 cached: true,
                 skipped: false,
+                failure_tail: None,
+                rerun_command: None,
             });
             let context = cache_context.as_ref().ok_or_else(|| {
                 LpmError::Task(format!("cache context missing for task '{script}'"))
@@ -165,7 +174,62 @@ pub(super) fn run_tasks_sequential(
         let task_start = std::time::Instant::now();
 
         // Resolve command: lpm.json task command > package.json script
-        let run_result = if caching_enabled || json_output {
+        let run_result = if json_output {
+            match run_task_buffered_with_config(
+                project_dir,
+                script,
+                extra_args,
+                env_mode,
+                tasks,
+                bin_hint,
+                lpm_config,
+            ) {
+                Ok(captured) => {
+                    if !captured.stdout.is_empty() {
+                        print_task_stdout(&captured.stdout, true);
+                    }
+                    if !captured.stderr.is_empty() {
+                        print_captured_stderr(&captured.stderr);
+                    }
+                    let duration_ms = task_start.elapsed().as_millis() as u64;
+                    if let (Some(context), Some(task)) = (&cache_context, &task_marker)
+                        && let Some(identity) = try_cache_store_with_context(
+                            CacheStoreRequest {
+                                task,
+                                project_dir,
+                                workspace_contract,
+                                script_name: script,
+                                env_mode,
+                                extra_args,
+                                bin_hint,
+                                duration_ms,
+                                stdout: &captured.stdout,
+                                stderr: &captured.stderr,
+                            },
+                            context,
+                        )
+                    {
+                        cache_identities.insert(script.clone(), identity);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    match &e {
+                        LpmError::ScriptWithOutput { stdout, stderr, .. }
+                        | LpmError::ScriptPhase { stdout, stderr, .. } => {
+                            if !stdout.is_empty() {
+                                print_task_stdout(stdout, true);
+                            }
+                            if !stderr.is_empty() {
+                                print_captured_stderr(stderr);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Err(e)
+                }
+            }
+        } else if caching_enabled {
             match run_task_captured_with_reserved_stdout(
                 project_dir,
                 script,
@@ -173,7 +237,7 @@ pub(super) fn run_tasks_sequential(
                 env_mode,
                 tasks,
                 bin_hint,
-                json_output,
+                false,
                 lpm_config,
             ) {
                 Ok(captured) => {
@@ -224,11 +288,14 @@ pub(super) fn run_tasks_sequential(
                     duration: start.elapsed(),
                     cached: false,
                     skipped: false,
+                    failure_tail: None,
+                    rerun_command: None,
                 });
                 print_task_result(results.last().unwrap());
             }
             Err(error) => {
                 let (exit_code, phase) = task_failure(&error);
+                let failure_tail = failure_tail_from_error(&error);
                 install_ui::detail_line(format_run_failure_detail(script, &error));
                 results.push(TaskResult {
                     name: script.clone(),
@@ -238,6 +305,8 @@ pub(super) fn run_tasks_sequential(
                     duration: start.elapsed(),
                     cached: false,
                     skipped: false,
+                    failure_tail,
+                    rerun_command: Some(format!("lpm run {script}")),
                 });
                 print_task_result(results.last().unwrap());
                 failed_tasks.insert(script.clone());
@@ -253,6 +322,8 @@ pub(super) fn run_tasks_sequential(
                             duration: std::time::Duration::ZERO,
                             cached: false,
                             skipped: true,
+                            failure_tail: None,
+                            rerun_command: None,
                         });
                         print_task_result(results.last().unwrap());
                     }

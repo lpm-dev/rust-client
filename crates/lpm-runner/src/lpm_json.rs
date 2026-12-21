@@ -114,6 +114,12 @@ pub struct LpmJsonConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub root_content_digest: Option<[u8; 32]>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub task_fields_set: HashMap<String, TaskConfigFieldsSet>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub inherited_from_workspace_root: Option<std::path::PathBuf>,
 
     /// Optional advisory broker conversion hints (`key -> { presetId, reason? }`).
     /// Strictly preset-ID-only: Vault loads hosts, placements, and trust roots
@@ -794,7 +800,94 @@ const DEFAULT_TASK_INPUTS: &[&str] = &[
     "*.config.mjs",
 ];
 
+/// Tracks which fields of a [`TaskConfig`] were explicitly present in JSON
+/// so workspace-member overrides can distinguish an explicit `false` or `[]`
+/// from an omitted field that should inherit the workspace-root default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskConfigFieldsSet {
+    pub command: bool,
+    pub depends_on: bool,
+    pub cache: bool,
+    pub outputs: bool,
+    pub inputs: bool,
+    pub env: bool,
+    pub cache_env: bool,
+    pub vault_env: bool,
+    pub cache_portable: bool,
+}
+
 impl TaskConfig {
+    /// Canonical JSON representation of the effective task configuration for
+    /// per-task cache key derivation.
+    pub fn canonical_cache_identity_json(&self) -> String {
+        serde_json::json!({
+            "cache": self.cache,
+            "cacheEnv": self.cache_env,
+            "cachePortable": self.cache_portable,
+            "command": self.command,
+            "dependsOn": self.depends_on,
+            "env": self.env,
+            "inputs": self.inputs,
+            "outputs": self.outputs,
+            "vaultEnv": self.vault_env,
+        })
+        .to_string()
+    }
+
+    /// Merge a workspace-root default [`TaskConfig`] with a member's own
+    /// override. Member fields present in `member_fields` override root fields
+    /// (arrays replace rather than concatenate); `command` is never inherited
+    /// from root so member `package.json` scripts remain authoritative.
+    pub fn inherit_from_workspace_root(
+        root: &Self,
+        member: &Self,
+        member_fields: TaskConfigFieldsSet,
+    ) -> Self {
+        Self {
+            command: member.command.clone(),
+            depends_on: if member_fields.depends_on {
+                member.depends_on.clone()
+            } else {
+                root.depends_on.clone()
+            },
+            cache: if member_fields.cache {
+                member.cache
+            } else {
+                root.cache
+            },
+            outputs: if member_fields.outputs {
+                member.outputs.clone()
+            } else {
+                root.outputs.clone()
+            },
+            inputs: if member_fields.inputs {
+                member.inputs.clone()
+            } else {
+                root.inputs.clone()
+            },
+            env: if member_fields.env {
+                member.env.clone()
+            } else {
+                root.env.clone()
+            },
+            cache_env: if member_fields.cache_env {
+                member.cache_env.clone()
+            } else {
+                root.cache_env.clone()
+            },
+            vault_env: if member_fields.vault_env {
+                member.vault_env.clone()
+            } else {
+                root.vault_env.clone()
+            },
+            cache_portable: if member_fields.cache_portable {
+                member.cache_portable
+            } else {
+                root.cache_portable
+            },
+        }
+    }
+
     /// Whether the task's cache key leaves out where the project is checked out.
     #[inline]
     pub fn is_cache_portable(&self) -> bool {
@@ -1228,6 +1321,90 @@ fn parse_lpm_json_inner(
     finalize_parsed_lpm_json(config, content, project_dir, root)
 }
 
+/// Merge workspace-root `lpm.json > tasks` defaults into a workspace member's
+/// config.
+///
+/// A root task applies to the member only when the member defines a matching
+/// script in its `package.json` or explicitly declares the task in its own
+/// `lpm.json`. Member fields override root fields per-field (arrays replace
+/// rather than concatenate), and root `command` is never inherited so member
+/// `package.json` scripts are never silently replaced.
+pub fn inherit_workspace_root_tasks(
+    root_dir: &Path,
+    root_config: &LpmJsonConfig,
+    member_config: Option<LpmJsonConfig>,
+    member_scripts: &HashMap<String, String>,
+) -> Option<LpmJsonConfig> {
+    if root_config.tasks.is_empty() {
+        return member_config;
+    }
+
+    let has_inheritable_task = root_config.tasks.keys().any(|name| {
+        member_scripts.contains_key(name)
+            || member_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.tasks.contains_key(name))
+    });
+    if !has_inheritable_task {
+        return member_config;
+    }
+
+    let mut effective = member_config.unwrap_or_default();
+    effective.inherited_from_workspace_root = Some(root_dir.to_path_buf());
+    for (task_name, root_task) in &root_config.tasks {
+        if let Some(member_task) = effective.tasks.get(task_name).cloned() {
+            let fields_set = effective
+                .task_fields_set
+                .get(task_name)
+                .copied()
+                .unwrap_or_default();
+            let merged =
+                TaskConfig::inherit_from_workspace_root(root_task, &member_task, fields_set);
+            effective.tasks.insert(task_name.clone(), merged);
+        } else if member_scripts.contains_key(task_name) {
+            let inherited = TaskConfig::inherit_from_workspace_root(
+                root_task,
+                &TaskConfig::default(),
+                TaskConfigFieldsSet::default(),
+            );
+            effective.tasks.insert(task_name.clone(), inherited);
+        }
+    }
+    Some(effective)
+}
+
+fn extract_task_fields_set(content: &str) -> HashMap<String, TaskConfigFieldsSet> {
+    #[derive(Deserialize)]
+    struct TasksPresenceOnly {
+        #[serde(default)]
+        tasks: HashMap<String, HashMap<String, serde::de::IgnoredAny>>,
+    }
+
+    let Ok(parsed) =
+        serde_json::from_str::<TasksPresenceOnly>(lpm_common::strip_utf8_bom_str(content))
+    else {
+        return HashMap::new();
+    };
+    parsed
+        .tasks
+        .into_iter()
+        .map(|(name, fields)| {
+            let set = TaskConfigFieldsSet {
+                command: fields.contains_key("command"),
+                depends_on: fields.contains_key("dependsOn"),
+                cache: fields.contains_key("cache"),
+                outputs: fields.contains_key("outputs"),
+                inputs: fields.contains_key("inputs"),
+                env: fields.contains_key("env"),
+                cache_env: fields.contains_key("cacheEnv"),
+                vault_env: fields.contains_key("vaultEnv"),
+                cache_portable: fields.contains_key("cachePortable"),
+            };
+            (name, set)
+        })
+        .collect()
+}
+
 fn finalize_parsed_lpm_json(
     mut config: LpmJsonConfig,
     content: &str,
@@ -1236,6 +1413,9 @@ fn finalize_parsed_lpm_json(
 ) -> Result<LpmJsonConfig, ConfigReadError> {
     use sha2::Digest as _;
     config.root_content_digest = Some(sha2::Sha256::digest(content.as_bytes()).into());
+    if !config.tasks.is_empty() {
+        config.task_fields_set = extract_task_fields_set(content);
+    }
     validate_task_cache_globs(&config)?;
 
     if let Some(vault_id) = config.vault.as_deref()
@@ -2536,5 +2716,108 @@ mod tests {
             assert!(!error.contains("private-fixture-value"), "{error}");
             assert!(error.contains("envSchema"));
         }
+    }
+
+    #[test]
+    fn workspace_root_task_defaults_inherit_only_matching_member_scripts() {
+        let root = parse_lpm_json(
+            r#"{
+                "tasks": {
+                    "build": {
+                        "command": "echo root-only",
+                        "dependsOn": ["^build"],
+                        "cache": true,
+                        "outputs": ["dist/**"]
+                    },
+                    "test": {
+                        "dependsOn": ["build"],
+                        "cache": true,
+                        "outputs": ["coverage/**"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let member_scripts = HashMap::from([("build".to_string(), "tsc".to_string())]);
+        let effective =
+            inherit_workspace_root_tasks(Path::new("/repo"), &root, None, &member_scripts)
+                .expect("matching script must inherit root task config");
+
+        let build = effective.tasks.get("build").expect("build inherited");
+        assert_eq!(
+            build.command, None,
+            "root command must not override member package.json script"
+        );
+        assert_eq!(build.depends_on, vec!["^build"]);
+        assert!(build.cache);
+        assert_eq!(build.outputs, vec!["dist/**"]);
+        assert!(
+            !effective.tasks.contains_key("test"),
+            "root task must not materialize when member lacks matching script"
+        );
+    }
+
+    #[test]
+    fn member_task_config_overrides_root_fields_and_replaces_arrays() {
+        let root = parse_lpm_json(
+            r#"{
+                "tasks": {
+                    "build": {
+                        "dependsOn": ["^build"],
+                        "cache": true,
+                        "outputs": ["dist/**"],
+                        "inputs": ["src/**"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member = parse_lpm_json(
+            r#"{
+                "tasks": {
+                    "build": {
+                        "outputs": [".next/**"],
+                        "dependsOn": []
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let member_scripts = HashMap::from([("build".to_string(), "next build".to_string())]);
+        let effective =
+            inherit_workspace_root_tasks(Path::new("/repo"), &root, Some(member), &member_scripts)
+                .unwrap();
+        let build = effective.tasks.get("build").unwrap();
+        assert!(build.cache, "unspecified cache field inherits root true");
+        assert_eq!(
+            build.inputs,
+            vec!["src/**"],
+            "unspecified inputs inherits root"
+        );
+        assert_eq!(
+            build.outputs,
+            vec![".next/**"],
+            "explicit member outputs replaces root outputs rather than concatenating"
+        );
+        assert!(
+            build.depends_on.is_empty(),
+            "explicit empty member dependsOn overrides root dependsOn"
+        );
+
+        let member_disable_cache =
+            parse_lpm_json(r#"{ "tasks": { "build": { "cache": false } } }"#).unwrap();
+        let disabled = inherit_workspace_root_tasks(
+            Path::new("/repo"),
+            &root,
+            Some(member_disable_cache),
+            &member_scripts,
+        )
+        .unwrap();
+        assert!(
+            !disabled.tasks["build"].cache,
+            "explicit member cache=false must override root cache=true"
+        );
     }
 }

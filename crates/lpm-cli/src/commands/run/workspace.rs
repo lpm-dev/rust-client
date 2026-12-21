@@ -63,15 +63,29 @@ fn empty_task_config() -> &'static HashMap<String, lpm_runner::lpm_json::TaskCon
 }
 
 fn load_workspace_member_task_config(
+    workspace_root: &Path,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     member_dir: &Path,
     package_scripts: HashMap<String, String>,
 ) -> Result<WorkspaceMemberTaskConfig, LpmError> {
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(member_dir).map_err(|error| {
+    let member_lpm_config = lpm_runner::lpm_json::read_lpm_json(member_dir).map_err(|error| {
         LpmError::Task(format!(
             "failed to read {}: {error}",
             member_dir.join("lpm.json").display()
         ))
     })?;
+    let lpm_config = if let Some(root_cfg) = root_lpm_config
+        && !lpm_workspace::is_same_directory(workspace_root, member_dir)
+    {
+        lpm_runner::lpm_json::inherit_workspace_root_tasks(
+            workspace_root,
+            root_cfg,
+            member_lpm_config,
+            &package_scripts,
+        )
+    } else {
+        member_lpm_config
+    };
     Ok(WorkspaceMemberTaskConfig {
         package_scripts,
         lpm_config,
@@ -80,6 +94,8 @@ fn load_workspace_member_task_config(
 
 fn ensure_workspace_member_task_config(
     member_idx: usize,
+    workspace_root: &Path,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     workspace_graph: &lpm_task::graph::WorkspaceGraph,
     package_scripts: &mut [Option<HashMap<String, String>>],
     configs: &mut [Option<WorkspaceMemberTaskConfig>],
@@ -92,6 +108,8 @@ fn ensure_workspace_member_task_config(
             ))
         })?;
         configs[member_idx] = Some(load_workspace_member_task_config(
+            workspace_root,
+            root_lpm_config,
             &workspace_graph.members[member_idx].path,
             member_scripts,
         )?);
@@ -113,6 +131,8 @@ fn sort_direct_workspace_task_dependencies(
 }
 
 fn build_workspace_task_schedule(
+    workspace_root: &Path,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     workspace_graph: &lpm_task::graph::WorkspaceGraph,
     package_scripts: Vec<HashMap<String, String>>,
     target_set: &HashSet<usize>,
@@ -134,6 +154,8 @@ fn build_workspace_task_schedule(
     for member_idx in targets {
         ensure_workspace_member_task_config(
             member_idx,
+            workspace_root,
+            root_lpm_config,
             workspace_graph,
             &mut package_scripts,
             &mut configs,
@@ -163,6 +185,8 @@ fn build_workspace_task_schedule(
         }
         ensure_workspace_member_task_config(
             member_idx,
+            workspace_root,
+            root_lpm_config,
             workspace_graph,
             &mut package_scripts,
             &mut configs,
@@ -213,6 +237,8 @@ fn build_workspace_task_schedule(
                     }
                     ensure_workspace_member_task_config(
                         upstream_idx,
+                        workspace_root,
+                        root_lpm_config,
                         workspace_graph,
                         &mut package_scripts,
                         &mut configs,
@@ -498,13 +524,26 @@ pub async fn run_workspace(
             )
         })
         .collect();
+    let root_lpm_config =
+        lpm_runner::lpm_json::read_lpm_json(&workspace.root).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to read {}: {error}",
+                workspace.root.join("lpm.json").display()
+            ))
+        })?;
     let package_scripts: Vec<HashMap<String, String>> = workspace
         .members
         .into_iter()
         .map(|member| member.package.scripts)
         .collect();
-    let member_task_plans =
-        build_workspace_task_schedule(&ws_graph, package_scripts, &target_set, scripts)?;
+    let member_task_plans = build_workspace_task_schedule(
+        &workspace.root,
+        root_lpm_config.as_ref(),
+        &ws_graph,
+        package_scripts,
+        &target_set,
+        scripts,
+    )?;
     let mut no_cache = no_cache;
     let caches_a_task = member_task_plans.iter().flatten().any(|plan| {
         plan.task_levels
@@ -627,6 +666,7 @@ pub async fn run_workspace(
     // they don't run on stale copies.
     let stale_consumers: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     let injected_copies: Arc<Mutex<super::sync_injected::RefreshReport>> = Arc::default();
+    let mut failed_task_summaries: Vec<serde_json::Value> = Vec::new();
 
     if total > 0 {
         let runnable_dag = (workspace_concurrency > 1)
@@ -703,6 +743,11 @@ pub async fn run_workspace(
                     continue_on_error,
                 )?;
                 completed_task_states[idx] = Some(member_task_states(&report, refreshed));
+                collect_failed_task_summaries(
+                    &mut failed_task_summaries,
+                    &ws_graph.members[idx].name,
+                    &report,
+                );
                 if report.is_successful() && refreshed {
                     succeeded.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -804,6 +849,11 @@ pub async fn run_workspace(
                 |idx, (report, identities, refreshed), (completed_identities, completed_states)| {
                     completed_identities[idx] = identities;
                     completed_states[idx] = Some(member_task_states(&report, refreshed));
+                    collect_failed_task_summaries(
+                        &mut failed_task_summaries,
+                        &ws_graph.members[idx].name,
+                        &report,
+                    );
                     if report.is_successful() && refreshed {
                         succeeded.fetch_add(1, Ordering::Relaxed);
                         true
@@ -826,6 +876,9 @@ pub async fn run_workspace(
             "succeeded": total_succeeded,
             "duration_ms": elapsed.as_millis() as u64,
         });
+        if !failed_task_summaries.is_empty() {
+            json["failed_tasks"] = serde_json::Value::Array(failed_task_summaries);
+        }
         let injected_copies = std::mem::take(
             &mut *injected_copies
                 .lock()
@@ -834,6 +887,7 @@ pub async fn run_workspace(
         if !injected_copies.is_empty() {
             json["injected_copies"] = injected_copies.to_json();
         }
+        lpm_common::secret_mask::mask_json_values_only(&mut json);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     } else {
         install_ui::done_untrusted(&format!(
@@ -907,6 +961,32 @@ fn block_stale_consumer(
     }
 }
 
+fn collect_failed_task_summaries(
+    out: &mut Vec<serde_json::Value>,
+    member_name: &str,
+    report: &TaskRunReport,
+) {
+    for result in report.results() {
+        if !result.success && !result.skipped {
+            let mut item = serde_json::json!({
+                "package": member_name,
+                "task": result.name,
+                "rerun_command": format!("lpm run --filter {member_name} {}", result.name),
+            });
+            if let Some(code) = result.exit_code {
+                item["exit_code"] = code.into();
+            }
+            if let Some(phase) = &result.phase {
+                item["phase"] = phase.clone().into();
+            }
+            if let Some(tail) = &result.failure_tail {
+                item["failure_tail"] = tail.clone().into();
+            }
+            out.push(item);
+        }
+    }
+}
+
 /// The states of `report`'s tasks as a dependent sees them: all failed when
 /// the member's copies couldn't be refreshed after them.
 fn member_task_states(report: &TaskRunReport, refreshed: bool) -> HashMap<String, bool> {
@@ -964,7 +1044,7 @@ fn run_workspace_package(
         )
     {
         let start = std::time::Instant::now();
-        let success = match run_task(
+        let (success, exit_code, phase, failure_tail) = match run_task(
             member_dir,
             &scripts[0],
             extra_args,
@@ -973,20 +1053,25 @@ fn run_workspace_package(
             bin_hint,
             lpm_config,
         ) {
-            Ok(()) => true,
+            Ok(()) => (true, None, None, None),
             Err(e) => {
+                let (code, phase) = super::format::task_failure(&e);
+                let tail = super::format::failure_tail_from_error(&e);
                 install_ui::detail_line(format_run_failure_detail(member_name, e));
-                false
+                (false, code, phase, tail)
             }
         };
         return Ok(TaskRunReport::new(vec![TaskResult {
             name: scripts[0].clone(),
             success,
-            exit_code: None,
-            phase: None,
+            exit_code,
+            phase,
             duration: start.elapsed(),
             cached: false,
             skipped: false,
+            failure_tail,
+            rerun_command: (!success)
+                .then(|| format!("lpm run --filter {member_name} {}", scripts[0])),
         }]));
     }
 

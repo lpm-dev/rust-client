@@ -67,7 +67,7 @@ pub fn try_run_multi_sync(
     }
     reject_direct_hidden_scripts(scripts)?;
     let (pkg_content, package) = read_optional_package_with_content(project_dir);
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
     let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package.clone())?;
     // Remote task cache requires an authenticated SessionManager and async
     // background-upload drain (`finish_background_work`); fall back before
@@ -336,14 +336,54 @@ impl SinglePackageTaskPlan {
     }
 }
 
+pub(super) fn read_effective_lpm_json_for_project(
+    project_dir: &Path,
+    package: Option<&lpm_workspace::PackageJson>,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let Some(workspace_root) = crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    else {
+        return Ok(member_config);
+    };
+    if lpm_workspace::is_same_directory(&workspace_root, project_dir) {
+        return Ok(member_config);
+    }
+    let Some(root_config) =
+        lpm_runner::lpm_json::read_lpm_json(&workspace_root).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to read {}: {error}",
+                workspace_root.join("lpm.json").display()
+            ))
+        })?
+    else {
+        return Ok(member_config);
+    };
+    let empty_scripts = HashMap::new();
+    let scripts = package.map_or(&empty_scripts, |pkg| &pkg.scripts);
+    Ok(lpm_runner::lpm_json::inherit_workspace_root_tasks(
+        &workspace_root,
+        &root_config,
+        member_config,
+        scripts,
+    ))
+}
+
 fn prepare_single_package_task_plan(
     project_dir: &Path,
     scripts: &[String],
 ) -> Result<SinglePackageTaskPlan, LpmError> {
     reject_direct_hidden_scripts(scripts)?;
-    // Read lpm.json for task dependencies
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
-    prepare_single_package_task_plan_with_config(project_dir, scripts, lpm_config)
+    let package: Option<lpm_workspace::PackageJson> = {
+        let pkg_json_path = project_dir.join("package.json");
+        if pkg_json_path.exists() {
+            lpm_workspace::read_package_json(&pkg_json_path).ok()
+        } else {
+            None
+        }
+    };
+    let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
+    prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)
 }
 
 fn read_optional_package_with_content(

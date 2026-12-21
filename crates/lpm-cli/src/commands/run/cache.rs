@@ -345,6 +345,36 @@ pub(super) fn build_cache_context(
     )
 }
 
+fn read_effective_lpm_json_with_workspace_root(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    let member_cfg = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let Some(ws_root) = workspace_root else {
+        return Ok(member_cfg);
+    };
+    if lpm_workspace::is_same_directory(ws_root, project_dir) {
+        return Ok(member_cfg);
+    }
+    let Some(root_cfg) = lpm_runner::lpm_json::read_lpm_json(ws_root).map_err(LpmError::Task)?
+    else {
+        return Ok(member_cfg);
+    };
+    let member_scripts = project_dir
+        .join("package.json")
+        .exists()
+        .then(|| lpm_workspace::read_package_json(&project_dir.join("package.json")).ok())
+        .flatten()
+        .map(|pkg| pkg.scripts)
+        .unwrap_or_default();
+    Ok(lpm_runner::lpm_json::inherit_workspace_root_tasks(
+        ws_root,
+        &root_cfg,
+        member_cfg,
+        &member_scripts,
+    ))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "cache context preserves distinct execution inputs"
@@ -380,8 +410,11 @@ fn build_task_context(
                 })
             });
         if !captured_sources_unchanged {
-            let current_config =
-                lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+            let ws_root = provided_config
+                .inherited_from_workspace_root
+                .as_deref()
+                .or_else(|| workspace_contract.map(|c| c.root.as_path()));
+            let current_config = read_effective_lpm_json_with_workspace_root(project_dir, ws_root)?;
             if current_config
                 .as_ref()
                 .and_then(|config| config.env_schema_resolution.as_ref())
@@ -412,7 +445,8 @@ fn build_task_context(
     let config_ref = if let Some(cfg) = lpm_config {
         Some(cfg)
     } else {
-        owned_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+        let ws_root = workspace_contract.map(|c| c.root.as_path());
+        owned_config = read_effective_lpm_json_with_workspace_root(project_dir, ws_root)?;
         owned_config.as_ref()
     };
 
@@ -721,6 +755,10 @@ fn build_task_context(
             hex::encode(snapshot.fingerprint),
         ));
     }
+    dependency_pairs.push((
+        "lpm-effective-task-config:v1".into(),
+        task_config.canonical_cache_identity_json(),
+    ));
     let cache_snapshot = lpm_task::hasher::compute_cache_key_snapshot_with_workspace_contract(
         project_dir,
         workspace_contract.map(|contract| &contract.fingerprint),

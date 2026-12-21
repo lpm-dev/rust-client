@@ -23,6 +23,43 @@ pub(super) struct TaskResult {
     pub(super) duration: std::time::Duration,
     pub(super) cached: bool,
     pub(super) skipped: bool,
+    pub(super) failure_tail: Option<String>,
+    pub(super) rerun_command: Option<String>,
+}
+
+const FAILURE_TAIL_MAX_LINES: usize = 30;
+const FAILURE_TAIL_MAX_BYTES: usize = 4096;
+
+pub(super) fn compact_failure_tail(stdout: &str, stderr: &str) -> Option<String> {
+    let raw = if !stderr.trim().is_empty() {
+        stderr
+    } else if !stdout.trim().is_empty() {
+        stdout
+    } else {
+        return None;
+    };
+    let sanitized = lpm_common::sanitize_terminal_multiline(raw);
+    let lines: Vec<&str> = sanitized.lines().collect();
+    let start_line = lines.len().saturating_sub(FAILURE_TAIL_MAX_LINES);
+    let mut tail = lines[start_line..].join("\n");
+    if tail.len() > FAILURE_TAIL_MAX_BYTES {
+        let mut cut = tail.len() - FAILURE_TAIL_MAX_BYTES;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail = tail[cut..].to_string();
+    }
+    let trimmed = tail.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub(super) fn failure_tail_from_error(error: &LpmError) -> Option<String> {
+    match error {
+        LpmError::ScriptWithOutput { stdout, stderr, .. }
+        | LpmError::ScriptPhase { stdout, stderr, .. } => compact_failure_tail(stdout, stderr),
+        LpmError::ExitCode(_) => None,
+        other => compact_failure_tail("", &other.to_string()),
+    }
 }
 
 pub(super) struct TaskRunReport {
@@ -50,6 +87,10 @@ impl TaskRunReport {
 
     pub(super) fn is_successful(&self) -> bool {
         self.results.iter().all(|result| result.success)
+    }
+
+    pub(super) fn results(&self) -> &[TaskResult] {
+        &self.results
     }
 
     /// The tasks that succeeded.
@@ -297,6 +338,12 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
             }
             if let Some(phase) = &r.phase {
                 task["phase"] = phase.clone().into();
+            }
+            if let Some(failure_tail) = &r.failure_tail {
+                task["failure_tail"] = failure_tail.clone().into();
+            }
+            if let Some(rerun_command) = &r.rerun_command {
+                task["rerun_command"] = rerun_command.clone().into();
             }
             task
         })

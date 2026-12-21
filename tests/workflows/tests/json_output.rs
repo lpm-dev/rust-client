@@ -703,3 +703,214 @@ fn help_and_version_requests_remain_display_output_in_json_mode() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
 }
+
+#[test]
+fn run_failing_task_json_includes_failure_tail_and_rerun_command() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "fail-tail-json",
+            "version": "1.0.0",
+            "scripts": {
+                "good": "echo ok",
+                "broken": "echo boom-detail >&2 && exit 1"
+            }
+        }"#,
+    );
+
+    let output = lpm(&project)
+        .args(["run", "good", "broken", "--json"])
+        .output()
+        .expect("failed to run lpm run --json with failing task");
+
+    assert!(!output.status.success());
+    let mut envelope = parse_json_output(&output.stdout);
+    assert_eq!(envelope["success"], false);
+    assert_eq!(envelope["failed"], 1);
+    let broken = envelope["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "broken")
+        .expect("broken task entry");
+    assert!(
+        broken["failure_tail"]
+            .as_str()
+            .is_some_and(|s| s.contains("boom-detail")),
+        "expected failure_tail to contain stderr output: {broken}"
+    );
+    assert_eq!(broken["rerun_command"], "lpm run broken");
+
+    envelope["duration_ms"] = serde_json::json!("[DURATION]");
+    for task in envelope["tasks"].as_array_mut().unwrap() {
+        task["duration_ms"] = serde_json::json!("[DURATION]");
+    }
+    insta::assert_json_snapshot!(envelope, @r###"
+    {
+      "success": false,
+      "tasks": [
+        {
+          "name": "good",
+          "success": true,
+          "cached": false,
+          "skipped": false,
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "broken",
+          "success": false,
+          "cached": false,
+          "skipped": false,
+          "duration_ms": "[DURATION]",
+          "exit_code": 1,
+          "phase": "broken",
+          "failure_tail": "boom-detail",
+          "rerun_command": "lpm run broken"
+        }
+      ],
+      "total": 2,
+      "passed": 1,
+      "failed": 1,
+      "skipped": 0,
+      "cached": 0,
+      "duration_ms": "[DURATION]"
+    }
+    "###);
+}
+
+#[test]
+fn workspace_root_lpm_json_tasks_inherit_and_keep_cache_across_unrelated_root_task_edits() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "root-task-inherit-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "build": {
+                    "dependsOn": ["^build"],
+                    "cache": true,
+                    "outputs": ["dist/**"],
+                    "cacheEnv": []
+                },
+                "test": {
+                    "cache": true,
+                    "outputs": ["out/**"],
+                    "cacheEnv": []
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{
+            "name": "@ws/core",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/out.txt','core');fs.appendFileSync('runs.log','run\\n');\""
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "dependencies": {
+                "@ws/core": "workspace:*"
+            },
+            "scripts": {
+                "build": "node -e \"const fs=require('fs');if(!fs.existsSync('../core/dist/out.txt'))process.exit(2);fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/out.txt','app');fs.appendFileSync('runs.log','run\\n');\"",
+                "failtask": "node -e \"console.error('app-fail-detail');process.exit(3)\""
+            }
+        }"#,
+    );
+
+    let first = lpm(&project)
+        .args(["run", "--all", "build", "--json"])
+        .output()
+        .expect("first workspace build");
+    assert!(
+        first.status.success(),
+        "first workspace build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+    );
+    assert_eq!(
+        project.read_file("packages/core/runs.log").lines().count(),
+        1
+    );
+    assert_eq!(
+        project.read_file("packages/app/runs.log").lines().count(),
+        1
+    );
+
+    // Edit an UNRELATED root task (`test`); `build` must still hit cache!
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "build": {
+                    "dependsOn": ["^build"],
+                    "cache": true,
+                    "outputs": ["dist/**"],
+                    "cacheEnv": []
+                },
+                "test": {
+                    "cache": true,
+                    "outputs": ["coverage/**"],
+                    "cacheEnv": []
+                }
+            }
+        }"#,
+    );
+
+    let second = lpm(&project)
+        .args(["run", "--all", "build", "--json"])
+        .output()
+        .expect("second workspace build after unrelated root task edit");
+    assert!(
+        second.status.success(),
+        "second workspace build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr),
+    );
+    assert_eq!(
+        project.read_file("packages/core/runs.log").lines().count(),
+        1,
+        "core build must stay cached after editing unrelated root task"
+    );
+    assert_eq!(
+        project.read_file("packages/app/runs.log").lines().count(),
+        1,
+        "app build must stay cached after editing unrelated root task"
+    );
+
+    // Failing workspace run in --json must include compact failed_tasks with rerun_command.
+    let fail_run = lpm(&project)
+        .args(["run", "--all", "failtask", "--json"])
+        .output()
+        .expect("workspace failtask --json");
+    assert!(!fail_run.status.success());
+    let fail_json = parse_json_output(&fail_run.stdout);
+    assert_eq!(fail_json["success"], false);
+    let failed_tasks = fail_json["failed_tasks"]
+        .as_array()
+        .expect("workspace --json failure must include failed_tasks");
+    assert_eq!(failed_tasks.len(), 1, "{fail_json}");
+    assert_eq!(failed_tasks[0]["package"], "@ws/app");
+    assert_eq!(failed_tasks[0]["task"], "failtask");
+    assert_eq!(
+        failed_tasks[0]["rerun_command"],
+        "lpm run --filter @ws/app failtask"
+    );
+    assert!(
+        failed_tasks[0]["failure_tail"]
+            .as_str()
+            .is_some_and(|s| s.contains("app-fail-detail")),
+        "expected failure_tail in workspace JSON: {fail_json}"
+    );
+}

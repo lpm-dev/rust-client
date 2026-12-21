@@ -135,6 +135,36 @@ pub(super) fn run_task_captured_with_reserved_stdout(
     )
 }
 
+pub(super) fn run_task_buffered_with_config(
+    project_dir: &Path,
+    task_name: &str,
+    extra_args: &[String],
+    env_mode: Option<&str>,
+    tasks: &HashMap<String, lpm_runner::lpm_json::TaskConfig>,
+    bin_hint: &ManagedRuntimeHint,
+    config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+) -> Result<lpm_runner::script::ScriptOutput, LpmError> {
+    if let Some(command) = tasks.get(task_name).and_then(|tc| tc.command.as_ref()) {
+        return lpm_runner::script::run_task_command_buffered_with_config(
+            project_dir,
+            task_name,
+            command,
+            extra_args,
+            env_mode,
+            bin_hint,
+            config,
+        );
+    }
+    lpm_runner::script::run_script_buffered_with_config(
+        project_dir,
+        task_name,
+        extra_args,
+        env_mode,
+        bin_hint,
+        config,
+    )
+}
+
 pub(super) fn reject_direct_hidden_scripts(scripts: &[String]) -> Result<(), LpmError> {
     if lpm_runner::script::hidden_script_direct_invocation_allowed() {
         return Ok(());
