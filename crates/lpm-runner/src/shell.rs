@@ -48,10 +48,6 @@ const MAX_PENDING_ENDPOINT_CANDIDATES: usize = 64;
 /// forwarding their output to reach its end.
 pub(crate) const SERVICE_TREE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Append `line` (plus a newline) to `buf` unless that would push
-/// `buf.len()` past the cap; when the cap is first crossed, push a
-/// one-shot truncation marker and silently drop subsequent lines.
-///
 const ROLLING_TAIL_MAX_LINES: usize = 30;
 const ROLLING_TAIL_MAX_BYTES: usize = 4096;
 const TRUNCATION_MARKER_RESERVE_BYTES: usize = 64;
@@ -124,6 +120,9 @@ fn push_capped_line(buf: &mut String, line: &str) {
 }
 
 pub(crate) fn append_capped_output(buffer: &mut String, captured: &str) {
+    if captured.is_empty() {
+        return;
+    }
     if buffer.is_empty() && captured.len() <= MAX_CAPTURED_STREAM_BYTES {
         buffer.push_str(captured);
         return;
@@ -140,12 +139,12 @@ pub(crate) fn append_capped_output(buffer: &mut String, captured: &str) {
             }
         }
     }
-    if truncated {
+    if truncated && !rolling_tail.lines.is_empty() {
         let marker = format!(
             "[output truncated at {} MiB]\n",
             MAX_CAPTURED_STREAM_BYTES / (1024 * 1024),
         );
-        if let Some(pos) = buffer.find(&marker) {
+        if let Some(pos) = buffer.rfind(&marker) {
             buffer.truncate(pos + marker.len());
         }
         rolling_tail.append_to(buffer);

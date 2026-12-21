@@ -308,8 +308,14 @@ pub(super) fn run_tasks_parallel(
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
-                        let rerun_argv = build_rerun_argv(None, task_name, env_mode, extra_args);
-                        let rerun_command = format_rerun_command(&rerun_argv);
+                        let (rerun_command, rerun_argv) =
+                            if lpm_runner::script::is_hidden_script_name(task_name) {
+                                (None, None)
+                            } else {
+                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let cmd = format_rerun_command(&argv);
+                                (Some(cmd), Some(argv))
+                            };
                         install_ui::detail_line(format_run_failure_detail(task_name, &error));
                         all_results.push(TaskResult {
                             name: task_name.clone(),
@@ -320,8 +326,8 @@ pub(super) fn run_tasks_parallel(
                             cached: false,
                             skipped: false,
                             failure_tail,
-                            rerun_command: Some(rerun_command),
-                            rerun_argv: Some(rerun_argv),
+                            rerun_command,
+                            rerun_argv,
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -377,8 +383,14 @@ pub(super) fn run_tasks_parallel(
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
-                        let rerun_argv = build_rerun_argv(None, task_name, env_mode, extra_args);
-                        let rerun_command = format_rerun_command(&rerun_argv);
+                        let (rerun_command, rerun_argv) =
+                            if lpm_runner::script::is_hidden_script_name(task_name) {
+                                (None, None)
+                            } else {
+                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let cmd = format_rerun_command(&argv);
+                                (Some(cmd), Some(argv))
+                            };
                         install_ui::detail_line(format_run_failure_detail(task_name, &error));
                         all_results.push(TaskResult {
                             name: task_name.clone(),
@@ -389,8 +401,8 @@ pub(super) fn run_tasks_parallel(
                             cached: false,
                             skipped: false,
                             failure_tail,
-                            rerun_command: Some(rerun_command),
-                            rerun_argv: Some(rerun_argv),
+                            rerun_command,
+                            rerun_argv,
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -424,8 +436,14 @@ pub(super) fn run_tasks_parallel(
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
-                        let rerun_argv = build_rerun_argv(None, task_name, env_mode, extra_args);
-                        let rerun_command = format_rerun_command(&rerun_argv);
+                        let (rerun_command, rerun_argv) =
+                            if lpm_runner::script::is_hidden_script_name(task_name) {
+                                (None, None)
+                            } else {
+                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let cmd = format_rerun_command(&argv);
+                                (Some(cmd), Some(argv))
+                            };
                         install_ui::detail_line(format_run_failure_detail(task_name, &error));
                         all_results.push(TaskResult {
                             name: task_name.clone(),
@@ -436,8 +454,8 @@ pub(super) fn run_tasks_parallel(
                             cached: false,
                             skipped: false,
                             failure_tail,
-                            rerun_command: Some(rerun_command),
-                            rerun_argv: Some(rerun_argv),
+                            rerun_command,
+                            rerun_argv,
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -694,9 +712,19 @@ pub(super) fn run_tasks_parallel(
                                         }
                                     };
                                     let failure_tail = compact_failure_tail(&stdout, &stderr);
-                                    let rerun_argv =
-                                        build_rerun_argv(None, &name, mode.as_deref(), &args);
-                                    let rerun_command = Some(format_rerun_command(&rerun_argv));
+                                    let (rerun_command, rerun_argv) =
+                                        if lpm_runner::script::is_hidden_script_name(&name) {
+                                            (None, None)
+                                        } else {
+                                            let argv = build_rerun_argv(
+                                                None,
+                                                &name,
+                                                mode.as_deref(),
+                                                &args,
+                                            );
+                                            let cmd = format_rerun_command(&argv);
+                                            (Some(cmd), Some(argv))
+                                        };
                                     Ok((
                                         TaskResult {
                                             name,
@@ -708,7 +736,7 @@ pub(super) fn run_tasks_parallel(
                                             skipped: false,
                                             failure_tail,
                                             rerun_command,
-                                            rerun_argv: Some(rerun_argv),
+                                            rerun_argv,
                                         },
                                         truncate_output(stdout),
                                         truncate_output(stderr),
@@ -768,8 +796,14 @@ pub(super) fn run_tasks_parallel(
                                 "thread panicked",
                             ));
                             failed_tasks.insert(name.clone());
-                            let rerun_argv = build_rerun_argv(None, &name, env_mode, extra_args);
-                            let rerun_command = format_rerun_command(&rerun_argv);
+                            let (rerun_command, rerun_argv) =
+                                if lpm_runner::script::is_hidden_script_name(&name) {
+                                    (None, None)
+                                } else {
+                                    let argv = build_rerun_argv(None, &name, env_mode, extra_args);
+                                    let cmd = format_rerun_command(&argv);
+                                    (Some(cmd), Some(argv))
+                                };
                             all_results.push(TaskResult {
                                 name: name.clone(),
                                 success: false,
@@ -779,8 +813,8 @@ pub(super) fn run_tasks_parallel(
                                 duration: std::time::Duration::ZERO,
                                 skipped: false,
                                 failure_tail: Some("thread panicked".to_string()),
-                                rerun_command: Some(rerun_command),
-                                rerun_argv: Some(rerun_argv),
+                                rerun_command,
+                                rerun_argv,
                             });
                         }
                     }

@@ -37,6 +37,7 @@ struct WorkspaceMemberTaskPlan {
     task_levels: Vec<Vec<String>>,
     sequential_tasks: Vec<String>,
     direct_workspace_task_dependencies: HashMap<String, Vec<WorkspaceTaskRef>>,
+    passthrough_upstream_members: HashMap<String, Vec<usize>>,
 }
 
 impl WorkspaceMemberTaskConfig {
@@ -147,6 +148,8 @@ fn build_workspace_task_schedule(
         (0..member_count).map(|_| HashSet::new()).collect();
     let mut direct_upstream_task_dependencies: Vec<HashMap<String, HashSet<WorkspaceTaskRef>>> =
         (0..member_count).map(|_| HashMap::new()).collect();
+    let mut passthrough_upstream_members: Vec<HashMap<String, HashSet<usize>>> =
+        (0..member_count).map(|_| HashMap::new()).collect();
     let mut pending = VecDeque::new();
 
     let mut targets: Vec<usize> = target_set.iter().copied().collect();
@@ -218,18 +221,26 @@ fn build_workspace_task_schedule(
                         workspace_graph.members[member_idx].name
                     )));
                 }
-                let mut visited_passthrough: HashSet<(usize, String, usize)> = HashSet::new();
+                let mut visited_passthrough: HashSet<(usize, String, usize, bool)> = HashSet::new();
                 let mut upstream_edges: VecDeque<_> = workspace_graph.edges[member_idx]
                     .iter()
-                    .map(|&upstream_idx| (member_idx, task_name.clone(), upstream_idx))
+                    .map(|&upstream_idx| {
+                        (
+                            member_idx,
+                            task_name.clone(),
+                            upstream_idx,
+                            inherited_depends_on,
+                        )
+                    })
                     .collect();
-                while let Some((dependent_idx, dependent_task, upstream_idx)) =
+                while let Some((dependent_idx, dependent_task, upstream_idx, lenient)) =
                     upstream_edges.pop_front()
                 {
-                    let dependent_inherited = configs[dependent_idx]
-                        .as_ref()
-                        .and_then(|cfg| cfg.tasks().get(&dependent_task))
-                        .is_some_and(|task| task.inherited_depends_on);
+                    let edge_lenient = lenient
+                        || configs[dependent_idx]
+                            .as_ref()
+                            .and_then(|cfg| cfg.tasks().get(&dependent_task))
+                            .is_some_and(|task| task.inherited_depends_on);
                     ensure_workspace_member_task_config(
                         upstream_idx,
                         workspace_root,
@@ -245,18 +256,29 @@ fn build_workspace_task_schedule(
                         ))
                     })?;
                     if !upstream_config.has_task(upstream_task) {
-                        if dependent_inherited {
+                        if edge_lenient {
                             // Inherited `^task` skips upstream packages without the task
-                            // while still walking through them to transitive upstreams.
+                            // while recording them as source inputs and walking through
+                            // them to transitive upstreams.
+                            passthrough_upstream_members[dependent_idx]
+                                .entry(dependent_task.clone())
+                                .or_default()
+                                .insert(upstream_idx);
                             if visited_passthrough.insert((
                                 dependent_idx,
                                 dependent_task.clone(),
                                 upstream_idx,
+                                edge_lenient,
                             )) {
                                 upstream_edges.extend(
                                     workspace_graph.edges[upstream_idx].iter().map(
                                         |&transitive_idx| {
-                                            (dependent_idx, dependent_task.clone(), transitive_idx)
+                                            (
+                                                dependent_idx,
+                                                dependent_task.clone(),
+                                                transitive_idx,
+                                                edge_lenient,
+                                            )
                                         },
                                     ),
                                 );
@@ -276,7 +298,11 @@ fn build_workspace_task_schedule(
                             member_idx: upstream_idx,
                             task_name: upstream_task.to_string(),
                         });
-                    if !expanded_upstream.insert((upstream_idx, upstream_task.to_string())) {
+                    if !expanded_upstream.insert((
+                        upstream_idx,
+                        upstream_task.to_string(),
+                        edge_lenient,
+                    )) {
                         continue;
                     }
                     if scheduled_names[upstream_idx].insert(upstream_task.to_string()) {
@@ -284,7 +310,14 @@ fn build_workspace_task_schedule(
                         pending.push_back((upstream_idx, upstream_task.to_string()));
                     }
                     upstream_edges.extend(workspace_graph.edges[upstream_idx].iter().map(
-                        |&transitive_idx| (upstream_idx, upstream_task.to_string(), transitive_idx),
+                        |&transitive_idx| {
+                            (
+                                upstream_idx,
+                                upstream_task.to_string(),
+                                transitive_idx,
+                                edge_lenient,
+                            )
+                        },
                     ));
                 }
             } else {
@@ -337,12 +370,22 @@ fn build_workspace_task_schedule(
         let direct_workspace_task_dependencies = sort_direct_workspace_task_dependencies(
             std::mem::take(&mut direct_upstream_task_dependencies[member_idx]),
         );
+        let member_passthrough_upstreams: HashMap<String, Vec<usize>> =
+            std::mem::take(&mut passthrough_upstream_members[member_idx])
+                .into_iter()
+                .map(|(task_name, members)| {
+                    let mut list: Vec<usize> = members.into_iter().collect();
+                    list.sort_unstable();
+                    (task_name, list)
+                })
+                .collect();
         plans.push(Some(Arc::new(WorkspaceMemberTaskPlan {
             config,
             requested_tasks,
             task_levels,
             sequential_tasks,
             direct_workspace_task_dependencies,
+            passthrough_upstream_members: member_passthrough_upstreams,
         })));
     }
 
@@ -354,30 +397,81 @@ fn resolve_workspace_dependency_identities(
     workspace_graph: &lpm_task::graph::WorkspaceGraph,
     completed_task_identities: &[Option<HashMap<String, Arc<CompletedTaskCacheIdentity>>>],
 ) -> WorkspaceDependencyIdentities {
-    let mut resolved =
-        HashMap::with_capacity(member_task_plan.direct_workspace_task_dependencies.len());
-    for (task_name, dependencies) in &member_task_plan.direct_workspace_task_dependencies {
-        let mut identities = dependencies
-            .iter()
-            .map(|dependency| {
-                completed_task_identities
+    let mut task_names: HashSet<&str> = HashSet::new();
+    task_names.extend(
+        member_task_plan
+            .direct_workspace_task_dependencies
+            .keys()
+            .map(String::as_str),
+    );
+    task_names.extend(
+        member_task_plan
+            .passthrough_upstream_members
+            .keys()
+            .map(String::as_str),
+    );
+    let mut resolved = HashMap::with_capacity(task_names.len());
+    let mut source_identities: HashMap<usize, Option<Arc<CompletedTaskCacheIdentity>>> =
+        HashMap::new();
+    for task_name in task_names {
+        let mut identities = Vec::new();
+        let mut missing_identity = false;
+        if let Some(dependencies) = member_task_plan
+            .direct_workspace_task_dependencies
+            .get(task_name)
+        {
+            for dependency in dependencies {
+                let Some(identity) = completed_task_identities
                     .get(dependency.member_idx)
                     .and_then(Option::as_ref)
                     .and_then(|identities| identities.get(&dependency.task_name))
-                    .map(|identity| TaskDependencyIdentity {
-                        label: format!(
-                            "workspace:{}#{}",
-                            workspace_graph.members[dependency.member_idx].name,
-                            dependency.task_name
-                        ),
-                        node: Arc::clone(identity),
-                    })
-            })
-            .collect::<Option<Vec<_>>>();
-        if let Some(identities) = &mut identities {
-            identities.sort_unstable_by(|left, right| left.label.cmp(&right.label));
+                else {
+                    missing_identity = true;
+                    break;
+                };
+                identities.push(TaskDependencyIdentity {
+                    label: format!(
+                        "workspace:{}#{}",
+                        workspace_graph.members[dependency.member_idx].name, dependency.task_name
+                    ),
+                    node: Arc::clone(identity),
+                });
+            }
         }
-        resolved.insert(task_name.clone(), identities);
+        if !missing_identity
+            && let Some(passthrough_members) =
+                member_task_plan.passthrough_upstream_members.get(task_name)
+        {
+            for &upstream_idx in passthrough_members {
+                let source_identity = source_identities
+                    .entry(upstream_idx)
+                    .or_insert_with(|| {
+                        CompletedTaskCacheIdentity::from_package_source(
+                            &workspace_graph.members[upstream_idx].path,
+                        )
+                        .ok()
+                    })
+                    .as_ref()
+                    .map(Arc::clone);
+                let Some(identity) = source_identity else {
+                    missing_identity = true;
+                    break;
+                };
+                identities.push(TaskDependencyIdentity {
+                    label: format!(
+                        "workspace-source:{}",
+                        workspace_graph.members[upstream_idx].name
+                    ),
+                    node: identity,
+                });
+            }
+        }
+        if missing_identity {
+            resolved.insert(task_name.to_string(), None);
+        } else {
+            identities.sort_unstable_by(|left, right| left.label.cmp(&right.label));
+            resolved.insert(task_name.to_string(), Some(identities));
+        }
     }
     resolved
 }
@@ -550,13 +644,7 @@ pub async fn run_workspace(
             )
         })
         .collect();
-    let root_lpm_config =
-        lpm_runner::lpm_json::read_lpm_json(&workspace.root).map_err(|error| {
-            LpmError::Task(format!(
-                "failed to read {}: {error}",
-                workspace.root.join("lpm.json").display()
-            ))
-        })?;
+    let root_lpm_config = super::read_workspace_root_tasks_config(&workspace.root)?;
     let package_scripts: Vec<HashMap<String, String>> = workspace
         .members
         .into_iter()

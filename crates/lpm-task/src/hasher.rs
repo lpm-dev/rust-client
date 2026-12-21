@@ -476,6 +476,17 @@ pub fn capture_task_output_validation(
     capture_filesystem_validation(project_dir, Vec::new(), output_globs.to_vec())
 }
 
+/// Capture a content fingerprint and validation handle for all non-ignored source
+/// files in a workspace package directory (used when an inherited `^task` skips
+/// over a scriptless source-only upstream package).
+pub fn capture_package_source_validation(
+    project_dir: &Path,
+) -> Result<(String, FilesystemValidation), LpmError> {
+    let validation = capture_cache_input_validation(project_dir, &["**/*".to_string()])?;
+    let fingerprint = hex::encode(validation.fingerprint);
+    Ok((fingerprint, validation))
+}
+
 struct CapturedInputEntry {
     relative: PathBuf,
     unlinked_metadata: Option<std::fs::Metadata>,

@@ -984,7 +984,24 @@ fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_me
     assert_eq!(
         project.read_file("packages/app/runs.log").lines().count(),
         1,
-        "workspace build should hit the inherited task cache"
+        "workspace build should hit the inherited task cache when scriptless upstream is unchanged"
+    );
+
+    // Editing a source file inside the skipped scriptless upstream must
+    // invalidate @ws/app's cache rather than serving stale output.
+    project.write_file(
+        "packages/tsconfig/base.json",
+        r#"{"compilerOptions":{"strict":true}}"#,
+    );
+    let ws_run_invalidated = lpm(&project)
+        .args(["run", "--all", "build", "--json"])
+        .output()
+        .expect("workspace build after scriptless upstream edit");
+    assert!(ws_run_invalidated.status.success());
+    assert_eq!(
+        project.read_file("packages/app/runs.log").lines().count(),
+        2,
+        "editing a skipped scriptless upstream package must invalidate downstream cache"
     );
 
     let member_dir = project.path().join("packages/app");
@@ -1001,7 +1018,7 @@ fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_me
     );
     assert_eq!(
         project.read_file("packages/app/runs.log").lines().count(),
-        2,
+        3,
         "direct member run bypassing ^build must not read stale cache without upstream identities"
     );
 
@@ -1018,7 +1035,7 @@ fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_me
     );
     assert_eq!(
         project.read_file("packages/app/runs.log").lines().count(),
-        3,
+        4,
         "direct member shortcut bypassing ^build must not read stale cache without upstream identities"
     );
 }

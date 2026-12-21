@@ -51,59 +51,159 @@ pub(crate) fn shell_quote_arg(arg: &str) -> String {
     }
 }
 
-fn looks_like_sensitive_flag(flag: &str) -> bool {
-    let lower = flag.to_ascii_lowercase();
-    let name = lower.trim_start_matches('-');
-    matches!(
-        name,
+fn split_identifier_words(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim_start_matches('-');
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in trimmed.chars() {
+        if ch == '-' || ch == '_' || ch == '.' {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn looks_like_sensitive_name(raw: &str) -> bool {
+    let words = split_identifier_words(raw);
+    let Some(last) = words.last().map(String::as_str) else {
+        return false;
+    };
+    if matches!(
+        last,
         "token"
-            | "auth"
-            | "auth-token"
-            | "access-token"
-            | "refresh-token"
             | "secret"
             | "password"
             | "passwd"
             | "pwd"
-            | "api-key"
-            | "apikey"
-            | "key"
             | "bearer"
             | "authorization"
             | "credential"
             | "credentials"
-    ) || name.ends_with("-token")
-        || name.ends_with("-secret")
-        || name.ends_with("-password")
-        || name.ends_with("-key")
-        || name.ends_with("_token")
-        || name.ends_with("_secret")
-        || name.ends_with("_password")
-        || name.ends_with("_key")
+            | "apikey"
+            | "auth"
+    ) {
+        return true;
+    }
+    if last == "key" {
+        if words.len() == 1 {
+            return true;
+        }
+        let prev = words[words.len() - 2].as_str();
+        return matches!(
+            prev,
+            "api"
+                | "private"
+                | "secret"
+                | "access"
+                | "signing"
+                | "auth"
+                | "encryption"
+                | "session"
+                | "master"
+                | "client"
+                | "ssh"
+                | "gpg"
+        );
+    }
+    false
+}
+
+fn is_header_flag(arg: &str) -> bool {
+    matches!(arg, "-H" | "--header" | "--headers")
+}
+
+fn redact_header_value(value: &str) -> String {
+    if let Some((header_name, _)) = value.split_once(':') {
+        let lower = header_name.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "x-auth-token"
+                | "x-access-token"
+        ) || looks_like_sensitive_name(&lower)
+        {
+            return format!("{header_name}: [REDACTED]");
+        }
+    }
+    redact_url_userinfo_in_arg(value)
+}
+
+fn redact_url_userinfo_in_arg(arg: &str) -> String {
+    let Some(scheme_pos) = arg.find("://") else {
+        return arg.to_string();
+    };
+    let rest_start = scheme_pos + 3;
+    let rest = &arg[rest_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return arg.to_string();
+    };
+    format!("{}[REDACTED]@{}", &arg[..rest_start], &rest[at_pos + 1..])
 }
 
 fn sanitize_extra_args_for_rerun(extra_args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(extra_args.len());
     let mut redact_next = false;
+    let mut header_next = false;
     for arg in extra_args {
         if redact_next {
-            out.push("[REDACTED]".to_string());
-            redact_next = false;
+            if arg.starts_with('-') {
+                // Next token is another flag (e.g. `--auth --watch`), not a secret value.
+                redact_next = false;
+            } else {
+                out.push("[REDACTED]".to_string());
+                redact_next = false;
+                continue;
+            }
+        }
+        if header_next {
+            header_next = false;
+            if !arg.starts_with('-') {
+                out.push(redact_header_value(arg));
+                continue;
+            }
+        }
+        if let Some((lhs, value)) = arg.split_once('=') {
+            if is_header_flag(lhs) {
+                out.push(format!("{lhs}={}", redact_header_value(value)));
+                continue;
+            }
+            if looks_like_sensitive_name(lhs) {
+                out.push(format!("{lhs}=[REDACTED]"));
+                continue;
+            }
+            out.push(format!("{lhs}={}", redact_url_userinfo_in_arg(value)));
             continue;
         }
-        if let Some((flag, _value)) = arg.split_once('=')
-            && flag.starts_with('-')
-            && looks_like_sensitive_flag(flag)
-        {
-            out.push(format!("{flag}=[REDACTED]"));
+        if is_header_flag(arg) {
+            out.push(arg.clone());
+            header_next = true;
             continue;
         }
-        if arg.starts_with('-') && looks_like_sensitive_flag(arg) {
+        if arg.starts_with('-') && looks_like_sensitive_name(arg) {
             out.push(arg.clone());
             redact_next = true;
             continue;
         }
-        out.push(arg.clone());
+        out.push(redact_url_userinfo_in_arg(arg));
     }
     out
 }

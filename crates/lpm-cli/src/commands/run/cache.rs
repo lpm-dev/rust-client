@@ -129,6 +129,17 @@ impl CompletedTaskCacheIdentity {
         }))
     }
 
+    pub(super) fn from_package_source(project_dir: &Path) -> Result<Arc<Self>, LpmError> {
+        let (fingerprint, validation) =
+            lpm_task::hasher::capture_package_source_validation(project_dir)?;
+        Ok(Arc::new(Self {
+            value: fingerprint,
+            output_validation: Some(validation),
+            dependencies: Vec::new(),
+            local_only: false,
+        }))
+    }
+
     pub(super) fn meta(dependencies: &[TaskDependencyIdentity]) -> Arc<Self> {
         Arc::new(Self {
             value: lpm_task::hasher::compute_dependency_fingerprint(&dependency_identity_pairs(
