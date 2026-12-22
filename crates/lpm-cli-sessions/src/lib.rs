@@ -404,22 +404,11 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
     let mut labels = lpm_sessions::LabelCache::default();
     let mut scope_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut first_poll = true;
+    let mut last_waiting: (Vec<String>, bool, usize) = (Vec::new(), false, 0);
 
     loop {
-        if !first_poll && Instant::now() >= deadline {
-            return Err(LpmError::SessionsWaitTimeout(format_wait_timeout(
-                options.timeout_secs,
-                worktree_root.as_deref(),
-                service,
-                session_prefix.as_deref(),
-                &[],
-                false,
-                0,
-            )));
-        }
         let (observation, snapshot) =
             lpm_sessions::observe_fast(root, session_prefix.as_deref(), first_poll)?;
-        let was_first_poll = first_poll;
         first_poll = false;
 
         match evaluate_wait_snapshot(
@@ -430,17 +419,6 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
             &mut scope_cache,
         )? {
             WaitPollOutcome::Ready(ready_idx) => {
-                if options.timeout_secs > 0 && !was_first_poll && Instant::now() > deadline {
-                    return Err(LpmError::SessionsWaitTimeout(format_wait_timeout(
-                        options.timeout_secs,
-                        worktree_root.as_deref(),
-                        service,
-                        session_prefix.as_deref(),
-                        &[],
-                        false,
-                        0,
-                    )));
-                }
                 // Revalidate worktree scope for records without a launch-time
                 // `worktree_root` in case a directory moved during a long wait.
                 let ready_session = &snapshot.sessions[ready_idx];
@@ -455,31 +433,40 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
                             worktree_root.as_deref(),
                             service,
                             session_prefix.as_deref(),
-                            &[],
-                            false,
-                            0,
+                            &last_waiting.0,
+                            last_waiting.1,
+                            last_waiting.2,
                         )));
                     }
                     continue;
                 }
-                let mut hydrated =
-                    lpm_sessions::hydrate_snapshot_from_observation(root, &observation, &mut labels);
+                let mut hydrated = lpm_sessions::hydrate_snapshot_from_observation(
+                    root,
+                    &observation,
+                    &mut labels,
+                );
                 let session = if let Some(ref wt) = worktree_root {
-                    let target_id = ready_session.id.clone();
-                    let target_dir = ready_session.project_dir.clone();
-                    let target_service = ready_session.service.clone();
-                    filter_snapshot_to_worktree(&mut hydrated, wt);
-                    hydrated
-                        .sessions
-                        .into_iter()
-                        .find(|s| {
-                            s.id == target_id
-                                && s.project_dir == target_dir
-                                && s.service == target_service
-                        })
-                        .ok_or_else(|| {
-                            LpmError::Sessions("matched session disappeared during hydration".into())
-                        })?
+                    let mut filter_cache = HashMap::new();
+                    let mut surviving_idx: Option<usize> = None;
+                    let mut out_idx = 0usize;
+                    let mut orig_idx = 0usize;
+                    hydrated.sessions.retain(|s| {
+                        let keep =
+                            resolved_session_worktree_root(s, &mut filter_cache) == wt.as_path();
+                        if keep {
+                            if orig_idx == ready_idx {
+                                surviving_idx = Some(out_idx);
+                            }
+                            out_idx += 1;
+                        }
+                        orig_idx += 1;
+                        keep
+                    });
+                    lpm_sessions::recompute_titles(&mut hydrated);
+                    let idx = surviving_idx.ok_or_else(|| {
+                        LpmError::Sessions("matched session disappeared during hydration".into())
+                    })?;
+                    hydrated.sessions.swap_remove(idx)
                 } else {
                     hydrated.sessions.swap_remove(ready_idx)
                 };
@@ -530,6 +517,7 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
                         ignored_passive_count,
                     )));
                 }
+                last_waiting = (matched_states, discovery_incomplete, ignored_passive_count);
                 std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
             }
         }
@@ -1112,14 +1100,16 @@ mod tests {
             },
             observed_at_ms: 0,
         };
-        let unproven = evaluate_wait_snapshot(&incomplete_snap, None, None, Some("aaaa"), &mut cache);
+        let unproven =
+            evaluate_wait_snapshot(&incomplete_snap, None, None, Some("aaaa"), &mut cache);
         assert!(matches!(unproven, Err(LpmError::Ambiguous(_))));
 
         // Passive scripts are excluded from unqualified waits via `is_passive_script`
         // even when `script` sanitized to `None`.
         incomplete_snap.discovery.unreadable_entries = 0;
         incomplete_snap.sessions[0].is_passive_script = true;
-        let waiting = evaluate_wait_snapshot(&incomplete_snap, None, None, None, &mut cache).unwrap();
+        let waiting =
+            evaluate_wait_snapshot(&incomplete_snap, None, None, None, &mut cache).unwrap();
         assert!(matches!(
             waiting,
             WaitPollOutcome::Waiting {

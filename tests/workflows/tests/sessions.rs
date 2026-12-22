@@ -1511,7 +1511,14 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         }
         let after_restart = lpm(&project)
             .current_dir(&no_primary_dir)
-            .args(["sessions", "wait", "--worktree", "--timeout", "10", "--json"])
+            .args([
+                "sessions",
+                "wait",
+                "--worktree",
+                "--timeout",
+                "10",
+                "--json",
+            ])
             .output()
             .expect("wait after no-primary restart");
         assert!(
@@ -1643,6 +1650,32 @@ setInterval(() => {}, 60000);
                     .unwrap_or("")
                     .contains("service:api=not_ready"),
                 "expected service:api=not_ready in timeout error: {err_json:#}"
+            );
+            // Positive timeout must also preserve the final poll's service diagnostic.
+            let check_positive = lpm(&project)
+                .current_dir(&checkout)
+                .args([
+                    "sessions",
+                    "wait",
+                    "--worktree",
+                    "--service",
+                    "api",
+                    "--timeout",
+                    "1",
+                    "--json",
+                ])
+                .output()
+                .expect("positive timeout wait");
+            assert!(!check_positive.status.success());
+            let err_pos: serde_json::Value =
+                serde_json::from_slice(&check_positive.stdout).expect("valid error JSON");
+            assert_eq!(err_pos["error_code"], "sessions_wait_timeout");
+            assert!(
+                err_pos["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("service:api=not_ready"),
+                "expected service:api=not_ready in --timeout 1 error: {err_pos:#}"
             );
             break;
         }

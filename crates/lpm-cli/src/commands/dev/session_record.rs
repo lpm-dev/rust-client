@@ -18,6 +18,7 @@ pub(super) struct LaunchRecorder {
     config: Option<Arc<lpm_runner::lpm_json::LpmJsonConfig>>,
     requested_environment: Option<String>,
     environment: Mutex<Option<DevEnvironmentSummary>>,
+    worktree_root: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 /// What a publication knows about the endpoint beside its address.
@@ -47,6 +48,7 @@ impl LaunchRecorder {
             config,
             requested_environment: requested_environment.map(str::to_owned),
             environment: Mutex::new(None),
+            worktree_root: std::sync::OnceLock::new(),
         })
     }
 
@@ -68,9 +70,10 @@ impl LaunchRecorder {
         mut launch: DevSessionLaunch,
     ) -> Result<PreparedDevSession, LpmError> {
         if launch.worktree_root.is_none() {
-            launch.worktree_root = Some(lpm_runner::dev_session::worktree_scope_root(
-                endpoint.project_dir,
-            ));
+            let wt = self
+                .worktree_root
+                .get_or_init(|| lpm_runner::dev_session::worktree_scope_root(endpoint.project_dir));
+            launch.worktree_root = Some(wt.clone());
         }
         match &self.home {
             Some(home) => PreparedDevSession::prepare_in(home, endpoint, Some(launch)),

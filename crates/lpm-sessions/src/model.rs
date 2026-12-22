@@ -537,12 +537,13 @@ pub fn observe_fast(
     id_prefix: Option<&str>,
     prune: bool,
 ) -> Result<(DevSessionObservation, Snapshot), LpmError> {
-    if prune {
-        let _ = lpm_runner::dev_session::observe_and_prune_sessions(root)?;
-    }
-    let observation = match id_prefix {
-        Some(prefix) => lpm_runner::dev_session::observe_sessions_with_id(root, prefix)?,
-        None => lpm_runner::dev_session::observe_sessions(root)?,
+    let observation = match (id_prefix, prune) {
+        (Some(prefix), _) if prefix.len() == 32 => {
+            lpm_runner::dev_session::observe_sessions_with_id(root, prefix)?
+        }
+        (_, true) => lpm_runner::dev_session::observe_and_prune_sessions(root)?.0,
+        (Some(prefix), false) => lpm_runner::dev_session::observe_sessions_with_id(root, prefix)?,
+        (None, false) => lpm_runner::dev_session::observe_sessions(root)?,
     };
     let snapshot = snapshot_from_observation(&observation);
     Ok((observation, snapshot))
@@ -727,10 +728,10 @@ fn session_view(
                     .iter()
                     .filter_map(|svc| {
                         let name = sanitize_label(&svc.name);
-                        if name.is_empty() || svc.port == 0 || is_foreign_address(&svc.host) {
+                        let host = browser_host(&svc.host).trim();
+                        if name.is_empty() || svc.port == 0 || is_foreign_address(host) {
                             return None;
                         }
-                        let host = browser_host(&svc.host);
                         let url = preview_url(svc.scheme, host, svc.port, &svc.base_path)?;
                         Some(ServiceView {
                             name,
@@ -1072,7 +1073,8 @@ fn browser_host(host: &str) -> &str {
 /// Whether `host` is an IP address literal that isn't loopback, which a
 /// local preview can never be.
 pub(crate) fn is_foreign_address(host: &str) -> bool {
-    host.trim_start_matches('[')
+    host.trim()
+        .trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<std::net::IpAddr>()
         .is_ok_and(|address| !address.is_loopback())
@@ -1909,5 +1911,17 @@ mod tests {
         session.preview.as_mut().unwrap().listening = true;
         session.state = SessionState::NotListening;
         assert_eq!(session.display_address(), "http://localhost:4321/");
+    }
+
+    #[test]
+    fn service_view_normalizes_wildcard_hosts_and_rejects_padded_foreign_ips() {
+        assert!(!is_foreign_address(browser_host("0.0.0.0").trim()));
+        assert!(!is_foreign_address(browser_host("::").trim()));
+        assert_eq!(browser_host("0.0.0.0").trim(), "localhost");
+        assert_eq!(browser_host("::").trim(), "localhost");
+        assert!(is_foreign_address(" 10.0.0.1 "));
+        assert!(is_foreign_address(" [2001:db8::1] "));
+        assert!(!is_foreign_address(" 127.0.0.1 "));
+        assert!(!is_foreign_address(" [::1] "));
     }
 }

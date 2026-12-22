@@ -208,8 +208,10 @@ impl std::fmt::Display for DevSessionId {
 pub struct DevSessionLaunch {
     /// The launch this record belongs to.
     pub session_id: DevSessionId,
-    /// Increases each time the launch publishes its record, so a viewer can
-    /// tell a republished endpoint from the one it showed.
+    /// Increases each time the launch publishes a new endpoint record, so a
+    /// viewer can tell a republished endpoint from the one it showed.
+    /// Service-only refreshes via [`DevSessionLease::with_services`] preserve
+    /// the current generation.
     pub generation: u64,
     // Each detail below reads on its own: one that a newer CLI shaped
     // differently drops only itself, never the ID or the other details.
@@ -2074,6 +2076,7 @@ fn observe_sessions_filtered(
             // services are never reported ready. Primary services fronted by
             // LPM (`--https`/`--network`) also require `primary_state == Active`
             // so a live LPM frontend cannot mask a stopped backend.
+            let mut any_service_inconclusive = false;
             if let Some(launch) = record.launch.as_mut() {
                 let lpm_pid = record.session.lpm_pid;
                 for svc in &mut launch.services {
@@ -2082,19 +2085,46 @@ fn observe_sessions_filtered(
                         continue;
                     }
                     let Some(listeners) = listeners.as_ref() else {
+                        any_service_inconclusive = true;
                         svc.ready = false;
                         continue;
                     };
                     let owner_live = match (svc.owner_pid, svc.owner_identity.as_ref()) {
-                        (Some(pid), Some(expected)) => identities.get(&pid) == Some(expected),
-                        _ => false,
+                        (Some(pid), Some(expected)) => match identities.get(&pid) {
+                            Some(current) if current == expected => true,
+                            Some(_) => false,
+                            None if system.liveness(pid) == Some(false) => false,
+                            None => {
+                                any_service_inconclusive = true;
+                                false
+                            }
+                        },
+                        _ => {
+                            any_service_inconclusive = true;
+                            false
+                        }
                     };
-                    let owner_holds_port = svc.owner_pid.is_some_and(|pid| {
-                        owner_live && listeners.of(pid).iter().any(|l| l.port == svc.port)
-                    });
+                    if !owner_live {
+                        svc.ready = false;
+                        continue;
+                    }
+                    let owner_pid = svc.owner_pid.expect("verified owner pid");
+                    if !listeners.read_in_full(owner_pid)
+                        || (svc.primary && !listeners.read_in_full(lpm_pid))
+                    {
+                        any_service_inconclusive = true;
+                        svc.ready = false;
+                        continue;
+                    }
+                    let owner_holds_port = listeners
+                        .of(owner_pid)
+                        .iter()
+                        .any(|l| listener_matches_service(svc, l));
                     if svc.primary {
-                        let lpm_holds_port =
-                            owner_live && listeners.of(lpm_pid).iter().any(|l| l.port == svc.port);
+                        let lpm_holds_port = listeners
+                            .of(lpm_pid)
+                            .iter()
+                            .any(|l| listener_matches_service(svc, l));
                         svc.ready = primary_state == DevSessionState::Active
                             && (owner_holds_port || lpm_holds_port);
                     } else {
@@ -2103,7 +2133,7 @@ fn observe_sessions_filtered(
                 }
             }
             let state = if record.is_no_primary() {
-                if !lpm_verified {
+                if !lpm_verified || listeners.is_none() || record.unreadable_launch {
                     DevSessionState::Unverified
                 } else if record
                     .launch
@@ -2111,6 +2141,8 @@ fn observe_sessions_filtered(
                     .is_some_and(|l| l.services.iter().any(|svc| svc.ready))
                 {
                     DevSessionState::Active
+                } else if any_service_inconclusive {
+                    DevSessionState::Unverified
                 } else {
                     DevSessionState::NotListening
                 }
@@ -2469,7 +2501,58 @@ fn session_listeners(record: &PersistedDevSession, listeners: &ListenersByPid) -
         found.reachable_from_the_network |=
             (family.is_some() || serves_endpoint) && beyond_loopback;
     }
+    if let Some(launch) = record.launch.as_ref() {
+        for svc in launch
+            .services
+            .iter()
+            .filter(|svc| svc.ready && svc.port != 0)
+        {
+            if let Some(pid) = svc.owner_pid {
+                for listener in listeners.of(pid) {
+                    if listener_matches_service(svc, listener) {
+                        let beyond_loopback = listener.listens_on_all_interfaces()
+                            || listener
+                                .address
+                                .as_deref()
+                                .and_then(|address| address.parse::<std::net::IpAddr>().ok())
+                                .is_some_and(|address| !address.is_loopback());
+                        found.reachable_from_the_network |= beyond_loopback;
+                    }
+                }
+            }
+        }
+    }
     found
+}
+
+fn listener_matches_service(
+    svc: &DevServiceEndpoint,
+    listener: &crate::ports::ListeningPort,
+) -> bool {
+    use std::net::IpAddr;
+
+    if listener.port != svc.port {
+        return false;
+    }
+    if listener.listens_on_all_interfaces() {
+        return true;
+    }
+    let Some(listener_addr) = listener
+        .address
+        .as_deref()
+        .and_then(|addr| addr.parse::<IpAddr>().ok())
+    else {
+        return true;
+    };
+    let raw_host = svc
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    match raw_host.parse::<IpAddr>() {
+        Ok(expected) if !expected.is_unspecified() => listener_addr == expected,
+        _ => listener_addr.is_loopback() || listener_addr.is_unspecified(),
+    }
 }
 
 /// The family in which `listener` serves the preview, if it does: on the
@@ -5667,5 +5750,58 @@ mod tests {
         assert_eq!(launch.services[1].name, "api");
         assert_eq!(launch.services[1].host, "::1");
         assert!(!launch.services[1].primary);
+    }
+
+    #[test]
+    fn listener_matches_service_respects_wildcard_and_specific_addresses() {
+        let wildcard_svc = DevServiceEndpoint {
+            name: "api".to_owned(),
+            scheme: LocalScheme::Http,
+            host: "0.0.0.0".to_owned(),
+            port: 4000,
+            base_path: "/".to_owned(),
+            ready: true,
+            primary: false,
+            owner_pid: Some(42),
+            owner_identity: None,
+        };
+        let lan_listener = crate::ports::ListeningPort {
+            pid: Some(42),
+            port: 4000,
+            address: Some("0.0.0.0".to_owned()),
+            address_family: Some(crate::ports::ListeningAddressFamily::Ipv4),
+            ..persisted_session_listener()
+        };
+        let loopback_listener = crate::ports::ListeningPort {
+            pid: Some(42),
+            port: 4000,
+            address: Some("127.0.0.1".to_owned()),
+            address_family: Some(crate::ports::ListeningAddressFamily::Ipv4),
+            ..persisted_session_listener()
+        };
+        let foreign_listener = crate::ports::ListeningPort {
+            pid: Some(42),
+            port: 4000,
+            address: Some("10.0.0.5".to_owned()),
+            address_family: Some(crate::ports::ListeningAddressFamily::Ipv4),
+            ..persisted_session_listener()
+        };
+        assert!(listener_matches_service(&wildcard_svc, &lan_listener));
+        assert!(listener_matches_service(&wildcard_svc, &loopback_listener));
+        assert!(!listener_matches_service(&wildcard_svc, &foreign_listener));
+
+        let v6_svc = DevServiceEndpoint {
+            host: "::1".to_owned(),
+            ..wildcard_svc
+        };
+        assert!(!listener_matches_service(&v6_svc, &loopback_listener));
+        let v6_listener = crate::ports::ListeningPort {
+            pid: Some(42),
+            port: 4000,
+            address: Some("::1".to_owned()),
+            address_family: Some(crate::ports::ListeningAddressFamily::Ipv6),
+            ..persisted_session_listener()
+        };
+        assert!(listener_matches_service(&v6_svc, &v6_listener));
     }
 }
