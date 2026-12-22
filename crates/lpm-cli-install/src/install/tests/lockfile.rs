@@ -2079,7 +2079,7 @@ fn peer_state_repair_gate_rejects_lossy_legacy_peer_strings_even_when_auto_insta
 fn fresh_lockfiles_use_current_schema_version() {
     assert_eq!(
         lpm_lockfile::LOCKFILE_VERSION,
-        lpm_lockfile::LOCKFILE_VERSION_WITH_RANGE_PATCHES
+        lpm_lockfile::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
     );
     let lf = lpm_lockfile::Lockfile::new();
     assert_eq!(lf.metadata.lockfile_version, lpm_lockfile::LOCKFILE_VERSION);

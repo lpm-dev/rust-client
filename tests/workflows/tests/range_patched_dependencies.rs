@@ -129,7 +129,10 @@ async fn patch_range_authoring_and_commit_writes_range_key_and_records_v16_appli
 
     let lockfile =
         lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
-    assert_eq!(lockfile.metadata.lockfile_version, 16);
+    assert_eq!(
+        lockfile.metadata.lockfile_version,
+        lpm_lockfile::LOCKFILE_VERSION
+    );
     let locked_patch = lockfile
         .patches
         .get("demo-lib@^1.0.0")

@@ -169,6 +169,20 @@ fn write_kv_bare_str_array(out: &mut String, bare_key: &str, values: &[String]) 
     out.push_str("]\n");
 }
 
+fn write_kv_bare_str_array_multiline(out: &mut String, bare_key: &str, values: &[String]) {
+    out.push_str(bare_key);
+    out.push_str(" = [");
+    if !values.is_empty() {
+        for value in values {
+            out.push_str("\n    ");
+            write_str_value(out, value);
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+}
+
 fn write_kv_bare_alias_dependencies(out: &mut String, pairs: &[[String; 2]]) {
     out.push_str("alias-dependencies = [");
     if pairs.len() == 1 {
@@ -397,6 +411,7 @@ fn write_importer_snapshot(
     path: &mut String,
     snapshot: &ImporterSnapshot,
     include_projection: bool,
+    lockfile_version: u32,
 ) {
     let has_scalars = snapshot.patches_fingerprint.is_some()
         || snapshot.allow_unused_patches.is_some()
@@ -453,7 +468,15 @@ fn write_importer_snapshot(
     }
     if include_projection {
         if !snapshot.locked_packages.is_empty() {
-            write_kv_bare_str_array(out, "locked-packages", &snapshot.locked_packages);
+            if lockfile_version >= crate::model::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS {
+                write_kv_bare_str_array_multiline(
+                    out,
+                    "locked-packages",
+                    &snapshot.locked_packages,
+                );
+            } else {
+                write_kv_bare_str_array(out, "locked-packages", &snapshot.locked_packages);
+            }
         }
         if !snapshot.ambient_peer_installs.is_empty() {
             write_kv_bare_str_array(
@@ -726,7 +749,13 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
         path.push_str("importers");
         for (importer_key, snapshot) in &lockfile.importers {
             let saved = push_child_path(&mut path, importer_key);
-            write_importer_snapshot(&mut out, &mut path, snapshot, true);
+            write_importer_snapshot(
+                &mut out,
+                &mut path,
+                snapshot,
+                true,
+                lockfile.metadata.lockfile_version,
+            );
             path.truncate(saved);
         }
         path.clear();
@@ -819,7 +848,13 @@ pub(crate) fn serialize_projected_importer_to_toml(
     write_metadata(&mut out, metadata);
 
     path.push_str("importers.\".\"");
-    write_importer_snapshot(&mut out, &mut path, snapshot, false);
+    write_importer_snapshot(
+        &mut out,
+        &mut path,
+        snapshot,
+        false,
+        metadata.lockfile_version,
+    );
     path.clear();
 
     if !snapshot.patches.is_empty() {

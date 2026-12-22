@@ -112,6 +112,12 @@ impl PackageKey {
 ///   records no `libc` has been checked against the version's registry
 ///   document. Earlier writers could copy npm's abbreviated packument, which
 ///   drops `libc`, so such rows in older lockfiles are verified before use.
+/// - **v16**: range/unversioned `patchedDependencies` with per-version
+///   `applied.<ver>.original-integrity` bindings.
+/// - **v17**: merge-friendly workspace lockfile layout: readable
+///   `<name>@<version>#<32-hex>` content-addressed keys in `[workspace-packages]`
+///   for alphabetical region separation and always-multiline `locked-packages`
+///   arrays.
 ///
 /// **Why this matters:** install.rs's lockfile fast path uses the
 /// version to decide whether the absence of `ambient-peer-installs`
@@ -145,7 +151,10 @@ pub const LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES: u32 = 15;
 /// Range/unversioned `patchedDependencies` with per-version `applied.<ver>.original-integrity`
 /// bindings and optional manifest-level `original-integrity`.
 pub const LOCKFILE_VERSION_WITH_RANGE_PATCHES: u32 = 16;
-pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_RANGE_PATCHES;
+/// Merge-friendly workspace lockfile layout: readable `<name>@<version>#<32-hex>`
+/// content-addressed workspace package IDs and always-multiline `locked-packages`.
+pub const LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS: u32 = 17;
+pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS;
 
 /// Default lockfile filename.
 pub const LOCKFILE_NAME: &str = "lpm.lock";
@@ -619,6 +628,19 @@ pub(crate) fn workspace_package_id_for_version(
     lockfile_version: u32,
 ) -> String {
     let digest = workspace_package_digest_for_version(package, lockfile_version);
+    if lockfile_version >= LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS {
+        let mut hex_buf = [0u8; 32];
+        hex::encode_to_slice(&digest[..16], &mut hex_buf)
+            .expect("16-byte digest prefix encodes into 32 hex bytes");
+        let mut id =
+            String::with_capacity(package.name.len() + package.version.len() + hex_buf.len() + 2);
+        id.push_str(&package.name);
+        id.push('@');
+        id.push_str(&package.version);
+        id.push('#');
+        id.push_str(std::str::from_utf8(&hex_buf).expect("hex output is ASCII"));
+        return id;
+    }
     let mut hex_buf = [0u8; 64];
     hex::encode_to_slice(digest, &mut hex_buf).expect("32-byte digest encodes into 64 hex bytes");
     let mut id = String::with_capacity(7 + hex_buf.len());
@@ -632,6 +654,28 @@ pub(crate) fn workspace_package_id_matches_for_version(
     lockfile_version: u32,
     expected: &str,
 ) -> bool {
+    if lockfile_version >= LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS {
+        let Some(rest) = expected.strip_prefix(&package.name) else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix('@') else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(&package.version) else {
+            return false;
+        };
+        let Some(expected_hex) = rest.strip_prefix('#') else {
+            return false;
+        };
+        if expected_hex.len() != 32 {
+            return false;
+        }
+        let digest = workspace_package_digest_for_version(package, lockfile_version);
+        let mut hex_buf = [0u8; 32];
+        hex::encode_to_slice(&digest[..16], &mut hex_buf)
+            .expect("16-byte digest prefix encodes into 32 hex bytes");
+        return expected_hex.as_bytes() == hex_buf;
+    }
     let Some(expected_hex) = expected.strip_prefix("sha256:") else {
         return false;
     };
@@ -1574,11 +1618,14 @@ impl Lockfile {
     }
 
     /// Whether moving the workspace rows to `lockfile_version` changes any
-    /// row's address. From version 13 on, an address changes only with what
-    /// an older version drops, so a move that drops nothing keeps them all.
+    /// row's address. Crossing version 17 switches between `sha256:<64-hex>`
+    /// and `<name>@<version>#<32-hex>` addresses.
     fn readdresses_rows_at(&self, lockfile_version: u32) -> bool {
+        let current = self.metadata.lockfile_version;
         !self.workspace_packages.is_empty()
-            && (lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
+            && ((current >= LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS)
+                != (lockfile_version >= LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS)
+                || lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
                 || self.workspace_packages.values().any(|package| {
                     lockfile_version < LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
                         && !package.optional_dependencies.is_empty()

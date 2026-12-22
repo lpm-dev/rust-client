@@ -12,6 +12,35 @@ use crate::model::{LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES, LockedPackage, Lockf
 
 const DEFAULT_REGISTRY_SOURCE: &str = "registry+https://registry.npmjs.org";
 
+pub(crate) fn standalone_top_level_sections(lockfile: &Lockfile) -> Vec<&'static str> {
+    let mut mixed_sections: Vec<&'static str> = Vec::new();
+    if !lockfile.packages.is_empty() {
+        mixed_sections.push("[[packages]]");
+    }
+    if !lockfile.root_resolutions.is_empty() {
+        mixed_sections.push("[root-resolutions]");
+    }
+    if !lockfile.root_aliases.is_empty() {
+        mixed_sections.push("[root-aliases]");
+    }
+    if !lockfile.ambient_peer_installs.is_empty() {
+        mixed_sections.push("ambient-peer-installs");
+    }
+    if !lockfile.patches.is_empty() {
+        mixed_sections.push("[patches]");
+    }
+    if !lockfile.catalogs.is_empty() {
+        mixed_sections.push("[catalogs]");
+    }
+    if !lockfile.provenance.is_empty() {
+        mixed_sections.push("[provenance]");
+    }
+    if !lockfile.removed_peers.is_empty() {
+        mixed_sections.push("removed-peers");
+    }
+    mixed_sections
+}
+
 /// Verify that a parsed lockfile satisfies canonical fixed-point invariants.
 pub fn verify_frozen_fixed_point(lockfile: &Lockfile) -> Result<(), LockfileError> {
     verify_frozen_fixed_point_for_layout(lockfile, None)
@@ -53,31 +82,7 @@ pub fn verify_frozen_fixed_point_for_layout(
     }
 
     if lockfile.has_workspace_projections() || expect_workspace == Some(true) {
-        let mut mixed_sections: Vec<&'static str> = Vec::new();
-        if !lockfile.packages.is_empty() {
-            mixed_sections.push("[[packages]]");
-        }
-        if !lockfile.root_resolutions.is_empty() {
-            mixed_sections.push("[root-resolutions]");
-        }
-        if !lockfile.root_aliases.is_empty() {
-            mixed_sections.push("[root-aliases]");
-        }
-        if !lockfile.ambient_peer_installs.is_empty() {
-            mixed_sections.push("ambient-peer-installs");
-        }
-        if !lockfile.patches.is_empty() {
-            mixed_sections.push("[patches]");
-        }
-        if !lockfile.catalogs.is_empty() {
-            mixed_sections.push("[catalogs]");
-        }
-        if !lockfile.provenance.is_empty() {
-            mixed_sections.push("[provenance]");
-        }
-        if !lockfile.removed_peers.is_empty() {
-            mixed_sections.push("removed-peers");
-        }
+        let mixed_sections = standalone_top_level_sections(lockfile);
         if !mixed_sections.is_empty() {
             return Err(LockfileError::Deserialize(format!(
                 "Frozen lockfile fixed-point check failed: workspace union lockfile also contains standalone top-level section(s) {}. Run `lpm install` to regenerate lpm.lock.",

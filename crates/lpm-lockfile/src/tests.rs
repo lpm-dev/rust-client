@@ -416,34 +416,48 @@ fn the_workspace_package_id_covers_peer_edge_optionality_from_version_14() {
         );
     }
     assert_eq!(
-        crate::model::workspace_package_id_for_version(&optional, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(
+            &optional,
+            LOCKFILE_VERSION_WITH_RANGE_PATCHES
+        ),
         crate::model::workspace_package_id_for_version(&optional, 14),
-        "an optional edge has one address from version 14 on"
+        "an optional edge has one sha256 address from version 14 through version 16"
     );
     assert_eq!(
-        crate::model::workspace_package_id_for_version(&required, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(
+            &required,
+            LOCKFILE_VERSION_WITH_RANGE_PATCHES
+        ),
         crate::model::workspace_package_id_for_version(&required, 14),
-        "a required edge keeps its address, so upgrading rewrites no row without an optional edge"
+        "a required edge keeps its sha256 address through version 16"
+    );
+    assert!(
+        crate::model::workspace_package_id_for_version(&optional, LOCKFILE_VERSION)
+            .starts_with(&format!("{}@{}#", optional.name, optional.version)),
+        "version 17 uses readable <name>@<version>#<32-hex> addresses"
     );
 }
 
 #[test]
 fn the_current_lockfile_version_records_optional_peer_edges() {
-    assert_eq!(LOCKFILE_VERSION, 16);
+    assert_eq!(LOCKFILE_VERSION, 17);
     const {
         assert!(LOCKFILE_VERSION >= LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES);
     }
-    assert_eq!(LOCKFILE_VERSION, LOCKFILE_VERSION_WITH_RANGE_PATCHES);
+    assert_eq!(
+        LOCKFILE_VERSION,
+        LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
+    );
 }
 
 #[test]
-fn range_patch_metadata_validates_schema_invariants_and_v15_upgrades_to_v16() {
+fn range_patch_metadata_validates_schema_invariants_and_v15_upgrades_to_current() {
     let mut lf = lockfile_with_an_optional_peer_edge();
     lf.metadata.lockfile_version = LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES;
     assert_eq!(
         lf.upgradable_version(),
-        LOCKFILE_VERSION_WITH_RANGE_PATCHES,
-        "v15 lockfile with peer edges must upgrade to v16, never downgrade to v14"
+        LOCKFILE_VERSION,
+        "v15 lockfile with peer edges must upgrade to current version, never downgrade to v14"
     );
 
     let mut range_lf = Lockfile::new();
@@ -637,17 +651,17 @@ fn a_union_with_an_optional_peer_edge_stays_valid_through_every_schema_change() 
             "version {older}"
         );
 
-        let mut upgraded = downgraded.as_lockfile().clone();
-        upgraded
-            .set_lockfile_version(LOCKFILE_VERSION)
-            .expect("move the union back to the current schema");
-        let upgraded = rewritten_union(&upgraded);
+        let mut upgraded_v16 = downgraded.as_lockfile().clone();
+        upgraded_v16
+            .set_lockfile_version(LOCKFILE_VERSION_WITH_RANGE_PATCHES)
+            .expect("move the union to version 16");
+        let upgraded_v16 = rewritten_union(&upgraded_v16);
         assert_eq!(
-            upgraded.as_lockfile().metadata.lockfile_version,
-            LOCKFILE_VERSION
+            upgraded_v16.as_lockfile().metadata.lockfile_version,
+            LOCKFILE_VERSION_WITH_RANGE_PATCHES
         );
         assert_eq!(
-            upgraded
+            upgraded_v16
                 .as_lockfile()
                 .workspace_packages
                 .keys()
@@ -657,13 +671,31 @@ fn a_union_with_an_optional_peer_edge_stays_valid_through_every_schema_change() 
                 .workspace_packages
                 .keys()
                 .collect::<Vec<_>>(),
-            "rows without an optional edge keep their addresses"
+            "rows without an optional edge keep their sha256 addresses through version 16"
+        );
+
+        let mut upgraded = downgraded.as_lockfile().clone();
+        upgraded
+            .set_lockfile_version(LOCKFILE_VERSION)
+            .expect("move the union back to the current schema");
+        let upgraded = rewritten_union(&upgraded);
+        assert_eq!(
+            upgraded.as_lockfile().metadata.lockfile_version,
+            LOCKFILE_VERSION
+        );
+        assert!(
+            upgraded
+                .as_lockfile()
+                .workspace_packages
+                .keys()
+                .all(|key| key.contains('@') && key.contains('#')),
+            "version 17 readdresses rows to readable content-addressed keys"
         );
     }
 }
 
 #[test]
-fn moving_a_union_from_13_on_without_optional_edges_computes_no_address() {
+fn moving_a_union_from_13_to_16_without_optional_edges_computes_no_address() {
     let mut union = workspace_union(
         LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
         vec![("packages/app", exact_lockfile_with_ambient_peer(true))],
@@ -674,7 +706,7 @@ fn moving_a_union_from_13_on_without_optional_edges_computes_no_address() {
 
     crate::model::reset_workspace_package_id_call_count();
     for version in [
-        LOCKFILE_VERSION,
+        LOCKFILE_VERSION_WITH_RANGE_PATCHES,
         LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES,
         LOCKFILE_VERSION_WITH_VERIFIED_LIBC,
     ] {
@@ -692,7 +724,7 @@ fn moving_a_union_from_13_on_without_optional_edges_computes_no_address() {
 #[test]
 fn moving_a_union_with_an_optional_edge_below_14_readdresses_its_rows() {
     let mut union = workspace_union(
-        LOCKFILE_VERSION,
+        LOCKFILE_VERSION_WITH_RANGE_PATCHES,
         vec![("packages/app", lockfile_with_an_optional_peer_edge())],
     )
     .as_lockfile()
@@ -723,7 +755,7 @@ fn moving_a_union_with_an_optional_edge_below_14_readdresses_its_rows() {
 #[test]
 fn absorbing_an_older_importer_without_optional_edges_addresses_only_its_rows() {
     let mut union = workspace_union(
-        LOCKFILE_VERSION,
+        LOCKFILE_VERSION_WITH_RANGE_PATCHES,
         vec![("packages/one", exact_lockfile_with_ambient_peer(true))],
     )
     .as_lockfile()
@@ -984,14 +1016,25 @@ fn the_workspace_package_id_covers_optional_dependency_edges_from_version_14() {
         );
     }
     assert_eq!(
-        crate::model::workspace_package_id_for_version(&optional, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(
+            &optional,
+            LOCKFILE_VERSION_WITH_RANGE_PATCHES
+        ),
         crate::model::workspace_package_id_for_version(&optional, 14),
-        "a row has one address from version 14 on"
+        "a row has one sha256 address from version 14 through version 16"
     );
     assert_eq!(
-        crate::model::workspace_package_id_for_version(&required, LOCKFILE_VERSION),
+        crate::model::workspace_package_id_for_version(
+            &required,
+            LOCKFILE_VERSION_WITH_RANGE_PATCHES
+        ),
         crate::model::workspace_package_id_for_version(&required, 14),
-        "a row without optional dependency edges keeps its version 14 address"
+        "a row without optional dependency edges keeps its version 14 address through version 16"
+    );
+    assert!(
+        crate::model::workspace_package_id_for_version(&optional, LOCKFILE_VERSION)
+            .starts_with(&format!("{}@{}#", optional.name, optional.version)),
+        "version 17 uses readable <name>@<version>#<32-hex> addresses"
     );
 }
 
@@ -6741,4 +6784,122 @@ fn lockfile_boundaries_reject_version_components_above_max_safe_integer() {
             "unexpected edge from_toml error for {bad_version}: {edge_read_err}"
         );
     }
+}
+
+fn v17_standalone_pkg(name: &str, version: &str) -> Lockfile {
+    let mut lf = Lockfile::new();
+    let source = "registry+https://registry.npmjs.org".to_string();
+    let instance_id =
+        lpm_common::PackageInstanceId::derive(name, version, &source, &format!("root/{name}"));
+    lf.add_package(LockedPackage {
+        instance_id: Some(instance_id),
+        name: name.to_string(),
+        version: version.to_string(),
+        source: Some(source.clone()),
+        integrity: Some(format!("sha512-{}==", "A".repeat(86))),
+        ..Default::default()
+    });
+    lf.root_resolutions.insert(
+        name.to_string(),
+        LockedRootResolution {
+            instance_id: Some(instance_id),
+            package: name.to_string(),
+            version: version.to_string(),
+            source: Some(source),
+        },
+    );
+    lf.importers.insert(
+        ".".to_string(),
+        ImporterSnapshot {
+            dependencies: BTreeMap::from([(name.to_string(), format!("^{version}"))]),
+            ..Default::default()
+        },
+    );
+    lf
+}
+
+#[test]
+fn v17_workspace_union_uses_readable_ids_and_multiline_locked_packages() {
+    let mut app_a = v17_standalone_pkg("alpha", "1.0.0");
+    app_a
+        .importers
+        .get_mut(".")
+        .unwrap()
+        .workspace_root_peer_providers_fingerprint = Some("sha256-root-providers-v1".to_string());
+    let mut app_b = v17_standalone_pkg("zulu", "2.0.0");
+    app_b
+        .importers
+        .get_mut(".")
+        .unwrap()
+        .workspace_root_peer_providers_fingerprint = Some("sha256-root-providers-v1".to_string());
+
+    let mut union = Lockfile::new();
+    union.absorb_importer("packages/a", app_a.clone()).unwrap();
+    union.absorb_importer("packages/b", app_b.clone()).unwrap();
+
+    // Per-importer root peer provider fingerprints remain bound inline to each
+    // importer so a clean 3-way git merge cannot silently rebind stale peers.
+    assert_eq!(
+        union.importers["packages/a"]
+            .workspace_root_peer_providers_fingerprint
+            .as_deref(),
+        Some("sha256-root-providers-v1")
+    );
+    assert_eq!(
+        union.importers["packages/b"]
+            .workspace_root_peer_providers_fingerprint
+            .as_deref(),
+        Some("sha256-root-providers-v1")
+    );
+
+    let keys: Vec<&String> = union.workspace_packages.keys().collect();
+    assert_eq!(keys.len(), 2);
+    assert!(keys[0].starts_with("alpha@1.0.0#"), "got {keys:?}");
+    assert!(keys[1].starts_with("zulu@2.0.0#"), "got {keys:?}");
+    for key in &keys {
+        assert_eq!(key.split('#').nth(1).unwrap().len(), 32, "key={key}");
+    }
+
+    let toml_text = union.to_toml().unwrap();
+    assert!(
+        toml_text.contains(&format!("locked-packages = [\n    \"{}\",\n]", keys[0])),
+        "expected multiline locked-packages in:\n{toml_text}"
+    );
+
+    let parsed = crate::ValidatedLockfile::from_toml(&toml_text).unwrap();
+    crate::verify_frozen_fixed_point_for_layout(parsed.as_lockfile(), Some(true)).unwrap();
+    assert!(parsed.projects_importer_as("packages/a", &app_a));
+    assert!(parsed.projects_importer_as("packages/b", &app_b));
+
+    let projected_a = parsed.project_importer("packages/a").unwrap();
+    assert_eq!(
+        projected_a.importers["."]
+            .workspace_root_peer_providers_fingerprint
+            .as_deref(),
+        Some("sha256-root-providers-v1")
+    );
+
+    // Downgrading v17 -> v16 restores sha256: keys cleanly.
+    let mut downgraded = parsed.as_lockfile().clone();
+    downgraded
+        .set_lockfile_version(LOCKFILE_VERSION_WITH_RANGE_PATCHES)
+        .unwrap();
+    assert!(
+        downgraded
+            .workspace_packages
+            .keys()
+            .all(|k| k.starts_with("sha256:") && k.len() == 71)
+    );
+    let downgraded_toml = downgraded.to_toml().unwrap();
+    let reparsed_v16 = crate::ValidatedLockfile::from_toml(&downgraded_toml).unwrap();
+    assert_eq!(
+        reparsed_v16.as_lockfile().metadata.lockfile_version,
+        LOCKFILE_VERSION_WITH_RANGE_PATCHES
+    );
+
+    // Upgrading v16 -> v17 switches back to readable keys byte-identically.
+    let mut upgraded = reparsed_v16.as_lockfile().clone();
+    upgraded.upgrade_version().unwrap();
+    assert_eq!(upgraded.metadata.lockfile_version, LOCKFILE_VERSION);
+    assert_eq!(upgraded.to_toml().unwrap(), toml_text);
 }
