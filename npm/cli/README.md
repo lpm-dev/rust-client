@@ -114,5 +114,11 @@ npm install -g @lpm-registry/cli --allow-scripts=@lpm-registry/cli
 
 Run all LPM CLI commands, and every install, without `sudo`.
 
+On Apple Silicon Macs, install with a native Apple Silicon (arm64) Node.js
+build so both Node.js and LPM run natively. Installing from an Intel (x64)
+Node.js under Rosetta selects `@lpm-registry/cli-darwin-x64` to keep native
+packages matching Node.js; switch to an Apple Silicon Node.js build and
+reinstall `@lpm-registry/cli` to move to `@lpm-registry/cli-darwin-arm64`.
+
 Other install methods are documented at
 [github.com/lpm-dev/rust-client](https://github.com/lpm-dev/rust-client).

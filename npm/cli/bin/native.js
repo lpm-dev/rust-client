@@ -3,8 +3,15 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
+const wrapperPackageJsonPath = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "package.json",
+);
+let cachedOwnWrapperVersion;
 const minMacosDarwinMajor = 24; // Darwin 24.x == macOS 15 (Sequoia)
 
 export class UnsupportedMacosError extends Error {
@@ -110,13 +117,54 @@ export function resolveRosetta({
   if (rosetta !== undefined) {
     return Boolean(rosetta);
   }
-  if (platform !== "darwin" || arch !== "x64") {
-    return false;
-  }
   if (platform !== process.platform || arch !== os.arch()) {
     return false;
   }
   return isTranslatedByRosetta({ platform, arch, spawnSyncFn });
+}
+
+function readOwnWrapperVersion() {
+  if (cachedOwnWrapperVersion !== undefined) {
+    return cachedOwnWrapperVersion;
+  }
+  try {
+    const manifest = JSON.parse(fs.readFileSync(wrapperPackageJsonPath, "utf8"));
+    cachedOwnWrapperVersion =
+      typeof manifest.version === "string" ? manifest.version : "";
+  } catch {
+    cachedOwnWrapperVersion = "";
+  }
+  return cachedOwnWrapperVersion;
+}
+
+function tryResolveCandidate(spec, requireFn, expectedVersion) {
+  let packageJsonPath;
+  try {
+    packageJsonPath = requireFn.resolve(`${spec.pkg}/package.json`);
+  } catch (error) {
+    return { status: "missing", error };
+  }
+
+  if (expectedVersion) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
+      if (manifest.name && manifest.name !== spec.pkg) {
+        return { status: "mismatch" };
+      }
+      if (typeof manifest.version === "string" && manifest.version !== expectedVersion) {
+        return { status: "mismatch" };
+      }
+    } catch {
+      return { status: "mismatch" };
+    }
+  }
+
+  const binaryPath = path.join(path.dirname(packageJsonPath), spec.binary);
+  if (!fs.existsSync(binaryPath)) {
+    return { status: "missing_binary", spec };
+  }
+
+  return { status: "ok", binaryPath };
 }
 
 export function resolveNativeBinary(options = {}) {
@@ -126,6 +174,9 @@ export function resolveNativeBinary(options = {}) {
   const arch = options.arch ?? os.arch();
   const libc = options.libc ?? detectLinuxLibc();
   const requireFn = options.requireFn ?? require;
+  const expectedVersion =
+    options.wrapperVersion ??
+    (options.requireFn === undefined ? readOwnWrapperVersion() : "");
 
   const override = env.LPM_BINARY_PATH;
   if (override) {
@@ -151,53 +202,86 @@ export function resolveNativeBinary(options = {}) {
     );
   }
 
-  const rosetta = resolveRosetta({
-    platform,
-    arch,
-    rosetta: options.rosetta,
+  const makeResolved = (candidateKey, candidateSpec, binaryPath) => ({
+    path: binaryPath,
+    source: candidateSpec.pkg,
+    platformKey: candidateKey,
+    // One binary serves both commands: LPM runs as lpx when started under that
+    // name. A `dlx` prefix would make `lpx --version` an option of `lpm dlx`.
+    argv0: command === "lpx" ? "lpx" : undefined,
+    argsPrefix: [],
   });
-  const candidateKeys =
-    rosetta && key === "darwin-x64" ? ["darwin-arm64", "darwin-x64"] : [key];
 
-  let lastError;
-  for (const candidateKey of candidateKeys) {
-    const candidateSpec = PLATFORMS[candidateKey];
-    let packageJsonPath;
-    try {
-      packageJsonPath = requireFn.resolve(`${candidateSpec.pkg}/package.json`);
-    } catch (error) {
-      lastError = error;
-      continue;
+  if (key === "darwin-x64") {
+    const arm64Spec = PLATFORMS["darwin-arm64"];
+    // Check whether a matching darwin-arm64 package exists before probing
+    // sysctl so native Intel Macs and x64-only installs pay no subprocess cost.
+    const arm64Candidate = tryResolveCandidate(arm64Spec, requireFn, expectedVersion);
+    let cachedRosetta;
+    const isRosetta = () => {
+      if (cachedRosetta === undefined) {
+        cachedRosetta = resolveRosetta({
+          platform,
+          arch,
+          rosetta: options.rosetta,
+          spawnSyncFn: options.rosettaSpawnSyncFn,
+        });
+      }
+      return cachedRosetta;
+    };
+
+    if (arm64Candidate.status === "ok" && isRosetta()) {
+      return makeResolved("darwin-arm64", arm64Spec, arm64Candidate.binaryPath);
     }
 
-    const binaryPath = path.join(path.dirname(packageJsonPath), candidateSpec.binary);
-    if (!fs.existsSync(binaryPath)) {
+    const x64Candidate = tryResolveCandidate(spec, requireFn, "");
+    if (x64Candidate.status === "ok") {
+      return makeResolved("darwin-x64", spec, x64Candidate.binaryPath);
+    }
+    if (x64Candidate.status === "missing_binary") {
       throw new LpmWrapperError(
-        `Native package ${candidateSpec.pkg} is installed, but ${candidateSpec.binary} is missing.`,
+        `Native package ${spec.pkg} is installed, but ${spec.binary} is missing.`,
         ["Reinstall LPM with `npm install -g @lpm-registry/cli`."],
       );
     }
 
-    return {
-      path: binaryPath,
-      source: candidateSpec.pkg,
-      platformKey: candidateKey,
-      // One binary serves both commands: LPM runs as lpx when started under that
-      // name. A `dlx` prefix would make `lpx --version` an option of `lpm dlx`.
-      argv0: command === "lpx" ? "lpx" : undefined,
-      argsPrefix: [],
-    };
-  }
+    if (isRosetta()) {
+      if (arm64Candidate.status === "missing_binary") {
+        throw new LpmWrapperError(
+          `Native package ${arm64Spec.pkg} is installed, but ${arm64Spec.binary} is missing.`,
+          ["Reinstall LPM with an Apple Silicon Node.js build (`npm install -g @lpm-registry/cli`)."],
+        );
+      }
+      throw new LpmWrapperError(
+        `Native package ${arm64Spec.pkg} (or ${spec.pkg}) is not installed.`,
+        [
+          "Reinstall with optional dependencies enabled (switch to an Apple Silicon Node.js build to get the native arm64 package):",
+          "  npm install -g @lpm-registry/cli",
+          "If you used --omit=optional, --no-optional, or a package-manager policy that blocks optional dependencies, remove that setting.",
+        ],
+        x64Candidate.error,
+      );
+    }
 
-  if (rosetta && key === "darwin-x64") {
     throw new LpmWrapperError(
-      `Native package ${PLATFORMS["darwin-arm64"].pkg} (or ${spec.pkg}) is not installed.`,
+      `Native package ${spec.pkg} is not installed.`,
       [
-        "Reinstall with optional dependencies enabled (or force the Apple Silicon package under Rosetta Node):",
-        "  npm install -g --cpu=arm64 @lpm-registry/cli",
+        "Reinstall with optional dependencies enabled:",
+        "  npm install -g @lpm-registry/cli",
         "If you used --omit=optional, --no-optional, or a package-manager policy that blocks optional dependencies, remove that setting.",
       ],
-      lastError,
+      x64Candidate.error,
+    );
+  }
+
+  const candidate = tryResolveCandidate(spec, requireFn, "");
+  if (candidate.status === "ok") {
+    return makeResolved(key, spec, candidate.binaryPath);
+  }
+  if (candidate.status === "missing_binary") {
+    throw new LpmWrapperError(
+      `Native package ${spec.pkg} is installed, but ${spec.binary} is missing.`,
+      ["Reinstall LPM with `npm install -g @lpm-registry/cli`."],
     );
   }
 
@@ -208,7 +292,7 @@ export function resolveNativeBinary(options = {}) {
       "  npm install -g @lpm-registry/cli",
       "If you used --omit=optional, --no-optional, or a package-manager policy that blocks optional dependencies, remove that setting.",
     ],
-    lastError,
+    candidate.error,
   );
 }
 

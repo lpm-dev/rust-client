@@ -54,7 +54,18 @@ case "$(uname -s)" in
   Darwin)
     case "$(uname -m)" in
       arm64|aarch64) PLATFORM="lpm-darwin-arm64" ;;
-      x86_64) PLATFORM="lpm-darwin-x64" ;;
+      x86_64)
+        PLATFORM="lpm-darwin-x64"
+        if [ "$(/usr/sbin/sysctl -in sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
+          host_node_arch=""
+          if command -v node >/dev/null 2>&1; then
+            host_node_arch="$(NODE_OPTIONS= node -p 'process.arch' 2>/dev/null || true)"
+          fi
+          if [ "$host_node_arch" != "x64" ]; then
+            PLATFORM="lpm-darwin-arm64"
+          fi
+        fi
+        ;;
       *) fail "unsupported macOS arch $(uname -m) — extend the harness" ;;
     esac ;;
   Linux)
@@ -1545,10 +1556,23 @@ case "${1:-}" in
   *) /usr/bin/uname "$@" ;;
 esac
 EOF
-  chmod +x "$rosetta_tools/sysctl-rosetta" "$rosetta_tools/sysctl-intel" "$rosetta_tools/uname-x64"
+  cat > "$rosetta_tools/node-arm64" <<'EOF'
+#!/bin/sh
+echo arm64
+EOF
+  cat > "$rosetta_tools/node-x64" <<'EOF'
+#!/bin/sh
+echo x64
+EOF
+  chmod +x \
+    "$rosetta_tools/sysctl-rosetta" \
+    "$rosetta_tools/sysctl-intel" \
+    "$rosetta_tools/uname-x64" \
+    "$rosetta_tools/node-arm64" \
+    "$rosetta_tools/node-x64"
 
-  # Server publishes ONLY lpm-darwin-arm64.zip: a Rosetta x86_64 shell must
-  # promote to darwin-arm64 rather than requesting lpm-darwin-x64.zip.
+  # Server publishes ONLY lpm-darwin-arm64.zip: a Rosetta x86_64 shell with no
+  # node (or an arm64 node) on PATH must promote to darwin-arm64.
   fdir="$(mktemp -d)"
   printf '{"tag_name": "%s"}\n' "$FIXTURE_VERSION" > "$fdir/api.json"
   saved_asset="$RELEASE_ASSET"
@@ -1562,11 +1586,19 @@ EOF
   ln -sf "$rosetta_tools/uname-x64" "$CLEAN_PATH_DIR/uname"
   LPM_INSTALL_TEST_SYSCTL="$rosetta_tools/sysctl-rosetta" run_install_sh
   unset LPM_INSTALL_TEST_SYSCTL
+  [ "$RUN_RC" -eq 0 ] || fail "Rosetta without node must install lpm-darwin-arm64.zip: $RUN_OUT"
+  echo "$RUN_OUT" | grep -q "for Darwin/arm64" \
+    || fail "Rosetta without node must report Darwin/arm64: $RUN_OUT"
+
+  ln -sf "$rosetta_tools/node-arm64" "$CLEAN_PATH_DIR/node"
+  LPM_INSTALL_TEST_SYSCTL="$rosetta_tools/sysctl-rosetta" run_install_sh
+  unset LPM_INSTALL_TEST_SYSCTL
+  rm -f "$CLEAN_PATH_DIR/node"
   ln -sf "$saved_uname_target" "$CLEAN_PATH_DIR/uname"
 
-  [ "$RUN_RC" -eq 0 ] || fail "Rosetta on Apple Silicon must install lpm-darwin-arm64.zip: $RUN_OUT"
+  [ "$RUN_RC" -eq 0 ] || fail "Rosetta with arm64 node must install lpm-darwin-arm64.zip: $RUN_OUT"
   echo "$RUN_OUT" | grep -q "for Darwin/arm64" \
-    || fail "Rosetta install must report Darwin/arm64: $RUN_OUT"
+    || fail "Rosetta with arm64 node must report Darwin/arm64: $RUN_OUT"
 
   if [ "$(uname -m)" = "arm64" ] && /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
     rosetta_home="$(mktemp -d)"
@@ -1592,8 +1624,8 @@ EOF
   trap - EXIT
   rm -rf "$fdir"
 
-  # Server publishes ONLY lpm-darwin-x64.zip: a native Intel Mac
-  # (proc_translated=0) must keep lpm-darwin-x64.zip.
+  # Server publishes ONLY lpm-darwin-x64.zip: both a Rosetta shell with x64
+  # node on PATH and a native Intel Mac (proc_translated=0) must keep x64.
   fdir="$(mktemp -d)"
   printf '{"tag_name": "%s"}\n' "$FIXTURE_VERSION" > "$fdir/api.json"
   saved_asset="$RELEASE_ASSET"
@@ -1605,6 +1637,16 @@ EOF
 
   saved_uname_target="$(readlink "$CLEAN_PATH_DIR/uname")"
   ln -sf "$rosetta_tools/uname-x64" "$CLEAN_PATH_DIR/uname"
+  ln -sf "$rosetta_tools/node-x64" "$CLEAN_PATH_DIR/node"
+  LPM_INSTALL_TEST_SYSCTL="$rosetta_tools/sysctl-rosetta" run_install_sh
+  unset LPM_INSTALL_TEST_SYSCTL
+  rm -f "$CLEAN_PATH_DIR/node"
+  [ "$RUN_RC" -eq 0 ] || fail "Rosetta with x64 node must stay on lpm-darwin-x64.zip: $RUN_OUT"
+  echo "$RUN_OUT" | grep -q "for Darwin/x86_64" \
+    || fail "Rosetta with x64 node must report Darwin/x86_64: $RUN_OUT"
+  echo "$RUN_OUT" | grep -q "Node.js on PATH is x64" \
+    || fail "Rosetta with x64 node must explain why x64 was kept: $RUN_OUT"
+
   LPM_INSTALL_TEST_SYSCTL="$rosetta_tools/sysctl-intel" run_install_sh
   unset LPM_INSTALL_TEST_SYSCTL
   ln -sf "$saved_uname_target" "$CLEAN_PATH_DIR/uname"
@@ -1615,6 +1657,9 @@ EOF
   [ "$RUN_RC" -eq 0 ] || fail "native Intel Mac must install lpm-darwin-x64.zip: $RUN_OUT"
   echo "$RUN_OUT" | grep -q "for Darwin/x86_64" \
     || fail "native Intel Mac install must report Darwin/x86_64: $RUN_OUT"
+  if echo "$RUN_OUT" | grep -q "Rosetta"; then
+    fail "native Intel Mac must not print a Rosetta notice: $RUN_OUT"
+  fi
 
   # LPM_INSTALL_TEST_SYSCTL must be rejected outside loopback test runs.
   set +e

@@ -66,7 +66,14 @@ export function installNativeBinaries(options = {}) {
     return { status: "unsupported", platform: key, optimized: [] };
   }
 
-  const rosetta = resolveRosetta({ platform, arch, rosetta: options.rosetta });
+  const rosetta = env.LPM_BINARY_PATH
+    ? false
+    : resolveRosetta({
+        platform,
+        arch,
+        rosetta: options.rosetta,
+        spawnSyncFn: options.rosettaSpawnSyncFn,
+      });
   const expectedVersion = readWrapperVersion(wrapperRoot, fsModule);
   const lpmBinary = resolveNativeBinary({
     command: "lpm",
@@ -75,6 +82,7 @@ export function installNativeBinaries(options = {}) {
     libc,
     osRelease: options.osRelease,
     rosetta,
+    wrapperVersion: expectedVersion,
     env,
     requireFn,
   });
@@ -100,6 +108,7 @@ export function installNativeBinaries(options = {}) {
             libc,
             osRelease: options.osRelease,
             rosetta,
+            wrapperVersion: expectedVersion,
             env,
             requireFn,
           });
@@ -121,7 +130,7 @@ export function installNativeBinaries(options = {}) {
   }
 
   const resolvedPlatform = lpmBinary.platformKey ?? key;
-  const resolvedPackage = lpmBinary.source === "env" ? spec.pkg : lpmBinary.source;
+  const resolvedPackage = lpmBinary.source;
 
   if (retainLauncherShims) {
     logFn(
@@ -131,15 +140,12 @@ export function installNativeBinaries(options = {}) {
     logFn(`[lpm] Installed native binary from ${resolvedPackage}`);
   }
 
-  if (rosetta && resolvedPlatform === "darwin-x64") {
-    const reinstallCommand = retainLauncherShims
-      ? "pnpm add -g --cpu=arm64 @lpm-registry/cli"
-      : "npm install -g --cpu=arm64 @lpm-registry/cli";
+  if (lpmBinary.source !== "env" && rosetta && resolvedPlatform === "darwin-x64") {
     warnFn(
       "[lpm] Warning: installed the Intel (x64) LPM binary because Node.js is running under Rosetta on Apple Silicon.",
     );
     warnFn(
-      `[lpm] Switch to an Apple Silicon Node.js build, or reinstall with: ${reinstallCommand}`,
+      "[lpm] macOS 28 removes Rosetta support for Intel binaries. Switch to an Apple Silicon Node.js build and reinstall @lpm-registry/cli so both Node.js and LPM run natively.",
     );
   }
 

@@ -285,12 +285,24 @@ if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}${LPM_INSTAL
   MACOS_SYSCTL_TOOL="${LPM_INSTALL_TEST_SYSCTL:-$MACOS_SYSCTL_TOOL}"
 fi
 
-# A Rosetta shell on Apple Silicon reports x86_64 from uname -m; install the
-# native Apple Silicon bundle instead of an Intel binary.
+# A Rosetta shell on Apple Silicon reports x86_64 from uname -m. Promote to
+# arm64 unless Node.js on PATH is x64, because LPM resolves optional native
+# packages for its own build architecture.
 if [ "$OS" = "Darwin" ] && [ "$ARCH" = "x86_64" ] && \
    [ "$("$MACOS_SYSCTL_TOOL" -in sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
-  ARCH="arm64"
-  PLATFORM="lpm-darwin-arm64"
+  rosetta_node_arch=""
+  if command -v node >/dev/null 2>&1; then
+    rosetta_node_arch="$(NODE_OPTIONS= node -p 'process.arch' 2>/dev/null || true)"
+  fi
+  if [ "$rosetta_node_arch" = "x64" ]; then
+    echo "Note: Rosetta on Apple Silicon detected, but Node.js on PATH is x64."
+    echo "      Installing the Intel (x64) build so native npm packages match Node.js."
+    echo "      Switch to an Apple Silicon Node.js build and re-run this installer to move to arm64."
+  else
+    ARCH="arm64"
+    PLATFORM="lpm-darwin-arm64"
+    echo "Note: Rosetta on Apple Silicon detected; installing the native Apple Silicon (arm64) build."
+  fi
 fi
 
 REQUESTED_VERSION="${LPM_INSTALL_VERSION:-}"

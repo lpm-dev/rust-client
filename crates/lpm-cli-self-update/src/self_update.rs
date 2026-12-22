@@ -172,7 +172,33 @@ pub async fn run(
         );
     }
 
-    if !should_install_update(current, &latest, channel, target_channel) {
+    let rosetta_status = detect_rosetta_migration_status(&account_home);
+    let same_version_rosetta_migration = latest == current
+        && !channel_changed
+        && rosetta_status == RosettaMigrationStatus::MigrateToArm64
+        && update_site(&account_home, &current_executable)
+            .ok()
+            .and_then(|site| {
+                detect_install_method_from_path_with_roots(
+                    Some(&current_executable),
+                    &site.install_roots,
+                )
+                .ok()
+            })
+            .is_some_and(|method| {
+                should_migrate_rosetta_same_version(
+                    current,
+                    &latest,
+                    channel,
+                    target_channel,
+                    rosetta_status,
+                    &method,
+                )
+            });
+
+    if !should_install_update(current, &latest, channel, target_channel)
+        && !same_version_rosetta_migration
+    {
         #[cfg(windows)]
         let sandbox_helper =
             refresh_stale_sandbox_helper(current, &current_executable, &account_home, !json_output)
@@ -203,6 +229,7 @@ pub async fn run(
                 install_ui::status_ok("latest"),
                 install_ui::yellow(current)
             ));
+            print_rosetta_stay_x64_note(rosetta_status, None);
         } else {
             install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
                 "Done · current version {} is newer than {} release {}",
@@ -210,6 +237,7 @@ pub async fn run(
                 install_ui::status_ok("latest"),
                 install_ui::dim(&latest)
             ));
+            print_rosetta_stay_x64_note(rosetta_status, None);
         }
         return Ok(());
     }
@@ -352,6 +380,19 @@ pub async fn run(
                 "    {}",
                 install_ui::dim("Sigstore verification and atomic replacement are enforced")
             );
+            if rosetta_status == RosettaMigrationStatus::MigrateToArm64 {
+                eprintln!(
+                    "    {}",
+                    install_ui::dim(
+                        "Migrating from Rosetta (x64) to native Apple Silicon (arm64)"
+                    )
+                );
+            }
+        }
+        if method != InstallMethod::Standalone
+            || rosetta_status == RosettaMigrationStatus::BlockedByX64Node
+        {
+            print_rosetta_stay_x64_note(rosetta_status, Some(&method));
         }
     }
 
@@ -4153,13 +4194,147 @@ fn copy_executable_atomic(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RosettaMigrationStatus {
+    NotRosetta,
+    MigrateToArm64,
+    BlockedByX64Node,
+}
+
+fn rosetta_migration_status_for(
+    translated_by_rosetta: bool,
+    path_node_arch: Option<&str>,
+    has_x64_managed_node: bool,
+) -> RosettaMigrationStatus {
+    if !translated_by_rosetta {
+        return RosettaMigrationStatus::NotRosetta;
+    }
+    if path_node_arch == Some("x64") || has_x64_managed_node {
+        RosettaMigrationStatus::BlockedByX64Node
+    } else {
+        RosettaMigrationStatus::MigrateToArm64
+    }
+}
+
+fn should_migrate_rosetta_same_version(
+    current: &str,
+    latest: &str,
+    channel: ReleaseChannel,
+    target_channel: ReleaseChannel,
+    rosetta_status: RosettaMigrationStatus,
+    method: &InstallMethod,
+) -> bool {
+    latest == current
+        && channel == target_channel
+        && rosetta_status == RosettaMigrationStatus::MigrateToArm64
+        && *method == InstallMethod::Standalone
+}
+
+fn macho_file_is_x86_64(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0_u8; 8];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    match header[..4] {
+        [0xcf, 0xfa, 0xed, 0xfe] => {
+            u32::from_le_bytes([header[4], header[5], header[6], header[7]]) == CPU_TYPE_X86_64
+        }
+        [0xfe, 0xed, 0xfa, 0xcf] => {
+            u32::from_be_bytes([header[4], header[5], header[6], header[7]]) == CPU_TYPE_X86_64
+        }
+        _ => false,
+    }
+}
+
+fn has_x64_managed_node_runtime(lpm_root: &Path) -> bool {
+    let node_dir = lpm_root.join("runtimes").join("node");
+    let Ok(entries) = std::fs::read_dir(node_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path().join("bin").join("node");
+        if macho_file_is_x86_64(&candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe_path_node_arch() -> Option<String> {
+    let output = std::process::Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .args(["-p", "process.arch"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let arch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!arch.is_empty()).then_some(arch)
+}
+
+fn detect_rosetta_migration_status(account_home: &Path) -> RosettaMigrationStatus {
+    if !lpm_common::platform::translated_by_rosetta() {
+        return RosettaMigrationStatus::NotRosetta;
+    }
+    let lpm_root = lpm_common::LpmRoot::from_env()
+        .map_or_else(|_| account_home.join(".lpm"), |root| root.root().to_path_buf());
+    let has_x64_managed = has_x64_managed_node_runtime(&lpm_root);
+    let path_node_arch = if has_x64_managed {
+        None
+    } else {
+        probe_path_node_arch()
+    };
+    rosetta_migration_status_for(true, path_node_arch.as_deref(), has_x64_managed)
+}
+
+fn print_rosetta_stay_x64_note(
+    rosetta_status: RosettaMigrationStatus,
+    method: Option<&InstallMethod>,
+) {
+    match rosetta_status {
+        RosettaMigrationStatus::NotRosetta => {}
+        RosettaMigrationStatus::BlockedByX64Node => {
+            eprintln!(
+                "    {}",
+                install_ui::dim(
+                    "Note: keeping the Intel (x64) build under Rosetta because an x64 Node.js runtime was detected. Switch to an Apple Silicon Node.js build and reinstall (or re-run `lpm self-update` for standalone installs) to move to arm64."
+                )
+            );
+        }
+        RosettaMigrationStatus::MigrateToArm64 => {
+            let hint = if method == Some(&InstallMethod::Homebrew) {
+                "Note: running the Intel (x64) build under Rosetta 2. Switch to native Apple Silicon Homebrew (/opt/homebrew) and an Apple Silicon Node.js build, then reinstall LPM."
+            } else {
+                "Note: running the Intel (x64) build under Rosetta on Apple Silicon. Switch to an Apple Silicon Node.js build and reinstall LPM to run natively on arm64."
+            };
+            eprintln!("    {}", install_ui::dim(hint));
+        }
+    }
+}
+
 /// Detect the current platform for GitHub Release binary names.
 fn detect_platform() -> Result<(&'static str, &'static str), LpmError> {
+    let migrate_rosetta = if lpm_common::platform::translated_by_rosetta() {
+        canonical_account_home().map_or(
+            RosettaMigrationStatus::BlockedByX64Node,
+            |home| detect_rosetta_migration_status(&home),
+        )
+            == RosettaMigrationStatus::MigrateToArm64
+    } else {
+        false
+    };
     detect_platform_for(
         std::env::consts::OS,
         std::env::consts::ARCH,
         resolve_linux_libc(EXECUTABLE_LINUX_LIBC, lpm_common::platform::detect_libc()),
-        lpm_common::platform::translated_by_rosetta(),
+        migrate_rosetta,
     )
 }
 
@@ -4298,6 +4473,78 @@ mod tests {
             detect_platform_for("macos", "x86_64", None, false).unwrap(),
             ("darwin-x64", "")
         );
+    }
+
+    #[test]
+    fn rosetta_migration_blocks_when_path_or_managed_node_is_x64() {
+        assert_eq!(
+            rosetta_migration_status_for(false, None, false),
+            RosettaMigrationStatus::NotRosetta
+        );
+        assert_eq!(
+            rosetta_migration_status_for(true, None, false),
+            RosettaMigrationStatus::MigrateToArm64
+        );
+        assert_eq!(
+            rosetta_migration_status_for(true, Some("arm64"), false),
+            RosettaMigrationStatus::MigrateToArm64
+        );
+        assert_eq!(
+            rosetta_migration_status_for(true, Some("x64"), false),
+            RosettaMigrationStatus::BlockedByX64Node
+        );
+        assert_eq!(
+            rosetta_migration_status_for(true, Some("arm64"), true),
+            RosettaMigrationStatus::BlockedByX64Node
+        );
+    }
+
+    #[test]
+    fn same_version_rosetta_migration_runs_only_for_standalone_installs() {
+        assert!(should_migrate_rosetta_same_version(
+            "0.90.0",
+            "0.90.0",
+            ReleaseChannel::Stable,
+            ReleaseChannel::Stable,
+            RosettaMigrationStatus::MigrateToArm64,
+            &InstallMethod::Standalone,
+        ));
+        assert!(!should_migrate_rosetta_same_version(
+            "0.90.0",
+            "0.90.0",
+            ReleaseChannel::Stable,
+            ReleaseChannel::Stable,
+            RosettaMigrationStatus::BlockedByX64Node,
+            &InstallMethod::Standalone,
+        ));
+        assert!(!should_migrate_rosetta_same_version(
+            "0.90.0",
+            "0.90.0",
+            ReleaseChannel::Stable,
+            ReleaseChannel::Stable,
+            RosettaMigrationStatus::MigrateToArm64,
+            &InstallMethod::Npm,
+        ));
+    }
+
+    #[test]
+    fn managed_node_macho_architecture_detector_flags_only_x86_64_binaries() {
+        let dir = tempdir().unwrap();
+        let node_bin_dir = dir.path().join("runtimes").join("node").join("22.24.0").join("bin");
+        std::fs::create_dir_all(&node_bin_dir).unwrap();
+        let node_bin = node_bin_dir.join("node");
+
+        // arm64 thin Mach-O (CPU_TYPE_ARM64 = 0x0100_000c)
+        std::fs::write(&node_bin, [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]).unwrap();
+        assert!(!has_x64_managed_node_runtime(dir.path()));
+
+        // x86_64 thin Mach-O (CPU_TYPE_X86_64 = 0x0100_0007)
+        std::fs::write(&node_bin, [0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x01]).unwrap();
+        assert!(has_x64_managed_node_runtime(dir.path()));
+
+        // Universal fat Mach-O (contains arm64 slice too, not x86_64-only)
+        std::fs::write(&node_bin, [0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02]).unwrap();
+        assert!(!has_x64_managed_node_runtime(dir.path()));
     }
 
     #[test]
