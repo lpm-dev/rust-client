@@ -1,21 +1,28 @@
-const crypto = require("node:crypto");
-const fs = require("node:fs");
-const moduleApi = require("node:module");
-const path = require("node:path");
-const { pathToFileURL, fileURLToPath } = require("node:url");
+const fs = require("fs");
+const moduleApi = require("module");
+const path = require("path");
+const { pathToFileURL, fileURLToPath } = require("url");
 
-// Needed only when a transform misses the cache, so a warm run never loads them.
+// Needed only when a transform runs or hashes cache keys, so plain-JS workspace
+// child processes never pay crypto/worker/child_process startup cost.
+let cryptoModule = null;
 let childProcessModule = null;
 let workerThreadsModule = null;
+function cryptoMod() {
+  if (cryptoModule === null) {
+    cryptoModule = require("crypto");
+  }
+  return cryptoModule;
+}
 function childProcess() {
   if (childProcessModule === null) {
-    childProcessModule = require("node:child_process");
+    childProcessModule = require("child_process");
   }
   return childProcessModule;
 }
 function workerThreads() {
   if (workerThreadsModule === null) {
-    workerThreadsModule = require("node:worker_threads");
+    workerThreadsModule = require("worker_threads");
   }
   return workerThreadsModule;
 }
@@ -100,7 +107,7 @@ function isInsideWorkspaceSource(filePath) {
   if (rel === "") {
     return true;
   }
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || path.isAbsolute(rel)) {
     return false;
   }
   const segments = rel.split(/[\\/]/);
@@ -112,23 +119,51 @@ function isInsideWorkspaceSource(filePath) {
   return true;
 }
 
+function isExternalTsRunnerModuleSpec(spec) {
+  if (!spec) {
+    return false;
+  }
+  const lower = String(spec).trim().replace(/^["']|["']$/g, "").toLowerCase();
+  if (
+    lower === "tsx" ||
+    lower === "ts-node" ||
+    lower === "ts-node/register" ||
+    lower === "ts-node/esm" ||
+    lower === "@swc-node/register" ||
+    lower.startsWith("tsx/") ||
+    lower.startsWith("ts-node/") ||
+    lower.startsWith("@swc-node/register/")
+  ) {
+    return true;
+  }
+  return /(?:^|[\\/])node_modules[\\/](?:tsx|ts-node|@swc-node[\\/]register)(?:[\\/]|$)/.test(lower);
+}
+
 function isExternalTsRunner() {
   const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
   for (let i = 0; i < execArgv.length; i += 1) {
-    const arg = String(execArgv[i]).toLowerCase();
-    if (
-      arg.includes("tsx") ||
-      arg.includes("ts-node") ||
-      arg.includes("@swc-node/register")
-    ) {
-      return true;
+    const arg = String(execArgv[i]);
+    if (arg === "--import" || arg === "--require" || arg === "-r" || arg === "--loader") {
+      if (i + 1 < execArgv.length && isExternalTsRunnerModuleSpec(execArgv[i + 1])) {
+        return true;
+      }
+      i += 1;
+      continue;
+    }
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx !== -1) {
+      const flag = arg.slice(0, eqIdx);
+      if (flag === "--import" || flag === "--require" || flag === "-r" || flag === "--loader") {
+        if (isExternalTsRunnerModuleSpec(arg.slice(eqIdx + 1))) {
+          return true;
+        }
+      }
     }
   }
   const entry = typeof process.argv[1] === "string" ? process.argv[1].toLowerCase() : "";
   if (
-    /(?:^|[\\/])(?:tsx|ts-node)(?:\.(?:mjs|cjs|js|cmd|exe))?$/.test(entry) ||
-    entry.includes(`${path.sep}tsx${path.sep}`) ||
-    entry.includes(`${path.sep}ts-node${path.sep}`)
+    /(?:^|[\\/])node_modules[\\/]\.bin[\\/](?:tsx|ts-node)(?:\.(?:mjs|cjs|js|cmd|exe))?$/.test(entry) ||
+    /(?:^|[\\/])node_modules[\\/](?:tsx|ts-node)[\\/]/.test(entry)
   ) {
     return true;
   }
@@ -162,6 +197,11 @@ function resolveWorkspaceTsFallback(specifier, parentURL) {
   if (cutIdx !== -1) {
     suffix = clean.slice(cutIdx);
     clean = clean.slice(0, cutIdx);
+  }
+  try {
+    clean = decodeURIComponent(clean);
+  } catch (_decodeErr) {
+    // Keep raw specifier if not valid percent-encoding.
   }
   const base = path.resolve(path.dirname(parentFile), clean);
   const candidates = [];
@@ -221,41 +261,75 @@ if (
   throw new Error("LPM TS runtime helper protocol mismatch. Re-run `lpm exec` so LPM can refresh the runtime.");
 }
 
-const tsconfig = loadTsconfig(PROJECT_DIR);
-const compilerOptions = tsconfig.compilerOptions || {};
-const tsconfigFingerprint = hashJson(compilerOptions);
-const BASE_URL_DIR =
-  typeof compilerOptions.baseUrl === "string" && compilerOptions.baseUrl.length > 0
-    ? path.resolve(PROJECT_DIR, compilerOptions.baseUrl)
-    : null;
-const PATHS_BASE_DIR = BASE_URL_DIR || PROJECT_DIR;
-const COMPILED_PATHS = compileTsconfigPaths(compilerOptions.paths);
 const PACKAGE_TYPE_CACHE = new Map();
 const DIR_ENTRIES_CACHE = new Map();
-const STAT_CONTEXT_FINGERPRINT = hashJson({
-  runtimeVersion: RUNTIME_VERSION,
-  protocolVersion: TRANSFORM_PROTOCOL_VERSION,
-  nodeVersion: process.versions.node,
-  platform: process.platform,
-  arch: process.arch,
-  tsconfigFingerprint,
-});
-const STAT_PROJECT_ID = hashJson({ projectDir: PROJECT_DIR }).slice(0, 12);
-const STAT_CONTEXT_ID = STAT_CONTEXT_FINGERPRINT.slice(0, 12);
-const STAT_INDEX_PROJECT_PREFIX = `stat-index-v1-${STAT_PROJECT_ID}-`;
-const STAT_INDEX_FILENAME = `${STAT_INDEX_PROJECT_PREFIX}${STAT_CONTEXT_ID}.json`;
-const STAT_INDEX_PATH = path.join(CACHE_DIR, STAT_INDEX_FILENAME);
+let tsState = null;
+let sourceMapsEnabled = false;
 let statIndexMap = null;
 let dirtyStatEntries = new Map();
 let statIndexExitRegistered = false;
 let statIndexFlushTimer = null;
+
+function ensureSourceMapsEnabled() {
+  if (sourceMapsEnabled) {
+    return;
+  }
+  sourceMapsEnabled = true;
+  if (typeof process.setSourceMapsEnabled === "function") {
+    try {
+      process.setSourceMapsEnabled(true);
+    } catch (_error) {
+      // Best-effort source map activation for workspace TS stack traces.
+    }
+  }
+}
+
+function ensureTsState() {
+  if (tsState !== null) {
+    return tsState;
+  }
+  const tsconfig = loadTsconfig(PROJECT_DIR);
+  const compilerOptions = tsconfig.compilerOptions || {};
+  const tsconfigFingerprint = hashJson(compilerOptions);
+  const baseUrlDir =
+    typeof compilerOptions.baseUrl === "string" && compilerOptions.baseUrl.length > 0
+      ? path.resolve(PROJECT_DIR, compilerOptions.baseUrl)
+      : null;
+  const pathsBaseDir = baseUrlDir || PROJECT_DIR;
+  const compiledPaths = compileTsconfigPaths(compilerOptions.paths);
+  const statContextFingerprint = hashJson({
+    runtimeVersion: RUNTIME_VERSION,
+    protocolVersion: TRANSFORM_PROTOCOL_VERSION,
+    nodeVersion: process.versions.node,
+    platform: process.platform,
+    arch: process.arch,
+    tsconfigFingerprint,
+  });
+  const statProjectId = hashJson({ projectDir: PROJECT_DIR }).slice(0, 12);
+  const statContextId = statContextFingerprint.slice(0, 12);
+  const statIndexProjectPrefix = `stat-index-v1-${statProjectId}-`;
+  const statIndexFilename = `${statIndexProjectPrefix}${statContextId}.json`;
+  const statIndexPath = path.join(CACHE_DIR, statIndexFilename);
+  tsState = {
+    compilerOptions,
+    tsconfigFingerprint,
+    baseUrlDir,
+    pathsBaseDir,
+    compiledPaths,
+    statContextFingerprint,
+    statIndexProjectPrefix,
+    statIndexFilename,
+    statIndexPath,
+  };
+  return tsState;
+}
 
 function isValidCacheKey(key) {
   return typeof key === "string" && CACHE_KEY_RE.test(key);
 }
 
 function sha256HexBuf(buf) {
-  return crypto.createHash("sha256").update(buf).digest("hex");
+  return cryptoMod().createHash("sha256").update(buf).digest("hex");
 }
 
 function isRealDir(dir) {
@@ -338,7 +412,7 @@ function writeFileAtomicPrivate(dir, targetPath, content) {
       return false;
     }
   }
-  const nonce = crypto.randomBytes(6).toString("hex");
+  const nonce = cryptoMod().randomBytes(6).toString("hex");
   const tmp = `${targetPath}.${process.pid}.${nonce}.tmp`;
   try {
     fs.writeFileSync(tmp, content, { flag: "wx", mode: 0o600 });
@@ -359,7 +433,8 @@ function parseStatIndexFromDisk() {
   if (!isRealDir(CACHE_DIR)) {
     return result;
   }
-  const raw = readRegularFileUtf8(STAT_INDEX_PATH, STAT_INDEX_MAX_BYTES);
+  const state = ensureTsState();
+  const raw = readRegularFileUtf8(state.statIndexPath, STAT_INDEX_MAX_BYTES);
   if (raw === null) {
     return result;
   }
@@ -373,7 +448,7 @@ function parseStatIndexFromDisk() {
   if (
     parsed &&
     parsed.schemaVersion === STAT_INDEX_SCHEMA_VERSION &&
-    parsed.context === STAT_CONTEXT_FINGERPRINT &&
+    parsed.context === state.statContextFingerprint &&
     parsed.entries &&
     typeof parsed.entries === "object"
   ) {
@@ -457,10 +532,11 @@ function cleanupStaleStatIndexFiles() {
     if (!isRealDir(CACHE_DIR)) {
       return;
     }
+    const state = ensureTsState();
     for (const name of fs.readdirSync(CACHE_DIR)) {
       if (
-        name !== STAT_INDEX_FILENAME &&
-        name.startsWith(STAT_INDEX_PROJECT_PREFIX) &&
+        name !== state.statIndexFilename &&
+        name.startsWith(state.statIndexProjectPrefix) &&
         name.endsWith(".json")
       ) {
         try {
@@ -496,6 +572,7 @@ function saveStatIndex() {
       const oldestKey = merged.keys().next().value;
       merged.delete(oldestKey);
     }
+    const state = ensureTsState();
     let payload = null;
     while (merged.size > 0) {
       const entries = Object.create(null);
@@ -504,7 +581,7 @@ function saveStatIndex() {
       }
       const candidate = JSON.stringify({
         schemaVersion: STAT_INDEX_SCHEMA_VERSION,
-        context: STAT_CONTEXT_FINGERPRINT,
+        context: state.statContextFingerprint,
         entries,
       });
       if (Buffer.byteLength(candidate, "utf8") <= STAT_INDEX_MAX_BYTES) {
@@ -516,7 +593,7 @@ function saveStatIndex() {
         merged.delete(merged.keys().next().value);
       }
     }
-    if (payload !== null && writeFileAtomicPrivate(CACHE_DIR, STAT_INDEX_PATH, payload)) {
+    if (payload !== null && writeFileAtomicPrivate(CACHE_DIR, state.statIndexPath, payload)) {
       cleanupStaleStatIndexFiles();
     }
     statIndexMap = merged;
@@ -677,6 +754,7 @@ moduleApi.registerHooks({
     if (!isInsideWorkspaceSource(filename)) {
       return nextLoad(url, context);
     }
+    ensureSourceMapsEnabled();
 
     const loadStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
     const observedAtMs = Date.now();
@@ -1001,7 +1079,7 @@ function ensurePersistentTransformClient() {
   const sessionRoot = path.join(CACHE_DIR, "sessions");
   const sessionDir = path.join(
     sessionRoot,
-    `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`
+    `${process.pid}-${Date.now()}-${cryptoMod().randomBytes(4).toString("hex")}`
   );
   try {
     ensurePrivateDir(CACHE_DIR);
@@ -1129,6 +1207,7 @@ function cleanupPersistentSession(sessionDir) {
 }
 
 function transformOptionsFor(format) {
+  const { compilerOptions } = ensureTsState();
   const jsx = {
     runtime: "automatic",
     development: compilerOptions.jsx === "react-jsxdev",
@@ -1152,6 +1231,7 @@ function transformOptionsFor(format) {
 }
 
 function cacheKey(filename, source, format, options) {
+  const { tsconfigFingerprint } = ensureTsState();
   return hashJson({
     runtimeVersion: RUNTIME_VERSION,
     protocolVersion: TRANSFORM_PROTOCOL_VERSION,
@@ -1167,7 +1247,7 @@ function cacheKey(filename, source, format, options) {
 }
 
 function hashString(value) {
-  return crypto.createHash("sha256").update(value).digest("hex");
+  return cryptoMod().createHash("sha256").update(value).digest("hex");
 }
 
 function hashJson(value) {
@@ -1628,9 +1708,10 @@ function resolveSpecifier(specifier, parentURL) {
     return resolveCandidate(path.resolve(parentDir, specifier));
   }
 
-  if (COMPILED_PATHS.length > 0) {
+  const state = ensureTsState();
+  if (state.compiledPaths.length > 0) {
     const pathLookupStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
-    const pathMatch = resolveTsconfigPath(specifier);
+    const pathMatch = resolveTsconfigPath(specifier, state);
     if (TRACE_ENABLED) {
       traceEvent("tsconfig_paths", pathLookupStart, {
         specifier,
@@ -1649,8 +1730,8 @@ function resolveSpecifier(specifier, parentURL) {
     });
   }
 
-  if (BASE_URL_DIR !== null) {
-    const baseMatch = resolveCandidate(path.resolve(BASE_URL_DIR, specifier));
+  if (state.baseUrlDir !== null) {
+    const baseMatch = resolveCandidate(path.resolve(state.baseUrlDir, specifier));
     if (baseMatch) {
       return baseMatch;
     }
@@ -1659,10 +1740,10 @@ function resolveSpecifier(specifier, parentURL) {
   return null;
 }
 
-function resolveTsconfigPath(specifier) {
+function resolveTsconfigPath(specifier, state) {
   let selected = null;
   let selectedStar = "";
-  for (const entry of COMPILED_PATHS) {
+  for (const entry of state.compiledPaths) {
     if (entry.star === -1) {
       if (entry.pattern === specifier) {
         selected = entry;
@@ -1687,7 +1768,7 @@ function resolveTsconfigPath(specifier) {
   for (const { target, star } of selected.targets) {
     const substituted =
       star === -1 ? target : target.slice(0, star) + selectedStar + target.slice(star + 1);
-    const resolved = resolveCandidate(path.resolve(PATHS_BASE_DIR, substituted));
+    const resolved = resolveCandidate(path.resolve(state.pathsBaseDir, substituted));
     if (resolved) return resolved;
   }
 

@@ -1660,3 +1660,203 @@ fn source_first_workspace_ts_loader_preserves_plain_cjs_nested_runs_and_nodenext
         String::from_utf8_lossy(&plain.stdout)
     );
 }
+
+#[tokio::test]
+async fn deploy_strict_frozen_and_provider_deploys_preserve_locked_registry_pins_when_newer_version_exists()
+ {
+    use support::lpm_with_registry;
+    use support::mock_registry::{MockRegistry, compute_integrity, make_tarball_with_files};
+
+    let registry = MockRegistry::start().await;
+    let package = "@lpm.dev/test.tiny-dep";
+    let tarball_100 = make_tarball_with_files(
+        package,
+        "1.0.0",
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let tarball_110 = make_tarball_with_files(
+        package,
+        "1.1.0",
+        &[("index.js", b"module.exports = '1.1.0';\n")],
+    );
+    let integrity_100 = compute_integrity(&tarball_100);
+    let integrity_110 = compute_integrity(&tarball_110);
+    let meta_100 = serde_json::json!({
+        "name": package,
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": package,
+                "version": "1.0.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}{}", registry.url(), MockRegistry::tarball_path(package, "1.0.0")),
+                    "integrity": integrity_100,
+                },
+            }
+        },
+    });
+    registry
+        .with_package_metadata_and_tarballs(package, meta_100, &[("1.0.0", tarball_100.clone())])
+        .await;
+
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "reg-deploy-root",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        &format!(
+            r#"{{
+                "name": "@reg/lib",
+                "version": "1.0.0",
+                "main": "index.js",
+                "dependencies": {{ "{package}": "^1.0.0" }}
+            }}"#
+        ),
+    );
+    project.write_file(
+        "packages/lib/index.js",
+        &format!("module.exports = require('{package}');\n"),
+    );
+    project.write_file(
+        "apps/pure/package.json",
+        &format!(
+            r#"{{
+                "name": "@reg/pure",
+                "version": "1.0.0",
+                "main": "index.js",
+                "dependencies": {{ "{package}": "^1.0.0" }}
+            }}"#
+        ),
+    );
+    project.write_file(
+        "apps/pure/index.js",
+        &format!("module.exports = require('{package}');\n"),
+    );
+    project.write_file(
+        "apps/with-provider/package.json",
+        r#"{
+            "name": "@reg/with-provider",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "@reg/lib": "workspace:*" }
+        }"#,
+    );
+    project.write_file(
+        "apps/with-provider/index.js",
+        "module.exports = require('@reg/lib');\n",
+    );
+
+    let install = lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("workspace install");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    // Publish a newer in-range version AFTER the workspace lockfile was written.
+    // Mount with priority 1 so the mock registry keeps its built-in handlers.
+    let meta_both = serde_json::json!({
+        "name": package,
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": {
+            "1.0.0": {
+                "name": package,
+                "version": "1.0.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}{}", registry.url(), MockRegistry::tarball_path(package, "1.0.0")),
+                    "integrity": integrity_100,
+                },
+            },
+            "1.1.0": {
+                "name": package,
+                "version": "1.1.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}{}", registry.url(), MockRegistry::tarball_path(package, "1.1.0")),
+                    "integrity": integrity_110,
+                },
+            },
+        },
+    });
+    for meta_path in [format!("/api/registry/{package}"), format!("/{package}")] {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(meta_path))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(meta_both.clone()))
+            .with_priority(1)
+            .mount(registry.server())
+            .await;
+    }
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(MockRegistry::tarball_path(
+            package, "1.1.0",
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/gzip")
+                .set_body_bytes(tarball_110),
+        )
+        .with_priority(1)
+        .mount(registry.server())
+        .await;
+
+    // 1. Pure-registry deploy (strict_frozen = true path under default autoInstallPeers).
+    let out_pure = external_output_dir();
+    let deploy_pure = lpm_with_registry(&project, &registry.url())
+        .args([
+            "deploy",
+            out_pure.path().to_str().unwrap(),
+            "--filter",
+            "@reg/pure",
+            "--force",
+        ])
+        .output()
+        .expect("deploy pure-registry member");
+    assert!(
+        deploy_pure.status.success(),
+        "pure-registry deploy must succeed under strict frozen mode:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&deploy_pure.stdout),
+        String::from_utf8_lossy(&deploy_pure.stderr),
+    );
+    let pure_lock = std::fs::read_to_string(out_pure.path().join("lpm.lock")).unwrap();
+    assert!(
+        pure_lock.contains("version = \"1.0.0\"") && !pure_lock.contains("version = \"1.1.0\""),
+        "pure-registry deploy must preserve locked 1.0.0 pin, got:\n{pure_lock}"
+    );
+
+    // 2. Workspace-provider deploy (file: local provider + preferred_versions + post-install pin check).
+    let out_provider = external_output_dir();
+    let deploy_provider = lpm_with_registry(&project, &registry.url())
+        .args([
+            "deploy",
+            out_provider.path().to_str().unwrap(),
+            "--filter",
+            "@reg/with-provider",
+            "--force",
+        ])
+        .output()
+        .expect("deploy member with workspace provider");
+    assert!(
+        deploy_provider.status.success(),
+        "provider deploy must succeed and keep locked pins:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&deploy_provider.stdout),
+        String::from_utf8_lossy(&deploy_provider.stderr),
+    );
+    let provider_lock = std::fs::read_to_string(out_provider.path().join("lpm.lock")).unwrap();
+    assert!(
+        provider_lock.contains("version = \"1.0.0\"")
+            && !provider_lock.contains("version = \"1.1.0\""),
+        "provider deploy must preserve locked 1.0.0 pin, got:\n{provider_lock}"
+    );
+}

@@ -11,11 +11,11 @@ use lpm_common::LpmError;
 use lpm_common::paths::LpmRoot;
 use lpm_runtime::effective::{PathNodeVersionCache, RecordedNodeVersions};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 const SUPPORTED_FILE_TYPES: &str = ".js, .mjs, .cjs, .ts, .tsx, .mts, .cts";
 const LPM_TS_RUNTIME_LOADER_VERSION: &str = "4";
@@ -578,141 +578,140 @@ fn lpm_ts_runtime_node_options(loader: &Path) -> String {
     )
 }
 
-struct WorkspaceTsRuntimeInfo {
-    workspace_root: PathBuf,
-    eligible_dirs: HashSet<PathBuf>,
-    has_ts_bin_member: bool,
-}
-
 fn plain_canonical_path(path: &Path) -> PathBuf {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     lpm_common::symlink::windows_plain_path(&resolved)
 }
 
-fn cached_workspace_ts_runtime_info(project_dir: &Path) -> Option<Arc<WorkspaceTsRuntimeInfo>> {
-    static WORKSPACE_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<WorkspaceTsRuntimeInfo>>>> =
-        OnceLock::new();
-    let canonical_project = plain_canonical_path(project_dir);
-    let cache = WORKSPACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        // Pick the deepest matching cached workspace root to support nested workspaces.
-        let best = guard
-            .iter()
-            .filter(|(root, _)| canonical_project.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count())
-            .map(|(_, info)| Arc::clone(info));
-        if best.is_some() {
-            return best;
+fn raw_manifest_might_contain_ts(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    for window in bytes.windows(3) {
+        if window[0] == b'.'
+            && matches!(window[1], b't' | b'T' | b'm' | b'M' | b'c' | b'C')
+            && matches!(window[2], b's' | b'S' | b't' | b'T')
+        {
+            return true;
         }
     }
-
-    let workspace = lpm_workspace::discover_workspace(project_dir).ok()??;
-    let workspace_root = plain_canonical_path(&workspace.root);
-    let info = Arc::new(build_workspace_ts_runtime_info(
-        &workspace,
-        workspace_root.clone(),
-    ));
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(workspace_root, Arc::clone(&info));
-    }
-    Some(info)
+    false
 }
 
-fn build_workspace_ts_runtime_info(
-    workspace: &lpm_workspace::Workspace,
-    workspace_root: PathBuf,
-) -> WorkspaceTsRuntimeInfo {
-    let mut name_to_dir: HashMap<String, PathBuf> = HashMap::new();
-    let mut reverse_deps: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    let mut ts_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut has_ts_bin_member = false;
+fn read_manifest_json_if_ts_candidate(dir: &Path) -> Option<serde_json::Value> {
+    let manifest_path = dir.join("package.json");
+    let raw =
+        lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    if !raw_manifest_might_contain_ts(&raw) {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw)).ok()
+}
 
-    let mut nodes: Vec<(PathBuf, Option<String>, Vec<String>)> =
+fn eligible_workspace_root_for_project(project_dir: &Path) -> Option<PathBuf> {
+    static WORKSPACE_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+    let canonical_project = plain_canonical_path(project_dir);
+    let cache = WORKSPACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&canonical_project)
+    {
+        return cached.clone();
+    }
+
+    let result = compute_eligible_workspace_root_for_project(project_dir, &canonical_project);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(canonical_project, result.clone());
+    }
+    result
+}
+
+fn compute_eligible_workspace_root_for_project(
+    project_dir: &Path,
+    canonical_project: &Path,
+) -> Option<PathBuf> {
+    let workspace = lpm_workspace::discover_workspace(project_dir).ok()??;
+    let workspace_root = plain_canonical_path(&workspace.root);
+
+    let mut nodes: Vec<(PathBuf, &lpm_workspace::PackageJson)> =
         Vec::with_capacity(workspace.members.len() + 1);
+    nodes.push((workspace_root.clone(), &workspace.root_package));
+    for member in &workspace.members {
+        nodes.push((plain_canonical_path(&member.path), &member.package));
+    }
 
-    let inspect_dir = |dir: &Path,
-                       pkg: &lpm_workspace::PackageJson,
-                       ts_dirs: &mut HashSet<PathBuf>,
-                       has_ts_bin: &mut bool|
-     -> (PathBuf, Option<String>, Vec<String>) {
-        let canonical_dir = plain_canonical_path(dir);
-        let manifest_path = dir.join("package.json");
-        if let Ok(raw) = lpm_common::read_text_file_capped(
-            &manifest_path,
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        ) && let Ok(doc) =
-            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
-        {
-            if manifest_declares_executable_ts_entrypoint(&doc) {
-                ts_dirs.insert(canonical_dir.clone());
-            }
-            if manifest_declares_executable_ts_bin(&doc) {
-                ts_dirs.insert(canonical_dir.clone());
-                *has_ts_bin = true;
-            }
+    let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    for (idx, (_, pkg)) in nodes.iter().enumerate() {
+        if let Some(name) = pkg.name.as_deref() {
+            name_to_idx.insert(name, idx);
         }
-        let dep_names: Vec<String> = pkg
+    }
+
+    // Match the deepest workspace member containing `canonical_project`,
+    // falling back to the workspace root (index 0) only when `canonical_project`
+    // is the root itself or not inside any member directory.
+    let start_idx = nodes
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, (dir, _))| canonical_project == dir || canonical_project.starts_with(dir))
+        .max_by_key(|(_, (dir, _))| dir.components().count())
+        .map_or(0, |(idx, _)| idx);
+
+    // Walk only `project_dir`'s own transitive workspace dependency closure.
+    let mut visited = vec![false; nodes.len()];
+    let mut queue = VecDeque::new();
+    visited[start_idx] = true;
+    queue.push_back(start_idx);
+
+    while let Some(idx) = queue.pop_front() {
+        let (dir, pkg) = &nodes[idx];
+        if let Some(doc) = read_manifest_json_if_ts_candidate(dir)
+            && (manifest_declares_executable_ts_entrypoint(&doc)
+                || manifest_declares_executable_ts_bin(&doc))
+        {
+            return Some(workspace_root);
+        }
+        for dep_name in pkg
             .dependencies
             .keys()
             .chain(pkg.dev_dependencies.keys())
             .chain(pkg.optional_dependencies.keys())
             .chain(pkg.peer_dependencies.keys())
-            .cloned()
-            .collect();
-        (canonical_dir, pkg.name.clone(), dep_names)
-    };
-
-    nodes.push(inspect_dir(
-        &workspace.root,
-        &workspace.root_package,
-        &mut ts_dirs,
-        &mut has_ts_bin_member,
-    ));
-    for member in &workspace.members {
-        nodes.push(inspect_dir(
-            &member.path,
-            &member.package,
-            &mut ts_dirs,
-            &mut has_ts_bin_member,
-        ));
-    }
-
-    for (dir, name, _) in &nodes {
-        if let Some(name) = name {
-            name_to_dir.insert(name.clone(), dir.clone());
-        }
-    }
-    for (dir, _, dep_names) in &nodes {
-        for dep_name in dep_names {
-            if let Some(provider_dir) = name_to_dir.get(dep_name) {
-                reverse_deps
-                    .entry(provider_dir.clone())
-                    .or_default()
-                    .push(dir.clone());
+        {
+            if let Some(&dep_idx) = name_to_idx.get(dep_name.as_str())
+                && !visited[dep_idx]
+            {
+                visited[dep_idx] = true;
+                queue.push_back(dep_idx);
             }
         }
     }
 
-    let mut eligible_dirs = HashSet::new();
-    let mut queue: VecDeque<PathBuf> = ts_dirs.into_iter().collect();
-    while let Some(dir) = queue.pop_front() {
-        if !eligible_dirs.insert(dir.clone()) {
-            continue;
-        }
-        if let Some(dependents) = reverse_deps.get(&dir) {
-            for dependent in dependents {
-                if !eligible_dirs.contains(dependent) {
-                    queue.push_back(dependent.clone());
+    // Root-installed workspace CLI tools are exposed on `PATH` via
+    // `workspace_root/node_modules/.bin`, so check root's direct workspace
+    // dependencies specifically for executable `.ts` bins without leaking
+    // non-bin library exports from root to unrelated plain-JS members.
+    if start_idx != 0 {
+        let (_, root_pkg) = &nodes[0];
+        for dep_name in root_pkg
+            .dependencies
+            .keys()
+            .chain(root_pkg.dev_dependencies.keys())
+            .chain(root_pkg.optional_dependencies.keys())
+        {
+            if let Some(&dep_idx) = name_to_idx.get(dep_name.as_str())
+                && !visited[dep_idx]
+            {
+                let (dir, _) = &nodes[dep_idx];
+                if let Some(doc) = read_manifest_json_if_ts_candidate(dir)
+                    && manifest_declares_executable_ts_bin(&doc)
+                {
+                    return Some(workspace_root);
                 }
             }
         }
     }
 
-    WorkspaceTsRuntimeInfo {
-        workspace_root,
-        eligible_dirs,
-        has_ts_bin_member,
-    }
+    None
 }
 
 /// Build trusted environment variables to preload LPM's embedded OXC
@@ -729,18 +728,10 @@ fn build_workspace_ts_runtime_info(
 /// - Sets `LPM_TS_RUNTIME_OPTIONAL=1` and omits `--disable-warning` so child
 ///   processes on older Node versions keep working.
 pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(String, String)> {
-    let Some(info) = cached_workspace_ts_runtime_info(project_dir) else {
+    let Some(workspace_root) = eligible_workspace_root_for_project(project_dir) else {
         return Vec::new();
     };
     let canonical_project = plain_canonical_path(project_dir);
-    let project_is_eligible = info.has_ts_bin_member
-        || info
-            .eligible_dirs
-            .iter()
-            .any(|dir| canonical_project == *dir || canonical_project.starts_with(dir));
-    if !project_is_eligible {
-        return Vec::new();
-    }
     let Ok(lpm_root) = LpmRoot::from_env() else {
         return Vec::new();
     };
@@ -766,7 +757,7 @@ pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(Strin
         ),
         (
             "LPM_TS_RUNTIME_WORKSPACE_ROOT".to_string(),
-            info.workspace_root.to_string_lossy().into_owned(),
+            workspace_root.to_string_lossy().into_owned(),
         ),
         (
             "LPM_TS_RUNTIME_CACHE_DIR".to_string(),
@@ -812,13 +803,23 @@ fn manifest_declares_executable_ts_entrypoint(doc: &serde_json::Value) -> bool {
         .is_some_and(json_exports_contains_executable_ts)
 }
 
+const NODE_SELECTABLE_CONDITIONS: &[&str] = &[
+    "node",
+    "node-addons",
+    "import",
+    "require",
+    "module-sync",
+    "default",
+];
+
 fn json_exports_contains_executable_ts(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::String(s) => is_executable_ts_path(s),
         serde_json::Value::Array(items) => items.iter().any(json_exports_contains_executable_ts),
-        serde_json::Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| k != "types" && json_exports_contains_executable_ts(v)),
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            (k.starts_with('.') || NODE_SELECTABLE_CONDITIONS.contains(&k.as_str()))
+                && json_exports_contains_executable_ts(v)
+        }),
         _ => false,
     }
 }

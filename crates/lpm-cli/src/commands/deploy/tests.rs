@@ -2077,9 +2077,22 @@ fn deploy_pin_verification_rejects_sibling_member_version_and_missing_output_loc
     )
     .unwrap();
 
-    let missing_err = super::lockfile_prune::verify_deployed_registry_pins_match_source_lockfile(
+    let pruned = write_pruned_deploy_lockfile_if_possible(
         &workspace_root.join("packages/app"),
         &[],
+        output.path(),
+    )
+    .unwrap()
+    .expect("pruned lockfile should be written for member");
+    assert_eq!(pruned.package_count, 1);
+    assert!(pruned.strict_frozen);
+    super::lockfile_prune::verify_deployed_registry_pins_match_pruned(Some(&pruned), output.path())
+        .unwrap();
+
+    // Missing output lockfile when dependencies are declared must fail closed.
+    std::fs::remove_file(output.path().join(lpm_lockfile::LOCKFILE_NAME)).unwrap();
+    let missing_err = super::lockfile_prune::verify_deployed_registry_pins_match_pruned(
+        Some(&pruned),
         output.path(),
     )
     .expect_err("missing output lockfile must fail verification");
@@ -2123,29 +2136,12 @@ fn deploy_pin_verification_rejects_sibling_member_version_and_missing_output_loc
         .write_all(&output.path().join(lpm_lockfile::LOCKFILE_NAME))
         .unwrap();
 
-    let drift_err = super::lockfile_prune::verify_deployed_registry_pins_match_source_lockfile(
-        &workspace_root.join("packages/app"),
-        &[],
+    let drift_err = super::lockfile_prune::verify_deployed_registry_pins_match_pruned(
+        Some(&pruned),
         output.path(),
     )
     .expect_err("sibling member version must not be accepted for app deploy");
     assert!(drift_err.to_string().contains("foo@1.1.0"), "{drift_err}");
-
-    let pruned = write_pruned_deploy_lockfile_if_possible(
-        &workspace_root.join("packages/app"),
-        &[],
-        output.path(),
-    )
-    .unwrap()
-    .expect("pruned lockfile should be written for member");
-    assert_eq!(pruned.package_count, 1);
-    assert!(pruned.strict_frozen);
-    super::lockfile_prune::verify_deployed_registry_pins_match_source_lockfile(
-        &workspace_root.join("packages/app"),
-        &[],
-        output.path(),
-    )
-    .unwrap();
 }
 
 #[cfg(unix)]

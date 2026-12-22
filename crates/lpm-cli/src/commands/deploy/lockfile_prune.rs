@@ -7,12 +7,273 @@ use super::DEPLOY_WORKSPACE_DIR;
 use super::manifest_rewrite::read_manifest_value;
 use crate::commands::migrate::lockfile_failure;
 
+type RemotePinKey = (String, String, Option<String>, Option<String>);
+type LocalTarballPinKey = (String, String, Option<String>);
+
 #[derive(Debug, Clone)]
 pub(in crate::commands::deploy) struct PrunedDeployLockfile {
     pub(in crate::commands::deploy) package_count: usize,
     pub(in crate::commands::deploy) strict_frozen: bool,
     pub(in crate::commands::deploy) preferred_versions:
         Option<Arc<lpm_resolver::PreferredVersionSet>>,
+    pub(in crate::commands::deploy) source_lock_path: PathBuf,
+    pub(in crate::commands::deploy) allowed_remote: HashSet<RemotePinKey>,
+    pub(in crate::commands::deploy) allowed_local_tarballs: HashSet<LocalTarballPinKey>,
+}
+
+fn workspace_importer_key(workspace_root: &Path, dir: &Path) -> Option<String> {
+    let relative = dir.strip_prefix(workspace_root).ok().map(Path::to_path_buf);
+    let relative = match relative {
+        Some(rel) => rel,
+        None => {
+            let canon_root = workspace_root.canonicalize().ok()?;
+            let canon_dir = dir.canonicalize().ok()?;
+            canon_dir.strip_prefix(&canon_root).ok()?.to_path_buf()
+        }
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn collect_allowed_pins<'a>(
+    lockfiles: impl IntoIterator<Item = &'a lpm_lockfile::Lockfile>,
+) -> (HashSet<RemotePinKey>, HashSet<LocalTarballPinKey>) {
+    let mut allowed_remote = HashSet::new();
+    let mut allowed_local_tarballs = HashSet::new();
+    for lockfile in lockfiles {
+        for pkg in lockfile
+            .packages
+            .iter()
+            .chain(lockfile.workspace_packages.values())
+        {
+            if is_local_dir_or_link(pkg) {
+                continue;
+            }
+            if is_local_file_tarball(pkg) {
+                allowed_local_tarballs.insert((
+                    pkg.name.clone(),
+                    pkg.version.clone(),
+                    pkg.integrity.clone(),
+                ));
+            } else {
+                allowed_remote.insert((
+                    pkg.name.clone(),
+                    pkg.version.clone(),
+                    normalized_remote_source(pkg.source.as_deref()),
+                    pkg.integrity.clone(),
+                ));
+            }
+        }
+    }
+    (allowed_remote, allowed_local_tarballs)
+}
+
+fn is_local_or_protocol_override_spec(spec: &str) -> bool {
+    spec.starts_with("workspace:")
+        || spec.starts_with("file:")
+        || spec.starts_with("link:")
+        || spec.starts_with("portal:")
+        || spec.starts_with("catalog:")
+}
+
+fn propagate_workspace_root_overrides_to_output(
+    workspace_root_pkg: &lpm_workspace::PackageJson,
+    output_dir: &Path,
+) -> Result<(), LpmError> {
+    let root_overrides = &workspace_root_pkg.overrides;
+    let root_resolutions = &workspace_root_pkg.resolutions;
+    let root_lpm_overrides = workspace_root_pkg.lpm.as_ref().map(|l| &l.overrides);
+    let root_pnpm_overrides = workspace_root_pkg
+        .pnpm
+        .as_ref()
+        .and_then(|p| p.overrides.as_object());
+
+    if root_overrides.is_empty()
+        && root_resolutions.is_empty()
+        && root_lpm_overrides.is_none_or(HashMap::is_empty)
+        && root_pnpm_overrides.is_none_or(serde_json::Map::is_empty)
+    {
+        return Ok(());
+    }
+
+    let manifest_path = output_dir.join("package.json");
+    let mut doc = read_manifest_value(&manifest_path)?;
+    let Some(root_obj) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    let mut changed = false;
+
+    let merge_string_map = |target: &mut serde_json::Map<String, serde_json::Value>,
+                            source: &HashMap<String, String>,
+                            changed: &mut bool| {
+        for (key, value) in source {
+            if is_local_or_protocol_override_spec(value) || target.contains_key(key) {
+                continue;
+            }
+            target.insert(key.clone(), serde_json::Value::String(value.clone()));
+            *changed = true;
+        }
+    };
+
+    if !root_overrides.is_empty() {
+        let entry = root_obj
+            .entry("overrides".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(map) = entry.as_object_mut() {
+            merge_string_map(map, root_overrides, &mut changed);
+        }
+    }
+
+    if !root_resolutions.is_empty() {
+        let entry = root_obj
+            .entry("resolutions".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(map) = entry.as_object_mut() {
+            merge_string_map(map, root_resolutions, &mut changed);
+        }
+    }
+
+    if let Some(lpm_overrides) = root_lpm_overrides
+        && !lpm_overrides.is_empty()
+    {
+        let lpm_entry = root_obj
+            .entry("lpm".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(lpm_obj) = lpm_entry.as_object_mut() {
+            let entry = lpm_obj
+                .entry("overrides".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(map) = entry.as_object_mut() {
+                merge_string_map(map, lpm_overrides, &mut changed);
+            }
+        }
+    }
+
+    if let Some(pnpm_overrides) = root_pnpm_overrides
+        && !pnpm_overrides.is_empty()
+    {
+        let pnpm_entry = root_obj
+            .entry("pnpm".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(pnpm_obj) = pnpm_entry.as_object_mut() {
+            let entry = pnpm_obj
+                .entry("overrides".to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(map) = entry.as_object_mut() {
+                for (key, value) in pnpm_overrides {
+                    let Some(spec) = value.as_str() else {
+                        continue;
+                    };
+                    if is_local_or_protocol_override_spec(spec) || map.contains_key(key) {
+                        continue;
+                    }
+                    map.insert(key.clone(), serde_json::Value::String(spec.to_string()));
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        let mut rendered = serde_json::to_string_pretty(&doc).map_err(|e| {
+            LpmError::PackageJson(format!(
+                "deploy: failed to serialize output manifest {manifest_path:?}: {e}"
+            ))
+        })?;
+        rendered.push('\n');
+        std::fs::write(&manifest_path, rendered).map_err(|e| {
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!("deploy: failed to write output manifest {manifest_path:?}: {e}"),
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+fn collect_peer_dependency_names(output_dir: &Path) -> Result<HashSet<String>, LpmError> {
+    let mut names = HashSet::new();
+    let mut manifests = vec![output_dir.join("package.json")];
+    let deploy_workspace = output_dir.join(DEPLOY_WORKSPACE_DIR);
+    if deploy_workspace.exists() {
+        collect_provider_manifests(&deploy_workspace, &mut manifests)?;
+    }
+    for manifest in manifests {
+        if !manifest.is_file() {
+            continue;
+        }
+        let doc = read_manifest_value(&manifest)?;
+        if let Some(peers) = doc
+            .get("peerDependencies")
+            .and_then(serde_json::Value::as_object)
+        {
+            names.extend(peers.keys().cloned());
+        }
+    }
+    Ok(names)
+}
+
+fn filter_lockfile_to_peer_providers(
+    root_lockfile: &lpm_lockfile::Lockfile,
+    peer_names: &HashSet<String>,
+) -> Option<lpm_lockfile::Lockfile> {
+    if peer_names.is_empty() {
+        return None;
+    }
+    let exact_schema = root_lockfile.metadata.lockfile_version
+        >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+    let mut filtered = lpm_lockfile::Lockfile::new();
+    if exact_schema {
+        let by_instance: HashMap<_, _> = root_lockfile
+            .packages
+            .iter()
+            .filter_map(|pkg| pkg.instance_id.map(|id| (id, pkg)))
+            .collect();
+        let mut queue = VecDeque::new();
+        for name in peer_names {
+            if let Some(root) = root_lockfile.root_resolutions.get(name)
+                && let Some(id) = root.instance_id
+            {
+                queue.push_back(id);
+            }
+        }
+        let mut selected = HashSet::new();
+        while let Some(id) = queue.pop_front() {
+            if !selected.insert(id) {
+                continue;
+            }
+            if let Some(pkg) = by_instance.get(&id) {
+                queue.extend(pkg.dependency_targets.values().copied());
+                queue.extend(pkg.peer_targets.values().copied());
+            }
+        }
+        filtered.packages = root_lockfile
+            .packages
+            .iter()
+            .filter(|pkg| pkg.instance_id.is_some_and(|id| selected.contains(&id)))
+            .cloned()
+            .collect();
+    } else {
+        filtered.packages = root_lockfile
+            .packages
+            .iter()
+            .filter(|pkg| peer_names.contains(&pkg.name))
+            .cloned()
+            .collect();
+    }
+    (!filtered.packages.is_empty()).then_some(filtered)
 }
 
 pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
@@ -28,52 +289,91 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
             )
         })?;
     let source_lockfile_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
-    if !source_lockfile_path.exists() {
+    if !source_lockfile_path.is_file() {
         return Ok(None);
     }
 
-    let source_lockfile = lpm_lockfile::Lockfile::read_for_project(member_dir)
-        .map_err(|e| {
+    let union = lpm_lockfile::Lockfile::read_from_file(&source_lockfile_path).map_err(|e| {
+        lockfile_failure(
+            format_args!("deploy: failed to read source lockfile {source_lockfile_path:?}"),
+            e,
+        )
+    })?;
+    if union.packages.is_empty()
+        && union.workspace_packages.is_empty()
+        && union.importers.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let member_key =
+        workspace_importer_key(&workspace.root, member_dir).unwrap_or_else(|| ".".to_string());
+    let source_lockfile = if union.has_workspace_projections() {
+        if !union.importers.contains_key(&member_key) {
+            return Ok(None);
+        }
+        union.project_importer(&member_key).map_err(|e| {
             lockfile_failure(
-                format_args!("deploy: failed to read source lockfile {source_lockfile_path:?}"),
+                format_args!("deploy: failed to project source lockfile {source_lockfile_path:?}"),
                 e,
             )
         })?
-        .lockfile;
-    let mut provider_lockfiles = Vec::with_capacity(provider_source_dirs.len());
-    for provider_dir in provider_source_dirs {
-        if let Ok(projected) = lpm_lockfile::Lockfile::read_for_project(provider_dir) {
-            provider_lockfiles.push(projected.lockfile);
+    } else {
+        union.clone()
+    };
+
+    let mut provider_lockfiles = Vec::with_capacity(provider_source_dirs.len() + 1);
+    if union.has_workspace_projections() {
+        for provider_dir in provider_source_dirs {
+            if let Some(provider_key) = workspace_importer_key(&workspace.root, provider_dir)
+                && provider_key != member_key
+                && union.importers.contains_key(&provider_key)
+                && let Ok(projected) = union.project_importer(&provider_key)
+            {
+                provider_lockfiles.push(projected);
+            }
+        }
+        if member_key != "." && union.importers.contains_key(".") {
+            let peer_names = collect_peer_dependency_names(output_dir)?;
+            if !peer_names.is_empty()
+                && let Ok(root_projected) = union.project_importer(".")
+                && let Some(peer_only) =
+                    filter_lockfile_to_peer_providers(&root_projected, &peer_names)
+            {
+                provider_lockfiles.push(peer_only);
+            }
         }
     }
+
+    propagate_workspace_root_overrides_to_output(&workspace.root_package, output_dir)?;
+
+    let (allowed_remote, allowed_local_tarballs) =
+        collect_allowed_pins(std::iter::once(&source_lockfile).chain(provider_lockfiles.iter()));
     let preferred_versions = build_preferred_versions(
         std::iter::once(&source_lockfile).chain(provider_lockfiles.iter()),
     );
 
+    let fallback_result = |preferred_versions| {
+        Ok(Some(PrunedDeployLockfile {
+            package_count: 0,
+            strict_frozen: false,
+            preferred_versions,
+            source_lock_path: source_lockfile_path.clone(),
+            allowed_remote: allowed_remote.clone(),
+            allowed_local_tarballs: allowed_local_tarballs.clone(),
+        }))
+    };
+
     let root_specs = match collect_registry_specs_from_deploy_manifests(output_dir)? {
         Some(specs) => specs,
-        None => {
-            return Ok(
-                preferred_versions.map(|preferred_versions| PrunedDeployLockfile {
-                    package_count: 0,
-                    strict_frozen: false,
-                    preferred_versions: Some(preferred_versions),
-                }),
-            );
-        }
+        None => return fallback_result(preferred_versions),
     };
 
     let exact_schema = source_lockfile.metadata.lockfile_version
         >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
     let selected_instances = if exact_schema {
         let Some(selected) = select_exact_instances(&source_lockfile, &root_specs) else {
-            return Ok(
-                preferred_versions.map(|preferred_versions| PrunedDeployLockfile {
-                    package_count: 0,
-                    strict_frozen: false,
-                    preferred_versions: Some(preferred_versions),
-                }),
-            );
+            return fallback_result(preferred_versions);
         };
         Some(selected)
     } else {
@@ -83,20 +383,19 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
         None
     } else {
         let Some(selected) = select_legacy_artifacts(&source_lockfile, &root_specs) else {
-            return Ok(
-                preferred_versions.map(|preferred_versions| PrunedDeployLockfile {
-                    package_count: 0,
-                    strict_frozen: false,
-                    preferred_versions: Some(preferred_versions),
-                }),
-            );
+            return fallback_result(preferred_versions);
         };
         Some(selected)
     };
 
+    let ambient_peer_names: HashSet<String> = source_lockfile
+        .ambient_peer_installs
+        .iter()
+        .cloned()
+        .collect();
+
     let mut pruned = lpm_lockfile::Lockfile::new();
     pruned.metadata = source_lockfile.metadata.clone();
-    pruned.catalogs = source_lockfile.catalogs.clone();
     pruned.packages = source_lockfile
         .packages
         .into_iter()
@@ -119,7 +418,7 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
         .root_resolutions
         .into_iter()
         .filter(|(local, root)| {
-            root_specs.contains_key(local)
+            (root_specs.contains_key(local) || ambient_peer_names.contains(local))
                 && root.instance_id.is_none_or(|id| {
                     selected_instances
                         .as_ref()
@@ -132,6 +431,28 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
         .into_iter()
         .filter(|name| pruned.packages.iter().any(|package| &package.name == name))
         .collect();
+    if !source_lockfile.patches.is_empty() {
+        let kept_names_versions: HashSet<(&str, &str)> = pruned
+            .packages
+            .iter()
+            .map(|package| (package.name.as_str(), package.version.as_str()))
+            .collect();
+        let kept_names: HashSet<&str> = pruned
+            .packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect();
+        pruned.patches = source_lockfile
+            .patches
+            .into_iter()
+            .filter(|(selector, _)| {
+                split_locked_edge(selector).map_or_else(
+                    || kept_names.contains(selector.as_str()),
+                    |(name, version)| kept_names_versions.contains(&(name, version)),
+                )
+            })
+            .collect();
+    }
     if !source_lockfile.removed_peers.is_empty() {
         let kept_instances: HashSet<_> = pruned
             .packages
@@ -145,8 +466,12 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
             .collect();
     }
     let package_count = pruned.packages.len();
-    let strict_frozen =
-        populate_deploy_root_importer(&mut pruned, source_lockfile.importers.get("."), output_dir)?;
+    let strict_frozen = populate_deploy_root_importer(
+        &mut pruned,
+        source_lockfile.importers.get("."),
+        output_dir,
+        exact_schema,
+    )?;
     pruned
         .write_all(&output_dir.join(lpm_lockfile::LOCKFILE_NAME))
         .map_err(|e| lockfile_failure("deploy: failed to write pruned lockfile", e))?;
@@ -155,6 +480,9 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
         package_count,
         strict_frozen,
         preferred_versions,
+        source_lock_path: source_lockfile_path,
+        allowed_remote,
+        allowed_local_tarballs,
     }))
 }
 
@@ -162,6 +490,7 @@ fn populate_deploy_root_importer(
     pruned: &mut lpm_lockfile::Lockfile,
     source_importer: Option<&lpm_lockfile::ImporterSnapshot>,
     output_dir: &Path,
+    exact_schema: bool,
 ) -> Result<bool, LpmError> {
     let manifest_path = output_dir.join("package.json");
     let pkg = lpm_workspace::read_package_json(&manifest_path).map_err(|e| {
@@ -181,6 +510,25 @@ fn populate_deploy_root_importer(
                 || spec.starts_with("portal:")
                 || spec.starts_with("workspace:")
         });
+
+    let global_config = lpm_cli_config::GlobalConfig::load();
+    let effective_auto_install_peers = pkg
+        .lpm
+        .as_ref()
+        .and_then(|l| l.auto_install_peers)
+        .or_else(|| global_config.get_bool("auto-install-peers"))
+        .unwrap_or(true);
+    let effective_resolution_mode =
+        lpm_cli_install::resolution_mode_config::resolve_resolution_mode(
+            output_dir,
+            Some(&pkg),
+            None,
+            None,
+            Some(&global_config),
+        )
+        .ok()
+        .and_then(lpm_cli_install::resolution_mode_config::lockfile_resolution_mode)
+        .map(str::to_string);
 
     let snapshot = lpm_lockfile::ImporterSnapshot {
         dependencies: pkg
@@ -233,23 +581,27 @@ fn populate_deploy_root_importer(
                     .collect()
             })
             .unwrap_or_default(),
-        resolution_mode: source_importer.and_then(|s| s.resolution_mode.clone()),
+        resolution_mode: effective_resolution_mode.clone(),
+        auto_install_peers: Some(effective_auto_install_peers),
         ..Default::default()
     };
 
     // Standalone installs cannot satisfy `--frozen-lockfile` when the source
-    // workspace importer relied on root-only overrides, patches, extensions,
-    // peer rules, or non-default `autoInstallPeers`. Fall back to preferred-
-    // version pinning + post-install pin verification in those cases.
+    // workspace importer relied on workspace-only resolver settings, legacy
+    // lockfile schemas, ambient peers, root peer providers, or patches. Fall
+    // back to preferred-version pinning + post-install pin verification.
     let standalone_has_patches = pkg
         .lpm
         .as_ref()
         .is_some_and(|l| !l.patched_dependencies.is_empty());
     let has_workspace_only_resolver_settings = source_importer.is_some_and(|src| {
-        src.auto_install_peers == Some(false)
+        src.auto_install_peers
+            .is_some_and(|v| v != effective_auto_install_peers)
+            || src.resolution_mode != effective_resolution_mode
             || src.peer_dependency_rules_fingerprint.is_some()
             || src.package_extensions_fingerprint.is_some()
-            || (src.patches_fingerprint.is_some() && !standalone_has_patches)
+            || src.patches_fingerprint.is_some()
+            || src.workspace_root_peer_providers_fingerprint.is_some()
             || src.lpm_overrides != snapshot.lpm_overrides
             || src.overrides != snapshot.overrides
             || src.resolutions != snapshot.resolutions
@@ -258,7 +610,12 @@ fn populate_deploy_root_importer(
 
     pruned.importers.insert(".".to_string(), snapshot);
 
-    if has_local_dep || has_workspace_only_resolver_settings || standalone_has_patches {
+    if !exact_schema
+        || has_local_dep
+        || has_workspace_only_resolver_settings
+        || standalone_has_patches
+        || !pruned.ambient_peer_installs.is_empty()
+    {
         return Ok(false);
     }
 
@@ -307,24 +664,35 @@ fn build_preferred_versions<'a>(
 ) -> Option<Arc<lpm_resolver::PreferredVersionSet>> {
     let mut map: lpm_resolver::PreferredVersionMap = lpm_resolver::PreferredVersionMap::default();
     for lockfile in lockfiles {
+        let mut local_map: HashMap<lpm_resolver::CanonicalKey, Vec<lpm_resolver::NpmVersion>> =
+            HashMap::new();
         for pkg in &lockfile.packages {
             if is_local_dir_or_link(pkg) || is_local_file_tarball(pkg) {
                 continue;
             }
             if let Ok(ver) = lpm_resolver::NpmVersion::parse(&pkg.version) {
                 let key = lpm_resolver::CanonicalKey::from_dep_name(&pkg.name);
-                let list = map.entry(key).or_default();
+                let list = local_map.entry(key).or_default();
                 if !list.contains(&ver) {
                     list.push(ver);
+                }
+            }
+        }
+        // Preserve lockfile precedence (target member first, then providers,
+        // then root peer providers) while ordering multiple versions within
+        // each lockfile highest-first.
+        for (key, mut versions) in local_map {
+            versions.sort_unstable_by(|a, b| b.cmp(a));
+            let target = map.entry(key).or_default();
+            for ver in versions {
+                if !target.contains(&ver) {
+                    target.push(ver);
                 }
             }
         }
     }
     if map.is_empty() {
         return None;
-    }
-    for versions in map.values_mut() {
-        versions.sort_unstable_by(|a, b| b.cmp(a));
     }
     Some(Arc::new(lpm_resolver::PreferredVersionSet::new(map)))
 }
@@ -340,7 +708,12 @@ fn deploy_output_declares_dependencies(output_dir: &Path) -> Result<bool, LpmErr
             continue;
         }
         let doc = read_manifest_value(&manifest)?;
-        for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        for section in [
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+        ] {
             if doc
                 .get(section)
                 .and_then(serde_json::Value::as_object)
@@ -355,49 +728,24 @@ fn deploy_output_declares_dependencies(output_dir: &Path) -> Result<bool, LpmErr
 
 /// Fail-closed verification that every remote/registry package locked in the
 /// deployed output matches an exact `(name, version, source, integrity)` row
-/// from the deployed member and its workspace providers' locked closures
-/// (preventing silent registry drift when local `file:` workspace providers
-/// require rewriting local lockfile rows).
-pub(in crate::commands::deploy) fn verify_deployed_registry_pins_match_source_lockfile(
-    member_dir: &Path,
-    provider_source_dirs: &[PathBuf],
+/// from the deployed member and its workspace providers' locked closures.
+pub(in crate::commands::deploy) fn verify_deployed_registry_pins_match_pruned(
+    pruned: Option<&PrunedDeployLockfile>,
     output_dir: &Path,
 ) -> Result<(), LpmError> {
-    let Some(workspace) = lpm_workspace::discover_workspace(member_dir)
-        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
-    else {
+    let Some(pruned) = pruned else {
         return Ok(());
     };
-    let source_lock_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
-    if !source_lock_path.is_file() {
-        return Ok(());
-    }
     let output_lock_path = output_dir.join(lpm_lockfile::LOCKFILE_NAME);
     if !output_lock_path.is_file() {
         if deploy_output_declares_dependencies(output_dir)? {
             return Err(LpmError::Deploy(format!(
                 "deploy lockfile verification failed: expected output lockfile at {} when source lockfile {} exists",
                 output_lock_path.display(),
-                source_lock_path.display()
+                pruned.source_lock_path.display()
             )));
         }
         return Ok(());
-    }
-
-    let member_lock = lpm_lockfile::Lockfile::read_for_project(member_dir)
-        .map_err(|e| {
-            lockfile_failure(
-                format_args!("deploy: failed to read source lockfile {source_lock_path:?}"),
-                e,
-            )
-        })?
-        .lockfile;
-    let mut allowed_lockfiles = Vec::with_capacity(1 + provider_source_dirs.len());
-    allowed_lockfiles.push(member_lock);
-    for provider_dir in provider_source_dirs {
-        if let Ok(projected) = lpm_lockfile::Lockfile::read_for_project(provider_dir) {
-            allowed_lockfiles.push(projected.lockfile);
-        }
     }
 
     let output_lock = lpm_lockfile::Lockfile::read_from_file(&output_lock_path).map_err(|e| {
@@ -406,35 +754,6 @@ pub(in crate::commands::deploy) fn verify_deployed_registry_pins_match_source_lo
             e,
         )
     })?;
-
-    let mut allowed_remote: HashSet<(String, String, Option<String>, Option<String>)> =
-        HashSet::new();
-    let mut allowed_local_tarballs: HashSet<(String, String, Option<String>)> = HashSet::new();
-    for source_lock in &allowed_lockfiles {
-        for pkg in source_lock
-            .packages
-            .iter()
-            .chain(source_lock.workspace_packages.values())
-        {
-            if is_local_dir_or_link(pkg) {
-                continue;
-            }
-            if is_local_file_tarball(pkg) {
-                allowed_local_tarballs.insert((
-                    pkg.name.clone(),
-                    pkg.version.clone(),
-                    pkg.integrity.clone(),
-                ));
-            } else {
-                allowed_remote.insert((
-                    pkg.name.clone(),
-                    pkg.version.clone(),
-                    normalized_remote_source(pkg.source.as_deref()),
-                    pkg.integrity.clone(),
-                ));
-            }
-        }
-    }
 
     for pkg in output_lock
         .packages
@@ -446,12 +765,12 @@ pub(in crate::commands::deploy) fn verify_deployed_registry_pins_match_source_lo
         }
         if is_local_file_tarball(pkg) {
             let key = (pkg.name.clone(), pkg.version.clone(), pkg.integrity.clone());
-            if !allowed_local_tarballs.contains(&key) {
+            if !pruned.allowed_local_tarballs.contains(&key) {
                 return Err(LpmError::Deploy(format!(
                     "deploy lockfile verification failed: resolved local tarball `{}@{}` does not match any locked version/integrity for this member in {}",
                     pkg.name,
                     pkg.version,
-                    source_lock_path.display()
+                    pruned.source_lock_path.display()
                 )));
             }
             continue;
@@ -462,12 +781,12 @@ pub(in crate::commands::deploy) fn verify_deployed_registry_pins_match_source_lo
             normalized_remote_source(pkg.source.as_deref()),
             pkg.integrity.clone(),
         );
-        if !allowed_remote.contains(&key) {
+        if !pruned.allowed_remote.contains(&key) {
             return Err(LpmError::Deploy(format!(
                 "deploy lockfile verification failed: resolved remote package `{}@{}` does not match any locked version/integrity for this member in {}",
                 pkg.name,
                 pkg.version,
-                source_lock_path.display()
+                pruned.source_lock_path.display()
             )));
         }
     }
@@ -493,6 +812,14 @@ fn select_exact_instances(
             return None;
         }
         queue.push_back(instance_id);
+    }
+    for ambient_peer in &lockfile.ambient_peer_installs {
+        if let Some(root) = lockfile.root_resolutions.get(ambient_peer)
+            && let Some(instance_id) = root.instance_id
+            && by_instance.contains_key(&instance_id)
+        {
+            queue.push_back(instance_id);
+        }
     }
 
     let mut selected = HashSet::with_capacity(lockfile.packages.len());

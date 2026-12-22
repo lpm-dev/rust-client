@@ -369,9 +369,8 @@ pub async fn run(
     let firewall_bypassed = firewall_bypass_report.take();
 
     output.verify()?;
-    lockfile_prune::verify_deployed_registry_pins_match_source_lockfile(
-        &plan.member_dir,
-        &provider_source_dirs,
+    lockfile_prune::verify_deployed_registry_pins_match_pruned(
+        pruned_lockfile.as_ref(),
         &plan.output_dir,
     )?;
     let internal_symlinks_retargeted = retarget_internal_node_modules_symlinks(&plan.output_dir)?;

@@ -4,9 +4,9 @@
 use lpm_common::LpmError;
 
 /// Manifest fields that `publishConfig` overrides at publish / deploy time,
-/// matching pnpm's exportable manifest projection contract.
+/// matching pnpm's exportable manifest projection contract (excluding `name`,
+/// which is validated and rewritten through target identity resolution).
 const PROJECTED_PUBLISH_CONFIG_FIELDS: &[&str] = &[
-    "name",
     "main",
     "module",
     "esnext",
@@ -67,7 +67,6 @@ pub(crate) fn apply_publish_config_projection(
         .get("publishConfig")
         .and_then(serde_json::Value::as_object)
         .and_then(|pc| pc.get("files"))
-        && !files_val.is_null()
         && !files_val
             .as_array()
             .is_some_and(|arr| arr.iter().all(serde_json::Value::is_string))
@@ -118,15 +117,17 @@ pub(crate) fn apply_publish_config_projection(
 }
 
 /// Returns `true` if `path` refers to an executable TypeScript source file
-/// (`.ts`, `.tsx`, `.mts`, `.cts`), while explicitly allowing TypeScript
-/// declaration files (`.d.ts`, `.d.mts`, `.d.cts`).
+/// (`.ts`, `.tsx`, `.mts`, `.cts`), including percent-encoded forms such as
+/// `./src/index%2Ets`, while explicitly allowing TypeScript declaration files
+/// (`.d.ts`, `.d.mts`, `.d.cts`).
 pub(crate) fn is_executable_ts_entrypoint(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
     }
     let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let lower = path_only.to_ascii_lowercase();
+    let decoded = urlencoding::decode(path_only).unwrap_or(std::borrow::Cow::Borrowed(path_only));
+    let lower = decoded.to_ascii_lowercase();
     if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
         return false;
     }
@@ -329,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_config_projection_rejects_non_array_files() {
+    fn publish_config_projection_rejects_non_array_and_null_files() {
         let mut pkg = serde_json::json!({
             "name": "@acme/bad-files",
             "files": ["dist"],
@@ -337,6 +338,18 @@ mod tests {
         });
         let err = apply_publish_config_projection(&mut pkg, "deploy").unwrap_err();
         assert!(err.to_string().contains("publishConfig.files"), "{err}");
+
+        let mut null_files = serde_json::json!({
+            "name": "@acme/null-files",
+            "files": ["dist"],
+            "publishConfig": { "files": null }
+        });
+        let null_err = apply_publish_config_projection(&mut null_files, "publish").unwrap_err();
+        assert!(
+            null_err.to_string().contains("publishConfig.files"),
+            "{null_err}"
+        );
+        assert!(is_executable_ts_entrypoint("./src/index%2Ets"));
     }
 
     #[test]
