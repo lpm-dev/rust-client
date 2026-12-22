@@ -374,6 +374,64 @@ test("a GNU Linux build without BOLT links a stripped binary without BOLT's relo
   }
 });
 
+test("both GNU Linux binaries are checked for hardening after they are staged", () => {
+  const steps = stepsOf(new Map(jobsOf(read(".github/workflows/release.yml"))).get("build"));
+  const stage = steps.findIndex((step) => step.startsWith("name: Stage non-macOS binary\n"));
+  const check = steps.findIndex((step) => step.includes('scripts/release/check-release-elf.sh "$MATRIX_BINARY"'));
+  assert.ok(stage >= 0 && stage < check, "the staged binary must be checked");
+  assert.match(steps[check], /\n        if: matrix\.portable_glibc == true\n/);
+});
+
+test("a Linux release binary without hardening or with symbols is refused", {
+  skip: process.platform === "win32" && "runs the check with bash",
+}, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-release-elf-"));
+  const headers = {
+    l: [
+      "  LOAD           0x000000 0x0 0x0 0x100 0x100 R   0x1000",
+      "  LOAD           0x001000 0x1000 0x1000 0x100 0x100 R E 0x1000",
+      "  LOAD           0x002000 0x2000 0x2000 0x100 0x100 RW  0x1000",
+      "  GNU_RELRO      0x002000 0x2000 0x2000 0x100 0x100 R   0x1",
+      "  GNU_STACK      0x000000 0x0 0x0 0x000000 0x000000 RW  0x10",
+    ],
+    d: [" 0x000000000000001e (FLAGS)              BIND_NOW"],
+    S: ["  [ 1] .text             PROGBITS        0000000000001000 001000 000100 00  AX  0   0 16"],
+  };
+  const check = (changes = {}) => {
+    const tables = { ...headers, ...changes };
+    fs.writeFileSync(
+      path.join(root, "readelf"),
+      `#!/bin/bash\ncase "$1" in ${Object.entries(tables).map(([flag, lines]) =>
+        `-${flag}W) cat <<'EOF'\n${lines.join("\n")}\nEOF\n;;`).join("\n")}\nesac\n`,
+      { mode: 0o755 },
+    );
+    return spawnSync("bash", [path.join(repoRoot, "scripts/release/check-release-elf.sh"), "lpm"], {
+      encoding: "utf8",
+      env: { PATH: `${root}:/usr/bin:/bin` },
+    });
+  };
+  const without = (name) => headers.l.filter((line) => !line.includes(name));
+  try {
+    const accepted = check();
+    assert.equal(accepted.status, 0, accepted.stderr);
+    for (const [change, reason] of [
+      [{ l: without("GNU_RELRO") }, /missing GNU_RELRO/],
+      [{ d: [" 0x0000000000000001 (NEEDED)  Shared library: [libc.so.6]"] }, /missing BIND_NOW/],
+      [{ l: headers.l.map((line) => line.replace("RW  0x10", "RWE 0x10")) }, /missing non-executable GNU_STACK/],
+      [{ l: without("GNU_STACK") }, /missing non-executable GNU_STACK/],
+      [{ l: headers.l.map((line) => line.replace("RW  0x1000", "RWE 0x1000")) }, /writable and executable/],
+      [{ S: [...headers.S, "  [30] .symtab           SYMTAB          0000000000000000 003000 000100 18     31   2  8"] },
+        /symbol table was not stripped/],
+    ]) {
+      const refused = check(change);
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, reason);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Linux x64 runs BOLT separately as the runner user with memory left for GitHub Actions", () => {
   const steps = stepsOf(new Map(jobsOf(read(".github/workflows/release.yml"))).get("build"));
   const link = steps.findIndex((step) => step.startsWith("name: Build portable GNU Linux binary\n"));

@@ -944,6 +944,12 @@ jobs:
           cp "target/${MATRIX_TARGET}/release/lpm-rs" "$MATRIX_BINARY"
           chmod +x "$MATRIX_BINARY"
 
+      - name: Verify the GNU Linux binary is hardened and stripped
+        if: matrix.portable_glibc == true
+        env:
+          MATRIX_BINARY: ${{ matrix.binary }}
+        run: bash scripts/release/check-release-elf.sh "$MATRIX_BINARY"
+
       - name: Verify GNU Linux ABI ceiling
         if: matrix.portable_glibc == true
         env:
