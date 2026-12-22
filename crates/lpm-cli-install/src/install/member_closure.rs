@@ -405,9 +405,9 @@ impl<'w> WorkspaceLinkGraph<'w> {
                 peers_hold = recorded.auto_install_peers == Some(auto_install_peers)
                     && recorded.peer_dependency_rules_fingerprint
                         == super::validation::peer_rules_fingerprint(package)
-                    && context
-                        .union
-                        .importer_root_peer_providers_fingerprint(recorded)
+                    && recorded
+                        .workspace_root_peer_providers_fingerprint
+                        .as_deref()
                         .is_none_or(|recorded| {
                             context.root_providers(&self.workspace.root, self.omit_policy)
                                 == Some(recorded)

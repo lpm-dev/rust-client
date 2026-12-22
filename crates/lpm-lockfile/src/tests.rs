@@ -6819,7 +6819,7 @@ fn v17_standalone_pkg(name: &str, version: &str) -> Lockfile {
 }
 
 #[test]
-fn v17_workspace_union_uses_readable_ids_multiline_locked_packages_and_hoisted_root_providers() {
+fn v17_workspace_union_uses_readable_ids_and_multiline_locked_packages() {
     let mut app_a = v17_standalone_pkg("alpha", "1.0.0");
     app_a
         .importers
@@ -6837,17 +6837,20 @@ fn v17_workspace_union_uses_readable_ids_multiline_locked_packages_and_hoisted_r
     union.absorb_importer("packages/a", app_a.clone()).unwrap();
     union.absorb_importer("packages/b", app_b.clone()).unwrap();
 
+    // Per-importer root peer provider fingerprints remain bound inline to each
+    // importer so a clean 3-way git merge cannot silently rebind stale peers.
     assert_eq!(
-        union.workspace_root_peer_providers_fingerprint.as_deref(),
-        Some("sha256-root-providers-v1")
-    );
-    assert!(union.importers["packages/a"].uses_workspace_root_peer_providers);
-    assert!(
         union.importers["packages/a"]
             .workspace_root_peer_providers_fingerprint
-            .is_none()
+            .as_deref(),
+        Some("sha256-root-providers-v1")
     );
-    assert!(union.importers["packages/b"].uses_workspace_root_peer_providers);
+    assert_eq!(
+        union.importers["packages/b"]
+            .workspace_root_peer_providers_fingerprint
+            .as_deref(),
+        Some("sha256-root-providers-v1")
+    );
 
     let keys: Vec<&String> = union.workspace_packages.keys().collect();
     assert_eq!(keys.len(), 2);
@@ -6858,15 +6861,6 @@ fn v17_workspace_union_uses_readable_ids_multiline_locked_packages_and_hoisted_r
     }
 
     let toml_text = union.to_toml().unwrap();
-    assert!(
-        toml_text
-            .contains("workspace-root-peer-providers-fingerprint = \"sha256-root-providers-v1\""),
-        "{toml_text}"
-    );
-    assert!(
-        toml_text.contains("uses-workspace-root-peer-providers = true"),
-        "{toml_text}"
-    );
     assert!(
         toml_text.contains(&format!("locked-packages = [\n    \"{}\",\n]", keys[0])),
         "expected multiline locked-packages in:\n{toml_text}"
@@ -6884,39 +6878,12 @@ fn v17_workspace_union_uses_readable_ids_multiline_locked_packages_and_hoisted_r
             .as_deref(),
         Some("sha256-root-providers-v1")
     );
-    assert!(!projected_a.importers["."].uses_workspace_root_peer_providers);
 
-    let projected_toml = parsed.project_importer_to_toml("packages/a").unwrap();
-    let reparsed_projected = Lockfile::from_toml(&projected_toml).unwrap();
-    assert_eq!(
-        reparsed_projected.importers["."]
-            .workspace_root_peer_providers_fingerprint
-            .as_deref(),
-        Some("sha256-root-providers-v1")
-    );
-    assert!(
-        reparsed_projected
-            .workspace_root_peer_providers_fingerprint
-            .is_none()
-    );
-
-    // Downgrading v17 -> v16 expands hoisted root providers back inline and restores sha256: keys.
+    // Downgrading v17 -> v16 restores sha256: keys cleanly.
     let mut downgraded = parsed.as_lockfile().clone();
     downgraded
         .set_lockfile_version(LOCKFILE_VERSION_WITH_RANGE_PATCHES)
         .unwrap();
-    assert!(
-        downgraded
-            .workspace_root_peer_providers_fingerprint
-            .is_none()
-    );
-    assert!(!downgraded.importers["packages/a"].uses_workspace_root_peer_providers);
-    assert_eq!(
-        downgraded.importers["packages/a"]
-            .workspace_root_peer_providers_fingerprint
-            .as_deref(),
-        Some("sha256-root-providers-v1")
-    );
     assert!(
         downgraded
             .workspace_packages
@@ -6930,70 +6897,9 @@ fn v17_workspace_union_uses_readable_ids_multiline_locked_packages_and_hoisted_r
         LOCKFILE_VERSION_WITH_RANGE_PATCHES
     );
 
-    // Upgrading v16 -> v17 re-hoists root providers and switches to readable keys.
+    // Upgrading v16 -> v17 switches back to readable keys byte-identically.
     let mut upgraded = reparsed_v16.as_lockfile().clone();
     upgraded.upgrade_version().unwrap();
     assert_eq!(upgraded.metadata.lockfile_version, LOCKFILE_VERSION);
-    assert_eq!(
-        upgraded
-            .workspace_root_peer_providers_fingerprint
-            .as_deref(),
-        Some("sha256-root-providers-v1")
-    );
-    assert!(upgraded.importers["packages/a"].uses_workspace_root_peer_providers);
     assert_eq!(upgraded.to_toml().unwrap(), toml_text);
-}
-
-#[test]
-fn v17_rejects_invalid_hoisted_root_peer_provider_shapes() {
-    let mut app_a = v17_standalone_pkg("alpha", "1.0.0");
-    app_a
-        .importers
-        .get_mut(".")
-        .unwrap()
-        .workspace_root_peer_providers_fingerprint = Some("sha256-root".to_string());
-    let mut union = Lockfile::new();
-    union.absorb_importer("packages/a", app_a).unwrap();
-
-    // Missing top-level fingerprint when importer sets uses-workspace-root-peer-providers = true.
-    let mut missing_top = union.clone();
-    missing_top.workspace_root_peer_providers_fingerprint = None;
-    let err = Lockfile::validate_deserialized(missing_top).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("without top-level workspace-root-peer-providers-fingerprint"),
-        "{err}"
-    );
-
-    // Both inline fingerprint and uses-workspace-root-peer-providers = true.
-    let mut both = union.clone();
-    both.importers
-        .get_mut("packages/a")
-        .unwrap()
-        .workspace_root_peer_providers_fingerprint = Some("sha256-inline".to_string());
-    let err = Lockfile::validate_deserialized(both).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot set both inline workspace-root-peer-providers-fingerprint"),
-        "{err}"
-    );
-
-    // Unreferenced top-level fingerprint.
-    let mut dangling = union.clone();
-    dangling
-        .importers
-        .get_mut("packages/a")
-        .unwrap()
-        .uses_workspace_root_peer_providers = false;
-    let err = Lockfile::validate_deserialized(dangling).unwrap_err();
-    assert!(err.to_string().contains("unreferenced"), "{err}");
-
-    // Standalone lockfile with top-level workspace-root-peer-providers-fingerprint.
-    let mut standalone = v17_standalone_pkg("alpha", "1.0.0");
-    standalone.workspace_root_peer_providers_fingerprint = Some("sha256-root".to_string());
-    let err = Lockfile::validate_deserialized(standalone).unwrap_err();
-    assert!(
-        err.to_string().contains("only valid in workspace union"),
-        "{err}"
-    );
 }

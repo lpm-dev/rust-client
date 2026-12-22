@@ -418,7 +418,6 @@ mod tests {
                 ..Default::default()
             }],
             workspace_packages: Default::default(),
-            workspace_root_peer_providers_fingerprint: None,
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
             ambient_peer_installs: Vec::new(),

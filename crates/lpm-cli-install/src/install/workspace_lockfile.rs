@@ -2511,7 +2511,6 @@ fn lockfiles_equal_ignoring_version(
         provenance: left_provenance,
         packages: left_packages,
         workspace_packages: left_workspace_packages,
-        workspace_root_peer_providers_fingerprint: left_ws_root_fp,
         root_aliases: left_root_aliases,
         root_resolutions: left_root_resolutions,
         ambient_peer_installs: left_ambient_peer_installs,
@@ -2531,7 +2530,6 @@ fn lockfiles_equal_ignoring_version(
         provenance: right_provenance,
         packages: right_packages,
         workspace_packages: right_workspace_packages,
-        workspace_root_peer_providers_fingerprint: right_ws_root_fp,
         root_aliases: right_root_aliases,
         root_resolutions: right_root_resolutions,
         ambient_peer_installs: right_ambient_peer_installs,
@@ -2546,7 +2544,6 @@ fn lockfiles_equal_ignoring_version(
         && left_provenance == right_provenance
         && left_packages == right_packages
         && left_workspace_packages == right_workspace_packages
-        && left_ws_root_fp == right_ws_root_fp
         && left_root_aliases == right_root_aliases
         && left_root_resolutions == right_root_resolutions
         && left_ambient_peer_installs == right_ambient_peer_installs

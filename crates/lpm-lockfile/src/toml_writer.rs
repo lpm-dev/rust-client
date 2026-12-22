@@ -412,26 +412,16 @@ fn write_importer_snapshot(
     snapshot: &ImporterSnapshot,
     include_projection: bool,
     lockfile_version: u32,
-    hoisted_root_peer_providers_fp: Option<&str>,
 ) {
-    let effective_fp = snapshot
-        .workspace_root_peer_providers_fingerprint
-        .as_deref()
-        .or_else(|| {
-            (!include_projection && snapshot.uses_workspace_root_peer_providers)
-                .then_some(hoisted_root_peer_providers_fp)
-                .flatten()
-        });
     let has_scalars = snapshot.patches_fingerprint.is_some()
         || snapshot.allow_unused_patches.is_some()
         || snapshot.peer_dependency_rules_fingerprint.is_some()
         || snapshot.package_extensions_fingerprint.is_some()
         || snapshot.resolution_mode.is_some()
         || snapshot.auto_install_peers.is_some()
-        || effective_fp.is_some()
+        || snapshot.workspace_root_peer_providers_fingerprint.is_some()
         || (include_projection
-            && (snapshot.uses_workspace_root_peer_providers
-                || !snapshot.locked_packages.is_empty()
+            && (!snapshot.locked_packages.is_empty()
                 || !snapshot.ambient_peer_installs.is_empty()
                 || snapshot.auto_isolated_peer_conflicts));
 
@@ -473,13 +463,10 @@ fn write_importer_snapshot(
     if let Some(auto_install) = snapshot.auto_install_peers {
         write_kv_bare_bool(out, "auto-install-peers", auto_install);
     }
-    if let Some(fp) = effective_fp {
+    if let Some(fp) = &snapshot.workspace_root_peer_providers_fingerprint {
         write_kv_bare_str(out, "workspace-root-peer-providers-fingerprint", fp);
     }
     if include_projection {
-        if snapshot.uses_workspace_root_peer_providers {
-            write_kv_bare_bool(out, "uses-workspace-root-peer-providers", true);
-        }
         if !snapshot.locked_packages.is_empty() {
             if lockfile_version >= crate::model::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS {
                 write_kv_bare_str_array_multiline(
@@ -748,9 +735,6 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
     if lockfile.packages.is_empty() {
         out.push_str("packages = []\n");
     }
-    if let Some(fp) = &lockfile.workspace_root_peer_providers_fingerprint {
-        write_kv_bare_str(&mut out, "workspace-root-peer-providers-fingerprint", fp);
-    }
     if !lockfile.ambient_peer_installs.is_empty() {
         write_kv_bare_str_array(
             &mut out,
@@ -771,9 +755,6 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
                 snapshot,
                 true,
                 lockfile.metadata.lockfile_version,
-                lockfile
-                    .workspace_root_peer_providers_fingerprint
-                    .as_deref(),
             );
             path.truncate(saved);
         }
@@ -842,7 +823,6 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
 pub(crate) fn serialize_projected_importer_to_toml(
     metadata: &LockfileMetadata,
     snapshot: &ImporterSnapshot,
-    hoisted_root_peer_providers_fp: Option<&str>,
     packages: &[&LockedPackage],
     runtimes: &LockfileRuntimes,
 ) -> String {
@@ -874,7 +854,6 @@ pub(crate) fn serialize_projected_importer_to_toml(
         snapshot,
         false,
         metadata.lockfile_version,
-        hoisted_root_peer_providers_fp,
     );
     path.clear();
 

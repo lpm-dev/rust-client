@@ -728,43 +728,38 @@ where
         .max(LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS);
 
     let mut combined_packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
-    let mut ours_remap: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut theirs_remap: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    // Unified remap across both sides so importers whose `locked-packages`
+    // array mixes v16 `sha256:` and v17 readable keys after a 3-way git merge
+    // resolve cleanly into `target_version`.
+    let mut all_remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
-    for (version, table, remap) in [
-        (
-            ours.metadata.lockfile_version,
-            &ours.workspace_packages,
-            &mut ours_remap,
-        ),
-        (
-            theirs.metadata.lockfile_version,
-            &theirs.workspace_packages,
-            &mut theirs_remap,
-        ),
+    for (version, table) in [
+        (ours.metadata.lockfile_version, &ours.workspace_packages),
+        (theirs.metadata.lockfile_version, &theirs.workspace_packages),
     ] {
         for (id, pkg) in table {
-            if !workspace_package_id_matches_for_version(pkg, version, id) {
+            let key_format_version = if id.starts_with("sha256:") {
+                crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES
+            } else {
+                crate::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
+            };
+            let matches_declared = workspace_package_id_matches_for_version(pkg, version, id);
+            let matches_key_format =
+                workspace_package_id_matches_for_version(pkg, key_format_version, id);
+            if !matches_declared && !matches_key_format {
                 return Err(LockfileError::Deserialize(format!(
                     "conflicted workspace package {id:?} does not match its content address"
                 )));
             }
-            if version == target_version {
-                combined_packages
-                    .entry(id.clone())
-                    .or_insert_with(|| pkg.clone());
-            } else {
-                let mut adjusted = pkg.clone();
-                if version > target_version {
-                    Lockfile::downgrade_package_to_version(&mut adjusted, target_version);
-                }
-                let rekeyed =
-                    crate::model::workspace_package_id_for_version(&adjusted, target_version);
-                remap.insert(id.clone(), rekeyed.clone());
-                combined_packages.entry(rekeyed).or_insert(adjusted);
+            let mut adjusted = pkg.clone();
+            if version > target_version {
+                Lockfile::downgrade_package_to_version(&mut adjusted, target_version);
             }
+            let rekeyed = crate::model::workspace_package_id_for_version(&adjusted, target_version);
+            if rekeyed != *id {
+                all_remap.insert(id.clone(), rekeyed.clone());
+            }
+            combined_packages.entry(rekeyed).or_insert(adjusted);
         }
     }
 
@@ -792,26 +787,14 @@ where
     let mut omitted_importers = Vec::new();
     for importer in all_importers {
         validate_importer_path(&importer)?;
-        let expand_side_snapshot =
-            |side: &Lockfile, remap: &std::collections::HashMap<String, String>| {
-                side.importers.get(&importer).and_then(|snap| {
-                    let mut remapped = remap_snapshot_ids(snap, remap, &combined_packages)?;
-                    if remapped.uses_workspace_root_peer_providers {
-                        if side.metadata.lockfile_version
-                            < crate::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
-                            || remapped.workspace_root_peer_providers_fingerprint.is_some()
-                        {
-                            return None;
-                        }
-                        let hoisted = side.workspace_root_peer_providers_fingerprint.as_ref()?;
-                        remapped.workspace_root_peer_providers_fingerprint = Some(hoisted.clone());
-                        remapped.uses_workspace_root_peer_providers = false;
-                    }
-                    Some(remapped)
-                })
-            };
-        let ours_remapped = expand_side_snapshot(&ours, &ours_remap);
-        let theirs_remapped = expand_side_snapshot(&theirs, &theirs_remap);
+        let ours_remapped = ours
+            .importers
+            .get(&importer)
+            .and_then(|snap| remap_snapshot_ids(snap, &all_remap, &combined_packages));
+        let theirs_remapped = theirs
+            .importers
+            .get(&importer)
+            .and_then(|snap| remap_snapshot_ids(snap, &all_remap, &combined_packages));
 
         let chosen_snap = if ours_remapped.is_some() && ours_remapped == theirs_remapped {
             // Identical on both sides: validate once instead of twice.
@@ -865,7 +848,6 @@ where
         merged.runtimes = runtimes;
     }
 
-    merged.hoist_workspace_root_peer_providers_fingerprint();
     let validated = Lockfile::validate_deserialized(merged)?;
     verify_frozen_fixed_point_for_layout(&validated, Some(true))?;
     Ok((
@@ -1222,46 +1204,72 @@ mod tests {
     }
 
     #[test]
-    fn v17_conflict_repair_preserves_and_rehoists_root_peer_provider_fingerprints() {
-        let mut ours_a = standalone_with(&[("alpha", "1.0.0", 'A')]);
-        ours_a
-            .importers
-            .get_mut(".")
-            .unwrap()
-            .workspace_root_peer_providers_fingerprint = Some("sha256-root-1".to_string());
-        let mut theirs_b = standalone_with(&[("zulu", "1.0.0", 'B')]);
+    fn mixed_v16_and_v17_git_merge_file_conflict_repairs_into_valid_v17_union() {
+        let mut base = Lockfile::new();
+        base.absorb_importer("packages/a", standalone_with(&[("alpha", "1.0.0", 'A')]))
+            .unwrap();
+        base.absorb_importer("packages/b", standalone_with(&[("bravo", "1.0.0", 'B')]))
+            .unwrap();
+        base.set_lockfile_version(crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES)
+            .unwrap();
+
+        // `ours` upgrades to v17 and adds `charlie` to packages/a.
+        let mut ours = base.clone();
+        ours.upgrade_version().unwrap();
+        ours.replace_importer(
+            "packages/a",
+            standalone_with(&[("alpha", "1.0.0", 'A'), ("charlie", "1.0.0", 'C')]),
+        )
+        .unwrap();
+
+        // `theirs` stays on v16 and adds `delta` to packages/b.
+        let mut theirs = base.clone();
+        let mut theirs_b = standalone_with(&[("bravo", "1.0.0", 'B'), ("delta", "1.0.0", 'D')]);
         theirs_b
-            .importers
-            .get_mut(".")
-            .unwrap()
-            .workspace_root_peer_providers_fingerprint = Some("sha256-root-1".to_string());
-
-        let mut ours = Lockfile::new();
-        ours.absorb_importer("packages/a", ours_a).unwrap();
-        let mut theirs = Lockfile::new();
-        theirs.absorb_importer("packages/b", theirs_b).unwrap();
-
-        let conflicted = format!(
-            "<<<<<<< HEAD\n{}=======\n{}>>>>>>> branch\n",
-            ours.to_toml().unwrap(),
-            theirs.to_toml().unwrap()
+            .set_lockfile_version(crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES)
+            .unwrap();
+        theirs.replace_importer("packages/b", theirs_b).unwrap();
+        assert_eq!(
+            theirs.metadata.lockfile_version,
+            crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES
         );
-        let repaired = repair_conflicted_lockfile(&conflicted)
-            .expect("v17 hoisted root provider conflict must repair cleanly");
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("base.lock");
+        let ours_path = dir.path().join("ours.lock");
+        let theirs_path = dir.path().join("theirs.lock");
+        std::fs::write(&base_path, base.to_toml().unwrap()).unwrap();
+        std::fs::write(&ours_path, ours.to_toml().unwrap()).unwrap();
+        std::fs::write(&theirs_path, theirs.to_toml().unwrap()).unwrap();
+
+        let output = std::process::Command::new("git")
+            .args(["merge-file", "-p"])
+            .arg(&ours_path)
+            .arg(&base_path)
+            .arg(&theirs_path)
+            .output()
+            .expect("git merge-file must run");
+        let merged_text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            has_git_conflict_markers(&merged_text),
+            "expected git merge-file conflict between v17 ours and v16 theirs:\n{merged_text}"
+        );
+
+        let repaired =
+            repair_conflicted_lockfile_with_selector(&merged_text, |imp, _, _| imp == "packages/b")
+                .expect("mixed v16/v17 git conflict must repair cleanly");
         let lf = repaired.merged_lockfile.as_lockfile();
+        assert_eq!(lf.metadata.lockfile_version, crate::LOCKFILE_VERSION);
+        assert!(lf.importers.contains_key("packages/a"));
+        assert!(lf.importers.contains_key("packages/b"));
+        let names: BTreeSet<&str> = lf
+            .workspace_packages
+            .values()
+            .map(|p| p.name.as_str())
+            .collect();
         assert_eq!(
-            lf.workspace_root_peer_providers_fingerprint.as_deref(),
-            Some("sha256-root-1")
-        );
-        assert!(lf.importers["packages/a"].uses_workspace_root_peer_providers);
-        assert!(lf.importers["packages/b"].uses_workspace_root_peer_providers);
-        assert_eq!(
-            lf.importer_root_peer_providers_fingerprint(&lf.importers["packages/a"]),
-            Some("sha256-root-1")
-        );
-        assert_eq!(
-            lf.importer_root_peer_providers_fingerprint(&lf.importers["packages/b"]),
-            Some("sha256-root-1")
+            names,
+            BTreeSet::from(["alpha", "bravo", "charlie", "delta"])
         );
     }
 }

@@ -116,9 +116,8 @@ impl PackageKey {
 ///   `applied.<ver>.original-integrity` bindings.
 /// - **v17**: merge-friendly workspace lockfile layout: readable
 ///   `<name>@<version>#<32-hex>` content-addressed keys in `[workspace-packages]`
-///   for alphabetical region separation, always-multiline `locked-packages`
-///   arrays, and top-level hoisted `workspace-root-peer-providers-fingerprint`
-///   referenced via `uses-workspace-root-peer-providers = true`.
+///   for alphabetical region separation and always-multiline `locked-packages`
+///   arrays.
 ///
 /// **Why this matters:** install.rs's lockfile fast path uses the
 /// version to decide whether the absence of `ambient-peer-installs`
@@ -153,8 +152,7 @@ pub const LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES: u32 = 15;
 /// bindings and optional manifest-level `original-integrity`.
 pub const LOCKFILE_VERSION_WITH_RANGE_PATCHES: u32 = 16;
 /// Merge-friendly workspace lockfile layout: readable `<name>@<version>#<32-hex>`
-/// content-addressed workspace package IDs, always-multiline `locked-packages`,
-/// and hoisted top-level `workspace-root-peer-providers-fingerprint`.
+/// content-addressed workspace package IDs and always-multiline `locked-packages`.
 pub const LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS: u32 = 17;
 pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS;
 
@@ -340,14 +338,6 @@ pub struct ImporterSnapshot {
         skip_serializing_if = "Option::is_none"
     )]
     pub workspace_root_peer_providers_fingerprint: Option<String>,
-    /// True when this workspace importer inherits the top-level
-    /// `workspace-root-peer-providers-fingerprint` rather than repeating it inline.
-    #[serde(
-        default,
-        rename = "uses-workspace-root-peer-providers",
-        skip_serializing_if = "is_false"
-    )]
-    pub uses_workspace_root_peer_providers: bool,
     /// Content-addressed package rows reachable from this importer in a
     /// workspace union lockfile.
     #[serde(
@@ -422,7 +412,6 @@ impl ImporterSnapshot {
             resolution_mode,
             auto_install_peers,
             workspace_root_peer_providers_fingerprint,
-            uses_workspace_root_peer_providers: _,
             locked_packages: _,
             root_aliases: _,
             root_resolutions: _,
@@ -451,7 +440,6 @@ impl ImporterSnapshot {
             auto_install_peers: *auto_install_peers,
             workspace_root_peer_providers_fingerprint: workspace_root_peer_providers_fingerprint
                 .clone(),
-            uses_workspace_root_peer_providers: false,
             locked_packages: Vec::new(),
             root_aliases: BTreeMap::new(),
             root_resolutions: RootResolutions::new(),
@@ -776,15 +764,6 @@ pub struct Lockfile {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub workspace_packages: BTreeMap<String, LockedPackage>,
-    /// Shared fingerprint of the workspace root's peer provider graph, hoisted
-    /// from importers with `uses-workspace-root-peer-providers = true` so root
-    /// manifest edits touch one top-level line instead of every importer table.
-    #[serde(
-        default,
-        rename = "workspace-root-peer-providers-fingerprint",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub workspace_root_peer_providers_fingerprint: Option<String>,
     /// Root-level npm-alias edges preserved so warm installs can match
     /// the original `node_modules/<local>/` layout without re-resolving.
     /// Shape: `local_name → target_canonical_name`. Empty when no root
@@ -1336,7 +1315,6 @@ impl Lockfile {
             provenance: BTreeMap::new(),
             packages: Vec::new(),
             workspace_packages: BTreeMap::new(),
-            workspace_root_peer_providers_fingerprint: None,
             root_aliases: BTreeMap::new(),
             root_resolutions: RootResolutions::new(),
             // Populated by `install.rs` from
@@ -1527,107 +1505,7 @@ impl Lockfile {
             )?;
         }
         self.metadata.lockfile_version = union_version;
-        self.hoist_workspace_root_peer_providers_fingerprint_incremental(importer);
         Ok(readdressed)
-    }
-
-    /// Resolve the effective `workspace-root-peer-providers-fingerprint` for
-    /// `snapshot`, expanding the hoisted top-level fingerprint when
-    /// `uses_workspace_root_peer_providers` is set.
-    pub fn importer_root_peer_providers_fingerprint<'a>(
-        &'a self,
-        snapshot: &'a ImporterSnapshot,
-    ) -> Option<&'a str> {
-        snapshot
-            .workspace_root_peer_providers_fingerprint
-            .as_deref()
-            .or_else(|| {
-                snapshot
-                    .uses_workspace_root_peer_providers
-                    .then_some(self.workspace_root_peer_providers_fingerprint.as_deref())
-                    .flatten()
-            })
-    }
-
-    /// Canonicalize `workspace_root_peer_providers_fingerprint` across
-    /// workspace importers: for v17+ workspace unions, hoist the dominant
-    /// fingerprint to top-level and mark matching importers with
-    /// `uses_workspace_root_peer_providers = true`; otherwise expand it inline.
-    pub fn hoist_workspace_root_peer_providers_fingerprint(&mut self) {
-        let prior_hoisted = self.workspace_root_peer_providers_fingerprint.take();
-        for snapshot in self.importers.values_mut() {
-            if snapshot.uses_workspace_root_peer_providers {
-                if snapshot.workspace_root_peer_providers_fingerprint.is_none() {
-                    snapshot.workspace_root_peer_providers_fingerprint = prior_hoisted.clone();
-                }
-                snapshot.uses_workspace_root_peer_providers = false;
-            }
-        }
-        if self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
-            || !self.has_workspace_projections()
-        {
-            return;
-        }
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for snapshot in self.importers.values() {
-            if let Some(fp) = snapshot
-                .workspace_root_peer_providers_fingerprint
-                .as_deref()
-            {
-                *counts.entry(fp).or_insert(0) += 1;
-            }
-        }
-        let Some(chosen) = counts
-            .into_iter()
-            .max_by(|(l_fp, l_count), (r_fp, r_count)| {
-                l_count.cmp(r_count).then_with(|| r_fp.cmp(l_fp))
-            })
-            .map(|(fp, _)| fp.to_string())
-        else {
-            return;
-        };
-        for snapshot in self.importers.values_mut() {
-            if snapshot
-                .workspace_root_peer_providers_fingerprint
-                .as_deref()
-                == Some(chosen.as_str())
-            {
-                snapshot.workspace_root_peer_providers_fingerprint = None;
-                snapshot.uses_workspace_root_peer_providers = true;
-            }
-        }
-        self.workspace_root_peer_providers_fingerprint = Some(chosen);
-    }
-
-    fn hoist_workspace_root_peer_providers_fingerprint_incremental(&mut self, importer: &str) {
-        if self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
-            || !self.has_workspace_projections()
-        {
-            if self.workspace_root_peer_providers_fingerprint.is_some()
-                || self
-                    .importers
-                    .values()
-                    .any(|snap| snap.uses_workspace_root_peer_providers)
-            {
-                self.hoist_workspace_root_peer_providers_fingerprint();
-            }
-            return;
-        }
-        let Some(snapshot) = self.importers.get_mut(importer) else {
-            return;
-        };
-        let Some(inline_fp) = snapshot
-            .workspace_root_peer_providers_fingerprint
-            .as_deref()
-        else {
-            return;
-        };
-        if self.workspace_root_peer_providers_fingerprint.as_deref() == Some(inline_fp) {
-            snapshot.workspace_root_peer_providers_fingerprint = None;
-            snapshot.uses_workspace_root_peer_providers = true;
-            return;
-        }
-        self.hoist_workspace_root_peer_providers_fingerprint();
     }
 
     fn insert_workspace_importer(
@@ -1736,7 +1614,6 @@ impl Lockfile {
             }
         }
         self.metadata.lockfile_version = lockfile_version;
-        self.hoist_workspace_root_peer_providers_fingerprint();
         Ok(())
     }
 
@@ -1875,7 +1752,6 @@ impl Lockfile {
                 absent = PeerSchemas::absent_from_union(self);
             }
         }
-        self.hoist_workspace_root_peer_providers_fingerprint();
         Ok(())
     }
 
@@ -2029,7 +1905,6 @@ impl Lockfile {
             provenance,
             packages: _,
             workspace_packages: _,
-            workspace_root_peer_providers_fingerprint,
             root_aliases,
             root_resolutions,
             ambient_peer_installs,
@@ -2044,8 +1919,6 @@ impl Lockfile {
             provenance: provenance.clone(),
             packages: Vec::new(),
             workspace_packages: BTreeMap::new(),
-            workspace_root_peer_providers_fingerprint: workspace_root_peer_providers_fingerprint
-                .clone(),
             root_aliases: root_aliases.clone(),
             root_resolutions: root_resolutions.clone(),
             ambient_peer_installs: ambient_peer_installs.clone(),
@@ -2071,18 +1944,9 @@ impl Lockfile {
         projected.catalogs = snapshot.catalog_resolutions.clone();
         projected.provenance = snapshot.provenance.clone();
         projected.removed_peers = snapshot.removed_peers.clone();
-        let mut projected_snapshot = snapshot.without_projection();
-        if projected_snapshot
-            .workspace_root_peer_providers_fingerprint
-            .is_none()
-            && snapshot.uses_workspace_root_peer_providers
-        {
-            projected_snapshot.workspace_root_peer_providers_fingerprint =
-                self.workspace_root_peer_providers_fingerprint.clone();
-        }
         projected
             .importers
-            .insert(".".to_string(), projected_snapshot);
+            .insert(".".to_string(), snapshot.without_projection());
         projected
     }
 
@@ -2117,41 +1981,6 @@ impl Lockfile {
     }
 
     pub(crate) fn validate_workspace_projections(&self) -> Result<(), LockfileError> {
-        if self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS {
-            if self.workspace_root_peer_providers_fingerprint.is_some() {
-                return Err(LockfileError::Deserialize(format!(
-                    "top-level workspace-root-peer-providers-fingerprint requires lockfile version {}",
-                    LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
-                )));
-            }
-            if let Some(importer) = self
-                .importers
-                .iter()
-                .find_map(|(k, v)| v.uses_workspace_root_peer_providers.then_some(k.as_str()))
-            {
-                return Err(LockfileError::Deserialize(format!(
-                    "workspace importer {importer:?} uses uses-workspace-root-peer-providers before lockfile version {}",
-                    LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
-                )));
-            }
-        }
-        if !self.has_workspace_projections() {
-            if self.workspace_root_peer_providers_fingerprint.is_some() {
-                return Err(LockfileError::Deserialize(
-                    "top-level workspace-root-peer-providers-fingerprint is only valid in workspace union lockfiles"
-                        .to_string(),
-                ));
-            }
-            if let Some(importer) = self
-                .importers
-                .iter()
-                .find_map(|(k, v)| v.uses_workspace_root_peer_providers.then_some(k.as_str()))
-            {
-                return Err(LockfileError::Deserialize(format!(
-                    "importer {importer:?} sets uses-workspace-root-peer-providers outside a workspace union lockfile"
-                )));
-            }
-        }
         if self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS {
             if !self.workspace_packages.is_empty() {
                 return Err(LockfileError::Deserialize(format!(
@@ -2160,31 +1989,6 @@ impl Lockfile {
                 )));
             }
             return Ok(());
-        }
-
-        let mut any_uses_hoisted_root_providers = false;
-        for (importer, snapshot) in &self.importers {
-            if snapshot.uses_workspace_root_peer_providers {
-                if self.workspace_root_peer_providers_fingerprint.is_none() {
-                    return Err(LockfileError::Deserialize(format!(
-                        "workspace importer {importer:?} sets uses-workspace-root-peer-providers without top-level workspace-root-peer-providers-fingerprint"
-                    )));
-                }
-                if snapshot.workspace_root_peer_providers_fingerprint.is_some() {
-                    return Err(LockfileError::Deserialize(format!(
-                        "workspace importer {importer:?} cannot set both inline workspace-root-peer-providers-fingerprint and uses-workspace-root-peer-providers"
-                    )));
-                }
-                any_uses_hoisted_root_providers = true;
-            }
-        }
-        if self.workspace_root_peer_providers_fingerprint.is_some()
-            && !any_uses_hoisted_root_providers
-        {
-            return Err(LockfileError::Deserialize(
-                "top-level workspace-root-peer-providers-fingerprint is unreferenced by any workspace importer"
-                    .to_string(),
-            ));
         }
 
         let mut source_id_index: HashMap<&str, usize> = HashMap::new();
@@ -3403,7 +3207,6 @@ impl ValidatedLockfile {
             provenance,
             packages: _,
             workspace_packages,
-            workspace_root_peer_providers_fingerprint,
             root_aliases,
             root_resolutions,
             ambient_peer_installs,
@@ -3416,8 +3219,6 @@ impl ValidatedLockfile {
             && *catalogs == standalone.catalogs
             && *provenance == standalone.provenance
             && *workspace_packages == standalone.workspace_packages
-            && *workspace_root_peer_providers_fingerprint
-                == standalone.workspace_root_peer_providers_fingerprint
             && *root_aliases == standalone.root_aliases
             && *root_resolutions == standalone.root_resolutions
             && *ambient_peer_installs == standalone.ambient_peer_installs
@@ -3463,7 +3264,6 @@ impl ValidatedLockfile {
         Ok(crate::toml_writer::serialize_projected_importer_to_toml(
             &metadata,
             snapshot,
-            self.0.workspace_root_peer_providers_fingerprint.as_deref(),
             &packages,
             &self.0.runtimes,
         ))

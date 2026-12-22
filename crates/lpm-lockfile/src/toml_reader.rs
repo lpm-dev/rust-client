@@ -512,7 +512,6 @@ const ROOT_AMBIENT_PEER_INSTALLS: u32 = 1 << 1;
 const ROOT_METADATA_TABLE: u32 = 1 << 2;
 const ROOT_ALIASES_TABLE: u32 = 1 << 3;
 const ROOT_REMOVED_PEERS_TABLE: u32 = 1 << 4;
-const ROOT_WS_ROOT_PROVIDERS_FP: u32 = 1 << 5;
 
 const META_VERSION: u32 = 1 << 0;
 const META_RESOLVED_WITH: u32 = 1 << 1;
@@ -609,7 +608,6 @@ const IMP_SUB_REMOVED_PEERS: u32 = 1 << 17;
 const IMP_RESOLUTION_MODE: u32 = 1 << 18;
 const IMP_ALLOW_UNUSED_PATCHES: u32 = 1 << 19;
 const IMP_SUB_PNPM_OVERRIDES: u32 = 1 << 20;
-const IMP_USES_WS_ROOT_PROVIDERS: u32 = 1 << 21;
 
 #[derive(Clone, Copy)]
 enum ImporterMapField {
@@ -956,7 +954,6 @@ impl ParserState {
                 provenance: BTreeMap::new(),
                 packages: Vec::new(),
                 workspace_packages: BTreeMap::new(),
-                workspace_root_peer_providers_fingerprint: None,
                 root_aliases: BTreeMap::new(),
                 root_resolutions: RootResolutions::new(),
                 ambient_peer_installs: Vec::new(),
@@ -1584,12 +1581,6 @@ impl ParserState {
                     cursor.parse_empty_array_value()?;
                     Some(())
                 }
-                "workspace-root-peer-providers-fingerprint" => {
-                    mark_bit(&mut self.root_seen, ROOT_WS_ROOT_PROVIDERS_FP)?;
-                    self.lockfile.workspace_root_peer_providers_fingerprint =
-                        Some(cursor.parse_string_value()?.into_owned());
-                    Some(())
-                }
                 "ambient-peer-installs" => {
                     mark_bit(&mut self.root_seen, ROOT_AMBIENT_PEER_INSTALLS)?;
                     self.lockfile.ambient_peer_installs = cursor.parse_str_array_value()?;
@@ -1931,12 +1922,6 @@ impl ParserState {
                             Some(cursor.parse_string_value()?.into_owned());
                         Some(())
                     }
-                    "uses-workspace-root-peer-providers" => {
-                        mark_bit(&mut imp.seen, IMP_USES_WS_ROOT_PROVIDERS)?;
-                        imp.snapshot.uses_workspace_root_peer_providers =
-                            cursor.parse_bool_value()?;
-                        Some(())
-                    }
                     "locked-packages" => {
                         mark_bit(&mut imp.seen, IMP_LOCKED_PACKAGES)?;
                         imp.snapshot.locked_packages = cursor.parse_str_array_value()?;
@@ -2218,7 +2203,6 @@ mod tests {
                 resolution_mode: Some("lowest-direct".to_string()),
                 auto_install_peers: Some(false),
                 workspace_root_peer_providers_fingerprint: Some("sha256-wrpp".to_string()),
-                uses_workspace_root_peer_providers: false,
                 locked_packages: vec!["sha256:0001".to_string(), "sha256:0002".to_string()],
                 root_aliases: BTreeMap::from([("my-react".to_string(), "react".to_string())]),
                 root_resolutions: BTreeMap::from([(
