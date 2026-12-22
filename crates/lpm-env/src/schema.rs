@@ -44,6 +44,15 @@ pub struct EnvSchema {
     #[serde(skip)]
     #[schemars(skip)]
     pub inherited_client_keys: std::collections::BTreeSet<String>,
+    /// When true, Vault values and Level-3 broker leases are narrowed strictly
+    /// to variables declared in this (or composed workspace dependency) schema.
+    #[serde(default, rename = "strictClosure", skip_serializing_if = "is_false")]
+    pub strict_closure: bool,
+}
+
+#[inline]
+pub(crate) const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Validation rules for a single environment variable.

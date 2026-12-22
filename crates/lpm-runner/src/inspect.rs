@@ -165,6 +165,34 @@ pub struct BrokerSuggestionSummary {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultEnvFilterSource {
+    TaskVaultEnv,
+    StrictClosure,
+    TaskAndStrictClosure,
+}
+
+impl VaultEnvFilterSource {
+    pub fn allowlist_label(self) -> &'static str {
+        match self {
+            Self::TaskVaultEnv => "Task vaultEnv:",
+            Self::StrictClosure => "Strict closure:",
+            Self::TaskAndStrictClosure => "Task vaultEnv + strictClosure:",
+        }
+    }
+
+    pub fn filtered_winner_label(self) -> &'static str {
+        match self {
+            Self::TaskVaultEnv => "filtered by tasks.<name>.vaultEnv",
+            Self::StrictClosure => "filtered by envSchema.strictClosure",
+            Self::TaskAndStrictClosure => {
+                "filtered by tasks.<name>.vaultEnv and envSchema.strictClosure"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InspectKeyResult {
@@ -189,6 +217,8 @@ pub struct InspectKeyResult {
     pub override_unset_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault_env_allowlist: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_env_filter_source: Option<VaultEnvFilterSource>,
     pub layers: Vec<LayerPresence>,
     pub schema: SchemaRuleInspection,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -307,6 +337,36 @@ pub fn inspect_project_env_key(
         .stripped_vault_keys()
         .iter()
         .any(|k| keys_match(k, key));
+    let strict_closure_active = config
+        .as_ref()
+        .and_then(|c| c.env_schema.as_ref())
+        .is_some_and(|s| s.strict_closure);
+    let vault_env_filter_source = if stripped_by_vault_env {
+        let excluded_by_task =
+            vault_env.is_some_and(|allow| !allow.iter().any(|k| keys_match(k, key)));
+        let excluded_by_strict = strict_closure_active
+            && config
+                .as_ref()
+                .and_then(|c| c.env_schema.as_ref())
+                .is_some_and(|s| !s.vars.keys().any(|k| keys_match(k, key)));
+        match (excluded_by_task, excluded_by_strict) {
+            (true, true) => Some(VaultEnvFilterSource::TaskAndStrictClosure),
+            (true, false) => Some(VaultEnvFilterSource::TaskVaultEnv),
+            (false, true) => Some(VaultEnvFilterSource::StrictClosure),
+            (false, false) => None,
+        }
+    } else {
+        match (vault_env.is_some(), strict_closure_active) {
+            (true, true) => Some(VaultEnvFilterSource::TaskAndStrictClosure),
+            (true, false) => Some(VaultEnvFilterSource::TaskVaultEnv),
+            (false, true) => Some(VaultEnvFilterSource::StrictClosure),
+            (false, false) => None,
+        }
+    };
+    let effective_vault_env_allowlist = layers
+        .vault_env_allowlist()
+        .map(|slice| slice.to_vec())
+        .or_else(|| vault_env.map(|slice| slice.to_vec()));
 
     let active_broker_lookup =
         lookup_brokered_for_env(layers.brokered(), &requested_vault_env, &values_env, key)?;
@@ -976,7 +1036,8 @@ pub fn inspect_project_env_key(
         fallback_explanation,
         override_unset_passthrough,
         override_unset_note,
-        vault_env_allowlist: vault_env.map(|slice| slice.to_vec()),
+        vault_env_allowlist: effective_vault_env_allowlist,
+        vault_env_filter_source,
         layers: layer_list,
         schema: schema_inspection,
         brokered: brokered_summary,

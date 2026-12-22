@@ -30,6 +30,9 @@ pub(super) fn schema_definition(
                     "fingerprint": hex::encode(effective.fingerprint),
                     "diagnostics": [],
                 });
+                if effective.schema.strict_closure {
+                    payload["strictClosure"] = serde_json::json!(true);
+                }
                 if let Some(meta) = effective
                     .contract_origins
                     .as_ref()
@@ -385,7 +388,7 @@ pub(super) fn vars_check(
     let schema = lpm_config
         .as_ref()
         .and_then(|config| config.env_schema.as_ref())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() || s.strict_closure)
         .ok_or_else(|| {
             LpmError::Env(
                 "no envSchema defined in lpm.json. Add an envSchema section first.".into(),

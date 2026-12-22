@@ -179,6 +179,14 @@ fn inspect_json(result: &InspectKeyResult, opened: bool) -> serde_json::Value {
         "vault_id": result.vault_id,
         "vault_url": result.vault_url,
     });
+    if let Some(source) = result.vault_env_filter_source
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert(
+            "vault_env_filter_source".to_owned(),
+            serde_json::json!(source),
+        );
+    }
     if opened && let Some(map) = obj.as_object_mut() {
         map.insert("opened".to_owned(), serde_json::Value::Bool(true));
     }
@@ -201,19 +209,25 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
 
     println!("{}", install_ui::bold(&result.key));
     println!("  {} {}", "Environment:".dimmed(), env_line);
+    let winner_label =
+        if result.winning_source == lpm_runner::inspect::WinningSource::FilteredByVaultEnv {
+            result
+                .vault_env_filter_source
+                .map_or(result.winning_source.display_label(), |src| {
+                    src.filtered_winner_label()
+                })
+        } else {
+            result.winning_source.display_label()
+        };
     if let Some(winning_env) = &result.winning_env {
         println!(
             "  {} {} ({})",
             "Winner:".dimmed(),
-            result.winning_source.display_label().bold(),
+            winner_label.bold(),
             sanitize_terminal_inline(winning_env)
         );
     } else {
-        println!(
-            "  {} {}",
-            "Winner:".dimmed(),
-            result.winning_source.display_label().bold()
-        );
+        println!("  {} {}", "Winner:".dimmed(), winner_label.bold());
     }
 
     let visibility_label = match result.visibility {
@@ -250,19 +264,26 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
         println!("  {} {}", "Override:".dimmed(), note);
     }
     if let Some(allowlist) = &result.vault_env_allowlist {
+        let label = result
+            .vault_env_filter_source
+            .map_or("Task vaultEnv:", |src| src.allowlist_label());
         let sanitized: Vec<String> = allowlist
             .iter()
+            .take(32)
             .map(|entry| sanitize_terminal_inline(entry).into_owned())
             .collect();
-        println!(
-            "  {} {}",
-            "Task vaultEnv:".dimmed(),
-            if sanitized.is_empty() {
-                "(none)".to_owned()
-            } else {
-                sanitized.join(", ")
-            }
-        );
+        let display = if sanitized.is_empty() {
+            "(none)".to_owned()
+        } else if allowlist.len() > sanitized.len() {
+            format!(
+                "{} (+{} more)",
+                sanitized.join(", "),
+                allowlist.len() - sanitized.len()
+            )
+        } else {
+            sanitized.join(", ")
+        };
+        println!("  {} {}", label.dimmed(), display);
     }
 
     if !result.layers.is_empty() {

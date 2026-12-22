@@ -335,6 +335,7 @@ pub fn execute_exec_plan_with_config_and_signals(
     command.args(&plan.command.args).current_dir(project_dir);
 
     shell::strip_inherited_env_hooks(&mut command);
+    shell::strip_command_env_keys(&mut command, layers.stripped_vault_keys());
     if !env_vars.is_empty() {
         command.envs(&env_vars);
     }

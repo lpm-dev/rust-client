@@ -5631,3 +5631,173 @@ fn workspace_env_contract_generate_succeeds_with_schema_less_consumer_lpm_json()
         String::from_utf8_lossy(&check.stderr),
     );
 }
+
+#[test]
+fn strict_closure_narrows_vault_injection_to_composed_workspace_env_contract() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "strict-closure-ws",
+            "private": true,
+            "workspaces": ["apps/*", "packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/db/package.json",
+        r#"{"name": "@acme/db", "version": "1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/db/lpm.json",
+        r#"{
+            "envSchema": {
+                "strictClosure": true,
+                "vars": {
+                    "DATABASE_URL": { "required": true, "format": "url", "secret": true }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{
+            "name": "@acme/web",
+            "version": "1.0.0",
+            "dependencies": { "@acme/db": "workspace:*" },
+            "scripts": {
+                "dump": "node -e \"console.log(JSON.stringify({ db: Boolean(process.env.DATABASE_URL), admin: process.env.UNRELATED_ADMIN_SECRET ?? null }))\""
+            }
+        }"#,
+    );
+
+    let web_dir = project.path().join("apps/web");
+
+    // Store both DATABASE_URL and an unrelated Vault secret in apps/web's vault.
+    lpm(&project)
+        .current_dir(&web_dir)
+        .args([
+            "env",
+            "set",
+            "DATABASE_URL=postgres://user:pass@localhost:5432/web",
+            "UNRELATED_ADMIN_SECRET=super-sensitive-admin-secret",
+        ])
+        .assert()
+        .success();
+
+    // Because @acme/db sets strictClosure: true, apps/web inherits strictClosure
+    // monotonically: DATABASE_URL is injected, while UNRELATED_ADMIN_SECRET is stripped.
+    let run_out = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["run", "dump"])
+        .output()
+        .expect("run dump under strictClosure");
+    assert!(
+        run_out.status.success(),
+        "lpm run dump failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let parsed: serde_json::Value = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line.trim()).ok())
+        .unwrap_or_else(|| panic!("expected JSON dump line in stdout:\n{stdout}"));
+    assert_eq!(
+        parsed["db"], true,
+        "declared dependency secret must be injected"
+    );
+    assert_eq!(
+        parsed["admin"],
+        serde_json::Value::Null,
+        "undeclared Vault secret must be stripped under strictClosure"
+    );
+
+    // Direct file execution (`lpm ./dump.js`) also enforces inherited strictClosure
+    // and strips inherited parent-shell copies of undeclared Vault keys.
+    project.write_file(
+        "apps/web/dump.js",
+        r#"console.log(JSON.stringify({ db: Boolean(process.env.DATABASE_URL), admin: process.env.UNRELATED_ADMIN_SECRET ?? null }));"#,
+    );
+    let exec_out = lpm(&project)
+        .current_dir(&web_dir)
+        .env("UNRELATED_ADMIN_SECRET", "leaked-from-parent-shell")
+        .args(["./dump.js"])
+        .output()
+        .expect("exec dump.js under strictClosure");
+    assert!(
+        exec_out.status.success(),
+        "lpm ./dump.js failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&exec_out.stdout),
+        String::from_utf8_lossy(&exec_out.stderr),
+    );
+    let exec_stdout = String::from_utf8_lossy(&exec_out.stdout);
+    let exec_parsed: serde_json::Value = exec_stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line.trim()).ok())
+        .unwrap_or_else(|| panic!("expected JSON dump line in exec stdout:\n{exec_stdout}"));
+    assert_eq!(exec_parsed["db"], true);
+    assert_eq!(exec_parsed["admin"], serde_json::Value::Null);
+
+    // `lpm env schema --json` surfaces `strictClosure: true`, and `lpm env inspect`
+    // exposes the effective allowlist when strictClosure filters a Vault key.
+    let schema_json = parse_json_stdout(
+        &lpm(&project)
+            .current_dir(&web_dir)
+            .args(["env", "schema", "--json"])
+            .output()
+            .unwrap(),
+        "strict closure schema",
+    );
+    assert_eq!(schema_json["strictClosure"], true);
+
+    let inspect_json = parse_json_stdout(
+        &lpm(&project)
+            .current_dir(&web_dir)
+            .args(["env", "inspect", "UNRELATED_ADMIN_SECRET", "--json"])
+            .output()
+            .unwrap(),
+        "strict closure inspect",
+    );
+    assert_eq!(
+        inspect_json["vault_env_allowlist"],
+        serde_json::json!(["DATABASE_URL"])
+    );
+    assert_eq!(inspect_json["vault_env_filter_source"], "strict_closure");
+
+    let inspect_text = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "inspect", "UNRELATED_ADMIN_SECRET"])
+        .output()
+        .unwrap();
+    assert!(inspect_text.status.success());
+    let inspect_stdout = String::from_utf8_lossy(&inspect_text.stdout);
+    assert!(
+        inspect_stdout.contains("envSchema.strictClosure")
+            && inspect_stdout.contains("Strict closure:"),
+        "text inspect must attribute strictClosure rather than tasks.<name>.vaultEnv:\n{inspect_stdout}"
+    );
+
+    // Empty `vars: {}` with `strictClosure: true` must be accepted by `env check`.
+    let empty_closure_dir = project.path().join("apps/empty-closure");
+    std::fs::create_dir_all(&empty_closure_dir).unwrap();
+    std::fs::write(
+        empty_closure_dir.join("package.json"),
+        r#"{"name":"@acme/empty-closure","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        empty_closure_dir.join("lpm.json"),
+        r#"{"envSchema":{"strictClosure":true,"vars":{}}}"#,
+    )
+    .unwrap();
+    let empty_check = lpm(&project)
+        .current_dir(&empty_closure_dir)
+        .args(["env", "check", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        empty_check.status.success(),
+        "strictClosure with empty vars must pass env check: {}",
+        String::from_utf8_lossy(&empty_check.stderr)
+    );
+}

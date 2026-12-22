@@ -2236,6 +2236,7 @@ mod tests {
     fn oversized_programmatic_prefix_policy_skips_custom_matching() {
         let schema = EnvSchema {
             client_prefixes: vec!["".into(); 100_000],
+            strict_closure: false,
             groups: HashMap::new(),
             vars: (0..4096)
                 .map(|index| (format!("KEY_{index}"), EnvVarRule::default()))

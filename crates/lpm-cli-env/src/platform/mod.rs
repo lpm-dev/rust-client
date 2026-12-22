@@ -2541,12 +2541,13 @@ pub(super) async fn vars_platform_push(
         &dest_project,
         &dest_env,
     )?;
-    let loaded_child = lpm_runner::dotenv::load_project_env_child_for_resolved_with_config(
-        project_dir,
-        &resolved_env,
-        config.as_ref(),
-        lpm_runner::dotenv::OverridePolicy::Exclude,
-    )?;
+    let loaded_child =
+        lpm_runner::dotenv::load_project_env_child_for_resolved_with_config_unfiltered(
+            project_dir,
+            &resolved_env,
+            config.as_ref(),
+            lpm_runner::dotenv::OverridePolicy::Exclude,
+        )?;
     // Verify the protection policy returned with the loaded values themselves
     // (closes any local `lpm.json` swap between gate check and value load).
     super::protection::check_destination_approved(
@@ -2926,7 +2927,7 @@ pub(super) async fn vars_platform_status(
             env_name, resolved.implicit_default, resolved.file_path
         );
         let loaded_local = match cached_status_environment(&mut local_cache, &cache_key, || {
-            lpm_runner::dotenv::load_project_env_for_resolved_with_config(
+            lpm_runner::dotenv::load_project_env_for_resolved_with_config_unfiltered(
                 project_dir,
                 &resolved,
                 config.as_ref(),

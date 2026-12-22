@@ -388,6 +388,10 @@ pub(super) fn build_push_schema_value(
         if !env_schema.groups.is_empty() {
             policy.insert("groups".into(), serde_json::json!(env_schema.groups));
         }
+        // Intentionally omit `strictClosure` from `envSchemaConfig` until the
+        // registry's WASM `EnvSchema` validator and `normalizeEnvSchemaConfig`
+        // accept it; sending unknown fields causes metadata admission to drop
+        // the entire schema update.
         if !policy.is_empty() {
             obj.insert("envSchemaConfig".into(), serde_json::Value::Object(policy));
         }
@@ -1184,5 +1188,26 @@ mod tests {
             .expect_err("wrapper payloads must explicitly contain environments");
 
         assert_eq!(error, "failed to parse pulled vault data");
+    }
+
+    #[test]
+    fn sync_metadata_omits_strict_closure_from_env_schema_config_wire_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lpm.json"),
+            r#"{"envSchema":{"strictClosure":true,"vars":{"DATABASE_URL":{"required":true}}}}"#,
+        )
+        .unwrap();
+        let captured = CloudManifestSnapshot::read(dir.path()).unwrap();
+        let metadata =
+            build_push_schema_value(captured.config.as_ref()).expect("metadata must build");
+        assert!(metadata.get("envSchema").is_some());
+        assert!(
+            metadata
+                .get("envSchemaConfig")
+                .and_then(|v| v.get("strictClosure"))
+                .is_none(),
+            "envSchemaConfig must not emit strictClosure to legacy registry validators"
+        );
     }
 }
