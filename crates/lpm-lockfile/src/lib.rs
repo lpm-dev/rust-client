@@ -20,7 +20,8 @@ mod toml_writer;
 pub use conflict::{
     ConflictedLockfileRepair, SplitConflictedLockfile, file_has_git_conflict_markers,
     has_git_conflict_markers, is_fatal_conflict_repair_error, read_conflicted_lockfile_text,
-    repair_conflicted_lockfile, repair_conflicted_lockfile_with_selector, split_git_conflict_sides,
+    repair_clean_merged_lockfile, repair_conflicted_lockfile,
+    repair_conflicted_lockfile_with_selector, split_git_conflict_sides,
 };
 pub use error::LockfileError;
 pub use fixed_point::{verify_frozen_fixed_point, verify_frozen_fixed_point_for_layout};

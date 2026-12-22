@@ -276,6 +276,34 @@ impl WorkspaceLockfileCoordinator {
                             }
                         }
                         Some(repaired.merged_lockfile)
+                    } else if allow_conflict_repair
+                        && let Ok(raw) = lpm_lockfile::read_conflicted_lockfile_text(&path)
+                        && let Some(repaired) = lpm_lockfile::repair_clean_merged_lockfile(&raw)
+                            .map_err(|repair_err| {
+                                LpmError::Lockfile(format!(
+                                    "failed to read workspace lockfile {}: {repair_err}",
+                                    path.display()
+                                ))
+                            })?
+                    {
+                        repaired_conflict = true;
+                        conflict_omitted_importers
+                            .extend(repaired.omitted_importers.iter().cloned());
+                        if !json_output {
+                            if !repaired.omitted_importers.is_empty() {
+                                crate::output::warn(&format!(
+                                    "Detected post-merge lockfile inconsistencies in {}; repaired surviving importers and re-resolving damaged importer(s): {}.",
+                                    path.display(),
+                                    repaired.omitted_importers.join(", ")
+                                ));
+                            } else {
+                                crate::output::info(&format!(
+                                    "Detected cross-version or post-merge references in {}; normalized workspace lockfile.",
+                                    path.display()
+                                ));
+                            }
+                        }
+                        Some(repaired.merged_lockfile)
                     } else {
                         return Err(LpmError::Lockfile(format!(
                             "failed to read workspace lockfile {}: {error}",

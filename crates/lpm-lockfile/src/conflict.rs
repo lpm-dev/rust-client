@@ -460,6 +460,49 @@ where
     }
 }
 
+/// Repair a marker-free workspace union `lpm.lock` that failed strict validation
+/// after a clean 3-way git merge (for example, a mixed v16/v17 clean merge where
+/// an older importer still references `sha256:` IDs for rows now keyed as v17
+/// readable IDs, orphan unreachable rows, or a multiline `locked-packages` merge
+/// that left one importer's dependency edges inconsistent).
+///
+/// Never runs on frozen installs, migrated lockfiles (`resolved-with = "migrate"`),
+/// or tampered rows (every row's content address and SRI consistency are verified
+/// fail-closed). Returns `Ok(None)` when the file is not a repairable workspace
+/// union lockfile or no valid importers survive.
+pub fn repair_clean_merged_lockfile(
+    content: &str,
+) -> Result<Option<ConflictedLockfileRepair>, LockfileError> {
+    if has_git_conflict_markers(content) {
+        return Ok(None);
+    }
+    if has_migrated_resolver_header(content) {
+        return Ok(None);
+    }
+    let Ok(raw) = crate::toml_reader::deserialize_lockfile_from_toml(content) else {
+        return Ok(None);
+    };
+    if !raw.has_workspace_projections()
+        || raw.importers.is_empty()
+        || raw.metadata.resolved_with.as_deref() == Some(MIGRATED_LOCKFILE_RESOLVER)
+        || raw.metadata.lockfile_version > crate::LOCKFILE_VERSION
+    {
+        return Ok(None);
+    }
+    let (merged_lockfile, parsed_sides, dropped_side_note, omitted_importers) =
+        merge_raw_lockfiles(raw.clone(), raw, |_, _, _| false)?;
+    if merged_lockfile.as_lockfile().importers.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ConflictedLockfileRepair {
+        hunk_count: 0,
+        parsed_sides,
+        dropped_side_note,
+        omitted_importers,
+        merged_lockfile,
+    }))
+}
+
 /// Repair a git-conflicted `lpm.lock`, defaulting to `ours` when both sides
 /// modify the same importer.
 pub fn repair_conflicted_lockfile(
@@ -738,28 +781,83 @@ where
         (theirs.metadata.lockfile_version, &theirs.workspace_packages),
     ] {
         for (id, pkg) in table {
-            let key_format_version = if id.starts_with("sha256:") {
-                crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES
-            } else {
-                crate::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
-            };
             let matches_declared = workspace_package_id_matches_for_version(pkg, version, id);
-            let matches_key_format =
-                workspace_package_id_matches_for_version(pkg, key_format_version, id);
-            if !matches_declared && !matches_key_format {
-                return Err(LockfileError::Deserialize(format!(
-                    "conflicted workspace package {id:?} does not match its content address"
-                )));
+            if !matches_declared {
+                let matches_fallback = if id.starts_with("sha256:") {
+                    (version != crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES
+                        && workspace_package_id_matches_for_version(
+                            pkg,
+                            crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES,
+                            id,
+                        ))
+                        || (version != LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS
+                            && workspace_package_id_matches_for_version(
+                                pkg,
+                                LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS,
+                                id,
+                            ))
+                } else {
+                    version != crate::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS
+                        && workspace_package_id_matches_for_version(
+                            pkg,
+                            crate::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS,
+                            id,
+                        )
+                };
+                if !matches_fallback {
+                    return Err(LockfileError::Deserialize(format!(
+                        "conflicted workspace package {id:?} does not match its content address"
+                    )));
+                }
             }
-            let mut adjusted = pkg.clone();
-            if version > target_version {
-                Lockfile::downgrade_package_to_version(&mut adjusted, target_version);
+            if matches_declared && version == target_version {
+                combined_packages
+                    .entry(id.clone())
+                    .or_insert_with(|| pkg.clone());
+            } else {
+                let mut adjusted = pkg.clone();
+                if target_version < crate::LOCKFILE_VERSION {
+                    Lockfile::downgrade_package_to_version(&mut adjusted, target_version);
+                }
+                let rekeyed =
+                    crate::model::workspace_package_id_for_version(&adjusted, target_version);
+                if rekeyed != *id {
+                    all_remap.insert(id.clone(), rekeyed.clone());
+                }
+                combined_packages.entry(rekeyed).or_insert(adjusted);
             }
-            let rekeyed = crate::model::workspace_package_id_for_version(&adjusted, target_version);
-            if rekeyed != *id {
-                all_remap.insert(id.clone(), rekeyed.clone());
+        }
+    }
+
+    // When upgrading to v17 readable IDs, a 3-way git merge can cleanly rename
+    // unchanged base `sha256:` headers to v17 keys while an older branch's
+    // importer still references those `sha256:` IDs. Add legacy-to-v17 aliases
+    // only when an importer actually contains a `sha256:` reference.
+    if target_version >= crate::LOCKFILE_VERSION_WITH_READABLE_WORKSPACE_IDS {
+        let any_legacy_sha256_ref = ours
+            .importers
+            .values()
+            .chain(theirs.importers.values())
+            .any(|snap| {
+                snap.locked_packages
+                    .iter()
+                    .any(|id| id.starts_with("sha256:"))
+            });
+        if any_legacy_sha256_ref {
+            for (id, pkg) in &combined_packages {
+                if !id.starts_with("sha256:") {
+                    let v16_id = crate::model::workspace_package_id_for_version(
+                        pkg,
+                        crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES,
+                    );
+                    all_remap.entry(v16_id).or_insert_with(|| id.clone());
+                    let v10_id = crate::model::workspace_package_id_for_version(
+                        pkg,
+                        LOCKFILE_VERSION_WITH_WORKSPACE_PROJECTIONS,
+                    );
+                    all_remap.entry(v10_id).or_insert_with(|| id.clone());
+                }
             }
-            combined_packages.entry(rekeyed).or_insert(adjusted);
         }
     }
 
@@ -1270,6 +1368,119 @@ mod tests {
         assert_eq!(
             names,
             BTreeSet::from(["alpha", "bravo", "charlie", "delta"])
+        );
+        assert!(
+            repaired.omitted_importers.is_empty(),
+            "unexpected omitted importers: {:?}",
+            repaired.omitted_importers
+        );
+    }
+
+    #[test]
+    fn mixed_v16_and_v17_three_importer_conflict_and_clean_merge_both_preserve_all_importers() {
+        let mut base = Lockfile::new();
+        base.absorb_importer("packages/a", standalone_with(&[("alpha", "1.0.0", 'A')]))
+            .unwrap();
+        base.absorb_importer("packages/m", standalone_with(&[("mid", "1.0.0", 'M')]))
+            .unwrap();
+        base.absorb_importer("packages/z", standalone_with(&[("zulu", "1.0.0", 'Z')]))
+            .unwrap();
+        base.set_lockfile_version(crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES)
+            .unwrap();
+
+        // Case 1: conflicted merge where unchanged base `zulu` header is cleanly renamed to v17.
+        let mut ours = base.clone();
+        ours.upgrade_version().unwrap();
+        ours.replace_importer(
+            "packages/a",
+            standalone_with(&[("alpha", "1.0.0", 'A'), ("beta", "1.0.0", 'B')]),
+        )
+        .unwrap();
+
+        let mut theirs = base.clone();
+        let mut theirs_z = standalone_with(&[("zulu", "1.0.0", 'Z'), ("yankee", "1.0.0", 'Y')]);
+        theirs_z
+            .set_lockfile_version(crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES)
+            .unwrap();
+        theirs.replace_importer("packages/z", theirs_z).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("base.lock");
+        let ours_path = dir.path().join("ours.lock");
+        let theirs_path = dir.path().join("theirs.lock");
+        std::fs::write(&base_path, base.to_toml().unwrap()).unwrap();
+        std::fs::write(&ours_path, ours.to_toml().unwrap()).unwrap();
+        std::fs::write(&theirs_path, theirs.to_toml().unwrap()).unwrap();
+
+        let output = std::process::Command::new("git")
+            .args(["merge-file", "-p"])
+            .arg(&ours_path)
+            .arg(&base_path)
+            .arg(&theirs_path)
+            .output()
+            .expect("git merge-file must run");
+        let merged_text = String::from_utf8(output.stdout).unwrap();
+        let repaired = if has_git_conflict_markers(&merged_text) {
+            repair_conflicted_lockfile_with_selector(&merged_text, |imp, _, _| imp == "packages/z")
+                .expect("3-importer v16/v17 conflict must repair cleanly")
+        } else {
+            repair_clean_merged_lockfile(&merged_text)
+                .expect("clean merge repair must succeed")
+                .expect("clean merge must return repaired lockfile")
+        };
+        assert!(
+            repaired.omitted_importers.is_empty(),
+            "all 3 importers must survive without omission: {:?}",
+            repaired.omitted_importers
+        );
+        let lf = repaired.merged_lockfile.as_lockfile();
+        assert!(lf.importers.contains_key("packages/a"));
+        assert!(lf.importers.contains_key("packages/m"));
+        assert!(lf.importers.contains_key("packages/z"));
+
+        // Case 2: clean 0-marker merge where `theirs` adds a new v16 importer
+        // referencing an already-locked `alpha` row whose header `ours` upgraded to v17.
+        let mut theirs_clean = base.clone();
+        let mut new_member = standalone_with(&[("alpha", "1.0.0", 'A')]);
+        new_member
+            .set_lockfile_version(crate::LOCKFILE_VERSION_WITH_RANGE_PATCHES)
+            .unwrap();
+        theirs_clean
+            .absorb_importer("packages/n", new_member)
+            .unwrap();
+        let theirs_clean_path = dir.path().join("theirs-clean.lock");
+        std::fs::write(&theirs_clean_path, theirs_clean.to_toml().unwrap()).unwrap();
+
+        let clean_out = std::process::Command::new("git")
+            .args(["merge-file", "-p"])
+            .arg(&ours_path)
+            .arg(&base_path)
+            .arg(&theirs_clean_path)
+            .output()
+            .expect("git merge-file must run");
+        let clean_text = String::from_utf8(clean_out.stdout).unwrap();
+        assert!(
+            !has_git_conflict_markers(&clean_text),
+            "expected clean 0-marker merge:\n{clean_text}"
+        );
+        assert!(
+            ValidatedLockfile::from_toml(&clean_text).is_err(),
+            "frozen validation must still reject un-remapped sha256: refs in v17 lockfile"
+        );
+        let clean_repaired = repair_clean_merged_lockfile(&clean_text)
+            .expect("clean mixed v16/v17 merge must repair without error")
+            .expect("clean mixed v16/v17 merge must yield repaired lockfile");
+        assert!(
+            clean_repaired.omitted_importers.is_empty(),
+            "new importer packages/n must be remapped cleanly: {:?}",
+            clean_repaired.omitted_importers
+        );
+        assert!(
+            clean_repaired
+                .merged_lockfile
+                .as_lockfile()
+                .importers
+                .contains_key("packages/n")
         );
     }
 }
