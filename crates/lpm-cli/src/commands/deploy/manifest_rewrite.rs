@@ -294,7 +294,11 @@ pub(in crate::commands::deploy) fn apply_dependency_selection_to_manifest_path(
         }
     }
 
-    if stats.dev_dependencies_stripped > 0
+    let publish_config_projected =
+        crate::commands::manifest_projection::apply_publish_config_projection(&mut doc);
+
+    if publish_config_projected
+        || stats.dev_dependencies_stripped > 0
         || stats.production_dependencies_stripped > 0
         || stats.optional_dependencies_stripped > 0
     {

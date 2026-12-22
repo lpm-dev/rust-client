@@ -1942,7 +1942,7 @@ fn write_pruned_deploy_lockfile_keeps_only_reachable_registry_packages() {
     )
     .unwrap();
 
-    let count = write_pruned_deploy_lockfile_if_possible(&workspace_root, output.path()).unwrap();
+    let pruned = write_pruned_deploy_lockfile_if_possible(&workspace_root, output.path()).unwrap();
     let deployed_lockfile =
         lpm_lockfile::Lockfile::read_from_file(&output.path().join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
@@ -1952,7 +1952,11 @@ fn write_pruned_deploy_lockfile_keeps_only_reachable_registry_packages() {
         .map(|package| package.name.clone())
         .collect();
 
-    assert_eq!(count, Some(2));
+    assert_eq!(pruned.as_ref().map(|p| p.package_count), Some(2));
+    assert!(
+        pruned.as_ref().is_some_and(|p| p.strict_frozen),
+        "pure registry pruned deploy lockfile must be strict-frozen eligible"
+    );
     assert!(names.contains("runtime"));
     assert!(names.contains("transitive"));
     assert!(!names.contains("unrelated"));

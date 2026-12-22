@@ -1354,3 +1354,176 @@ async fn deploy_names_the_dependency_ignore_files_a_commit_of_the_output_would_o
     }
     assert!(!named.contains(&".lpm/.gitignore"), "{summary}");
 }
+
+#[test]
+fn source_first_library_runs_ts_in_workspace_refuses_raw_ts_deploy_and_ships_projected_publish_config_bytes()
+ {
+    let project = TempProject::empty(
+        r#"{"name":"sf-mono","private":true,"workspaces":["packages/*","apps/*"]}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{
+            "name": "@sf/lib",
+            "version": "1.0.0",
+            "type": "module",
+            "main": "./src/index.ts",
+            "exports": {
+                ".": {
+                    "types": "./src/index.ts",
+                    "import": "./src/index.ts"
+                }
+            },
+            "publishConfig": {
+                "access": "public",
+                "main": "./dist/index.mjs",
+                "types": "./dist/index.d.ts",
+                "exports": {
+                    ".": {
+                        "types": "./dist/index.d.ts",
+                        "import": "./dist/index.mjs"
+                    }
+                },
+                "files": ["dist"]
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/src/index.ts",
+        "export enum Mode { Live = 42 }\nexport function greet(name: string): string { return `hello ${name}:${Mode.Live}`; }\n",
+    );
+    project.write_file(
+        "packages/lib/dist/index.mjs",
+        "export const Mode = { Live: 42 };\nexport function greet(name) { return `hello ${name}:${Mode.Live}`; }\n",
+    );
+    project.write_file(
+        "packages/lib/dist/index.d.ts",
+        "export declare enum Mode { Live = 42 }\nexport declare function greet(name: string): string;\n",
+    );
+
+    // A raw-TS library WITHOUT publishConfig must fail closed on deploy.
+    project.write_file(
+        "packages/raw-bad/package.json",
+        r#"{
+            "name": "@sf/raw-bad",
+            "version": "1.0.0",
+            "type": "module",
+            "exports": { ".": "./src/index.ts" }
+        }"#,
+    );
+    project.write_file(
+        "packages/raw-bad/src/index.ts",
+        "export const x: number = 1;\n",
+    );
+
+    project.write_file(
+        "apps/web/package.json",
+        r#"{
+            "name": "@sf/web",
+            "version": "1.0.0",
+            "type": "module",
+            "dependencies": { "@sf/lib": "workspace:*" },
+            "scripts": { "smoke": "node index.mjs" }
+        }"#,
+    );
+    project.write_file(
+        "apps/web/index.mjs",
+        "import { greet } from '@sf/lib';\nconsole.log(greet('world'));\n",
+    );
+
+    let install = lpm(&project).args(["install"]).output().expect("install");
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    // Inside the workspace, `lpm run smoke` executes `@sf/lib`'s raw TypeScript enum/types via OXC loader.
+    let run_smoke = lpm(&project)
+        .args(["run", "--filter", "@sf/web", "smoke"])
+        .output()
+        .expect("run smoke");
+    assert!(
+        run_smoke.status.success(),
+        "workspace source-first TS run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_smoke.stdout),
+        String::from_utf8_lossy(&run_smoke.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&run_smoke.stdout).contains("hello world:42"),
+        "expected TS enum output, got: {}",
+        String::from_utf8_lossy(&run_smoke.stdout)
+    );
+
+    // Deploying raw-bad (executable .ts without publishConfig) must fail closed before writing output.
+    let bad_out = external_output_dir();
+    let bad_deploy = lpm(&project)
+        .args([
+            "deploy",
+            bad_out.path().to_str().unwrap(),
+            "--filter",
+            "@sf/raw-bad",
+        ])
+        .output()
+        .expect("deploy raw-bad");
+    assert!(
+        !bad_deploy.status.success(),
+        "deploy of raw executable .ts without publishConfig must fail closed"
+    );
+    let bad_err = String::from_utf8_lossy(&bad_deploy.stderr);
+    assert!(
+        bad_err.contains("raw executable TypeScript"),
+        "unexpected error: {bad_err}"
+    );
+
+    // Deploying @sf/web projects @sf/lib's publishConfig so shipped bytes pass Node ESM import + .d.ts check outside the workspace.
+    let good_out = external_output_dir();
+    let good_deploy = lpm(&project)
+        .args([
+            "deploy",
+            good_out.path().to_str().unwrap(),
+            "--filter",
+            "@sf/web",
+        ])
+        .output()
+        .expect("deploy @sf/web");
+    assert!(
+        good_deploy.status.success(),
+        "deploy @sf/web failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&good_deploy.stdout),
+        String::from_utf8_lossy(&good_deploy.stderr),
+    );
+
+    // Run plain `node index.mjs` completely outside the workspace (no LPM TS loader!).
+    let node_out = std::process::Command::new("node")
+        .arg("index.mjs")
+        .current_dir(good_out.path())
+        .env_remove("NODE_OPTIONS")
+        .env_remove("LPM_TS_RUNTIME_TRANSFORMER")
+        .output()
+        .expect("run plain node on deployed output");
+    assert!(
+        node_out.status.success(),
+        "plain node import on deployed bytes failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&node_out.stdout).contains("hello world:42"),
+        "expected projected dist output, got: {}",
+        String::from_utf8_lossy(&node_out.stdout)
+    );
+
+    // Verify shipped provider manifest has projected dist exports and ships dist/index.d.ts without raw src/.
+    let shipped_lib = good_out.path().join("node_modules/@sf/lib");
+    let shipped_pkg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(shipped_lib.join("package.json")).unwrap())
+            .unwrap();
+    assert_eq!(shipped_pkg["main"], "./dist/index.mjs");
+    assert_eq!(shipped_pkg["types"], "./dist/index.d.ts");
+    assert_eq!(shipped_pkg["exports"]["."]["import"], "./dist/index.mjs");
+    assert_eq!(shipped_pkg["exports"]["."]["types"], "./dist/index.d.ts");
+    assert!(shipped_lib.join("dist/index.d.ts").is_file());
+    assert!(!shipped_lib.join("src/index.ts").exists());
+}

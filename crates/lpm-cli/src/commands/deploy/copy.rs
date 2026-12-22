@@ -110,8 +110,9 @@ pub(in crate::commands::deploy) fn select_member_source(
                 format!("deploy: failed to read package manifest {manifest_path:?}: {e}"),
             ))
         })?;
-    let manifest: serde_json::Value =
+    let mut manifest: serde_json::Value =
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&manifest))?;
+    crate::commands::manifest_projection::apply_publish_config_projection(&mut manifest);
     let canonical = src_dir.canonicalize().map_err(|e| {
         LpmError::Io(std::io::Error::new(
             e.kind(),
@@ -125,6 +126,11 @@ pub(in crate::commands::deploy) fn select_member_source(
             || src_dir.file_name().unwrap_or_default().to_string_lossy(),
             std::borrow::Cow::Borrowed,
         );
+    if !src_dir.join("lpm.config.json").is_file() {
+        crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
+            &manifest, &package, "deploy",
+        )?;
+    }
     let select = || -> Result<_, LpmError> {
         let source = Arc::new(publish_common::open_tarball_source_root(&canonical)?);
         let identity =

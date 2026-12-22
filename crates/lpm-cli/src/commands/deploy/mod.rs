@@ -250,8 +250,18 @@ pub async fn run(
     ) = write_workspace_dependency_closure(&closure, &plan.output_dir, no_optional)?;
     selection_stats.add(&workspace_selection_stats);
 
-    let pruned_lockfile_packages =
-        write_pruned_deploy_lockfile_if_possible(cwd, &plan.output_dir)?.unwrap_or(0);
+    let pruned_lockfile = write_pruned_deploy_lockfile_if_possible(cwd, &plan.output_dir)?;
+    let pruned_lockfile_packages = pruned_lockfile
+        .as_ref()
+        .map_or(0, |pruned| pruned.package_count);
+    let deploy_frozen_mode = if pruned_lockfile
+        .as_ref()
+        .is_some_and(|pruned| pruned.strict_frozen)
+    {
+        crate::commands::install::FrozenLockfileMode::Always
+    } else {
+        crate::commands::install::FrozenLockfileMode::Never
+    };
     output.verify()?;
 
     let target_set: Vec<String> = vec![plan.output_dir.display().to_string()];
@@ -263,7 +273,7 @@ pub async fn run(
         &plan.output_dir,
         json_output,
         false, // offline
-        crate::commands::install::FrozenLockfileMode::Never,
+        deploy_frozen_mode,
         false, // force — don't force re-link, the output dir is fresh
         false, // allow_new — deploy should not bypass minimumReleaseAge
         false, // strict_integrity — deploy uses lockfile, integrity is recorded
@@ -329,6 +339,7 @@ pub async fn run(
     let firewall_bypassed = firewall_bypass_report.take();
 
     output.verify()?;
+    lockfile_prune::verify_deployed_registry_pins_match_source_lockfile(cwd, &plan.output_dir)?;
     let internal_symlinks_retargeted = retarget_internal_node_modules_symlinks(&plan.output_dir)?;
     output.verify()?;
     // The output's `.lpm` holds its package store and workspace sources,

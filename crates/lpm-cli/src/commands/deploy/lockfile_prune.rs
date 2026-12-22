@@ -6,10 +6,16 @@ use super::DEPLOY_WORKSPACE_DIR;
 use super::manifest_rewrite::read_manifest_value;
 use crate::commands::migrate::lockfile_failure;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::commands::deploy) struct PrunedDeployLockfile {
+    pub(in crate::commands::deploy) package_count: usize,
+    pub(in crate::commands::deploy) strict_frozen: bool,
+}
+
 pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
     source_cwd: &Path,
     output_dir: &Path,
-) -> Result<Option<usize>, LpmError> {
+) -> Result<Option<PrunedDeployLockfile>, LpmError> {
     let workspace = lpm_workspace::discover_workspace(source_cwd)
         .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
         .ok_or_else(|| {
@@ -105,11 +111,217 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
             .collect();
     }
     let package_count = pruned.packages.len();
+    let strict_frozen =
+        populate_deploy_root_importer(&mut pruned, source_lockfile.importers.get("."), output_dir)?;
     pruned
         .write_all(&output_dir.join(lpm_lockfile::LOCKFILE_NAME))
         .map_err(|e| lockfile_failure("deploy: failed to write pruned lockfile", e))?;
 
-    Ok(Some(package_count))
+    Ok(Some(PrunedDeployLockfile {
+        package_count,
+        strict_frozen,
+    }))
+}
+
+fn populate_deploy_root_importer(
+    pruned: &mut lpm_lockfile::Lockfile,
+    source_importer: Option<&lpm_lockfile::ImporterSnapshot>,
+    output_dir: &Path,
+) -> Result<bool, LpmError> {
+    let manifest_path = output_dir.join("package.json");
+    let pkg = lpm_workspace::read_package_json(&manifest_path).map_err(|e| {
+        LpmError::PackageJson(format!(
+            "deploy: failed to read output manifest {manifest_path:?}: {e}"
+        ))
+    })?;
+    let has_local_dep = pkg
+        .dependencies
+        .values()
+        .chain(pkg.dev_dependencies.values())
+        .chain(pkg.optional_dependencies.values())
+        .chain(pkg.peer_dependencies.values())
+        .any(|spec| {
+            spec.starts_with("file:")
+                || spec.starts_with("link:")
+                || spec.starts_with("portal:")
+                || spec.starts_with("workspace:")
+        });
+
+    let mut snapshot = lpm_lockfile::ImporterSnapshot {
+        dependencies: pkg
+            .dependencies
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        dev_dependencies: pkg
+            .dev_dependencies
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        optional_dependencies: pkg
+            .optional_dependencies
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        peer_dependencies: pkg
+            .peer_dependencies
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        lpm_overrides: pkg
+            .lpm
+            .as_ref()
+            .map(|l| {
+                l.overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        overrides: pkg
+            .overrides
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        resolutions: pkg
+            .resolutions
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        pnpm_overrides: pkg
+            .pnpm
+            .as_ref()
+            .and_then(|p| p.overrides.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        resolution_mode: source_importer.and_then(|s| s.resolution_mode.clone()),
+        auto_install_peers: source_importer.and_then(|s| s.auto_install_peers),
+        patches_fingerprint: source_importer.and_then(|s| s.patches_fingerprint.clone()),
+        allow_unused_patches: source_importer.and_then(|s| s.allow_unused_patches),
+        peer_dependency_rules_fingerprint: source_importer
+            .and_then(|s| s.peer_dependency_rules_fingerprint.clone()),
+        package_extensions_fingerprint: source_importer
+            .and_then(|s| s.package_extensions_fingerprint.clone()),
+        ..Default::default()
+    };
+    // Clear patches/catalogs on pure standalone deploys where none are declared.
+    if pkg
+        .lpm
+        .as_ref()
+        .is_none_or(|l| l.patched_dependencies.is_empty())
+    {
+        snapshot.patches_fingerprint = None;
+        snapshot.allow_unused_patches = None;
+    }
+    pruned.importers.insert(".".to_string(), snapshot);
+
+    if has_local_dep {
+        return Ok(false);
+    }
+
+    let Ok(serialized) = pruned.to_toml() else {
+        return Ok(false);
+    };
+    let Ok(validated) = lpm_lockfile::ValidatedLockfile::from_toml(&serialized) else {
+        return Ok(false);
+    };
+    Ok(
+        lpm_lockfile::verify_frozen_fixed_point_for_layout(validated.as_lockfile(), Some(false))
+            .is_ok(),
+    )
+}
+
+/// Fail-closed verification that every remote/registry package locked in the
+/// deployed output matches an exact `(name, version, source, integrity)` row
+/// from the source workspace lockfile (preventing silent registry drift when
+/// local `file:` workspace providers require rewriting local lockfile rows).
+pub(in crate::commands::deploy) fn verify_deployed_registry_pins_match_source_lockfile(
+    source_cwd: &Path,
+    output_dir: &Path,
+) -> Result<(), LpmError> {
+    let Some(workspace) = lpm_workspace::discover_workspace(source_cwd)
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
+    else {
+        return Ok(());
+    };
+    let source_lock_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
+    if !source_lock_path.is_file() {
+        return Ok(());
+    }
+    let output_lock_path = output_dir.join(lpm_lockfile::LOCKFILE_NAME);
+    if !output_lock_path.is_file() {
+        return Ok(());
+    }
+
+    let source_lock = lpm_lockfile::Lockfile::read_from_file(&source_lock_path).map_err(|e| {
+        lockfile_failure(
+            format_args!("deploy: failed to read source lockfile {source_lock_path:?}"),
+            e,
+        )
+    })?;
+    let output_lock = lpm_lockfile::Lockfile::read_from_file(&output_lock_path).map_err(|e| {
+        lockfile_failure(
+            format_args!("deploy: failed to read output lockfile {output_lock_path:?}"),
+            e,
+        )
+    })?;
+
+    let mut allowed_remote: HashSet<(String, String, Option<String>, Option<String>)> =
+        HashSet::new();
+    for pkg in source_lock
+        .packages
+        .iter()
+        .chain(source_lock.workspace_packages.values())
+    {
+        if !matches!(
+            pkg.source_kind(),
+            Some(Ok(
+                lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. }
+            ))
+        ) {
+            allowed_remote.insert((
+                pkg.name.clone(),
+                pkg.version.clone(),
+                pkg.source.clone(),
+                pkg.integrity.clone(),
+            ));
+        }
+    }
+
+    for pkg in output_lock
+        .packages
+        .iter()
+        .chain(output_lock.workspace_packages.values())
+    {
+        if matches!(
+            pkg.source_kind(),
+            Some(Ok(
+                lpm_lockfile::Source::Directory { .. } | lpm_lockfile::Source::Link { .. }
+            ))
+        ) {
+            continue;
+        }
+        let key = (
+            pkg.name.clone(),
+            pkg.version.clone(),
+            pkg.source.clone(),
+            pkg.integrity.clone(),
+        );
+        if !allowed_remote.contains(&key) {
+            return Err(LpmError::Deploy(format!(
+                "deploy lockfile verification failed: resolved remote package `{}@{}` does not match any locked version/integrity in {}",
+                pkg.name,
+                pkg.version,
+                source_lock_path.display()
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 fn select_exact_instances(

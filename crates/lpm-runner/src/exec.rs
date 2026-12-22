@@ -562,6 +562,133 @@ fn lpm_ts_runtime_node_options(loader: &Path) -> String {
     )
 }
 
+/// Build trusted environment variables to preload LPM's embedded OXC
+/// TypeScript runtime loader for workspace scripts (`lpm run`, `lpm dev`,
+/// `lpm test`) when the workspace contains source-first internal packages
+/// exporting executable `.ts`/`.tsx`/`.mts`/`.cts` files.
+///
+/// Security invariants:
+/// - Never derives `NODE_OPTIONS` from repository text; only uses LPM's own
+///   content-verified loader path inside `LpmRoot`.
+/// - Scopes transformation strictly to canonical realpaths beneath the
+///   discovered workspace root outside `node_modules`.
+/// - Sets `LPM_TS_RUNTIME_OPTIONAL=1` and omits `--disable-warning` so child
+///   processes on older Node versions keep working.
+pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(String, String)> {
+    if std::env::var_os("LPM_TS_RUNTIME_TRANSFORMER").is_some() {
+        return Vec::new();
+    }
+    let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir) else {
+        return Vec::new();
+    };
+    if !workspace_has_source_first_ts_member(&workspace) {
+        return Vec::new();
+    }
+    let Ok(lpm_root) = LpmRoot::from_env() else {
+        return Vec::new();
+    };
+    let runtime_root = lpm_root
+        .cache_root()
+        .join("exec-ts-runtime")
+        .join(format!("v{LPM_TS_RUNTIME_LOADER_VERSION}"));
+    let Ok(loader) = ensure_lpm_ts_runtime_loader(&runtime_root) else {
+        return Vec::new();
+    };
+    let Ok(transformer) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let cache_dir = runtime_root.join("transform-cache");
+    let workspace_root = workspace
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.root.clone());
+    vec![
+        (
+            "NODE_OPTIONS".to_string(),
+            format!("--require={}", quote_node_options_path(&loader)),
+        ),
+        (
+            "LPM_TS_RUNTIME_PROJECT_DIR".to_string(),
+            project_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "LPM_TS_RUNTIME_WORKSPACE_ROOT".to_string(),
+            workspace_root.to_string_lossy().into_owned(),
+        ),
+        (
+            "LPM_TS_RUNTIME_CACHE_DIR".to_string(),
+            cache_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "LPM_TS_RUNTIME_TRANSFORMER".to_string(),
+            transformer.to_string_lossy().into_owned(),
+        ),
+        (
+            "LPM_TS_RUNTIME_PROTOCOL_VERSION".to_string(),
+            crate::ts_transform::TRANSFORM_PROTOCOL_VERSION.to_string(),
+        ),
+        ("LPM_TS_RUNTIME_OPTIONAL".to_string(), "1".to_string()),
+    ]
+}
+
+fn workspace_has_source_first_ts_member(workspace: &lpm_workspace::Workspace) -> bool {
+    workspace.members.iter().any(|member| {
+        let manifest_path = member.path.join("package.json");
+        let Ok(raw) = lpm_common::read_text_file_capped(
+            &manifest_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) else {
+            return false;
+        };
+        let Ok(doc) =
+            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+        else {
+            return false;
+        };
+        manifest_declares_executable_ts_entrypoint(&doc)
+    })
+}
+
+fn manifest_declares_executable_ts_entrypoint(doc: &serde_json::Value) -> bool {
+    let Some(obj) = doc.as_object() else {
+        return false;
+    };
+    for field in ["main", "module"] {
+        if obj
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_executable_ts_path)
+        {
+            return true;
+        }
+    }
+    obj.get("exports")
+        .is_some_and(json_exports_contains_executable_ts)
+}
+
+fn json_exports_contains_executable_ts(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => is_executable_ts_path(s),
+        serde_json::Value::Array(items) => items.iter().any(json_exports_contains_executable_ts),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k != "types" && json_exports_contains_executable_ts(v)),
+        _ => false,
+    }
+}
+
+fn is_executable_ts_path(raw: &str) -> bool {
+    let path_only = raw.trim().split(['?', '#']).next().unwrap_or("");
+    let lower = path_only.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return false;
+    }
+    lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+}
+
 fn quote_node_options_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut quoted = String::with_capacity(raw.len() + 2);

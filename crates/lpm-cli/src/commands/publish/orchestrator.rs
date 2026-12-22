@@ -844,7 +844,11 @@ fn projected_manifest_fingerprint(
 ) -> Result<[u8; 32], LpmError> {
     let source = manifest.package_json_content.as_bytes();
     let mut projected = manifest.pkg_json.clone();
-    if !publish_common::rewrite_workspace_deps_in_package_json_value(&mut projected, workspace)? {
+    let ws_rewritten =
+        publish_common::rewrite_workspace_deps_in_package_json_value(&mut projected, workspace)?;
+    let cfg_projected =
+        crate::commands::manifest_projection::apply_publish_config_projection(&mut projected);
+    if !ws_rewritten && !cfg_projected {
         return Ok(Sha256::digest(source).into());
     }
     let projected = serde_json::to_vec_pretty(&projected).map_err(|error| {

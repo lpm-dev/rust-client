@@ -556,15 +556,37 @@ impl<'de> Deserialize<'de> for PackageJson {
                         self,
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
-                        let mut directory = None;
+                        let mut cfg = PublishConfig::default();
                         while let Some(key) = map.next_key::<KeyStr<'de>>()? {
-                            if key.0 == "directory" {
-                                directory = map.next_value::<LossyString>()?.0;
-                            } else {
-                                let _ = map.next_value::<ValidatedIgnoredJson>()?;
+                            match key.0.as_ref() {
+                                "directory" => cfg.directory = map.next_value::<LossyString>()?.0,
+                                "main" => cfg.main = map.next_value::<LossyString>()?.0,
+                                "module" => cfg.module = map.next_value::<LossyString>()?.0,
+                                "types" => cfg.types = map.next_value::<LossyString>()?.0,
+                                "typings" => cfg.typings = map.next_value::<LossyString>()?.0,
+                                "exports" => {
+                                    cfg.exports = Some(map.next_value::<serde_json::Value>()?)
+                                }
+                                "bin" => cfg.bin = Some(map.next_value::<serde_json::Value>()?),
+                                "browser" => {
+                                    cfg.browser = Some(map.next_value::<serde_json::Value>()?)
+                                }
+                                "files" => {
+                                    let val = map.next_value::<serde_json::Value>()?;
+                                    if let Some(arr) = val.as_array() {
+                                        let list: Vec<String> = arr
+                                            .iter()
+                                            .filter_map(|v| v.as_str().map(str::to_string))
+                                            .collect();
+                                        cfg.files = Some(list);
+                                    }
+                                }
+                                _ => {
+                                    let _ = map.next_value::<ValidatedIgnoredJson>()?;
+                                }
                             }
                         }
-                        Ok(LossyPublishConfig(PublishConfig { directory }))
+                        Ok(LossyPublishConfig(cfg))
                     }
                     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
                         Ok(LossyPublishConfig(PublishConfig::default()))
@@ -1085,11 +1107,28 @@ fn bin_config_from_value(value: &serde_json::Value) -> Option<BinConfig> {
         .map(|_| BinConfig::Map(lossy_string_map_from_value(Some(value))))
 }
 
-/// The package directory exposed to registry consumers and local workspace links.
+/// Publish-time manifest overrides exposed to registry consumers, deploys, and
+/// local workspace links (pnpm-compatible `publishConfig`).
 #[derive(Debug, Clone, Default)]
 pub struct PublishConfig {
     /// Path relative to the package root that contains the publishable package tree.
     pub directory: Option<String>,
+    /// Override for `main` when published or deployed.
+    pub main: Option<String>,
+    /// Override for `module` when published or deployed.
+    pub module: Option<String>,
+    /// Override for `types` when published or deployed.
+    pub types: Option<String>,
+    /// Override for `typings` when published or deployed.
+    pub typings: Option<String>,
+    /// Override for `exports` when published or deployed.
+    pub exports: Option<serde_json::Value>,
+    /// Override for `bin` when published or deployed.
+    pub bin: Option<serde_json::Value>,
+    /// Override for `browser` when published or deployed.
+    pub browser: Option<serde_json::Value>,
+    /// Override for `files` allowlist when published or deployed.
+    pub files: Option<Vec<String>>,
 }
 
 /// Per-peer metadata from `peerDependenciesMeta`.

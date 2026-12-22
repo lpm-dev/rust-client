@@ -628,6 +628,7 @@ fn prepare_publish_project_from_manifest_with_hook(
         publish_control,
     } = manifest;
     let mut prepared_package_json = package_json_content.into_bytes();
+    let mut pkg_json_projected = false;
     if publish_common::package_json_value_requires_workspace_projection(&pkg_json) {
         let workspace = workspace.ok_or_else(|| {
             LpmError::PackageJson(
@@ -636,6 +637,12 @@ fn prepare_publish_project_from_manifest_with_hook(
             )
         })?;
         publish_common::rewrite_workspace_deps_in_package_json_value(&mut pkg_json, workspace)?;
+        pkg_json_projected = true;
+    }
+    if crate::commands::manifest_projection::apply_publish_config_projection(&mut pkg_json) {
+        pkg_json_projected = true;
+    }
+    if pkg_json_projected {
         prepared_package_json = serde_json::to_vec_pretty(&pkg_json).map_err(|error| {
             LpmError::PackageJson(format!(
                 "failed to serialize projected package.json while preparing publish metadata: {error}"
@@ -647,6 +654,11 @@ fn prepare_publish_project_from_manifest_with_hook(
         &package_json_parent,
         &project_root.join("lpm.config.json"),
     )?;
+    if lpm_config_content.is_none() {
+        crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
+            &pkg_json, &name, "publish",
+        )?;
+    }
     let lpm_config_scan =
         lpm_config_content
             .as_ref()

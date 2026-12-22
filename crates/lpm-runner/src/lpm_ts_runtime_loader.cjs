@@ -32,6 +32,10 @@ const TS_EXT_RE = /\.(?:ts|tsx|mts|cts)$/;
 const TS_URL_EXT_RE = /\.(?:ts|tsx|mts|cts)(?:[?#]|$)/;
 const JS_EXTS = [".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"];
 const PROJECT_DIR = path.resolve(process.env.LPM_TS_RUNTIME_PROJECT_DIR || process.cwd());
+const WORKSPACE_ROOT_RAW = process.env.LPM_TS_RUNTIME_WORKSPACE_ROOT || "";
+const OPTIONAL_LOADER = process.env.LPM_TS_RUNTIME_OPTIONAL === "1";
+const WORKSPACE_ROOT = WORKSPACE_ROOT_RAW ? safeRealpath(WORKSPACE_ROOT_RAW) : null;
+const WORKSPACE_NODE_MODULES_SEG = `${path.sep}node_modules${path.sep}`;
 const CACHE_DIR =
   process.env.LPM_TS_RUNTIME_CACHE_DIR ||
   path.join(PROJECT_DIR, ".lpm", "exec-ts-runtime-cache");
@@ -62,11 +66,41 @@ let persistentTransformClient = null;
 let persistentTransformUnavailable = false;
 let traceFd = null;
 
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch (_error) {
+    return path.resolve(p);
+  }
+}
+
+function isInsideWorkspaceSource(filePath) {
+  if (!WORKSPACE_ROOT) {
+    return true;
+  }
+  const real = safeRealpath(filePath);
+  if (real !== WORKSPACE_ROOT && !real.startsWith(WORKSPACE_ROOT + path.sep)) {
+    return false;
+  }
+  if (real.includes(WORKSPACE_NODE_MODULES_SEG)) {
+    return false;
+  }
+  return true;
+}
+
 if (typeof moduleApi.registerHooks !== "function") {
+  if (OPTIONAL_LOADER) {
+    module.exports = {};
+    return;
+  }
   throw new Error("LPM TS runtime requires Node.js module.registerHooks support. Run `lpm use node@22.18+`.");
 }
 
 if (!TRANSFORMER) {
+  if (OPTIONAL_LOADER) {
+    module.exports = {};
+    return;
+  }
   throw new Error("LPM TS runtime could not find its OXC transformer helper. Run this file through `lpm exec`.");
 }
 
@@ -506,6 +540,10 @@ moduleApi.registerHooks({
       });
     }
     if (mapped) {
+      const mappedPath = mapped.filePath || (typeof mapped === "string" ? mapped : null);
+      if (WORKSPACE_ROOT && mappedPath && !isInsideWorkspaceSource(mappedPath)) {
+        return nextResolve(specifier, context);
+      }
       return { url: mapped.fileUrl || pathToFileURL(mapped).href, shortCircuit: true };
     }
     return nextResolve(specifier, context);
@@ -517,6 +555,9 @@ moduleApi.registerHooks({
 
     const filename = fileURLToPath(url);
     if (!TS_EXT_RE.test(filename)) {
+      return nextLoad(url, context);
+    }
+    if (!isInsideWorkspaceSource(filename)) {
       return nextLoad(url, context);
     }
 
