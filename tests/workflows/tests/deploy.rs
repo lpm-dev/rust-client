@@ -1884,3 +1884,33 @@ fn standalone_lpm_ts_file_execution_runs_without_lazy_crypto_recursion() {
         "expected standalone TS exec output, got: {stdout}"
     );
 }
+
+#[test]
+fn ts_loader_resolves_tsconfig_baseurl_modules_sharing_node_builtin_names() {
+    let project = TempProject::empty(r#"{"name":"ts-baseurl-builtin","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./src","paths":{"events":["./events.ts"]}}}"#,
+    );
+    project.write_file("src/constants.ts", "export const LIMIT: number = 42;\n");
+    project.write_file("src/events.ts", "export const TAG = 'local-events';\n");
+    project.write_file(
+        "main.ts",
+        "import crypto from 'crypto';\nimport { LIMIT } from 'constants';\nimport { TAG } from 'events';\nconsole.log(`${LIMIT} ${TAG} ${crypto.createHash('sha256').update('ok').digest('hex').slice(0, 8)}`);\n",
+    );
+    let output = lpm(&project)
+        .args(["main.ts"])
+        .output()
+        .expect("run TS file with baseUrl builtin-named modules");
+    assert!(
+        output.status.success(),
+        "TS exec with baseUrl builtin-named modules failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("42 local-events 2689367b"),
+        "expected local constants/events + crypto output, got: {stdout}"
+    );
+}

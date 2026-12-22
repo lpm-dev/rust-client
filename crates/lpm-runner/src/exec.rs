@@ -585,11 +585,17 @@ fn plain_canonical_path(path: &Path) -> PathBuf {
 
 fn raw_manifest_might_contain_ts(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    for window in bytes.windows(3) {
+    for (idx, window) in bytes.windows(3).enumerate() {
         if window[0] == b'.'
             && matches!(window[1], b't' | b'T' | b'm' | b'M' | b'c' | b'C')
             && matches!(window[2], b's' | b'S' | b't' | b'T')
         {
+            return true;
+        }
+        if window[0] == b'%' && window[1].is_ascii_hexdigit() && window[2].is_ascii_hexdigit() {
+            return true;
+        }
+        if window[0] == b'\\' && window[1] == b'u' && idx + 5 < bytes.len() {
             return true;
         }
     }
@@ -643,11 +649,26 @@ impl CachedWorkspaceTsGraph {
                 .strip_prefix("link:")
                 .or_else(|| trimmed.strip_prefix("file:"))
                 .or_else(|| trimmed.strip_prefix("portal:"))
+                .or_else(|| lpm_workspace::workspace_relative_path(trimmed))
             {
                 let target = plain_canonical_path(&owner_dir.join(rel));
-                if let Some(&idx) = dir_to_idx.get(target.as_path()) {
-                    return Some(idx);
+                return dir_to_idx.get(target.as_path()).copied();
+            }
+            if let Some(ws_rest) = trimmed.strip_prefix("workspace:") {
+                // `workspace:@scope/pkg@*` / `workspace:pkg@*` aliases name the
+                // target member explicitly; plain `workspace:*`/`^`/`~`/range
+                // specs target `dep_name`.
+                if let Some(scoped) = ws_rest.strip_prefix('@') {
+                    if let Some((head, _)) = scoped.split_once('@') {
+                        let target_name = &ws_rest[..head.len() + 1];
+                        return name_to_idx.get(target_name).copied();
+                    }
+                } else if let Some((name, _)) = ws_rest.split_once('@')
+                    && !name.is_empty()
+                {
+                    return name_to_idx.get(name).copied();
                 }
+                return name_to_idx.get(dep_name).copied();
             }
             if let Some(rest) = trimmed.strip_prefix("npm:") {
                 let target_name = if let Some(scoped) = rest.strip_prefix('@') {
@@ -657,9 +678,7 @@ impl CachedWorkspaceTsGraph {
                 } else {
                     rest.split_once('@').map_or(rest, |(name, _)| name)
                 };
-                if let Some(&idx) = name_to_idx.get(target_name) {
-                    return Some(idx);
-                }
+                return name_to_idx.get(target_name).copied();
             }
             name_to_idx.get(dep_name).copied()
         };
@@ -773,10 +792,152 @@ impl CachedWorkspaceTsGraph {
     }
 }
 
+fn dir_ts_flags_direct(dir: &Path) -> (bool, bool) {
+    let Some(doc) = read_manifest_json_if_ts_candidate(dir) else {
+        return (false, false);
+    };
+    (
+        manifest_declares_executable_ts_entrypoint(&doc),
+        manifest_declares_executable_ts_bin(&doc),
+    )
+}
+
+fn is_workspace_member_dir_under(ws_root: &Path, candidate: &Path) -> bool {
+    let Ok(rel) = candidate.strip_prefix(ws_root) else {
+        return false;
+    };
+    !rel.as_os_str().is_empty()
+        && !rel
+            .components()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new("node_modules"))
+}
+
+/// Resolve a dependency edge from `owner_dir` using only local filesystem links
+/// (`link:`/`file:`/`portal:`/`workspace:./...` or installed `node_modules`)
+/// without enumerating the entire workspace.
+///
+/// Returns `Ok(Some(member_dir))` when the edge resolves to a workspace member
+/// inside `ws_root`, `Ok(None)` when it is definitely external (or non-member),
+/// and `Err(())` when resolution is inconclusive (e.g. not installed yet) and
+/// the caller must fall back to full `discover_workspace`.
+fn try_resolve_dep_without_discovery(
+    ws_root: &Path,
+    owner_dir: &Path,
+    dep_name: &str,
+    spec: &str,
+) -> Result<Option<PathBuf>, ()> {
+    let trimmed = spec.trim();
+    if let Some(rel) = trimmed
+        .strip_prefix("link:")
+        .or_else(|| trimmed.strip_prefix("file:"))
+        .or_else(|| trimmed.strip_prefix("portal:"))
+        .or_else(|| lpm_workspace::workspace_relative_path(trimmed))
+    {
+        let joined = owner_dir.join(rel);
+        if !joined.exists() {
+            return Err(());
+        }
+        let target = plain_canonical_path(&joined);
+        return Ok(is_workspace_member_dir_under(ws_root, &target).then_some(target));
+    }
+
+    // Walk `owner_dir` up to `ws_root` checking `node_modules/<dep_name>`.
+    let mut cur = owner_dir;
+    loop {
+        let nm_dep = cur.join("node_modules").join(dep_name);
+        if std::fs::symlink_metadata(&nm_dep).is_ok() {
+            let target = plain_canonical_path(&nm_dep);
+            if target.is_dir() {
+                return Ok(is_workspace_member_dir_under(ws_root, &target).then_some(target));
+            }
+            return Ok(None);
+        }
+        if cur == ws_root {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+
+    Err(())
+}
+
+/// Fast O(reachable workspace members) eligibility check that avoids reading all
+/// workspace member manifests on single-process `lpm run` / `lpm exec` calls.
+/// Returns `Some(eligible)` when conclusively decided, or `None` to fall back
+/// to full `discover_workspace`.
+fn try_fast_workspace_ts_eligibility(ws_root: &Path, canonical_project: &Path) -> Option<bool> {
+    let mut start_dir = canonical_project.to_path_buf();
+    while !start_dir.join("package.json").is_file() {
+        if start_dir == ws_root {
+            break;
+        }
+        start_dir = start_dir.parent()?.to_path_buf();
+    }
+
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    visited.insert(start_dir.clone());
+    queue.push_back(start_dir.clone());
+
+    while let Some(dir) = queue.pop_front() {
+        let (has_entry, has_bin) = dir_ts_flags_direct(&dir);
+        if has_entry || has_bin {
+            return Some(true);
+        }
+        let pkg = lpm_workspace::read_package_json(&dir.join("package.json")).ok()?;
+        for (dep_name, spec) in pkg
+            .dependencies
+            .iter()
+            .chain(pkg.dev_dependencies.iter())
+            .chain(pkg.optional_dependencies.iter())
+            .chain(pkg.peer_dependencies.iter())
+        {
+            match try_resolve_dep_without_discovery(ws_root, &dir, dep_name, spec) {
+                Ok(Some(member_dir)) => {
+                    if visited.insert(member_dir.clone()) {
+                        queue.push_back(member_dir);
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+    }
+
+    if start_dir != ws_root {
+        let root_pkg = lpm_workspace::read_package_json(&ws_root.join("package.json")).ok()?;
+        for (dep_name, spec) in root_pkg
+            .dependencies
+            .iter()
+            .chain(root_pkg.dev_dependencies.iter())
+            .chain(root_pkg.optional_dependencies.iter())
+        {
+            match try_resolve_dep_without_discovery(ws_root, ws_root, dep_name, spec) {
+                Ok(Some(member_dir)) => {
+                    if !visited.contains(&member_dir) {
+                        let (_, has_bin) = dir_ts_flags_direct(&member_dir);
+                        if has_bin {
+                            return Some(true);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+    }
+
+    Some(false)
+}
+
 fn eligible_workspace_root_for_project(project_dir: &Path) -> Option<PathBuf> {
     static PROJECT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
-    static GRAPH_CACHE: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<CachedWorkspaceTsGraph>>>> =
-        OnceLock::new();
+    static GRAPH_CACHE: OnceLock<
+        Mutex<HashMap<PathBuf, Option<std::sync::Arc<CachedWorkspaceTsGraph>>>>,
+    > = OnceLock::new();
 
     let canonical_project = plain_canonical_path(project_dir);
     let project_cache = PROJECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -786,40 +947,52 @@ fn eligible_workspace_root_for_project(project_dir: &Path) -> Option<PathBuf> {
         return cached.clone();
     }
 
-    // Reuse a cached workspace graph for this workspace root so `lpm run --all`
-    // across N members discovers the workspace once instead of O(N) times.
     let ws_root_hint = lpm_workspace::find_workspace_root(project_dir)
         .ok()
         .flatten()
         .map(|p| plain_canonical_path(&p));
-    let graph_opt = if let Some(ws_root) = ws_root_hint {
+
+    let result = if let Some(ws_root) = ws_root_hint {
+        // Fast path: check `project_dir` and its locally linked closure before
+        // paying for full workspace discovery across large monorepos.
         let graph_cache = GRAPH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let existing = graph_cache
+        let cached_graph = graph_cache
             .lock()
             .ok()
             .and_then(|g| g.get(&ws_root).cloned());
-        if let Some(graph) = existing {
-            Some(graph)
+        if let Some(graph_opt) = cached_graph {
+            graph_opt.and_then(|graph| {
+                graph
+                    .project_is_eligible(&canonical_project)
+                    .then(|| graph.workspace_root.clone())
+            })
+        } else if let Some(eligible) =
+            try_fast_workspace_ts_eligibility(&ws_root, &canonical_project)
+        {
+            eligible.then_some(ws_root)
         } else {
-            let workspace = lpm_workspace::discover_workspace(&ws_root).ok().flatten()?;
-            let graph = std::sync::Arc::new(CachedWorkspaceTsGraph::from_workspace(
-                &workspace,
-                ws_root.clone(),
-            ));
+            let built = lpm_workspace::discover_workspace(&ws_root)
+                .ok()
+                .flatten()
+                .map(|workspace| {
+                    std::sync::Arc::new(CachedWorkspaceTsGraph::from_workspace(
+                        &workspace,
+                        ws_root.clone(),
+                    ))
+                });
             if let Ok(mut guard) = graph_cache.lock() {
-                guard.insert(ws_root, std::sync::Arc::clone(&graph));
+                guard.insert(ws_root, built.clone());
             }
-            Some(graph)
+            built.and_then(|graph| {
+                graph
+                    .project_is_eligible(&canonical_project)
+                    .then(|| graph.workspace_root.clone())
+            })
         }
     } else {
         None
     };
 
-    let result = graph_opt.and_then(|graph| {
-        graph
-            .project_is_eligible(&canonical_project)
-            .then(|| graph.workspace_root.clone())
-    });
     if let Ok(mut guard) = project_cache.lock() {
         guard.insert(canonical_project, result.clone());
     }
@@ -1741,5 +1914,54 @@ mod tests {
                 .as_deref(),
             Some("v22.9.0")
         );
+    }
+
+    #[test]
+    fn workspace_ts_eligibility_handles_percent_encoded_exports_and_workspace_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app_dir = root.join("apps/web");
+        let helper_dir = root.join("packages/helper");
+        let aliased_dir = root.join("packages/aliased");
+        for p in [&app_dir, &helper_dir, &aliased_dir] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+        )
+        .unwrap();
+        // Percent-encoded `.ts` must pass the raw manifest prefilter.
+        fs::write(
+            helper_dir.join("package.json"),
+            r#"{"name":"@fixture/helper","version":"1.0.0","exports":"./src/index%2Ets"}"#,
+        )
+        .unwrap();
+        fs::write(
+            aliased_dir.join("package.json"),
+            r#"{"name":"@fixture/aliased","version":"1.0.0","exports":"./src/index.%74s"}"#,
+        )
+        .unwrap();
+        // `workspace:../helper` relative alias and `workspace:@fixture/aliased@*` alias.
+        fs::write(
+            app_dir.join("package.json"),
+            r#"{
+                "name": "@fixture/web",
+                "version": "1.0.0",
+                "dependencies": {
+                    "assist": "workspace:../../packages/helper",
+                    "ui": "workspace:@fixture/aliased@*"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert!(raw_manifest_might_contain_ts(
+            r#"{"exports":"./src/index%2Ets"}"#
+        ));
+        assert!(raw_manifest_might_contain_ts(
+            r#"{"exports":"./src/index.%74s"}"#
+        ));
+        assert!(eligible_workspace_root_for_project(&app_dir).is_some());
     }
 }

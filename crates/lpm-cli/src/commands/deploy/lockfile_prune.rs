@@ -89,36 +89,65 @@ fn is_local_or_protocol_override_spec(spec: &str) -> bool {
         || trimmed.starts_with("patch:")
 }
 
-fn override_selector_target_name(selector: &str) -> &str {
-    let leaf = selector.rsplit('>').next().unwrap_or(selector).trim();
-    if let Some(rest) = leaf.strip_prefix('@') {
-        if let Some((scope_pkg, _)) = rest.split_once('@') {
-            &leaf[..scope_pkg.len() + 1]
-        } else {
-            leaf
+fn override_selector_target_name(selector: &str, is_yarn_resolution: bool) -> Option<String> {
+    if is_yarn_resolution {
+        let segments = lpm_common::split_yarn_resolution_segments(selector);
+        if let Some(leaf) = segments.last().map(|s| s.trim())
+            && !leaf.is_empty()
+        {
+            if let Ok(name) = lpm_resolver::override_selector_target_name(leaf) {
+                return Some(name);
+            }
+            if let Some(rest) = leaf.strip_prefix('@') {
+                return Some(
+                    rest.split_once('@')
+                        .map_or_else(|| leaf.to_string(), |(head, _)| format!("@{head}")),
+                );
+            }
+            return Some(
+                leaf.split_once('@')
+                    .map_or_else(|| leaf.to_string(), |(name, _)| name.to_string()),
+            );
         }
-    } else {
-        leaf.split_once('@').map_or(leaf, |(name, _)| name)
     }
+    lpm_resolver::override_selector_target_name(selector).ok()
 }
 
 fn expand_root_override_spec(
     workspace_root_pkg: &lpm_workspace::PackageJson,
     selector: &str,
     raw_spec: &str,
-) -> Option<String> {
+    is_yarn_resolution: bool,
+) -> Result<Option<String>, LpmError> {
     let trimmed = raw_spec.trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
     let resolved = if let Some(ref_name) = trimmed.strip_prefix('$') {
+        if ref_name.is_empty() || ref_name.starts_with('$') {
+            return Err(LpmError::Deploy(format!(
+                "deploy: invalid workspace root override `{selector}`: `{raw_spec}` is not a valid `$<package>` reference"
+            )));
+        }
+        // Match installer precedence (`optionalDependencies` before `dependencies`).
         let ref_spec = workspace_root_pkg
-            .dependencies
+            .optional_dependencies
             .get(ref_name)
-            .or_else(|| workspace_root_pkg.optional_dependencies.get(ref_name))
+            .or_else(|| workspace_root_pkg.dependencies.get(ref_name))
             .or_else(|| workspace_root_pkg.dev_dependencies.get(ref_name))
-            .or_else(|| workspace_root_pkg.peer_dependencies.get(ref_name))?;
-        ref_spec.trim().to_string()
+            .or_else(|| workspace_root_pkg.peer_dependencies.get(ref_name))
+            .ok_or_else(|| {
+                LpmError::Deploy(format!(
+                    "deploy: workspace root override `{selector}` references `${ref_name}`, which is not declared in workspace root dependencies"
+                ))
+            })?;
+        let ref_trimmed = ref_spec.trim();
+        if ref_trimmed.starts_with('$') {
+            return Err(LpmError::Deploy(format!(
+                "deploy: workspace root override `{selector}` cannot recursively reference `{ref_spec}`"
+            )));
+        }
+        ref_trimmed.to_string()
     } else {
         trimmed.to_string()
     };
@@ -126,21 +155,30 @@ fn expand_root_override_spec(
     let final_spec = if let Some(catalog_rest) = resolved.strip_prefix("catalog:") {
         let catalog_name = catalog_rest.trim();
         let pkg_name = if let Some(ref_name) = trimmed.strip_prefix('$') {
-            ref_name
+            ref_name.to_string()
         } else {
-            override_selector_target_name(selector)
+            override_selector_target_name(selector, is_yarn_resolution).ok_or_else(|| {
+                LpmError::Deploy(format!(
+                    "deploy: could not determine target package name for catalog override selector `{selector}`"
+                ))
+            })?
         };
         let entry = if catalog_name.is_empty() || catalog_name == "default" {
             workspace_root_pkg
                 .catalogs
                 .get("default")
-                .and_then(|c| c.get(pkg_name))
+                .and_then(|c| c.get(pkg_name.as_str()))
         } else {
             workspace_root_pkg
                 .catalogs
                 .get(catalog_name)
-                .and_then(|c| c.get(pkg_name))
-        }?;
+                .and_then(|c| c.get(pkg_name.as_str()))
+        }
+        .ok_or_else(|| {
+            LpmError::Deploy(format!(
+                "deploy: workspace root override `{selector}` references `{resolved}`, which is missing `{pkg_name}` in workspace catalogs"
+            ))
+        })?;
         entry.trim().to_string()
     } else {
         resolved
@@ -150,28 +188,140 @@ fn expand_root_override_spec(
         || final_spec.starts_with('$')
         || is_local_or_protocol_override_spec(&final_spec)
     {
-        return None;
+        return Ok(None);
     }
-    Some(final_spec)
+    Ok(Some(final_spec))
+}
+
+#[derive(Debug, Default)]
+pub(in crate::commands::deploy) struct ExpandedRootOverrides {
+    overrides: Vec<(String, String)>,
+    resolutions: Vec<(String, String)>,
+    lpm_overrides: Vec<(String, String)>,
+    pnpm_overrides: Vec<(String, String)>,
+}
+
+impl ExpandedRootOverrides {
+    fn is_empty(&self) -> bool {
+        self.overrides.is_empty()
+            && self.resolutions.is_empty()
+            && self.lpm_overrides.is_empty()
+            && self.pnpm_overrides.is_empty()
+    }
+
+    fn scan_payload_bytes(&self) -> Vec<u8> {
+        let mut obj = serde_json::Map::new();
+        for (label, entries) in [
+            ("overrides", &self.overrides),
+            ("resolutions", &self.resolutions),
+            ("lpm.overrides", &self.lpm_overrides),
+            ("pnpm.overrides", &self.pnpm_overrides),
+        ] {
+            if !entries.is_empty() {
+                let mut m = serde_json::Map::new();
+                for (k, v) in entries {
+                    m.insert(k.clone(), serde_json::Value::String(v.clone()));
+                }
+                obj.insert(label.to_string(), serde_json::Value::Object(m));
+            }
+        }
+        serde_json::to_vec(&obj).unwrap_or_default()
+    }
+}
+
+fn expand_all_workspace_root_overrides(
+    workspace_root_pkg: &lpm_workspace::PackageJson,
+) -> Result<ExpandedRootOverrides, LpmError> {
+    let mut out = ExpandedRootOverrides::default();
+    let collect_map = |source: &HashMap<String, String>,
+                       is_yarn_resolution: bool,
+                       dest: &mut Vec<(String, String)>|
+     -> Result<(), LpmError> {
+        let mut keys: Vec<&String> = source.keys().collect();
+        keys.sort();
+        for key in keys {
+            let value = &source[key];
+            if let Some(expanded) =
+                expand_root_override_spec(workspace_root_pkg, key, value, is_yarn_resolution)?
+            {
+                dest.push((key.clone(), expanded));
+            }
+        }
+        Ok(())
+    };
+
+    collect_map(&workspace_root_pkg.overrides, false, &mut out.overrides)?;
+    collect_map(&workspace_root_pkg.resolutions, true, &mut out.resolutions)?;
+    if let Some(lpm_overrides) = workspace_root_pkg.lpm.as_ref().map(|l| &l.overrides) {
+        collect_map(lpm_overrides, false, &mut out.lpm_overrides)?;
+    }
+    if let Some(pnpm_overrides) = workspace_root_pkg
+        .pnpm
+        .as_ref()
+        .and_then(|p| p.overrides.as_object())
+    {
+        let mut keys: Vec<&String> = pnpm_overrides.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(spec) = pnpm_overrides[key].as_str()
+                && let Some(expanded) =
+                    expand_root_override_spec(workspace_root_pkg, key, spec, false)?
+            {
+                out.pnpm_overrides.push((key.clone(), expanded));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validate workspace-lockfile member membership and expand + secret-scan
+/// workspace-root overrides BEFORE removing or writing anything in `output_dir`.
+pub(in crate::commands::deploy) fn preflight_workspace_lockfile_and_overrides(
+    member_dir: &Path,
+    member_name: &str,
+    secrets: Option<&mut super::secret_scan::DeploySecretScan>,
+) -> Result<ExpandedRootOverrides, LpmError> {
+    let workspace = lpm_workspace::discover_workspace(member_dir)
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
+        .ok_or_else(|| {
+            LpmError::Workspace(
+                "deploy: source must be inside a workspace (no workspace found)".into(),
+            )
+        })?;
+
+    let source_lockfile_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
+    if source_lockfile_path.is_file() {
+        let union = lpm_lockfile::Lockfile::read_from_file(&source_lockfile_path).map_err(|e| {
+            lockfile_failure(
+                format_args!("deploy: failed to read source lockfile {source_lockfile_path:?}"),
+                e,
+            )
+        })?;
+        let member_key =
+            workspace_importer_key(&workspace.root, member_dir).unwrap_or_else(|| ".".to_string());
+        if union.has_workspace_projections() && !union.importers.contains_key(&member_key) {
+            return Err(LpmError::Deploy(format!(
+                "deploy: workspace member `{member_key}` is not recorded in {}; run `lpm install` to update lpm.lock before deploying",
+                source_lockfile_path.display()
+            )));
+        }
+    }
+
+    let expanded = expand_all_workspace_root_overrides(&workspace.root_package)?;
+    if !expanded.is_empty()
+        && let Some(scanner) = secrets
+    {
+        let payload = expanded.scan_payload_bytes();
+        scanner.scan_content(member_name, &workspace.root, "package.json", &payload)?;
+    }
+    Ok(expanded)
 }
 
 fn propagate_workspace_root_overrides_to_output(
-    workspace_root_pkg: &lpm_workspace::PackageJson,
+    expanded: &ExpandedRootOverrides,
     output_dir: &Path,
 ) -> Result<(), LpmError> {
-    let root_overrides = &workspace_root_pkg.overrides;
-    let root_resolutions = &workspace_root_pkg.resolutions;
-    let root_lpm_overrides = workspace_root_pkg.lpm.as_ref().map(|l| &l.overrides);
-    let root_pnpm_overrides = workspace_root_pkg
-        .pnpm
-        .as_ref()
-        .and_then(|p| p.overrides.as_object());
-
-    if root_overrides.is_empty()
-        && root_resolutions.is_empty()
-        && root_lpm_overrides.is_none_or(HashMap::is_empty)
-        && root_pnpm_overrides.is_none_or(serde_json::Map::is_empty)
-    {
+    if expanded.is_empty() {
         return Ok(());
     }
 
@@ -182,83 +332,90 @@ fn propagate_workspace_root_overrides_to_output(
     };
     let mut changed = false;
 
-    let merge_string_map = |target: &mut serde_json::Map<String, serde_json::Value>,
-                            source: &HashMap<String, String>,
+    let insert_top_level = |root_obj: &mut serde_json::Map<String, serde_json::Value>,
+                            field: &str,
+                            entries: &[(String, String)],
                             changed: &mut bool| {
-        for (key, value) in source {
-            if target.contains_key(key) {
-                continue;
+        if entries.is_empty() {
+            return;
+        }
+        let existing_keys: HashSet<String> = root_obj
+            .get(field)
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let to_insert: Vec<&(String, String)> = entries
+            .iter()
+            .filter(|(k, _)| !existing_keys.contains(k))
+            .collect();
+        if to_insert.is_empty() {
+            return;
+        }
+        let entry = root_obj
+            .entry(field.to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(map) = entry.as_object_mut() {
+            for (k, v) in to_insert {
+                map.insert(k.clone(), serde_json::Value::String(v.clone()));
+                *changed = true;
             }
-            let Some(expanded) = expand_root_override_spec(workspace_root_pkg, key, value) else {
-                continue;
-            };
-            target.insert(key.clone(), serde_json::Value::String(expanded));
-            *changed = true;
         }
     };
 
-    if !root_overrides.is_empty() {
-        let entry = root_obj
-            .entry("overrides".to_string())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if let Some(map) = entry.as_object_mut() {
-            merge_string_map(map, root_overrides, &mut changed);
+    let insert_nested = |root_obj: &mut serde_json::Map<String, serde_json::Value>,
+                         parent: &str,
+                         child: &str,
+                         entries: &[(String, String)],
+                         changed: &mut bool| {
+        if entries.is_empty() {
+            return;
         }
-    }
-
-    if !root_resolutions.is_empty() {
-        let entry = root_obj
-            .entry("resolutions".to_string())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if let Some(map) = entry.as_object_mut() {
-            merge_string_map(map, root_resolutions, &mut changed);
+        let existing_keys: HashSet<String> = root_obj
+            .get(parent)
+            .and_then(|v| v.as_object())
+            .and_then(|p| p.get(child))
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let to_insert: Vec<&(String, String)> = entries
+            .iter()
+            .filter(|(k, _)| !existing_keys.contains(k))
+            .collect();
+        if to_insert.is_empty() {
+            return;
         }
-    }
-
-    if let Some(lpm_overrides) = root_lpm_overrides
-        && !lpm_overrides.is_empty()
-    {
-        let lpm_entry = root_obj
-            .entry("lpm".to_string())
+        let parent_entry = root_obj
+            .entry(parent.to_string())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if let Some(lpm_obj) = lpm_entry.as_object_mut() {
-            let entry = lpm_obj
-                .entry("overrides".to_string())
+        if let Some(parent_obj) = parent_entry.as_object_mut() {
+            let child_entry = parent_obj
+                .entry(child.to_string())
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if let Some(map) = entry.as_object_mut() {
-                merge_string_map(map, lpm_overrides, &mut changed);
-            }
-        }
-    }
-
-    if let Some(pnpm_overrides) = root_pnpm_overrides
-        && !pnpm_overrides.is_empty()
-    {
-        let pnpm_entry = root_obj
-            .entry("pnpm".to_string())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if let Some(pnpm_obj) = pnpm_entry.as_object_mut() {
-            let entry = pnpm_obj
-                .entry("overrides".to_string())
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if let Some(map) = entry.as_object_mut() {
-                for (key, value) in pnpm_overrides {
-                    let Some(spec) = value.as_str() else {
-                        continue;
-                    };
-                    if map.contains_key(key) {
-                        continue;
-                    }
-                    let Some(expanded) = expand_root_override_spec(workspace_root_pkg, key, spec)
-                    else {
-                        continue;
-                    };
-                    map.insert(key.clone(), serde_json::Value::String(expanded));
-                    changed = true;
+            if let Some(map) = child_entry.as_object_mut() {
+                for (k, v) in to_insert {
+                    map.insert(k.clone(), serde_json::Value::String(v.clone()));
+                    *changed = true;
                 }
             }
         }
-    }
+    };
+
+    insert_top_level(root_obj, "overrides", &expanded.overrides, &mut changed);
+    insert_top_level(root_obj, "resolutions", &expanded.resolutions, &mut changed);
+    insert_nested(
+        root_obj,
+        "lpm",
+        "overrides",
+        &expanded.lpm_overrides,
+        &mut changed,
+    );
+    insert_nested(
+        root_obj,
+        "pnpm",
+        "overrides",
+        &expanded.pnpm_overrides,
+        &mut changed,
+    );
 
     if changed {
         let mut rendered = serde_json::to_string_pretty(&doc).map_err(|e| {
@@ -351,10 +508,20 @@ fn filter_lockfile_to_peer_providers(
     (!filtered.packages.is_empty()).then_some(filtered)
 }
 
+#[cfg(test)]
 pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
     member_dir: &Path,
     provider_source_dirs: &[PathBuf],
     output_dir: &Path,
+) -> Result<Option<PrunedDeployLockfile>, LpmError> {
+    write_pruned_deploy_lockfile_with_overrides(member_dir, provider_source_dirs, output_dir, None)
+}
+
+pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_with_overrides(
+    member_dir: &Path,
+    provider_source_dirs: &[PathBuf],
+    output_dir: &Path,
+    precomputed_overrides: Option<&ExpandedRootOverrides>,
 ) -> Result<Option<PrunedDeployLockfile>, LpmError> {
     let workspace = lpm_workspace::discover_workspace(member_dir)
         .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
@@ -363,7 +530,15 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
                 "deploy: source must be inside a workspace (no workspace found)".into(),
             )
         })?;
-    propagate_workspace_root_overrides_to_output(&workspace.root_package, output_dir)?;
+    let owned_overrides;
+    let expanded_overrides = match precomputed_overrides {
+        Some(existing) => existing,
+        None => {
+            owned_overrides = expand_all_workspace_root_overrides(&workspace.root_package)?;
+            &owned_overrides
+        }
+    };
+    propagate_workspace_root_overrides_to_output(expanded_overrides, output_dir)?;
 
     let source_lockfile_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
     if !source_lockfile_path.is_file() {
@@ -1115,4 +1290,88 @@ fn locked_package_key(package: &lpm_lockfile::LockedPackage) -> (String, String,
         package.version.clone(),
         package.source.clone(),
     )
+}
+
+#[cfg(test)]
+mod override_expansion_tests {
+    use super::*;
+
+    #[test]
+    fn root_override_expansion_matches_installer_precedence_ranges_yarn_selectors_and_fails_on_missing()
+     {
+        let mut root_pkg = lpm_workspace::PackageJson::default();
+        root_pkg
+            .dependencies
+            .insert("ms".to_string(), "2.1.1".to_string());
+        root_pkg
+            .optional_dependencies
+            .insert("ms".to_string(), "2.1.3".to_string());
+        root_pkg.catalogs.insert(
+            "default".to_string(),
+            HashMap::from([("ms".to_string(), "2.1.3".to_string())]),
+        );
+
+        // `optionalDependencies` takes precedence over `dependencies` for `$ms`.
+        assert_eq!(
+            expand_root_override_spec(&root_pkg, "ms", "$ms", false)
+                .unwrap()
+                .as_deref(),
+            Some("2.1.3")
+        );
+
+        // Semver `>=` comparator inside selector must not split on `>`.
+        assert_eq!(
+            expand_root_override_spec(&root_pkg, "ms@>=2.0.0", "catalog:", false)
+                .unwrap()
+                .as_deref(),
+            Some("2.1.3")
+        );
+
+        // Yarn `parent/child` resolution selector resolves catalog entry for `ms`.
+        assert_eq!(
+            expand_root_override_spec(&root_pkg, "debug/ms", "catalog:", true)
+                .unwrap()
+                .as_deref(),
+            Some("2.1.3")
+        );
+
+        // Missing `$dep` and missing catalog entries fail closed instead of dropping silently.
+        assert!(expand_root_override_spec(&root_pkg, "missing", "$missing", false).is_err());
+        assert!(expand_root_override_spec(&root_pkg, "missing", "catalog:", false).is_err());
+    }
+
+    #[test]
+    fn preflight_scans_expanded_root_overrides_for_secrets_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app = root.join("apps/web");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "root",
+                "private": true,
+                "workspaces": ["apps/*"],
+                "dependencies": {
+                    "priv": "https://user:ghp_1234567890abcdefghijklmnopqrstuvwxyz1234@github.com/org/repo.git"
+                },
+                "overrides": {
+                    "priv": "$priv"
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"name":"@acme/web","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let mut scanner = super::super::secret_scan::DeploySecretScan::new();
+        preflight_workspace_lockfile_and_overrides(&app, "@acme/web", Some(&mut scanner)).unwrap();
+        let err = scanner
+            .refuse_findings(root, false)
+            .expect_err("secret-bearing expanded $dep override must be caught before writing");
+        assert!(matches!(err, LpmError::ExitCode(1)), "got: {err:?}");
+    }
 }

@@ -37,7 +37,6 @@ mod tests;
 
 use crate::install_ui;
 use copy::{retarget_internal_node_modules_symlinks, select_member_source, write_member_source};
-use lockfile_prune::write_pruned_deploy_lockfile_if_possible;
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
 use manifest_rewrite::{
@@ -149,6 +148,11 @@ pub async fn run(
     // a refusal leaves the output as it was, and a dry run reports what a
     // deploy would.
     let mut secrets = (!allow_secrets).then(DeploySecretScan::new);
+    let expanded_root_overrides = lockfile_prune::preflight_workspace_lockfile_and_overrides(
+        &plan.member_dir,
+        &member_name,
+        secrets.as_mut(),
+    )?;
     let member = select_member_source(&plan.member_dir, None, secrets.as_mut())?;
     let closure = plan_workspace_dependency_closure(
         &plan.output_dir,
@@ -251,10 +255,11 @@ pub async fn run(
     selection_stats.add(&workspace_selection_stats);
 
     let provider_source_dirs = closure.provider_source_dirs();
-    let pruned_lockfile = write_pruned_deploy_lockfile_if_possible(
+    let pruned_lockfile = lockfile_prune::write_pruned_deploy_lockfile_with_overrides(
         &plan.member_dir,
         &provider_source_dirs,
         &plan.output_dir,
+        Some(&expanded_root_overrides),
     )?;
     let pruned_lockfile_packages = pruned_lockfile
         .as_ref()

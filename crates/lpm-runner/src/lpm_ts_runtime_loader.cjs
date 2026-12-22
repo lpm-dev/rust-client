@@ -167,9 +167,9 @@ function tokenizeNodeOptions(raw) {
       } else {
         current += ch;
       }
-    } else if (ch === '"' || ch === "'") {
+    } else if (ch === '"') {
       quote = ch;
-    } else if (/\s/.test(ch)) {
+    } else if (ch === " ") {
       if (current.length > 0) {
         tokens.push(current);
         current = "";
@@ -1756,11 +1756,7 @@ function resolveSpecifier(specifier, parentURL) {
   if (specifier.startsWith("file:")) {
     return { fileUrl: specifier };
   }
-  if (
-    specifier.startsWith("node:") ||
-    specifier.startsWith("data:") ||
-    (typeof moduleApi.isBuiltin === "function" && moduleApi.isBuiltin(specifier))
-  ) {
+  if (specifier.startsWith("node:") || specifier.startsWith("data:")) {
     return null;
   }
 
