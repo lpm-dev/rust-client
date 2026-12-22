@@ -5586,3 +5586,48 @@ fn workspace_env_contract_fingerprint_is_deterministic_and_masks_dependency_secr
         String::from_utf8_lossy(&root_ok.stderr)
     );
 }
+
+#[test]
+fn workspace_env_contract_generate_succeeds_with_schema_less_consumer_lpm_json() {
+    let project = TempProject::empty(
+        r#"{"name":"ws-root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/db/package.json",
+        r#"{"name":"@acme/db","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/db/lpm.json",
+        r#"{"envSchema":{"vars":{"DATABASE_URL":{"required":true,"format":"url"}}}}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/db":"workspace:*"}}"#,
+    );
+    // Consumer has a valid local lpm.json without an envSchema block.
+    project.write_file("apps/web/lpm.json", r#"{"tasks":{"dev":{"cache":false}}}"#);
+
+    let web_dir = project.path().join("apps/web");
+    let generated = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "generate", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "env generate must succeed with schema-less consumer lpm.json: stdout={} stderr={}",
+        String::from_utf8_lossy(&generated.stdout),
+        String::from_utf8_lossy(&generated.stderr),
+    );
+    let check = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "generate", "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "env generate --check must succeed immediately after generate: stdout={} stderr={}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr),
+    );
+}

@@ -468,6 +468,9 @@ pub fn watch_and_run_until_with_extra_dirs(
                 .with_user_data(RECURSIVE_ROOT_WATCH),
         )
         .map_err(|error| format!("failed to watch directory: {error}"))?;
+    // Watch extra dependency directories non-recursively so sibling `node_modules`,
+    // build outputs, and unreadable subdirectories (e.g. Docker-owned data dirs)
+    // neither exhaust inotify watches nor abort the watcher on Linux.
     let mut watched_extra: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for extra in extra_dirs {
         let Ok(canon) = std::fs::canonicalize(extra) else {
@@ -476,11 +479,12 @@ pub fn watch_and_run_until_with_extra_dirs(
         if canon.starts_with(&watch_dir) || !watched_extra.insert(canon.clone()) {
             continue;
         }
-        let _ = watcher.watch_with(
-            &canon,
-            notify::WatchPathConfig::new(RecursiveMode::Recursive)
-                .with_user_data(RECURSIVE_ROOT_WATCH),
-        );
+        if let Err(error) = watcher.watch(&canon, RecursiveMode::NonRecursive) {
+            tracing::debug!(
+                "file watcher skipped extra directory {}: {error}",
+                canon.display()
+            );
+        }
     }
     run_watch_loop(
         receiver,

@@ -182,7 +182,7 @@ fn generate(
     adapter: lpm_env_codegen::Adapter,
     check: bool,
 ) -> Result<(String, String), Error> {
-    let (snapshot, contract_meta, canonical, artifacts) = {
+    let (snapshot, root_digest, contract_meta, canonical, artifacts) = {
         let local_config = match read_root(project) {
             Ok(root) => Some(
                 lpm_runner::lpm_json::parse_lpm_json_in_detailed(project, &root).map_err(
@@ -215,8 +215,13 @@ fn generate(
             .as_ref()
             .ok_or(Error::Code("env.schema_missing"))?;
         let snapshot = config.env_schema_resolution.clone();
+        let root_digest = config.root_content_digest;
         let contract_meta = config.env_contract_origins.clone();
-        if snapshot.is_none() && contract_meta.is_none() {
+        if snapshot.is_none()
+            && !contract_meta
+                .as_ref()
+                .is_some_and(|meta| !meta.contributing_packages.is_empty())
+        {
             return Err(Error::Code("env.schema_missing"));
         }
         if let Some(service) = &scope.service
@@ -240,7 +245,13 @@ fn generate(
                 },
             },
         )?;
-        (snapshot, contract_meta, selected.canonical, artifacts)
+        (
+            snapshot,
+            root_digest,
+            contract_meta,
+            selected.canonical,
+            artifacts,
+        )
     };
     let fresh = || {
         if let Some(snapshot) = &snapshot {
@@ -251,7 +262,17 @@ fn generate(
             snapshot
                 .verify_dependencies()
                 .map_err(|_| Error::Code("env.source_changed"))?;
-        } else if project.join("lpm.json").exists() {
+        } else if let Some(expected_digest) = root_digest {
+            use sha2::Digest as _;
+            let root = read_root(project).map_err(|_| Error::Code("env.source_changed"))?;
+            let actual: [u8; 32] = sha2::Sha256::digest(root.as_bytes()).into();
+            if actual != expected_digest {
+                return Err(Error::Code("env.source_changed"));
+            }
+        } else if !matches!(
+            std::fs::symlink_metadata(project.join("lpm.json")),
+            Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
             return Err(Error::Code("env.source_changed"));
         }
         if let Some(meta) = &contract_meta {

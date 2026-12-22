@@ -322,8 +322,8 @@ pub(super) fn resolve_and_load_env(
     explicit_mode: Option<&str>,
     policy: dotenv::OverridePolicy,
 ) -> Result<LoadedEnv, LpmError> {
-    let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
-        .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::EnvValidation)?;
     resolve_and_load_env_with_config(
         project_dir,
         script_name,

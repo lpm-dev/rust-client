@@ -30,7 +30,11 @@ pub(super) fn schema_definition(
                     "fingerprint": hex::encode(effective.fingerprint),
                     "diagnostics": [],
                 });
-                if let Some(meta) = effective.contract_origins.as_ref() {
+                if let Some(meta) = effective
+                    .contract_origins
+                    .as_ref()
+                    .filter(|meta| !meta.contributing_packages.is_empty())
+                {
                     payload["workspaceDependencies"] =
                         serde_json::json!(meta.contributing_packages);
                     payload["declaredBy"] = serde_json::json!(meta.var_origins);

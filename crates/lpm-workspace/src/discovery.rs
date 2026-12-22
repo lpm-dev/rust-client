@@ -196,44 +196,8 @@ pub fn discover_workspace(start_dir: &Path) -> Result<Option<Workspace>, Workspa
 #[derive(Debug, Clone)]
 pub struct EnvContractWorkspace {
     pub workspace: Workspace,
-    pub unreadable_members: HashMap<PathBuf, String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct EnvContractMemberManifest {
-    name: Option<String>,
-    version: Option<String>,
-    #[serde(default)]
-    dependencies: HashMap<String, String>,
-    #[serde(default)]
-    optional_dependencies: HashMap<String, String>,
-    #[serde(default)]
-    peer_dependencies: HashMap<String, String>,
-    #[serde(default)]
-    peer_dependencies_meta: HashMap<String, crate::package_json::PeerDependencyMeta>,
-}
-
-fn parse_env_contract_member(
-    content: &str,
-    display_path: &Path,
-) -> Result<PackageJson, WorkspaceError> {
-    let parsed: EnvContractMemberManifest =
-        serde_json::from_str(lpm_common::strip_utf8_bom_str(content)).map_err(|error| {
-            WorkspaceError::Parse(format!(
-                "failed to parse {}: {error}",
-                display_path.display()
-            ))
-        })?;
-    Ok(PackageJson {
-        name: parsed.name,
-        version: parsed.version,
-        dependencies: parsed.dependencies,
-        optional_dependencies: parsed.optional_dependencies,
-        peer_dependencies: parsed.peer_dependencies,
-        peer_dependencies_meta: parsed.peer_dependencies_meta,
-        ..PackageJson::default()
-    })
+    pub unreadable_members: std::collections::BTreeMap<PathBuf, String>,
+    pub unreadable_member_names: std::collections::BTreeMap<String, Vec<PathBuf>>,
 }
 
 fn read_env_contract_member(
@@ -242,11 +206,21 @@ fn read_env_contract_member(
     canonical_root: &std::sync::OnceLock<PathBuf>,
     pkg_json_path: &Path,
     allow_symlink_in_root: bool,
-) -> Result<Option<WorkspaceMember>, WorkspaceError> {
+) -> Result<Option<WorkspaceMember>, (WorkspaceError, Option<String>)> {
     let member_dir = pkg_json_path
         .parent()
         .expect("workspace manifest has a parent")
         .to_path_buf();
+    let parse_with_fallback_name = |content: &str| {
+        crate::package_json::parse_env_contract_package_json(content, pkg_json_path).map_err(
+            |err| {
+                (
+                    err,
+                    crate::package_json::extract_lossy_package_name(content),
+                )
+            },
+        )
+    };
     if !allow_symlink_in_root
         && let Some(root_dir) = open_root
         && let Ok(relative_member_dir) = member_dir.strip_prefix(root)
@@ -261,7 +235,7 @@ fn read_env_contract_member(
                     false,
                 ) {
                     Ok(Some((content, _))) => {
-                        let package = parse_env_contract_member(&content, pkg_json_path)?;
+                        let package = parse_with_fallback_name(&content)?;
                         return Ok(Some(WorkspaceMember {
                             path: member_dir,
                             package,
@@ -274,10 +248,10 @@ fn read_env_contract_member(
                                 return Ok(None);
                             }
                             Ok(meta) if metadata_is_link_or_reparse(&meta) => {}
-                            _ => return Err(WorkspaceError::Io(io_msg)),
+                            _ => return Err((WorkspaceError::Io(io_msg), None)),
                         }
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err((error, None)),
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -285,10 +259,13 @@ fn read_env_contract_member(
                 if error.kind() == std::io::ErrorKind::NotADirectory
                     || relative_path_has_link_or_non_dir(root_dir, relative_member_dir) => {}
             Err(error) => {
-                return Err(WorkspaceError::Io(format!(
-                    "failed to open workspace directory {} safely: {error}",
-                    relative_member_dir.display()
-                )));
+                return Err((
+                    WorkspaceError::Io(format!(
+                        "failed to open workspace directory {} safely: {error}",
+                        relative_member_dir.display()
+                    )),
+                    None,
+                ));
             }
         }
         let root_canon = canonical_root
@@ -297,10 +274,13 @@ fn read_env_contract_member(
             Ok(canonical) => canonical,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                return Err(WorkspaceError::Io(format!(
-                    "failed to inspect {}: {error}",
-                    pkg_json_path.display()
-                )));
+                return Err((
+                    WorkspaceError::Io(format!(
+                        "failed to inspect {}: {error}",
+                        pkg_json_path.display()
+                    )),
+                    None,
+                ));
             }
         };
         let Ok(canonical_rel) = canonical_match.strip_prefix(root_canon) else {
@@ -310,7 +290,9 @@ fn read_env_contract_member(
             return Ok(None);
         };
         let canonical_parent = canonical_rel.parent().unwrap_or(Path::new(""));
-        let Some(directory) = open_relative_directory(root_dir, canonical_parent)? else {
+        let Some(directory) =
+            open_relative_directory(root_dir, canonical_parent).map_err(|e| (e, None))?
+        else {
             return Ok(None);
         };
         let Some((content, _)) = read_text_from_open_dir_with_metadata(
@@ -319,30 +301,34 @@ fn read_env_contract_member(
             pkg_json_path,
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
             false,
-        )?
+        )
+        .map_err(|e| (e, None))?
         else {
             return Ok(None);
         };
-        let package = parse_env_contract_member(&content, pkg_json_path)?;
+        let package = parse_with_fallback_name(&content)?;
         return Ok(Some(WorkspaceMember {
             path: member_dir,
             package,
         }));
     }
-    let content = lpm_common::read_text_file_capped(
-        pkg_json_path,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )
-    .map_err(|error| match error {
-        lpm_common::BoundedReadError::NotFound { .. } => {
-            WorkspaceError::NotFound(pkg_json_path.display().to_string())
-        }
-        other => WorkspaceError::Io(format!(
-            "failed to read {}: {other}",
-            pkg_json_path.display()
-        )),
-    })?;
-    let package = parse_env_contract_member(&content, pkg_json_path)?;
+    let content =
+        lpm_common::read_text_file_capped(pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .map_err(|error| {
+                (
+                    match error {
+                        lpm_common::BoundedReadError::NotFound { .. } => {
+                            WorkspaceError::NotFound(pkg_json_path.display().to_string())
+                        }
+                        other => WorkspaceError::Io(format!(
+                            "failed to read {}: {other}",
+                            pkg_json_path.display()
+                        )),
+                    },
+                    None,
+                )
+            })?;
+    let package = parse_with_fallback_name(&content)?;
     Ok(Some(WorkspaceMember {
         path: member_dir,
         package,
@@ -393,7 +379,9 @@ pub fn discover_workspace_for_env_contracts(
         .ok();
 
     let mut members = Vec::with_capacity(matched_manifests.len());
-    let mut unreadable_members = HashMap::new();
+    let mut unreadable_members = std::collections::BTreeMap::new();
+    let mut unreadable_member_names: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for (pkg_json_path, needs_canonical) in matched_manifests {
         let must_canonicalize = needs_canonical || open_root.is_none();
         if must_canonicalize {
@@ -417,9 +405,15 @@ pub fn discover_workspace_for_env_contracts(
         ) {
             Ok(Some(member)) => members.push(member),
             Ok(None) => {}
-            Err(error) => {
+            Err((error, recovered_name)) => {
                 if is_same_directory(&member_dir, start_dir) {
                     return Err(error);
+                }
+                if let Some(name) = recovered_name {
+                    unreadable_member_names
+                        .entry(name)
+                        .or_default()
+                        .push(member_dir.clone());
                 }
                 unreadable_members.insert(member_dir, error.to_string());
             }
@@ -433,6 +427,7 @@ pub fn discover_workspace_for_env_contracts(
             members,
         },
         unreadable_members,
+        unreadable_member_names,
     }))
 }
 

@@ -2417,6 +2417,98 @@ impl<'de> Deserialize<'de> for StreamedUnshadowedPeerDeps<'de> {
     }
 }
 
+/// Lossy lightweight `package.json` projection for workspace `envSchema`
+/// contract discovery. Matches [`PackageJson`]'s tolerant field decoding for
+/// `name`, `version`, `dependencies`, `optionalDependencies`,
+/// `peerDependencies`, and `peerDependenciesMeta` without allocating unrelated
+/// manifest sections.
+pub(crate) fn parse_env_contract_package_json(
+    content: &str,
+    display_path: &Path,
+) -> Result<PackageJson, WorkspaceError> {
+    struct EnvContractManifest(PackageJson);
+    impl<'de> Deserialize<'de> for EnvContractManifest {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = EnvContractManifest;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a package.json object")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut pkg = PackageJson::default();
+                    while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                        match key.0.as_ref() {
+                            "name" => pkg.name = map.next_value::<LossyOptionalString>()?.0,
+                            "version" => pkg.version = map.next_value::<LossyOptionalString>()?.0,
+                            "dependencies" => {
+                                pkg.dependencies = map.next_value::<LossyStringMap>()?.0;
+                            }
+                            "optionalDependencies" => {
+                                pkg.optional_dependencies = map.next_value::<LossyStringMap>()?.0;
+                            }
+                            "peerDependencies" => {
+                                pkg.peer_dependencies = map.next_value::<LossyStringMap>()?.0;
+                            }
+                            "peerDependenciesMeta" => {
+                                pkg.peer_dependencies_meta =
+                                    map.next_value::<LossyPeerMetaMap>()?.0;
+                            }
+                            _ => {
+                                let _ = map.next_value::<ValidatedIgnoredJson>()?;
+                            }
+                        }
+                    }
+                    Ok(EnvContractManifest(pkg))
+                }
+            }
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+
+    let parsed: EnvContractManifest =
+        serde_json::from_str(strip_utf8_bom_str(content)).map_err(|error| {
+            WorkspaceError::Parse(format!(
+                "failed to parse {}: {error}",
+                display_path.display()
+            ))
+        })?;
+    Ok(parsed.0)
+}
+
+/// Best-effort extraction of the `"name"` string field from a malformed
+/// `package.json` so plain-range dependency resolution can still detect when
+/// an unreadable sibling matches a declared dependency name.
+pub(crate) fn extract_lossy_package_name(content: &str) -> Option<String> {
+    let text = strip_utf8_bom_str(content);
+    let mut rest = text;
+    while let Some(idx) = rest.find("\"name\"") {
+        let after_key = rest[idx + "\"name\"".len()..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let after_ws = after_colon.trim_start();
+            if after_ws.starts_with('"') {
+                // Parse just the JSON string literal starting at `after_ws`.
+                let mut de = serde_json::Deserializer::from_str(after_ws);
+                if let Ok(name) = String::deserialize(&mut de)
+                    && !name.is_empty()
+                {
+                    return Some(name);
+                }
+            }
+        }
+        rest = &rest[idx + "\"name\"".len()..];
+    }
+    None
+}
+
 /// Fast byte pre-scan before [`parse_name_and_bin_field`] or [`parse_bin_field`].
 ///
 /// Returns `false` only when the raw JSON bytes cannot contain a `"bin"` key
