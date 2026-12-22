@@ -41,49 +41,41 @@ if ! printf '%s\n' "$load_commands" | awk '
 	exit 1
 fi
 
-# Every linked Apple system or private framework (normal, weak, reexport, or
-# upward) must use delay-init, and all four expected frameworks must be present
-# as validated delay-init load commands so no dependency can pull CoreFoundation
-# into startup initializers eagerly.
-if ! printf '%s\n' "$load_commands" | awk '
-	BEGIN {
-		req["/System/Library/Frameworks/CoreFoundation.framework/"] = 0
-		req["/System/Library/Frameworks/Security.framework/"] = 0
-		req["/System/Library/Frameworks/CoreServices.framework/"] = 0
-		req["/System/Library/Frameworks/LocalAuthentication.framework/"] = 0
-	}
-	function check_block() {
-		if (in_dylib && is_framework) {
-			if (!delayed) {
-				printf "error: eagerly linked Apple framework without delay-init: %s\n", fw_name > "/dev/stderr"
-				bad++
-			} else {
-				for (prefix in req) {
-					if (index(fw_name, prefix) == 1) {
-						req[prefix]++
-					}
-				}
-			}
-		}
-	}
-	/^Load command / { check_block(); in_dylib = 0; is_framework = 0; delayed = 0; fw_name = "" }
-	/cmd LC_(LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD)_DYLIB$/ { in_dylib = 1 }
-	in_dylib && /\/System\/Library\/(Frameworks|PrivateFrameworks)\/[^[:space:]]+\.framework\// {
-		is_framework = 1
-		fw_name = $2
-	}
-	in_dylib && /options delay-init/ { delayed = 1 }
-	END {
-		check_block()
-		for (prefix in req) {
-			if (req[prefix] == 0) {
-				printf "error: missing expected delay-init load command for %s\n", prefix > "/dev/stderr"
-				bad++
-			}
-		}
-		exit(bad == 0 ? 0 : 1)
-	}
-'; then
+# The release's linker script delays every framework, or none where that isn't
+# safe, and never on Intel. A single one loaded normally would open
+# CoreFoundation at the start of every command.
+frameworks="$(printf '%s\n' "$load_commands" | awk '
+	function finish() { if (name != "") print (delayed ? "delayed" : "normal"), name }
+	/^Load command / { finish(); name = ""; delayed = 0 }
+	/^ +name \/System\/Library\/(Private)?Frameworks\// { name = $2 }
+	/^ +options .*delay-init/ { delayed = 1 }
+	END { finish() }
+')"
+architecture="$(lipo -archs "$1")"
+if ! grep -q '^delayed ' <<<"$frameworks"; then
+	if [ "$architecture" = arm64 ]; then
+		slower="$1 loads every framework at start-up, so every command starts about 2 ms later, because delaying them wasn't safe in this build. The linker script's output says why."
+		if [ "${REQUIRE_DELAYED_FRAMEWORKS:-false}" = true ]; then
+			echo "::error title=macOS start-up::$slower To release it anyway, set the repository variable ALLOW_SLOWER_MACOS_START to true."
+			exit 1
+		fi
+		echo "::warning title=macOS start-up::$slower"
+	fi
+	echo "$1 loads its frameworks normally"
+	exit 0
+fi
+if [ "$architecture" != arm64 ]; then
+	echo "error: $1 delays a framework, which breaks $architecture code" >&2
 	exit 1
 fi
-echo "All linked Apple frameworks (including CoreFoundation, Security, CoreServices, LocalAuthentication) use delay-init with minos >= 15.0 in $1"
+if grep '^normal ' <<<"$frameworks" >&2; then
+	echo "error: $1 delays some frameworks but loads these at start-up" >&2
+	exit 1
+fi
+for framework in CoreFoundation Security CoreServices LocalAuthentication; do
+	if ! grep -q "^delayed .*/$framework.framework/" <<<"$frameworks"; then
+		echo "error: $1 doesn't link $framework" >&2
+		exit 1
+	fi
+done
+echo "Every framework that $1 links is delayed"

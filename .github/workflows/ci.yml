@@ -333,6 +333,7 @@ jobs:
         run: |
           node scripts/release/pgo-train.mjs --self-test
           node scripts/release/macos-order-linker.mjs --self-test
+          node scripts/release/check-macos-delay-load.mjs --self-test
           bash scripts/release/test-bolt-optimize.sh
 
       - name: PGO metadata-parity regression test
@@ -628,7 +629,7 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'macos-build-checks')
     name: macOS clippy, release warnings, keychain and app bundle checks
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 60
     steps: &macos-build-checks-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -663,6 +664,9 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo check --locked --release -p lpm-cli -p lpm-sandbox --bins
 
+      - name: Refuse programs that delaying a framework breaks
+        run: node scripts/ci/test-macos-delay-load.mjs
+
       - name: Assemble and validate unsigned macOS app bundle
         run: |
           set -euo pipefail
@@ -689,7 +693,7 @@ jobs:
     needs: macos-build-checks
     if: ${{ !cancelled() && needs.macos-build-checks.result == 'abandoned' }}
     name: macOS clippy, release warnings, keychain and app bundle checks (retry)
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 60
     steps: *macos-build-checks-steps
 

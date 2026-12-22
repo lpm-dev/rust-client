@@ -383,6 +383,7 @@ jobs:
         run: |
           node scripts/release/pgo-train.mjs --self-test
           node scripts/release/macos-order-linker.mjs --self-test
+          node scripts/release/check-macos-delay-load.mjs --self-test
           bash scripts/release/test-bolt-optimize.sh
 
       - name: Portable env decoder regression
@@ -524,8 +525,9 @@ jobs:
             binary: lpm-darwin-x64
             bundle_platform: darwin-x64
             timeout_minutes: 240
+          # Only Xcode 27 and later can delay the frameworks this build uses.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: xcode-27
             binary: lpm-darwin-arm64
             bundle_platform: darwin-arm64
             timeout_minutes: 300
@@ -628,6 +630,7 @@ jobs:
         if: matrix.target != 'x86_64-unknown-linux-musl' && matrix.portable_glibc != true
         env:
           MATRIX_TARGET: ${{ matrix.target }}
+          REQUIRE_DELAYED_FRAMEWORKS: ${{ needs.release-metadata.outputs.channel == 'stable' && vars.ALLOW_SLOWER_MACOS_START != 'true' }}
         run: |
           set -euo pipefail
           PGO_DIR="$RUNNER_TEMP/pgo"
@@ -652,7 +655,6 @@ jobs:
 
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
-            LPM_DISABLE_MACOS_DELAY_LOAD=1 \
             RUSTFLAGS="$PASS1_RUSTFLAGS" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin
 
@@ -684,42 +686,7 @@ jobs:
           if [[ "$MATRIX_TARGET" == *-apple-darwin ]]; then
             SMOKE_BIN="$PWD/target/${MATRIX_TARGET}/release/lpm-rs"
             bash scripts/ci/check-macos-ui-frameworks.sh "$SMOKE_BIN"
-            SMOKE_DIR="$(mktemp -d)"
-            mkdir -p "$SMOKE_DIR/home" "$SMOKE_DIR/proj"
-            printf '{"name":"delay-load-smoke","version":"0.1.0"}\n' > "$SMOKE_DIR/proj/package.json"
-            printf '{"vault":"delay-load-probe-00000000"}\n' > "$SMOKE_DIR/proj/lpm.json"
-            printf '{"version":1,"credentials":{"41c1b09ae272839b0a1fd749b7a4aa267af0170297f6b5b887c2b1157efb9c93":{"state":"active","backend":"shared_keychain","credential_digest":"0000000000000000000000000000000000000000000000000000000000000000","stale_file_cleanup_pending":false,"legacy_keychain_cleanup_pending":false}}}\n' > "$SMOKE_DIR/home/.credential-authority.json"
-
-            # Verify --version keeps CoreFoundation deferred.
-            VERSION_OUT="$(env -i PATH="$PATH" DYLD_PRINT_INITIALIZERS=1 "$SMOKE_BIN" --version 2>&1)"
-            if [[ "$VERSION_OUT" == *"CoreFoundation.framework"* ]]; then
-              echo "error: --version eagerly initialized CoreFoundation.framework" >&2
-              printf '%s\n' "$VERSION_OUT" >&2
-              rm -rf "$SMOKE_DIR"
-              exit 1
-            fi
-
-            # Verify delayed LocalAuthentication initializes cleanly on both lpm-auth and lpm-vault paths.
-            WHOAMI_RC=0
-            WHOAMI_OUT="$(cd "$SMOKE_DIR/proj" && env -i PATH="$PATH" HOME="$SMOKE_DIR/home" LPM_HOME="$SMOKE_DIR/home" LPM_NO_UPDATE_CHECK=1 LPM_DISABLE_TELEMETRY=1 "$SMOKE_BIN" whoami --json 2>&1)" || WHOAMI_RC=$?
-            if [[ "$WHOAMI_RC" -eq 101 || "$WHOAMI_RC" -ge 126 || "$WHOAMI_OUT" == *"LAContext"* || "$WHOAMI_OUT" == *"keychain access panicked"* ]] || \
-               [[ "$WHOAMI_OUT" != *'"error_code": "credential_storage"'* && "$WHOAMI_OUT" != *'"error_code": "credential_storage_locked"'* && "$WHOAMI_OUT" != *'"success": true'* ]]; then
-              echo "error: delayed LocalAuthentication smoke failed for whoami (rc=$WHOAMI_RC)" >&2
-              printf '%s\n' "$WHOAMI_OUT" >&2
-              rm -rf "$SMOKE_DIR"
-              exit 1
-            fi
-
-            ENV_RC=0
-            ENV_OUT="$(cd "$SMOKE_DIR/proj" && env -i PATH="$PATH" HOME="$SMOKE_DIR/home" LPM_HOME="$SMOKE_DIR/home" LPM_NO_UPDATE_CHECK=1 LPM_DISABLE_TELEMETRY=1 "$SMOKE_BIN" env list --json 2>&1)" || ENV_RC=$?
-            if [[ "$ENV_RC" -eq 101 || "$ENV_RC" -ge 126 || "$ENV_OUT" == *"LAContext"* || "$ENV_OUT" == *"panicked"* ]] || \
-               [[ "$ENV_OUT" != *'"error_code": "env"'* && "$ENV_OUT" != *'"success": true'* ]]; then
-              echo "error: delayed LocalAuthentication smoke failed for env list (rc=$ENV_RC)" >&2
-              printf '%s\n' "$ENV_OUT" >&2
-              rm -rf "$SMOKE_DIR"
-              exit 1
-            fi
-            rm -rf "$SMOKE_DIR"
+            bash scripts/ci/smoke-macos-frameworks.sh "$SMOKE_BIN"
           fi
 
       - name: Preserve app-bundle macOS binary
@@ -2027,6 +1994,21 @@ jobs:
           --tarballs npm-release-packages
           --platform "$MATRIX_PLATFORM"
           --version "$PACKED_VERSION"
+
+      # The build ran these on the newest macOS. This is the oldest LPM supports.
+      # Signed for release, the program wouldn't say which frameworks it opens.
+      - name: Open the frameworks that the macOS program delays
+        if: runner.os == 'macOS'
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/macos-package"
+          mkdir "$package"
+          tar -xzf npm-release-packages/*cli-"$MATRIX_PLATFORM"-*.tgz -C "$package"
+          cp "$package/package/LPM CLI.app/Contents/MacOS/lpm-rs" "$RUNNER_TEMP/lpm-rs"
+          codesign --force --sign - "$RUNNER_TEMP/lpm-rs"
+          bash scripts/ci/smoke-macos-frameworks.sh "$RUNNER_TEMP/lpm-rs"
 
       - name: Install and execute exact npm tarballs on Windows
         if: runner.os == 'Windows'
