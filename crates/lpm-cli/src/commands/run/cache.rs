@@ -1950,6 +1950,32 @@ mod tests {
 
     #[test]
     fn task_cache_key_ignores_per_run_deps_verified_and_pm_policy_markers() {
+        struct MarkerGuard {
+            prev_deps: Option<String>,
+            prev_pm: Option<String>,
+        }
+        impl Drop for MarkerGuard {
+            fn drop(&mut self) {
+                match self.prev_deps.take() {
+                    Some(v) => lpm_runner::script::set_verified_deps_marker(v),
+                    None => lpm_runner::script::clear_verified_deps_marker(),
+                }
+                match self.prev_pm.take() {
+                    Some(v) => lpm_runner::script::set_pm_warned_marker(v),
+                    None => lpm_runner::script::clear_pm_warned_marker(),
+                }
+            }
+        }
+
+        let _env_lock = crate::test_env::ScopedEnv::set(std::iter::empty::<(
+            &'static str,
+            std::ffi::OsString,
+        )>());
+        let _marker_guard = MarkerGuard {
+            prev_deps: lpm_runner::script::verified_deps_marker(),
+            prev_pm: lpm_runner::script::pm_warned_marker(),
+        };
+
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join("package.json"),
@@ -1964,6 +1990,7 @@ mod tests {
         let hint = lpm_runner::bin_path::ManagedRuntimeHint::default();
 
         lpm_runner::script::set_verified_deps_marker("v1:111111:stamp-a".to_string());
+        lpm_runner::script::clear_pm_warned_marker();
         let ctx_a = prepare_cache_context_with_config(
             project.path(),
             None,
@@ -1994,7 +2021,6 @@ mod tests {
         .unwrap()
         .expect("cache context b");
 
-        lpm_runner::script::clear_verified_deps_marker();
         assert_eq!(
             ctx_a.cache_key, ctx_b.cache_key,
             "per-run LPM_DEPS_VERIFIED / LPM_PM_POLICY_WARNED markers must not split task cache keys"

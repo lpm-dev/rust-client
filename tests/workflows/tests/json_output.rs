@@ -2701,7 +2701,7 @@ fn workspace_impact_json_contract_traces_all_four_edges_and_focus_warning() {
         }
       ],
       "recommended_verify": "lpm verify --filter @acme/admin --filter @acme/web --filter @acme/core --json",
-      "focus_warning": "active focus excludes 1 affected member(s) (@acme/admin). Expand with: lpm workspace focus '...@acme/core'"
+      "focus_warning": "active focus excludes 1 affected member(s) (@acme/admin). Expand with: lpm workspace focus @acme/web @acme/admin"
     }
     "###);
 }

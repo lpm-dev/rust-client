@@ -2,11 +2,12 @@
 //! reverse impact analysis across all 4 module edge classes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use lpm_ast::edges::{
-    EdgeResolutionVia, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget, resolve_edge_targets,
-    resolve_member_relative_to_workspace, scan_member_edges_checked,
+    EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget,
+    resolve_edge_targets_with_root, resolve_member_relative_to_workspace, run_in_scan_pool,
+    scan_member_edges_with_options,
 };
 use lpm_common::{LpmError, sanitize_terminal_inline};
 use lpm_task::graph::WorkspaceGraph;
@@ -40,6 +41,8 @@ pub struct WorkspaceImpactReport {
     pub recommended_verify: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus_warning: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -67,6 +70,12 @@ pub struct ImpactMemberSummary {
     pub path: String,
     pub reason: &'static str,
     pub in_focus: bool,
+}
+
+#[derive(Debug, Clone)]
+struct InternalFileEdge {
+    reference: ImpactFileReference,
+    src_member_idx: Option<usize>,
 }
 
 pub fn run_impact(cwd: &Path, raw_target: &str, json_output: bool) -> Result<(), LpmError> {
@@ -104,7 +113,7 @@ pub fn compute_workspace_impact(
     }
 
     let canonical_root = workspace.root.canonicalize().map_err(LpmError::Io)?;
-    let (target_canonical, target_rel_posix, target_is_dir) =
+    let (target_rel_posix, target_is_dir) =
         resolve_target_under_workspace(&canonical_root, cwd, raw_target)?;
 
     let graph = WorkspaceGraph::from_workspace(workspace);
@@ -115,32 +124,88 @@ pub fn compute_workspace_impact(
         .iter()
         .map(|member| relative_posix_path(&canonical_root, &member.path))
         .collect();
+    let root_name = workspace
+        .root_package
+        .name
+        .clone()
+        .unwrap_or_else(|| "root".to_string());
+    let root_is_member = member_rel_dirs.iter().any(|rel| rel == ".");
 
     let owning_member_idx = find_owning_member_index(&member_rel_dirs, &target_rel_posix);
 
-    // Scan every workspace member in parallel (backed by member-sharded binary cache).
-    let scans: Vec<MemberEdgeScan> = if workspace.members.len() >= 4 {
-        workspace
-            .members
-            .par_iter()
-            .map(|member| {
-                scan_member_edges_checked(&member.path).map_err(|error| {
-                    LpmError::Io(std::io::Error::new(
-                        error.kind(),
-                        format!(
-                            "failed to scan source edges in {}: {error}",
-                            member.path.display()
-                        ),
-                    ))
+    // Precompute nested child-member subdirs per member so parent members and
+    // the workspace root never double-scan nested workspace members.
+    let nested_children_by_member: Vec<Vec<String>> = member_rel_dirs
+        .iter()
+        .enumerate()
+        .map(|(i, rel)| {
+            member_rel_dirs
+                .iter()
+                .enumerate()
+                .filter_map(|(j, other)| {
+                    if i == j {
+                        return None;
+                    }
+                    if rel == "." {
+                        (other != ".").then(|| other.clone())
+                    } else {
+                        other
+                            .strip_prefix(rel.as_str())
+                            .and_then(|rest| rest.strip_prefix('/'))
+                            .map(str::to_owned)
+                    }
                 })
-            })
-            .collect::<Result<Vec<_>, LpmError>>()?
+                .collect()
+        })
+        .collect();
+
+    // Scan workspace members in a single flat bounded scanner pool with
+    // `allow_parallel: false` per member to prevent nested rayon work-stealing
+    // and FD exhaustion on large monorepos.
+    let member_scans: Vec<MemberEdgeScan> = if workspace.members.len() >= 4 {
+        run_in_scan_pool(|| {
+            workspace
+                .members
+                .par_iter()
+                .enumerate()
+                .map(|(idx, member)| {
+                    let opts = EdgeScanOptions {
+                        workspace_root: Some(&canonical_root),
+                        member_rel_dir: &member_rel_dirs[idx],
+                        allow_parallel: false,
+                        strict: false,
+                        stop_at_nested_packages: true,
+                        excluded_member_subdirs: &nested_children_by_member[idx],
+                        collect_symlinks: false,
+                    };
+                    scan_member_edges_with_options(&member.path, &opts).map_err(|error| {
+                        LpmError::Io(std::io::Error::new(
+                            error.kind(),
+                            format!(
+                                "failed to scan source edges in {}: {error}",
+                                member.path.display()
+                            ),
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, LpmError>>()
+        })?
     } else {
         workspace
             .members
             .iter()
-            .map(|member| {
-                scan_member_edges_checked(&member.path).map_err(|error| {
+            .enumerate()
+            .map(|(idx, member)| {
+                let opts = EdgeScanOptions {
+                    workspace_root: Some(&canonical_root),
+                    member_rel_dir: &member_rel_dirs[idx],
+                    allow_parallel: false,
+                    strict: false,
+                    stop_at_nested_packages: true,
+                    excluded_member_subdirs: &nested_children_by_member[idx],
+                    collect_symlinks: false,
+                };
+                scan_member_edges_with_options(&member.path, &opts).map_err(|error| {
                     LpmError::Io(std::io::Error::new(
                         error.kind(),
                         format!(
@@ -153,72 +218,186 @@ pub fn compute_workspace_impact(
             .collect::<Result<Vec<_>, LpmError>>()?
     };
 
-    // Index all scanned source files by workspace-relative POSIX path.
-    let mut file_owner: HashMap<String, usize> = HashMap::new();
-    let mut exports_by_file: HashMap<String, Vec<String>> = HashMap::new();
-    for (idx, scan) in scans.iter().enumerate() {
-        let rel_dir = &member_rel_dirs[idx];
-        for file in &scan.files {
-            let ws_rel = join_workspace_rel(rel_dir, &file.relative_path);
-            file_owner.insert(ws_rel.clone(), idx);
-            exports_by_file.insert(ws_rel, file.exported_bindings.clone());
+    // Also scan workspace-root source files when the root is not itself a member
+    // (excluding all member subdirectories).
+    let root_scan: Option<MemberEdgeScan> = if !root_is_member {
+        let excluded: Vec<String> = member_rel_dirs
+            .iter()
+            .filter(|r| r.as_str() != ".")
+            .cloned()
+            .collect();
+        let opts = EdgeScanOptions {
+            workspace_root: Some(&canonical_root),
+            member_rel_dir: ".",
+            allow_parallel: false,
+            strict: false,
+            stop_at_nested_packages: true,
+            excluded_member_subdirs: &excluded,
+            collect_symlinks: false,
+        };
+        Some(
+            scan_member_edges_with_options(&workspace.root, &opts).map_err(|error| {
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to scan root source edges in {}: {error}",
+                        workspace.root.display()
+                    ),
+                ))
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    for (idx, scan) in member_scans.iter().enumerate() {
+        for skipped in &scan.skipped_files {
+            warnings.push(format!(
+                "skipped {}: {}",
+                join_workspace_rel(&member_rel_dirs[idx], &skipped.relative_path),
+                skipped.reason
+            ));
+        }
+    }
+    if let Some(ref scan) = root_scan {
+        for skipped in &scan.skipped_files {
+            warnings.push(format!(
+                "skipped {}: {}",
+                skipped.relative_path, skipped.reason
+            ));
         }
     }
 
-    // Index member package names -> member index, plus exported entrypoints.
-    let mut member_by_name: HashMap<&str, usize> = HashMap::new();
-    let mut member_exports_raw: Vec<Option<serde_json::Value>> =
-        Vec::with_capacity(workspace.members.len());
-    for (idx, member) in workspace.members.iter().enumerate() {
-        member_by_name.insert(graph.members[idx].name.as_str(), idx);
-        member_exports_raw.push(read_package_json_value(&member.path));
+    // Index all scanned source files by workspace-relative POSIX path.
+    let mut file_owner: HashMap<String, Option<usize>> = HashMap::new();
+    let mut exports_by_file: HashMap<String, Vec<String>> = HashMap::new();
+    for (idx, scan) in member_scans.iter().enumerate() {
+        let rel_dir = &member_rel_dirs[idx];
+        for file in &scan.files {
+            let ws_rel = join_workspace_rel(rel_dir, &file.relative_path);
+            file_owner.insert(ws_rel.clone(), Some(idx));
+            exports_by_file.insert(ws_rel, file.exported_bindings.clone());
+        }
+    }
+    if let Some(ref scan) = root_scan {
+        for file in &scan.files {
+            file_owner.insert(file.relative_path.clone(), None);
+            exports_by_file.insert(file.relative_path.clone(), file.exported_bindings.clone());
+        }
     }
 
-    // Build reverse file-import adjacency list:
-    // target_ws_file -> Vec<ImpactFileReference>
-    let mut reverse_file_edges: HashMap<String, Vec<ImpactFileReference>> = HashMap::new();
+    // Multi-map member package names -> indices (handles duplicate names cleanly).
+    let mut members_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut member_by_dir: HashMap<&str, usize> = HashMap::new();
+    for (idx, rel_dir) in member_rel_dirs.iter().enumerate() {
+        members_by_name
+            .entry(graph.members[idx].name.as_str())
+            .or_default()
+            .push(idx);
+        member_by_dir.insert(rel_dir.as_str(), idx);
+    }
+
+    // Load root catalogs (`package.json` / `pnpm-workspace.yaml`) to resolve
+    // `catalog:` dependency aliases cleanly.
+    let catalogs = load_workspace_catalogs(&workspace.root);
+
+    // Per-member dependency alias map: local dep key -> target workspace member index.
+    let member_dep_aliases: Vec<HashMap<String, usize>> = workspace
+        .members
+        .iter()
+        .enumerate()
+        .map(|(src_idx, member)| {
+            build_member_dep_alias_map(
+                src_idx,
+                &member.path,
+                &member.package,
+                &canonical_root,
+                &member_by_dir,
+                &members_by_name,
+                &catalogs,
+            )
+        })
+        .collect();
+    let root_dep_aliases = build_member_dep_alias_map(
+        usize::MAX,
+        &workspace.root,
+        &workspace.root_package,
+        &canonical_root,
+        &member_by_dir,
+        &members_by_name,
+        &catalogs,
+    );
+
+    // Build reverse file-import adjacency list + AST member reverse edges.
+    let mut reverse_file_edges: HashMap<String, Vec<InternalFileEdge>> = HashMap::new();
     let mut member_ast_reverse_edges: Vec<BTreeSet<usize>> =
         vec![BTreeSet::new(); workspace.members.len()];
+    let mut probe_buf = String::with_capacity(128);
+    let mut entry_cache: HashMap<(usize, Option<String>), Vec<String>> = HashMap::new();
 
-    for (src_idx, scan) in scans.iter().enumerate() {
-        let src_rel_dir = &member_rel_dirs[src_idx];
-        let src_member_name = &graph.members[src_idx].name;
+    // Helper closure to ingest one scanned directory (either a member or root).
+    let mut ingest_scan = |src_idx: Option<usize>,
+                           src_rel_dir: &str,
+                           src_member_name: &str,
+                           scan: &MemberEdgeScan,
+                           dep_aliases: &HashMap<String, usize>| {
         for file in &scan.files {
             let src_ws_file = join_workspace_rel(src_rel_dir, &file.relative_path);
             for edge in &file.edges {
-                let resolved_targets = resolve_edge_targets(src_rel_dir, edge, scan);
+                let resolved_targets =
+                    resolve_edge_targets_with_root(src_rel_dir, edge, scan, Some(&canonical_root));
                 for target in resolved_targets {
                     match target {
                         WorkspaceEdgeTarget::WorkspacePath {
                             workspace_rel_path,
                             via,
                         } => {
-                            if let Some(resolved_file) =
-                                probe_workspace_file(&workspace_rel_path, &file_owner)
-                            {
+                            let resolved_file = probe_workspace_file(
+                                &workspace_rel_path,
+                                &file_owner,
+                                &mut probe_buf,
+                            )
+                            .or_else(|| {
+                                // Allow direct non-JS/TS asset targets (e.g. `data.json`).
+                                (!target_is_dir && workspace_rel_path == target_rel_posix)
+                                    .then(|| workspace_rel_path.clone())
+                            });
+                            if let Some(resolved_file) = resolved_file {
                                 if resolved_file == src_ws_file {
                                     continue;
                                 }
-                                if let Some(&dst_idx) = file_owner.get(&resolved_file)
-                                    && dst_idx != src_idx
+                                if let Some(s_idx) = src_idx
+                                    && let Some(Some(dst_idx)) = file_owner.get(&resolved_file)
+                                    && *dst_idx != s_idx
                                 {
-                                    member_ast_reverse_edges[dst_idx].insert(src_idx);
+                                    member_ast_reverse_edges[*dst_idx].insert(s_idx);
+                                } else if let Some(s_idx) = src_idx
+                                    && let Some(dst_idx) =
+                                        find_owning_member_index(&member_rel_dirs, &resolved_file)
+                                    && dst_idx != s_idx
+                                {
+                                    member_ast_reverse_edges[dst_idx].insert(s_idx);
                                 }
                                 reverse_file_edges.entry(resolved_file).or_default().push(
-                                    ImpactFileReference {
-                                        file: src_ws_file.clone(),
-                                        member: src_member_name.clone(),
-                                        line: edge.line,
-                                        specifier: edge.specifier.clone(),
-                                        edge_kind: edge.kind,
-                                        via,
+                                    InternalFileEdge {
+                                        reference: ImpactFileReference {
+                                            file: src_ws_file.clone(),
+                                            member: src_member_name.to_owned(),
+                                            line: edge.line,
+                                            specifier: edge.specifier.clone(),
+                                            edge_kind: edge.kind,
+                                            via,
+                                        },
+                                        src_member_idx: src_idx,
                                     },
                                 );
-                            } else if let Some(dst_idx) =
-                                find_owning_member_index(&member_rel_dirs, &workspace_rel_path)
-                                && dst_idx != src_idx
+                            } else if let Some(s_idx) = src_idx
+                                && let Some(dst_idx) =
+                                    find_owning_member_index(&member_rel_dirs, &workspace_rel_path)
+                                && dst_idx != s_idx
                             {
-                                member_ast_reverse_edges[dst_idx].insert(src_idx);
+                                member_ast_reverse_edges[dst_idx].insert(s_idx);
                             }
                         }
                         WorkspaceEdgeTarget::Package {
@@ -226,32 +405,53 @@ pub fn compute_workspace_impact(
                             subpath,
                             via,
                         } => {
-                            let Some(&dst_idx) = member_by_name.get(package_name.as_str()) else {
+                            let target_indices: Vec<usize> = if let Some(&aliased_idx) =
+                                dep_aliases.get(package_name.as_str())
+                            {
+                                vec![aliased_idx]
+                            } else if let Some(list) = members_by_name.get(package_name.as_str()) {
+                                list.clone()
+                            } else {
                                 continue;
                             };
-                            if dst_idx != src_idx {
-                                member_ast_reverse_edges[dst_idx].insert(src_idx);
-                            }
-                            let entry_files = resolve_member_entrypoint_files(
-                                &member_rel_dirs[dst_idx],
-                                member_exports_raw[dst_idx].as_ref(),
-                                subpath.as_deref(),
-                                &file_owner,
-                            );
-                            for entry_file in entry_files {
-                                if entry_file == src_ws_file {
-                                    continue;
+                            for dst_idx in target_indices {
+                                if let Some(s_idx) = src_idx
+                                    && dst_idx != s_idx
+                                {
+                                    member_ast_reverse_edges[dst_idx].insert(s_idx);
                                 }
-                                reverse_file_edges.entry(entry_file).or_default().push(
-                                    ImpactFileReference {
-                                        file: src_ws_file.clone(),
-                                        member: src_member_name.clone(),
-                                        line: edge.line,
-                                        specifier: edge.specifier.clone(),
-                                        edge_kind: edge.kind,
-                                        via,
-                                    },
-                                );
+                                let cache_key = (dst_idx, subpath.clone());
+                                let entry_files = entry_cache
+                                    .entry(cache_key)
+                                    .or_insert_with(|| {
+                                        resolve_member_entrypoint_files(
+                                            &member_rel_dirs[dst_idx],
+                                            member_scans[dst_idx].package_exports.as_ref(),
+                                            &member_scans[dst_idx].package_entrypoints,
+                                            subpath.as_deref(),
+                                            &file_owner,
+                                            &mut probe_buf,
+                                        )
+                                    })
+                                    .clone();
+                                for entry_file in entry_files {
+                                    if entry_file == src_ws_file {
+                                        continue;
+                                    }
+                                    reverse_file_edges.entry(entry_file).or_default().push(
+                                        InternalFileEdge {
+                                            reference: ImpactFileReference {
+                                                file: src_ws_file.clone(),
+                                                member: src_member_name.to_owned(),
+                                                line: edge.line,
+                                                specifier: edge.specifier.clone(),
+                                                edge_kind: edge.kind,
+                                                via,
+                                            },
+                                            src_member_idx: src_idx,
+                                        },
+                                    );
+                                }
                             }
                         }
                         WorkspaceEdgeTarget::EscapesWorkspace { .. } => {}
@@ -259,20 +459,45 @@ pub fn compute_workspace_impact(
                 }
             }
         }
+    };
+
+    for (src_idx, scan) in member_scans.iter().enumerate() {
+        ingest_scan(
+            Some(src_idx),
+            &member_rel_dirs[src_idx],
+            &graph.members[src_idx].name,
+            scan,
+            &member_dep_aliases[src_idx],
+        );
+    }
+    if let Some(ref scan) = root_scan {
+        ingest_scan(None, ".", &root_name, scan, &root_dep_aliases);
     }
 
-    // Determine seed files inside the target path.
+    // Determine seed files and contained target members.
     let mut seed_files: BTreeSet<String> = BTreeSet::new();
     let mut target_exports: BTreeSet<String> = BTreeSet::new();
+    let mut target_member_indices: BTreeSet<usize> = BTreeSet::new();
+    if let Some(owner_idx) = owning_member_idx {
+        target_member_indices.insert(owner_idx);
+    }
     if target_is_dir {
         let prefix = if target_rel_posix == "." {
             String::new()
         } else {
             format!("{target_rel_posix}/")
         };
-        for file in file_owner.keys() {
+        for (idx, rel_dir) in member_rel_dirs.iter().enumerate() {
+            if prefix.is_empty() || rel_dir == &target_rel_posix || rel_dir.starts_with(&prefix) {
+                target_member_indices.insert(idx);
+            }
+        }
+        for (file, owner) in &file_owner {
             if prefix.is_empty() || file.starts_with(&prefix) {
                 seed_files.insert(file.clone());
+                if let Some(idx) = owner {
+                    target_member_indices.insert(*idx);
+                }
                 if let Some(bindings) = exports_by_file.get(file) {
                     target_exports.extend(bindings.iter().cloned());
                 }
@@ -283,87 +508,115 @@ pub fn compute_workspace_impact(
         if let Some(bindings) = exports_by_file.get(&target_rel_posix) {
             target_exports.extend(bindings.iter().cloned());
         }
+    } else {
+        // Non-JS/TS file (e.g. `data.json`, `.css`, `.vue`) or skipped file:
+        // still seed exact path so direct relative/`#imports` importers are found.
+        seed_files.insert(target_rel_posix.clone());
+        warnings.push(format!(
+            "target `{target_rel_posix}` is not a scanned JS/TS module; file-level impact reflects direct path references only"
+        ));
     }
 
-    // Direct importers: files outside `seed_files` that have an edge directly
-    // into any seed file.
-    let mut direct_set: BTreeSet<ImpactFileReference> = BTreeSet::new();
+    // Direct and transitive file-level reverse BFS.
+    let mut direct_edges: Vec<InternalFileEdge> = Vec::new();
+    let mut direct_seen: BTreeSet<ImpactFileReference> = BTreeSet::new();
     let mut visited_files: HashSet<String> = seed_files.iter().cloned().collect();
     let mut queue: VecDeque<String> = VecDeque::new();
 
     for seed in &seed_files {
         if let Some(refs) = reverse_file_edges.get(seed) {
-            for r in refs {
-                if !seed_files.contains(&r.file) {
-                    direct_set.insert(r.clone());
-                    if visited_files.insert(r.file.clone()) {
-                        queue.push_back(r.file.clone());
+            for edge in refs {
+                if !seed_files.contains(&edge.reference.file) {
+                    if direct_seen.insert(edge.reference.clone()) {
+                        direct_edges.push(edge.clone());
+                    }
+                    if visited_files.insert(edge.reference.file.clone()) {
+                        queue.push_back(edge.reference.file.clone());
                     }
                 }
             }
         }
     }
 
-    let direct_file_paths: HashSet<String> = direct_set.iter().map(|r| r.file.clone()).collect();
-    let mut transitive_set: BTreeSet<ImpactFileReference> = BTreeSet::new();
+    let direct_file_paths: HashSet<String> = direct_seen.iter().map(|r| r.file.clone()).collect();
+    let mut transitive_edges: Vec<InternalFileEdge> = Vec::new();
+    let mut transitive_seen: BTreeSet<ImpactFileReference> = BTreeSet::new();
 
     while let Some(current) = queue.pop_front() {
         if let Some(refs) = reverse_file_edges.get(&current) {
-            for r in refs {
-                if !seed_files.contains(&r.file) && !direct_file_paths.contains(&r.file) {
-                    transitive_set.insert(r.clone());
+            for edge in refs {
+                if !seed_files.contains(&edge.reference.file)
+                    && !direct_file_paths.contains(&edge.reference.file)
+                    && transitive_seen.insert(edge.reference.clone())
+                {
+                    transitive_edges.push(edge.clone());
                 }
-                if visited_files.insert(r.file.clone()) {
-                    queue.push_back(r.file.clone());
+                if visited_files.insert(edge.reference.file.clone()) {
+                    queue.push_back(edge.reference.file.clone());
                 }
             }
         }
     }
 
-    let direct_importers: Vec<ImpactFileReference> = direct_set.into_iter().collect();
-    let transitive_importers: Vec<ImpactFileReference> = transitive_set.into_iter().collect();
+    let direct_importers: Vec<ImpactFileReference> = direct_seen.into_iter().collect();
+    let transitive_importers: Vec<ImpactFileReference> = transitive_seen.into_iter().collect();
 
-    // Build complete package-level reverse adjacency (manifest WorkspaceGraph +
-    // local `link:`/`file:` deps + AST cross-member edges).
-    let mut combined_member_reverse = vec![BTreeSet::new(); workspace.members.len()];
+    // Build separate manifest reverse edges and AST reverse edges so we assign
+    // accurate `manifest_dependent` vs `ast_dependent` reasons.
+    let mut manifest_member_reverse = vec![BTreeSet::new(); workspace.members.len()];
     for (idx, rev_list) in graph.reverse_edges.iter().enumerate() {
-        combined_member_reverse[idx].extend(rev_list.iter().copied());
+        manifest_member_reverse[idx].extend(rev_list.iter().copied());
     }
-    add_local_path_manifest_reverse_edges(
-        workspace,
-        &canonical_root,
-        &member_rel_dirs,
-        &mut combined_member_reverse,
-    );
-    for (idx, ast_revs) in member_ast_reverse_edges.iter().enumerate() {
-        combined_member_reverse[idx].extend(ast_revs.iter().copied());
+    for (src_idx, aliases) in member_dep_aliases.iter().enumerate() {
+        for &dst_idx in aliases.values() {
+            if dst_idx != src_idx {
+                manifest_member_reverse[dst_idx].insert(src_idx);
+            }
+        }
     }
 
-    // Track highest-priority reason per affected member index.
+    // Track highest-priority reason per affected member index, queueing each
+    // member at most once (eliminates duplicate traversal).
     let mut member_reasons: BTreeMap<usize, &'static str> = BTreeMap::new();
     let mut member_queue: VecDeque<usize> = VecDeque::new();
+    let mut queued_members: HashSet<usize> = HashSet::new();
 
-    if let Some(owner_idx) = owning_member_idx {
-        member_reasons.insert(owner_idx, "target");
-        member_queue.push_back(owner_idx);
-    }
-    for r in &direct_importers {
-        if let Some(&idx) = member_by_name.get(r.member.as_str()) {
-            member_reasons.entry(idx).or_insert("direct_import");
+    let mut enqueue_member = |idx: usize, reason: &'static str| {
+        member_reasons.entry(idx).or_insert(reason);
+        if queued_members.insert(idx) {
             member_queue.push_back(idx);
         }
+    };
+
+    for &idx in &target_member_indices {
+        enqueue_member(idx, "target");
     }
-    for r in &transitive_importers {
-        if let Some(&idx) = member_by_name.get(r.member.as_str()) {
-            member_reasons.entry(idx).or_insert("transitive_import");
-            member_queue.push_back(idx);
+    for edge in &direct_edges {
+        if let Some(idx) = edge.src_member_idx {
+            enqueue_member(idx, "direct_import");
         }
     }
+    for edge in &transitive_edges {
+        if let Some(idx) = edge.src_member_idx {
+            enqueue_member(idx, "transitive_import");
+        }
+    }
+
     while let Some(cur) = member_queue.pop_front() {
-        for &rev in &combined_member_reverse[cur] {
+        for &rev in &manifest_member_reverse[cur] {
             if let std::collections::btree_map::Entry::Vacant(slot) = member_reasons.entry(rev) {
                 slot.insert("manifest_dependent");
-                member_queue.push_back(rev);
+                if queued_members.insert(rev) {
+                    member_queue.push_back(rev);
+                }
+            }
+        }
+        for &rev in &member_ast_reverse_edges[cur] {
+            if let std::collections::btree_map::Entry::Vacant(slot) = member_reasons.entry(rev) {
+                slot.insert("ast_dependent");
+                if queued_members.insert(rev) {
+                    member_queue.push_back(rev);
+                }
             }
         }
     }
@@ -391,24 +644,29 @@ pub fn compute_workspace_impact(
             graph.members[idx].name.clone(),
             member_rel_dirs[idx].clone(),
         ),
-        None => {
-            let root_name = workspace
-                .root_package
-                .name
-                .clone()
-                .unwrap_or_else(|| "root".to_string());
-            (root_name, ".".to_string())
-        }
+        None => (root_name, ".".to_string()),
     };
 
     let focus_warning = if !out_of_focus.is_empty() {
-        let expand_expr = if target_member_path != "." {
-            format!("...{target_member_name}")
+        let mut expanded_filters: Vec<String> = focus.filters.clone();
+        for missing in &out_of_focus {
+            if !expanded_filters.iter().any(|f| f == missing) {
+                expanded_filters.push((*missing).to_owned());
+            }
+        }
+        let quoted_args = expanded_filters
+            .iter()
+            .map(|f| shell_quote_simple(f))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expand_cmd = if focus.source == crate::workspace_focus::FocusSource::Env {
+            let env_val = shell_quote_simple(&expanded_filters.join(","));
+            format!("LPM_FOCUS={env_val}")
         } else {
-            out_of_focus.join(" ")
+            format!("lpm workspace focus {quoted_args}")
         };
         Some(format!(
-            "active focus excludes {} affected member(s) ({}). Expand with: lpm workspace focus '{expand_expr}'",
+            "active focus excludes {} affected member(s) ({}). Expand with: {expand_cmd}",
             out_of_focus.len(),
             out_of_focus.join(", ")
         ))
@@ -416,20 +674,19 @@ pub fn compute_workspace_impact(
         None
     };
 
-    let recommended_verify = if affected_members.is_empty() {
-        "lpm verify --affected --json".to_string()
-    } else if affected_members.len() <= 4 {
+    let recommended_verify = if affected_members.is_empty()
+        || (affected_members.len() == workspace.members.len() && workspace.members.len() > 4)
+    {
+        "lpm verify --json".to_string()
+    } else {
         let flags = affected_members
             .iter()
             .map(|m| format!("--filter {}", shell_quote_simple(&m.name)))
             .collect::<Vec<_>>()
             .join(" ");
         format!("lpm verify {flags} --json")
-    } else {
-        "lpm verify --affected --json".to_string()
     };
 
-    let _ = target_canonical;
     Ok(WorkspaceImpactReport {
         success: true,
         target: ImpactTarget {
@@ -445,6 +702,7 @@ pub fn compute_workspace_impact(
         affected_members,
         recommended_verify,
         focus_warning,
+        warnings,
     })
 }
 
@@ -452,35 +710,35 @@ fn resolve_target_under_workspace(
     canonical_root: &Path,
     cwd: &Path,
     raw_target: &str,
-) -> Result<(PathBuf, String, bool), LpmError> {
+) -> Result<(String, bool), LpmError> {
     let target_path = Path::new(raw_target);
     let candidate = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
         let from_cwd = cwd.join(target_path);
-        if from_cwd.exists() || from_cwd.symlink_metadata().is_ok() {
+        if from_cwd.symlink_metadata().is_ok() {
             from_cwd
         } else {
             canonical_root.join(target_path)
         }
     };
 
-    if candidate.symlink_metadata().is_err() {
+    // Uniform error for missing paths, dangling symlinks, and symlinks pointing
+    // outside the workspace so we never expose an external-path existence oracle.
+    let Ok(canonical_target) = candidate.canonicalize() else {
         return Err(LpmError::Workspace(format!(
-            "target path does not exist: {raw_target}"
+            "target path is outside the workspace or unreadable: {raw_target}"
         )));
-    }
-
-    let canonical_target = candidate.canonicalize().map_err(LpmError::Io)?;
+    };
     if !canonical_target.starts_with(canonical_root) {
         return Err(LpmError::Workspace(format!(
-            "target path escapes workspace root: {raw_target}"
+            "target path is outside the workspace or unreadable: {raw_target}"
         )));
     }
 
     let rel = relative_posix_path(canonical_root, &canonical_target);
     let is_dir = canonical_target.is_dir();
-    Ok((canonical_target, rel, is_dir))
+    Ok((rel, is_dir))
 }
 
 fn relative_posix_path(workspace_root: &Path, path: &Path) -> String {
@@ -532,13 +790,12 @@ fn find_owning_member_index(member_rel_dirs: &[String], target_rel_posix: &str) 
 
 fn probe_workspace_file(
     workspace_rel_path: &str,
-    file_owner: &HashMap<String, usize>,
+    file_owner: &HashMap<String, Option<usize>>,
+    buf: &mut String,
 ) -> Option<String> {
     if file_owner.contains_key(workspace_rel_path) {
         return Some(workspace_rel_path.to_owned());
     }
-    // TypeScript ESM convention: `.js` / `.mjs` / `.cjs` / `.jsx` imports
-    // resolve to `.ts` / `.tsx` / `.mts` / `.cts` source files.
     for (js_ext, ts_exts) in [
         (".js", &[".ts", ".tsx", ".d.ts"][..]),
         (".mjs", &[".mts", ".d.mts"][..]),
@@ -546,48 +803,52 @@ fn probe_workspace_file(
         (".jsx", &[".tsx"][..]),
     ] {
         if let Some(stem) = workspace_rel_path.strip_suffix(js_ext) {
+            buf.clear();
+            buf.push_str(stem);
+            let base_len = buf.len();
             for ts_ext in ts_exts {
-                let candidate = format!("{stem}{ts_ext}");
-                if file_owner.contains_key(&candidate) {
-                    return Some(candidate);
+                buf.truncate(base_len);
+                buf.push_str(ts_ext);
+                if file_owner.contains_key(buf.as_str()) {
+                    return Some(buf.clone());
                 }
             }
         }
     }
+    buf.clear();
+    buf.push_str(workspace_rel_path);
+    let base_len = buf.len();
     for ext in MODULE_PROBE_EXTENSIONS {
-        let candidate = format!("{workspace_rel_path}{ext}");
-        if file_owner.contains_key(&candidate) {
-            return Some(candidate);
+        buf.truncate(base_len);
+        buf.push_str(ext);
+        if file_owner.contains_key(buf.as_str()) {
+            return Some(buf.clone());
         }
     }
     let trimmed = workspace_rel_path.trim_end_matches('/');
+    buf.clear();
+    if !trimmed.is_empty() {
+        buf.push_str(trimmed);
+        buf.push('/');
+    }
+    let dir_len = buf.len();
     for idx_file in MODULE_INDEX_FILES {
-        let candidate = if trimmed.is_empty() {
-            (*idx_file).to_owned()
-        } else {
-            format!("{trimmed}/{idx_file}")
-        };
-        if file_owner.contains_key(&candidate) {
-            return Some(candidate);
+        buf.truncate(dir_len);
+        buf.push_str(idx_file);
+        if file_owner.contains_key(buf.as_str()) {
+            return Some(buf.clone());
         }
     }
     None
 }
 
-fn read_package_json_value(member_dir: &Path) -> Option<serde_json::Value> {
-    let text = lpm_common::read_text_file_capped(
-        &member_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )
-    .ok()?;
-    serde_json::from_str(lpm_common::strip_utf8_bom_str(&text)).ok()
-}
-
 fn resolve_member_entrypoint_files(
     member_rel_dir: &str,
-    pkg_json: Option<&serde_json::Value>,
+    pkg_exports: Option<&serde_json::Value>,
+    pkg_entrypoints: &[String],
     subpath: Option<&str>,
-    file_owner: &HashMap<String, usize>,
+    file_owner: &HashMap<String, Option<usize>>,
+    probe_buf: &mut String,
 ) -> Vec<String> {
     let mut raw_targets: Vec<String> = Vec::new();
     let subpath_key = match subpath {
@@ -595,38 +856,59 @@ fn resolve_member_entrypoint_files(
         _ => ".".to_string(),
     };
 
-    if let Some(pkg) = pkg_json {
-        if let Some(exports) = pkg.get("exports") {
-            collect_exports_targets_for_subpath(exports, &subpath_key, &mut raw_targets);
+    if let Some(exports) = pkg_exports {
+        collect_exports_targets_for_subpath(exports, &subpath_key, &mut raw_targets);
+    }
+    if raw_targets.is_empty() && subpath.is_none() {
+        raw_targets.extend(pkg_entrypoints.iter().cloned());
+    }
+    if raw_targets.is_empty()
+        && let Some(sub) = subpath
+    {
+        raw_targets.push(format!("./{sub}"));
+    }
+
+    let mut resolved = BTreeSet::new();
+    let mut try_target = |resolved: &mut BTreeSet<String>, target: &str| {
+        if let Some(ws_path) = resolve_member_relative_to_workspace(member_rel_dir, target)
+            && let Some(file) = probe_workspace_file(&ws_path, file_owner, probe_buf)
+        {
+            resolved.insert(file);
         }
-        if raw_targets.is_empty() && subpath.is_none() {
-            for field in ["source", "main", "module", "types", "typings"] {
-                if let Some(s) = pkg.get(field).and_then(serde_json::Value::as_str)
-                    && !s.is_empty()
-                {
-                    raw_targets.push(s.to_owned());
+    };
+
+    for target in &raw_targets {
+        try_target(&mut resolved, target);
+    }
+
+    // Compiled package fallback: when declared `exports`/`main` points at
+    // skipped build output (`./dist/foo.js`, `./build/index.mjs`), map to the
+    // corresponding `./src/` file and finally fall back to `./src/index` / `./index`.
+    if resolved.is_empty() {
+        for target in &raw_targets {
+            let trimmed = target.strip_prefix("./").unwrap_or(target);
+            for build_prefix in ["dist/", "build/"] {
+                if let Some(rest) = trimmed.strip_prefix(build_prefix) {
+                    try_target(&mut resolved, &format!("./src/{rest}"));
+                }
+            }
+        }
+        if resolved.is_empty() {
+            if let Some(sub) = subpath {
+                try_target(&mut resolved, &format!("./src/{sub}"));
+                try_target(&mut resolved, &format!("./{sub}"));
+            } else {
+                for ep in pkg_entrypoints {
+                    try_target(&mut resolved, ep);
+                }
+                if resolved.is_empty() {
+                    try_target(&mut resolved, "./src/index");
+                    try_target(&mut resolved, "./index");
                 }
             }
         }
     }
 
-    if raw_targets.is_empty() {
-        if let Some(sub) = subpath {
-            raw_targets.push(format!("./{sub}"));
-        } else {
-            raw_targets.push("./src/index".to_string());
-            raw_targets.push("./index".to_string());
-        }
-    }
-
-    let mut resolved = BTreeSet::new();
-    for target in raw_targets {
-        if let Some(ws_path) = resolve_member_relative_to_workspace(member_rel_dir, &target)
-            && let Some(file) = probe_workspace_file(&ws_path, file_owner)
-        {
-            resolved.insert(file);
-        }
-    }
     resolved.into_iter().collect()
 }
 
@@ -660,7 +942,6 @@ fn collect_exports_targets_for_subpath(
                 collect_export_leaf_strings(exact, 0, out);
                 return;
             }
-            // Wildcard subpath export (e.g. `"./*": "./src/*.ts"`).
             let mut best: Option<(&str, &str, &serde_json::Value)> = None;
             for (pattern, val) in map {
                 let Some((prefix, suffix)) = pattern.split_once('*') else {
@@ -714,54 +995,210 @@ fn collect_export_leaf_strings(value: &serde_json::Value, depth: usize, out: &mu
     }
 }
 
-fn add_local_path_manifest_reverse_edges(
-    workspace: &lpm_workspace::Workspace,
-    canonical_root: &Path,
-    member_rel_dirs: &[String],
-    reverse_edges: &mut [BTreeSet<usize>],
-) {
-    let dir_to_idx: HashMap<&str, usize> = member_rel_dirs
-        .iter()
-        .enumerate()
-        .map(|(idx, rel)| (rel.as_str(), idx))
-        .collect();
+pub(crate) type WorkspaceCatalogMaps = (
+    HashMap<String, String>,
+    HashMap<String, HashMap<String, String>>,
+);
 
-    for (src_idx, member) in workspace.members.iter().enumerate() {
-        let all_deps = member
-            .package
-            .dependencies
-            .values()
-            .chain(member.package.dev_dependencies.values())
-            .chain(member.package.optional_dependencies.values())
-            .chain(member.package.peer_dependencies.values());
-        for spec in all_deps {
-            let local_rel = spec
-                .strip_prefix("link:")
-                .or_else(|| spec.strip_prefix("file:"));
-            let Some(local_rel) = local_rel else {
-                continue;
-            };
-            let target_dir = member.path.join(local_rel);
-            let Ok(canonical_target) = target_dir.canonicalize() else {
-                continue;
-            };
-            if !canonical_target.starts_with(canonical_root) {
-                continue;
+pub(crate) fn load_workspace_catalogs(workspace_root: &Path) -> WorkspaceCatalogMaps {
+    let mut default_cat: HashMap<String, String> = HashMap::new();
+    let mut named_cats: HashMap<String, HashMap<String, String>> = HashMap::new();
+
+    if let Ok(text) = lpm_common::read_text_file_capped(
+        &workspace_root.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) && let Ok(val) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&text))
+    {
+        if let Some(cat) = val.get("catalog").and_then(serde_json::Value::as_object) {
+            for (k, v) in cat {
+                if let Some(s) = v.as_str() {
+                    default_cat.insert(k.clone(), s.to_owned());
+                }
             }
-            let rel_posix = relative_posix_path(canonical_root, &canonical_target);
-            if let Some(&dst_idx) = dir_to_idx.get(rel_posix.as_str())
-                && dst_idx != src_idx
-            {
-                reverse_edges[dst_idx].insert(src_idx);
+        }
+        if let Some(cats) = val.get("catalogs").and_then(serde_json::Value::as_object) {
+            for (cat_name, entries) in cats {
+                if let Some(obj) = entries.as_object() {
+                    let entry = named_cats.entry(cat_name.clone()).or_default();
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            entry.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
             }
         }
     }
+
+    if let Ok(text) = lpm_common::read_text_file_capped(
+        &workspace_root.join("pnpm-workspace.yaml"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) && let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&text)
+    {
+        if let Some(cat) = val.get("catalog").and_then(serde_yaml::Value::as_mapping) {
+            for (k, v) in cat {
+                if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                    default_cat
+                        .entry(ks.to_owned())
+                        .or_insert_with(|| vs.to_owned());
+                }
+            }
+        }
+        if let Some(cats) = val.get("catalogs").and_then(serde_yaml::Value::as_mapping) {
+            for (cat_name, entries) in cats {
+                if let (Some(cn), Some(map)) = (cat_name.as_str(), entries.as_mapping()) {
+                    let entry = named_cats.entry(cn.to_owned()).or_default();
+                    for (k, v) in map {
+                        if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                            entry.entry(ks.to_owned()).or_insert_with(|| vs.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (default_cat, named_cats)
+}
+
+pub(crate) fn expand_catalog_spec<'a>(
+    dep_key: &str,
+    spec: &'a str,
+    catalogs: &'a WorkspaceCatalogMaps,
+) -> &'a str {
+    let trimmed = spec.trim();
+    let Some(rest) = trimmed.strip_prefix("catalog:") else {
+        return trimmed;
+    };
+    let cat_name = rest.trim();
+    if cat_name.is_empty() || cat_name == "default" {
+        catalogs.0.get(dep_key).map_or(trimmed, String::as_str)
+    } else {
+        catalogs
+            .1
+            .get(cat_name)
+            .and_then(|m| m.get(dep_key))
+            .map_or(trimmed, String::as_str)
+    }
+}
+
+/// Resolve a manifest dependency `(dep_key, dep_spec)` to a workspace member
+/// index when it uses a local/workspace/aliased protocol (`workspace:../`,
+/// `workspace:<pkg>@*`, `npm:<pkg>@*`, `link:`, `file:`, `portal:`, `catalog:`).
+pub(crate) fn resolve_manifest_dep_to_member(
+    member_dir: &Path,
+    canonical_root: &Path,
+    dep_key: &str,
+    raw_spec: &str,
+    member_by_dir: &HashMap<&str, usize>,
+    members_by_name: &HashMap<&str, Vec<usize>>,
+    catalogs: &WorkspaceCatalogMaps,
+) -> Option<usize> {
+    let spec = expand_catalog_spec(dep_key, raw_spec, catalogs);
+
+    // 1. Local directory protocols: `link:`, `file:`, `portal:`, `workspace:./`, `workspace:../`
+    let local_rel = spec
+        .strip_prefix("link:")
+        .or_else(|| spec.strip_prefix("file:"))
+        .or_else(|| spec.strip_prefix("portal:"))
+        .or_else(|| {
+            spec.strip_prefix("workspace:").and_then(|rest| {
+                (rest == "." || rest == ".." || rest.starts_with("./") || rest.starts_with("../"))
+                    .then_some(rest)
+            })
+        });
+    if let Some(rel) = local_rel {
+        let target_dir = member_dir.join(rel);
+        if let Ok(canon) = target_dir.canonicalize()
+            && canon.starts_with(canonical_root)
+        {
+            let rel_posix = relative_posix_path(canonical_root, &canon);
+            if let Some(&dst_idx) = member_by_dir.get(rel_posix.as_str()) {
+                return Some(dst_idx);
+            }
+            // Subdirectory inside a member (e.g. `file:../../apps/web/dist`).
+            let mut cursor = rel_posix.as_str();
+            while let Some((parent, _)) = cursor.rsplit_once('/') {
+                if let Some(&dst_idx) = member_by_dir.get(parent) {
+                    return Some(dst_idx);
+                }
+                cursor = parent;
+            }
+        }
+        return None;
+    }
+
+    // 2. Aliased package protocols: `workspace:<pkg>@<range>` or `npm:<pkg>@<range>`
+    if let Some(rest) = spec
+        .strip_prefix("workspace:")
+        .or_else(|| spec.strip_prefix("npm:"))
+        && let Some(target_pkg) = parse_aliased_package_name(rest)
+        && let Some(indices) = members_by_name.get(target_pkg)
+        && indices.len() == 1
+    {
+        return Some(indices[0]);
+    }
+
+    None
+}
+
+fn parse_aliased_package_name(rest: &str) -> Option<&str> {
+    if rest.is_empty() || matches!(rest.as_bytes()[0], b'*' | b'^' | b'~' | b'.' | b'/') {
+        return None;
+    }
+    let name = if let Some(after_at) = rest.strip_prefix('@') {
+        match after_at.find('@') {
+            Some(pos) => &rest[..pos + 1],
+            None => rest,
+        }
+    } else {
+        match rest.find('@') {
+            Some(pos) => &rest[..pos],
+            None => rest,
+        }
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+fn build_member_dep_alias_map(
+    src_idx: usize,
+    member_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+    canonical_root: &Path,
+    member_by_dir: &HashMap<&str, usize>,
+    members_by_name: &HashMap<&str, Vec<usize>>,
+    catalogs: &WorkspaceCatalogMaps,
+) -> HashMap<String, usize> {
+    let mut aliases = HashMap::new();
+    let all_deps = package
+        .dependencies
+        .iter()
+        .chain(package.dev_dependencies.iter())
+        .chain(package.optional_dependencies.iter())
+        .chain(package.peer_dependencies.iter());
+    for (dep_key, dep_spec) in all_deps {
+        if let Some(dst_idx) = resolve_manifest_dep_to_member(
+            member_dir,
+            canonical_root,
+            dep_key,
+            dep_spec,
+            member_by_dir,
+            members_by_name,
+            catalogs,
+        ) && dst_idx != src_idx
+        {
+            aliases.insert(dep_key.clone(), dst_idx);
+        }
+    }
+    aliases
 }
 
 fn shell_quote_simple(value: &str) -> String {
-    if value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'.' | b'_' | b'-'))
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'.' | b'_' | b'-'))
     {
         value.to_owned()
     } else {
@@ -832,6 +1269,9 @@ fn print_human_impact(report: &WorkspaceImpactReport) {
             .join(", ")
     );
     if let Some(warning) = &report.focus_warning {
+        install_ui::warn_untrusted(warning);
+    }
+    for warning in &report.warnings {
         install_ui::warn_untrusted(warning);
     }
     println!(
@@ -932,7 +1372,6 @@ mod tests {
             .collect();
         assert!(direct_files.contains(&"packages/core/src/index.ts"));
         assert!(direct_files.contains(&"apps/admin/src/page.ts"));
-
         assert!(
             report
                 .transitive_importers
@@ -952,16 +1391,93 @@ mod tests {
     }
 
     #[test]
-    fn workspace_impact_rejects_paths_escaping_workspace_root() {
+    fn workspace_impact_handles_parent_directories_root_files_dist_exports_and_aliases() {
+        let dir = create_sample_workspace();
+        let root = dir.path();
+
+        // Switch core to compiled `dist/` exports.
+        std::fs::write(
+            root.join("packages/core/package.json"),
+            r#"{"name":"@acme/core","version":"1.0.0","exports":{".":{"types":"./dist/index.d.ts","import":"./dist/index.js"}}}"#,
+        )
+        .unwrap();
+        // Add aliased workspace:../ dependency in docs.
+        std::fs::write(
+            root.join("apps/docs/package.json"),
+            r#"{"name":"@acme/docs","version":"1.0.0","dependencies":{"helper":"workspace:../../packages/core"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/docs/src/index.ts"),
+            "import { add } from 'helper';\nexport const d = add(3, 4);\n",
+        )
+        .unwrap();
+        // Add root-level source file importing core.
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(
+            root.join("scripts/release.ts"),
+            "import { add } from '../packages/core/src/math';\nconsole.log(add(1, 1));\n",
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+
+        // 1. Compiled `dist/` exports + aliased dep + root importer all resolve.
+        let file_report = compute_workspace_impact(&ws, root, "packages/core/src/math.ts").unwrap();
+        assert!(
+            file_report
+                .direct_importers
+                .iter()
+                .any(|r| r.file == "scripts/release.ts"),
+            "root-level importer must be found: {:#?}",
+            file_report.direct_importers
+        );
+        assert!(
+            file_report
+                .transitive_importers
+                .iter()
+                .any(|r| r.file == "apps/web/src/app.ts"),
+            "dist-exported package must still trace transitive importers: {:#?}",
+            file_report.transitive_importers
+        );
+        assert!(
+            file_report
+                .transitive_importers
+                .iter()
+                .any(|r| r.file == "apps/docs/src/index.ts"),
+            "workspace:../ aliased dep must trace transitive importers: {:#?}",
+            file_report.transitive_importers
+        );
+
+        // 2. Parent directory target (`packages`) includes contained member `@acme/core`.
+        let dir_report = compute_workspace_impact(&ws, root, "packages").unwrap();
+        assert!(
+            dir_report
+                .affected_members
+                .iter()
+                .any(|m| m.name == "@acme/core" && m.reason == "target"),
+            "parent directory target must include contained members: {:#?}",
+            dir_report.affected_members
+        );
+    }
+
+    #[test]
+    fn workspace_impact_rejects_paths_escaping_workspace_root_and_escapes_shell_quotes() {
         let dir = create_sample_workspace();
         let ws = lpm_workspace::discover_workspace(dir.path())
             .unwrap()
             .expect("workspace");
         let err = compute_workspace_impact(&ws, dir.path(), "../../../etc/passwd").unwrap_err();
         assert!(
-            err.to_string().contains("escapes workspace root")
-                || err.to_string().contains("does not exist"),
+            err.to_string()
+                .contains("outside the workspace or unreadable"),
             "unexpected error: {err}"
+        );
+        assert_eq!(
+            shell_quote_simple("core';touch PWNED;echo '"),
+            "'core'\\'';touch PWNED;echo '\\'''"
         );
     }
 }
