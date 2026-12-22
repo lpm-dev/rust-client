@@ -229,6 +229,7 @@ pub fn to_lockfile_with_registries(
         provenance: std::collections::BTreeMap::new(),
         packages: locked_packages,
         workspace_packages: std::collections::BTreeMap::new(),
+        workspace_root_peer_providers_fingerprint: None,
         root_aliases: std::collections::BTreeMap::new(),
         root_resolutions: lpm_lockfile::RootResolutions::new(),
         // `lpm migrate` translates yarn/pnpm/npm lockfiles into the

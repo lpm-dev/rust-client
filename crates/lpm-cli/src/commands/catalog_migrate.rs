@@ -1262,10 +1262,11 @@ fn prepare_lockfile_plan(
     // package.json (and linked local provider manifests). Rewriting manifests
     // invalidates those fingerprints, so skip lockfile sync and let `lpm install`
     // recompute them cleanly.
-    if lockfile
-        .importers
-        .values()
-        .any(|snapshot| snapshot.workspace_root_peer_providers_fingerprint.is_some())
+    if lockfile.workspace_root_peer_providers_fingerprint.is_some()
+        || lockfile.importers.values().any(|snapshot| {
+            snapshot.workspace_root_peer_providers_fingerprint.is_some()
+                || snapshot.uses_workspace_root_peer_providers
+        })
     {
         return LockfilePlan::Skipped("root_peer_providers_changed");
     }

@@ -838,7 +838,7 @@ mod tests {
             .unwrap();
         let mut parsed = Lockfile::from_toml(&union.to_toml().unwrap()).unwrap();
         verify("libc-late-union-native", &["musl"]);
-        parsed.metadata.lockfile_version = LOCKFILE_VERSION;
+        parsed.set_lockfile_version(LOCKFILE_VERSION).unwrap();
 
         let written = Lockfile::from_toml(&parsed.to_toml().unwrap()).unwrap();
 

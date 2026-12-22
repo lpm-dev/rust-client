@@ -38,6 +38,11 @@ pub fn verify_frozen_fixed_point_for_layout(
                 "Frozen lockfile fixed-point check failed: standalone lockfile contains [workspace-packages] entries. Run `lpm install` to regenerate lpm.lock.".to_string(),
             ));
         }
+        if lockfile.workspace_root_peer_providers_fingerprint.is_some() {
+            return Err(LockfileError::Deserialize(
+                "Frozen lockfile fixed-point check failed: standalone lockfile contains top-level workspace-root-peer-providers-fingerprint. Run `lpm install` to regenerate lpm.lock.".to_string(),
+            ));
+        }
         if lockfile.importers.keys().any(|key| key != ".") {
             let extra: Vec<&str> = lockfile
                 .importers

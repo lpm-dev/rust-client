@@ -279,6 +279,7 @@ mod tests {
             provenance: std::collections::BTreeMap::new(),
             packages,
             workspace_packages: std::collections::BTreeMap::new(),
+            workspace_root_peer_providers_fingerprint: None,
             root_aliases: std::collections::BTreeMap::new(),
             root_resolutions: lpm_lockfile::RootResolutions::new(),
             ambient_peer_installs: Vec::new(),

@@ -1034,6 +1034,7 @@ mod tests {
                 ..Default::default()
             }],
             workspace_packages: Default::default(),
+            workspace_root_peer_providers_fingerprint: None,
             catalogs: Default::default(),
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
@@ -1162,6 +1163,7 @@ mod tests {
                 ..Default::default()
             }],
             workspace_packages: Default::default(),
+            workspace_root_peer_providers_fingerprint: None,
             catalogs: Default::default(),
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
@@ -1212,6 +1214,7 @@ mod tests {
                 ..Default::default()
             }],
             workspace_packages: Default::default(),
+            workspace_root_peer_providers_fingerprint: None,
             catalogs: Default::default(),
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
@@ -1249,6 +1252,7 @@ mod tests {
             provenance: Default::default(),
             packages: vec![],
             workspace_packages: Default::default(),
+            workspace_root_peer_providers_fingerprint: None,
             catalogs: Default::default(),
             root_aliases: Default::default(),
             root_resolutions: Default::default(),
