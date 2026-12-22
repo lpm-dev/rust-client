@@ -120,9 +120,11 @@ NOINLINE void load(int kind, sink to) {
 }
 int main(int c, char **v) { alarm(1); load(c, show); }`,
 };
-const ALWAYS_SAFE = new Set([
-  'a plain function loads several values',
-  'a switch that loads values ends with a call through a pointer',
+const ALWAYS_SAFE = 'a plain function loads several values';
+// These don't depend on how the compiler arranges a function.
+const ALWAYS_BREAK = new Set([
+  'a comparison is read after the load',
+  'a value is kept below the stack pointer',
 ]);
 
 const linker = spawnSync('xcrun', ['ld', '-v'], { encoding: 'utf8' }).stderr ?? '';
@@ -160,14 +162,15 @@ try {
       const works = run(delayed) === expected;
       const check = spawnSync(process.execPath, [CHECK, delayed], { encoding: 'utf8' });
       if (works) {
-        assert.ok(!ALWAYS_SAFE.has(description) || check.status === 0, `${description} ${level} works, but: ${check.stderr}`);
+        assert.ok(description !== ALWAYS_SAFE || check.status === 0, `${description} ${level} works, but: ${check.stderr}`);
       } else {
         broken += 1;
         assert.equal(check.status, 1, `${description} ${level} breaks, but the check says: ${check.stderr}`);
       }
     }
     console.log(`${broken} of 4 builds break when ${description}`);
-    assert.equal(broken > 0, !ALWAYS_SAFE.has(description), description);
+    assert.ok(!ALWAYS_BREAK.has(description) || broken === 4, description);
+    assert.ok(description !== ALWAYS_SAFE || broken === 0, description);
   }
 } finally {
   fs.rmSync(work, { recursive: true, force: true });

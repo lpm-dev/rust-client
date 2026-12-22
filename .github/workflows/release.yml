@@ -1995,6 +1995,7 @@ jobs:
           --version "$PACKED_VERSION"
 
       # The build ran these on the newest macOS. This is the oldest LPM supports.
+      # Signed for release, the program wouldn't say which frameworks it opens.
       - name: Open the frameworks that the macOS program delays
         if: runner.os == 'macOS'
         env:
@@ -2004,7 +2005,9 @@ jobs:
           package="$RUNNER_TEMP/macos-package"
           mkdir "$package"
           tar -xzf npm-release-packages/*cli-"$MATRIX_PLATFORM"-*.tgz -C "$package"
-          bash scripts/ci/smoke-macos-frameworks.sh "$(find "$package" -type f -name lpm-rs -path '*/Contents/MacOS/*')"
+          cp "$package/package/LPM CLI.app/Contents/MacOS/lpm-rs" "$RUNNER_TEMP/lpm-rs"
+          codesign --force --sign - "$RUNNER_TEMP/lpm-rs"
+          bash scripts/ci/smoke-macos-frameworks.sh "$RUNNER_TEMP/lpm-rs"
 
       - name: Install and execute exact npm tarballs on Windows
         if: runner.os == 'Windows'

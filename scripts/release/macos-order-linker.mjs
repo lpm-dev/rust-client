@@ -212,6 +212,8 @@ function linkTarget(realLinker, args, expanded, outPath) {
     return 0;
   }
   console.error('[macos-order-linker] linking again, with every framework loaded at start-up');
+  // Were this link to fail too, the refused program must not stay behind.
+  fs.rmSync(outPath, { force: true });
   return invokeLinker(realLinker, args);
 }
 

@@ -610,6 +610,8 @@ test("the Apple silicon release links with Xcode 27 and opens its delayed framew
   assert.match(packages, /- platform: darwin-arm64\n {12}os: macos-15\n/);
   const step = stepsOf(packages).find((source) => source.includes(smoke));
   assert.match(step ?? "", /^ {8}if: runner\.os == 'macOS'$/m);
+  // Under the release signature dyld wouldn't show that a framework opened.
+  assert.match(step, /codesign --force --sign - "\$RUNNER_TEMP\/lpm-rs"\n +bash scripts\/ci\/smoke-macos-frameworks\.sh "\$RUNNER_TEMP\/lpm-rs"/);
 });
 
 test("ordinary builds never delay macOS frameworks, which only the release's linker script checks", () => {

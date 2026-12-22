@@ -21,7 +21,7 @@ const BELOW_THE_STACK = /\[sp, #-0x[0-9a-f]+\](?!!)/;
 const CONDITIONAL_BRANCH = /^(?:b\..+|bc\..+|cbn?z|tbn?z)$/;
 const LEAVES = /^(?:b|br|ret|brk|udf)$/;
 const READS_FLAGS =
-  /^(?:b\..+|bc\..+|csel|csetm?|csinc|csinv|csneg|cinc|cinv|cneg|fcsel|f?ccmpe?|ccmn|adcs?|sbcs?|ngcs?|cfinv|mrs)$/;
+  /^(?:b\..+|bc\..+|csel|csetm?|csinc|csinv|csneg|cinc|cinv|cneg|fcsel|f?ccmpe?|ccmn|adcs?|sbcs?|ngcs?|cfinv|axflag|xaflag|mrs)$/;
 const COMPARES = /^(?:cmp|cmn|tst|fcmpe?|f?ccmpe?|ccmn)$/;
 const WRITES_FLAGS = /^(?:cmp|cmn|tst|fcmpe?|f?ccmpe?|ccmn|adds|subs|ands|bics|negs|adcs|sbcs|ngcs)$/;
 // Instructions that replace a whole vector register. Any other instruction
@@ -319,7 +319,7 @@ async function helperProblems(lines) {
       }
     }
   }
-  return openers > 0 ? problems : ['no helper that opens a framework was found'];
+  return openers > 0 ? problems : [NO_HELPER];
 }
 
 function uncheckedCodeSections(loadCommands) {
@@ -331,6 +331,7 @@ function uncheckedCodeSections(loadCommands) {
     .filter((section) => !CODE_SECTIONS.has(section));
 }
 
+const NO_HELPER = 'no helper that opens a framework is named; check the program before its symbols are stripped';
 const OTOOL = process.env.LPM_OTOOL_BIN || 'otool';
 
 function otool(...args) {
@@ -357,13 +358,17 @@ async function* disassemble(executable) {
 
 async function check(executable) {
   const unchecked = uncheckedCodeSections(otool('-lv', executable));
-  const { loads, problems } = await checkDisassembly(() => disassemble(executable));
-  problems.push(...(await helperProblems(otool('-s', '__TEXT', '__delay_helper', '-vV', executable).split('\n'))));
+  const problems = await helperProblems(otool('-s', '__TEXT', '__delay_helper', '-vV', executable).split('\n'));
+  // Without names, the whole program would read as one function.
+  const named = !problems.includes(NO_HELPER);
+  const result = named ? await checkDisassembly(() => disassemble(executable)) : { loads: 0, problems: [] };
+  const { loads } = result;
+  problems.push(...result.problems);
   if (unchecked.length > 0) {
     problems.push(`${unchecked.join(', ')}: code outside the sections this reads`);
   }
-  if (loads === 0) {
-    problems.push('no delayed value is named; check the program before its symbols are stripped');
+  if (named && loads === 0) {
+    problems.push('no load of a delayed value was found');
   }
   if (problems.length > 0) {
     console.error(`Delaying frameworks may not be safe in ${executable}:`);

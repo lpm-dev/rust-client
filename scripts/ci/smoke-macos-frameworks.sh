@@ -24,7 +24,7 @@ fail() {
 	exit 1
 }
 
-# dyld prints what it opens, unless the executable is signed for release. macOS
+# dyld prints what it opens, unless the program is signed for release. macOS
 # drops the variable that asks for it from the environment it starts perl with.
 # shellcheck disable=SC2016
 run() {
@@ -38,20 +38,16 @@ run() {
 }
 
 run --version
-prints_initializers=false
-if [[ "$output" == *"running initializer"* ]]; then
-	prints_initializers=true
-	if otool -l "$lpm" | grep -q 'options delay-init' && [[ "$output" == *CoreFoundation.framework* ]]; then
-		fail "\`lpm --version\` opened CoreFoundation"
-	fi
+[[ "$output" == *"running initializer"* ]] || fail "dyld doesn't print what $lpm opens"
+load_commands="$(otool -l "$lpm")"
+if [[ "$load_commands" == *"options delay-init"* && "$output" == *CoreFoundation.framework* ]]; then
+	fail "\`lpm --version\` opened CoreFoundation"
 fi
 
 for command in whoami "env list"; do
 	# shellcheck disable=SC2086
 	run $command --json
 	[[ "$output" == *'"success":'* ]] || fail "\`lpm $command\` printed no result"
-	if "$prints_initializers" && [[ "$output" != *CoreFoundation.framework* ]]; then
-		fail "\`lpm $command\` never opened CoreFoundation, so this proves nothing"
-	fi
+	[[ "$output" == *CoreFoundation.framework* ]] || fail "\`lpm $command\` never opened CoreFoundation, so this proves nothing"
 done
 echo "Commands that open macOS frameworks work in $lpm"
