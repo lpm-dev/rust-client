@@ -144,6 +144,11 @@ pub struct SessionView {
     pub service: Option<String>,
     pub services: Vec<ServiceView>,
     pub script: Option<String>,
+    /// True when the underlying record is a passive script session (including
+    /// malformed/unprintable script values that `script` sanitized away).
+    pub is_passive_script: bool,
+    /// Worktree scope root captured when the session was published.
+    pub worktree_root: Option<PathBuf>,
     pub state: SessionState,
     pub readiness: Option<ReadinessEvidence>,
     pub started_at_ms: Option<u64>,
@@ -524,6 +529,41 @@ pub fn snapshot_and_prune(root: &LpmRoot, labels: &mut LabelCache) -> Result<Sna
     Ok(snapshot)
 }
 
+/// Observes sessions without reading `package.json`/git labels or cache checks
+/// (for lightweight wait polling), optionally running a one-time stale prune
+/// first so expired `.prune` tombstones cannot wedge short-prefix lookups.
+pub fn observe_fast(
+    root: &LpmRoot,
+    id_prefix: Option<&str>,
+    prune: bool,
+) -> Result<(DevSessionObservation, Snapshot), LpmError> {
+    if prune {
+        let _ = lpm_runner::dev_session::observe_and_prune_sessions(root)?;
+    }
+    let observation = match id_prefix {
+        Some(prefix) => lpm_runner::dev_session::observe_sessions_with_id(root, prefix)?,
+        None => lpm_runner::dev_session::observe_sessions(root)?,
+    };
+    let snapshot = snapshot_from_observation(&observation);
+    Ok((observation, snapshot))
+}
+
+/// Hydrates full `ProjectLabel` (package name, git branch, worktree) and
+/// `task_cache` metadata from an existing `DevSessionObservation` without
+/// repeating listener discovery.
+pub fn hydrate_snapshot_from_observation(
+    root: &LpmRoot,
+    observation: &DevSessionObservation,
+    labels: &mut LabelCache,
+) -> Snapshot {
+    snapshot_from(
+        observation,
+        |project_dir| labels.label(project_dir),
+        recorded_checks(root),
+        now_ms(),
+    )
+}
+
 /// A snapshot of only the sessions whose ID starts with `id_prefix`, for
 /// checking one session again before acting on it. It reads no checkout
 /// files or cache checks, so nothing that can stall runs between observing
@@ -687,7 +727,7 @@ fn session_view(
                     .iter()
                     .filter_map(|svc| {
                         let name = sanitize_label(&svc.name);
-                        if name.is_empty() {
+                        if name.is_empty() || svc.port == 0 || is_foreign_address(&svc.host) {
                             return None;
                         }
                         let host = browser_host(&svc.host);
@@ -707,6 +747,8 @@ fn session_view(
             .and_then(|launch| launch.script.as_deref())
             .map(sanitize_label)
             .filter(|script| !script.is_empty()),
+        is_passive_script: observed.is_passive_script(),
+        worktree_root: launch.and_then(|launch| launch.worktree_root.clone()),
         state,
         readiness: launch.map(|launch| launch.readiness),
         started_at_ms: launch.and_then(|launch| launch.started_at_ms),
@@ -1414,6 +1456,8 @@ mod tests {
             service: None,
             services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state,
             readiness: None,
             started_at_ms: None,
@@ -1495,6 +1539,8 @@ mod tests {
             service: None,
             services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1554,6 +1600,8 @@ mod tests {
             service: None,
             services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1589,6 +1637,8 @@ mod tests {
             service: None,
             services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1634,6 +1684,8 @@ mod tests {
             service: None,
             services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1676,6 +1728,8 @@ mod tests {
             service: None,
             services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,

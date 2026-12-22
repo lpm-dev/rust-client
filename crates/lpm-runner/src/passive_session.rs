@@ -723,7 +723,7 @@ fn publish_passive_endpoint(
         address: Some(endpoint.target.address),
         any_loopback_family: endpoint.target.any_loopback_family,
     };
-    let launch = identity.next(DevLaunchDetails {
+    let mut launch = identity.next(DevLaunchDetails {
         readiness: ReadinessEvidence::Listener,
         ready_at: Some(SystemTime::now()),
         preview: Some(preview),
@@ -736,6 +736,7 @@ fn publish_passive_endpoint(
         services: Vec::new(),
         no_primary: false,
     });
+    launch.worktree_root = Some(crate::dev_session::worktree_scope_root(&config.project_dir));
     let prepared = match PreparedDevSession::prepare_in(
         home,
         DevSessionEndpoint {

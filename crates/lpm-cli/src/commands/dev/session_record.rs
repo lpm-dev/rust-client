@@ -65,8 +65,13 @@ impl LaunchRecorder {
     pub(super) fn prepare(
         &self,
         endpoint: DevSessionEndpoint<'_>,
-        launch: DevSessionLaunch,
+        mut launch: DevSessionLaunch,
     ) -> Result<PreparedDevSession, LpmError> {
+        if launch.worktree_root.is_none() {
+            launch.worktree_root = Some(lpm_runner::dev_session::worktree_scope_root(
+                endpoint.project_dir,
+            ));
+        }
         match &self.home {
             Some(home) => PreparedDevSession::prepare_in(home, endpoint, Some(launch)),
             None => PreparedDevSession::prepare(endpoint, Some(launch)),

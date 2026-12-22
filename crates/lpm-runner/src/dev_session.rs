@@ -65,6 +65,10 @@ struct PersistedDevSession {
     /// deserialization could not decode it as a string.
     #[serde(skip)]
     has_non_null_script: bool,
+    /// Raw `launch.noPrimary` was present and not `false`/`null` even if
+    /// lenient deserialization could not decode it as a boolean.
+    #[serde(skip)]
+    has_non_false_no_primary: bool,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +96,11 @@ impl From<RawPersistedDevSession> for PersistedDevSession {
             .as_ref()
             .and_then(|launch| launch.get("script"))
             .is_some_and(|script| !script.is_null());
+        let has_non_false_no_primary = raw
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.get("noPrimary"))
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
         let launch = raw
             .launch
             .and_then(|launch| serde_json::from_value::<DevSessionLaunch>(launch).ok());
@@ -103,6 +112,7 @@ impl From<RawPersistedDevSession> for PersistedDevSession {
             host: raw.host,
             unreadable_launch: present && launch.is_none(),
             has_non_null_script,
+            has_non_false_no_primary,
             launch,
         }
     }
@@ -283,8 +293,28 @@ pub struct DevSessionLaunch {
     /// True when a multi-service `lpm dev` launch has no primary service;
     /// excluded from standalone `lpm tunnel` auto-selection while remaining
     /// visible to `lpm sessions list` and `lpm sessions wait --service`.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_lenient_bool"
+    )]
     pub no_primary: bool,
+    /// Canonical worktree/checkout scope root captured at launch time so a
+    /// deleted nested worktree never leaks into its enclosing repository if
+    /// a tool later recreates a subfolder at the old path.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub worktree_root: Option<PathBuf>,
+}
+
+fn deserialize_lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_lenient::<D, bool>(deserializer)?.unwrap_or(false))
 }
 
 #[inline]
@@ -518,6 +548,7 @@ impl DevLaunchIdentity {
             script: details.script,
             services: details.services,
             no_primary: details.no_primary,
+            worktree_root: None,
         }
     }
 }
@@ -541,19 +572,15 @@ impl DevLaunchIdentity {
         }
     }
 
-    /// `previous` with an updated service endpoint list, as the next
-    /// publication.
+    /// `previous` with an updated service endpoint list, preserving
+    /// `generation` so a secondary-service restart never invalidates tunnels
+    /// or open handles pinned to the untouched primary endpoint.
     pub fn with_services(
         &self,
         previous: &DevSessionLaunch,
         services: Vec<DevServiceEndpoint>,
     ) -> DevSessionLaunch {
-        let generation = self
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
         DevSessionLaunch {
-            generation,
             services,
             ..previous.clone()
         }
@@ -617,8 +644,7 @@ pub fn worktree_scope_root(dir: &Path) -> PathBuf {
 
     let canonical = match std::fs::canonicalize(dir) {
         Ok(path) => path,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return dir.to_path_buf(),
-        Err(_) => dir.to_path_buf(),
+        Err(_) => return dir.to_path_buf(),
     };
     let home = lpm_common::npm_home_dir().map(|h| std::fs::canonicalize(&h).unwrap_or(h));
 
@@ -696,7 +722,8 @@ impl PersistedDevSession {
     }
 
     fn is_no_primary(&self) -> bool {
-        self.launch.as_ref().is_some_and(|launch| launch.no_primary)
+        self.has_non_false_no_primary
+            || self.launch.as_ref().is_some_and(|launch| launch.no_primary)
     }
 
     fn origin(&self) -> RecordOrigin {
@@ -912,16 +939,19 @@ impl PreparedDevSession {
                 host_marker()
             )
         ));
+        let has_non_null_script = launch
+            .as_ref()
+            .and_then(|launch| launch.script.as_deref())
+            .is_some();
+        let has_non_false_no_primary = launch.as_ref().is_some_and(|launch| launch.no_primary);
         let persisted = PersistedDevSession {
             session: record,
             lpm_identity,
             owner_identity,
             https_active,
             host: host_marker().map(str::to_owned),
-            has_non_null_script: launch
-                .as_ref()
-                .and_then(|launch| launch.script.as_deref())
-                .is_some(),
+            has_non_null_script,
+            has_non_false_no_primary,
             launch,
             unreadable_launch: false,
         };
@@ -1486,6 +1516,20 @@ impl ObservedDevSession {
         self.record.launch.as_ref()
     }
 
+    /// Whether this record was published passively by `lpm run` or a script
+    /// shortcut rather than native `lpm dev`.
+    #[inline]
+    pub fn is_passive_script(&self) -> bool {
+        self.record.is_passive_script()
+    }
+
+    /// Whether this record represents a multi-service `lpm dev` launch with no
+    /// primary service.
+    #[inline]
+    pub fn is_no_primary(&self) -> bool {
+        self.record.is_no_primary()
+    }
+
     /// The process identity the LPM owner had when it published the record.
     #[inline]
     pub fn lpm_identity(&self) -> Option<&ProcessIdentity> {
@@ -2013,7 +2057,7 @@ fn observe_sessions_filtered(
     observation.sessions = live
         .into_iter()
         .map(|(mut record, lpm_verified)| {
-            let state = if lpm_verified {
+            let primary_state = if lpm_verified {
                 endpoint_state(
                     &record,
                     listeners.as_ref(),
@@ -2027,11 +2071,13 @@ fn observe_sessions_filtered(
             };
             // Independently verify every multi-service endpoint against the
             // live process identities and listener table so crashed/stopped
-            // secondary services are never reported ready.
+            // services are never reported ready. Primary services fronted by
+            // LPM (`--https`/`--network`) also require `primary_state == Active`
+            // so a live LPM frontend cannot mask a stopped backend.
             if let Some(launch) = record.launch.as_mut() {
                 let lpm_pid = record.session.lpm_pid;
                 for svc in &mut launch.services {
-                    if !svc.ready || !lpm_verified {
+                    if !svc.ready || !lpm_verified || svc.port == 0 {
                         svc.ready = false;
                         continue;
                     }
@@ -2046,11 +2092,31 @@ fn observe_sessions_filtered(
                     let owner_holds_port = svc.owner_pid.is_some_and(|pid| {
                         owner_live && listeners.of(pid).iter().any(|l| l.port == svc.port)
                     });
-                    let lpm_holds_port =
-                        owner_live && listeners.of(lpm_pid).iter().any(|l| l.port == svc.port);
-                    svc.ready = owner_holds_port || lpm_holds_port;
+                    if svc.primary {
+                        let lpm_holds_port =
+                            owner_live && listeners.of(lpm_pid).iter().any(|l| l.port == svc.port);
+                        svc.ready = primary_state == DevSessionState::Active
+                            && (owner_holds_port || lpm_holds_port);
+                    } else {
+                        svc.ready = owner_holds_port;
+                    }
                 }
             }
+            let state = if record.is_no_primary() {
+                if !lpm_verified {
+                    DevSessionState::Unverified
+                } else if record
+                    .launch
+                    .as_ref()
+                    .is_some_and(|l| l.services.iter().any(|svc| svc.ready))
+                {
+                    DevSessionState::Active
+                } else {
+                    DevSessionState::NotListening
+                }
+            } else {
+                primary_state
+            };
             let session_listeners = match (state, listeners.as_ref()) {
                 (DevSessionState::Active, Some(listeners)) => session_listeners(&record, listeners),
                 _ => SessionListeners::default(),
@@ -2640,6 +2706,7 @@ mod tests {
             launch: None,
             unreadable_launch: false,
             has_non_null_script: false,
+            has_non_false_no_primary: false,
         }
     }
 

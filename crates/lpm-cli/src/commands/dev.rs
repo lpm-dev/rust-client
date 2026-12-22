@@ -2399,42 +2399,66 @@ pub async fn run(
                         if let Some(proxy_plan) = prepared_proxy_plan {
                             runtime_handle.block_on(proxy_plan.finalize())?;
                         }
-                        let anchor = endpoints
-                            .iter()
-                            .min_by(|(a, _), (b, _)| a.cmp(b))
-                            .map(|(_, ep)| ep.clone());
-                        if let Some(anchor) = anchor {
+                        if !endpoints.is_empty() {
                             let services = build_service_endpoints(
                                 &endpoints,
                                 None,
                                 None,
                                 &local_display_host,
                             );
+                            let proxy_hosts = registered_proxy_routes
+                                .as_deref()
+                                .into_iter()
+                                .flatten()
+                                .map(|route| route.host.clone())
+                                .collect();
                             let launch =
                                 launch_recorder.launch(session_record::PublishedEndpoint {
                                     ready_at,
                                     readiness: lpm_runner::dev_session::ReadinessEvidence::Listener,
                                     preview: None,
-                                    proxy_hosts: Vec::new(),
+                                    proxy_hosts,
                                     network: None,
                                     tunnel: None,
                                     services,
                                     no_primary: true,
                                 });
-                            if let Ok(prepared) = launch_recorder.prepare(
+                            // Publish a `port: 0` placeholder target so older CLIs never
+                            // treat a no-primary launch as an active tunnel target, while
+                            // current CLIs derive session readiness from the live verified
+                            // `services` endpoints.
+                            let placeholder_target = lpm_common::LocalTarget {
+                                scheme: lpm_common::LocalScheme::Http,
+                                address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                                port: 0,
+                                base_path: "/".to_string(),
+                                any_loopback_family: true,
+                            };
+                            match launch_recorder.prepare(
                                 lpm_runner::dev_session::DevSessionEndpoint {
                                     project_dir: &project_dir,
-                                    target: anchor.target,
-                                    owner_pid: anchor.owner_pid,
-                                    owner_identity: anchor.owner_identity,
+                                    target: placeholder_target,
+                                    owner_pid: None,
+                                    owner_identity: None,
                                     service: None,
                                     https_active: false,
                                 },
                                 launch,
-                            ) && let Ok(lease) = prepared.commit()
-                                && let Ok(mut slot) = dev_session_slot.lock()
-                            {
-                                *slot = Some(lease);
+                            ) {
+                                Ok(prepared) => match prepared.commit() {
+                                    Ok(lease) => match dev_session_slot.lock() {
+                                        Ok(mut slot) => *slot = Some(lease),
+                                        Err(_) => tracing::warn!(
+                                            "failed to store no-primary dev session lease: state lock poisoned"
+                                        ),
+                                    },
+                                    Err(err) => tracing::warn!(
+                                        "failed to publish no-primary dev session record: {err}"
+                                    ),
+                                },
+                                Err(err) => tracing::warn!(
+                                    "failed to prepare no-primary dev session record: {err}"
+                                ),
                             }
                         }
                         *service_endpoint_slot.lock().map_err(|_| {

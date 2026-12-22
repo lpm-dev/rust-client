@@ -1390,20 +1390,33 @@ fn sessions_wait_service_matches_non_primary_service_in_multi_service_dev() {
     assert_eq!(services[1]["ready"], true);
     assert_eq!(services[1]["primary"], true);
 
-    // Multi-service launch without `primary: true` still publishes services and
-    // satisfies `lpm sessions wait --worktree --service api`.
+    // Multi-service launch without `primary: true` still publishes services,
+    // satisfies `lpm sessions wait --worktree --service api`, preserves package
+    // metadata on `--session <id>`, and stays ready after `api` restarts.
     let no_primary_dir = project.path().join("no-primary");
     let np_web_port = free_port();
     let np_api_port = free_port();
     let np_lpm_json = format!(
         r#"{{
   "services": {{
-    "web": {{ "command": "node server.js", "port": {np_web_port} }},
-    "api": {{ "command": "node server.js", "port": {np_api_port} }}
+    "web": {{ "command": "node server.js", "port": {np_web_port}, "restart": true }},
+    "api": {{ "command": "node api.js", "port": {np_api_port}, "restart": true }}
   }}
 }}"#
     );
-    write_dev_project(&no_primary_dir, "no-primary", &np_lpm_json);
+    write_dev_project(&no_primary_dir, "no-primary-pkg", &np_lpm_json);
+    std::fs::write(
+        no_primary_dir.join("api.js"),
+        r#"
+const fs = require("fs");
+const http = require("http");
+const server = http.createServer((_req, res) => { res.writeHead(200); res.end("ok"); });
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  fs.writeFileSync("api.pid", String(process.pid));
+});
+"#,
+    )
+    .unwrap();
     let mut np_cmd = lpm_spawnable(&project);
     #[cfg(unix)]
     {
@@ -1442,13 +1455,80 @@ fn sessions_wait_service_matches_non_primary_service_in_multi_service_dev() {
     );
     let np_waited: serde_json::Value = serde_json::from_slice(&np_out.stdout).expect("valid JSON");
     assert_eq!(np_waited["service"], "api");
+    assert_eq!(np_waited["session"]["state"], "ready");
+    assert_eq!(np_waited["session"]["project"]["name"], "no-primary-pkg");
     assert_eq!(np_waited["session"]["services"][0]["name"], "api");
     assert_eq!(np_waited["session"]["services"][0]["ready"], true);
+
+    // Waiting by `--session <id>` must hydrate full package.json metadata.
+    let np_id = np_waited["session"]["id"].as_str().expect("session id");
+    let by_id_out = lpm(&project)
+        .current_dir(&no_primary_dir)
+        .args([
+            "sessions",
+            "wait",
+            "--session",
+            np_id,
+            "--timeout",
+            "5",
+            "--json",
+        ])
+        .output()
+        .expect("wait by session id");
+    assert!(by_id_out.status.success());
+    let by_id: serde_json::Value = serde_json::from_slice(&by_id_out.stdout).expect("valid JSON");
+    assert_eq!(
+        by_id["session"]["project"]["name"], "no-primary-pkg",
+        "wait --session must hydrate package.json name instead of falling back to folder name"
+    );
+
+    // Restarting the alphabetically first service (`api`) in a no-primary
+    // session must not leave the session stuck in `not_listening`.
+    #[cfg(unix)]
+    {
+        let old_pid: i32 = std::fs::read_to_string(no_primary_dir.join("api.pid"))
+            .expect("api.pid")
+            .trim()
+            .parse()
+            .expect("pid");
+        // SAFETY: `old_pid` is the child node process spawned by this test.
+        unsafe {
+            libc::kill(old_pid, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(no_primary_dir.join("api.pid"))
+                && let Ok(new_pid) = raw.trim().parse::<i32>()
+                && new_pid != old_pid
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no-primary api service did not restart after SIGKILL"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let after_restart = lpm(&project)
+            .current_dir(&no_primary_dir)
+            .args(["sessions", "wait", "--worktree", "--timeout", "10", "--json"])
+            .output()
+            .expect("wait after no-primary restart");
+        assert!(
+            after_restart.status.success(),
+            "no-primary session must remain ready after anchor service restarts:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&after_restart.stdout),
+            String::from_utf8_lossy(&after_restart.stderr)
+        );
+        let after_json: serde_json::Value =
+            serde_json::from_slice(&after_restart.stdout).expect("valid JSON");
+        assert_eq!(after_json["session"]["state"], "ready");
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn sessions_wait_service_reports_not_ready_after_secondary_service_exits() {
+fn sessions_wait_service_reports_not_ready_after_secondary_service_closes_listener() {
     let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
     let checkout = project.path().join("crash-api");
     let web_port = free_port();
@@ -1460,7 +1540,8 @@ fn sessions_wait_service_reports_not_ready_after_secondary_service_exits() {
     )
     .unwrap();
     std::fs::write(checkout.join("web.js"), SERVER_JS).unwrap();
-    // API server listens, writes its PID, and exits after 1.5s while web stays up.
+    // API server listens, writes its PID, and closes its TCP listener on
+    // SIGUSR1 while keeping its process alive so the orchestrator stays up.
     std::fs::write(
         checkout.join("api.js"),
         r#"
@@ -1469,8 +1550,11 @@ const net = require("net");
 const server = net.createServer();
 server.listen(Number(process.env.PORT), "127.0.0.1", () => {
   fs.writeFileSync("api.pid", String(process.pid));
-  setTimeout(() => server.close(() => process.exit(0)), 20000);
 });
+process.on("SIGUSR1", () => {
+  server.close();
+});
+setInterval(() => {}, 60000);
 "#,
     )
     .unwrap();
@@ -1520,7 +1604,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         .expect("initial wait");
     assert!(initial.status.success());
 
-    // Kill the api process directly while web stays healthy.
+    // Tell api to close its listening socket while web stays healthy.
     let api_pid: i32 = std::fs::read_to_string(checkout.join("api.pid"))
         .expect("api.pid written")
         .trim()
@@ -1528,11 +1612,11 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         .expect("valid pid");
     // SAFETY: `api_pid` is the child node process spawned by this test.
     unsafe {
-        libc::kill(api_pid, libc::SIGKILL);
+        libc::kill(api_pid, libc::SIGUSR1);
     }
 
-    // Wait briefly for the kernel to reclaim api's socket, then verify
-    // `lpm sessions wait --worktree --service api --timeout 0` refuses it.
+    // Verify `lpm sessions wait --worktree --service api --timeout 0` refuses it
+    // while the primary `web` service remains ready.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let check = lpm(&project)
@@ -1548,7 +1632,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
                 "--json",
             ])
             .output()
-            .expect("post-kill wait");
+            .expect("post-close wait");
         if !check.status.success() {
             let err_json: serde_json::Value =
                 serde_json::from_slice(&check.stdout).expect("valid error JSON");
@@ -1564,7 +1648,7 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         }
         assert!(
             Instant::now() < deadline,
-            "stopped secondary service api kept reporting ready after SIGKILL"
+            "stopped secondary service api kept reporting ready after closing its listener"
         );
         std::thread::sleep(Duration::from_millis(100));
     }

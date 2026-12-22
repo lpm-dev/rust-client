@@ -717,6 +717,8 @@ mod tests {
             service: None,
             services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
