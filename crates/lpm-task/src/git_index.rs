@@ -74,7 +74,10 @@ impl TrackedFiles {
     }
 
     /// The tracked files at or below `path`.
-    pub(crate) fn at_or_below(&self, path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    pub(crate) fn at_or_below<'a>(
+        &'a self,
+        path: &Path,
+    ) -> impl Iterator<Item = PathBuf> + use<'a> {
         let path = spelled(path);
         let start = self.paths.partition_point(|tracked| tracked < &path);
         self.paths[start..]

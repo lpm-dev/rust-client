@@ -526,10 +526,14 @@ pub fn scan_source_imports_checked(project_dir: &Path) -> io::Result<Vec<SourceI
 /// Scan dependency usage throughout one package, including type declarations.
 /// Returns both the discovered imports and the raw `tsconfig.json` content if
 /// present so callers avoid re-reading `tsconfig.json` from disk.
+///
+/// With `unparsed`, a file whose syntax the parser rejects is added to it
+/// instead of failing the scan, and contributes no imports.
 pub fn scan_dependency_imports_checked(
     project_dir: &Path,
     skip_path: Option<SourcePathFilter<'_>>,
     entrypoints: &[String],
+    unparsed: Option<&std::sync::Mutex<Vec<PathBuf>>>,
 ) -> io::Result<(Vec<SourceImport>, Option<String>)> {
     scan_source_imports_with_options(
         project_dir,
@@ -541,6 +545,7 @@ pub fn scan_dependency_imports_checked(
             entrypoints,
             allow_parallel: true,
             cancel: None,
+            unparsed,
         },
     )
 }
@@ -554,7 +559,20 @@ struct SourceScanOptions<'a> {
     entrypoints: &'a [String],
     allow_parallel: bool,
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    unparsed: Option<&'a std::sync::Mutex<Vec<PathBuf>>>,
 }
+
+/// A source file's syntax the parser rejected.
+#[derive(Debug)]
+struct SourceSyntaxError(String);
+
+impl std::fmt::Display for SourceSyntaxError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceSyntaxError {}
 
 impl Default for SourceScanOptions<'_> {
     fn default() -> Self {
@@ -565,6 +583,7 @@ impl Default for SourceScanOptions<'_> {
             entrypoints: &[],
             allow_parallel: true,
             cancel: None,
+            unparsed: None,
         }
     }
 }
@@ -807,6 +826,21 @@ impl SourceScanState<'_> {
     }
 }
 
+/// Whether the directory holds a package of its own. A `package.json` without
+/// a name only sets how the files beside it load, such as their module type.
+fn names_a_package(directory: &Dir) -> bool {
+    let Ok(file) = directory.open("package.json") else {
+        return directory.symlink_metadata("package.json").is_ok();
+    };
+    lpm_common::read_stream_capped(file, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES).map_or(
+        true,
+        |content| {
+            serde_json::from_slice::<serde_json::Value>(lpm_common::strip_utf8_bom_bytes(&content))
+                .map_or(true, |manifest| manifest.get("name").is_some())
+        },
+    )
+}
+
 /// Recursively scan a directory for source files.
 ///
 /// At the project root, its own `package.json` is the manifest being checked,
@@ -847,7 +881,7 @@ fn scan_dir(
         .any(|entry| Path::new(entry).starts_with(relative_dir));
     let check_nested_package = !is_project_root && !contains_entrypoint;
     if depth > state.limits.max_depth {
-        if check_nested_package && directory.symlink_metadata("package.json").is_ok() {
+        if check_nested_package && names_a_package(&directory) {
             return Ok(());
         }
         return Err(scan_limit_error(
@@ -865,7 +899,7 @@ fn scan_dir(
             .map_err(|source| scan_io_error("read source directory entry", &display_dir, source))?;
         let file_name = entry.file_name();
         if check_nested_package {
-            if file_name == "package.json" {
+            if file_name == "package.json" && names_a_package(&directory) {
                 return Ok(());
             }
             // On case-insensitive volumes (default macOS/Windows), `Package.json`
@@ -873,8 +907,8 @@ fn scan_dir(
             // only when a case-variant name actually appears.
             if file_name
                 .to_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("package.json"))
-                && directory.symlink_metadata("package.json").is_ok()
+                .is_some_and(|s| s != "package.json" && s.eq_ignore_ascii_case("package.json"))
+                && names_a_package(&directory)
             {
                 return Ok(());
             }
@@ -884,7 +918,7 @@ fn scan_dir(
             .checked_add(dir_entries.len().saturating_add(1))
             .is_none_or(|total| total > state.limits.max_entries)
         {
-            if check_nested_package && directory.symlink_metadata("package.json").is_ok() {
+            if check_nested_package && names_a_package(&directory) {
                 return Ok(());
             }
             return Err(scan_limit_error(
@@ -1136,6 +1170,7 @@ fn queue_source_file(
             state.limits,
             state.options.include_declarations,
             collect_raw,
+            state.options.unparsed,
             &mut state.parser_allocator,
         )?;
         absorb_parsed_file(parsed, state, true)?;
@@ -1234,6 +1269,7 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
     let collect_raw = state.cache.is_some();
     let limits = state.limits;
     let aliases = state.aliases;
+    let unparsed = state.options.unparsed;
 
     if state.options.allow_parallel
         && cold_count >= SOURCE_SCAN_PARALLEL_THRESHOLD
@@ -1261,6 +1297,7 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
                             limits,
                             include_declarations,
                             collect_raw,
+                            unparsed,
                             &mut allocator,
                         );
                         if allocator.capacity() > MAX_RETAINED_WORKER_ALLOCATOR_BYTES {
@@ -1300,6 +1337,7 @@ fn flush_pending_files(state: &mut SourceScanState<'_>) -> io::Result<()> {
                     limits,
                     include_declarations,
                     collect_raw,
+                    unparsed,
                     &mut state.parser_allocator,
                 )?;
                 absorb_parsed_file(parsed, state, true)?;
@@ -1404,6 +1442,7 @@ fn parse_pending_file(
     limits: SourceScanLimits,
     include_declarations: bool,
     collect_raw_imports: bool,
+    unparsed: Option<&std::sync::Mutex<Vec<PathBuf>>>,
     allocator: &mut Allocator,
 ) -> io::Result<ParsedSourceFile> {
     let PendingSourceFile {
@@ -1468,7 +1507,7 @@ fn parse_pending_file(
             ),
         )
     })?;
-    let (imports, raw_imports, raw_imports_overflowed) = parse_imports_from_source(
+    let parsed = parse_imports_from_source(
         &content,
         source_type,
         &display_path,
@@ -1477,7 +1516,23 @@ fn parse_pending_file(
         include_declarations,
         collect_raw_imports,
         allocator,
-    )?;
+    );
+    let (imports, raw_imports, raw_imports_overflowed) = match (parsed, unparsed) {
+        (Err(error), Some(unparsed))
+            if error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<SourceSyntaxError>()) =>
+        {
+            unparsed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(relative_path.clone());
+            // Reported as overflowed, so that no cache entry says the file
+            // has no imports.
+            (Vec::new(), Vec::new(), true)
+        }
+        (parsed, _) => parsed?,
+    };
 
     Ok(ParsedSourceFile {
         relative_path,
@@ -1513,7 +1568,10 @@ fn parse_imports_from_source(
     if let Some(message) = parse_error {
         drop(parsed);
         allocator.reset();
-        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            SourceSyntaxError(message),
+        ));
     }
 
     // Tuple: (byte_offset, specifier, kind). Non-relative, non-subpath
@@ -2421,6 +2479,12 @@ fn specifier_resolves_under_base_url_uncached(base_url_root: &Path, specifier: &
 /// Strip `//` line comments and `/* … */` block comments from JSONC
 /// input, preserving string contents. Quote-state aware so `"//"` and
 /// `"/*"` inside string literals survive untouched.
+/// Parses JSON with comments and trailing commas, as tsconfig files use.
+pub fn parse_jsonc(input: &str) -> Option<serde_json::Value> {
+    let input = lpm_common::strip_utf8_bom_str(input);
+    serde_json::from_str(&strip_trailing_commas(&strip_jsonc_comments(input))).ok()
+}
+
 fn strip_jsonc_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -3495,6 +3559,7 @@ mod tests {
                 entrypoints: &[],
                 allow_parallel: false,
                 cancel: None,
+                unparsed: None,
             },
         )
         .unwrap();
@@ -3508,6 +3573,7 @@ mod tests {
                 entrypoints: &[],
                 allow_parallel: true,
                 cancel: None,
+                unparsed: None,
             },
         )
         .unwrap();
@@ -3716,6 +3782,7 @@ mod tests {
                 all_sources: false,
                 allow_parallel: false,
                 cancel: None,
+                unparsed: None,
             },
             cache: None,
             visited_keys: None,

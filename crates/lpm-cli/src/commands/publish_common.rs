@@ -3273,7 +3273,7 @@ fn resolve_dependency_candidate(
     Ok(None)
 }
 
-fn normalize_relative_link_target(base: &Path, target: &Path) -> Option<PathBuf> {
+pub(crate) fn normalize_relative_link_target(base: &Path, target: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in base.components().chain(target.components()) {
         match component {
