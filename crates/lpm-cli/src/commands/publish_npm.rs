@@ -10,13 +10,14 @@ use crate::commands::web_auth;
 use crate::output;
 use crate::prompt::PromptResultExt as _;
 use lpm_common::LpmError;
-use lpm_runner::lpm_json::NpmPublishConfig;
+use lpm_runner::lpm_json::{NpmPublishConfig, PublishConfigRegistry};
 use serde::de::{DeserializeSeed as _, IgnoredAny, MapAccess, Visitor};
 use std::time::Duration;
 
 const NPM_PUBLISH_RESPONSE_MAX_BYTES: usize = 10 * 1024 * 1024;
 const NPM_METADATA_RESPONSE_MAX_BYTES: usize = 100 * 1024 * 1024;
 const NPM_VERSION_DOCUMENT_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
+const NPM_VISIBILITY_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 #[cfg(any(debug_assertions, feature = "acceptance-test-hooks"))]
 const NPM_PUBLISH_CLIENT_BUILD_MARKER_ENV: &str =
     "LPM_INTERNAL_TEST_NPM_PUBLISH_CLIENT_BUILD_MARKER";
@@ -550,13 +551,6 @@ pub(crate) fn validate_npm_access(access: &str, source: &str) -> Result<(), LpmE
     )))
 }
 
-pub(crate) fn validate_npm_tag(tag: &str) -> Result<(), LpmError> {
-    match npm_dist_tag_problem(tag) {
-        Some(problem) => Err(LpmError::Config(format!("publish.npm.tag {problem}"))),
-        None => Ok(()),
-    }
-}
-
 /// Why `tag` isn't a dist-tag npm takes, if it isn't.
 pub(crate) fn npm_dist_tag_problem(tag: &str) -> Option<&'static str> {
     let characters_are_url_safe = !tag.is_empty()
@@ -574,10 +568,6 @@ pub(crate) fn npm_dist_tag_problem(tag: &str) -> Option<&'static str> {
         return Some("must not be a semantic version or range");
     }
     None
-}
-
-pub(crate) fn validate_npm_registry(registry: &str) -> Result<(), LpmError> {
-    validate_npm_registry_setting(registry, "publish.npm.registry")
 }
 
 pub(crate) fn validate_npm_registry_setting(registry: &str, source: &str) -> Result<(), LpmError> {
@@ -626,28 +616,120 @@ pub(crate) fn validate_npm_publish_config(
     let Some(config) = npm_config else {
         return Ok(());
     };
-    if let Some(tag) = config.tag.as_deref() {
-        validate_npm_tag(tag)?;
-    }
+    validate_npm_config_tag(config)?;
     if validate_registry && let Some(registry) = config.registry.as_deref() {
-        validate_npm_registry(registry)?;
+        validate_npm_registry_setting(registry, &npm_registry_source(config))?;
     }
     Ok(())
 }
 
-/// Resolve the npm access level.
-///
-/// All packages default to "public".
-/// lpm.json `publish.npm.access` overrides the default.
-pub fn resolve_npm_access(_npm_name: &str, npm_config: Option<&NpmPublishConfig>) -> String {
-    if let Some(config) = npm_config
-        && let Some(access) = &config.access
-    {
-        return access.clone();
+pub(crate) fn validate_npm_config_tag(config: &NpmPublishConfig) -> Result<(), LpmError> {
+    let source = if config.from_publish_config.tag {
+        "package.json publishConfig.tag"
+    } else {
+        "publish.npm.tag"
+    };
+    match config.tag.as_deref().and_then(npm_dist_tag_problem) {
+        Some(problem) => Err(LpmError::Config(format!("{source} {problem}"))),
+        None => Ok(()),
+    }
+}
+
+/// Where `config`'s registry is set, for errors about it.
+pub(crate) fn npm_registry_source(config: &NpmPublishConfig) -> String {
+    match &config.from_publish_config.registry {
+        PublishConfigRegistry::None => "publish.npm.registry".to_string(),
+        PublishConfigRegistry::Default => "package.json publishConfig.registry".to_string(),
+        PublishConfigRegistry::ForScope(scope) => {
+            format!("package.json publishConfig[\"{scope}:registry\"]")
+        }
+    }
+}
+
+/// The access `lpm.json > publish.npm` or `package.json > publishConfig`
+/// sets, and where it is set. Without one the registry decides: a new
+/// package gets its default, and an existing one keeps the access it has.
+pub(crate) fn configured_npm_access(
+    npm_config: Option<&NpmPublishConfig>,
+) -> (Option<&str>, &'static str) {
+    let source = if npm_config.is_some_and(|config| config.from_publish_config.access) {
+        "package.json publishConfig.access"
+    } else {
+        "publish.npm.access"
+    };
+    (
+        npm_config.and_then(|config| config.access.as_deref()),
+        source,
+    )
+}
+
+/// Refuses generated provenance for a package the registry doesn't show to
+/// everyone, since signing writes its name and source to a public log. An
+/// explicit `public` needs no look: this publish makes the package public.
+pub(crate) async fn require_public_package_for_provenance(
+    client: &reqwest::Client,
+    token: &str,
+    npm_name: &str,
+    registry_url: &str,
+    access_setting: &str,
+) -> Result<(), LpmError> {
+    #[derive(serde::Deserialize)]
+    struct Visibility {
+        #[serde(default)]
+        public: bool,
     }
 
-    // npm default: all packages default to public (npm requires explicit for first scoped publish)
-    "public".to_string()
+    validate_npm_publish_credential(token)?;
+    validate_npm_registry_setting(registry_url, "npm publish registry")?;
+    let url = format!(
+        "{}/-/package/{}/visibility",
+        registry_url.trim_end_matches('/'),
+        urlencoding::encode(npm_name)
+    );
+    let response = web_auth::add_npm_web_auth_headers(
+        client.get(url).header("accept", "application/json"),
+        web_auth::NPM_COMMAND_PUBLISH,
+    )
+    .bearer_auth(token)
+    .send()
+    .await
+    .map_err(|error| {
+        LpmError::Network(format!(
+            "npm visibility check failed: {}",
+            lpm_http::display_error(&error)
+        ))
+    })?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let is_public = if status == reqwest::StatusCode::NOT_FOUND {
+        false
+    } else {
+        let body = lpm_http::read_body_capped(response, NPM_VISIBILITY_RESPONSE_MAX_BYTES)
+            .await
+            .map_err(|error| crate::outbound_http::body_error("npm visibility check ", &error))?;
+        if !status.is_success() {
+            return Err(crate::outbound_http::refusal_error(
+                status,
+                &headers,
+                format!("npm visibility check failed with HTTP {status}"),
+            ));
+        }
+        serde_json::from_slice::<Visibility>(lpm_common::strip_utf8_bom_bytes(&body))
+            .map_err(|error| {
+                LpmError::Registry(format!(
+                    "npm visibility check returned invalid JSON: {}",
+                    lpm_registry::json_error_without_values(&error)
+                ))
+            })?
+            .public
+    };
+    if is_public {
+        return Ok(());
+    }
+    Err(LpmError::Publish(format!(
+        "npm provenance requires public access, and {npm_name} is new or private on this registry. \
+         To publish it publicly, set access to public ({access_setting})."
+    )))
 }
 
 /// Resolve the npm registry URL.
@@ -661,11 +743,19 @@ pub fn resolve_npm_registry(npm_config: Option<&NpmPublishConfig>) -> String {
         .unwrap_or(NPM_REGISTRY_URL)
         .to_string();
     if resolved.trim_end_matches('/') != NPM_REGISTRY_URL.trim_end_matches('/') {
-        tracing::warn!(
-            target_url = %crate::install_ui::safe_url_origin(&resolved),
-            default_url = NPM_REGISTRY_URL,
-            "publish.npm.registry overridden; registry-scoped auth is required for non-default npm registries",
-        );
+        static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut warned = WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !warned.contains(&resolved) {
+            tracing::warn!(
+                target_url = %crate::install_ui::safe_url_origin(&resolved),
+                default_url = NPM_REGISTRY_URL,
+                "{} overridden; registry-scoped auth is required for non-default npm registries",
+                npm_config.map_or_else(|| "publish.npm.registry".to_string(), npm_registry_source),
+            );
+            warned.push(resolved.clone());
+        }
     }
     resolved
 }
@@ -940,7 +1030,7 @@ pub async fn publish_to_npm(
     tarball_data: &std::sync::Arc<Vec<u8>>,
     tarball_hashes: &crate::commands::publish_common::TarballHashes,
     provenance_attachment: Option<&NpmProvenanceAttachment>,
-    access: &str,
+    access: Option<&str>,
     tag: &str,
     registry_url: &str,
     otp_preempt: bool,
@@ -979,7 +1069,7 @@ pub(crate) async fn publish_to_npm_with_clients(
     tarball_data: &std::sync::Arc<Vec<u8>>,
     tarball_hashes: &crate::commands::publish_common::TarballHashes,
     provenance_attachment: Option<&NpmProvenanceAttachment>,
-    access: &str,
+    access: Option<&str>,
     tag: &str,
     registry_url: &str,
     otp_preempt: bool,
@@ -1138,7 +1228,7 @@ async fn publish_to_npm_impl(
     tarball_data: &std::sync::Arc<Vec<u8>>,
     tarball_hashes: &crate::commands::publish_common::TarballHashes,
     provenance_attachment: Option<&NpmProvenanceAttachment>,
-    access: &str,
+    access: Option<&str>,
     tag: &str,
     registry_url: &str,
     otp_preempt: bool,
@@ -1663,6 +1753,23 @@ pub(crate) fn is_otp_required(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn validate_npm_tag(tag: &str) -> Result<(), LpmError> {
+        validate_npm_config_tag(&NpmPublishConfig {
+            tag: Some(tag.into()),
+            ..Default::default()
+        })
+    }
+
+    fn validate_npm_registry(registry: &str) -> Result<(), LpmError> {
+        validate_npm_publish_config(
+            Some(&NpmPublishConfig {
+                registry: Some(registry.into()),
+                ..Default::default()
+            }),
+            true,
+        )
+    }
     use base64::Engine as _;
     use std::sync::Arc;
     use wiremock::matchers::{header, method, path};
@@ -1745,20 +1852,23 @@ mod tests {
     }
 
     #[test]
-    fn resolve_npm_access_defaults() {
-        assert_eq!(resolve_npm_access("@scope/pkg", None), "public");
-        assert_eq!(resolve_npm_access("my-pkg", None), "public");
+    fn an_unconfigured_npm_access_is_left_to_the_registry() {
+        assert_eq!(configured_npm_access(None).0, None);
+        assert_eq!(
+            configured_npm_access(Some(&NpmPublishConfig::default())).0,
+            None
+        );
     }
 
     #[test]
-    fn resolve_npm_access_with_config() {
+    fn a_configured_npm_access_names_where_it_is_set() {
         let config = NpmPublishConfig {
             access: Some("restricted".into()),
             ..Default::default()
         };
         assert_eq!(
-            resolve_npm_access("@scope/pkg", Some(&config)),
-            "restricted"
+            configured_npm_access(Some(&config)),
+            (Some("restricted"), "publish.npm.access")
         );
     }
 
@@ -1847,7 +1957,7 @@ mod tests {
                 &tarball,
                 &hashes,
                 None,
-                "public",
+                Some("public"),
                 "latest",
                 &registry,
                 false,
@@ -1926,7 +2036,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             "http://127.0.0.1:9",
             false,
@@ -2071,7 +2181,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,
@@ -2129,7 +2239,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,
@@ -2181,7 +2291,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,
@@ -2259,7 +2369,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &redirector.uri(),
             false,
@@ -2306,7 +2416,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,
@@ -2345,7 +2455,7 @@ mod tests {
             &tarball,
             &hashes,
             Some(&provenance),
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,
@@ -2408,7 +2518,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,
@@ -2487,7 +2597,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,
@@ -2562,7 +2672,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,
@@ -2800,7 +2910,7 @@ mod tests {
             &tarball,
             &hashes,
             None,
-            "public",
+            Some("public"),
             "latest",
             &server.uri(),
             false,

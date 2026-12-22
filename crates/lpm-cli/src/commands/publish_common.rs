@@ -3290,6 +3290,73 @@ fn normalize_relative_link_target(base: &Path, target: &Path) -> Option<PathBuf>
     Some(normalized)
 }
 
+/// `npm_config` with the registry, access and dist-tag it leaves unset taken
+/// from `package.json > publishConfig`, as `npm publish` reads them. Values
+/// are checked only once a target uses them.
+pub(crate) fn with_package_publish_config(
+    npm_config: Option<lpm_runner::lpm_json::NpmPublishConfig>,
+    pkg_json: &serde_json::Value,
+    published_name: Option<&str>,
+) -> Option<lpm_runner::lpm_json::NpmPublishConfig> {
+    let Some(settings) = pkg_json
+        .get("publishConfig")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return npm_config;
+    };
+    let setting = |key: &str| {
+        settings
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| match value {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+    };
+    let npm_name = npm_config
+        .as_ref()
+        .and_then(|config| config.name.as_deref())
+        .or(published_name);
+    use lpm_runner::lpm_json::PublishConfigRegistry;
+    let scope = npm_name
+        .and_then(|name| name.split_once('/'))
+        .map(|(scope, _)| scope)
+        .filter(|scope| scope.starts_with('@'));
+    let for_scope = scope.and_then(|scope| {
+        let registry = setting(&format!("{scope}:registry"))?;
+        Some((registry, PublishConfigRegistry::ForScope(scope.to_string())))
+    });
+    let registry =
+        for_scope.or_else(|| setting("registry").map(|url| (url, PublishConfigRegistry::Default)));
+    // npm reads `private` as another spelling of `restricted`.
+    let access = setting("access").map(|access| match access.as_str() {
+        "private" => "restricted".to_string(),
+        _ => access,
+    });
+    let tag = setting("tag");
+    if registry.is_none() && access.is_none() && tag.is_none() {
+        return npm_config;
+    }
+
+    let mut config = npm_config.unwrap_or_default();
+    if config.registry.is_none()
+        && let Some((registry, field)) = registry
+    {
+        config.registry = Some(registry);
+        config.from_publish_config.registry = field;
+    }
+    let take = |own: &mut Option<String>, theirs: Option<String>, taken: &mut bool| {
+        if own.is_none() && theirs.is_some() {
+            *own = theirs;
+            *taken = true;
+        }
+    };
+    let fields = &mut config.from_publish_config;
+    take(&mut config.access, access, &mut fields.access);
+    take(&mut config.tag, tag, &mut fields.tag);
+    Some(config)
+}
+
 /// The directory `publishConfig.directory` names, which a publish packs in
 /// place of the package root; `None` when the package publishes its root.
 pub(crate) fn publish_directory(pkg_json: &serde_json::Value) -> Result<Option<PathBuf>, LpmError> {
@@ -4140,7 +4207,7 @@ pub(crate) fn build_npm_payload(
     version: &str,
     version_data: &serde_json::Value,
     tarball: TarballRef<'_>,
-    access: &str,
+    access: Option<&str>,
     options: NpmPayloadOptions<'_>,
 ) -> Result<PreparedPublishBody, LpmError> {
     let (fields, tarball_key, provenance_attachment) = npm_payload_parts(
@@ -4167,7 +4234,7 @@ fn npm_payload_parts<'a>(
     version: &str,
     version_data: &serde_json::Value,
     tarball_hashes: &TarballHashes,
-    access: &str,
+    access: Option<&str>,
     options: NpmPayloadOptions<'a>,
 ) -> (
     serde_json::Map<String, serde_json::Value>,
@@ -4214,6 +4281,8 @@ fn npm_payload_parts<'a>(
             .cloned()
             .unwrap_or(serde_json::Value::Null),
     );
+    // npm sends null for an unset access. An explicit one changes the access of
+    // a package the registry already has.
     fields.insert("access".into(), serde_json::json!(access));
     fields.insert("dist-tags".into(), serde_json::json!({dist_tag: version}));
     fields.insert("versions".into(), serde_json::json!({version: npm_version}));
@@ -4303,7 +4372,7 @@ mod tests {
             version,
             version_data,
             hashes,
-            access,
+            Some(access),
             options,
         );
         let encoded_len = tarball_data.len().div_ceil(3) * 4;
@@ -7828,7 +7897,7 @@ mod tests {
                 data: &small_tarball,
                 hashes: &small_hashes,
             },
-            "public",
+            Some("public"),
             NpmPayloadOptions::default(),
         )
         .unwrap();
@@ -7844,7 +7913,7 @@ mod tests {
                 data: &large_tarball,
                 hashes: &large_hashes,
             },
-            "public",
+            Some("public"),
             NpmPayloadOptions::default(),
         )
         .unwrap();
@@ -7879,7 +7948,7 @@ mod tests {
                 data: &tarball,
                 hashes: &hashes,
             },
-            "public",
+            Some("public"),
             NpmPayloadOptions {
                 tag: None,
                 provenance_attachment: Some(&provenance),

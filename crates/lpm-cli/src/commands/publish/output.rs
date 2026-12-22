@@ -91,6 +91,7 @@ pub(super) fn publish_check_json(
     quality_report: Option<&QualityReport>,
     targets: &[PublishTarget],
     target_names: &HashMap<String, String>,
+    npm_targets: &HashMap<String, NpmTargetPreview>,
     files: &[TarballFile],
     warnings: &[String],
 ) -> serde_json::Value {
@@ -112,10 +113,12 @@ pub(super) fn publish_check_json(
                 .iter()
                 .map(|target| {
                     let key = target.key();
-                    serde_json::json!({
+                    let mut json = serde_json::json!({
                         "registry": target.output_key(),
                         "name": target_names.get(&key),
-                    })
+                    });
+                    add_npm_target_preview(&mut json, npm_targets.get(&key));
+                    json
                 })
                 .collect(),
         ),
@@ -149,12 +152,36 @@ pub(super) struct DryRunSummary<'a> {
     pub(super) name: &'a str,
     pub(super) version: &'a str,
     pub(super) target_names: &'a HashMap<String, String>,
+    pub(super) npm_targets: &'a HashMap<String, NpmTargetPreview>,
     pub(super) file_count: usize,
     pub(super) tarball_size: usize,
     pub(super) quality_report: Option<&'a QualityReport>,
     pub(super) has_skills: bool,
     pub(super) ecosystem: &'a str,
     pub(super) targets: &'a [PublishTarget],
+}
+
+pub(super) fn print_npm_targets(
+    targets: &[PublishTarget],
+    previews: &HashMap<String, NpmTargetPreview>,
+) {
+    for target in targets {
+        let Some(preview) = previews.get(&target.key()) else {
+            continue;
+        };
+        publish_detail(
+            "registry",
+            &crate::install_ui::terminal_line!(
+                "{} {}",
+                install_ui::url(&preview.url),
+                install_ui::dim(&format!(
+                    "(access: {}, tag: {})",
+                    preview.access.as_deref().unwrap_or("registry default"),
+                    preview.tag
+                ))
+            ),
+        );
+    }
 }
 
 pub(super) fn print_dry_run_summary(summary: &DryRunSummary<'_>) {
@@ -173,6 +200,7 @@ pub(super) fn print_dry_run_summary(summary: &DryRunSummary<'_>) {
             );
         }
     }
+    print_npm_targets(summary.targets, summary.npm_targets);
     publish_detail(
         "files",
         format_dry_run_files_value(summary.file_count, summary.tarball_size),
@@ -501,11 +529,31 @@ pub(super) fn lpm_visibility(_pkg_json: &serde_json::Value) -> &'static str {
     "private"
 }
 
-pub(super) fn visibility_from_access(access: &str) -> &str {
-    if access == "restricted" {
-        "private"
-    } else {
-        access
+/// The visibility an npm publish asks for. Without an access, the registry
+/// keeps an existing package's visibility and picks a new one's.
+pub(super) fn visibility_from_access(access: Option<&str>) -> &str {
+    match access {
+        Some("restricted") => "private",
+        Some(access) => access,
+        None => "registry default",
+    }
+}
+
+/// Where a publish to an npm-compatible target goes, and what it sets there.
+pub(super) struct NpmTargetPreview {
+    pub(super) url: String,
+    pub(super) access: Option<String>,
+    pub(super) tag: String,
+}
+
+pub(super) fn add_npm_target_preview(
+    json: &mut serde_json::Value,
+    preview: Option<&NpmTargetPreview>,
+) {
+    if let Some(preview) = preview {
+        json["url"] = serde_json::json!(preview.url);
+        json["access"] = serde_json::json!(preview.access);
+        json["tag"] = serde_json::json!(preview.tag);
     }
 }
 

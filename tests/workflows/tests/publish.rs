@@ -6551,6 +6551,446 @@ fn custom_npm_registry_project(mock: &MockRegistry, package: &str) -> TempProjec
     project
 }
 
+fn store_registry_token(project: &TempProject, registry: &str) {
+    let login = lpm(project)
+        .args([
+            "--json",
+            "login",
+            "--login-registry",
+            registry,
+            "--token",
+            CUSTOM_REGISTRY_TOKEN,
+        ])
+        .output()
+        .expect("store custom registry token");
+    assert!(login.status.success(), "{login:?}");
+}
+
+async fn published_npm_payload(mock: &MockRegistry) -> serde_json::Value {
+    let requests = mock.server().received_requests().await.unwrap();
+    let upload = requests
+        .iter()
+        .find(|request| request.method.as_str() == "PUT")
+        .unwrap_or_else(|| panic!("the publish must reach the registry: {requests:#?}"));
+    serde_json::from_slice(&upload.body).expect("publish payload must be JSON")
+}
+
+#[tokio::test]
+async fn publish_npm_leaves_access_to_the_registry_when_none_is_configured() {
+    let package = "npm-unset-access";
+    let mock = MockRegistry::start().await;
+    mount_npm_publish_answer(
+        &mock,
+        package,
+        ResponseTemplate::new(201).set_body_json(serde_json::json!({})),
+    )
+    .await;
+    let project = custom_npm_registry_project(&mock, package);
+    project.write_file(
+        "lpm.json",
+        &format!(r#"{{"publish":{{"npm":{{"registry":"{}"}}}}}}"#, mock.url()),
+    );
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    assert!(output.status.success(), "{output:?}");
+    let payload = published_npm_payload(&mock).await;
+    assert_eq!(
+        payload.get("access"),
+        Some(&serde_json::Value::Null),
+        "an explicit access changes an existing package's visibility"
+    );
+}
+
+#[tokio::test]
+async fn publish_npm_takes_registry_access_and_tag_from_publish_config() {
+    let package = "@acme/publish-config-settings";
+    let mock = MockRegistry::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(&format!(
+        r#"{{
+        "name": "{package}",
+        "version": "1.0.0",
+        "main": "index.js",
+        "license": "MIT",
+        "publishConfig": {{"registry": "{}", "access": "restricted", "tag": "next"}}
+    }}"#,
+        mock.url()
+    ));
+    project.write_file("index.js", "module.exports = {}");
+    store_registry_token(&project, &mock.url());
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    assert!(output.status.success(), "{output:?}");
+    let payload = published_npm_payload(&mock).await;
+    assert_eq!(payload["name"], package);
+    assert_eq!(payload["access"], "restricted");
+    assert_eq!(payload["dist-tags"], serde_json::json!({"next": "1.0.0"}));
+}
+
+#[tokio::test]
+async fn publish_npm_uses_the_publish_config_registry_of_the_package_scope() {
+    let mock = MockRegistry::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(&format!(
+        r#"{{
+        "name": "@acme/scoped-publish-config",
+        "version": "1.0.0",
+        "main": "index.js",
+        "license": "MIT",
+        "publishConfig": {{"registry": "http://127.0.0.1:9", "@acme:registry": "{}"}}
+    }}"#,
+        mock.url()
+    ));
+    project.write_file("index.js", "module.exports = {}");
+    store_registry_token(&project, &mock.url());
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[tokio::test]
+async fn publish_npm_prefers_lpm_json_settings_over_publish_config() {
+    let package = "@acme/lpm-json-wins";
+    let mock = MockRegistry::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+    let project = TempProject::empty(&format!(
+        r#"{{
+        "name": "{package}",
+        "version": "1.0.0",
+        "main": "index.js",
+        "license": "MIT",
+        "publishConfig": {{"registry": "http://127.0.0.1:9", "access": "public", "tag": "next"}}
+    }}"#
+    ));
+    project.write_file("index.js", "module.exports = {}");
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{"publish":{{"npm":{{"registry":"{}","access":"restricted","tag":"beta"}}}}}}"#,
+            mock.url()
+        ),
+    );
+    store_registry_token(&project, &mock.url());
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--yes"])
+        .output()
+        .expect("run lpm publish --npm");
+
+    assert!(output.status.success(), "{output:?}");
+    let payload = published_npm_payload(&mock).await;
+    assert_eq!(payload["access"], "restricted");
+    assert_eq!(payload["dist-tags"], serde_json::json!({"beta": "1.0.0"}));
+}
+
+#[test]
+fn publish_check_json_names_the_registry_and_access_publish_config_selects() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "@acme/check-publish-config",
+  "version": "1.0.0",
+  "main": "index.js",
+  "publishConfig": {"registry": "https://npm.acme.test/", "access": "private", "tag": "next"}
+}"#,
+    );
+    project.write_file("index.js", "module.exports = {};");
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--check", "--npm"])
+        .output()
+        .expect("run publish check");
+
+    let envelope = parse_json_output(&output.stdout);
+    assert!(output.status.success(), "{envelope:#}");
+    assert_eq!(
+        envelope["targets"],
+        serde_json::json!([{
+            "registry": "npm",
+            "name": "@acme/check-publish-config",
+            "url": "https://npm.acme.test",
+            "access": "restricted",
+            "tag": "next",
+        }]),
+        "npm reads `private` as `restricted`"
+    );
+}
+
+#[test]
+fn publish_check_names_publish_config_when_it_holds_the_invalid_setting() {
+    for (publish_config, field) in [
+        (r#"{"access": "internal"}"#, "publishConfig.access"),
+        (r#"{"access": 1}"#, "publishConfig.access"),
+        (r#"{"tag": "1.2.3"}"#, "publishConfig.tag"),
+        (
+            r#"{"registry": "http://npm.acme.test"}"#,
+            "publishConfig.registry",
+        ),
+        (
+            r#"{"@acme:registry": "http://npm.acme.test", "registry": "https://npm.acme.test"}"#,
+            "publishConfig[\"@acme:registry\"]",
+        ),
+    ] {
+        assert_npm_publish_check_rejected(
+            &format!(
+                r#"{{"name": "@acme/invalid-publish-config", "version": "1.0.0", "main": "index.js", "publishConfig": {publish_config}}}"#
+            ),
+            None,
+            field,
+        );
+    }
+}
+
+#[test]
+fn publish_to_lpm_ignores_publish_config_settings_for_npm() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "@lpm.dev/testuser.ignores-npm-settings",
+  "version": "1.0.0",
+  "main": "index.js",
+  "license": "MIT",
+  "publishConfig": {"registry": "http://npm.acme.test", "access": "internal"}
+}"#,
+    );
+    project.write_file("index.js", "module.exports = {};");
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--check", "--lpm"])
+        .output()
+        .expect("run publish check");
+
+    assert!(output.status.success(), "{output:?}");
+}
+
+async fn publish_with_generated_provenance_and_no_access(
+    visibility: ResponseTemplate,
+    signs: bool,
+) -> (std::process::Output, MockRegistry, MockServer) {
+    let package = "provenance-unset-access";
+    let mock = MockRegistry::start().await;
+    let sigstore = MockServer::start().await;
+    if signs {
+        mount_sigstore_publish_mocks(&sigstore).await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/-/package/{package}/visibility")))
+        .and(header(
+            "authorization",
+            format!("Bearer {CUSTOM_REGISTRY_TOKEN}"),
+        ))
+        .respond_with(visibility)
+        .mount(mock.server())
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .mount(mock.server())
+        .await;
+    let project = custom_npm_registry_project(&mock, package);
+    project.write_file(
+        "lpm.json",
+        &format!(r#"{{"publish":{{"npm":{{"registry":"{}"}}}}}}"#, mock.url()),
+    );
+    let output = publish_in_gitlab_ci(
+        &project,
+        &sigstore,
+        &["--json", "publish", "--npm", "--provenance", "--yes"],
+    );
+    (output, mock, sigstore)
+}
+
+fn publish_in_gitlab_ci(
+    project: &TempProject,
+    sigstore: &MockServer,
+    args: &[&str],
+) -> std::process::Output {
+    let sigstore_jwt = unsigned_sigstore_jwt(serde_json::json!({
+        "iss": "https://gitlab.com",
+        "sub": "project_path:owner/repo:ref_type:branch:ref:main",
+        "aud": "sigstore"
+    }));
+    lpm(project)
+        .env("LPM_INTERNAL_TEST_SIGSTORE_FULCIO_URL", sigstore.uri())
+        .env("LPM_INTERNAL_TEST_SIGSTORE_REKOR_URL", sigstore.uri())
+        .env("SIGSTORE_ID_TOKEN", sigstore_jwt)
+        .env("CI", "true")
+        .env("GITLAB_CI", "true")
+        .env("CI_PROJECT_URL", "https://gitlab.com/owner/repo")
+        .env("CI_PROJECT_PATH", "owner/repo")
+        .env("CI_COMMIT_SHA", "fedcba9876543210")
+        .env("CI_CONFIG_PATH", ".gitlab-ci.yml")
+        .env("CI_JOB_ID", "456")
+        .env("CI_JOB_NAME", "publish")
+        .env("CI_JOB_URL", "https://gitlab.com/owner/repo/-/jobs/456")
+        .env("CI_PIPELINE_ID", "123")
+        .env("CI_RUNNER_ID", "789")
+        .env("CI_RUNNER_DESCRIPTION", "shared-runner")
+        .env("CI_RUNNER_EXECUTABLE_ARCH", "linux/amd64")
+        .env("CI_SERVER_URL", "https://gitlab.com")
+        .args(args)
+        .output()
+        .expect("run lpm publish --provenance")
+}
+
+#[tokio::test]
+async fn publish_refuses_provenance_for_a_private_target_before_any_target_publishes() {
+    let package = "provenance-two-targets";
+    let (public, private) = (MockRegistry::start().await, MockRegistry::start().await);
+    for (mock, answer) in [
+        (
+            &public,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"public": true})),
+        ),
+        (&private, ResponseTemplate::new(404)),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/-/package/{package}/visibility")))
+            .respond_with(answer)
+            .mount(mock.server())
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .mount(mock.server())
+            .await;
+    }
+    let sigstore = MockServer::start().await;
+    let project = custom_npm_registry_project(&public, package);
+    project.write_file(
+        "lpm.json",
+        &format!(
+            r#"{{"publish":{{"npm":{{"registry":"{}"}}}}}}"#,
+            public.url()
+        ),
+    );
+    store_registry_token(&project, &private.url());
+
+    for mode in ["--dry-run", "--yes"] {
+        let output = publish_in_gitlab_ci(
+            &project,
+            &sigstore,
+            &[
+                "--json",
+                "publish",
+                "--npm",
+                "--publish-registry",
+                &private.url(),
+                "--provenance",
+                mode,
+            ],
+        );
+
+        let envelope = parse_json_output(&output.stdout);
+        assert!(!output.status.success(), "{mode}: {envelope:#}");
+        assert!(
+            envelope.to_string().contains("set access to public"),
+            "{mode}: {envelope:#}"
+        );
+        for mock in [&public, &private] {
+            assert!(
+                mock.server()
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|request| request.method.as_str() != "PUT"),
+                "{mode}"
+            );
+        }
+        assert!(sigstore.received_requests().await.unwrap().is_empty());
+    }
+}
+
+#[test]
+fn publish_config_scope_registry_applies_to_the_package_the_directory_holds() {
+    let project = TempProject::empty(
+        r#"{
+        "name": "source",
+        "version": "1.0.0",
+        "license": "MIT",
+        "publishConfig": {"directory": "dist", "@demo:registry": "https://npm.demo.test/"}
+    }"#,
+    );
+    project.write_file(
+        "dist/package.json",
+        r#"{"name": "@demo/projected", "version": "1.0.0", "main": "index.js", "license": "MIT"}"#,
+    );
+    project.write_file("dist/index.js", "module.exports = {}");
+
+    let output = lpm(&project)
+        .args(["--json", "publish", "--npm", "--check"])
+        .output()
+        .unwrap();
+
+    let envelope = parse_json_output(&output.stdout);
+    assert!(output.status.success(), "{envelope:#}");
+    assert_eq!(envelope["targets"][0]["name"], "@demo/projected");
+    assert_eq!(envelope["targets"][0]["url"], "https://npm.demo.test");
+}
+
+#[tokio::test]
+async fn publish_npm_provenance_without_access_signs_only_for_a_public_package() {
+    let (output, mock, _) = publish_with_generated_provenance_and_no_access(
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"public": true})),
+        true,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let payload = published_npm_payload(&mock).await;
+    assert_eq!(payload["access"], serde_json::Value::Null);
+    assert!(
+        payload["_attachments"]["provenance-unset-access-1.0.0.sigstore"].is_object(),
+        "{payload:#}"
+    );
+
+    for refused in [
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"public": false})),
+        ResponseTemplate::new(404),
+    ] {
+        let (output, mock, sigstore) =
+            publish_with_generated_provenance_and_no_access(refused, false).await;
+        let envelope = parse_json_output(&output.stdout);
+        assert!(!output.status.success(), "{envelope:#}");
+        assert!(
+            envelope.to_string().contains("set access to public"),
+            "{envelope:#}"
+        );
+        assert!(
+            sigstore.received_requests().await.unwrap().is_empty(),
+            "a transparency log entry would publish a private package's name"
+        );
+        assert!(
+            mock.server()
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.method.as_str() != "PUT")
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_npm_publish_and_its_dry_run_report_source_config_warnings_in_json() {
     let mock = MockRegistry::start().await;

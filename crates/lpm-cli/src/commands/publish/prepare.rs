@@ -22,6 +22,9 @@ pub(crate) struct PublishManifest {
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) publish_config: Option<lpm_json::PublishConfig>,
+    /// `publish` in `lpm.json`, without `publishConfig`'s part of
+    /// `publish_config`.
+    lpm_json_publish_config: Option<lpm_json::PublishConfig>,
     pub(crate) publish_control: Option<PublishControl>,
 }
 
@@ -439,7 +442,9 @@ pub(crate) fn read_publish_manifest_from_source(
         (Some(config), Some(content)) => published_lpm_json(config, content)?,
         _ => None,
     };
-    let publish_config = lpm_config.and_then(|c| c.publish);
+    let lpm_json_publish_config = lpm_config.and_then(|config| config.publish);
+    let publish_config =
+        with_package_publish_config(lpm_json_publish_config.clone(), &pkg_json, &name);
     Ok(PublishManifest {
         package_json_path,
         package_json_parent,
@@ -452,8 +457,27 @@ pub(crate) fn read_publish_manifest_from_source(
         name,
         version,
         publish_config,
+        lpm_json_publish_config,
         publish_control: None,
     })
+}
+
+fn with_package_publish_config(
+    publish_config: Option<lpm_json::PublishConfig>,
+    pkg_json: &serde_json::Value,
+    published_name: &str,
+) -> Option<lpm_json::PublishConfig> {
+    let (npm, rest) = match publish_config {
+        Some(mut config) => (config.npm.take(), Some(config)),
+        None => (None, None),
+    };
+    match publish_common::with_package_publish_config(npm, pkg_json, Some(published_name)) {
+        Some(npm) => Some(lpm_json::PublishConfig {
+            npm: Some(npm),
+            ..rest.unwrap_or_default()
+        }),
+        None => rest,
+    }
 }
 
 pub(crate) fn select_publish_projection(
@@ -483,7 +507,11 @@ pub(crate) fn select_publish_projection(
     let projection_source =
         PublishSource::from_open_directory(projection_path, projection_directory)?;
     let mut projected = read_publish_manifest_from_source(projection_source)?;
-    projected.publish_config = source_manifest.publish_config;
+    projected.publish_config = with_package_publish_config(
+        source_manifest.lpm_json_publish_config,
+        &source_manifest.pkg_json,
+        &projected.name,
+    );
     projected.publish_control = Some(PublishControl {
         source_dir: source_manifest.package_json_parent,
         pkg_json: source_manifest.pkg_json,
@@ -625,6 +653,7 @@ fn prepare_publish_project_from_manifest_with_hook(
         name,
         version,
         publish_config,
+        lpm_json_publish_config: _,
         publish_control,
     } = manifest;
     let mut prepared_package_json = package_json_content.into_bytes();
