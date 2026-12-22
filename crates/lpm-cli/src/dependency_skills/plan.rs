@@ -673,10 +673,21 @@ pub(crate) fn member_has_skills_dir(member_dir: &Path) -> bool {
 /// Whether any workspace member directory in `importers` (excluding `project_dir`
 /// regardless of element order) holds a non-empty real `skills/` directory.
 pub(crate) fn has_workspace_member_skills(project_dir: &Path, importers: &[PathBuf]) -> bool {
-    importers
-        .iter()
-        .filter(|dir| !same_directory(dir, project_dir))
-        .any(|member_dir| member_has_skills_dir(member_dir))
+    let mut canon_project: Option<PathBuf> = None;
+    importers.iter().any(|member_dir| {
+        if member_dir == project_dir || !member_has_skills_dir(member_dir) {
+            return false;
+        }
+        let project_canon = canon_project.get_or_insert_with(|| {
+            project_dir
+                .canonicalize()
+                .unwrap_or_else(|_| project_dir.to_path_buf())
+        });
+        let member_canon = member_dir
+            .canonicalize()
+            .unwrap_or_else(|_| member_dir.clone());
+        member_canon != *project_canon
+    })
 }
 
 /// Deterministic fingerprint covering all workspace members' `skills/` directories
@@ -687,9 +698,21 @@ pub(crate) fn workspace_member_skills_fingerprint(
 ) -> String {
     use sha2::{Digest as _, Sha256};
 
+    let mut canon_project: Option<PathBuf> = None;
     let mut members: Vec<&PathBuf> = importers
         .iter()
-        .filter(|dir| !same_directory(dir, project_dir) && member_has_skills_dir(dir))
+        .filter(|dir| {
+            if *dir == project_dir || !member_has_skills_dir(dir) {
+                return false;
+            }
+            let project_canon = canon_project.get_or_insert_with(|| {
+                project_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| project_dir.to_path_buf())
+            });
+            let member_canon = dir.canonicalize().unwrap_or_else(|_| (*dir).clone());
+            member_canon != *project_canon
+        })
         .collect();
     if members.is_empty() {
         return String::new();
@@ -766,10 +789,17 @@ fn collect_workspace_member_candidates(
         DepGraph::from_instances_with_snapshot_keys(&empty_entries, &empty_keys, &HashSet::new());
     let empty_packages: HashMap<&str, PackageContext<'_>> = HashMap::new();
     let mut eval_cache = EvalCache::default();
+    let mut seen_member_dirs: HashSet<PathBuf> = HashSet::new();
     let mut added_any = false;
 
     for member_path in member_dirs {
         if !member_has_skills_dir(member_path) {
+            continue;
+        }
+        let canon_member = member_path
+            .canonicalize()
+            .unwrap_or_else(|_| member_path.clone());
+        if !seen_member_dirs.insert(canon_member) {
             continue;
         }
         let manifest = read_manifest(member_path).ok();
@@ -846,14 +876,17 @@ fn collect_workspace_member_candidates(
         };
 
         for skill in &listing.names {
-            // Avoid duplicating a candidate if the exact same package & skill
-            // was already produced from installed dependencies.
-            if candidates
-                .iter()
-                .any(|existing| existing.package == package_name && existing.skill == *skill)
-            {
-                continue;
-            }
+            // If an installed local workspace symlink (`workspace_member: false`,
+            // `integrity: None`) produced the same `(package, skill)`, prefer the
+            // first-party workspace member candidate so it keeps workspace trust
+            // without duplicating itself; never skip duplicate sibling members or
+            // let a registry dependency (`integrity: Some(_)`) shadow a member.
+            candidates.retain(|existing| {
+                existing.workspace_member
+                    || existing.integrity.is_some()
+                    || existing.package != package_name
+                    || existing.skill != *skill
+            });
 
             let mut context = copy_context(&base_context);
             context.skill = Some(skill);
@@ -1073,7 +1106,7 @@ pub(crate) fn is_lpm_dev(package: &str) -> bool {
     package.starts_with("@lpm.dev/")
 }
 
-fn same_directory(left: &Path, right: &Path) -> bool {
+pub(super) fn same_directory(left: &Path, right: &Path) -> bool {
     match (left.canonicalize(), right.canonicalize()) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,

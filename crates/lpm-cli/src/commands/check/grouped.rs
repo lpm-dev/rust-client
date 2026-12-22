@@ -152,6 +152,13 @@ fn parse_groupable_member_tsconfig(
         return None;
     }
 
+    // Refuse grouping when the member has its own `node_modules/@types`
+    // directory, since member-local `@types` resolution differs from a
+    // workspace-root grouped program.
+    if canon_member.join("node_modules").join("@types").is_dir() {
+        return None;
+    }
+
     let tsconfig_path = canon_member.join("tsconfig.json");
     let resolved =
         resolve_tsconfig_chain(canon_workspace_root, &tsconfig_path, 0, &mut HashSet::new())?;
@@ -210,8 +217,7 @@ fn parse_groupable_member_tsconfig(
     }
     normalized_options.insert("noEmit".to_string(), Value::Bool(true));
 
-    let compatibility_key = serde_json::to_string(&normalized_options).ok()?;
-
+    let has_explicit_files = resolved.doc.contains_key("files");
     let files = match resolved.doc.get("files") {
         Some(Value::Array(items)) => {
             let decl_dir = resolved.files_dir.as_deref().unwrap_or(&canon_member);
@@ -230,10 +236,22 @@ fn parse_groupable_member_tsconfig(
             prefix_patterns_from_dir(canon_workspace_root, decl_dir, items)?
         }
         Some(_) => return None,
+        None if has_explicit_files && files.is_empty() => return None,
         None if !files.is_empty() => Vec::new(),
         None => vec![format!("{rel_prefix}/**/*")],
     };
 
+    // Refuse grouping if a member explicitly includes files inside `node_modules`,
+    // since grouped configs always exclude `**/node_modules/**`.
+    if files
+        .iter()
+        .chain(include.iter())
+        .any(|pat| pat.split('/').any(|seg| seg == "node_modules"))
+    {
+        return None;
+    }
+
+    let has_explicit_exclude = resolved.doc.contains_key("exclude");
     let mut exclude = match resolved.doc.get("exclude") {
         Some(Value::Array(items)) => {
             let decl_dir = resolved.exclude_dir.as_deref().unwrap_or(&canon_member);
@@ -243,23 +261,51 @@ fn parse_groupable_member_tsconfig(
         None => Vec::new(),
     };
 
-    // TypeScript implicitly excludes `outDir` and `declarationDir` unless
-    // overridden; preserve that exclusion when stripping those emit paths.
-    for decl in [resolved.out_dir_decl, resolved.declaration_dir_decl]
-        .into_iter()
-        .flatten()
-    {
-        if let Some(patterns) =
-            prefix_patterns_from_dir(canon_workspace_root, &decl.0, &[Value::String(decl.1)])
+    // TypeScript implicitly excludes `outDir` and `declarationDir` ONLY when
+    // no explicit `exclude` array is declared. If either emit path cannot be
+    // safely scoped strictly under this member, fall back to individual checks.
+    if !has_explicit_exclude {
+        let member_dir_prefix = format!("{rel_prefix}/");
+        for decl in [resolved.out_dir_decl, resolved.declaration_dir_decl]
+            .into_iter()
+            .flatten()
         {
+            let patterns =
+                prefix_patterns_from_dir(canon_workspace_root, &decl.0, &[Value::String(decl.1)])?;
             for pat in patterns {
-                let dir_glob = format!("{}/**/*", pat.trim_end_matches('/'));
+                let trimmed = pat.trim_end_matches('/');
+                if trimmed == rel_prefix
+                    || trimmed == format!("{rel_prefix}/**/*")
+                    || !trimmed.starts_with(&member_dir_prefix)
+                {
+                    return None;
+                }
+                let dir_glob = format!("{trimmed}/**/*");
                 if !exclude.contains(&dir_glob) {
                     exclude.push(dir_glob);
                 }
             }
         }
     }
+
+    // Separate member-scoped excludes from workspace/base-level excludes.
+    // External excludes (such as inherited `**/fixtures/**` from a base config)
+    // apply to the entire grouped program, so include them in the compatibility
+    // key to prevent one member's inherited exclude from masking another member.
+    let member_dir_prefix = format!("{rel_prefix}/");
+    let mut external_excludes: Vec<String> = exclude
+        .iter()
+        .filter(|pat| !pat.starts_with(&member_dir_prefix))
+        .cloned()
+        .collect();
+    external_excludes.sort();
+    external_excludes.dedup();
+
+    let compatibility_key = serde_json::to_string(&serde_json::json!({
+        "compilerOptions": &normalized_options,
+        "externalExcludes": &external_excludes,
+    }))
+    .ok()?;
 
     Some(ParsedMemberTsconfig {
         canon_member,
@@ -667,12 +713,16 @@ pub(super) async fn run_grouped_tsgo(
         }
     };
 
+    let canon_root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
     let mut command = Command::new(tsgo_entry);
     command
         .arg("--project")
         .arg(&guard.path)
         .args(["--noEmit", "--pretty", "false"])
-        .current_dir(workspace_root);
+        .current_dir(&canon_root)
+        .env("PWD", &canon_root);
 
     let outcome = super::super::tool_execution::run(command, StdioMode::Capture, signals).await;
 
@@ -685,14 +735,14 @@ pub(super) async fn run_grouped_tsgo(
         }
     }
 
-    attribute_grouped_outcome(workspace_root, group, member_paths, outcome)
+    attribute_grouped_outcome(&canon_root, group, member_paths, outcome)
 }
 
 fn attribute_grouped_outcome(
     workspace_root: &Path,
     group: &TsgoGroup,
     member_paths: &HashMap<usize, PathBuf>,
-    outcome: ToolOutcome,
+    mut outcome: ToolOutcome,
 ) -> HashMap<usize, ToolOutcome> {
     if outcome.success() {
         return group
@@ -711,18 +761,25 @@ fn attribute_grouped_outcome(
     }
 
     if outcome.error.is_some() {
+        let mut first = true;
         return group
             .member_indices
             .iter()
             .map(|&idx| {
+                let captured = if first {
+                    first = false;
+                    std::mem::take(&mut outcome.captured)
+                } else {
+                    Captured {
+                        stdout: String::new(),
+                        stderr: "grouped tsgo check failed; see full compiler output on the first member in this group\n".to_string(),
+                    }
+                };
                 (
                     idx,
                     ToolOutcome {
                         exit_code: outcome.exit_code,
-                        captured: Captured {
-                            stdout: outcome.captured.stdout.clone(),
-                            stderr: outcome.captured.stderr.clone(),
-                        },
+                        captured,
                         error: outcome.error.clone(),
                         error_code: outcome.error_code,
                     },
@@ -749,57 +806,74 @@ fn attribute_grouped_outcome(
     let mut per_member_lines: HashMap<usize, Vec<String>> = HashMap::new();
     let mut saw_unattributed_error = outcome.captured.stdout.contains("[output truncated at ")
         || outcome.captured.stderr.contains("[output truncated at ");
-    let mut current_owner: Option<usize> = None;
 
-    for line in outcome
-        .captured
-        .stdout
-        .lines()
-        .chain(outcome.captured.stderr.lines())
-    {
-        if let Some(diag_path) = parse_diagnostic_file_path(line) {
-            let resolved = resolve_diagnostic_path(&canon_root, diag_path);
-            if let Some((owner, _)) = member_prefixes
-                .iter()
-                .find(|(_, prefix)| resolved.starts_with(prefix))
+    let mut scan_stream = |stream: &str, is_stderr: bool| {
+        let mut current_owner: Option<usize> = None;
+        let mut stream_attributed_any = false;
+        let mut stream_has_non_empty = false;
+        for line in stream.lines() {
+            if !line.trim().is_empty() {
+                stream_has_non_empty = true;
+            }
+            if let Some(diag_path) = parse_diagnostic_file_path(line) {
+                let resolved = resolve_diagnostic_path(&canon_root, diag_path);
+                if let Some((owner, _)) = member_prefixes
+                    .iter()
+                    .find(|(_, prefix)| resolved.starts_with(prefix))
+                {
+                    current_owner = Some(*owner);
+                    stream_attributed_any = true;
+                    per_member_lines
+                        .entry(*owner)
+                        .or_default()
+                        .push(line.to_string());
+                } else {
+                    current_owner = None;
+                    saw_unattributed_error = true;
+                }
+            } else if (line.starts_with(' ') || line.starts_with('\t'))
+                && let Some(owner) = current_owner
             {
-                current_owner = Some(*owner);
                 per_member_lines
-                    .entry(*owner)
+                    .entry(owner)
                     .or_default()
                     .push(line.to_string());
-            } else {
+            } else if line.contains("error TS") {
                 current_owner = None;
                 saw_unattributed_error = true;
             }
-        } else if (line.starts_with(' ') || line.starts_with('\t'))
-            && let Some(owner) = current_owner
-        {
-            per_member_lines
-                .entry(owner)
-                .or_default()
-                .push(line.to_string());
-        } else if line.contains("error TS") {
-            current_owner = None;
+        }
+        if is_stderr && stream_has_non_empty && !stream_attributed_any {
             saw_unattributed_error = true;
         }
-    }
+    };
+
+    scan_stream(&outcome.captured.stdout, false);
+    scan_stream(&outcome.captured.stderr, true);
 
     // Fail closed: if any diagnostic couldn't be mapped cleanly to a member,
-    // mark every member in the group as failed with the full compiler output.
+    // mark every member in the group as failed without duplicating large
+    // compiler buffers across every member.
     if saw_unattributed_error || per_member_lines.is_empty() {
+        let mut first = true;
         return group
             .member_indices
             .iter()
             .map(|&idx| {
+                let captured = if first {
+                    first = false;
+                    std::mem::take(&mut outcome.captured)
+                } else {
+                    Captured {
+                        stdout: String::new(),
+                        stderr: "grouped tsgo check failed; see full compiler output on the first member in this group\n".to_string(),
+                    }
+                };
                 (
                     idx,
                     ToolOutcome {
                         exit_code: outcome.exit_code.or(Some(1)),
-                        captured: Captured {
-                            stdout: outcome.captured.stdout.clone(),
-                            stderr: outcome.captured.stderr.clone(),
-                        },
+                        captured,
                         error: None,
                         error_code: None,
                     },
@@ -1113,6 +1187,104 @@ mod tests {
                 .iter()
                 .any(|p| p == "packages/a/dist/**/*"),
             "stripped outDir must be excluded, got {:?}",
+            groups[0].exclude
+        );
+    }
+
+    #[test]
+    fn planner_isolates_external_excludes_respects_explicit_exclude_and_rejects_empty_files_or_local_types()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("tsconfig.excl.json"),
+            r#"{"compilerOptions":{"strict":true},"exclude":["**/fixtures/**"]}"#,
+        )
+        .unwrap();
+        let pkg_excl = root.join("packages/with-base-excl");
+        let pkg_plain = root.join("packages/plain");
+        let pkg_empty_files = root.join("packages/empty-files");
+        let pkg_local_types = root.join("packages/local-types");
+        let pkg_explicit_excl = root.join("packages/explicit-excl");
+        for p in [
+            &pkg_excl,
+            &pkg_plain,
+            &pkg_empty_files,
+            &pkg_local_types,
+            &pkg_explicit_excl,
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::create_dir_all(pkg_local_types.join("node_modules/@types")).unwrap();
+
+        std::fs::write(
+            pkg_excl.join("tsconfig.json"),
+            r#"{"extends":"../../tsconfig.excl.json","include":["src/**/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_plain.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true},"include":["src/**/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_empty_files.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true},"files":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_local_types.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true},"include":["src/**/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_explicit_excl.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true,"outDir":"dist"},"include":["src/**/*"],"exclude":["tmp/**"]}"#,
+        )
+        .unwrap();
+
+        let groups = plan_tsgo_groups(
+            root,
+            &[
+                GroupedMemberInput {
+                    index: 0,
+                    path: pkg_excl,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 1,
+                    path: pkg_plain,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 2,
+                    path: pkg_empty_files,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 3,
+                    path: pkg_local_types,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 4,
+                    path: pkg_explicit_excl,
+                    tsgo_pin: None,
+                },
+            ],
+        );
+
+        // pkg_plain (1) and pkg_explicit_excl (4) group together; pkg_excl (0)
+        // has external exclude `**/fixtures/**` so it must NOT group with them;
+        // pkg_empty_files (2) and pkg_local_types (3) must be rejected.
+        assert_eq!(groups.len(), 1, "groups: {groups:?}");
+        assert_eq!(groups[0].member_indices, vec![1, 4]);
+        assert!(
+            !groups[0]
+                .exclude
+                .iter()
+                .any(|p| p == "packages/explicit-excl/dist/**/*"),
+            "explicit `exclude` must suppress implicit outDir exclusion, got {:?}",
             groups[0].exclude
         );
     }

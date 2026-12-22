@@ -605,6 +605,11 @@ pub async fn workspace(
 
     // Group compatible workspace `tsgo` members into single-program invocations
     // only when explicitly opted in via `--grouped` and no custom args were supplied.
+    if grouped && !args.is_empty() && !json_output {
+        install_ui::warn_untrusted(
+            "`--grouped` is ignored when extra compiler arguments are passed; running per-member checks",
+        );
+    }
     let tsgo_groups = if grouped && args.is_empty() {
         let candidates: Vec<grouped::GroupedMemberInput> = graph
             .members

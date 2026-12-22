@@ -320,7 +320,8 @@ fn instances_allow_commands(
     plan: &Plan,
     record: &LinkedSkillRecord,
 ) -> bool {
-    if record.permission == lpm_skill::SkillPermission::None.as_str()
+    if record.workspace_member
+        || record.permission == lpm_skill::SkillPermission::None.as_str()
         || super::plan::is_lpm_dev(&record.package)
     {
         return true;

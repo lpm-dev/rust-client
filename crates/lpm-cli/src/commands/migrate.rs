@@ -410,7 +410,7 @@ async fn migrate_and_install(
                 "package_count": result.package_count,
                 "integrity_count": result.integrity_count,
                 "skipped_count": result.skipped.len(),
-                "warning_count": result.warnings.len(),
+                "warning_count": result.warnings.len() + turbo_plan.warnings.len(),
                 "workspace_members": result.workspace_members,
                 "registry_changes": registry_changes_json(&registry_changes),
                 "pnpm_overrides_to_translate": overrides_plan.to_apply.len(),

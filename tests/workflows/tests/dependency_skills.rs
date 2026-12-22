@@ -6229,3 +6229,60 @@ async fn workspace_member_clean_skills_link_automatically_while_privileged_and_h
         "expected hooks hold for hooked workspace skill: {report:#}"
     );
 }
+
+#[tokio::test]
+async fn workspace_member_skills_reconcile_when_focus_switches_without_lockfile_change() {
+    let registry = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{"name":"skills-focus-ws","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@acme/a","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/a/skills/skill-a/SKILL.md",
+        &plain_skill("skill-a"),
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@acme/b","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/b/skills/skill-b/SKILL.md",
+        &plain_skill("skill-b"),
+    );
+
+    let out_a = lpm_with_registry(&project, &registry.url())
+        .env("LPM_FOCUS", "@acme/a")
+        .args(["install", "--json"])
+        .output()
+        .expect("focused install A");
+    assert!(
+        out_a.status.success(),
+        "focused install A failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(linked_document(&project, ".agents/skills", "skill-a").is_some());
+    assert!(linked_document(&project, ".agents/skills", "skill-b").is_none());
+
+    // Switch focus to @acme/b without modifying lpm.lock.
+    let out_b = lpm_with_registry(&project, &registry.url())
+        .env("LPM_FOCUS", "@acme/b")
+        .args(["install", "--json"])
+        .output()
+        .expect("focused install B");
+    assert!(
+        out_b.status.success(),
+        "focused install B failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert!(
+        linked_document(&project, ".agents/skills", "skill-b").is_some(),
+        "switching focus to @acme/b must link skill-b even when lpm.lock is unchanged"
+    );
+    assert!(
+        linked_document(&project, ".agents/skills", "skill-a").is_none(),
+        "switching focus to @acme/b must unlink skill-a"
+    );
+}

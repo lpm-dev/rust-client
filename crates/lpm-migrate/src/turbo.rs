@@ -433,6 +433,7 @@ fn translate_task(
 
     let outputs_present = task_obj.contains_key("outputs");
     let mut outputs: Vec<String> = Vec::new();
+    let mut saw_unsafe_output = false;
     if let Some(val) = task_obj.get("outputs") {
         match val.as_array() {
             Some(items) => {
@@ -444,20 +445,23 @@ fn translate_task(
                         continue;
                     };
                     if pattern.starts_with('!') {
+                        saw_unsafe_output = true;
                         warnings.push(format!(
-                            "turbo.json task `{raw_key}.outputs` negated glob `{pattern}` is not supported in `lpm.json` and was skipped"
+                            "turbo.json task `{raw_key}.outputs` negated glob `{pattern}` is not supported in `lpm.json`; disabled caching on `{raw_key}` to avoid archiving excluded files"
                         ));
                         continue;
                     }
                     if pattern.contains("$TURBO_") {
+                        saw_unsafe_output = true;
                         warnings.push(format!(
-                            "turbo.json task `{raw_key}.outputs` token `{pattern}` is not supported in `lpm.json` and was skipped"
+                            "turbo.json task `{raw_key}.outputs` token `{pattern}` is not supported in `lpm.json`; disabled caching on `{raw_key}`"
                         ));
                         continue;
                     }
                     if let Err(reason) = lpm_common::validate_project_glob(pattern) {
+                        saw_unsafe_output = true;
                         warnings.push(format!(
-                            "turbo.json task `{raw_key}.outputs` glob `{pattern}` was skipped ({reason})"
+                            "turbo.json task `{raw_key}.outputs` glob `{pattern}` was skipped ({reason}); disabled caching on `{raw_key}`"
                         ));
                         continue;
                     }
@@ -586,7 +590,7 @@ fn translate_task(
     };
 
     let mut out = Map::new();
-    if !depends_on.is_empty() {
+    if is_member_override || !depends_on.is_empty() {
         out.insert(
             "dependsOn".to_string(),
             Value::Array(depends_on.into_iter().map(Value::String).collect()),
@@ -595,11 +599,18 @@ fn translate_task(
 
     let cache_enabled = if persistent
         || explicit_cache == Some(false)
-        || (is_member_override
+        || saw_unsafe_output
+        || (is_member_override && outputs_present && outputs.is_empty())
+    {
+        if is_member_override
             && outputs_present
             && outputs.is_empty()
-            && explicit_cache != Some(true))
-    {
+            && explicit_cache == Some(true)
+        {
+            warnings.push(format!(
+                "turbo.json task `{raw_key}` sets `cache: true` with empty `outputs: []`; disabled caching because LPM only caches tasks with declared `outputs`"
+            ));
+        }
         out.insert("cache".to_string(), Value::Bool(false));
         false
     } else if !outputs.is_empty() {
@@ -611,21 +622,35 @@ fn translate_task(
                 "turbo.json task `{raw_key}` sets `cache: true` without `outputs`; LPM only caches tasks with declared `outputs`"
             ));
         }
+        if is_member_override {
+            out.insert("cache".to_string(), Value::Bool(false));
+        }
         false
     };
 
-    if !outputs.is_empty() {
+    if is_member_override || (!outputs.is_empty() && !saw_unsafe_output) {
+        let emitted_outputs = if saw_unsafe_output {
+            Vec::new()
+        } else {
+            outputs
+        };
         out.insert(
             "outputs".to_string(),
-            Value::Array(outputs.into_iter().map(Value::String).collect()),
+            Value::Array(emitted_outputs.into_iter().map(Value::String).collect()),
         );
     }
 
-    if !inputs.is_empty() {
+    if is_member_override || !inputs.is_empty() {
         out.insert(
             "inputs".to_string(),
-            Value::Array(inputs.into_iter().map(Value::String).collect()),
+            Value::Array(inputs.iter().cloned().map(Value::String).collect()),
         );
+    }
+
+    if cache_enabled && inputs.is_empty() {
+        warnings.push(format!(
+            "turbo.json task `{raw_key}` relies on default cache inputs; LPM's built-in input globs are narrower than Turbo's all-non-ignored-files default (add non-standard asset/schema globs to `inputs` if needed)"
+        ));
     }
 
     if cache_enabled && (!env_vars.is_empty() || !global_env.is_empty()) {
@@ -633,6 +658,9 @@ fn translate_task(
             warnings.push(format!(
                 "omitted `cacheEnv` on `{raw_key}` because wildcard/negated or dotEnv variables were skipped; LPM will hash the full task environment to avoid stale cache hits"
             ));
+            if is_member_override {
+                out.insert("cacheEnv".to_string(), Value::Null);
+            }
         } else {
             let mut combined: BTreeSet<String> = BTreeSet::new();
             combined.extend(global_env.iter().cloned());
@@ -642,8 +670,14 @@ fn translate_task(
                     "cacheEnv".to_string(),
                     Value::Array(combined.into_iter().map(Value::String).collect()),
                 );
+            } else if is_member_override {
+                out.insert("cacheEnv".to_string(), Value::Null);
             }
         }
+    } else if is_member_override {
+        // Explicitly clear any inherited root `cacheEnv` so a member override
+        // never silently inherits a narrower env allowlist from root.
+        out.insert("cacheEnv".to_string(), Value::Null);
     }
 
     if out.is_empty() {
@@ -833,17 +867,17 @@ mod tests {
             .find(|w| w.path == root.join("lpm.json"))
             .unwrap();
         let root_json: Value = serde_json::from_str(&root_write.rendered_json).unwrap();
-        assert_eq!(root_json["tasks"]["build"]["cache"], Value::Bool(true));
+        // Negated output globs (`!dist/cache/**`) must disable caching so LPM
+        // never archives/restores previously excluded files.
+        assert_eq!(root_json["tasks"]["build"]["cache"], Value::Bool(false));
         assert_eq!(
             root_json["tasks"]["build"]["dependsOn"],
             serde_json::json!(["^build"])
         );
-        assert_eq!(
-            root_json["tasks"]["build"]["outputs"],
-            serde_json::json!(["dist/**"])
+        assert!(
+            root_json["tasks"]["build"].get("outputs").is_none(),
+            "unsafe negated outputs must not be emitted on root task: {root_json:#}"
         );
-        // Wildcard `NEXT_PUBLIC_*` in globalEnv must omit `cacheEnv` so LPM
-        // hashes the full task environment instead of serving stale cache hits.
         assert!(
             root_json["tasks"]["build"].get("cacheEnv").is_none(),
             "cacheEnv must be omitted when a wildcard env pattern was skipped: {root_json:#}"
@@ -864,6 +898,11 @@ mod tests {
             web_json["tasks"]["build"]["outputs"],
             serde_json::json!([".next/**"])
         );
+        assert_eq!(web_json["tasks"]["build"]["cache"], Value::Bool(true));
+        // Member overrides explicitly reset `inputs` and `cacheEnv` so they
+        // never silently inherit narrower root settings.
+        assert_eq!(web_json["tasks"]["build"]["inputs"], serde_json::json!([]));
+        assert_eq!(web_json["tasks"]["build"]["cacheEnv"], Value::Null);
     }
 
     #[test]

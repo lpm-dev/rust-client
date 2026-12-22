@@ -148,13 +148,9 @@ pub(crate) fn links_ready(
     manifest: &serde_json::Value,
     settings: Settings,
 ) -> bool {
+    let importers = plan::importer_directories(project_dir);
     !matches!(
-        readiness(
-            project_dir,
-            manifest,
-            settings,
-            &[project_dir.to_path_buf()]
-        ),
+        readiness(project_dir, manifest, settings, &importers),
         Readiness::Stale
     )
 }
@@ -185,7 +181,18 @@ fn readiness(
         state::StoredState::Unusable(_) => false,
         state::StoredState::Present(recorded) => {
             let site = state::Site::project(project_dir);
-            let importers = recorded_importers(project_dir, &recorded);
+            let live_members: Vec<String> = importers
+                .iter()
+                .filter_map(|member| {
+                    (member != project_dir && !plan::same_directory(member, project_dir))
+                        .then(|| relative_member(project_dir, member))
+                        .flatten()
+                })
+                .collect();
+            if live_members != recorded.members {
+                return Readiness::Stale;
+            }
+            let recorded_set = recorded_importers(project_dir, &recorded);
             let lockfile = file_stamp(
                 &project_dir.join(lpm_lockfile::LOCKFILE_NAME),
                 recorded.lockfile.as_ref(),
@@ -199,7 +206,7 @@ fn readiness(
                         policy.as_ref(),
                         settings,
                         lockfile.as_ref(),
-                        &importers,
+                        &recorded_set,
                     ),
                     lockfile,
                     settings,

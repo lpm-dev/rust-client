@@ -1313,6 +1313,19 @@ fn migrate_translates_turbo_json_tasks_and_restores_on_rollback() {
         serde_json::from_slice(&dry.stdout).expect("valid dry-run JSON");
     assert_eq!(dry_json["turbo_tasks_to_translate"], 2, "{dry_json:#}");
     assert!(
+        dry_json["warning_count"].as_u64().unwrap_or(0)
+            >= dry_json["turbo_warnings"].as_array().map_or(0, Vec::len) as u64,
+        "dry-run warning_count must include turbo_warnings: {dry_json:#}"
+    );
+    insta::assert_json_snapshot!(
+        "migrate_dry_run_turbo_json_envelope",
+        dry_json,
+        {
+            ".package_count" => "[count]",
+            ".integrity_count" => "[count]",
+        }
+    );
+    assert!(
         !project.path().join("lpm.json").exists(),
         "dry-run must not write lpm.json"
     );
