@@ -390,7 +390,8 @@ fn list(
                     .to_owned(),
             };
         }
-        let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(vault_error)?;
+        let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+            .map_err(vault_error)?;
         Some((loaded, config))
     } else {
         None

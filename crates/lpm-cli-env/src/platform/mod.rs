@@ -2514,9 +2514,15 @@ pub(super) async fn vars_platform_push(
     let mut client = PlatformClient::from_connection(&connection)?;
     let display_name = client.display_name();
     let snapshot = manifest.sources;
-    let config = manifest.config;
+    let config =
+        lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, manifest.config, None)
+            .map_err(LpmError::EnvValidation)?;
+    let dep_contract_meta = config.as_ref().and_then(|c| c.env_contract_origins.clone());
     super::sync_payload::verify_schema_snapshot(project_dir, snapshot.as_deref())
         .map_err(LpmError::Env)?;
+    if let Some(meta) = &dep_contract_meta {
+        meta.verify_dependency_schemas().map_err(LpmError::Env)?;
+    }
     let resolved_env = resolve_platform_environment(
         config.as_ref(),
         parse_flag(args, "--env"),
@@ -2566,6 +2572,9 @@ pub(super) async fn vars_platform_push(
     client.set_source_check(std::sync::Arc::new(move || {
         super::sync_payload::verify_schema_snapshot(&source_dir, snapshot.as_deref())
             .map_err(LpmError::Env)?;
+        if let Some(meta) = &dep_contract_meta {
+            meta.verify_dependency_schemas().map_err(LpmError::Env)?;
+        }
         super::protection::require_destination_approved_for_vault_id(
             &gate_vault_id,
             lpm_vault::DestinationKind::Push,
@@ -2880,7 +2889,9 @@ pub(super) async fn vars_platform_status(
 
     let mut prepared = Vec::with_capacity(connections.len());
     let mut local_cache = HashMap::new();
-    let config = manifest.config;
+    let config =
+        lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, manifest.config, None)
+            .map_err(LpmError::EnvValidation)?;
     let _env_access = lpm_runner::env_access::EnvAccessScope::current_or_new().bind();
     for connection in connections {
         let label = connection.label.clone();

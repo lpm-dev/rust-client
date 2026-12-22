@@ -50,11 +50,17 @@ impl ManifestWriteSnapshot {
                         .verify_dependencies()
                         .map_err(|error| error.to_string())?;
                 }
+                if let Some(meta) = config.and_then(|c| c.env_contract_origins.as_ref()) {
+                    meta.verify_dependency_schemas()?;
+                }
                 Ok(())
             }
             Err(lpm_common::BoundedReadError::NotFound { .. }) => {
                 if self.root_digest.is_some() || snapshot.is_some() {
                     return Err("env.source_changed at lpm.json".to_owned());
+                }
+                if let Some(meta) = config.and_then(|c| c.env_contract_origins.as_ref()) {
+                    meta.verify_dependency_schemas()?;
                 }
                 Ok(())
             }

@@ -4,33 +4,107 @@ pub(super) fn schema_definition(
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    match lpm_runner::lpm_json::resolve_schema_definition(project_dir) {
-        Ok(resolved) => {
+    match lpm_runner::lpm_json::resolve_effective_schema_definition(project_dir) {
+        Ok(effective) => {
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "command":"env.schema", "success":true,
-                        "context":{"kind":"definition"}, "variables":resolved.schema.len(),
-                        "origins":resolved.origins, "groupOrigins":resolved.group_origins,
-                        "dependencies":resolved.dependencies.iter().map(|dependency| &dependency.path).collect::<Vec<_>>(),
-                        "fingerprint":hex::encode(resolved.fingerprint), "diagnostics":[],
-                    })
-                );
+                let (origins, group_origins, dependencies) = match effective.local.as_ref() {
+                    Some(local) => (
+                        serde_json::to_value(&local.origins).unwrap_or(serde_json::json!({})),
+                        serde_json::to_value(&local.group_origins).unwrap_or(serde_json::json!({})),
+                        local
+                            .dependencies
+                            .iter()
+                            .map(|dependency| dependency.path.as_str())
+                            .collect::<Vec<_>>(),
+                    ),
+                    None => (serde_json::json!({}), serde_json::json!({}), Vec::new()),
+                };
+                let mut payload = serde_json::json!({
+                    "command": "env.schema",
+                    "success": true,
+                    "context": {"kind": "definition"},
+                    "variables": effective.schema.len(),
+                    "origins": origins,
+                    "groupOrigins": group_origins,
+                    "dependencies": dependencies,
+                    "fingerprint": hex::encode(effective.fingerprint),
+                    "diagnostics": [],
+                });
+                if let Some(meta) = effective
+                    .contract_origins
+                    .as_ref()
+                    .filter(|meta| !meta.contributing_packages.is_empty())
+                {
+                    payload["workspaceDependencies"] =
+                        serde_json::json!(meta.contributing_packages);
+                    payload["declaredBy"] = serde_json::json!(meta.var_origins);
+                }
+                println!("{payload}");
             } else {
-                install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
-                    "envSchema is valid ({} variables, {} imported files)",
-                    resolved.schema.len(),
-                    resolved.dependencies.len()
-                ));
+                let dep_count = effective
+                    .local
+                    .as_ref()
+                    .map_or(0, |local| local.dependencies.len());
+                let ws_count = effective
+                    .contract_origins
+                    .as_ref()
+                    .map_or(0, |meta| meta.contributing_packages.len());
+                if ws_count > 0 {
+                    install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
+                        "envSchema is valid ({} variables, {} imported files, {} workspace dependencies)",
+                        effective.schema.len(),
+                        dep_count,
+                        ws_count
+                    ));
+                } else {
+                    install_ui::done_line(lpm_cli_ui::install_ui::terminal_line!(
+                        "envSchema is valid ({} variables, {} imported files)",
+                        effective.schema.len(),
+                        dep_count
+                    ));
+                }
             }
             Ok(())
         }
         Err(error) => {
             if json_output {
+                let diagnostic = match &error {
+                    lpm_runner::lpm_json::EffectiveSchemaError::Source(src) => {
+                        serde_json::to_value(&src.diagnostic).unwrap_or(serde_json::json!({}))
+                    }
+                    lpm_runner::lpm_json::EffectiveSchemaError::ContractConflict(conflict) => {
+                        serde_json::json!({
+                            "code": conflict.code,
+                            "phase": "compose",
+                            "source": "lpm.json",
+                            "pointer": "/envSchema",
+                            "key": conflict.key,
+                            "message": conflict.reason,
+                            "packages": conflict.packages,
+                        })
+                    }
+                    lpm_runner::lpm_json::EffectiveSchemaError::DependencyRead {
+                        package,
+                        message,
+                    } => {
+                        serde_json::json!({
+                            "code": "env.dependency_schema_unreadable",
+                            "phase": "compose",
+                            "source": "lpm.json",
+                            "pointer": "/envSchema",
+                            "package": package,
+                            "message": message,
+                        })
+                    }
+                };
                 println!(
                     "{}",
-                    serde_json::json!({"command":"env.schema", "success":false, "context":{"kind":"definition"}, "diagnostics":[error.diagnostic]})
+                    serde_json::json!({
+                        "command": "env.schema",
+                        "success": false,
+                        "context": {"kind": "definition"},
+                        "diagnostics": [diagnostic],
+                    })
                 );
                 Err(LpmError::ExitCode(1))
             } else {
@@ -45,7 +119,8 @@ pub(super) fn vars_example(
     env_input: Option<&str>,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::Env)?;
 
     let schema = config
         .as_ref()
@@ -150,7 +225,8 @@ pub(super) fn vars_print(
     } else {
         lpm_env::PrintFormat::Dotenv
     });
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::Env)?;
     if (schema_only || client_only)
         && config
             .as_ref()
@@ -300,7 +376,11 @@ pub(super) fn vars_check(
     scope: &super::arguments::Scope,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let lpm_config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::Env)?;
+    let contract_origins = lpm_config
+        .as_ref()
+        .and_then(|config| config.env_contract_origins.as_ref());
 
     let schema = lpm_config
         .as_ref()
@@ -453,18 +533,32 @@ pub(super) fn vars_check(
                         if *caused {
                             diagnostic["personalOverride"] = serde_json::json!(true);
                         }
+                        if let Some(origins) = contract_origins.and_then(|meta| {
+                            if let lpm_env::ValidationErrorKind::GroupViolation { group, .. } = &e.kind {
+                                meta.group_origins.get(group)
+                            } else {
+                                meta.var_origins
+                                    .get(&e.key)
+                                    .or_else(|| meta.group_origins.get(&e.key))
+                            }
+                        }) {
+                            diagnostic["declaredBy"] = serde_json::json!(origins);
+                        }
                         diagnostic
                     }).collect::<Vec<_>>(),
                 })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::json!({
-                "success": all_valid,
-                "environments": json_results,
-            })
-        );
+        let mut envelope = serde_json::json!({
+            "success": all_valid,
+            "environments": json_results,
+        });
+        if let Some(meta) = contract_origins
+            && !meta.contributing_packages.is_empty()
+        {
+            envelope["workspaceDependencies"] = serde_json::json!(meta.contributing_packages);
+        }
+        println!("{envelope}");
         return if all_valid {
             Ok(())
         } else {
@@ -506,17 +600,45 @@ pub(super) fn vars_check(
                 )
             );
             for (error, caused) in errors.iter().zip(from_overrides) {
+                let origin_suffix = contract_origins
+                    .and_then(|meta| {
+                        if let lpm_env::ValidationErrorKind::GroupViolation { group, .. } =
+                            &error.kind
+                        {
+                            meta.group_origins.get(group)
+                        } else {
+                            meta.var_origins
+                                .get(&error.key)
+                                .or_else(|| meta.group_origins.get(&error.key))
+                        }
+                    })
+                    .filter(|pkgs| !pkgs.is_empty())
+                    .map(|pkgs| {
+                        let safe: Vec<String> = pkgs
+                            .iter()
+                            .map(|p| lpm_common::sanitize_terminal_inline(p).into_owned())
+                            .collect();
+                        format!(" (declared by {})", safe.join(", "))
+                    })
+                    .unwrap_or_default();
                 if *caused {
                     println!(
-                        "    {} {}",
+                        "    {} {}{}",
                         install_ui::red(&error.to_string()),
                         install_ui::dim(&format!(
                             "(from a personal override on {})",
                             lpm_runner::dotenv::THIS_MACHINE
-                        ))
+                        )),
+                        install_ui::dim(&origin_suffix)
                     );
-                } else {
+                } else if origin_suffix.is_empty() {
                     println!("    {}", install_ui::red(&error.to_string()));
+                } else {
+                    println!(
+                        "    {}{}",
+                        install_ui::red(&error.to_string()),
+                        install_ui::dim(&origin_suffix)
+                    );
                 }
             }
         }

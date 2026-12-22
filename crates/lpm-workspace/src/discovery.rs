@@ -190,6 +190,247 @@ pub fn discover_workspace(start_dir: &Path) -> Result<Option<Workspace>, Workspa
     Ok(None)
 }
 
+/// Lightweight workspace snapshot for transitive `envSchema` contract
+/// composition. Unrelated sibling manifests that fail to read or parse are
+/// captured in `unreadable_members` instead of aborting discovery.
+#[derive(Debug, Clone)]
+pub struct EnvContractWorkspace {
+    pub workspace: Workspace,
+    pub unreadable_members: std::collections::BTreeMap<PathBuf, String>,
+    pub unreadable_member_names: std::collections::BTreeMap<String, Vec<PathBuf>>,
+}
+
+fn read_env_contract_member(
+    root: &Path,
+    open_root: Option<&cap_std::fs::Dir>,
+    canonical_root: &std::sync::OnceLock<PathBuf>,
+    pkg_json_path: &Path,
+    allow_symlink_in_root: bool,
+) -> Result<Option<WorkspaceMember>, (WorkspaceError, Option<String>)> {
+    let member_dir = pkg_json_path
+        .parent()
+        .expect("workspace manifest has a parent")
+        .to_path_buf();
+    let parse_with_fallback_name = |content: &str| {
+        crate::package_json::parse_env_contract_package_json(content, pkg_json_path).map_err(
+            |err| {
+                (
+                    err,
+                    crate::package_json::extract_lossy_package_name(content),
+                )
+            },
+        )
+    };
+    if !allow_symlink_in_root
+        && let Some(root_dir) = open_root
+        && let Ok(relative_member_dir) = member_dir.strip_prefix(root)
+    {
+        match open_relative_directory_strict(root_dir, relative_member_dir) {
+            Ok(directory) => {
+                match read_text_from_open_dir_with_metadata(
+                    &directory,
+                    Path::new("package.json"),
+                    pkg_json_path,
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                    false,
+                ) {
+                    Ok(Some((content, _))) => {
+                        let package = parse_with_fallback_name(&content)?;
+                        return Ok(Some(WorkspaceMember {
+                            path: member_dir,
+                            package,
+                        }));
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(WorkspaceError::Io(io_msg)) => {
+                        match directory.symlink_metadata("package.json") {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                return Ok(None);
+                            }
+                            Ok(meta) if metadata_is_link_or_reparse(&meta) => {}
+                            _ => return Err((WorkspaceError::Io(io_msg), None)),
+                        }
+                    }
+                    Err(error) => return Err((error, None)),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotADirectory
+                    || relative_path_has_link_or_non_dir(root_dir, relative_member_dir) => {}
+            Err(error) => {
+                return Err((
+                    WorkspaceError::Io(format!(
+                        "failed to open workspace directory {} safely: {error}",
+                        relative_member_dir.display()
+                    )),
+                    None,
+                ));
+            }
+        }
+        let root_canon = canonical_root
+            .get_or_init(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+        let canonical_match = match pkg_json_path.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err((
+                    WorkspaceError::Io(format!(
+                        "failed to inspect {}: {error}",
+                        pkg_json_path.display()
+                    )),
+                    None,
+                ));
+            }
+        };
+        let Ok(canonical_rel) = canonical_match.strip_prefix(root_canon) else {
+            return Ok(None);
+        };
+        let Some(canonical_file) = canonical_rel.file_name() else {
+            return Ok(None);
+        };
+        let canonical_parent = canonical_rel.parent().unwrap_or(Path::new(""));
+        let Some(directory) =
+            open_relative_directory(root_dir, canonical_parent).map_err(|e| (e, None))?
+        else {
+            return Ok(None);
+        };
+        let Some((content, _)) = read_text_from_open_dir_with_metadata(
+            &directory,
+            Path::new(canonical_file),
+            pkg_json_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            false,
+        )
+        .map_err(|e| (e, None))?
+        else {
+            return Ok(None);
+        };
+        let package = parse_with_fallback_name(&content)?;
+        return Ok(Some(WorkspaceMember {
+            path: member_dir,
+            package,
+        }));
+    }
+    let content =
+        lpm_common::read_text_file_capped(pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .map_err(|error| {
+                (
+                    match error {
+                        lpm_common::BoundedReadError::NotFound { .. } => {
+                            WorkspaceError::NotFound(pkg_json_path.display().to_string())
+                        }
+                        other => WorkspaceError::Io(format!(
+                            "failed to read {}: {other}",
+                            pkg_json_path.display()
+                        )),
+                    },
+                    None,
+                )
+            })?;
+    let package = parse_with_fallback_name(&content)?;
+    Ok(Some(WorkspaceMember {
+        path: member_dir,
+        package,
+    }))
+}
+
+/// Discover workspace membership for transitive `envSchema` composition.
+///
+/// Parses only dependency-edge fields (`name`, `version`, `dependencies`,
+/// `optionalDependencies`, `peerDependencies`, `peerDependenciesMeta`) and
+/// records unreadable/malformed unrelated siblings instead of failing the
+/// caller immediately.
+pub fn discover_workspace_for_env_contracts(
+    start_dir: &Path,
+) -> Result<Option<EnvContractWorkspace>, WorkspaceError> {
+    let Some((location, root_package)) = locate_workspace(start_dir)? else {
+        return Ok(None);
+    };
+    if location.undeclared_project.is_some() {
+        return Ok(None);
+    }
+    let root = location.root;
+    let (_, pnpm_workspace) = read_workspace_root_unmerged(&root)?;
+    let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
+    if globs.is_empty() {
+        return Ok(None);
+    }
+    let (inclusions, exclusions) = compile_workspace_globs(&root, &globs)?;
+    let mut matched_manifests = collect_member_manifest_paths(&root, &inclusions, &exclusions)?;
+    matched_manifests.sort_by(|left, right| left.0.cmp(&right.0));
+    matched_manifests.dedup_by(|right, left| {
+        if left.0 == right.0 {
+            left.1 |= right.1;
+            true
+        } else {
+            false
+        }
+    });
+
+    let canonical_root = std::sync::OnceLock::<PathBuf>::new();
+    let root_canon = || {
+        canonical_root
+            .get_or_init(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+            .as_path()
+    };
+    let open_root = open_directory_nofollow(&root)
+        .or_else(|_| open_directory_nofollow(root_canon()))
+        .ok();
+
+    let mut members = Vec::with_capacity(matched_manifests.len());
+    let mut unreadable_members = std::collections::BTreeMap::new();
+    let mut unreadable_member_names: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
+    for (pkg_json_path, needs_canonical) in matched_manifests {
+        let must_canonicalize = needs_canonical || open_root.is_none();
+        if must_canonicalize {
+            let canonical_match = pkg_json_path
+                .canonicalize()
+                .unwrap_or_else(|_| pkg_json_path.clone());
+            if !canonical_match.starts_with(root_canon()) {
+                continue;
+            }
+        }
+        let member_dir = pkg_json_path
+            .parent()
+            .expect("workspace manifest has a parent")
+            .to_path_buf();
+        match read_env_contract_member(
+            &root,
+            open_root.as_ref(),
+            &canonical_root,
+            &pkg_json_path,
+            must_canonicalize,
+        ) {
+            Ok(Some(member)) => members.push(member),
+            Ok(None) => {}
+            Err((error, recovered_name)) => {
+                if is_same_directory(&member_dir, start_dir) {
+                    return Err(error);
+                }
+                if let Some(name) = recovered_name {
+                    unreadable_member_names
+                        .entry(name)
+                        .or_default()
+                        .push(member_dir.clone());
+                }
+                unreadable_members.insert(member_dir, error.to_string());
+            }
+        }
+    }
+
+    Ok(Some(EnvContractWorkspace {
+        workspace: Workspace {
+            root,
+            root_package,
+            members,
+        },
+        unreadable_members,
+        unreadable_member_names,
+    }))
+}
+
 /// Discover one already-selected workspace without reopening its root by name.
 pub fn discover_workspace_from_open_root(
     root_path: &Path,

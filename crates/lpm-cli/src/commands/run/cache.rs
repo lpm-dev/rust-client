@@ -362,10 +362,12 @@ fn read_effective_lpm_json_with_workspace_root(
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
     let member_cfg = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
     let Some(ws_root) = workspace_root else {
-        return Ok(member_cfg);
+        return lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, member_cfg, None)
+            .map_err(LpmError::EnvValidation);
     };
     if lpm_workspace::is_same_directory(ws_root, project_dir) {
-        return Ok(member_cfg);
+        return lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, member_cfg, None)
+            .map_err(LpmError::EnvValidation);
     }
     let Some(location) = lpm_workspace::find_workspace_location(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
@@ -380,7 +382,8 @@ fn read_effective_lpm_json_with_workspace_root(
         return Ok(member_cfg);
     }
     let Some(root_cfg) = super::read_workspace_root_tasks_config(ws_root)? else {
-        return Ok(member_cfg);
+        return lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, member_cfg, None)
+            .map_err(LpmError::EnvValidation);
     };
     let member_scripts = project_dir
         .join("package.json")
@@ -389,12 +392,14 @@ fn read_effective_lpm_json_with_workspace_root(
         .flatten()
         .map(|pkg| pkg.scripts)
         .unwrap_or_default();
-    Ok(lpm_runner::lpm_json::inherit_workspace_root_tasks(
+    let merged = lpm_runner::lpm_json::inherit_workspace_root_tasks(
         ws_root,
         &root_cfg,
         member_cfg,
         &member_scripts,
-    ))
+    );
+    lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, merged, None)
+        .map_err(LpmError::EnvValidation)
 }
 
 #[expect(
@@ -414,6 +419,8 @@ fn build_task_context(
     command_preference: CommandPreference,
     with_patterns: bool,
 ) -> Result<Option<CacheContext>, LpmError> {
+    let mut reloaded_dep_contract_meta: Option<lpm_runner::lpm_json::WorkspaceEnvContractMeta> =
+        None;
     if let Some(provided_config) = lpm_config {
         if !is_task_cached_with_config(script_name, Some(provided_config)) {
             return Ok(None);
@@ -461,7 +468,12 @@ fn build_task_context(
             }
             (None, None) => !project_dir.join("lpm.json").exists(),
         };
-        let captured_sources_unchanged = root_lpm_unchanged && member_lpm_unchanged;
+        let dep_schemas_unchanged = provided_config
+            .env_contract_origins
+            .as_ref()
+            .is_none_or(|meta| meta.verify_dependency_schemas().is_ok());
+        let captured_sources_unchanged =
+            root_lpm_unchanged && member_lpm_unchanged && dep_schemas_unchanged;
         if !captured_sources_unchanged {
             let ws_root = provided_config
                 .inherited_from_workspace_root
@@ -476,6 +488,14 @@ fn build_task_context(
                     .env_schema_resolution
                     .as_ref()
                     .map(|snapshot| snapshot.fingerprint)
+                || current_config
+                    .as_ref()
+                    .and_then(|config| config.env_contract_origins.as_ref())
+                    .map(|meta| meta.composed_fingerprint)
+                    != provided_config
+                        .env_contract_origins
+                        .as_ref()
+                        .map(|meta| meta.composed_fingerprint)
             {
                 return Ok(None);
             }
@@ -489,6 +509,10 @@ fn build_task_context(
                     lpm_common::sanitize_terminal_inline(script_name)
                 );
                 return Ok(None);
+            }
+            if !dep_schemas_unchanged {
+                reloaded_dep_contract_meta =
+                    current_config.and_then(|config| config.env_contract_origins);
             }
         }
     }
@@ -764,6 +788,13 @@ fn build_task_context(
             .verify_dependencies()
             .map_err(|error| LpmError::EnvValidation(error.to_string()))?;
     }
+    let dep_contract_meta = reloaded_dep_contract_meta
+        .as_ref()
+        .or_else(|| config_ref.and_then(|config| config.env_contract_origins.as_ref()));
+    if let Some(meta) = dep_contract_meta {
+        meta.verify_dependency_schemas()
+            .map_err(LpmError::EnvValidation)?;
+    }
     let mut dependency_pairs = dependency_identity_pairs(dependency_identities);
     // A command the task starts can read any environment's overrides, so
     // all of them key what it builds here. In a protected project, derive the
@@ -806,7 +837,12 @@ fn build_task_context(
             }
         }
     }
-    if let Some(snapshot) = &schema_snapshot {
+    if let Some(meta) = dep_contract_meta.filter(|meta| !meta.contributing_packages.is_empty()) {
+        dependency_pairs.push((
+            "lpm-env-schema-closure:v1".into(),
+            hex::encode(meta.composed_fingerprint),
+        ));
+    } else if let Some(snapshot) = &schema_snapshot {
         dependency_pairs.push((
             "lpm-env-schema-closure:v1".into(),
             hex::encode(snapshot.fingerprint),

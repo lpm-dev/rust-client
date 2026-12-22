@@ -64,7 +64,7 @@ fn empty_task_config() -> &'static HashMap<String, lpm_runner::lpm_json::TaskCon
 }
 
 fn load_workspace_member_task_config(
-    workspace_root: &Path,
+    workspace: &lpm_workspace::Workspace,
     root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     member_dir: &Path,
     package_scripts: HashMap<String, String>,
@@ -76,10 +76,10 @@ fn load_workspace_member_task_config(
         ))
     })?;
     let lpm_config = if let Some(root_cfg) = root_lpm_config
-        && !lpm_workspace::is_same_directory(workspace_root, member_dir)
+        && !lpm_workspace::is_same_directory(&workspace.root, member_dir)
     {
         lpm_runner::lpm_json::inherit_workspace_root_tasks(
-            workspace_root,
+            &workspace.root,
             root_cfg,
             member_lpm_config,
             &package_scripts,
@@ -95,7 +95,7 @@ fn load_workspace_member_task_config(
 
 fn ensure_workspace_member_task_config(
     member_idx: usize,
-    workspace_root: &Path,
+    workspace: &lpm_workspace::Workspace,
     root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     workspace_graph: &lpm_task::graph::WorkspaceGraph,
     package_scripts: &mut [Option<HashMap<String, String>>],
@@ -109,7 +109,7 @@ fn ensure_workspace_member_task_config(
             ))
         })?;
         configs[member_idx] = Some(load_workspace_member_task_config(
-            workspace_root,
+            workspace,
             root_lpm_config,
             &workspace_graph.members[member_idx].path,
             member_scripts,
@@ -132,7 +132,7 @@ fn sort_direct_workspace_task_dependencies(
 }
 
 fn build_workspace_task_schedule(
-    workspace_root: &Path,
+    workspace: &lpm_workspace::Workspace,
     root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     workspace_graph: &lpm_task::graph::WorkspaceGraph,
     package_scripts: Vec<HashMap<String, String>>,
@@ -157,7 +157,7 @@ fn build_workspace_task_schedule(
     for member_idx in targets {
         ensure_workspace_member_task_config(
             member_idx,
-            workspace_root,
+            workspace,
             root_lpm_config,
             workspace_graph,
             &mut package_scripts,
@@ -188,7 +188,7 @@ fn build_workspace_task_schedule(
         }
         ensure_workspace_member_task_config(
             member_idx,
-            workspace_root,
+            workspace,
             root_lpm_config,
             workspace_graph,
             &mut package_scripts,
@@ -243,7 +243,7 @@ fn build_workspace_task_schedule(
                             .is_some_and(|task| task.inherited_depends_on);
                     ensure_workspace_member_task_config(
                         upstream_idx,
-                        workspace_root,
+                        workspace,
                         root_lpm_config,
                         workspace_graph,
                         &mut package_scripts,
@@ -341,18 +341,25 @@ fn build_workspace_task_schedule(
         }
     }
 
+    let env_contract_resolver = lpm_runner::lpm_json::WorkspaceEnvContractResolver::new(workspace);
     let mut plans = Vec::with_capacity(member_count);
     for (member_idx, requested_tasks) in scheduled_tasks.into_iter().enumerate() {
         if requested_tasks.is_empty() {
             plans.push(None);
             continue;
         }
-        let config = configs[member_idx].take().ok_or_else(|| {
+        let mut config = configs[member_idx].take().ok_or_else(|| {
             LpmError::Internal(format!(
                 "internal task config missing for workspace member '{}'",
                 workspace_graph.members[member_idx].name
             ))
         })?;
+        config.lpm_config = env_contract_resolver
+            .apply(
+                &workspace_graph.members[member_idx].path,
+                config.lpm_config.take(),
+            )
+            .map_err(LpmError::EnvValidation)?;
         let lpm_runner::task_graph::TaskSchedule {
             levels: task_levels,
             sequential: sequential_tasks,
@@ -647,11 +654,11 @@ pub async fn run_workspace(
     let root_lpm_config = super::read_workspace_root_tasks_config(&workspace.root)?;
     let package_scripts: Vec<HashMap<String, String>> = workspace
         .members
-        .into_iter()
-        .map(|member| member.package.scripts)
+        .iter()
+        .map(|member| member.package.scripts.clone())
         .collect();
     let member_task_plans = build_workspace_task_schedule(
-        &workspace.root,
+        &workspace,
         root_lpm_config.as_ref(),
         &ws_graph,
         package_scripts,

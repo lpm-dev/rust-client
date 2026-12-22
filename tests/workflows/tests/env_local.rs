@@ -5240,3 +5240,394 @@ fn env_set_first_write_to_empty_named_env_warns_about_dropped_default_fallback_k
         "expected fallback break warning in stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn workspace_env_contract_composes_transitively_and_enforces_at_check_and_run() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "env-contract-ws",
+            "private": true,
+            "workspaces": ["apps/*", "packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/db/package.json",
+        r#"{"name": "@acme/db", "version": "1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/db/lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "DATABASE_URL": {
+                        "required": true,
+                        "format": "url",
+                        "protocols": ["postgres", "postgresql"],
+                        "secret": true
+                    }
+                }
+            }
+        }"#,
+    );
+    // Dependency's own .env must never leak into consuming apps.
+    project.write_file(
+        "packages/db/.env",
+        "DATABASE_URL=postgres://leaked@localhost/db\n",
+    );
+
+    project.write_file(
+        "packages/auth/package.json",
+        r#"{
+            "name": "@acme/auth",
+            "version": "1.0.0",
+            "dependencies": { "@acme/db": "workspace:*" }
+        }"#,
+    );
+    project.write_file(
+        "packages/auth/lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "JWT_SECRET": {
+                        "required": true,
+                        "secret": true,
+                        "minLength": 16
+                    }
+                }
+            }
+        }"#,
+    );
+
+    project.write_file(
+        "apps/web/package.json",
+        r#"{
+            "name": "@acme/web",
+            "version": "1.0.0",
+            "dependencies": { "@acme/auth": "workspace:*" },
+            "scripts": {
+                "start": "node -e \"console.log(process.env.DATABASE_URL ? 'ok' : 'missing')\""
+            }
+        }"#,
+    );
+    // External node_modules package must never inject envSchema rules.
+    project.write_file(
+        "apps/web/node_modules/untrusted-pkg/package.json",
+        r#"{"name": "untrusted-pkg", "version": "1.0.0"}"#,
+    );
+    project.write_file(
+        "apps/web/node_modules/untrusted-pkg/lpm.json",
+        r#"{"envSchema":{"vars":{"EVIL_REQUIRED_VAR":{"required":true}}}}"#,
+    );
+
+    let web_dir = project.path().join("apps/web");
+
+    // 1) `lpm env schema --json` succeeds in apps/web even without a local lpm.json.
+    let schema_out = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "schema", "--json"])
+        .output()
+        .expect("run env schema");
+    assert!(
+        schema_out.status.success(),
+        "env schema failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&schema_out.stdout),
+        String::from_utf8_lossy(&schema_out.stderr),
+    );
+    let schema_env = parse_json_stdout(&schema_out, "workspace env schema");
+    assert_eq!(schema_env["variables"], 2);
+    assert_eq!(
+        schema_env["workspaceDependencies"],
+        serde_json::json!(["@acme/auth", "@acme/db"])
+    );
+    insta::assert_json_snapshot!(
+        "workspace_env_contract_schema",
+        schema_env,
+        { ".fingerprint" => "[fingerprint]" }
+    );
+
+    // 2) `lpm env check --json` fails without apps/web/.env (dependency .env must NOT satisfy it).
+    let check_fail = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "check", "--json"])
+        .output()
+        .expect("run env check missing");
+    assert!(!check_fail.status.success());
+    let check_fail_env = parse_json_stdout(&check_fail, "workspace env check fail");
+    assert_eq!(check_fail_env["success"], false);
+    assert_eq!(
+        check_fail_env["workspaceDependencies"],
+        serde_json::json!(["@acme/auth", "@acme/db"])
+    );
+    let errors = check_fail_env["environments"][0]["errors"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        errors.len(),
+        2,
+        "expected DATABASE_URL and JWT_SECRET errors: {check_fail_env}"
+    );
+    let db_err = errors
+        .iter()
+        .find(|e| e["key"] == "DATABASE_URL")
+        .expect("DATABASE_URL error");
+    assert_eq!(db_err["declaredBy"], serde_json::json!(["@acme/db"]));
+    let jwt_err = errors
+        .iter()
+        .find(|e| e["key"] == "JWT_SECRET")
+        .expect("JWT_SECRET error");
+    assert_eq!(jwt_err["declaredBy"], serde_json::json!(["@acme/auth"]));
+
+    // 3) `lpm run start` fails before executing when dependency env vars are missing.
+    let run_fail = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["run", "start"])
+        .output()
+        .expect("run start missing env");
+    assert!(!run_fail.status.success());
+
+    // 4) Providing valid values in apps/web/.env makes both `lpm env check` and `lpm run start` pass.
+    project.write_file(
+        "apps/web/.env",
+        "DATABASE_URL=postgres://user:pass@localhost:5432/app\nJWT_SECRET=super-secret-signing-key-value\n",
+    );
+    let check_ok = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "check", "--json"])
+        .output()
+        .expect("run env check ok");
+    assert!(
+        check_ok.status.success(),
+        "env check should pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_ok.stdout),
+        String::from_utf8_lossy(&check_ok.stderr),
+    );
+    let run_ok = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["run", "start"])
+        .output()
+        .expect("run start ok");
+    assert!(
+        run_ok.status.success(),
+        "lpm run start should pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_ok.stdout),
+        String::from_utf8_lossy(&run_ok.stderr),
+    );
+}
+
+#[test]
+fn workspace_env_contract_rejects_consumer_weakening_dependency_secret() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "env-contract-conflict-ws",
+            "private": true,
+            "workspaces": ["apps/*", "packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/auth/package.json",
+        r#"{"name": "@acme/auth", "version": "1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/auth/lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "JWT_SECRET": { "required": true, "secret": true }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{
+            "name": "@acme/web",
+            "version": "1.0.0",
+            "dependencies": { "@acme/auth": "workspace:*" }
+        }"#,
+    );
+    // Consumer attempts to attach a literal default to a dependency secret.
+    project.write_file(
+        "apps/web/lpm.json",
+        r#"{
+            "envSchema": {
+                "vars": {
+                    "JWT_SECRET": { "default": "insecure-local-default" }
+                }
+            }
+        }"#,
+    );
+
+    let web_dir = project.path().join("apps/web");
+    let out = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "schema", "--json"])
+        .output()
+        .expect("run env schema conflict");
+    assert!(!out.status.success());
+    let env = parse_json_stdout(&out, "workspace env contract conflict");
+    assert_eq!(env["success"], false);
+    assert_eq!(env["diagnostics"][0]["code"], "env.contract_conflict");
+    assert_eq!(env["diagnostics"][0]["key"], "JWT_SECRET");
+    assert_eq!(
+        env["diagnostics"][0]["packages"],
+        serde_json::json!(["@acme/auth", "@acme/web"])
+    );
+    insta::assert_json_snapshot!("workspace_env_contract_conflict", env);
+}
+
+#[test]
+fn workspace_env_contract_fingerprint_is_deterministic_and_masks_dependency_secrets_in_env_print() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "env-contract-security-ws",
+            "private": true,
+            "workspaces": ["apps/*", "packages/*"],
+            "dependencies": { "@acme/auth": "workspace:*" },
+            "scripts": { "check-root": "node -e 'console.log(Boolean(process.env.JWT_SECRET))'" }
+        }"#,
+    );
+    project.write_file(
+        "packages/auth/package.json",
+        r#"{"name": "@acme/auth", "version": "1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/auth/lpm.json",
+        r#"{
+            "envSchema": {
+                "clientPrefixes": ["APP_"],
+                "vars": {
+                    "JWT_SECRET": { "required": true, "secret": true },
+                    "APP_NAME": { "client": true, "default": "acme" }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{
+            "name": "@acme/web",
+            "version": "1.0.0",
+            "dependencies": { "@acme/auth": "workspace:*" }
+        }"#,
+    );
+    project.write_file(
+        "apps/web/.env",
+        "JWT_SECRET=super-secret-jwt-value\nAPP_INTERNAL_PIN=4711\n",
+    );
+
+    let web_dir = project.path().join("apps/web");
+
+    // 1) Fingerprint must be deterministic across repeated `env schema --json` calls.
+    let fp1 = parse_json_stdout(
+        &lpm(&project)
+            .current_dir(&web_dir)
+            .args(["env", "schema", "--json"])
+            .output()
+            .unwrap(),
+        "schema 1",
+    )["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fp2 = parse_json_stdout(
+        &lpm(&project)
+            .current_dir(&web_dir)
+            .args(["env", "schema", "--json"])
+            .output()
+            .unwrap(),
+        "schema 2",
+    )["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        fp1, fp2,
+        "composed schema fingerprint must be deterministic"
+    );
+
+    // 2) `env print --format github-actions` must emit `::add-mask::` for dependency secrets.
+    let gh_print = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "print", "--format", "github-actions"])
+        .output()
+        .unwrap();
+    assert!(
+        gh_print.status.success(),
+        "env print failed: {}",
+        String::from_utf8_lossy(&gh_print.stderr)
+    );
+    let gh_stdout = String::from_utf8_lossy(&gh_print.stdout);
+    assert!(
+        gh_stdout.contains("::add-mask::super-secret-jwt-value"),
+        "dependency secret must be masked in github-actions output: {gh_stdout}"
+    );
+
+    // 3) Dependency `clientPrefixes` must not unhide undeclared consumer vars in `env inspect`.
+    let inspect_pin = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "inspect", "APP_INTERNAL_PIN", "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect_pin.status.success());
+    let pin_json = parse_json_stdout(&inspect_pin, "inspect pin");
+    assert_eq!(pin_json["visibility"], "hidden");
+
+    // 4) Workspace root `lpm run` enforces its dependency's envSchema.
+    let root_fail = lpm(&project).args(["run", "check-root"]).output().unwrap();
+    assert!(
+        !root_fail.status.success(),
+        "workspace root run must fail when dependency-required JWT_SECRET is missing"
+    );
+    project.write_file(".env", "JWT_SECRET=root-secret-value\n");
+    let root_ok = lpm(&project).args(["run", "check-root"]).output().unwrap();
+    assert!(
+        root_ok.status.success(),
+        "workspace root run should pass once JWT_SECRET is provided: {}",
+        String::from_utf8_lossy(&root_ok.stderr)
+    );
+}
+
+#[test]
+fn workspace_env_contract_generate_succeeds_with_schema_less_consumer_lpm_json() {
+    let project = TempProject::empty(
+        r#"{"name":"ws-root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/db/package.json",
+        r#"{"name":"@acme/db","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/db/lpm.json",
+        r#"{"envSchema":{"vars":{"DATABASE_URL":{"required":true,"format":"url"}}}}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/db":"workspace:*"}}"#,
+    );
+    // Consumer has a valid local lpm.json without an envSchema block.
+    project.write_file("apps/web/lpm.json", r#"{"tasks":{"dev":{"cache":false}}}"#);
+
+    let web_dir = project.path().join("apps/web");
+    let generated = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "generate", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "env generate must succeed with schema-less consumer lpm.json: stdout={} stderr={}",
+        String::from_utf8_lossy(&generated.stdout),
+        String::from_utf8_lossy(&generated.stderr),
+    );
+    let check = lpm(&project)
+        .current_dir(&web_dir)
+        .args(["env", "generate", "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "env generate --check must succeed immediately after generate: stdout={} stderr={}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr),
+    );
+}

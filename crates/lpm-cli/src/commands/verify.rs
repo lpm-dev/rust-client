@@ -346,6 +346,20 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         }
     }
 
+    if let Some(ws) = workspace.as_ref() {
+        let resolver = lpm_runner::lpm_json::WorkspaceEnvContractResolver::new(ws);
+        for (idx, &scheduled) in scheduled_members.iter().enumerate() {
+            if !scheduled {
+                continue;
+            }
+            let current = plan.targets[idx].loaded_lpm_config.take().flatten();
+            let composed = resolver
+                .apply(&plan.targets[idx].dir, current)
+                .map_err(LpmError::EnvValidation)?;
+            plan.targets[idx].loaded_lpm_config = Some(composed);
+        }
+    }
+
     let root_hint = Arc::new(
         match crate::commands::run::try_prepare_runtime_sync(&root_dir, options.json)? {
             Some(hint) => hint,

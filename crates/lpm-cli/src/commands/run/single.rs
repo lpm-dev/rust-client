@@ -38,10 +38,17 @@ impl FileWatchConfig {
         let reusable = root.is_ok()
             && digest == self.root_digest
             && self.captured.as_ref().is_some_and(|config| match config {
-                Ok(config) => config
-                    .as_ref()
-                    .and_then(|config| config.env_schema_resolution.as_ref())
-                    .is_none_or(|snapshot| snapshot.verify_dependencies().is_ok()),
+                Ok(config) => {
+                    let local_ok = config
+                        .as_ref()
+                        .and_then(|config| config.env_schema_resolution.as_ref())
+                        .is_none_or(|snapshot| snapshot.verify_dependencies().is_ok());
+                    let dep_ok = config
+                        .as_ref()
+                        .and_then(|config| config.env_contract_origins.as_ref())
+                        .is_none_or(|meta| meta.verify_dependency_schemas().is_ok());
+                    local_ok && dep_ok
+                }
                 Err(_) => false,
             });
         if !reusable {
@@ -54,28 +61,76 @@ impl FileWatchConfig {
                         })
                         .transpose()
                         .map_err(|error| {
-                            let paths = match &error {
+                            let mut paths = match &error {
                                 lpm_runner::lpm_json::ConfigReadError::Schema { error, .. } => {
                                     error.requested_paths.clone()
                                 }
                                 _ => Vec::new(),
                             };
+                            paths.extend(
+                                lpm_runner::lpm_json::workspace_env_contract_watch_targets(
+                                    project_dir,
+                                )
+                                .0,
+                            );
                             (error.to_string(), paths)
+                        })
+                        .and_then(|local| {
+                            let local_paths: Vec<String> = local
+                                .as_ref()
+                                .and_then(|c| c.env_schema_resolution.as_ref())
+                                .map(|s| s.dependencies.iter().map(|d| d.path.clone()).collect())
+                                .unwrap_or_default();
+                            lpm_runner::lpm_json::apply_workspace_env_contract(
+                                project_dir,
+                                local,
+                                None,
+                            )
+                            .map_err(|error| {
+                                let mut paths = local_paths;
+                                paths.extend(
+                                    lpm_runner::lpm_json::workspace_env_contract_watch_targets(
+                                        project_dir,
+                                    )
+                                    .0,
+                                );
+                                (error, paths)
+                            })
                         })
                 });
             self.paths = match &config {
-                Ok(config) => config
-                    .as_ref()
-                    .and_then(|config| config.env_schema_resolution.as_ref())
-                    .map(|snapshot| {
-                        snapshot
-                            .dependencies
-                            .iter()
-                            .map(|dependency| dependency.path.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                Err((_, paths)) => paths.clone(),
+                Ok(config) => {
+                    let mut paths: Vec<_> = config
+                        .as_ref()
+                        .and_then(|config| config.env_schema_resolution.as_ref())
+                        .map(|snapshot| {
+                            snapshot
+                                .dependencies
+                                .iter()
+                                .map(|dependency| dependency.path.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(meta) = config
+                        .as_ref()
+                        .and_then(|config| config.env_contract_origins.as_ref())
+                    {
+                        paths.extend(meta.dependency_schema_paths.iter().cloned());
+                    } else {
+                        paths.extend(
+                            lpm_runner::lpm_json::workspace_env_contract_watch_targets(project_dir)
+                                .0,
+                        );
+                    }
+                    paths
+                }
+                Err((_, paths)) => {
+                    if paths.is_empty() {
+                        self.paths.clone()
+                    } else {
+                        paths.clone()
+                    }
+                }
             };
             let config = config.map_err(|(message, _)| message);
             self.root_digest = digest;
@@ -329,14 +384,58 @@ pub fn run_watch(
                 .flatten()
         };
         let (config, extra_watch) = match lpm_runner::lpm_json::read_lpm_json_detailed(dir) {
-            Ok(config) => (
-                super::merge_effective_lpm_json_for_project(dir, config, package.as_ref())?,
-                Vec::new(),
-            ),
-            Err(lpm_runner::lpm_json::ConfigReadError::Schema { error, config }) => (
-                super::merge_effective_lpm_json_for_project(dir, Some(*config), package.as_ref())?,
-                error.requested_paths,
-            ),
+            Ok(config) => {
+                let local_paths: Vec<String> = config
+                    .as_ref()
+                    .and_then(|c| c.env_schema_resolution.as_ref())
+                    .map(|s| s.dependencies.iter().map(|d| d.path.clone()).collect())
+                    .unwrap_or_default();
+                let local_fallback = config.clone();
+                match super::merge_effective_lpm_json_for_project(dir, config, package.as_ref()) {
+                    Ok(merged) => (merged, Vec::new()),
+                    Err(_) => {
+                        let (mut dep_paths, _) =
+                            lpm_runner::lpm_json::workspace_env_contract_watch_targets(dir);
+                        dep_paths.extend(local_paths);
+                        if let Ok(Some(location)) = lpm_workspace::find_workspace_location(dir)
+                            && location.undeclared_project.is_none()
+                            && location
+                                .member
+                                .is_some_and(|m| lpm_workspace::is_same_directory(m, dir))
+                            && !lpm_workspace::is_same_directory(&location.root, dir)
+                        {
+                            dep_paths.push(
+                                location
+                                    .root
+                                    .join("lpm.json")
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            );
+                        }
+                        // Allow entering watch mode when a sibling contract or fragment is
+                        // currently broken so repairing the file triggers recovery.
+                        (local_fallback, dep_paths)
+                    }
+                }
+            }
+            Err(lpm_runner::lpm_json::ConfigReadError::Schema { error, config }) => {
+                let mut watch = error.requested_paths;
+                let local_fallback = Some((*config).clone());
+                let merged = match super::merge_effective_lpm_json_for_project(
+                    dir,
+                    Some(*config),
+                    package.as_ref(),
+                ) {
+                    Ok(merged) => merged,
+                    Err(_) => {
+                        let (dep_paths, _) =
+                            lpm_runner::lpm_json::workspace_env_contract_watch_targets(dir);
+                        watch.extend(dep_paths);
+                        local_fallback
+                    }
+                };
+                (merged, watch)
+            }
             Err(error) => return Err(LpmError::Task(error.to_string())),
         };
         let mut watch_deps = extra_watch;
@@ -367,8 +466,10 @@ pub fn run_watch(
     let dir = project_dir.to_path_buf();
     let env_access = lpm_runner::env_access::EnvAccessScope::default();
     let cycle_env_access = env_access.clone();
-    lpm_task::watch::watch_and_run_until(
+    let (_, extra_watch_dirs) = lpm_runner::lpm_json::workspace_env_contract_watch_targets(&dir);
+    lpm_task::watch::watch_and_run_until_with_extra_dirs(
         project_dir,
+        &extra_watch_dirs,
         Box::new(move || {
             let mut stderr = std::io::stderr();
             if stderr.is_terminal() {
@@ -385,7 +486,45 @@ pub fn run_watch(
                 };
                 let config = match lpm_runner::lpm_json::read_lpm_json_detailed(&dir) {
                     Ok(config) => {
-                        super::merge_effective_lpm_json_for_project(&dir, config, package.as_ref())?
+                        let local_paths: Vec<String> = config
+                            .as_ref()
+                            .and_then(|c| c.env_schema_resolution.as_ref())
+                            .map(|s| s.dependencies.iter().map(|d| d.path.clone()).collect())
+                            .unwrap_or_default();
+                        match super::merge_effective_lpm_json_for_project(
+                            &dir,
+                            config,
+                            package.as_ref(),
+                        ) {
+                            Ok(config) => config,
+                            Err(error) => {
+                                let (mut dep_paths, _) =
+                                    lpm_runner::lpm_json::workspace_env_contract_watch_targets(
+                                        &dir,
+                                    );
+                                dep_paths.extend(local_paths);
+                                if let Ok(Some(location)) =
+                                    lpm_workspace::find_workspace_location(&dir)
+                                    && location.undeclared_project.is_none()
+                                    && location
+                                        .member
+                                        .is_some_and(|m| lpm_workspace::is_same_directory(m, &dir))
+                                    && !lpm_workspace::is_same_directory(&location.root, &dir)
+                                {
+                                    dep_paths.push(
+                                        location
+                                            .root
+                                            .join("lpm.json")
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                    );
+                                }
+                                if !dep_paths.is_empty() {
+                                    cycle_filter.replace_config_dependencies(&dep_paths);
+                                }
+                                return Err(error);
+                            }
+                        }
                     }
                     Err(error) => {
                         if let lpm_runner::lpm_json::ConfigReadError::Schema { error, .. } = &error
@@ -518,7 +657,7 @@ fn task_watch_filter(
         &outputs.into_iter().collect::<Vec<_>>(),
     )
     .map(|filter| {
-        let paths: Vec<_> = plan
+        let mut paths: Vec<_> = plan
             .config
             .as_ref()
             .and_then(|config| config.env_schema_resolution.as_ref())
@@ -530,6 +669,15 @@ fn task_watch_filter(
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(meta) = plan
+            .config
+            .as_ref()
+            .and_then(|config| config.env_contract_origins.as_ref())
+        {
+            paths.extend(meta.dependency_schema_paths.iter().cloned());
+        } else {
+            paths.extend(lpm_runner::lpm_json::workspace_env_contract_watch_targets(project_dir).0);
+        }
         filter.with_config_files().with_config_dependencies(&paths)
     })
     .map_err(LpmError::Task)

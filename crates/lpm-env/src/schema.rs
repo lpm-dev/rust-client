@@ -38,6 +38,12 @@ pub struct EnvSchema {
     )]
     #[schemars(extend("propertyNames" = {"pattern":"^[A-Za-z_][A-Za-z0-9_]{0,255}$"}, "maxProperties" = 128))]
     pub groups: HashMap<String, VarGroup>,
+    /// Client-visible keys inherited from workspace dependencies whose own
+    /// `clientPrefixes` authorized them. Kept separate from `client_prefixes`
+    /// so dependency prefixes never reclassify undeclared consumer variables.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub inherited_client_keys: std::collections::BTreeSet<String>,
 }
 
 /// Validation rules for a single environment variable.
@@ -244,14 +250,14 @@ fn serialize_length<S: serde::Serializer>(
 }
 
 /// Exactly one predicate is accepted. Presence means a nonempty effective value.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum RequiredWhen {
     Equals(EqualityCondition),
     Present(PresenceCondition),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, remote = "Self")]
 pub struct EqualityCondition {
     #[schemars(extend("pattern" = "^[A-Za-z_][A-Za-z0-9_]{0,255}$"))]
@@ -260,7 +266,7 @@ pub struct EqualityCondition {
     pub equals: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, remote = "Self")]
 pub struct PresenceCondition {
     #[schemars(extend("pattern" = "^[A-Za-z_][A-Za-z0-9_]{0,255}$"))]

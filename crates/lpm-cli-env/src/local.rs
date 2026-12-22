@@ -293,7 +293,7 @@ pub(super) fn env_delete(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let (resolved_env, _config) = resolve_env_from_flag(env_input, project_dir)?;
+    let resolved_env = resolve_env_name_only(env_input, project_dir)?;
     let env_label = resolved_env.as_deref().unwrap_or("default");
 
     let source = lpm_vault::history::Source::new(lpm_vault::history::Action::Delete);
@@ -680,6 +680,25 @@ pub(super) fn print_secret_file_warnings(warnings: &[String]) {
     }
 }
 
+pub(super) fn resolve_env_name_only(
+    env_input: Option<&str>,
+    project_dir: &std::path::Path,
+) -> Result<Option<String>, LpmError> {
+    let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
+        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let empty = std::collections::HashMap::new();
+    match env_input {
+        Some(input) => {
+            let env_map = config.as_ref().map_or(&empty, |c| &c.env);
+            let environments = config.as_ref().and_then(|c| c.environments.as_ref());
+            let resolved = lpm_env::resolver::resolve_checked(input, env_map, environments)
+                .map_err(|e| LpmError::Env(format!("invalid environment name: {e}")))?;
+            Ok(Some(resolved.canonical))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Resolve an `--env` flag value to a canonical env name.
 ///
 /// Returns `Err` if the flag was provided but the value is invalid.
@@ -688,7 +707,7 @@ pub(super) fn resolve_env_from_flag(
     env_input: Option<&str>,
     project_dir: &std::path::Path,
 ) -> Result<(Option<String>, Option<lpm_runner::lpm_json::LpmJsonConfig>), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
         .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
     let empty = std::collections::HashMap::new();
     match env_input {

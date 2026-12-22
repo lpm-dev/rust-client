@@ -401,7 +401,9 @@ pub(super) fn vars_ls(project_dir: &std::path::Path, json_output: bool) -> Resul
         .map_err(LpmError::Env)?
         .map(str::to_owned);
     let sync_summary = manifest.vault.sync_summary();
-    let config = manifest.config;
+    let config =
+        lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, manifest.config, None)
+            .map_err(LpmError::Env)?;
 
     let empty_env_map = HashMap::new();
     let env_map = config.as_ref().map_or(&empty_env_map, |c| &c.env);
@@ -705,7 +707,8 @@ pub(super) fn vars_copy(
     overwrite: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::Env)?;
     let empty = HashMap::new();
     let env_map = config.as_ref().map_or(&empty, |c| &c.env);
     let environments = config.as_ref().and_then(|c| c.environments.as_ref());

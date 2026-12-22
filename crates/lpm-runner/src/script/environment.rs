@@ -220,7 +220,7 @@ pub fn load_project_mask_patterns(
         lpm_vault::ProjectMarkerProtection::Protected => {}
     }
 
-    let config = match lpm_json::read_lpm_json(project_dir) {
+    let config = match lpm_json::read_lpm_json_with_workspace_env_contract(project_dir) {
         Ok(config) => config,
         Err(error) => {
             return ProjectMaskingState::FailClosed {
@@ -322,7 +322,8 @@ pub(super) fn resolve_and_load_env(
     explicit_mode: Option<&str>,
     policy: dotenv::OverridePolicy,
 ) -> Result<LoadedEnv, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::EnvValidation)?;
+    let config = lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+        .map_err(LpmError::EnvValidation)?;
     resolve_and_load_env_with_config(
         project_dir,
         script_name,
