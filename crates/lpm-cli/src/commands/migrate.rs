@@ -616,6 +616,7 @@ async fn migrate_and_install(
                         skip_root_lifecycle: false,
                         dedupe_options: None,
                         before_cutoff_nanos: None,
+                        respect_focus: false,
                     },
                 )
                 .await

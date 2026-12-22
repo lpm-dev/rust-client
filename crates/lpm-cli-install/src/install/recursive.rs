@@ -92,6 +92,10 @@ pub struct RecursiveInstallOptions {
     pub skip_root_lifecycle: bool,
     pub dedupe_options: Option<super::DedupeInstallOptions>,
     pub before_cutoff_nanos: Option<i128>,
+    /// When true and no explicit `--filter`/`--filter-prod` is supplied, honor
+    /// sticky worktree focus (`.lpm/focus.json` / `LPM_FOCUS`) while preserving
+    /// complete workspace `lpm.lock` generation and validation.
+    pub respect_focus: bool,
 }
 
 #[cfg(test)]
@@ -128,6 +132,7 @@ pub(super) fn test_options() -> RecursiveInstallOptions {
         skip_root_lifecycle: false,
         dedupe_options: None,
         before_cutoff_nanos: None,
+        respect_focus: false,
     }
 }
 
@@ -200,6 +205,117 @@ pub async fn run_recursive_workspace_install(
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
 ) -> Result<InstallCompletion, LpmError> {
+    let total_started = Instant::now();
+    if options.respect_focus
+        && filters.is_empty()
+        && filter_prod.is_empty()
+        && options.dedupe_options.is_none()
+        && crate::workspace_focus::has_potential_focus_near(cwd)
+        && let Ok(workspace) = discover_recursive_workspace(cwd)
+    {
+        let graph = WorkspaceGraph::from_workspace(&workspace);
+        let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+        if focus.active {
+            let workspace_frozen = options.frozen_lockfile == super::FrozenLockfileMode::Always
+                || (options.frozen_lockfile == super::FrozenLockfileMode::Auto
+                    && super::install_running_in_ci()
+                    && workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file());
+            let mut pass2_options = options.clone();
+            // Cold, `--force`, or stale-lockfile installs under focus still compute
+            // the exact complete workspace `lpm.lock` via a LockfileOnly pass before
+            // linking only the focused closure, so lockfile bytes stay focus-independent
+            // (including under `--offline` and `--force`).
+            let is_dedupe_bypass = options
+                .dedupe_options
+                .as_ref()
+                .is_some_and(|d| d.bypass_lockfile_reuse);
+            if !workspace_frozen
+                && (options.force
+                    || is_dedupe_bypass
+                    || !lockfile_already_covers_complete_workspace(&workspace, &options))
+            {
+                let mut lockfile_only_options = options.clone();
+                lockfile_only_options.respect_focus = false;
+                lockfile_only_options.emit_summary = false;
+                lockfile_only_options.skip_root_lifecycle = true;
+                lockfile_only_options.dedupe_options = match options.dedupe_options.as_ref() {
+                    Some(existing) => Some(super::DedupeInstallOptions {
+                        bypass_lockfile_reuse: existing.bypass_lockfile_reuse,
+                        reuse_fresh_lockfile: false,
+                        pin_unchanged_locked_roots: existing.pin_unchanged_locked_roots,
+                        preferred_versions: existing.preferred_versions.clone(),
+                        output_mode: super::InstallOutputMode::LockfileOnly,
+                        captured_lockfile: existing.captured_lockfile.clone(),
+                        updated_lockfile: Arc::clone(&existing.updated_lockfile),
+                        linked_node_modules: Arc::new(AtomicBool::new(false)),
+                    }),
+                    None => Some(super::DedupeInstallOptions {
+                        bypass_lockfile_reuse: false,
+                        reuse_fresh_lockfile: false,
+                        pin_unchanged_locked_roots: false,
+                        preferred_versions: None,
+                        output_mode: super::InstallOutputMode::LockfileOnly,
+                        captured_lockfile: None,
+                        updated_lockfile: Arc::new(AtomicBool::new(false)),
+                        linked_node_modules: Arc::new(AtomicBool::new(false)),
+                    }),
+                };
+                let lockfile_completion = run_selected_workspace_install(
+                    client,
+                    cwd,
+                    TargetSelection::Filtered {
+                        filters: &[],
+                        filter_prod: &[],
+                        changed_files_ignore_pattern: &[],
+                        test_pattern: &[],
+                    },
+                    false,
+                    lockfile_only_options,
+                    total_started,
+                )
+                .await?;
+                lockfile_completion
+                    .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+                // Pass 1 just wrote the complete lockfile; replay it in Pass 2
+                // without re-resolving from the registry while keeping `force`
+                // intact so `--force` still re-downloads and re-links.
+                if let Some(existing) = options.dedupe_options.as_ref() {
+                    pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
+                        bypass_lockfile_reuse: false,
+                        reuse_fresh_lockfile: true,
+                        pin_unchanged_locked_roots: false,
+                        preferred_versions: None,
+                        output_mode: super::InstallOutputMode::Full,
+                        captured_lockfile: None,
+                        updated_lockfile: Arc::clone(&existing.updated_lockfile),
+                        linked_node_modules: Arc::clone(&existing.linked_node_modules),
+                    });
+                } else if options.force && !options.offline {
+                    pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
+                        bypass_lockfile_reuse: false,
+                        reuse_fresh_lockfile: true,
+                        pin_unchanged_locked_roots: false,
+                        preferred_versions: None,
+                        output_mode: super::InstallOutputMode::Full,
+                        captured_lockfile: None,
+                        updated_lockfile: Arc::new(AtomicBool::new(false)),
+                        linked_node_modules: Arc::new(AtomicBool::new(false)),
+                    });
+                }
+            }
+
+            return run_selected_workspace_install(
+                client,
+                cwd,
+                TargetSelection::FocusedActive,
+                fail_if_no_match,
+                pass2_options,
+                total_started,
+            )
+            .await;
+        }
+    }
+
     run_selected_workspace_install(
         client,
         cwd,
@@ -211,6 +327,7 @@ pub async fn run_recursive_workspace_install(
         },
         fail_if_no_match,
         options,
+        total_started,
     )
     .await
 }
@@ -223,8 +340,64 @@ pub(super) async fn run_workspace_install_for_projects(
     dirs: &[PathBuf],
     options: RecursiveInstallOptions,
 ) -> Result<InstallCompletion, LpmError> {
-    run_selected_workspace_install(client, cwd, TargetSelection::Projects(dirs), false, options)
-        .await
+    run_selected_workspace_install(
+        client,
+        cwd,
+        TargetSelection::Projects(dirs),
+        false,
+        options,
+        Instant::now(),
+    )
+    .await
+}
+
+fn lockfile_already_covers_complete_workspace(
+    workspace: &lpm_workspace::Workspace,
+    options: &RecursiveInstallOptions,
+) -> bool {
+    let lock_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
+    if !lock_path.is_file() || lpm_lockfile::file_has_git_conflict_markers(&lock_path) {
+        return false;
+    }
+    let Ok(legacy_importers) = workspace
+        .members
+        .iter()
+        .map(|member| {
+            workspace_lockfile::importer_key(&workspace.root, &member.path)
+                .map(|importer| (importer, member.path.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let Ok(coordinator) =
+        workspace_lockfile::WorkspaceLockfileCoordinator::new(&workspace.root, &legacy_importers)
+    else {
+        return false;
+    };
+    let mut all_manifests: Vec<(String, &lpm_workspace::PackageJson)> =
+        Vec::with_capacity(workspace.members.len() + 1);
+    all_manifests.push((".".to_string(), &workspace.root_package));
+    for (importer, member) in legacy_importers.iter().zip(&workspace.members) {
+        all_manifests.push((importer.0.clone(), &member.package));
+    }
+    let borrowed: Vec<(&str, &lpm_workspace::PackageJson)> = all_manifests
+        .iter()
+        .map(|(imp, pkg)| (imp.as_str(), *pkg))
+        .collect();
+    let global_config = lpm_cli_config::GlobalConfig::load_checked().ok();
+    let global_auto_install_peers = global_config
+        .as_ref()
+        .and_then(|config| config.get_bool("auto-install-peers"));
+    coordinator
+        .validate_frozen_preflight_for_targets(
+            workspace,
+            &borrowed,
+            global_auto_install_peers,
+            options.resolution_mode_override,
+            global_config.as_ref(),
+        )
+        .is_ok()
 }
 
 /// Which workspace projects a recursive install installs.
@@ -239,6 +412,12 @@ enum TargetSelection<'a> {
         changed_files_ignore_pattern: &'a [String],
         test_pattern: &'a [String],
     },
+    /// Sticky worktree focus: resolved inside the workspace install lock from
+    /// the freshly discovered workspace so member indices stay consistent.
+    FocusedActive,
+    /// Sticky worktree focus with pre-resolved member indices (used internally
+    /// by `select_workspace_install_targets` and unit tests).
+    Focused { member_indices: &'a HashSet<usize> },
     /// Exactly these projects, by directory.
     Projects(&'a [PathBuf]),
 }
@@ -262,6 +441,10 @@ impl TargetSelection<'_> {
             }
         )
     }
+
+    fn is_focused(self) -> bool {
+        matches!(self, Self::FocusedActive | Self::Focused { .. })
+    }
 }
 
 async fn run_selected_workspace_install(
@@ -270,10 +453,10 @@ async fn run_selected_workspace_install(
     selection: TargetSelection<'_>,
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
+    command_started: Instant,
 ) -> Result<InstallCompletion, LpmError> {
     let member_installs = super::workspace::MemberInstallScope::enter();
     super::lockfile_libc::reset_report();
-    let command_started = Instant::now();
     let shared_node_versions = Arc::new(crate::engine_check::path_node_versions());
     let shared_managed_policy = crate::security_approval::new_managed_policy_cache();
     let socket_scope = super::socket_firewall::SocketScope::new();
@@ -317,6 +500,31 @@ async fn run_selected_workspace_install(
                 workspace.root.display(),
             )));
         }
+        // Resolve active worktree focus AFTER acquiring the install lock and
+        // discovering the workspace so member indices cannot go stale.
+        let resolved_focus = if matches!(selection, TargetSelection::FocusedActive) {
+            let graph = WorkspaceGraph::from_workspace(&workspace);
+            let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+            focus.active.then_some(focus)
+        } else {
+            None
+        };
+        let active_focus_owned = resolved_focus
+            .as_ref()
+            .map(crate::workspace_focus::ResolvedWorkspaceFocus::to_envelope);
+        let active_focus = active_focus_owned.as_ref();
+        let effective_selection = match (&selection, resolved_focus.as_ref()) {
+            (TargetSelection::FocusedActive, Some(focus)) => TargetSelection::Focused {
+                member_indices: &focus.member_indices,
+            },
+            (TargetSelection::FocusedActive, None) => TargetSelection::Filtered {
+                filters: &[],
+                filter_prod: &[],
+                changed_files_ignore_pattern: &[],
+                test_pattern: &[],
+            },
+            _ => selection,
+        };
         // One cache for the selection, the replay check and every target, so
         // each path is resolved and the member index built once.
         let workspace_freshness_cache =
@@ -324,7 +532,7 @@ async fn run_selected_workspace_install(
         let mut targets = crate::workspace_discovery_cache::with_discovery(
             Arc::clone(&workspace),
             Arc::clone(&workspace_freshness_cache),
-            || select_workspace_install_targets(&workspace, selection, options.omit_policy),
+            || select_workspace_install_targets(&workspace, effective_selection, options.omit_policy),
         )?;
         let discovery_ms = duration_ms(discovery_started.elapsed());
         let legacy_importers = workspace
@@ -356,6 +564,7 @@ async fn run_selected_workspace_install(
                     timing_detail_mode,
                     setup_timing,
                     None,
+                    active_focus,
                     duration_ms(command_started.elapsed()),
                 );
             }
@@ -374,12 +583,22 @@ async fn run_selected_workspace_install(
                 )
                 .collect();
         let preflight_members = super::workspace::workspace_member_index(Some(&workspace))?;
-        for target in &targets {
-            crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(&target.path)?;
-            if target.path != workspace.root {
-                validation::validate_project_layout(&target.path)?;
+        // Under sticky focus, validate workspace/catalog protocol constraints across
+        // EVERY workspace member so an incompatible `workspace:` range outside focus
+        // never passes frozen or normal installs silently.
+        let preflight_paths: Vec<&Path> = if selection.is_focused() {
+            std::iter::once(workspace.root.as_path())
+                .chain(workspace.members.iter().map(|m| m.path.as_path()))
+                .collect()
+        } else {
+            targets.iter().map(|t| t.path.as_path()).collect()
+        };
+        for target_path in preflight_paths {
+            crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(target_path)?;
+            if target_path != workspace.root {
+                validation::validate_project_layout(target_path)?;
             }
-            if let Some(pkg) = preflight_packages.get(target.path.as_path()).copied() {
+            if let Some(pkg) = preflight_packages.get(target_path).copied() {
                 let has_protocol_dep = pkg
                     .dependencies
                     .values()
@@ -504,7 +723,7 @@ async fn run_selected_workspace_install(
             }
             workspace_lockfile_coordinator.mark_frozen();
             if targets.is_empty() {
-                if selection.selects_everything() {
+                if effective_selection.selects_everything() {
                     workspace_lockfile_coordinator.validate_frozen_preflight()?;
                 }
             } else {
@@ -513,15 +732,32 @@ async fn run_selected_workspace_install(
                 for member in &workspace.members {
                     packages_by_path.insert(member.path.as_path(), &member.package);
                 }
-                let target_manifests: Vec<(&str, &lpm_workspace::PackageJson)> = targets
-                    .iter()
-                    .filter_map(|target| {
-                        packages_by_path
-                            .get(target.path.as_path())
-                            .copied()
-                            .map(|package| (target.importer.as_str(), package))
-                    })
-                    .collect();
+                let mut full_manifests_storage: Vec<(String, &lpm_workspace::PackageJson)> =
+                    Vec::new();
+                let target_manifests: Vec<(&str, &lpm_workspace::PackageJson)> =
+                    if selection.is_focused() {
+                        // Global lockfile validation ignores focus: frozen installs
+                        // under focus still validate every workspace importer.
+                        full_manifests_storage.reserve(workspace.members.len() + 1);
+                        full_manifests_storage.push((".".to_string(), &workspace.root_package));
+                        for (importer, member) in legacy_importers.iter().zip(&workspace.members) {
+                            full_manifests_storage.push((importer.0.clone(), &member.package));
+                        }
+                        full_manifests_storage
+                            .iter()
+                            .map(|(imp, pkg)| (imp.as_str(), *pkg))
+                            .collect()
+                    } else {
+                        targets
+                            .iter()
+                            .filter_map(|target| {
+                                packages_by_path
+                                    .get(target.path.as_path())
+                                    .copied()
+                                    .map(|package| (target.importer.as_str(), package))
+                            })
+                            .collect()
+                    };
                 let global_config = lpm_cli_config::GlobalConfig::load_checked().ok();
                 let global_auto_install_peers = global_config
                     .as_ref()
@@ -760,7 +996,15 @@ async fn run_selected_workspace_install(
             ),
         );
         if lockfile_replay_ready {
-            let source_sris = workspace_lockfile_coordinator.unique_source_integrities();
+            let scoped_importers: Option<HashSet<String>> = (!effective_selection.selects_everything())
+                .then(|| {
+                    targets
+                        .iter()
+                        .map(|target| target.importer.clone())
+                        .collect()
+                });
+            let source_sris = workspace_lockfile_coordinator
+                .unique_source_integrities_for_importers(scoped_importers.as_ref());
             if !source_sris.is_empty() {
                 materialization_coordinator.publish_union_object_candidates(source_sris);
             }
@@ -835,6 +1079,7 @@ async fn run_selected_workspace_install(
             || {
                 maybe_spawn_workspace_replay_prefetch(
                     lockfile_replay_ready,
+                    effective_selection.is_focused(),
                     &targets,
                     &workspace_root,
                     &lpm_root,
@@ -1162,7 +1407,7 @@ async fn run_selected_workspace_install(
         let reports_replay_prefetch = options.emit_summary
             && options.json_output
             && options.timing
-            && selection.selects_everything();
+            && effective_selection.selects_everything();
         let workspace_replay_prefetch_stats = match workspace_replay_prefetch {
             Some(prefetch) if reports_replay_prefetch => {
                 prefetch.drain().await.ok().map(|drain| drain.stats)
@@ -1299,7 +1544,7 @@ async fn run_selected_workspace_install(
         // A filtered run that changed nothing leaves the record of the
         // whole workspace's last run as it was.
         let filtered_run_changed_nothing =
-            !selection.selects_everything() && !targets_changed_state;
+            !effective_selection.selects_everything() && !targets_changed_state;
         if install_records_withheld.load(Ordering::Acquire) {
             sync_noop::remove_workspace_sync_noop_state(&workspace_root);
         } else if !filtered_run_changed_nothing {
@@ -1307,7 +1552,7 @@ async fn run_selected_workspace_install(
                 &active_workspace,
                 &sync_noop_targets,
                 &options,
-                selection.selects_everything(),
+                effective_selection.selects_everything(),
                 workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
                 Some(initial_engine_strict),
             );
@@ -1334,6 +1579,7 @@ async fn run_selected_workspace_install(
                     timing_detail_mode,
                     setup_timing,
                     workspace_replay_prefetch_stats,
+                    active_focus,
                     duration_ms(command_started.elapsed()),
                 );
             } else if !options.json_output {
@@ -1780,6 +2026,7 @@ async fn run_workspace_target_install(
 #[allow(clippy::too_many_arguments)]
 fn maybe_spawn_workspace_replay_prefetch(
     lockfile_replay_ready: bool,
+    is_focused: bool,
     targets: &[WorkspaceInstallTarget],
     workspace_root: &Path,
     lpm_root: &lpm_common::LpmRoot,
@@ -1881,11 +2128,16 @@ fn maybe_spawn_workspace_replay_prefetch(
     else {
         return None;
     };
+    let scoped_importer_names: Vec<&str> = targets
+        .iter()
+        .map(|target| target.importer.as_str())
+        .collect();
     let prefetch_packages = workspace_lockfile_coordinator.unique_replay_packages_for_prefetch(
         client,
         &route_table,
         &gate_stats,
         &dependency_engine_policy,
+        is_focused.then_some(scoped_importer_names.as_slice()),
     );
     if prefetch_packages.is_empty()
         || super::lockfile::locked_packages_violate_before_cutoff(
@@ -2801,6 +3053,33 @@ fn select_workspace_install_targets(
                 }
             }
         }
+        TargetSelection::FocusedActive => {
+            selected.fill(true);
+        }
+        TargetSelection::Focused { member_indices } => {
+            // Root `.` is always in focus alongside the exact resolved focused
+            // member closure (which already includes root's workspace deps and
+            // transitive member dependencies).
+            selected[ROOT] = true;
+            for &member in member_indices {
+                if member + 1 < project_count {
+                    selected[member + 1] = true;
+                }
+            }
+            // Also include any link-graph edges reachable from the selected
+            // projects (e.g. `file:`/`link:` local workspace protocols).
+            let mut queue: VecDeque<usize> =
+                (0..project_count).filter(|&id| selected[id]).collect();
+            let mut visited: HashSet<usize> = queue.iter().copied().collect();
+            while let Some(id) = queue.pop_front() {
+                selected[id] = true;
+                for &linked in links.links(id) {
+                    if visited.insert(linked) {
+                        queue.push_back(linked);
+                    }
+                }
+            }
+        }
         TargetSelection::Projects(dirs) => {
             let canonicalize = crate::workspace_discovery_cache::canonicalize_or_original;
             for dir in dirs {
@@ -2826,7 +3105,12 @@ fn select_workspace_install_targets(
     for linked in edges.iter().flatten() {
         dependents[*linked] = true;
     }
-    let root_last = everything && !root_linked;
+    let root_last = (everything
+        || matches!(
+            selection,
+            TargetSelection::Focused { .. } | TargetSelection::FocusedActive
+        ))
+        && !root_linked;
     let root_links = if root_last {
         std::mem::take(&mut edges[ROOT])
     } else {
@@ -3126,6 +3410,7 @@ fn emit_workspace_install_report(
     timing_detail_mode: TimingDetailMode,
     setup_timing: RecursiveSetupTiming,
     workspace_replay_prefetch: Option<super::timing::FetchOverlapStats>,
+    active_focus: Option<&crate::workspace_focus::WorkspaceFocusEnvelope>,
     duration_ms: u64,
 ) {
     if json_output {
@@ -3169,6 +3454,9 @@ fn emit_workspace_install_report(
                 "failed": 0,
             },
         });
+        if let Some(focus) = active_focus {
+            report["focus"] = serde_json::to_value(focus).unwrap_or(serde_json::Value::Null);
+        }
         dependency_skills.attach_to_json(&mut report);
         super::lockfile_libc::attach_to_report(&mut report);
         lpm_cli_ui::oidc_warnings::attach_spent_by_the_firewall_warning(&mut report);
@@ -3184,11 +3472,21 @@ fn emit_workspace_install_report(
         }
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
-        output::success(&format!(
-            "Installed {} workspace package{} in {duration_ms}ms",
-            outcomes.len(),
-            if outcomes.len() == 1 { "" } else { "s" },
-        ));
+        if let Some(focus) = active_focus {
+            output::success(&format!(
+                "Installed {} workspace package{} in {duration_ms}ms (focused on {} of {} members)",
+                outcomes.len(),
+                if outcomes.len() == 1 { "" } else { "s" },
+                focus.member_count,
+                focus.workspace_member_count,
+            ));
+        } else {
+            output::success(&format!(
+                "Installed {} workspace package{} in {duration_ms}ms",
+                outcomes.len(),
+                if outcomes.len() == 1 { "" } else { "s" },
+            ));
+        }
         dependency_skills.print();
     }
 }
@@ -4188,18 +4486,32 @@ mod tests {
             json_output: false,
             ..test_options()
         };
-        run_selected_workspace_install(&client, dir.path(), EVERYTHING, false, options.clone())
-            .await
-            .unwrap()
-            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-            .unwrap();
+        run_selected_workspace_install(
+            &client,
+            dir.path(),
+            EVERYTHING,
+            false,
+            options.clone(),
+            Instant::now(),
+        )
+        .await
+        .unwrap()
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        .unwrap();
         assert!(dir.path().join("lpm.lock").is_file());
         let before = locked_integrity::DETECTIONS.get();
-        run_selected_workspace_install(&client, dir.path(), EVERYTHING, false, options)
-            .await
-            .unwrap()
-            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-            .unwrap();
+        run_selected_workspace_install(
+            &client,
+            dir.path(),
+            EVERYTHING,
+            false,
+            options,
+            Instant::now(),
+        )
+        .await
+        .unwrap()
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        .unwrap();
         assert_eq!(locked_integrity::DETECTIONS.get() - before, 0);
     }
 

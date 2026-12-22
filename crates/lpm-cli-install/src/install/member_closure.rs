@@ -85,20 +85,21 @@ impl MemberClosureOptions<'_> {
             dedupe_options: None,
             resolution_mode_override: self.resolution_mode_override,
             before_cutoff_nanos: self.before_cutoff_nanos,
+            respect_focus: false,
         }
     }
 }
 
 /// The root's index in a [`WorkspaceLinkGraph`]; member `i` of the
 /// workspace is `i + 1`.
-pub(super) const ROOT: usize = 0;
+pub(crate) const ROOT: usize = 0;
 
 /// The projects of a workspace, the root and the members, and the projects
 /// each one's install links to their folders, found as that install finds
 /// them: through its manifest, and through the rows of its `lpm.lock`
 /// importer that packages in its graph reach. A project's links are found
 /// once, when first asked for.
-pub(super) struct WorkspaceLinkGraph<'w> {
+pub(crate) struct WorkspaceLinkGraph<'w> {
     workspace: &'w lpm_workspace::Workspace,
     paths: Vec<PathBuf>,
     canonical: Vec<PathBuf>,
@@ -118,7 +119,7 @@ pub(super) struct WorkspaceLinkGraph<'w> {
 impl<'w> WorkspaceLinkGraph<'w> {
     /// The graph of `workspace` for installs that leave out what
     /// `omit_policy` omits.
-    pub(super) fn new(
+    pub(crate) fn new(
         workspace: &'w Arc<lpm_workspace::Workspace>,
         omit_policy: InstallOmitPolicy,
     ) -> Result<Self, LpmError> {
@@ -197,7 +198,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
     }
 
     /// The projects `id`'s install links to their folders.
-    pub(super) fn links(&mut self, id: usize) -> &[usize] {
+    pub(crate) fn links(&mut self, id: usize) -> &[usize] {
         if self.links[id].is_none() {
             let mut found = self.declared_links(id);
             found.extend_from_slice(self.lockfile_links(id));

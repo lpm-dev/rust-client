@@ -371,6 +371,7 @@ pub fn run_watch(
     stream: bool,
     client: std::sync::Arc<lpm_registry::RegistryClient>,
 ) -> Result<(), LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let runtime = tokio::runtime::Handle::current();
     let script = script_name.to_string();
     let load_watch_plan = |dir: &Path,
@@ -694,6 +695,7 @@ pub fn try_exec_sync(
     no_verify_deps: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     if matches!(
         crate::verify_deps::verify_deps_sync(
@@ -727,6 +729,7 @@ pub async fn exec(
     env_mode: Option<&str>,
     no_env_check: bool,
 ) -> Result<(), LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let bin_hint = prepare_runtime(project_dir, false).await?;
     exec_with_hint(
         project_dir,
@@ -766,6 +769,17 @@ fn exec_with_hint(
     Ok(())
 }
 
+pub(crate) fn check_file_target_within_focus(
+    project_dir: &Path,
+    file_path: &str,
+) -> Result<(), LpmError> {
+    crate::workspace_focus::check_paths_within_focus(
+        project_dir,
+        &[std::path::PathBuf::from(file_path)],
+    )?;
+    Ok(())
+}
+
 /// Synchronous fast path for `lpm <file>` when dependencies are verified and no managed runtime needs downloading.
 #[allow(clippy::too_many_arguments)]
 pub fn try_run_file_sync(
@@ -778,6 +792,7 @@ pub fn try_run_file_sync(
     plain_node: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    check_file_target_within_focus(project_dir, file_path)?;
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     if matches!(
         crate::verify_deps::verify_deps_sync(
@@ -808,6 +823,7 @@ pub async fn run_file(
     no_env_check: bool,
     plain_node: bool,
 ) -> Result<(), LpmError> {
+    check_file_target_within_focus(project_dir, file_path)?;
     let bin_hint = prepare_runtime(project_dir, false).await?;
     let options = exec_options(env_mode, no_env_check, plain_node, bin_hint);
     exec_once(project_dir, file_path, extra_args, &options)
@@ -842,6 +858,7 @@ pub async fn run_file_watch(
     no_env_check: bool,
     plain_node: bool,
 ) -> Result<(), LpmError> {
+    check_file_target_within_focus(project_dir, file_path)?;
     let bin_hint = prepare_runtime(project_dir, false).await?;
     let options = exec_options(env_mode, no_env_check, plain_node, bin_hint);
     let plan = lpm_runner::exec::build_exec_plan(project_dir, file_path, extra_args, &options)?;

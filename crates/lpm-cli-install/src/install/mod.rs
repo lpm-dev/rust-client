@@ -43,7 +43,7 @@ mod lockfile;
 pub use lockfile::compile_package_extensions;
 mod lockfile_libc;
 mod manifest;
-mod member_closure;
+pub(crate) mod member_closure;
 mod package;
 mod patches;
 mod peer;
@@ -464,6 +464,7 @@ pub enum InstallOutputMode {
 #[derive(Clone, Debug)]
 pub struct DedupeInstallOptions {
     pub bypass_lockfile_reuse: bool,
+    pub reuse_fresh_lockfile: bool,
     pub pin_unchanged_locked_roots: bool,
     pub preferred_versions: Option<Arc<lpm_resolver::PreferredVersionSet>>,
     pub output_mode: InstallOutputMode,
@@ -2154,6 +2155,10 @@ async fn run_with_options_under_store_lock(
         .dedupe_options
         .as_ref()
         .is_some_and(|opts| opts.bypass_lockfile_reuse);
+    let reuse_fresh_lockfile = expectations
+        .dedupe_options
+        .as_ref()
+        .is_some_and(|opts| opts.reuse_fresh_lockfile);
     let output_mode = expectations
         .dedupe_options
         .as_ref()
@@ -2440,7 +2445,7 @@ async fn run_with_options_under_store_lock(
         json_output,
     })?;
 
-    if !omit_policy.is_default() {
+    if !omit_policy.is_default() && !skip_node_modules_mutation {
         match std::fs::remove_file(project_dir.join(".lpm/install-hash")) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2498,38 +2503,44 @@ async fn run_with_options_under_store_lock(
                 }
             }
         }
-        persist_patch_state(project_dir, &current_patches, &prior_patch_state, &[]);
+        if !skip_node_modules_mutation {
+            persist_patch_state(project_dir, &current_patches, &prior_patch_state, &[]);
+        }
         workspace_resolution::publish_root_peer_providers_for_empty_install(
             project_dir,
             omit_policy,
         );
         workspace_resolution::enter_commit();
         if skip_node_modules_mutation {
-            let mut empty_lockfile = lpm_lockfile::Lockfile::default();
-            empty_lockfile
-                .importers
-                .insert(".".to_string(), current_importer_snapshot.clone());
-            if workspace_lockfile::active() || output_mode == InstallOutputMode::LockfileOnly {
-                let wrote =
-                    lockfile::persist_lockfile_without_linking(&empty_lockfile, &lockfile_path)?;
-                if wrote
-                    && !workspace_lockfile::active()
-                    && let Some(opts) = expectations.dedupe_options.as_ref()
-                {
-                    opts.updated_lockfile
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
+            if !offline || workspace_lockfile::active() {
+                let mut empty_lockfile = lpm_lockfile::Lockfile::default();
+                empty_lockfile
+                    .importers
+                    .insert(".".to_string(), current_importer_snapshot.clone());
+                if workspace_lockfile::active() || output_mode == InstallOutputMode::LockfileOnly {
+                    let wrote = lockfile::persist_lockfile_without_linking(
+                        &empty_lockfile,
+                        &lockfile_path,
+                    )?;
+                    if wrote
+                        && !workspace_lockfile::active()
+                        && let Some(opts) = expectations.dedupe_options.as_ref()
+                    {
+                        opts.updated_lockfile
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            }
-            if !workspace_lockfile::active()
-                && let Some(slot) = expectations
-                    .dedupe_options
-                    .as_ref()
-                    .and_then(|opts| opts.captured_lockfile.as_ref())
-            {
-                *slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(Arc::new(empty_lockfile));
+                if !workspace_lockfile::active()
+                    && let Some(slot) = expectations
+                        .dedupe_options
+                        .as_ref()
+                        .and_then(|opts| opts.captured_lockfile.as_ref())
+                {
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Arc::new(empty_lockfile));
+                }
             }
             return Ok(InstallCompletion::confirmed());
         }
@@ -2791,6 +2802,10 @@ async fn run_with_options_under_store_lock(
             resolution_mode,
             firewall_bypass_report: expectations.firewall_bypass_report.as_deref(),
             before_cutoff_nanos,
+            skip_node_modules_mutation: expectations
+                .dedupe_options
+                .as_ref()
+                .is_some_and(|opts| opts.output_mode != InstallOutputMode::Full),
         })
         .await
         // An offline install sends no Pool report.
@@ -2810,7 +2825,9 @@ async fn run_with_options_under_store_lock(
         client,
         gate_stats: &gate_stats,
         frozen_lockfile_active,
-        force: force || bypass_lockfile_reuse || root_versions::active(project_dir),
+        force: (force && !reuse_fresh_lockfile)
+            || bypass_lockfile_reuse
+            || root_versions::active(project_dir),
         overrides_changed: override_drift.changed(),
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
@@ -3389,7 +3406,7 @@ async fn run_with_options_under_store_lock(
         .await?;
     }
     drop(packages_as_published);
-    if expectations.dedupe_options.is_some() && !current_patches.is_empty() {
+    if bypass_lockfile_reuse && !current_patches.is_empty() {
         let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
         for key in current_patches.keys() {
             let present = key.rsplit_once('@').is_some_and(|(name, version)| {

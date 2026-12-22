@@ -120,16 +120,19 @@ fn scope_freshness_stamp(canonical_root: &Path) -> String {
     let nm_exists = u8::from(canonical_root.join("node_modules").is_dir());
     let env_mode =
         std::env::var(crate::resolution_mode_config::RESOLUTION_MODE_ENV).unwrap_or_default();
+    let focus_env = std::env::var(crate::workspace_focus::FOCUS_ENV_VAR).unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         file_mtime_size_tag(&canonical_root.join("package.json")),
         file_mtime_size_tag(&canonical_root.join(lpm_lockfile::LOCKFILE_NAME)),
         file_mtime_size_tag(&canonical_root.join("pnpm-workspace.yaml")),
         file_mtime_size_tag(&canonical_root.join(".yarnrc.yml")),
         file_mtime_size_tag(&canonical_root.join("lpm.toml")),
         file_mtime_size_tag(&canonical_root.join(".lpm").join("workspace-sync-noop.json")),
+        file_mtime_size_tag(&canonical_root.join(".lpm").join("focus.json")),
         nm_exists,
         env_mode,
+        focus_env,
     )
 }
 
@@ -947,6 +950,54 @@ fn evaluate_freshness(
 
     if let (Some(ws_root), Some(ws_pkg)) = (workspace_root.as_deref(), workspace_root_pkg.as_ref())
     {
+        // When sticky worktree focus (file or `LPM_FOCUS`) is active, skip the
+        // full-workspace sync-noop fast path (which checks every member) and
+        // evaluate freshness strictly for root + focused members.
+        let active_focus = if crate::workspace_focus::has_potential_focus_near(ws_root) {
+            if let Some(ws) = lpm_workspace::discover_workspace(ws_root)
+                .map_err(|err| LpmError::Workspace(err.to_string()))?
+            {
+                let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&ws);
+                let focus = crate::workspace_focus::resolve_workspace_focus(&ws, &graph)?;
+                focus.active.then_some((ws, focus))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((ws, focus)) = active_focus {
+            let mut target_dirs = Vec::with_capacity(focus.member_indices.len() + 1);
+            target_dirs.push(ws_root.to_path_buf());
+            for (idx, member) in ws.members.iter().enumerate() {
+                if focus.member_indices.contains(&idx) {
+                    target_dirs.push(member.path.clone());
+                }
+            }
+            let (all_fresh, omit_policy) = check_workspace_targets_fresh(
+                ws_root,
+                &target_dirs,
+                Some(Arc::new(ws)),
+                global,
+                false,
+            );
+            if !all_fresh {
+                return Ok(FreshnessDecision::Stale {
+                    mode,
+                    scope_root: ws_root.to_path_buf(),
+                    scope_workspace_wide: false,
+                    workspace_root,
+                    project_dir: effective_project_dir,
+                    omit_policy,
+                });
+            }
+            return Ok(FreshnessDecision::Fresh {
+                scope_root: ws_root.to_path_buf(),
+                scope_workspace_wide: false,
+            });
+        }
+
         match crate::commands::install::sync_noop::check_workspace_fresh_fast(
             ws_root, ws_pkg, global,
         ) {
@@ -997,27 +1048,28 @@ fn evaluate_freshness(
                     || lpm_workspace::is_same_directory(&effective_project_dir, ws_root)
                 {
                     let discovered = lpm_workspace::discover_workspace(ws_root).ok().flatten();
-                    let target_dirs: Vec<PathBuf> = match discovered.as_ref() {
-                        Some(ws) => {
-                            let mut dirs = Vec::with_capacity(ws.members.len() + 1);
-                            dirs.push(ws_root.to_path_buf());
-                            dirs.extend(ws.members.iter().map(|m| m.path.clone()));
-                            dirs
-                        }
-                        None => vec![ws_root.to_path_buf()],
-                    };
+                    let (target_dirs, effective_workspace_wide): (Vec<PathBuf>, bool) =
+                        match discovered.as_ref() {
+                            Some(ws) => {
+                                let mut dirs = Vec::with_capacity(ws.members.len() + 1);
+                                dirs.push(ws_root.to_path_buf());
+                                dirs.extend(ws.members.iter().map(|m| m.path.clone()));
+                                (dirs, true)
+                            }
+                            None => (vec![ws_root.to_path_buf()], true),
+                        };
                     let (all_fresh, omit_policy) = check_workspace_targets_fresh(
                         ws_root,
                         &target_dirs,
                         discovered.map(Arc::new),
                         global,
-                        true,
+                        effective_workspace_wide,
                     );
                     if !all_fresh {
                         return Ok(FreshnessDecision::Stale {
                             mode,
                             scope_root: ws_root.to_path_buf(),
-                            scope_workspace_wide: true,
+                            scope_workspace_wide: effective_workspace_wide,
                             workspace_root,
                             project_dir: effective_project_dir,
                             omit_policy,
@@ -1025,7 +1077,7 @@ fn evaluate_freshness(
                     }
                     return Ok(FreshnessDecision::Fresh {
                         scope_root: ws_root.to_path_buf(),
-                        scope_workspace_wide: true,
+                        scope_workspace_wide: effective_workspace_wide,
                     });
                 }
 
@@ -1328,6 +1380,9 @@ pub(crate) async fn verify_missing_shortcut_bin_if_needed(
     if mode == VerifyDepsMode::Prompt && !prompt_to_install_stale_deps(json_output)? {
         return Err(stale_deps_error());
     }
+    let focus_active = workspace_root
+        .as_deref()
+        .is_some_and(crate::workspace_focus::has_potential_focus_near);
     run_auto_install(
         client,
         &effective_project_dir,
@@ -1336,11 +1391,13 @@ pub(crate) async fn verify_missing_shortcut_bin_if_needed(
         json_output,
     )
     .await?;
-    record_verified_scope_with_outcome(
-        workspace_root.as_deref().unwrap_or(&effective_project_dir),
-        VerifiedOutcome::Fresh,
-        workspace_root.is_some(),
-    );
+    if !focus_active {
+        record_verified_scope_with_outcome(
+            workspace_root.as_deref().unwrap_or(&effective_project_dir),
+            VerifiedOutcome::Fresh,
+            workspace_root.is_some(),
+        );
+    }
     Ok(true)
 }
 
@@ -1388,6 +1445,9 @@ pub(crate) async fn verify_deps_async(
                 if !prompt_to_install_stale_deps(json_output)? {
                     return Err(stale_deps_error());
                 }
+                let focus_active = workspace_root
+                    .as_deref()
+                    .is_some_and(crate::workspace_focus::has_potential_focus_near);
                 run_auto_install(
                     client,
                     &effective_project_dir,
@@ -1396,14 +1456,19 @@ pub(crate) async fn verify_deps_async(
                     json_output,
                 )
                 .await?;
-                record_verified_scope_with_outcome(
-                    workspace_root.as_deref().unwrap_or(&effective_project_dir),
-                    VerifiedOutcome::Fresh,
-                    workspace_root.is_some(),
-                );
+                if !focus_active {
+                    record_verified_scope_with_outcome(
+                        workspace_root.as_deref().unwrap_or(&effective_project_dir),
+                        VerifiedOutcome::Fresh,
+                        workspace_root.is_some(),
+                    );
+                }
                 Ok(())
             }
             VerifyDepsMode::Install => {
+                let focus_active = workspace_root
+                    .as_deref()
+                    .is_some_and(crate::workspace_focus::has_potential_focus_near);
                 run_auto_install(
                     client,
                     &effective_project_dir,
@@ -1412,11 +1477,13 @@ pub(crate) async fn verify_deps_async(
                     json_output,
                 )
                 .await?;
-                record_verified_scope_with_outcome(
-                    workspace_root.as_deref().unwrap_or(&effective_project_dir),
-                    VerifiedOutcome::Fresh,
-                    workspace_root.is_some(),
-                );
+                if !focus_active {
+                    record_verified_scope_with_outcome(
+                        workspace_root.as_deref().unwrap_or(&effective_project_dir),
+                        VerifiedOutcome::Fresh,
+                        workspace_root.is_some(),
+                    );
+                }
                 Ok(())
             }
             VerifyDepsMode::Off => unreachable!("Off returns FreshnessDecision::Skip"),
@@ -1501,6 +1568,7 @@ async fn run_auto_install(
                 skip_root_lifecycle: true,
                 dedupe_options: None,
                 before_cutoff_nanos: None,
+                respect_focus: true,
             };
             crate::commands::install::run_recursive_workspace_install(
                 client,

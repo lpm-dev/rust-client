@@ -1,4 +1,4 @@
-//! `lpm workspace` subcommands — currently `lpm workspace context`.
+//! `lpm workspace` subcommands — `context` and `focus`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ const MAX_WORKTREE_PROBE_THREADS: usize = 8;
 struct WorkspaceContextReport {
     success: bool,
     root: WorkspaceRootSummary,
+    focus: crate::workspace_focus::WorkspaceFocusEnvelope,
     member_count: usize,
     members: Vec<WorkspaceMemberSummary>,
     root_tasks: Vec<String>,
@@ -23,6 +24,18 @@ struct WorkspaceContextReport {
     current_modified_packages: Vec<String>,
     sibling_worktrees: Vec<SiblingWorktreeSummary>,
     overlapping_packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct WorkspaceFocusReport {
+    success: bool,
+    action: &'static str,
+    focus: crate::workspace_focus::WorkspaceFocusEnvelope,
+    focused_members: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pruned_members: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env_override_active: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -52,6 +65,8 @@ struct WorkspaceMemberSummary {
 struct SiblingWorktreeSummary {
     path: String,
     branch: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    focused_filters: Vec<String>,
     modified_packages: Vec<String>,
     overlapping_packages: Vec<String>,
 }
@@ -108,6 +123,198 @@ pub fn run_context(cwd: &Path, json_output: bool) -> Result<(), LpmError> {
     Ok(())
 }
 
+pub fn run_focus(
+    cwd: &Path,
+    filters: &[String],
+    clear: bool,
+    prune: bool,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let workspace = lpm_workspace::discover_workspace(cwd)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+        .ok_or_else(|| {
+            LpmError::Workspace(
+                "no workspace found. `lpm workspace focus` requires a monorepo workspace."
+                    .to_string(),
+            )
+        })?;
+    let graph = WorkspaceGraph::from_workspace(&workspace);
+
+    let (action, resolved, report_graph, pruned_members, env_override_active) = if clear {
+        crate::workspace_focus::clear_focus_file(&workspace.root)?;
+        let current = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+        let env_override =
+            (current.source == crate::workspace_focus::FocusSource::Env).then_some(true);
+        ("clear", current, graph, Vec::new(), env_override)
+    } else if !filters.is_empty() {
+        let written = crate::workspace_focus::write_focus_file(&workspace, &graph, filters)?;
+        let effective = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+        let env_override =
+            (effective.source == crate::workspace_focus::FocusSource::Env).then_some(true);
+        if prune {
+            let (fresh_graph, fresh_focus, pruned) = prune_with_install_lock(&workspace.root)?;
+            let post_env_override =
+                (fresh_focus.source == crate::workspace_focus::FocusSource::Env).then_some(true);
+            ("set", fresh_focus, fresh_graph, pruned, post_env_override)
+        } else {
+            let shown = if env_override.is_some() {
+                effective
+            } else {
+                written
+            };
+            ("set", shown, graph, Vec::new(), env_override)
+        }
+    } else if prune {
+        let (fresh_graph, fresh_focus, pruned) = prune_with_install_lock(&workspace.root)?;
+        let env_override =
+            (fresh_focus.source == crate::workspace_focus::FocusSource::Env).then_some(true);
+        ("prune", fresh_focus, fresh_graph, pruned, env_override)
+    } else {
+        let current = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+        let env_override =
+            (current.source == crate::workspace_focus::FocusSource::Env).then_some(true);
+        ("show", current, graph, Vec::new(), env_override)
+    };
+
+    let report = WorkspaceFocusReport {
+        success: true,
+        action,
+        focus: resolved.to_envelope(),
+        focused_members: resolved.focused_member_names(&report_graph),
+        pruned_members,
+        env_override_active,
+    };
+
+    if json_output {
+        let mut value = serde_json::to_value(&report)?;
+        lpm_common::secret_mask::mask_json_values_only(&mut value);
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+
+    print_human_focus(&report);
+    Ok(())
+}
+
+fn prune_with_install_lock(
+    workspace_root: &Path,
+) -> Result<
+    (
+        WorkspaceGraph,
+        crate::workspace_focus::ResolvedWorkspaceFocus,
+        Vec<String>,
+    ),
+    LpmError,
+> {
+    let canonical_root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let project_directory =
+        cap_std::fs::Dir::open_ambient_dir(&canonical_root, cap_std::ambient_authority())
+            .map_err(LpmError::Io)?;
+    let lock_directory =
+        lpm_common::ProjectLockDirectory::open_or_create(&project_directory, &canonical_root)?;
+    lpm_common::with_project_exclusive_lock(
+        lock_directory,
+        lpm_common::ProjectLockKind::Install,
+        || {
+            // Re-discover workspace and resolve focus AFTER acquiring the
+            // install lock so concurrent installs cannot publish new links
+            // that a stale pre-lock closure would prune.
+            let fresh_workspace = lpm_workspace::discover_workspace(&canonical_root)
+                .map_err(|err| LpmError::Workspace(err.to_string()))?
+                .ok_or_else(|| LpmError::Workspace("no workspace found".into()))?;
+            if !lpm_workspace::is_same_directory(&fresh_workspace.root, &canonical_root) {
+                return Err(LpmError::Workspace(format!(
+                    "workspace root changed while acquiring install lock (expected {}, found {})",
+                    canonical_root.display(),
+                    fresh_workspace.root.display()
+                )));
+            }
+            let fresh_graph = WorkspaceGraph::from_workspace(&fresh_workspace);
+            let fresh_focus =
+                crate::workspace_focus::resolve_workspace_focus(&fresh_workspace, &fresh_graph)?;
+            let pruned = crate::workspace_focus::prune_unfocused_node_modules(
+                &fresh_workspace,
+                &fresh_focus,
+            )?;
+            Ok((fresh_graph, fresh_focus, pruned))
+        },
+    )
+}
+
+fn print_human_focus(report: &WorkspaceFocusReport) {
+    if !report.focus.active {
+        println!(
+            "{} inactive (all {} workspace members in scope)",
+            install_ui::section("Workspace focus"),
+            report.focus.workspace_member_count
+        );
+        return;
+    }
+    let source = match report.focus.source {
+        crate::workspace_focus::FocusSource::Env => "LPM_FOCUS",
+        crate::workspace_focus::FocusSource::File => ".lpm/focus.json",
+        crate::workspace_focus::FocusSource::None => "none",
+    };
+    println!(
+        "{} active via {} ({}/{} members)",
+        install_ui::section("Workspace focus"),
+        install_ui::cyan(source),
+        report.focus.member_count,
+        report.focus.workspace_member_count
+    );
+    println!(
+        "  {} {}",
+        install_ui::dim("filters:"),
+        report
+            .focus
+            .filters
+            .iter()
+            .map(|f| sanitize_terminal_inline(f).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "  {} {}",
+        install_ui::dim("members:"),
+        report
+            .focused_members
+            .iter()
+            .map(|m| sanitize_terminal_inline(m).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if !report.focus.unchecked_dependents.is_empty() {
+        println!(
+            "  {} {}",
+            install_ui::dim("unchecked dependents:"),
+            report
+                .focus
+                .unchecked_dependents
+                .iter()
+                .map(|m| sanitize_terminal_inline(m).into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !report.pruned_members.is_empty() {
+        println!(
+            "  {} {}",
+            install_ui::dim("pruned node_modules:"),
+            report
+                .pruned_members
+                .iter()
+                .map(|m| sanitize_terminal_inline(m).into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if report.env_override_active == Some(true) {
+        install_ui::warn("LPM_FOCUS environment variable is currently overriding .lpm/focus.json");
+    }
+}
+
 fn build_single_package_context(project_dir: &Path) -> Result<WorkspaceContextReport, LpmError> {
     let pkg_path = project_dir.join("package.json");
     let pkg = lpm_workspace::read_package_json(&pkg_path).map_err(|error| {
@@ -155,6 +362,14 @@ fn build_single_package_context(project_dir: &Path) -> Result<WorkspaceContextRe
     Ok(WorkspaceContextReport {
         success: true,
         root,
+        focus: crate::workspace_focus::WorkspaceFocusEnvelope {
+            active: false,
+            source: crate::workspace_focus::FocusSource::None,
+            filters: Vec::new(),
+            member_count: 1,
+            workspace_member_count: 1,
+            unchecked_dependents: Vec::new(),
+        },
         member_count: 1,
         members: vec![member],
         root_tasks: tasks,
@@ -265,9 +480,12 @@ fn build_workspace_context(
         has_lockfile: workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file(),
     };
 
+    let focus = crate::workspace_focus::resolve_workspace_focus(workspace, &graph)?;
+
     Ok(WorkspaceContextReport {
         success: true,
         root,
+        focus: focus.to_envelope(),
         member_count: members.len(),
         members,
         root_tasks,
@@ -645,9 +863,18 @@ fn inspect_worktree_overlaps(
                         .intersection(&current_effective)
                         .cloned()
                         .collect();
+                    let sibling_ws_root = match ws_prefix_in_repo.as_deref() {
+                        Some(prefix) => wt.path.join(prefix),
+                        None => wt.path.clone(),
+                    };
+                    let focused_filters =
+                        crate::workspace_focus::read_sibling_focus_filters_best_effort(
+                            &sibling_ws_root,
+                        );
                     let summary = SiblingWorktreeSummary {
                         path: wt.path.display().to_string(),
                         branch: wt.branch.clone(),
+                        focused_filters,
                         modified_packages: sibling_modified.into_iter().collect(),
                         overlapping_packages: overlap,
                     };

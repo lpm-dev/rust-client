@@ -29,6 +29,7 @@ pub(crate) use runtime::{
     validate_runtime_with_cache_and_bun, verify_runtime_hint_against_locked,
 };
 pub use runtime::{ensure_runtime, prepare_runtime, try_prepare_runtime_sync};
+pub(crate) use single::check_file_target_within_focus;
 pub use single::{exec, run_file, run_file_watch, run_watch, try_exec_sync, try_run_file_sync};
 pub use workspace::run_workspace;
 
@@ -66,6 +67,7 @@ pub fn try_run_multi_sync(
         on_commit()?;
         return list_scripts(project_dir, json_output).map(Some);
     }
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     reject_direct_hidden_scripts(scripts)?;
     let (pkg_content, package) = read_optional_package_with_content(project_dir);
     let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
@@ -134,6 +136,7 @@ pub async fn run_multi(
     if scripts.is_empty() {
         return list_scripts(project_dir, json_output);
     }
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let bin_hint = prepare_runtime(project_dir, json_output).await?;
     reject_direct_hidden_scripts(scripts)?;
 
@@ -652,6 +655,7 @@ pub fn try_run_external_shortcut_sync(
     let Some(command_name) = args.first() else {
         return Ok(Some(()));
     };
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
 
     let (pkg_content, package) = {
@@ -789,6 +793,7 @@ pub async fn run_external_shortcut(
     let Some(command_name) = args.first() else {
         return Ok(());
     };
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
 
     if script_or_task_exists(project_dir, command_name)? {

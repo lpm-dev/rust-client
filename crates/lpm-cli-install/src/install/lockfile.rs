@@ -2199,6 +2199,7 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) resolution_mode: lpm_resolver::ResolutionMode,
     pub(super) firewall_bypass_report: Option<&'a super::FirewallBypassReport>,
     pub(super) before_cutoff_nanos: Option<i128>,
+    pub(super) skip_node_modules_mutation: bool,
 }
 
 pub(super) async fn run_offline_install_phase(
@@ -2263,6 +2264,7 @@ pub(super) async fn run_offline_install_phase(
         resolution_mode,
         firewall_bypass_report,
         before_cutoff_nanos,
+        skip_node_modules_mutation,
     } = input;
 
     if override_drift.changed() {
@@ -2466,6 +2468,10 @@ pub(super) async fn run_offline_install_phase(
                 then_retry_offline(),
             )));
         }
+    }
+
+    if skip_node_modules_mutation {
+        return Ok(());
     }
 
     let ambient_peer_installs = fast.lockfile.ambient_peer_installs.clone();

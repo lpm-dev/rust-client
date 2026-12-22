@@ -574,6 +574,7 @@ pub(crate) async fn run(
         let linked_node_modules_flag = Arc::new(AtomicBool::new(false));
         let dedupe_options = DedupeInstallOptions {
             bypass_lockfile_reuse: true,
+            reuse_fresh_lockfile: false,
             pin_unchanged_locked_roots: args.strategy == DedupeStrategyCli::Locked,
             preferred_versions,
             output_mode,
@@ -620,6 +621,7 @@ pub(crate) async fn run(
                 skip_root_lifecycle: output_mode != InstallOutputMode::Full,
                 dedupe_options: Some(dedupe_options),
                 before_cutoff_nanos: None,
+                respect_focus: output_mode == InstallOutputMode::Full,
             };
             crate::workspace_discovery_cache::scope_discovery(
                 &ws.root,

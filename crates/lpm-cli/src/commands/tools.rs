@@ -225,6 +225,7 @@ pub fn try_lint_sync(
     args: &[String],
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    check_lint_targets_within_focus(project_dir, args)?;
     let start = std::time::Instant::now();
     let version = effective_tool_version(project_dir, "oxlint")?;
     let Some(bin) = lpm_plugin::try_cached_plugin_sync("oxlint", version.as_deref())? else {
@@ -278,6 +279,7 @@ pub fn try_lint_sync(
 
 /// Run `lpm lint` — delegates to oxlint via plugin system.
 pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Result<(), LpmError> {
+    check_lint_targets_within_focus(project_dir, args)?;
     let start = std::time::Instant::now();
     let version = effective_tool_version(project_dir, "oxlint")?;
     let need_tsgolint = if (lint_args_need_tsgolint(args)
@@ -330,6 +332,67 @@ pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Res
     finish_tool_outcome("lint", outcome, json_output)
 }
 
+fn collect_positional_paths_skipping_value_flags(
+    args: &[String],
+    value_flags: &[&str],
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut iter = args.iter();
+    let mut after_sep = false;
+    while let Some(arg) = iter.next() {
+        if after_sep {
+            paths.push(PathBuf::from(arg));
+            continue;
+        }
+        if arg == "--" {
+            after_sep = true;
+            continue;
+        }
+        if value_flags.contains(&arg.as_str()) {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        paths.push(PathBuf::from(arg));
+    }
+    paths
+}
+
+const OXFMT_VALUE_FLAGS: &[&str] = &["-c", "--config", "--ignore-path", "--threads"];
+const OXLINT_VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--config",
+    "--tsconfig",
+    "--ignore-path",
+    "--ignore-pattern",
+    "-f",
+    "--format",
+    "--threads",
+    "--max-warnings",
+    "--import-plugin",
+    "--js-plugins",
+];
+
+fn check_fmt_targets_within_focus(project_dir: &Path, args: &[String]) -> Result<(), LpmError> {
+    if !crate::workspace_focus::has_potential_focus_near(project_dir) {
+        return Ok(());
+    }
+    let targets = collect_positional_paths_skipping_value_flags(args, OXFMT_VALUE_FLAGS);
+    crate::workspace_focus::check_paths_within_focus(project_dir, &targets)?;
+    Ok(())
+}
+
+fn check_lint_targets_within_focus(project_dir: &Path, args: &[String]) -> Result<(), LpmError> {
+    if !crate::workspace_focus::has_potential_focus_near(project_dir) {
+        return Ok(());
+    }
+    let targets = collect_positional_paths_skipping_value_flags(args, OXLINT_VALUE_FLAGS);
+    crate::workspace_focus::check_paths_within_focus(project_dir, &targets)?;
+    Ok(())
+}
+
 /// Synchronous fast path for single-package `lpm fmt` when Oxfmt is already
 /// cached locally. Returns `Ok(None)` when async download is needed.
 pub fn try_fmt_sync(
@@ -338,6 +401,7 @@ pub fn try_fmt_sync(
     check: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    check_fmt_targets_within_focus(project_dir, args)?;
     let effective_check = check || oxfmt_args_specify_check_mode(args);
     validate_fmt_args(args, effective_check)?;
     if !json_output {
@@ -388,6 +452,7 @@ pub async fn fmt(
     check: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    check_fmt_targets_within_focus(project_dir, args)?;
     let effective_check = check || oxfmt_args_specify_check_mode(args);
     validate_fmt_args(args, effective_check)?;
     if !json_output {
@@ -614,6 +679,8 @@ pub fn try_single_test_or_bench_sync(
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
     let tool = RunnerTool::from_label(tool_label)?;
+    let project_dir = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    crate::workspace_focus::check_project_dir_within_focus(&project_dir)?;
     let verify_cmd = match tool {
         RunnerTool::Test => crate::verify_deps_config::VerifyDepsCommand::Test,
         RunnerTool::Bench => crate::verify_deps_config::VerifyDepsCommand::Bench,
@@ -624,7 +691,6 @@ pub fn try_single_test_or_bench_sync(
     ) {
         return Ok(None);
     }
-    let project_dir = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     crate::tool_pin_validation::warn_unsupported_tool_pins_once(&project_dir);
 
     let pkg_json_path = project_dir.join("package.json");
@@ -741,6 +807,7 @@ async fn run_single_runner(
     args: &[String],
     json_output: bool,
 ) -> Result<(), LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let pkg_json_path = project_dir.join("package.json");
     if !pkg_json_path.is_file() {
         return Err(LpmError::ProjectFile("no package.json found".into()));
@@ -1827,6 +1894,42 @@ async fn member_tool_workspace(
         affected_base.is_some(),
         affected_base.unwrap_or("main"),
     )?;
+    let focus = crate::workspace_focus::resolve_workspace_focus_for_gate(&workspace, &ws_graph)?;
+    let seeds = affected_base
+        .is_some()
+        .then(|| crate::workspace_focus::minimal_affected_seeds(&ws_graph, &target_set));
+    crate::workspace_focus::check_targets_within_focus(
+        &workspace,
+        &ws_graph,
+        &focus,
+        &target_set,
+        seeds.as_ref(),
+        filters.is_empty() && filter_prod.is_empty() && affected_base.is_none(),
+    )?;
+    if focus.active && !args.is_empty() {
+        let positional = match tool {
+            MemberTool::Fmt => {
+                collect_positional_paths_skipping_value_flags(args, OXFMT_VALUE_FLAGS)
+            }
+            MemberTool::Lint => {
+                collect_positional_paths_skipping_value_flags(args, OXLINT_VALUE_FLAGS)
+            }
+            MemberTool::Runner(_) => Vec::new(),
+        };
+        if !positional.is_empty() {
+            for &member_idx in &target_set {
+                if let Some(member) = workspace.members.get(member_idx) {
+                    crate::workspace_focus::check_paths_within_resolved_focus(
+                        &workspace,
+                        &ws_graph,
+                        &focus,
+                        &member.path,
+                        &positional,
+                    )?;
+                }
+            }
+        }
+    }
 
     if target_set.is_empty() {
         // `--affected` with no filter is the common "nothing changed since the

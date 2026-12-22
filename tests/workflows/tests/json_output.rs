@@ -1109,6 +1109,14 @@ fn verify_json_passes_and_skips_undeclared_stages_with_stable_snapshot() {
     insta::assert_json_snapshot!(envelope, @r###"
     {
       "success": true,
+      "focus": {
+        "active": false,
+        "source": "none",
+        "filters": [],
+        "member_count": 1,
+        "workspace_member_count": 1,
+        "unchecked_dependents": []
+      },
       "scope": {
         "mode": "all",
         "targets": [
@@ -1343,6 +1351,14 @@ fn workspace_context_json_reports_graph_tasks_and_sibling_worktree_overlaps() {
         "has_lpm_toml": false,
         "has_lpm_json": true,
         "has_lockfile": false
+      },
+      "focus": {
+        "active": false,
+        "source": "none",
+        "filters": [],
+        "member_count": 2,
+        "workspace_member_count": 2,
+        "unchecked_dependents": []
       },
       "member_count": 2,
       "members": [
@@ -2024,5 +2040,532 @@ fn verify_handles_root_task_templates_shares_cache_with_run_and_runs_root_non_fa
     assert_eq!(
         test_step["cached"], 1,
         "lpm verify must share cache keys with lpm run (LPM_VERIFY_ACTIVE must not split keys)"
+    );
+}
+
+#[test]
+fn workspace_focus_json_contract_set_show_prune_and_clear() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "focus-contract-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"}}"#,
+    );
+    project.write_file(
+        "apps/admin/package.json",
+        r#"{"name":"@acme/admin","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"}}"#,
+    );
+    std::fs::create_dir_all(project.path().join("apps/admin/node_modules/fake")).unwrap();
+    std::fs::create_dir_all(project.path().join("node_modules/root-tool")).unwrap();
+
+    let set_out = lpm(&project)
+        .args(["workspace", "focus", "@acme/web", "--json"])
+        .output()
+        .expect("set workspace focus");
+    assert!(
+        set_out.status.success(),
+        "focus set failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&set_out.stdout),
+        String::from_utf8_lossy(&set_out.stderr),
+    );
+    let set_env = parse_json_output(&set_out.stdout);
+    insta::assert_json_snapshot!(set_env, @r###"
+    {
+      "success": true,
+      "action": "set",
+      "focus": {
+        "active": true,
+        "source": "file",
+        "filters": [
+          "@acme/web"
+        ],
+        "member_count": 2,
+        "workspace_member_count": 3,
+        "unchecked_dependents": [
+          "@acme/admin"
+        ]
+      },
+      "focused_members": [
+        "@acme/core",
+        "@acme/web"
+      ]
+    }
+    "###);
+    assert!(
+        project.path().join("apps/admin/node_modules").is_dir(),
+        "switching focus without --prune must not delete unfocused node_modules"
+    );
+
+    let prune_out = lpm(&project)
+        .args(["workspace", "focus", "--prune", "--json"])
+        .output()
+        .expect("prune unfocused node_modules");
+    assert!(prune_out.status.success());
+    let prune_env = parse_json_output(&prune_out.stdout);
+    assert_eq!(prune_env["action"], "prune");
+    assert_eq!(
+        prune_env["pruned_members"],
+        serde_json::json!(["apps/admin"])
+    );
+    assert!(!project.path().join("apps/admin/node_modules").exists());
+    assert!(project.path().join("node_modules/root-tool").is_dir());
+
+    let clear_out = lpm(&project)
+        .args(["workspace", "focus", "--clear", "--json"])
+        .output()
+        .expect("clear workspace focus");
+    assert!(clear_out.status.success());
+    let clear_env = parse_json_output(&clear_out.stdout);
+    assert_eq!(clear_env["action"], "clear");
+    assert_eq!(clear_env["focus"]["active"], false);
+    assert_eq!(clear_env["focus"]["source"], "none");
+}
+
+#[test]
+fn focused_offline_install_records_newly_added_empty_member_in_lockfile() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "focus-offline-empty-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"}}"#,
+    );
+    let initial = lpm(&project)
+        .args(["install"])
+        .output()
+        .expect("initial install");
+    assert!(
+        initial.status.success(),
+        "initial offline install failed: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+
+    let focus = lpm(&project)
+        .args(["workspace", "focus", "@acme/web"])
+        .output()
+        .expect("set focus");
+    assert!(focus.status.success());
+
+    // Add a new dependency-free unfocused member and re-install offline under focus.
+    project.write_file(
+        "packages/new-empty/package.json",
+        r#"{"name":"@acme/new-empty","version":"1.0.0"}"#,
+    );
+    let focused_offline = lpm(&project)
+        .args(["install", "--offline"])
+        .output()
+        .expect("focused offline install");
+    assert!(
+        focused_offline.status.success(),
+        "focused offline install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&focused_offline.stdout),
+        String::from_utf8_lossy(&focused_offline.stderr),
+    );
+    let lock_text = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lock_text.contains("packages/new-empty"),
+        "lockfile must still record newly added empty member under focus:\n{lock_text}"
+    );
+    let frozen = lpm(&project)
+        .args(["install", "--offline", "--frozen-lockfile"])
+        .output()
+        .expect("frozen offline install");
+    assert!(
+        frozen.status.success(),
+        "frozen offline install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&frozen.stdout),
+        String::from_utf8_lossy(&frozen.stderr),
+    );
+}
+
+#[test]
+fn verify_affected_fails_loudly_with_focus_excludes_target_when_core_edit_reaches_unfocused_dependent()
+ {
+    let project = TempProject::empty(
+        r#"{
+            "name": "focus-verify-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0","scripts":{"test":"echo core-ok"}}"#,
+    );
+    project.write_file("packages/core/index.js", "module.exports = 1;\n");
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"},"scripts":{"test":"echo web-ok"}}"#,
+    );
+    project.write_file(
+        "apps/admin/package.json",
+        r#"{"name":"@acme/admin","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"},"scripts":{"test":"echo admin-ok"}}"#,
+    );
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(project.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    git(&["init", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    // Focus on apps/web (closure: @acme/web + @acme/core; @acme/admin is outside focus) and install.
+    let focus_out = lpm(&project)
+        .args(["workspace", "focus", "@acme/web"])
+        .output()
+        .expect("set focus");
+    assert!(focus_out.status.success());
+    let install_focused = lpm(&project)
+        .args(["install"])
+        .output()
+        .expect("install focused workspace");
+    assert!(
+        install_focused.status.success(),
+        "focused install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install_focused.stdout),
+        String::from_utf8_lossy(&install_focused.stderr),
+    );
+    git(&["add", "lpm.lock"]);
+    git(&["commit", "-m", "lock"]);
+
+    // Edit packages/core, which affects both apps/web and unfocused apps/admin.
+    project.write_file("packages/core/index.js", "module.exports = 2;\n");
+
+    let verify_out = lpm(&project)
+        .args(["verify", "--affected", "--base", "HEAD", "--json"])
+        .output()
+        .expect("run verify --affected under narrow focus");
+    assert!(
+        !verify_out.status.success(),
+        "verify --affected must fail loudly when unfocused dependent apps/admin is affected"
+    );
+    let env = parse_json_output(&verify_out.stdout);
+    assert_eq!(env["success"], false);
+    assert_eq!(env["error_code"], "focus_excludes_target");
+    assert_eq!(env["steps"], serde_json::json!([]));
+    assert!(
+        env["error"].as_str().unwrap_or("").contains("apps/admin"),
+        "error must name apps/admin: {env}"
+    );
+    assert_eq!(
+        env["remediation"]["command"],
+        "lpm workspace focus '...@acme/core'"
+    );
+
+    // Running `lpm run --affected test` must also fail loudly with focus_excludes_target.
+    let run_out = lpm(&project)
+        .args(["run", "--affected", "--base", "HEAD", "test", "--json"])
+        .output()
+        .expect("run --affected under narrow focus");
+    assert!(!run_out.status.success());
+    let run_env = parse_json_output(&run_out.stdout);
+    assert_eq!(run_env["error_code"], "focus_excludes_target");
+
+    // Expanding focus as directed and syncing newly focused members makes `lpm verify --affected` succeed.
+    let expand_out = lpm(&project)
+        .args(["workspace", "focus", "...@acme/core"])
+        .output()
+        .expect("expand focus");
+    assert!(expand_out.status.success());
+    let install_expanded = lpm(&project)
+        .args(["install", "--frozen-lockfile"])
+        .output()
+        .expect("install expanded focus");
+    assert!(
+        install_expanded.status.success(),
+        "expanded focused install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install_expanded.stdout),
+        String::from_utf8_lossy(&install_expanded.stderr),
+    );
+
+    let verify_after = lpm(&project)
+        .args(["verify", "--affected", "--base", "HEAD", "--json"])
+        .output()
+        .expect("run verify after expanding focus");
+    assert!(
+        verify_after.status.success(),
+        "verify after expanding focus failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_after.stdout),
+        String::from_utf8_lossy(&verify_after.stderr),
+    );
+}
+
+#[tokio::test]
+async fn cold_install_from_different_focus_targets_produces_identical_complete_lockfiles() {
+    let mock = MockRegistry::start().await;
+    let dep_core = support::mock_registry::make_tarball("dep-core", "1.0.0");
+    let dep_web = support::mock_registry::make_tarball("dep-web", "1.0.0");
+    let dep_admin = support::mock_registry::make_tarball("dep-admin", "1.0.0");
+    let dep_root = support::mock_registry::make_tarball("dep-root", "1.0.0");
+    mock.with_package("dep-core", "1.0.0", &dep_core).await;
+    mock.with_package("dep-web", "1.0.0", &dep_web).await;
+    mock.with_package("dep-admin", "1.0.0", &dep_admin).await;
+    mock.with_package("dep-root", "1.0.0", &dep_root).await;
+
+    let make_repo = || {
+        let project = TempProject::empty(
+            r#"{
+                "name": "focus-lockfile-purity",
+                "private": true,
+                "workspaces": ["packages/*", "apps/*"],
+                "dependencies": { "dep-root": "1.0.0" }
+            }"#,
+        );
+        project.write_file(
+            "packages/core/package.json",
+            r#"{"name":"@acme/core","version":"1.0.0","dependencies":{"dep-core":"1.0.0"}}"#,
+        );
+        project.write_file(
+            "apps/web/package.json",
+            r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*","dep-web":"1.0.0"}}"#,
+        );
+        project.write_file(
+            "apps/admin/package.json",
+            r#"{"name":"@acme/admin","version":"1.0.0","dependencies":{"@acme/core":"workspace:*","dep-admin":"1.0.0"}}"#,
+        );
+        project
+    };
+
+    let proj_web = make_repo();
+    let proj_admin = make_repo();
+    let proj_full = make_repo();
+
+    // Worktree 1: focused on @acme/web via `.lpm/focus.json`.
+    let set_web = lpm(&proj_web)
+        .args(["workspace", "focus", "@acme/web"])
+        .output()
+        .expect("focus web");
+    assert!(set_web.status.success());
+    let inst_web = lpm_with_registry(&proj_web, &mock.url())
+        .args(["install", "--json"])
+        .output()
+        .expect("cold install focused on web");
+    assert!(
+        inst_web.status.success(),
+        "focused web install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&inst_web.stdout),
+        String::from_utf8_lossy(&inst_web.stderr),
+    );
+    assert!(proj_web.path().join("node_modules/dep-root").exists());
+    assert!(
+        proj_web
+            .path()
+            .join("apps/web/node_modules/dep-web")
+            .exists()
+    );
+    assert!(
+        proj_web
+            .path()
+            .join("packages/core/node_modules/dep-core")
+            .exists()
+    );
+    assert!(
+        !proj_web
+            .path()
+            .join("apps/admin/node_modules/dep-admin")
+            .exists(),
+        "unfocused apps/admin must not be materialized during focused install"
+    );
+
+    // Worktree 2: focused on @acme/admin via `LPM_FOCUS` env var (zero disk writes).
+    let inst_admin = lpm_with_registry(&proj_admin, &mock.url())
+        .env("LPM_FOCUS", "@acme/admin")
+        .args(["install", "--json"])
+        .output()
+        .expect("cold install focused on admin via LPM_FOCUS");
+    assert!(
+        inst_admin.status.success(),
+        "focused admin install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&inst_admin.stdout),
+        String::from_utf8_lossy(&inst_admin.stderr),
+    );
+    assert!(
+        !proj_admin.path().join(".lpm/focus.json").exists(),
+        "LPM_FOCUS env override must perform zero disk writes for focus state"
+    );
+    assert!(proj_admin.path().join("node_modules/dep-root").exists());
+    assert!(
+        proj_admin
+            .path()
+            .join("apps/admin/node_modules/dep-admin")
+            .exists()
+    );
+    assert!(
+        proj_admin
+            .path()
+            .join("packages/core/node_modules/dep-core")
+            .exists()
+    );
+    assert!(
+        !proj_admin
+            .path()
+            .join("apps/web/node_modules/dep-web")
+            .exists(),
+        "unfocused apps/web must not be materialized during LPM_FOCUS=@acme/admin install"
+    );
+
+    // Worktree 3: unfocused full install.
+    let inst_full = lpm_with_registry(&proj_full, &mock.url())
+        .args(["install", "--json"])
+        .output()
+        .expect("cold unfocused install");
+    assert!(inst_full.status.success());
+
+    let lock_web = std::fs::read_to_string(proj_web.path().join("lpm.lock")).unwrap();
+    let lock_admin = std::fs::read_to_string(proj_admin.path().join("lpm.lock")).unwrap();
+    let lock_full = std::fs::read_to_string(proj_full.path().join("lpm.lock")).unwrap();
+
+    assert_eq!(
+        lock_web, lock_full,
+        "cold install focused on @acme/web must produce byte-identical complete lpm.lock"
+    );
+    assert_eq!(
+        lock_admin, lock_full,
+        "cold install focused on @acme/admin must produce byte-identical complete lpm.lock"
+    );
+}
+
+#[test]
+fn focused_direct_sync_commands_verify_deps_and_install_fast_lane_enforce_focus_gate() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "mono",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"],
+  "scripts": { "hello": "echo ROOT_OK" }
+}"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0","scripts":{"build":"echo CORE_BUILD"}}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"},"scripts":{"build":"echo WEB_BUILD","test":"echo WEB_TEST"}}"#,
+    );
+    project.write_file(
+        "apps/admin/package.json",
+        r#"{"name":"@acme/admin","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"},"scripts":{"build":"echo ADMIN_BUILD","test":"echo ADMIN_TEST"}}"#,
+    );
+
+    // Focus @acme/web and install.
+    lpm(&project)
+        .args(["workspace", "focus", "@acme/web"])
+        .assert()
+        .success();
+    lpm(&project).args(["install"]).assert().success();
+    assert!(!project.path().join("apps/admin/node_modules").exists());
+
+    // Direct sync `lpm run build` inside unfocused apps/admin must fail with focus_excludes_target.
+    let direct_run = lpm(&project)
+        .current_dir(project.path().join("apps/admin"))
+        .args(["run", "build", "--json"])
+        .output()
+        .unwrap();
+    assert!(!direct_run.status.success());
+    let run_json = parse_json_output(&direct_run.stdout);
+    assert_eq!(
+        run_json["error_code"], "focus_excludes_target",
+        "{run_json:#}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&direct_run.stdout).contains("ADMIN_BUILD"),
+        "excluded script must never execute"
+    );
+
+    // Direct sync `lpm test` inside unfocused apps/admin must fail with focus_excludes_target.
+    let direct_test = lpm(&project)
+        .current_dir(project.path().join("apps/admin"))
+        .args(["test", "--json"])
+        .output()
+        .unwrap();
+    assert!(!direct_test.status.success());
+    let test_json = parse_json_output(&direct_test.stdout);
+    assert_eq!(
+        test_json["error_code"], "focus_excludes_target",
+        "{test_json:#}"
+    );
+
+    // `LPM_VERIFY_DEPS_BEFORE_RUN=error` passes for in-focus root and web commands.
+    let verify_root = lpm(&project)
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+        .args(["run", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_root.status.success(),
+        "root run should be fresh under focus:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_root.stdout),
+        String::from_utf8_lossy(&verify_root.stderr),
+    );
+    let verify_web = lpm(&project)
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+        .args(["run", "--filter", "@acme/web", "build"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_web.status.success(),
+        "in-focus web run should be fresh:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_web.stdout),
+        String::from_utf8_lossy(&verify_web.stderr),
+    );
+
+    // `LPM_VERIFY_DEPS_BEFORE_RUN=install` on unfocused target fails BEFORE installing admin.
+    let verify_admin = lpm(&project)
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "install")
+        .args(["run", "--filter", "@acme/admin", "build", "--json"])
+        .output()
+        .unwrap();
+    assert!(!verify_admin.status.success());
+    let admin_json = parse_json_output(&verify_admin.stdout);
+    assert_eq!(
+        admin_json["error_code"], "focus_excludes_target",
+        "{admin_json:#}"
+    );
+    assert!(
+        !project.path().join("apps/admin/node_modules").exists(),
+        "auto-install must not materialize unfocused member before focus gate"
+    );
+
+    // Full install followed by invalid LPM_FOCUS must NOT bypass validation via sync fast-lane.
+    lpm(&project)
+        .args(["workspace", "focus", "--clear"])
+        .assert()
+        .success();
+    lpm(&project).args(["install"]).assert().success();
+    let bad_env = lpm(&project)
+        .env("LPM_FOCUS", "[origin/main]")
+        .args(["install", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_env.status.success(),
+        "invalid LPM_FOCUS must fail even when workspace sync-noop state is warm"
     );
 }
