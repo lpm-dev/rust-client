@@ -2366,6 +2366,62 @@ pub struct ProjectAliases {
     base_url_roots: Vec<BaseUrlRoot>,
 }
 
+pub(crate) fn read_regular_config_bytes_in_dir(
+    project: &Dir,
+    project_dir: &Path,
+    name: &str,
+) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let display_path = project_dir.join(name);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let opened = match project.open_with(name, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    };
+    let metadata = opened
+        .metadata()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a regular file at {}", display_path.display()),
+        ));
+    }
+    let cap = lpm_common::CONFIG_FILE_SIZE_CAP_BYTES;
+    if metadata.len() > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "config file {} exceeds {} byte cap ({} bytes)",
+                display_path.display(),
+                cap,
+                metadata.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity((metadata.len() as usize).min(cap as usize));
+    opened
+        .into_std()
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if buf.len() as u64 > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "config file {} exceeds {} byte cap",
+                display_path.display(),
+                cap
+            ),
+        ));
+    }
+    Ok(Some(buf))
+}
+
 pub(crate) fn read_regular_config_in_dir(
     project: &Dir,
     project_dir: &Path,
@@ -2624,7 +2680,7 @@ fn specifier_resolves_under_base_url_uncached(base_url_root: &Path, specifier: &
 /// Strip `//` line comments and `/* … */` block comments from JSONC
 /// input, preserving string contents. Quote-state aware so `"//"` and
 /// `"/*"` inside string literals survive untouched.
-pub(crate) fn strip_jsonc_comments(input: &str) -> String {
+pub(crate) fn strip_jsonc_comments_checked(input: &str) -> Result<String, &'static str> {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut in_string = false;
@@ -2665,11 +2721,16 @@ pub(crate) fn strip_jsonc_comments(input: &str) -> String {
                 Some('*') => {
                     chars.next();
                     let mut prev = '\0';
+                    let mut closed = false;
                     for n in chars.by_ref() {
                         if prev == '*' && n == '/' {
+                            closed = true;
                             break;
                         }
                         prev = n;
+                    }
+                    if !closed {
+                        return Err("unterminated block comment in JSONC");
                     }
                     continue;
                 }
@@ -2678,7 +2739,66 @@ pub(crate) fn strip_jsonc_comments(input: &str) -> String {
         }
         out.push(c);
     }
-    out
+    Ok(out)
+}
+
+pub(crate) fn strip_jsonc_comments(input: &str) -> String {
+    strip_jsonc_comments_checked(input).unwrap_or_else(|_| {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        let mut in_string = false;
+        let mut escape = false;
+        while let Some(c) = chars.next() {
+            if in_string {
+                out.push(c);
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if c == '\\' {
+                    escape = true;
+                    continue;
+                }
+                if c == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if c == '"' {
+                in_string = true;
+                out.push(c);
+                continue;
+            }
+            if c == '/' {
+                match chars.peek() {
+                    Some('/') => {
+                        while let Some(&n) = chars.peek() {
+                            chars.next();
+                            if n == '\n' {
+                                out.push('\n');
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    Some('*') => {
+                        chars.next();
+                        let mut prev = '\0';
+                        for n in chars.by_ref() {
+                            if prev == '*' && n == '/' {
+                                break;
+                            }
+                            prev = n;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            out.push(c);
+        }
+        out
+    })
 }
 
 /// Replace trailing commas before `}` / `]` with nothing — JSONC

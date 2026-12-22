@@ -286,11 +286,19 @@ pub fn compute_workspace_impact(
             };
             push_skipped_warning(label, &skipped.reason, is_config);
         }
+        for (nested_dir, reason) in &scan.nested_package_errors {
+            let label =
+                join_workspace_rel(&member_rel_dirs[idx], &format!("{nested_dir}/package.json"));
+            push_skipped_warning(label, reason, true);
+        }
     }
     if let Some(ref scan) = root_scan {
         for skipped in &scan.skipped_files {
             let is_config = skipped.relative_path.ends_with(".json");
             push_skipped_warning(skipped.relative_path.clone(), &skipped.reason, is_config);
+        }
+        for (nested_dir, reason) in &scan.nested_package_errors {
+            push_skipped_warning(format!("{nested_dir}/package.json"), reason, true);
         }
     }
     if skipped_suppressed > 0 {
