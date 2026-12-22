@@ -95,11 +95,31 @@ pub enum SavePrefixSetting {
     Exact,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ResolutionModeSetting {
     Highest,
     LowestDirect,
+}
+
+impl<'de> Deserialize<'de> for ResolutionModeSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("highest") {
+            Ok(Self::Highest)
+        } else if trimmed.eq_ignore_ascii_case("lowest-direct") {
+            Ok(Self::LowestDirect)
+        } else {
+            Err(serde::de::Error::unknown_variant(
+                trimmed,
+                &["highest", "lowest-direct"],
+            ))
+        }
+    }
 }
 
 impl JsonSchema for ResolutionModeSetting {
@@ -116,12 +136,34 @@ impl JsonSchema for ResolutionModeSetting {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProjectPmOnFailSetting {
     Ignore,
     Warn,
     Error,
+}
+
+impl<'de> Deserialize<'de> for ProjectPmOnFailSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("ignore") {
+            Ok(Self::Ignore)
+        } else if trimmed.eq_ignore_ascii_case("warn") {
+            Ok(Self::Warn)
+        } else if trimmed.eq_ignore_ascii_case("error") {
+            Ok(Self::Error)
+        } else {
+            Err(serde::de::Error::unknown_variant(
+                trimmed,
+                &["ignore", "warn", "error"],
+            ))
+        }
+    }
 }
 
 impl JsonSchema for ProjectPmOnFailSetting {
@@ -730,13 +772,18 @@ pub fn validate_project_toml_table(
                             ))
                         })?;
                         for (idx, item) in items.iter().enumerate() {
-                            let s = item.as_str().map(str::trim).filter(|s| !s.is_empty());
-                            if s.is_none() {
+                            let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            else {
                                 return Err(LpmError::Config(format!(
                                     "{}: `workspace.rules.singletons[{idx}]` must be a non-empty package name string",
                                     path.display()
                                 )));
-                            }
+                            };
+                            validate_singleton_package_name(
+                                path,
+                                &format!("workspace.rules.singletons[{idx}]"),
+                                s,
+                            )?;
                         }
                     }
                     if let Some(circular_value) = rules.get("no-circular-workspace-deps") {
@@ -1056,15 +1103,62 @@ fn validate_positive_int_or_string(
     Ok(())
 }
 
+fn validate_singleton_package_name(path: &Path, key: &str, name: &str) -> Result<(), LpmError> {
+    let valid_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    };
+    let valid = if let Some(rest) = name.strip_prefix('@') {
+        match rest.split_once('/') {
+            Some((scope, pkg)) => !pkg.contains('/') && valid_segment(scope) && valid_segment(pkg),
+            None => false,
+        }
+    } else {
+        !name.contains('/') && !name.contains('@') && valid_segment(name)
+    };
+    if !valid {
+        return Err(LpmError::Config(format!(
+            "{}: invalid package name `{}` in `{key}`; expected a bare npm package name (e.g. `react` or `@scope/pkg`)",
+            path.display(),
+            truncate_key_for_display(name)
+        )));
+    }
+    Ok(())
+}
+
+/// Normalize a boundary glob string consistently between config validation and
+/// governance evaluation.
+pub fn normalize_boundary_glob(pattern: &str) -> String {
+    let mut s = pattern.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.trim_end_matches('/').to_owned()
+}
+
 fn validate_boundary_glob(path: &Path, key: &str, pattern: &str) -> Result<(), LpmError> {
-    let normalized = pattern.strip_prefix("./").unwrap_or(pattern);
-    globset::Glob::new(normalized).map_err(|err| {
-        LpmError::Config(format!(
-            "{}: invalid glob pattern `{}` in `{key}`: {err}",
+    let normalized = normalize_boundary_glob(pattern);
+    if normalized.is_empty() {
+        return Err(LpmError::Config(format!(
+            "{}: boundary pattern `{}` in `{key}` normalizes to an empty pattern",
             path.display(),
             truncate_key_for_display(pattern)
-        ))
-    })?;
+        )));
+    }
+    globset::GlobBuilder::new(&normalized)
+        .literal_separator(true)
+        .build()
+        .map_err(|err| {
+            LpmError::Config(format!(
+                "{}: invalid glob pattern `{}` in `{key}`: {err}",
+                path.display(),
+                truncate_key_for_display(pattern)
+            ))
+        })?;
     Ok(())
 }
 
@@ -1354,6 +1448,42 @@ similar-to = "axios"
         .unwrap_err()
         .to_string();
         assert!(err.contains("[workspace] concurrency"), "{err}");
+    }
+
+    #[test]
+    fn typed_project_config_accepts_padded_case_variants_and_rejects_bad_governance_values() {
+        let cfg = parse_project_config_str(
+            "resolution-mode = \" HIGHEST \"\npm-on-fail = \" WARN \"\n",
+            Path::new("lpm.toml"),
+        )
+        .expect("padded case-insensitive resolution-mode and pm-on-fail must decode");
+        assert!(matches!(
+            cfg.resolution_mode,
+            Some(ResolutionModeSetting::Highest)
+        ));
+        assert!(matches!(cfg.pm_on_fail, Some(ProjectPmOnFailSetting::Warn)));
+
+        assert!(
+            parse_project_config_str(
+                "[workspace.rules]\nsingletons = [\"react@18\"]\n",
+                Path::new("lpm.toml"),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_project_config_str(
+                "[workspace.rules]\nsingletons = [\"@scope\"]\n",
+                Path::new("lpm.toml"),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_project_config_str(
+                "[[workspace.boundaries]]\nfrom = \"./\"\ndeny = [\"apps/*\"]\n",
+                Path::new("lpm.toml"),
+            )
+            .is_err()
+        );
     }
 
     #[test]

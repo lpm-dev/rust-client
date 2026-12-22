@@ -2837,7 +2837,20 @@ no-circular-workspace-deps = "warn"
         "base"
     );
     let mut redacted = tamper_env.clone();
+    let real_sha = redacted["against"]["base_commit"]
+        .as_str()
+        .expect("against.base_commit must be a string")
+        .to_string();
+    assert_eq!(
+        real_sha.len(),
+        40,
+        "base_commit should be a full 40-char SHA"
+    );
     redacted["against"]["base_commit"] = serde_json::json!("[COMMIT_SHA]");
+    if let Some(cmd) = redacted["remediation"]["command"].as_str() {
+        redacted["remediation"]["command"] =
+            serde_json::json!(cmd.replace(&real_sha, "[COMMIT_SHA]"));
+    }
     insta::assert_json_snapshot!(redacted, @r###"
     {
       "success": false,
@@ -2913,7 +2926,7 @@ no-circular-workspace-deps = "warn"
       "remediation": {
         "actor": "human",
         "summary": "Restore the baseline governance rules from `HEAD` or obtain independent human review for policy changes.",
-        "command": "git diff HEAD -- lpm.toml"
+        "command": "git diff [COMMIT_SHA] -- lpm.toml"
       }
     }
     "###);
@@ -2948,4 +2961,191 @@ deny = ["apps/*"]
         verify_env["failures"][0]["rerun_command"],
         "lpm workspace check --json"
     );
+}
+
+#[test]
+fn verify_handles_padded_config_values_and_circular_governance_before_topo_error() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-cycle-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.toml",
+        r#"
+resolution-mode = " HIGHEST "
+pm-on-fail = " WARN "
+
+[workspace.rules]
+no-circular-workspace-deps = "error"
+"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@acme/a","version":"1.0.0","dependencies":{"@acme/b":"workspace:*"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@acme/b","version":"1.0.0","dependencies":{"@acme/a":"workspace:*"}}"#,
+    );
+    lpm(&project).args(["install"]).assert().success();
+
+    // With `no-circular-workspace-deps = "error"`, `lpm verify --json` must report a structured
+    // `workspace_governance` failure rather than crashing early in `topological_levels()`.
+    let err_out = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("run verify with circular error");
+    assert!(!err_out.status.success());
+    let err_env = parse_json_output(&err_out.stdout);
+    assert_eq!(err_env["success"], false);
+    assert_eq!(err_env["steps"][1]["name"], "workspace_governance");
+    assert_eq!(err_env["steps"][1]["status"], "failed");
+    assert_eq!(err_env["failures"][0]["step"], "workspace_governance");
+
+    // With `no-circular-workspace-deps = "warn"`, `lpm verify --json` passes governance with a warning.
+    project.write_file(
+        "lpm.toml",
+        r#"
+resolution-mode = " HIGHEST "
+pm-on-fail = " WARN "
+
+[workspace.rules]
+no-circular-workspace-deps = "warn"
+"#,
+    );
+    lpm(&project).args(["install"]).assert().success();
+    let warn_out = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("run verify with circular warn");
+    assert!(
+        warn_out.status.success(),
+        "expected verify with warn-only circular rule to pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warn_out.stdout),
+        String::from_utf8_lossy(&warn_out.stderr),
+    );
+    let warn_env = parse_json_output(&warn_out.stdout);
+    assert_eq!(warn_env["success"], true);
+    assert_eq!(warn_env["steps"][1]["name"], "workspace_governance");
+    assert_eq!(warn_env["steps"][1]["status"], "passed");
+}
+
+#[test]
+fn workspace_check_against_catches_member_eviction_and_ignores_git_replace() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "tamper-hardening-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.toml",
+        r#"
+[[workspace.boundaries]]
+from = "packages/core"
+deny = ["apps/*"]
+"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0"}"#,
+    );
+    project.write_file("packages/core/src/index.ts", "export const core = 1;\n");
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0"}"#,
+    );
+    project.write_file("apps/web/src/index.ts", "export const web = 1;\n");
+    lpm(&project).args(["install"]).assert().success();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "LPM Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lpm.dev")
+            .env("GIT_COMMITTER_NAME", "LPM Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lpm.dev")
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "baseline"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+    // 1. Agent evicts `packages/core` from `workspaces` without touching `lpm.toml`,
+    //    and adds a forbidden import from `packages/core/src/index.ts` to `apps/web`.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "tamper-hardening-ws",
+            "private": true,
+            "workspaces": ["packages/*", "!packages/core", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/core/src/index.ts",
+        "import { web } from '../../../apps/web/src/index';\nexport const core = web;\n",
+    );
+
+    let evict_out = lpm(&project)
+        .args(["workspace", "check", "--against", &base_sha, "--json"])
+        .output()
+        .expect("run workspace check after member eviction");
+    assert!(!evict_out.status.success());
+    let evict_env = parse_json_output(&evict_out.stdout);
+    assert_eq!(evict_env["error_code"], "policy_tampering");
+    assert!(
+        evict_env["policy_tampering"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["code"] == "governed_member_removed_or_renamed"),
+        "expected governed_member_removed_or_renamed tampering finding: {evict_env:#}"
+    );
+    assert!(
+        !evict_env["boundary_violations"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "check(H, P_base) must still scan evicted member dir: {evict_env:#}"
+    );
+
+    // 2. Restore package.json and try to spoof base `lpm.toml` via `git replace` on the blob.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "tamper-hardening-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file("lpm.toml", "");
+    let base_lpm_blob = run_git(&["rev-parse", &format!("{base_sha}:lpm.toml")]);
+    let empty_blob = run_git(&["hash-object", "-w", "lpm.toml"]);
+    run_git(&["replace", &base_lpm_blob, &empty_blob]);
+
+    let replace_out = lpm(&project)
+        .args(["workspace", "check", "--against", &base_sha, "--json"])
+        .output()
+        .expect("run workspace check under git replace");
+    assert!(
+        !replace_out.status.success(),
+        "git replace must not defeat --against base policy reading"
+    );
+    let replace_env = parse_json_output(&replace_out.stdout);
+    assert_eq!(replace_env["error_code"], "policy_tampering");
 }

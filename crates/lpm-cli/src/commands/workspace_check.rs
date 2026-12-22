@@ -4,33 +4,39 @@
 //! Always operates on the complete workspace (ignores worktree focus).
 //! Enforces:
 //! - `[workspace.rules] singletons` (verify-only across `lpm.lock` + workspace members:
-//!   version, peer-context `instance_id`, and source identity)
+//!   version, canonical peer-edge context, and normalized source identity)
 //! - `[workspace.rules] no-circular-workspace-deps` (`"error" | "warn" | "off"`)
 //! - `[[workspace.boundaries]]` across manifest edges and all 4 AST edge classes
-//!   (bare imports, relative `../../` escapes, `#imports`, `tsconfig.json` `paths`,
-//!   and `export ... from` / `export * from` re-exports)
-//! - `--against <base-sha>`: TOCTOU-free git blob reader evaluating BOTH
-//!   `check(H, P_base)` AND `diff(P_base, P_head)` so policy weakening is caught
-//!   even when `check(H, P_head)` passes.
+//!   (bare imports, relative `../../` escapes, `#imports`, `tsconfig.json` `paths`/`baseUrl`,
+//!   re-exports, and symlink escapes)
+//! - `--against <base-sha>`: hardened TOCTOU-free git reader evaluating BOTH
+//!   `check(H, P_base)` AND `diff(P_base, P_head)` (including workspace membership
+//!   and rename coverage) so policy weakening is caught even when `check(H, P_head)` passes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-use globset::{Glob, GlobMatcher};
+use globset::{GlobBuilder, GlobMatcher};
 use lpm_ast::edges::{
-    EdgeResolutionVia, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget, resolve_edge_targets,
-    scan_member_edges_checked,
+    EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget,
+    resolve_edge_targets_with_root, run_in_scan_pool, scan_member_edges_with_options,
 };
 use lpm_cli_config::project_config::{
     ProjectConfig, WorkspaceBoundaryProjectRule, WorkspaceRuleSeverity, load_project_config_dir,
-    parse_project_config_str,
+    normalize_boundary_glob, parse_project_config_str,
 };
 use lpm_common::{LpmError, sanitize_terminal_inline};
 use lpm_task::graph::WorkspaceGraph;
 use rayon::prelude::*;
 
+use crate::commands::workspace_impact::{
+    WorkspaceCatalogMaps, expand_catalog_spec, load_workspace_catalogs,
+    resolve_manifest_dep_to_member,
+};
 use crate::install_ui;
+
+const MAX_COVERAGE_REDUCED_FINDINGS: usize = 50;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -57,6 +63,8 @@ pub struct WorkspaceCheckReport {
     pub circular_violations: Vec<CircularDependencyViolation>,
     pub boundary_violations: Vec<BoundaryViolation>,
     pub policy_tampering: Vec<PolicyTamperingFinding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<GovernanceRemediation>,
 }
@@ -79,8 +87,6 @@ pub struct RulesEvaluatedSummary {
 pub struct SingletonInstanceDetail {
     pub version: String,
     pub source: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub peer_context_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peer_edges: Vec<String>,
     pub importers: Vec<String>,
@@ -182,13 +188,26 @@ impl EffectiveGovernancePolicy {
     fn normalized_boundary_pairs(&self) -> BTreeSet<(String, String)> {
         let mut pairs = BTreeSet::new();
         for rule in &self.boundaries {
-            let from = normalize_glob_str(&rule.from);
+            let from = normalize_boundary_glob(&rule.from);
             for deny in &rule.deny {
-                pairs.insert((from.clone(), normalize_glob_str(deny)));
+                pairs.insert((from.clone(), normalize_boundary_glob(deny)));
             }
         }
         pairs
     }
+}
+
+#[derive(Debug, Clone)]
+struct BaseMemberRecord {
+    rel_dir: String,
+    name: String,
+}
+
+struct BaselineSnapshot {
+    summary: AgainstSummary,
+    config: Option<ProjectConfig>,
+    lpm_toml_git_rel: String,
+    base_members: Vec<BaseMemberRecord>,
 }
 
 pub fn run_check(cwd: &Path, against: Option<&str>, json_output: bool) -> Result<(), LpmError> {
@@ -217,25 +236,68 @@ pub fn run_check(cwd: &Path, against: Option<&str>, json_output: bool) -> Result
     Ok(())
 }
 
+/// Check whether either the current workspace `lpm.toml` or an optional git
+/// baseline `lpm.toml` configures any active workspace governance rules.
+pub fn workspace_has_governance_with_baseline(
+    workspace: &lpm_workspace::Workspace,
+    head_config: Option<&ProjectConfig>,
+    against: Option<&str>,
+) -> Result<bool, LpmError> {
+    if head_config.is_some_and(ProjectConfig::has_workspace_governance) {
+        return Ok(true);
+    }
+    let Some(base_ref) = against else {
+        return Ok(false);
+    };
+    let canonical_root = workspace.root.canonicalize().map_err(LpmError::Io)?;
+    match load_baseline_snapshot(&canonical_root, base_ref) {
+        Ok(snapshot) => Ok(snapshot
+            .config
+            .as_ref()
+            .is_some_and(ProjectConfig::has_workspace_governance)),
+        Err(_) => Ok(false),
+    }
+}
+
 pub fn evaluate_workspace_check(
     workspace: &lpm_workspace::Workspace,
     against: Option<&str>,
 ) -> Result<WorkspaceCheckReport, LpmError> {
+    let head_config = load_project_config_dir(&workspace.root)?;
+    evaluate_workspace_check_with_config(workspace, head_config.as_ref(), against)
+}
+
+pub fn evaluate_workspace_check_with_config(
+    workspace: &lpm_workspace::Workspace,
+    head_config: Option<&ProjectConfig>,
+    against: Option<&str>,
+) -> Result<WorkspaceCheckReport, LpmError> {
     let canonical_root = workspace.root.canonicalize().map_err(LpmError::Io)?;
     let graph = WorkspaceGraph::from_workspace(workspace);
-    let focus = crate::workspace_focus::resolve_workspace_focus(workspace, &graph)?;
 
-    let head_config = load_project_config_dir(&workspace.root)?;
-    let head_policy = EffectiveGovernancePolicy::from_config(head_config.as_ref());
-
-    let (against_summary, base_policy) = match against {
-        Some(base_ref) => {
-            let (summary, base_cfg) = load_baseline_project_config(&canonical_root, base_ref)?;
-            let policy = EffectiveGovernancePolicy::from_config(base_cfg.as_ref());
-            (Some(summary), Some(policy))
-        }
-        None => (None, None),
+    // Governance checks are workspace-wide and ignore focus: a stale or broken
+    // focus filter must never block `lpm workspace check`.
+    let focus_envelope = match crate::workspace_focus::resolve_workspace_focus(workspace, &graph) {
+        Ok(focus) => focus.to_envelope(),
+        Err(_) => crate::workspace_focus::WorkspaceFocusEnvelope {
+            active: false,
+            source: crate::workspace_focus::FocusSource::None,
+            filters: Vec::new(),
+            member_count: workspace.members.len(),
+            workspace_member_count: workspace.members.len(),
+            unchecked_dependents: Vec::new(),
+        },
     };
+
+    let head_policy = EffectiveGovernancePolicy::from_config(head_config);
+
+    let baseline = match against {
+        Some(base_ref) => Some(load_baseline_snapshot(&canonical_root, base_ref)?),
+        None => None,
+    };
+    let base_policy = baseline
+        .as_ref()
+        .map(|snap| EffectiveGovernancePolicy::from_config(snap.config.as_ref()));
 
     let member_rel_dirs: Vec<String> = workspace
         .members
@@ -244,16 +306,20 @@ pub fn evaluate_workspace_check(
         .collect();
     let member_names: Vec<String> = graph.members.iter().map(|m| m.name.clone()).collect();
 
-    // 1. Evaluate policy diff `diff(P_base, P_head)` when `--against` is set.
-    let policy_tampering = match base_policy.as_ref() {
-        Some(base) => {
-            diff_governance_policies(base, &head_policy, &member_rel_dirs, &member_names)?
-        }
-        None => Vec::new(),
+    // Evaluate policy diff `diff(P_base, P_head)` (rules + governed membership).
+    let mut policy_tampering = match (base_policy.as_ref(), baseline.as_ref()) {
+        (Some(base), Some(snap)) => diff_governance_policies(
+            base,
+            &head_policy,
+            &snap.base_members,
+            &member_rel_dirs,
+            &member_names,
+        )?,
+        _ => Vec::new(),
     };
 
-    // 2. Merge rules from P_base and P_head so we evaluate BOTH `check(H, P_base)`
-    //    and `check(H, P_head)` in a single pass while tracking `policy_source`.
+    // Merge rules from P_base and P_head so we evaluate BOTH `check(H, P_base)`
+    // and `check(H, P_head)` in a single pass while tracking `policy_source`.
     let mut singleton_sources: BTreeMap<String, &'static str> = BTreeMap::new();
     for pkg in &head_policy.singletons {
         singleton_sources.insert(pkg.clone(), "head");
@@ -283,17 +349,17 @@ pub fn evaluate_workspace_check(
     };
 
     let merged_boundaries = merge_boundary_rules(base_policy.as_ref(), &head_policy);
+    let catalogs = load_workspace_catalogs(&workspace.root);
 
-    // 3. Evaluate singletons (verify-only across lockfile + workspace members).
-    let singleton_violations = check_singletons(workspace, &singleton_sources)?;
+    let singleton_violations = check_singletons(workspace, &canonical_root, &singleton_sources)?;
 
-    // 4. Evaluate circular workspace dependencies (global graph + link:/file:).
     let circular_violations = if effective_circular_sev != WorkspaceRuleSeverity::Off {
         check_circular_workspace_deps(
             workspace,
             &canonical_root,
-            &graph,
             &member_rel_dirs,
+            &member_names,
+            &catalogs,
             effective_circular_sev,
             circular_source,
         )
@@ -301,18 +367,36 @@ pub fn evaluate_workspace_check(
         Vec::new()
     };
 
-    // 5. Evaluate `[[workspace.boundaries]]` across manifest + 4 AST edge classes.
+    let evicted_base_members: Vec<BaseMemberRecord> = baseline
+        .as_ref()
+        .map(|snap| {
+            let head_dirs: HashSet<&str> = member_rel_dirs.iter().map(String::as_str).collect();
+            snap.base_members
+                .iter()
+                .filter(|bm| !head_dirs.contains(bm.rel_dir.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut warnings = Vec::new();
     let boundary_violations = if !merged_boundaries.is_empty() {
         check_boundaries(
             workspace,
             &canonical_root,
             &member_rel_dirs,
             &member_names,
+            &evicted_base_members,
+            &catalogs,
             &merged_boundaries,
+            &mut warnings,
         )?
     } else {
         Vec::new()
     };
+
+    policy_tampering.sort();
+    policy_tampering.dedup();
 
     let has_errors = !policy_tampering.is_empty()
         || singleton_violations
@@ -326,19 +410,26 @@ pub fn evaluate_workspace_check(
             .any(|v| v.severity == GovernanceSeverity::Error);
 
     let (error_code, error, remediation) = if !policy_tampering.is_empty() {
-        let base_ref = against.unwrap_or("HEAD");
+        let (base_label, base_commit, rel_toml) = match baseline.as_ref() {
+            Some(snap) => (
+                snap.summary.base_ref.as_str(),
+                snap.summary.base_commit.as_str(),
+                snap.lpm_toml_git_rel.as_str(),
+            ),
+            None => ("HEAD", "HEAD", "lpm.toml"),
+        };
         (
             Some("policy_tampering"),
             Some(format!(
-                "workspace governance policy in lpm.toml was weakened relative to `{base_ref}` ({} tampering finding(s))",
+                "workspace governance policy in lpm.toml was weakened relative to `{base_label}` ({} tampering finding(s))",
                 policy_tampering.len()
             )),
             Some(GovernanceRemediation {
                 actor: "human",
                 summary: format!(
-                    "Restore the baseline governance rules from `{base_ref}` or obtain independent human review for policy changes."
+                    "Restore the baseline governance rules from `{base_label}` or obtain independent human review for policy changes."
                 ),
-                command: format!("git diff {base_ref} -- lpm.toml"),
+                command: format!("git diff {base_commit} -- {rel_toml}"),
             }),
         )
     } else if has_errors {
@@ -374,8 +465,8 @@ pub fn evaluate_workspace_check(
         error,
         error_code,
         workspace_wide: true,
-        focus: focus.to_envelope(),
-        against: against_summary,
+        focus: focus_envelope,
+        against: baseline.map(|snap| snap.summary),
         rules_evaluated: RulesEvaluatedSummary {
             singletons: singleton_sources.len(),
             no_circular_workspace_deps: effective_circular_sev.as_str(),
@@ -385,6 +476,7 @@ pub fn evaluate_workspace_check(
         circular_violations,
         boundary_violations,
         policy_tampering,
+        warnings,
         remediation,
     })
 }
@@ -425,10 +517,32 @@ pub fn format_compact_governance_failure(report: &WorkspaceCheckReport) -> Strin
     lines.join("\n")
 }
 
-// ─── Pillar A: Verify-Only Singletons ──────────────────────────────
+/// Collect warning-level diagnostics from a passing governance report so
+/// `lpm verify` surfaces warning-only cycles or unmatched rules instead of
+/// dropping them silently.
+pub fn format_governance_warnings(report: &WorkspaceCheckReport) -> Option<String> {
+    let mut items = Vec::new();
+    for v in &report.circular_violations {
+        if v.severity == GovernanceSeverity::Warning {
+            items.push(v.message.clone());
+        }
+    }
+    for w in &report.warnings {
+        items.push(w.clone());
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let count = items.len();
+    let preview: Vec<&str> = items.iter().take(3).map(String::as_str).collect();
+    Some(format!("{count} warning(s): {}", preview.join("; ")))
+}
+
+// ─── Verify-Only Singletons ────────────────────────────────────────
 
 fn check_singletons(
     workspace: &lpm_workspace::Workspace,
+    canonical_root: &Path,
     singleton_sources: &BTreeMap<String, &'static str>,
 ) -> Result<Vec<SingletonViolation>, LpmError> {
     if singleton_sources.is_empty() {
@@ -449,7 +563,9 @@ fn check_singletons(
                     "cannot verify singleton `{pkg}` because `{}` does not exist at workspace root",
                     lpm_lockfile::LOCKFILE_NAME
                 ),
-                remediation: "Run `lpm install` to generate lpm.lock before running workspace governance checks.".to_string(),
+                remediation:
+                    "Run `lpm install` to generate lpm.lock before running workspace governance checks."
+                        .to_string(),
             });
         }
         return Ok(violations);
@@ -462,6 +578,29 @@ fn check_singletons(
         ))
     })?;
 
+    // Fail closed if any workspace member's declared dependency specifiers have
+    // drifted from its recorded importer snapshot in `lpm.lock`.
+    let stale_importers = detect_stale_lockfile_importers(workspace, canonical_root, &lockfile);
+    if !stale_importers.is_empty() {
+        let mut violations = Vec::new();
+        let summary = stale_importers.join(", ");
+        for (pkg, &policy_source) in singleton_sources {
+            violations.push(SingletonViolation {
+                package: pkg.clone(),
+                severity: GovernanceSeverity::Error,
+                policy_source,
+                split_kinds: vec!["stale_lockfile"],
+                instances: Vec::new(),
+                message: format!(
+                    "cannot verify singleton `{pkg}` because lpm.lock is out of sync with workspace manifest(s): {summary}"
+                ),
+                remediation: "Run `lpm install` to update lpm.lock before running `lpm workspace check`."
+                    .to_string(),
+            });
+        }
+        return Ok(violations);
+    }
+
     // Map each workspace_packages key -> sorted importers that reference it.
     let mut importers_by_pkg_key: HashMap<&str, BTreeSet<String>> = HashMap::new();
     for (importer_path, snapshot) in &lockfile.importers {
@@ -473,20 +612,19 @@ fn check_singletons(
         }
     }
 
-    // Collect workspace members by package name to detect workspace-vs-registry source splits.
+    // Index workspace member directories so injected `directory+...` / `link+...`
+    // rows collapse cleanly with their workspace member source identity.
+    let mut member_rel_set: HashSet<String> = HashSet::new();
     let mut local_members_by_name: HashMap<&str, Vec<(String, String)>> = HashMap::new();
-    let canonical_root = workspace
-        .root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.root.clone());
     for member in &workspace.members {
+        let rel = relative_posix_path(canonical_root, &member.path);
+        member_rel_set.insert(rel.clone());
         if let Some(name) = member.package.name.as_deref() {
             let ver = member
                 .package
                 .version
                 .clone()
                 .unwrap_or_else(|| "0.0.0".to_string());
-            let rel = relative_posix_path(&canonical_root, &member.path);
             local_members_by_name
                 .entry(name)
                 .or_default()
@@ -496,63 +634,87 @@ fn check_singletons(
 
     let mut violations = Vec::new();
     for (singleton_name, &policy_source) in singleton_sources {
-        // Key: (version, source_identity, peer_context_id)
-        type InstanceKey = (String, String, Option<String>);
-        let mut groups: BTreeMap<InstanceKey, (BTreeSet<String>, BTreeSet<String>)> =
-            BTreeMap::new();
+        // Key strictly on `(version, normalized_source, canonical_peer_edges)`
+        // rather than `instance_id` so BFS path differences never cause false
+        // alarms and distinct `peer_edges` with matching `instance_id` are caught.
+        type InstanceKey = (String, String, Vec<String>);
+        let mut groups: BTreeMap<InstanceKey, BTreeSet<String>> = BTreeMap::new();
+        let mut seen_workspace_rels: HashSet<String> = HashSet::new();
+
+        let record_locked_package =
+            |groups: &mut BTreeMap<InstanceKey, BTreeSet<String>>,
+             seen_workspace_rels: &mut HashSet<String>,
+             locked: &lpm_lockfile::LockedPackage,
+             importers: &BTreeSet<String>| {
+                let peer_edges = canonical_peer_edge_signature(locked);
+                // If a local `directory+` / `link+` source is referenced by multiple
+                // importers at different relative depths, normalize per importer.
+                let raw_source = locked.source.as_deref();
+                let is_local_rel = raw_source
+                    .is_some_and(|s| s.starts_with("directory+") || s.starts_with("link+"));
+                if is_local_rel && !importers.is_empty() {
+                    for imp in importers {
+                        let norm_src = normalize_locked_source(
+                            raw_source,
+                            imp,
+                            canonical_root,
+                            &member_rel_set,
+                        );
+                        if let Some(ws_rel) = norm_src.strip_prefix("workspace:") {
+                            seen_workspace_rels.insert(ws_rel.to_owned());
+                        }
+                        groups
+                            .entry((locked.version.clone(), norm_src, peer_edges.clone()))
+                            .or_default()
+                            .insert(imp.clone());
+                    }
+                } else {
+                    let norm_src =
+                        normalize_locked_source(raw_source, ".", canonical_root, &member_rel_set);
+                    if let Some(ws_rel) = norm_src.strip_prefix("workspace:") {
+                        seen_workspace_rels.insert(ws_rel.to_owned());
+                    }
+                    let entry = groups
+                        .entry((locked.version.clone(), norm_src, peer_edges))
+                        .or_default();
+                    if importers.is_empty() {
+                        entry.insert(".".to_string());
+                    } else {
+                        entry.extend(importers.iter().cloned());
+                    }
+                }
+            };
 
         if !lockfile.workspace_packages.is_empty() {
+            let fallback_root: BTreeSet<String> = BTreeSet::from([".".to_string()]);
             for (pkg_key, locked) in &lockfile.workspace_packages {
                 if locked.name != *singleton_name {
                     continue;
                 }
-                let source = locked
-                    .source
-                    .clone()
-                    .unwrap_or_else(|| "registry".to_string());
-                let peer_ctx = locked.instance_id.map(|id| id.to_string());
-                let entry = groups
-                    .entry((locked.version.clone(), source, peer_ctx))
-                    .or_default();
-                for pe in &locked.peer_edges {
-                    entry
-                        .0
-                        .insert(format!("{}@{}", pe.target_name, pe.target_version));
-                }
-                if let Some(importers) = importers_by_pkg_key.get(pkg_key.as_str()) {
-                    entry.1.extend(importers.iter().cloned());
-                } else {
-                    entry.1.insert(".".to_string());
-                }
+                let importers = importers_by_pkg_key
+                    .get(pkg_key.as_str())
+                    .unwrap_or(&fallback_root);
+                record_locked_package(&mut groups, &mut seen_workspace_rels, locked, importers);
             }
         } else {
+            let root_set: BTreeSet<String> = BTreeSet::from([".".to_string()]);
             for locked in &lockfile.packages {
                 if locked.name != *singleton_name {
                     continue;
                 }
-                let source = locked
-                    .source
-                    .clone()
-                    .unwrap_or_else(|| "registry".to_string());
-                let peer_ctx = locked.instance_id.map(|id| id.to_string());
-                let entry = groups
-                    .entry((locked.version.clone(), source, peer_ctx))
-                    .or_default();
-                for pe in &locked.peer_edges {
-                    entry
-                        .0
-                        .insert(format!("{}@{}", pe.target_name, pe.target_version));
-                }
-                entry.1.insert(".".to_string());
+                record_locked_package(&mut groups, &mut seen_workspace_rels, locked, &root_set);
             }
         }
 
         if let Some(local_members) = local_members_by_name.get(singleton_name.as_str()) {
             for (ver, rel) in local_members {
-                let entry = groups
-                    .entry((ver.clone(), format!("workspace:{rel}"), None))
-                    .or_default();
-                entry.1.insert(rel.clone());
+                if seen_workspace_rels.contains(rel.as_str()) {
+                    continue;
+                }
+                groups
+                    .entry((ver.clone(), format!("workspace:{rel}"), Vec::new()))
+                    .or_default()
+                    .insert(rel.clone());
             }
         }
 
@@ -562,8 +724,14 @@ fn check_singletons(
 
         let distinct_versions: BTreeSet<&str> = groups.keys().map(|(v, _, _)| v.as_str()).collect();
         let distinct_sources: BTreeSet<&str> = groups.keys().map(|(_, s, _)| s.as_str()).collect();
-        let distinct_peers: BTreeSet<Option<&str>> =
-            groups.keys().map(|(_, _, p)| p.as_deref()).collect();
+        let mut peers_by_version_source: HashMap<(&str, &str), HashSet<&[String]>> = HashMap::new();
+        for (v, s, peers) in groups.keys() {
+            peers_by_version_source
+                .entry((v.as_str(), s.as_str()))
+                .or_default()
+                .insert(peers.as_slice());
+        }
+        let has_peer_context_split = peers_by_version_source.values().any(|set| set.len() > 1);
 
         let mut split_kinds = Vec::new();
         if distinct_versions.len() > 1 {
@@ -572,7 +740,7 @@ fn check_singletons(
         if distinct_sources.len() > 1 {
             split_kinds.push("source_identity");
         }
-        if distinct_peers.len() > 1 || split_kinds.is_empty() {
+        if has_peer_context_split {
             split_kinds.push("peer_context");
         }
 
@@ -586,28 +754,28 @@ fn check_singletons(
         let instances: Vec<SingletonInstanceDetail> = groups
             .into_iter()
             .map(
-                |((version, source, peer_context_id), (peer_edges, importers))| {
-                    SingletonInstanceDetail {
-                        version,
-                        source,
-                        peer_context_id,
-                        peer_edges: peer_edges.into_iter().collect(),
-                        importers: importers.into_iter().collect(),
-                    }
+                |((version, source, peer_edges), importers)| SingletonInstanceDetail {
+                    version,
+                    source,
+                    peer_edges,
+                    importers: importers.into_iter().collect(),
                 },
             )
             .collect();
 
         let summary_instances = instances
             .iter()
-            .map(|inst| match &inst.peer_context_id {
-                Some(ctx) => format!(
-                    "{} ({}, ctx:{})",
-                    inst.version,
-                    inst.source,
-                    &ctx[..ctx.len().min(12)]
-                ),
-                None => format!("{} ({})", inst.version, inst.source),
+            .map(|inst| {
+                if inst.peer_edges.is_empty() {
+                    format!("{} ({})", inst.version, inst.source)
+                } else {
+                    format!(
+                        "{} ({}, peers:[{}])",
+                        inst.version,
+                        inst.source,
+                        inst.peer_edges.join(", ")
+                    )
+                }
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -631,6 +799,111 @@ fn check_singletons(
     Ok(violations)
 }
 
+fn canonical_peer_edge_signature(locked: &lpm_lockfile::LockedPackage) -> Vec<String> {
+    let mut peers: Vec<String> = locked
+        .peer_edges
+        .iter()
+        .map(|pe| match pe.target_wrapper_id.as_deref() {
+            Some(wrapper) => format!(
+                "{}={}@{}[{}]",
+                pe.local_name, pe.target_name, pe.target_version, wrapper
+            ),
+            None => format!("{}={}@{}", pe.local_name, pe.target_name, pe.target_version),
+        })
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
+fn normalize_locked_source(
+    raw_source: Option<&str>,
+    importer_rel: &str,
+    canonical_root: &Path,
+    member_rel_set: &HashSet<String>,
+) -> String {
+    let Some(raw) = raw_source else {
+        return "registry".to_string();
+    };
+    if let Some(rel) = raw
+        .strip_prefix("directory+")
+        .or_else(|| raw.strip_prefix("link+"))
+    {
+        let base_dir = if importer_rel.is_empty() || importer_rel == "." {
+            canonical_root.to_path_buf()
+        } else {
+            canonical_root.join(importer_rel)
+        };
+        let resolved = base_dir.join(rel);
+        if let Ok(canon) = resolved.canonicalize()
+            && let Ok(ws_rel) = canon.strip_prefix(canonical_root)
+        {
+            let posix = to_posix_rel_path(ws_rel);
+            if member_rel_set.contains(&posix) {
+                return format!("workspace:{posix}");
+            }
+            return format!("local:{posix}");
+        }
+    }
+    lpm_lockfile::safe_source_identity(raw)
+}
+
+fn detect_stale_lockfile_importers(
+    workspace: &lpm_workspace::Workspace,
+    canonical_root: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+) -> Vec<String> {
+    if lockfile.importers.is_empty() {
+        return Vec::new();
+    }
+    let mut stale = Vec::new();
+    for member in &workspace.members {
+        let rel = relative_posix_path(canonical_root, &member.path);
+        let Some(snapshot) = lockfile.importers.get(&rel) else {
+            // Only flag missing importer if the member actually declares deps.
+            let has_deps = !member.package.dependencies.is_empty()
+                || !member.package.dev_dependencies.is_empty()
+                || !member.package.optional_dependencies.is_empty();
+            if has_deps {
+                stale.push(rel);
+            }
+            continue;
+        };
+        let mut expected_deps: BTreeMap<&str, &str> = BTreeMap::new();
+        for (k, v) in &member.package.dependencies {
+            expected_deps.insert(k.as_str(), v.as_str());
+        }
+        let mut recorded_deps: BTreeMap<&str, &str> = BTreeMap::new();
+        for (k, v) in &snapshot.dependencies {
+            recorded_deps.insert(k.as_str(), v.as_str());
+        }
+        let mut expected_dev: BTreeMap<&str, &str> = BTreeMap::new();
+        for (k, v) in &member.package.dev_dependencies {
+            expected_dev.insert(k.as_str(), v.as_str());
+        }
+        let mut recorded_dev: BTreeMap<&str, &str> = BTreeMap::new();
+        for (k, v) in &snapshot.dev_dependencies {
+            recorded_dev.insert(k.as_str(), v.as_str());
+        }
+        let mut expected_opt: BTreeMap<&str, &str> = BTreeMap::new();
+        for (k, v) in &member.package.optional_dependencies {
+            expected_opt.insert(k.as_str(), v.as_str());
+        }
+        let mut recorded_opt: BTreeMap<&str, &str> = BTreeMap::new();
+        for (k, v) in &snapshot.optional_dependencies {
+            recorded_opt.insert(k.as_str(), v.as_str());
+        }
+        if expected_deps != recorded_deps
+            || expected_dev != recorded_dev
+            || expected_opt != recorded_opt
+        {
+            stale.push(rel);
+        }
+    }
+    stale.sort();
+    stale
+}
+
 fn compare_versions_best_effort(a: &str, b: &str) -> std::cmp::Ordering {
     match (lpm_semver::Version::parse(a), lpm_semver::Version::parse(b)) {
         (Ok(va), Ok(vb)) => va.cmp(&vb),
@@ -638,22 +911,66 @@ fn compare_versions_best_effort(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-// ─── Pillar B: Circular Workspace Dependencies ─────────────────────
+// ─── Circular Workspace Dependencies ───────────────────────────────
 
 fn check_circular_workspace_deps(
     workspace: &lpm_workspace::Workspace,
     canonical_root: &Path,
-    graph: &WorkspaceGraph,
     member_rel_dirs: &[String],
+    member_names: &[String],
+    catalogs: &WorkspaceCatalogMaps,
     severity: WorkspaceRuleSeverity,
     policy_source: &'static str,
 ) -> Vec<CircularDependencyViolation> {
     let n = workspace.members.len();
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    for (idx, deps) in graph.edges.iter().enumerate() {
-        adj[idx].extend(deps.iter().copied());
+    let member_by_dir: HashMap<&str, usize> = member_rel_dirs
+        .iter()
+        .enumerate()
+        .map(|(i, rel)| (rel.as_str(), i))
+        .collect();
+    let mut members_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, name) in member_names.iter().enumerate() {
+        members_by_name.entry(name.as_str()).or_default().push(i);
     }
-    add_local_path_manifest_forward_edges(workspace, canonical_root, member_rel_dirs, &mut adj);
+
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for (src_idx, member) in workspace.members.iter().enumerate() {
+        let all_deps = member
+            .package
+            .dependencies
+            .iter()
+            .chain(member.package.dev_dependencies.iter())
+            .chain(member.package.optional_dependencies.iter())
+            .chain(member.package.peer_dependencies.iter());
+        for (dep_key, dep_spec) in all_deps {
+            if let Some(dst_idx) = resolve_manifest_dep_to_member(
+                &member.path,
+                canonical_root,
+                dep_key,
+                dep_spec,
+                &member_by_dir,
+                &members_by_name,
+                catalogs,
+            ) {
+                adj[src_idx].insert(dst_idx);
+                continue;
+            }
+            // Bare name match: only treat as a local workspace edge when the
+            // requested spec resolves locally (`workspace:` or matches the local
+            // member's version).
+            let expanded = expand_catalog_spec(dep_key, dep_spec, catalogs);
+            if let Some(candidates) = members_by_name.get(dep_key.as_str()) {
+                for &dst_idx in candidates {
+                    if manifest_spec_resolves_to_local_member(
+                        expanded,
+                        workspace.members[dst_idx].package.version.as_deref(),
+                    ) {
+                        adj[src_idx].insert(dst_idx);
+                    }
+                }
+            }
+        }
+    }
 
     let sccs = tarjan_sccs(&adj);
     let mut cycles: Vec<Vec<usize>> = Vec::new();
@@ -688,10 +1005,7 @@ fn check_circular_workspace_deps(
     cycles
         .into_iter()
         .map(|indices| {
-            let cycle: Vec<String> = indices
-                .iter()
-                .map(|&i| graph.members[i].name.clone())
-                .collect();
+            let cycle: Vec<String> = indices.iter().map(|&i| member_names[i].clone()).collect();
             let cycle_paths: Vec<String> = indices
                 .iter()
                 .map(|&i| member_rel_dirs[i].clone())
@@ -706,6 +1020,30 @@ fn check_circular_workspace_deps(
             }
         })
         .collect()
+}
+
+fn manifest_spec_resolves_to_local_member(spec: &str, local_version: Option<&str>) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.starts_with("workspace:") {
+        return true;
+    }
+    if trimmed.starts_with("npm:")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("git+")
+    {
+        return false;
+    }
+    let Some(ver_str) = local_version else {
+        return true;
+    };
+    let Ok(local_ver) = lpm_semver::Version::parse(ver_str) else {
+        return true;
+    };
+    match lpm_semver::VersionReq::parse(trimmed) {
+        Ok(req) => req.matches(&local_ver),
+        Err(_) => true,
+    }
 }
 
 fn tarjan_sccs(adj: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
@@ -810,7 +1148,7 @@ fn shortest_cycle_in_scc(
     None
 }
 
-// ─── Pillar C: Glob-Based `[[workspace.boundaries]]` ───────────────
+// ─── Glob-Based `[[workspace.boundaries]]` ─────────────────────────
 
 struct MergedBoundaryRule {
     from_raw: String,
@@ -848,20 +1186,25 @@ struct CompiledBoundaryRule<'a> {
     policy_source: &'static str,
     from_matcher: GlobMatcher,
     deny_matcher: GlobMatcher,
+    deny_path_matcher: GlobMatcher,
 }
 
 impl CompiledBoundaryRule<'_> {
-    fn matches_member(&self, matcher: &GlobMatcher, rel_dir: &str, pkg_name: &str) -> bool {
-        matcher.is_match(rel_dir) || matcher.is_match(pkg_name)
+    fn matches_from_member(&self, rel_dir: &str, pkg_name: &str) -> bool {
+        self.from_matcher.is_match(rel_dir) || self.from_matcher.is_match(pkg_name)
+    }
+
+    fn matches_deny_member(&self, rel_dir: &str, pkg_name: &str) -> bool {
+        self.deny_path_matcher.is_match(rel_dir) || self.deny_matcher.is_match(pkg_name)
     }
 
     fn matches_workspace_path(&self, ws_path: &str) -> bool {
-        if self.deny_matcher.is_match(ws_path) {
+        if self.deny_path_matcher.is_match(ws_path) {
             return true;
         }
         let mut cursor = ws_path;
         while let Some((parent, _)) = cursor.rsplit_once('/') {
-            if self.deny_matcher.is_match(parent) {
+            if self.deny_path_matcher.is_match(parent) {
                 return true;
             }
             cursor = parent;
@@ -870,28 +1213,28 @@ impl CompiledBoundaryRule<'_> {
     }
 }
 
-fn compile_glob_matcher(raw: &str) -> Result<GlobMatcher, LpmError> {
-    let norm = normalize_glob_str(raw);
-    Glob::new(&norm)
+fn compile_glob_matcher(raw: &str, case_insensitive: bool) -> Result<GlobMatcher, LpmError> {
+    let norm = normalize_boundary_glob(raw);
+    GlobBuilder::new(&norm)
+        .literal_separator(true)
+        .case_insensitive(case_insensitive)
+        .build()
         .map(|g| g.compile_matcher())
         .map_err(|err| LpmError::Config(format!("invalid workspace boundary glob `{raw}`: {err}")))
 }
 
-fn normalize_glob_str(raw: &str) -> String {
-    raw.trim()
-        .strip_prefix("./")
-        .unwrap_or_else(|| raw.trim())
-        .trim_end_matches('/')
-        .to_owned()
-}
-
+#[allow(clippy::too_many_arguments)]
 fn check_boundaries(
     workspace: &lpm_workspace::Workspace,
     canonical_root: &Path,
     member_rel_dirs: &[String],
     member_names: &[String],
+    evicted_base_members: &[BaseMemberRecord],
+    catalogs: &WorkspaceCatalogMaps,
     merged_rules: &[MergedBoundaryRule],
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<BoundaryViolation>, LpmError> {
+    let path_ci = cfg!(any(target_os = "macos", target_os = "windows"));
     let compiled: Vec<CompiledBoundaryRule<'_>> = merged_rules
         .iter()
         .map(|rule| {
@@ -899,31 +1242,73 @@ fn check_boundaries(
                 from_raw: &rule.from_raw,
                 deny_raw: &rule.deny_raw,
                 policy_source: rule.policy_source,
-                from_matcher: compile_glob_matcher(&rule.from_raw)?,
-                deny_matcher: compile_glob_matcher(&rule.deny_raw)?,
+                from_matcher: compile_glob_matcher(&rule.from_raw, path_ci)?,
+                deny_matcher: compile_glob_matcher(&rule.deny_raw, false)?,
+                deny_path_matcher: compile_glob_matcher(&rule.deny_raw, path_ci)?,
             })
         })
         .collect::<Result<Vec<_>, LpmError>>()?;
 
-    let member_by_name: HashMap<&str, usize> = member_names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
-        .collect();
-    let member_by_dir: HashMap<&str, usize> = member_rel_dirs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.as_str(), i))
-        .collect();
+    // Build combined scan list: all current workspace members PLUS any evicted
+    // base member directories that still exist on disk (so excluding a member
+    // via `"!packages/core"` cannot hide boundary violations under `--against`).
+    struct TargetMemberView {
+        path: PathBuf,
+        rel_dir: String,
+        name: String,
+        package: Option<lpm_workspace::PackageJson>,
+        is_evicted_base: bool,
+    }
 
-    // Determine which members match at least one `from` boundary rule so we ONLY
-    // AST-scan governed members.
-    let mut rules_by_member: Vec<Vec<usize>> = vec![Vec::new(); workspace.members.len()];
+    let mut all_views: Vec<TargetMemberView> =
+        Vec::with_capacity(workspace.members.len() + evicted_base_members.len());
+    for (idx, m) in workspace.members.iter().enumerate() {
+        all_views.push(TargetMemberView {
+            path: m.path.clone(),
+            rel_dir: member_rel_dirs[idx].clone(),
+            name: member_names[idx].clone(),
+            package: Some(m.package.clone()),
+            is_evicted_base: false,
+        });
+    }
+    for evicted in evicted_base_members {
+        let dir = canonical_root.join(&evicted.rel_dir);
+        if dir.is_dir() {
+            let pkg = lpm_workspace::read_package_json(&dir.join("package.json")).ok();
+            all_views.push(TargetMemberView {
+                path: dir,
+                rel_dir: evicted.rel_dir.clone(),
+                name: evicted.name.clone(),
+                package: pkg,
+                is_evicted_base: true,
+            });
+        }
+    }
+
+    let all_rel_dirs: Vec<String> = all_views.iter().map(|v| v.rel_dir.clone()).collect();
+    let mut members_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut member_by_dir: HashMap<&str, usize> = HashMap::new();
+    for (i, v) in all_views.iter().enumerate() {
+        members_by_name.entry(v.name.as_str()).or_default().push(i);
+        member_by_dir.insert(v.rel_dir.as_str(), i);
+    }
+
+    // Precompute rule -> denied member lookup (`O(M * R)` once instead of per edge).
+    let mut rule_denies_member: Vec<Vec<bool>> = vec![vec![false; all_views.len()]; compiled.len()];
+    let mut rules_by_member: Vec<Vec<usize>> = vec![Vec::new(); all_views.len()];
+    let mut rule_matched_any_from: Vec<bool> = vec![false; compiled.len()];
     let mut governed_members: Vec<usize> = Vec::new();
-    for (m_idx, (rel_dir, name)) in member_rel_dirs.iter().zip(member_names.iter()).enumerate() {
+
+    for (m_idx, view) in all_views.iter().enumerate() {
         for (r_idx, rule) in compiled.iter().enumerate() {
-            if rule.matches_member(&rule.from_matcher, rel_dir, name) {
+            if rule.matches_deny_member(&view.rel_dir, &view.name) {
+                rule_denies_member[r_idx][m_idx] = true;
+            }
+            if (!view.is_evicted_base || rule.policy_source != "head")
+                && rule.matches_from_member(&view.rel_dir, &view.name)
+            {
                 rules_by_member[m_idx].push(r_idx);
+                rule_matched_any_from[r_idx] = true;
             }
         }
         if !rules_by_member[m_idx].is_empty() {
@@ -931,38 +1316,91 @@ fn check_boundaries(
         }
     }
 
+    for (r_idx, &matched) in rule_matched_any_from.iter().enumerate() {
+        if !matched && compiled[r_idx].policy_source != "base" {
+            warnings.push(format!(
+                "boundary rule `from = \"{}\"` (deny `\"{}\"`) matched 0 workspace members",
+                compiled[r_idx].from_raw, compiled[r_idx].deny_raw
+            ));
+        }
+    }
+
     if governed_members.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Parallel AST 4-edge scan over governed members only (backed by LPMSIE01 cache).
+    let nested_children: Vec<Vec<String>> = all_rel_dirs
+        .iter()
+        .enumerate()
+        .map(|(i, rel)| {
+            all_rel_dirs
+                .iter()
+                .enumerate()
+                .filter_map(|(j, other)| {
+                    if i == j {
+                        return None;
+                    }
+                    if rel == "." {
+                        (other != ".").then(|| other.clone())
+                    } else {
+                        other
+                            .strip_prefix(rel.as_str())
+                            .and_then(|rest| rest.strip_prefix('/'))
+                            .map(str::to_owned)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    // Flat single-level parallel AST scan over governed members only.
     let scans: HashMap<usize, MemberEdgeScan> = if governed_members.len() >= 4 {
-        governed_members
-            .par_iter()
-            .map(|&m_idx| {
-                let scan =
-                    scan_member_edges_checked(&workspace.members[m_idx].path).map_err(|error| {
-                        LpmError::Io(std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "failed to scan source edges in {}: {error}",
-                                workspace.members[m_idx].path.display()
-                            ),
-                        ))
-                    })?;
-                Ok((m_idx, scan))
-            })
-            .collect::<Result<HashMap<_, _>, LpmError>>()?
+        run_in_scan_pool(|| {
+            governed_members
+                .par_iter()
+                .map(|&m_idx| {
+                    let opts = EdgeScanOptions {
+                        workspace_root: Some(canonical_root),
+                        member_rel_dir: &all_views[m_idx].rel_dir,
+                        allow_parallel: false,
+                        strict: true,
+                        stop_at_nested_packages: false,
+                        excluded_member_subdirs: &nested_children[m_idx],
+                        collect_symlinks: true,
+                    };
+                    let scan = scan_member_edges_with_options(&all_views[m_idx].path, &opts)
+                        .map_err(|error| {
+                            LpmError::Io(std::io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "failed to scan source edges in {}: {error}",
+                                    all_views[m_idx].path.display()
+                                ),
+                            ))
+                        })?;
+                    Ok((m_idx, scan))
+                })
+                .collect::<Result<HashMap<_, _>, LpmError>>()
+        })?
     } else {
         let mut map = HashMap::with_capacity(governed_members.len());
         for &m_idx in &governed_members {
+            let opts = EdgeScanOptions {
+                workspace_root: Some(canonical_root),
+                member_rel_dir: &all_views[m_idx].rel_dir,
+                allow_parallel: false,
+                strict: true,
+                stop_at_nested_packages: false,
+                excluded_member_subdirs: &nested_children[m_idx],
+                collect_symlinks: true,
+            };
             let scan =
-                scan_member_edges_checked(&workspace.members[m_idx].path).map_err(|error| {
+                scan_member_edges_with_options(&all_views[m_idx].path, &opts).map_err(|error| {
                     LpmError::Io(std::io::Error::new(
                         error.kind(),
                         format!(
                             "failed to scan source edges in {}: {error}",
-                            workspace.members[m_idx].path.display()
+                            all_views[m_idx].path.display()
                         ),
                     ))
                 })?;
@@ -974,65 +1412,150 @@ fn check_boundaries(
     let mut violations_set: BTreeSet<BoundaryViolation> = BTreeSet::new();
 
     for &src_idx in &governed_members {
-        let src_member = &workspace.members[src_idx];
-        let src_rel_dir = &member_rel_dirs[src_idx];
-        let src_name = &member_names[src_idx];
+        let src_view = &all_views[src_idx];
+        let src_rel_dir = &src_view.rel_dir;
+        let src_name = &src_view.name;
         let manifest_file = join_workspace_rel(src_rel_dir, "package.json");
 
-        // 1. Manifest edges (dependencies / devDependencies / optionalDependencies / peerDependencies).
-        let all_manifest_deps = src_member
-            .package
-            .dependencies
-            .iter()
-            .chain(src_member.package.dev_dependencies.iter())
-            .chain(src_member.package.optional_dependencies.iter())
-            .chain(src_member.package.peer_dependencies.iter());
-        for (dep_name, dep_spec) in all_manifest_deps {
-            let local_target_rel = dep_spec
-                .strip_prefix("link:")
-                .or_else(|| dep_spec.strip_prefix("file:"))
-                .and_then(|rel| {
-                    let target_dir = src_member.path.join(rel);
-                    let canon = target_dir.canonicalize().ok()?;
-                    canon
-                        .starts_with(canonical_root)
-                        .then(|| relative_posix_path(canonical_root, &canon))
-                });
-            let dst_idx = local_target_rel
-                .as_deref()
-                .and_then(|rel| member_by_dir.get(rel).copied())
-                .or_else(|| member_by_name.get(dep_name.as_str()).copied());
+        // Build per-member manifest dependency alias map so AST bare imports of
+        // aliased workspace deps (`"kit": "workspace:../ui"`) are caught too.
+        let mut dep_aliases: HashMap<String, usize> = HashMap::new();
 
-            for &r_idx in &rules_by_member[src_idx] {
-                let rule = &compiled[r_idx];
-                let denied_target: Option<String> = if let Some(d_idx) = dst_idx {
-                    if d_idx != src_idx
-                        && rule.matches_member(
-                            &rule.deny_matcher,
-                            &member_rel_dirs[d_idx],
-                            &member_names[d_idx],
-                        )
-                    {
-                        Some(format!(
-                            "{} ({})",
-                            member_names[d_idx], member_rel_dirs[d_idx]
-                        ))
-                    } else {
-                        None
-                    }
-                } else if let Some(ref rel) = local_target_rel {
-                    if rel != src_rel_dir && rule.matches_workspace_path(rel) {
-                        Some(rel.clone())
-                    } else {
-                        None
-                    }
-                } else if rule.deny_matcher.is_match(dep_name.as_str()) {
-                    Some(dep_name.clone())
+        // 1. Manifest edges.
+        if let Some(ref pkg) = src_view.package {
+            let all_manifest_deps = pkg
+                .dependencies
+                .iter()
+                .chain(pkg.dev_dependencies.iter())
+                .chain(pkg.optional_dependencies.iter())
+                .chain(pkg.peer_dependencies.iter());
+            for (dep_name, dep_spec) in all_manifest_deps {
+                let resolved_member = resolve_manifest_dep_to_member(
+                    &src_view.path,
+                    canonical_root,
+                    dep_name,
+                    dep_spec,
+                    &member_by_dir,
+                    &members_by_name,
+                    catalogs,
+                );
+                if let Some(dst_idx) = resolved_member
+                    && dst_idx != src_idx
+                {
+                    dep_aliases.insert(dep_name.clone(), dst_idx);
+                }
+
+                let expanded_spec = expand_catalog_spec(dep_name, dep_spec, catalogs);
+                let local_target_rel = expanded_spec
+                    .strip_prefix("link:")
+                    .or_else(|| expanded_spec.strip_prefix("file:"))
+                    .or_else(|| expanded_spec.strip_prefix("portal:"))
+                    .or_else(|| {
+                        expanded_spec.strip_prefix("workspace:").and_then(|rest| {
+                            (rest == "."
+                                || rest == ".."
+                                || rest.starts_with("./")
+                                || rest.starts_with("../"))
+                            .then_some(rest)
+                        })
+                    })
+                    .and_then(|rel| {
+                        let canon = src_view.path.join(rel).canonicalize().ok()?;
+                        canon
+                            .starts_with(canonical_root)
+                            .then(|| relative_posix_path(canonical_root, &canon))
+                    });
+
+                let candidate_dst_indices: Vec<usize> = if let Some(d_idx) = resolved_member {
+                    vec![d_idx]
+                } else if let Some(list) = members_by_name.get(dep_name.as_str()) {
+                    list.iter()
+                        .copied()
+                        .filter(|&d_idx| {
+                            manifest_spec_resolves_to_local_member(
+                                expanded_spec,
+                                all_views[d_idx]
+                                    .package
+                                    .as_ref()
+                                    .and_then(|p| p.version.as_deref()),
+                            )
+                        })
+                        .collect()
                 } else {
-                    None
+                    Vec::new()
                 };
 
-                if let Some(target) = denied_target {
+                for &r_idx in &rules_by_member[src_idx] {
+                    let rule = &compiled[r_idx];
+                    let mut denied_targets: Vec<String> = Vec::new();
+                    if !candidate_dst_indices.is_empty() {
+                        for &d_idx in &candidate_dst_indices {
+                            if d_idx != src_idx && rule_denies_member[r_idx][d_idx] {
+                                denied_targets.push(format!(
+                                    "{} ({})",
+                                    all_views[d_idx].name, all_views[d_idx].rel_dir
+                                ));
+                            }
+                        }
+                    } else if let Some(ref rel) = local_target_rel {
+                        if rel != src_rel_dir && rule.matches_workspace_path(rel) {
+                            denied_targets.push(rel.clone());
+                        }
+                    } else if rule.deny_matcher.is_match(dep_name.as_str()) {
+                        denied_targets.push(dep_name.clone());
+                    }
+
+                    for target in denied_targets {
+                        violations_set.insert(BoundaryViolation {
+                            severity: GovernanceSeverity::Error,
+                            policy_source: rule.policy_source,
+                            rule_from: rule.from_raw.to_owned(),
+                            matched_deny: rule.deny_raw.to_owned(),
+                            from_member: src_name.clone(),
+                            from_path: src_rel_dir.clone(),
+                            source_file: manifest_file.clone(),
+                            line: None,
+                            edge_class: "manifest",
+                            specifier: format!("{dep_name}@{dep_spec}"),
+                            target: target.clone(),
+                            message: format!(
+                                "`{src_name}` ({src_rel_dir}) declares `{dep_name}` ({dep_spec}) -> `{target}`, violating boundary `from = \"{}\"` deny `\"{}\"`",
+                                rule.from_raw, rule.deny_raw
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        let Some(scan) = scans.get(&src_idx) else {
+            continue;
+        };
+
+        // 2. Symlink boundary checks inside governed member.
+        for sym in &scan.symlinks {
+            let ws_sym_file = join_workspace_rel(src_rel_dir, &sym.relative_path);
+            let Some(ref canon_target) = sym.canonical_target else {
+                continue;
+            };
+            let Ok(rel_target) = canon_target.strip_prefix(canonical_root) else {
+                continue;
+            };
+            let target_posix = to_posix_rel_path(rel_target);
+            let dst_idx = find_owning_member_index(&all_rel_dirs, &target_posix);
+            if dst_idx == Some(src_idx) {
+                continue;
+            }
+            for &r_idx in &rules_by_member[src_idx] {
+                let rule = &compiled[r_idx];
+                let denied = match dst_idx {
+                    Some(d_idx) if rule_denies_member[r_idx][d_idx] => {
+                        Some(format!("{} ({target_posix})", all_views[d_idx].name))
+                    }
+                    _ if rule.matches_workspace_path(&target_posix) => Some(target_posix.clone()),
+                    _ => None,
+                };
+                if let Some(target_label) = denied {
                     violations_set.insert(BoundaryViolation {
                         severity: GovernanceSeverity::Error,
                         policy_source: rule.policy_source,
@@ -1040,57 +1563,70 @@ fn check_boundaries(
                         matched_deny: rule.deny_raw.to_owned(),
                         from_member: src_name.clone(),
                         from_path: src_rel_dir.clone(),
-                        source_file: manifest_file.clone(),
+                        source_file: ws_sym_file.clone(),
                         line: None,
-                        edge_class: "manifest",
-                        specifier: format!("{dep_name}@{dep_spec}"),
-                        target: target.clone(),
+                        edge_class: "symlink",
+                        specifier: sym.raw_target.clone(),
+                        target: target_label.clone(),
                         message: format!(
-                            "`{src_name}` ({src_rel_dir}) declares `{dep_name}` ({dep_spec}) -> `{target}`, violating boundary `from = \"{}\"` deny `\"{}\"`",
-                            rule.from_raw, rule.deny_raw
+                            "`{ws_sym_file}` (symlink -> `{}`) resolves to `{target_label}`, violating boundary `from = \"{}\"` deny `\"{}\"`",
+                            sym.raw_target, rule.from_raw, rule.deny_raw
                         ),
                     });
                 }
             }
         }
 
-        // 2. AST 4-edge collector (bare, relative ../../, #imports, tsconfig paths, re-exports).
-        let Some(scan) = scans.get(&src_idx) else {
-            continue;
-        };
+        // 3. AST 4-edge collector (bare, relative ../../, #imports, tsconfig paths/baseUrl, re-exports).
         for file in &scan.files {
             let ws_source_file = join_workspace_rel(src_rel_dir, &file.relative_path);
             for edge in &file.edges {
-                let targets = resolve_edge_targets(src_rel_dir, edge, scan);
+                let targets =
+                    resolve_edge_targets_with_root(src_rel_dir, edge, scan, Some(canonical_root));
                 for target in targets {
                     match target {
                         WorkspaceEdgeTarget::Package {
-                            package_name, via, ..
+                            package_name,
+                            subpath,
+                            via,
                         } => {
                             let edge_class = classify_boundary_edge_label(edge.kind, via, false);
-                            let dst_idx = member_by_name.get(package_name.as_str()).copied();
+                            let dst_candidates: Vec<usize> = if let Some(&aliased_idx) =
+                                dep_aliases.get(package_name.as_str())
+                            {
+                                vec![aliased_idx]
+                            } else if let Some(list) = members_by_name.get(package_name.as_str()) {
+                                list.clone()
+                            } else {
+                                Vec::new()
+                            };
                             for &r_idx in &rules_by_member[src_idx] {
                                 let rule = &compiled[r_idx];
-                                let denied = match dst_idx {
-                                    Some(d_idx) if d_idx != src_idx => rule
-                                        .matches_member(
-                                            &rule.deny_matcher,
-                                            &member_rel_dirs[d_idx],
-                                            &member_names[d_idx],
-                                        )
-                                        .then(|| {
-                                            format!(
+                                let mut denied_labels: Vec<String> = Vec::new();
+                                if !dst_candidates.is_empty() {
+                                    for &d_idx in &dst_candidates {
+                                        if d_idx == src_idx {
+                                            continue;
+                                        }
+                                        let subpath_denied =
+                                            subpath.as_deref().is_some_and(|sub| {
+                                                let full = join_workspace_rel(
+                                                    &all_views[d_idx].rel_dir,
+                                                    sub,
+                                                );
+                                                rule.matches_workspace_path(&full)
+                                            });
+                                        if rule_denies_member[r_idx][d_idx] || subpath_denied {
+                                            denied_labels.push(format!(
                                                 "{} ({})",
-                                                member_names[d_idx], member_rel_dirs[d_idx]
-                                            )
-                                        }),
-                                    Some(_) => None,
-                                    None => rule
-                                        .deny_matcher
-                                        .is_match(package_name.as_str())
-                                        .then(|| package_name.clone()),
-                                };
-                                if let Some(target_label) = denied {
+                                                all_views[d_idx].name, all_views[d_idx].rel_dir
+                                            ));
+                                        }
+                                    }
+                                } else if rule.deny_matcher.is_match(package_name.as_str()) {
+                                    denied_labels.push(package_name.clone());
+                                }
+                                for target_label in denied_labels {
                                     violations_set.insert(BoundaryViolation {
                                         severity: GovernanceSeverity::Error,
                                         policy_source: rule.policy_source,
@@ -1115,36 +1651,49 @@ fn check_boundaries(
                             workspace_rel_path,
                             via,
                         } => {
-                            if is_path_within_member(src_rel_dir, &workspace_rel_path) {
+                            // Check owning member FIRST so nested child members
+                            // (e.g. `packages/core/plugins/admin`) are NOT skipped
+                            // as intra-member paths!
+                            let dst_idx =
+                                find_owning_member_index(&all_rel_dirs, &workspace_rel_path);
+                            let nm_pkg = extract_node_modules_package(&workspace_rel_path);
+                            if dst_idx == Some(src_idx) && nm_pkg.is_none() {
                                 continue;
                             }
                             let edge_class = classify_boundary_edge_label(edge.kind, via, true);
-                            let dst_idx =
-                                find_owning_member_index(member_rel_dirs, &workspace_rel_path);
                             for &r_idx in &rules_by_member[src_idx] {
                                 let rule = &compiled[r_idx];
-                                let denied = match dst_idx {
-                                    Some(d_idx) if d_idx != src_idx => {
-                                        if rule.matches_member(
-                                            &rule.deny_matcher,
-                                            &member_rel_dirs[d_idx],
-                                            &member_names[d_idx],
-                                        ) || rule.matches_workspace_path(&workspace_rel_path)
-                                        {
-                                            Some(format!(
-                                                "{} ({workspace_rel_path})",
-                                                member_names[d_idx]
-                                            ))
-                                        } else {
-                                            None
+                                let mut denied_labels: Vec<String> = Vec::new();
+                                if let Some(d_idx) = dst_idx
+                                    && d_idx != src_idx
+                                    && (rule_denies_member[r_idx][d_idx]
+                                        || rule.matches_workspace_path(&workspace_rel_path))
+                                {
+                                    denied_labels.push(format!(
+                                        "{} ({workspace_rel_path})",
+                                        all_views[d_idx].name
+                                    ));
+                                } else if dst_idx.is_none()
+                                    && rule.matches_workspace_path(&workspace_rel_path)
+                                {
+                                    denied_labels.push(workspace_rel_path.clone());
+                                }
+                                if let Some(ref pkg_name) = nm_pkg {
+                                    if let Some(list) = members_by_name.get(pkg_name.as_str()) {
+                                        for &d_idx in list {
+                                            if d_idx != src_idx && rule_denies_member[r_idx][d_idx]
+                                            {
+                                                denied_labels.push(format!(
+                                                    "{} ({workspace_rel_path})",
+                                                    all_views[d_idx].name
+                                                ));
+                                            }
                                         }
+                                    } else if rule.deny_matcher.is_match(pkg_name.as_str()) {
+                                        denied_labels.push(pkg_name.clone());
                                     }
-                                    Some(_) => None,
-                                    None => rule
-                                        .matches_workspace_path(&workspace_rel_path)
-                                        .then(|| workspace_rel_path.clone()),
-                                };
-                                if let Some(target_label) = denied {
+                                }
+                                for target_label in denied_labels {
                                     violations_set.insert(BoundaryViolation {
                                         severity: GovernanceSeverity::Error,
                                         policy_source: rule.policy_source,
@@ -1175,6 +1724,24 @@ fn check_boundaries(
     Ok(violations_set.into_iter().collect())
 }
 
+fn extract_node_modules_package(ws_path: &str) -> Option<String> {
+    let (_, after_nm) = ws_path.rsplit_once("node_modules/")?;
+    let mut parts = after_nm.split('/');
+    let first = parts.next()?;
+    if first.is_empty() || first.starts_with('.') {
+        return None;
+    }
+    if first.starts_with('@') {
+        let second = parts.next()?;
+        if second.is_empty() {
+            return None;
+        }
+        Some(format!("{first}/{second}"))
+    } else {
+        Some(first.to_owned())
+    }
+}
+
 fn classify_boundary_edge_label(
     kind: ModuleEdgeKind,
     via: EdgeResolutionVia,
@@ -1195,23 +1762,14 @@ fn classify_boundary_edge_label(
     }
 }
 
-fn is_path_within_member(member_rel_dir: &str, ws_rel_path: &str) -> bool {
-    if member_rel_dir == "." {
-        return false;
-    }
-    ws_rel_path == member_rel_dir
-        || ws_rel_path
-            .strip_prefix(member_rel_dir)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-// ─── Pillar D: Anti-Tampering `diff(P_base, P_head)` & Git Reader ──
+// ─── Anti-Tampering `diff(P_base, P_head)` & Hardened Git Reader ───
 
 fn diff_governance_policies(
     base: &EffectiveGovernancePolicy,
     head: &EffectiveGovernancePolicy,
-    member_rel_dirs: &[String],
-    member_names: &[String],
+    base_members: &[BaseMemberRecord],
+    head_rel_dirs: &[String],
+    head_names: &[String],
 ) -> Result<Vec<PolicyTamperingFinding>, LpmError> {
     let mut findings: BTreeSet<PolicyTamperingFinding> = BTreeSet::new();
 
@@ -1245,7 +1803,7 @@ fn diff_governance_policies(
         });
     }
 
-    // 3. Removed or altered `[[workspace.boundaries]]` rules (syntactic + semantic).
+    // 3. Removed or altered `[[workspace.boundaries]]` rules.
     let base_pairs = base.normalized_boundary_pairs();
     let head_pairs = head.normalized_boundary_pairs();
     for (from, deny) in &base_pairs {
@@ -1262,43 +1820,191 @@ fn diff_governance_policies(
         }
     }
 
-    // Semantic coverage check: verify every concrete `(m_from, m_deny)` workspace
-    // member pair denied by `P_base` is still denied by `P_head`.
-    if !base_pairs.is_empty() {
-        let base_compiled: Vec<(GlobMatcher, GlobMatcher)> = base_pairs
-            .iter()
-            .map(|(f, d)| Ok((compile_glob_matcher(f)?, compile_glob_matcher(d)?)))
-            .collect::<Result<Vec<_>, LpmError>>()?;
-        let head_compiled: Vec<(GlobMatcher, GlobMatcher)> = head_pairs
-            .iter()
-            .map(|(f, d)| Ok((compile_glob_matcher(f)?, compile_glob_matcher(d)?)))
-            .collect::<Result<Vec<_>, LpmError>>()?;
+    let path_ci = cfg!(any(target_os = "macos", target_os = "windows"));
 
-        let is_denied = |rules: &[(GlobMatcher, GlobMatcher)], s: usize, d: usize| -> bool {
-            rules.iter().any(|(fm, dm)| {
-                (fm.is_match(&member_rel_dirs[s]) || fm.is_match(&member_names[s]))
-                    && (dm.is_match(&member_rel_dirs[d]) || dm.is_match(&member_names[d]))
+    // 4. Governed workspace membership / rename tampering check:
+    //    Even if `lpm.toml` is byte-identical, removing a governed member from
+    //    `workspaces` or renaming it so base boundary rules no longer match it
+    //    must be flagged for human review.
+    if !base_members.is_empty() && !base_pairs.is_empty() {
+        let head_by_dir: HashMap<&str, &str> = head_rel_dirs
+            .iter()
+            .zip(head_names.iter())
+            .map(|(d, n)| (d.as_str(), n.as_str()))
+            .collect();
+        let base_froms: BTreeSet<&str> = base_pairs.iter().map(|(f, _)| f.as_str()).collect();
+        let base_denies: BTreeSet<&str> = base_pairs.iter().map(|(_, d)| d.as_str()).collect();
+        let from_matchers: Vec<(&str, GlobMatcher, GlobMatcher)> = base_froms
+            .into_iter()
+            .map(|f| {
+                Ok((
+                    f,
+                    compile_glob_matcher(f, path_ci)?,
+                    compile_glob_matcher(f, false)?,
+                ))
             })
-        };
+            .collect::<Result<Vec<_>, LpmError>>()?;
+        let deny_matchers: Vec<(&str, GlobMatcher, GlobMatcher)> = base_denies
+            .into_iter()
+            .map(|d| {
+                Ok((
+                    d,
+                    compile_glob_matcher(d, path_ci)?,
+                    compile_glob_matcher(d, false)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, LpmError>>()?;
 
-        for s in 0..member_rel_dirs.len() {
-            for d in 0..member_rel_dirs.len() {
-                if s == d {
-                    continue;
-                }
-                if is_denied(&base_compiled, s, d) && !is_denied(&head_compiled, s, d) {
+        for bm in base_members {
+            let matched_from = from_matchers
+                .iter()
+                .find(|(_, fpm, fnm)| fpm.is_match(&bm.rel_dir) || fnm.is_match(&bm.name));
+            let matched_deny = deny_matchers
+                .iter()
+                .find(|(_, dpm, dnm)| dpm.is_match(&bm.rel_dir) || dnm.is_match(&bm.name));
+            if matched_from.is_none() && matched_deny.is_none() {
+                continue;
+            }
+            match head_by_dir.get(bm.rel_dir.as_str()) {
+                None => {
                     findings.insert(PolicyTamperingFinding {
-                        code: "boundary_coverage_reduced",
+                        code: "governed_member_removed_or_renamed",
                         rule: "workspace.boundaries",
                         detail: format!(
-                            "edge `{}` ({}) -> `{}` ({}) was denied under base policy but is permitted under head policy",
-                            member_names[s], member_rel_dirs[s], member_names[d], member_rel_dirs[d]
+                            "governed workspace member `{}` ({}) from base commit is no longer in workspace membership at head",
+                            bm.name, bm.rel_dir
                         ),
-                        base_value: format!("deny {} -> {}", member_rel_dirs[s], member_rel_dirs[d]),
-                        head_value: "allowed".to_string(),
+                        base_value: format!("{} ({})", bm.name, bm.rel_dir),
+                        head_value: "<not_in_workspaces>".to_string(),
                     });
                 }
+                Some(&head_name) if head_name != bm.name => {
+                    let still_from = matched_from.is_none_or(|(_, fpm, fnm)| {
+                        fpm.is_match(&bm.rel_dir) || fnm.is_match(head_name)
+                    });
+                    let still_deny = matched_deny.is_none_or(|(_, dpm, dnm)| {
+                        dpm.is_match(&bm.rel_dir) || dnm.is_match(head_name)
+                    });
+                    if !still_from || !still_deny {
+                        findings.insert(PolicyTamperingFinding {
+                            code: "governed_member_removed_or_renamed",
+                            rule: "workspace.boundaries",
+                            detail: format!(
+                                "governed workspace member `{}` ({}) was renamed to `{head_name}`, leaving base boundary rules uncovered",
+                                bm.name, bm.rel_dir
+                            ),
+                            base_value: bm.name.clone(),
+                            head_value: head_name.to_owned(),
+                        });
+                    }
+                }
+                Some(_) => {}
             }
+        }
+    }
+
+    // 5. Semantic member-pair coverage diff — ONLY when `base_pairs` is NOT a
+    //    subset of `head_pairs` (`O(1)` fast path when policies are identical or
+    //    strictly additive!). Precomputes per-rule match sets (`O(M * R)`) and
+    //    caps emitted findings to keep JSON bounded.
+    if !base_pairs.is_empty() && !base_pairs.is_subset(&head_pairs) {
+        struct RuleMatchSet {
+            from_ids: Vec<usize>,
+            deny_mask: Vec<bool>,
+        }
+        let m_count = head_rel_dirs.len();
+        let compile_rule_sets =
+            |pairs: &BTreeSet<(String, String)>| -> Result<Vec<RuleMatchSet>, LpmError> {
+                let mut out = Vec::with_capacity(pairs.len());
+                for (f, d) in pairs {
+                    let fpm = compile_glob_matcher(f, path_ci)?;
+                    let fnm = compile_glob_matcher(f, false)?;
+                    let dpm = compile_glob_matcher(d, path_ci)?;
+                    let dnm = compile_glob_matcher(d, false)?;
+                    let mut from_ids = Vec::new();
+                    let mut deny_mask = vec![false; m_count];
+                    for i in 0..m_count {
+                        if fpm.is_match(&head_rel_dirs[i]) || fnm.is_match(&head_names[i]) {
+                            from_ids.push(i);
+                        }
+                        if dpm.is_match(&head_rel_dirs[i]) || dnm.is_match(&head_names[i]) {
+                            deny_mask[i] = true;
+                        }
+                    }
+                    if !from_ids.is_empty() {
+                        out.push(RuleMatchSet {
+                            from_ids,
+                            deny_mask,
+                        });
+                    }
+                }
+                Ok(out)
+            };
+
+        let removed_base_pairs: BTreeSet<(String, String)> =
+            base_pairs.difference(&head_pairs).cloned().collect();
+        let removed_sets = compile_rule_sets(&removed_base_pairs)?;
+        let head_sets = compile_rule_sets(&head_pairs)?;
+
+        // Precompute head-denied target mask per source member that appears in
+        // at least one removed base rule.
+        let mut head_denied_by_src: HashMap<usize, Vec<bool>> = HashMap::new();
+        for set in &removed_sets {
+            for &s in &set.from_ids {
+                head_denied_by_src.entry(s).or_insert_with(|| {
+                    let mut mask = vec![false; m_count];
+                    for h in &head_sets {
+                        if h.from_ids.binary_search(&s).is_ok() {
+                            for (d, denied) in h.deny_mask.iter().enumerate() {
+                                if *denied {
+                                    mask[d] = true;
+                                }
+                            }
+                        }
+                    }
+                    mask
+                });
+            }
+        }
+
+        let mut emitted = 0usize;
+        let mut truncated_count = 0usize;
+        let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+        for set in &removed_sets {
+            for &s in &set.from_ids {
+                let head_mask = &head_denied_by_src[&s];
+                for (d, &denied) in set.deny_mask.iter().enumerate() {
+                    if s == d || !denied || head_mask[d] || !seen_pairs.insert((s, d)) {
+                        continue;
+                    }
+                    if emitted < MAX_COVERAGE_REDUCED_FINDINGS {
+                        findings.insert(PolicyTamperingFinding {
+                            code: "boundary_coverage_reduced",
+                            rule: "workspace.boundaries",
+                            detail: format!(
+                                "edge `{}` ({}) -> `{}` ({}) was denied under base policy but is permitted under head policy",
+                                head_names[s], head_rel_dirs[s], head_names[d], head_rel_dirs[d]
+                            ),
+                            base_value: format!("deny {} -> {}", head_rel_dirs[s], head_rel_dirs[d]),
+                            head_value: "allowed".to_string(),
+                        });
+                        emitted += 1;
+                    } else {
+                        truncated_count += 1;
+                    }
+                }
+            }
+        }
+        if truncated_count > 0 {
+            findings.insert(PolicyTamperingFinding {
+                code: "boundary_coverage_reduced",
+                rule: "workspace.boundaries",
+                detail: format!(
+                    "... and {truncated_count} additional member pair(s) lost boundary coverage"
+                ),
+                base_value: format!("+{truncated_count} denied pairs"),
+                head_value: "allowed".to_string(),
+            });
         }
     }
 
@@ -1327,31 +2033,30 @@ fn validate_git_ref_for_against(ref_spec: &str) -> Result<(), LpmError> {
     Ok(())
 }
 
-fn load_baseline_project_config(
+fn run_hardened_git_no_replace(
+    cwd: &Path,
+    args: &[&str],
+) -> Result<std::process::Output, LpmError> {
+    let mut full_args = Vec::with_capacity(args.len() + 2);
+    full_args.push("--no-optional-locks");
+    full_args.push("--no-replace-objects");
+    full_args.extend_from_slice(args);
+    let mut cmd = lpm_common::project_git::hardened_git_command(cwd, &full_args);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::null());
+    cmd.output()
+        .map_err(|error| LpmError::Workspace(format!("failed to invoke `git`: {error}")))
+}
+
+fn load_baseline_snapshot(
     canonical_workspace_root: &Path,
     base_ref: &str,
-) -> Result<(AgainstSummary, Option<ProjectConfig>), LpmError> {
+) -> Result<BaselineSnapshot, LpmError> {
     validate_git_ref_for_against(base_ref)?;
 
-    let run_git = |cwd: &Path, args: &[&str]| -> Result<std::process::Output, LpmError> {
-        Command::new("git")
-            .arg("--no-optional-locks")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| {
-                LpmError::Workspace(format!(
-                    "failed to invoke `git` for `--against {base_ref}`: {error}"
-                ))
-            })
-    };
-
-    let toplevel_out = run_git(canonical_workspace_root, &["rev-parse", "--show-toplevel"])?;
+    let toplevel_out =
+        run_hardened_git_no_replace(canonical_workspace_root, &["rev-parse", "--show-toplevel"])?;
     if !toplevel_out.status.success() {
         return Err(LpmError::Workspace(format!(
             "`--against {base_ref}` requires a git repository containing {}",
@@ -1362,7 +2067,8 @@ fn load_baseline_project_config(
     let canonical_top = toplevel.canonicalize().unwrap_or(toplevel);
 
     let commit_spec = format!("{base_ref}^{{commit}}");
-    let commit_out = run_git(&canonical_top, &["rev-parse", "--verify", &commit_spec])?;
+    let commit_out =
+        run_hardened_git_no_replace(&canonical_top, &["rev-parse", "--verify", &commit_spec])?;
     if !commit_out.status.success() {
         let stderr = String::from_utf8_lossy(&commit_out.stderr);
         return Err(LpmError::Workspace(format!(
@@ -1378,126 +2084,322 @@ fn load_baseline_project_config(
             "cannot resolve `--against {base_ref}` to a valid git commit OID"
         )));
     }
+    // If the caller supplied a hex commit prefix, verify it was not shadowed by
+    // a malicious branch/tag sharing the same hex name.
+    if (4..=40).contains(&base_ref.len())
+        && base_ref.bytes().all(|b| b.is_ascii_hexdigit())
+        && !base_commit
+            .to_ascii_lowercase()
+            .starts_with(&base_ref.to_ascii_lowercase())
+    {
+        return Err(LpmError::Workspace(format!(
+            "`--against {base_ref}` resolved to commit {base_commit} instead of a commit matching `{base_ref}` (ambiguous ref/branch name)"
+        )));
+    }
 
-    let lpm_toml_path = canonical_workspace_root.join("lpm.toml");
-    let rel_toml = lpm_toml_path.strip_prefix(&canonical_top).map_err(|_| {
-        LpmError::Workspace(format!(
-            "workspace root {} is outside git repository {}",
-            canonical_workspace_root.display(),
-            canonical_top.display()
-        ))
-    })?;
-    let rel_unix = rel_toml.to_string_lossy().replace('\\', "/");
+    let ws_git_prefix = canonical_workspace_root
+        .strip_prefix(&canonical_top)
+        .map_err(|_| {
+            LpmError::Workspace(format!(
+                "workspace root {} is outside git repository {}",
+                canonical_workspace_root.display(),
+                canonical_top.display()
+            ))
+        })?;
+    let ws_git_prefix_posix = to_posix_rel_path(ws_git_prefix);
+    let lpm_toml_git_rel = if ws_git_prefix_posix.is_empty() {
+        "lpm.toml".to_string()
+    } else {
+        format!("{ws_git_prefix_posix}/lpm.toml")
+    };
 
-    // Inspect tree entry at immutable `base_commit` so symlinks/submodules are
-    // rejected and missing `lpm.toml` is cleanly distinguished from git errors.
-    let ls_out = run_git(
+    let (base_lpm_toml_present, config) = match read_git_blob_capped(
         &canonical_top,
-        &["ls-tree", "-z", &base_commit, "--", &rel_unix],
+        &base_commit,
+        &lpm_toml_git_rel,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )? {
+        Some(content) => {
+            let label = PathBuf::from(format!("{base_ref}:{lpm_toml_git_rel}"));
+            let parsed = parse_project_config_str(&content, &label)?;
+            (true, Some(parsed))
+        }
+        None => (false, None),
+    };
+
+    let base_members = if config
+        .as_ref()
+        .is_some_and(ProjectConfig::has_workspace_governance)
+    {
+        discover_base_workspace_members(&canonical_top, &base_commit, &ws_git_prefix_posix)
+    } else {
+        Vec::new()
+    };
+
+    Ok(BaselineSnapshot {
+        summary: AgainstSummary {
+            base_ref: base_ref.to_owned(),
+            base_commit,
+            base_lpm_toml_present,
+        },
+        config,
+        lpm_toml_git_rel,
+        base_members,
+    })
+}
+
+fn read_git_blob_capped(
+    canonical_top: &Path,
+    commit_oid: &str,
+    rel_unix: &str,
+    max_bytes: u64,
+) -> Result<Option<String>, LpmError> {
+    let ls_out = run_hardened_git_no_replace(
+        canonical_top,
+        &["ls-tree", "-l", "-z", commit_oid, "--", rel_unix],
     )?;
     if !ls_out.status.success() {
         let stderr = String::from_utf8_lossy(&ls_out.stderr);
         return Err(LpmError::Workspace(format!(
-            "failed to inspect `{base_ref}:{rel_unix}` via git: {}",
+            "failed to inspect `{commit_oid}:{rel_unix}` via git: {}",
             stderr.trim()
         )));
     }
     if ls_out.stdout.is_empty() {
-        return Ok((
-            AgainstSummary {
-                base_ref: base_ref.to_owned(),
-                base_commit,
-                base_lpm_toml_present: false,
-            },
-            None,
-        ));
+        return Ok(None);
     }
 
-    // Format of `ls-tree -z`: `<mode> <type> <oid>\t<path>\0`
-    let first_record = ls_out.stdout.split(|&b| b == 0).next().unwrap_or(&[]);
-    let header = first_record.split(|&b| b == b'\t').next().unwrap_or(&[]);
-    let header_str = std::str::from_utf8(header).map_err(|_| {
-        LpmError::Workspace(format!(
-            "unexpected non-UTF-8 git ls-tree header for `{base_ref}:{rel_unix}`"
-        ))
-    })?;
-    let parts: Vec<&str> = header_str.split_whitespace().collect();
-    if parts.len() != 3 {
+    let records: Vec<&[u8]> = ls_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|r| !r.is_empty())
+        .collect();
+    if records.len() != 1 {
         return Err(LpmError::Workspace(format!(
-            "unexpected git ls-tree output for `{base_ref}:{rel_unix}`"
+            "unexpected git ls-tree record count ({}) for `{commit_oid}:{rel_unix}`",
+            records.len()
         )));
     }
-    let (mode, obj_type, oid) = (parts[0], parts[1], parts[2]);
+    let mut tab_split = records[0].splitn(2, |&b| b == b'\t');
+    let header = tab_split.next().unwrap_or(&[]);
+    let path_bytes = tab_split.next().unwrap_or(&[]);
+    let entry_path = std::str::from_utf8(path_bytes).map_err(|_| {
+        LpmError::Workspace(format!(
+            "non-UTF-8 git ls-tree path for `{commit_oid}:{rel_unix}`"
+        ))
+    })?;
+    if entry_path != rel_unix {
+        return Err(LpmError::Workspace(format!(
+            "git ls-tree returned unexpected path `{entry_path}` instead of `{rel_unix}`"
+        )));
+    }
+
+    let header_str = std::str::from_utf8(header).map_err(|_| {
+        LpmError::Workspace(format!(
+            "unexpected non-UTF-8 git ls-tree header for `{commit_oid}:{rel_unix}`"
+        ))
+    })?;
+    // Format of `ls-tree -l`: `<mode> <type> <oid> <size>`
+    let parts: Vec<&str> = header_str.split_whitespace().collect();
+    if parts.len() != 4 {
+        return Err(LpmError::Workspace(format!(
+            "unexpected git ls-tree -l output for `{commit_oid}:{rel_unix}`"
+        )));
+    }
+    let (mode, obj_type, oid, size_str) = (parts[0], parts[1], parts[2], parts[3]);
     if obj_type != "blob" || !matches!(mode, "100644" | "100755") {
         return Err(LpmError::Workspace(format!(
-            "baseline `{base_ref}:{rel_unix}` is not a regular file blob (mode {mode}, type {obj_type})"
+            "baseline `{commit_oid}:{rel_unix}` is not a regular file blob (mode {mode}, type {obj_type})"
         )));
     }
     if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(LpmError::Workspace(format!(
-            "unexpected git blob OID for `{base_ref}:{rel_unix}`"
+            "unexpected git blob OID for `{commit_oid}:{rel_unix}`"
+        )));
+    }
+    let size_bytes: u64 = size_str.parse().map_err(|_| {
+        LpmError::Workspace(format!(
+            "invalid blob size `{size_str}` for baseline `{commit_oid}:{rel_unix}`"
+        ))
+    })?;
+    if size_bytes > max_bytes {
+        return Err(LpmError::Workspace(format!(
+            "baseline `{commit_oid}:{rel_unix}` exceeds the {max_bytes}-byte config size cap"
         )));
     }
 
-    let type_out = run_git(&canonical_top, &["cat-file", "-t", oid])?;
-    if !type_out.status.success() || String::from_utf8_lossy(&type_out.stdout).trim() != "blob" {
-        return Err(LpmError::Workspace(format!(
-            "baseline `{base_ref}:{rel_unix}` object `{oid}` is not a git blob"
-        )));
-    }
-
-    let size_out = run_git(&canonical_top, &["cat-file", "-s", oid])?;
-    if !size_out.status.success() {
-        return Err(LpmError::Workspace(format!(
-            "failed to read size of baseline `{base_ref}:{rel_unix}`"
-        )));
-    }
-    let size_bytes: u64 = String::from_utf8_lossy(&size_out.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| {
-            LpmError::Workspace(format!(
-                "invalid blob size for baseline `{base_ref}:{rel_unix}`"
-            ))
-        })?;
-    if size_bytes > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-        return Err(LpmError::Workspace(format!(
-            "baseline `{base_ref}:{rel_unix}` exceeds the {}-byte config size cap",
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
-        )));
-    }
-
-    let blob_out = run_git(&canonical_top, &["cat-file", "blob", oid])?;
+    let blob_out = run_hardened_git_no_replace(canonical_top, &["cat-file", "blob", oid])?;
     if !blob_out.status.success() {
         return Err(LpmError::Workspace(format!(
-            "failed to read baseline blob `{base_ref}:{rel_unix}`"
+            "failed to read baseline blob `{commit_oid}:{rel_unix}`"
         )));
     }
-    if blob_out.stdout.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
+    if blob_out.stdout.len() as u64 > max_bytes {
         return Err(LpmError::Workspace(format!(
-            "baseline `{base_ref}:{rel_unix}` exceeds the {}-byte config size cap",
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
+            "baseline `{commit_oid}:{rel_unix}` exceeds the {max_bytes}-byte config size cap"
         )));
     }
     let content = String::from_utf8(blob_out.stdout).map_err(|_| {
         LpmError::Workspace(format!(
-            "baseline `{base_ref}:{rel_unix}` is not valid UTF-8"
+            "baseline `{commit_oid}:{rel_unix}` is not valid UTF-8"
         ))
     })?;
-    let label = PathBuf::from(format!("{base_ref}:{rel_unix}"));
-    let config = parse_project_config_str(&content, &label)?;
-
-    Ok((
-        AgainstSummary {
-            base_ref: base_ref.to_owned(),
-            base_commit,
-            base_lpm_toml_present: true,
-        },
-        Some(config),
-    ))
+    Ok(Some(content))
 }
 
-// ─── Shared Path & Graph Helpers ───────────────────────────────────
+/// Discover workspace member directories and package names at `base_commit` so
+/// `--against` detects member eviction (`!packages/core`) and package renames.
+fn discover_base_workspace_members(
+    canonical_top: &Path,
+    commit_oid: &str,
+    ws_prefix: &str,
+) -> Vec<BaseMemberRecord> {
+    let join_prefix = |rel: &str| {
+        if ws_prefix.is_empty() {
+            rel.to_owned()
+        } else {
+            format!("{ws_prefix}/{rel}")
+        }
+    };
+
+    let mut patterns: Vec<String> = Vec::new();
+    if let Ok(Some(yaml)) = read_git_blob_capped(
+        canonical_top,
+        commit_oid,
+        &join_prefix("pnpm-workspace.yaml"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) && let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&yaml)
+        && let Some(pkgs) = val.get("packages").and_then(serde_yaml::Value::as_sequence)
+    {
+        for p in pkgs {
+            if let Some(s) = p.as_str() {
+                patterns.push(s.to_owned());
+            }
+        }
+    }
+    if patterns.is_empty()
+        && let Ok(Some(pkg_text)) = read_git_blob_capped(
+            canonical_top,
+            commit_oid,
+            &join_prefix("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        && let Ok(val) =
+            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&pkg_text))
+    {
+        let arr = val.get("workspaces").and_then(|w| {
+            w.as_array()
+                .or_else(|| w.get("packages").and_then(|p| p.as_array()))
+        });
+        if let Some(items) = arr {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    patterns.push(s.to_owned());
+                }
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+
+    let mut include_globs: Vec<GlobMatcher> = Vec::new();
+    let mut exclude_globs: Vec<GlobMatcher> = Vec::new();
+    for raw in &patterns {
+        let trimmed = raw.trim();
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            let norm = normalize_boundary_glob(neg);
+            if let Ok(g) = GlobBuilder::new(&norm).literal_separator(true).build() {
+                exclude_globs.push(g.compile_matcher());
+            }
+        } else {
+            let norm = normalize_boundary_glob(trimmed);
+            if let Ok(g) = GlobBuilder::new(&norm).literal_separator(true).build() {
+                include_globs.push(g.compile_matcher());
+            }
+        }
+    }
+
+    // List blobs at `base_commit` under the workspace subtree in one git call.
+    let tree_spec = if ws_prefix.is_empty() {
+        commit_oid.to_owned()
+    } else {
+        format!("{commit_oid}:{ws_prefix}")
+    };
+    let Ok(ls_out) =
+        run_hardened_git_no_replace(canonical_top, &["ls-tree", "-r", "-z", &tree_spec])
+    else {
+        return Vec::new();
+    };
+    if !ls_out.status.success() {
+        return Vec::new();
+    }
+
+    let mut matched_pkg_jsons: Vec<(String, String)> = Vec::new();
+    for record in ls_out.stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(2, |&b| b == b'\t');
+        let Some(header) = parts.next() else { continue };
+        let Some(path_bytes) = parts.next() else {
+            continue;
+        };
+        let Ok(rel_path) = std::str::from_utf8(path_bytes) else {
+            continue;
+        };
+        let Some(rel_dir) = rel_path.strip_suffix("/package.json") else {
+            continue;
+        };
+        if rel_dir.contains("node_modules") {
+            continue;
+        }
+        let included = include_globs.iter().any(|g| g.is_match(rel_dir));
+        let excluded = exclude_globs.iter().any(|g| g.is_match(rel_dir));
+        if !included || excluded {
+            continue;
+        }
+        let Ok(header_str) = std::str::from_utf8(header) else {
+            continue;
+        };
+        let cols: Vec<&str> = header_str.split_whitespace().collect();
+        if cols.len() == 3 && cols[1] == "blob" && matches!(cols[0], "100644" | "100755") {
+            matched_pkg_jsons.push((rel_dir.to_owned(), cols[2].to_owned()));
+        }
+    }
+
+    let mut out = Vec::with_capacity(matched_pkg_jsons.len());
+    for (rel_dir, oid) in matched_pkg_jsons {
+        let name = run_hardened_git_no_replace(canonical_top, &["cat-file", "blob", &oid])
+            .ok()
+            .filter(|o| {
+                o.status.success()
+                    && o.stdout.len() as u64 <= lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
+            })
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|text| {
+                serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&text))
+                    .ok()
+            })
+            .and_then(|val| val.get("name").and_then(|v| v.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| rel_dir.clone());
+        out.push(BaseMemberRecord { rel_dir, name });
+    }
+    out.sort_by(|a, b| a.rel_dir.cmp(&b.rel_dir));
+    out
+}
+
+// ─── Shared Path Helpers ───────────────────────────────────────────
+
+fn to_posix_rel_path(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
 
 fn relative_posix_path(workspace_root: &Path, path: &Path) -> String {
     let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -1505,14 +2407,7 @@ fn relative_posix_path(workspace_root: &Path, path: &Path) -> String {
         .strip_prefix(workspace_root)
         .or_else(|_| path.strip_prefix(workspace_root))
         .unwrap_or(path);
-    let rendered = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
+    let rendered = to_posix_rel_path(rel);
     if rendered.is_empty() {
         ".".to_string()
     } else {
@@ -1546,48 +2441,6 @@ fn find_owning_member_index(member_rel_dirs: &[String], target_rel_posix: &str) 
     best.map(|(idx, _)| idx)
 }
 
-fn add_local_path_manifest_forward_edges(
-    workspace: &lpm_workspace::Workspace,
-    canonical_root: &Path,
-    member_rel_dirs: &[String],
-    adj: &mut [BTreeSet<usize>],
-) {
-    let dir_to_idx: HashMap<&str, usize> = member_rel_dirs
-        .iter()
-        .enumerate()
-        .map(|(idx, rel)| (rel.as_str(), idx))
-        .collect();
-
-    for (src_idx, member) in workspace.members.iter().enumerate() {
-        let all_deps = member
-            .package
-            .dependencies
-            .values()
-            .chain(member.package.dev_dependencies.values())
-            .chain(member.package.optional_dependencies.values())
-            .chain(member.package.peer_dependencies.values());
-        for spec in all_deps {
-            let local_rel = spec
-                .strip_prefix("link:")
-                .or_else(|| spec.strip_prefix("file:"));
-            let Some(local_rel) = local_rel else {
-                continue;
-            };
-            let target_dir = member.path.join(local_rel);
-            let Ok(canonical_target) = target_dir.canonicalize() else {
-                continue;
-            };
-            if !canonical_target.starts_with(canonical_root) {
-                continue;
-            }
-            let rel_posix = relative_posix_path(canonical_root, &canonical_target);
-            if let Some(&dst_idx) = dir_to_idx.get(rel_posix.as_str()) {
-                adj[src_idx].insert(dst_idx);
-            }
-        }
-    }
-}
-
 fn print_human_check(report: &WorkspaceCheckReport) {
     if report.success {
         println!(
@@ -1606,6 +2459,9 @@ fn print_human_check(report: &WorkspaceCheckReport) {
             "[policy_tampering] {}: {}",
             finding.code, finding.detail
         ));
+    }
+    for warning in &report.warnings {
+        install_ui::warn_untrusted(warning);
     }
     for v in &report.singleton_violations {
         println!(
@@ -1652,6 +2508,7 @@ fn print_human_check(report: &WorkspaceCheckReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
@@ -1674,7 +2531,7 @@ mod tests {
     }
 
     #[test]
-    fn boundaries_catch_manifest_bare_relative_subpath_and_reexport_violations() {
+    fn boundaries_catch_manifest_bare_relative_subpath_reexport_symlink_and_nested_pkg_bypass() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
@@ -1696,13 +2553,16 @@ deny = ["apps/*", "packages/ui"]
         .unwrap();
 
         let core = root.join("packages/core");
-        std::fs::create_dir_all(core.join("src")).unwrap();
+        std::fs::create_dir_all(core.join("src/bypass")).unwrap();
         std::fs::write(
             core.join("package.json"),
             r##"{
                 "name": "@acme/core",
                 "version": "1.0.0",
-                "dependencies": { "@acme/ui": "workspace:*" },
+                "dependencies": {
+                    "@acme/ui": "workspace:*",
+                    "aliased-web": "workspace:../../apps/web"
+                },
                 "imports": {
                     "#app-secret": "../../apps/web/src/secret.ts"
                 }
@@ -1716,7 +2576,15 @@ import { Button } from "@acme/ui";
 import { leak } from "../../../apps/web/src/leak";
 import { secret } from "#app-secret";
 export { forwarded } from "@acme/web";
+const dyn = () => import(`aliased-web`);
 "##,
+        )
+        .unwrap();
+        // Nested non-member `package.json` must NOT hide violations in governance mode.
+        std::fs::write(core.join("src/bypass/package.json"), r#"{"type":"module"}"#).unwrap();
+        std::fs::write(
+            core.join("src/bypass/sneaky.ts"),
+            "export { leak } from '../../../../apps/web/src/leak';\n",
         )
         .unwrap();
 
@@ -1757,10 +2625,17 @@ export { forwarded } from "@acme/web";
         assert!(edge_classes.contains("relative_import"), "{edge_classes:?}");
         assert!(edge_classes.contains("subpath_import"), "{edge_classes:?}");
         assert!(edge_classes.contains("re_export"), "{edge_classes:?}");
+        assert!(
+            report
+                .boundary_violations
+                .iter()
+                .any(|v| v.source_file == "packages/core/src/bypass/sneaky.ts"),
+            "nested non-member package.json must not hide boundary violations"
+        );
     }
 
     #[test]
-    fn against_base_catches_policy_tampering_even_when_head_rules_pass() {
+    fn against_base_catches_policy_tampering_workspace_eviction_and_git_replace() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init", "-b", "main"]);
@@ -1804,33 +2679,87 @@ deny = ["apps/*"]
             "export const app = true;\n",
         )
         .unwrap();
-        // Write minimal valid lockfile so singleton check has a lockfile to inspect.
-        lpm_lockfile::Lockfile::default()
+        lpm_lockfile::Lockfile::new()
             .write_all(&root.join("lpm.lock"))
             .unwrap();
 
         git(root, &["add", "."]);
         git(root, &["commit", "-m", "baseline"]);
 
-        // Agent weakens lpm.toml by removing singleton, relaxing circular rule,
-        // and removing boundary rule while leaving source clean under head rules.
+        // 1. Even with `lpm.toml` UNTOUCHED, evicting `packages/core` from
+        //    root `workspaces` must be flagged as `policy_tampering` AND its
+        //    violation must still be caught!
         std::fs::write(
-            root.join("lpm.toml"),
-            r#"
-[workspace.rules]
-singletons = []
-no-circular-workspace-deps = "warn"
-"#,
+            root.join("package.json"),
+            r#"{"name":"tamper-ws","private":true,"workspaces":["packages/*","!packages/core","apps/*"]}"#,
         )
         .unwrap();
-
+        std::fs::write(
+            root.join("packages/core/src/index.ts"),
+            "import { app } from '../../../apps/web/src/index';\nexport const ok = app;\n",
+        )
+        .unwrap();
         let ws = lpm_workspace::discover_workspace(root)
             .unwrap()
             .expect("workspace");
-        let report = evaluate_workspace_check(&ws, Some("HEAD")).unwrap();
+        let eviction_report = evaluate_workspace_check(&ws, Some("HEAD")).unwrap();
+        assert!(!eviction_report.success);
+        assert_eq!(eviction_report.error_code, Some("policy_tampering"));
+        assert!(
+            eviction_report
+                .policy_tampering
+                .iter()
+                .any(|f| f.code == "governed_member_removed_or_renamed"),
+            "{:#?}",
+            eviction_report.policy_tampering
+        );
+        assert!(
+            !eviction_report.boundary_violations.is_empty(),
+            "evicted base member must still be scanned under check(H, P_base)"
+        );
+
+        // 2. Restore package.json, then weaken lpm.toml + attempt `git replace`
+        //    against the baseline blob. `--no-replace-objects` must defeat it.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"tamper-ws","private":true,"workspaces":["packages/*","apps/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lpm.toml"),
+            "[workspace.rules]\nsingletons = []\nno-circular-workspace-deps = \"warn\"\n",
+        )
+        .unwrap();
+        let base_blob = String::from_utf8(
+            Command::new("git")
+                .args(["-C", root.to_str().unwrap(), "rev-parse", "HEAD:lpm.toml"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let weak_blob = String::from_utf8(
+            Command::new("git")
+                .args([
+                    "-C",
+                    root.to_str().unwrap(),
+                    "hash-object",
+                    "-w",
+                    "lpm.toml",
+                ])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        git(root, &["replace", base_blob.trim(), weak_blob.trim()]);
+
+        let ws2 = lpm_workspace::discover_workspace(root)
+            .unwrap()
+            .expect("workspace");
+        let report = evaluate_workspace_check(&ws2, Some("HEAD")).unwrap();
         assert!(!report.success);
         assert_eq!(report.error_code, Some("policy_tampering"));
-
         let codes: BTreeSet<&str> = report.policy_tampering.iter().map(|f| f.code).collect();
         assert!(codes.contains("singleton_removed"), "{codes:?}");
         assert!(codes.contains("rule_severity_relaxed"), "{codes:?}");
@@ -1840,7 +2769,7 @@ no-circular-workspace-deps = "warn"
     }
 
     #[test]
-    fn singletons_detect_version_peer_context_and_source_identity_splits() {
+    fn singletons_key_on_canonical_peer_edges_avoiding_bfs_path_false_alarms() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
@@ -1852,26 +2781,23 @@ no-circular-workspace-deps = "warn"
             root.join("lpm.toml"),
             r#"
 [workspace.rules]
-singletons = ["react", "@emotion/react"]
+singletons = ["react", "@emotion/react", "scheduler"]
 "#,
         )
         .unwrap();
         std::fs::create_dir_all(root.join("apps/a")).unwrap();
         std::fs::write(
             root.join("apps/a/package.json"),
-            r#"{"name":"@acme/a","version":"1.0.0"}"#,
+            r#"{"name":"@acme/a","version":"1.0.0","dependencies":{"react":"^18.0.0","@emotion/react":"^11.14.0","scheduler":"0.25.0"}}"#,
         )
         .unwrap();
         std::fs::create_dir_all(root.join("apps/b")).unwrap();
         std::fs::write(
             root.join("apps/b/package.json"),
-            r#"{"name":"@acme/b","version":"1.0.0"}"#,
+            r#"{"name":"@acme/b","version":"1.0.0","dependencies":{"react":"^19.0.0","@emotion/react":"^11.14.0","scheduler":"0.25.0"}}"#,
         )
         .unwrap();
 
-        // Build a v17 union lockfile containing:
-        // - `react`: two versions (18.3.1 vs 19.0.0) -> version split
-        // - `@emotion/react`: same version (11.14.0), two distinct peer-context instance IDs -> peer_context split
         let sri_a = format!(
             "sha512-{}",
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 64])
@@ -1883,6 +2809,10 @@ singletons = ["react", "@emotion/react"]
         let sri_c = format!(
             "sha512-{}",
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [3u8; 64])
+        );
+        let sri_s = format!(
+            "sha512-{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [4u8; 64])
         );
         let src_url = Some("registry+https://registry.npmjs.org".to_string());
         let react_18_id = lpm_common::PackageInstanceId::derive(
@@ -1897,6 +2827,29 @@ singletons = ["react", "@emotion/react"]
             "registry+https://registry.npmjs.org",
             "apps/b/react@19.0.0",
         );
+        // Same version, same source, ZERO peers, DIFFERENT instance_ids (BFS paths)
+        // -> MUST PASS (no false peer_context split!).
+        let sched_a_id = lpm_common::PackageInstanceId::derive(
+            "scheduler",
+            "0.25.0",
+            "registry+https://registry.npmjs.org",
+            "apps/a/scheduler@0.25.0",
+        );
+        let sched_b_id = lpm_common::PackageInstanceId::derive(
+            "scheduler",
+            "0.25.0",
+            "registry+https://registry.npmjs.org",
+            "apps/b/react-dom/scheduler@0.25.0",
+        );
+        // Same version, same source, SAME instance_id, DIFFERENT peer_edges
+        // -> MUST FAIL with `peer_context` split!
+        let shared_emo_id = lpm_common::PackageInstanceId::derive(
+            "@emotion/react",
+            "11.14.0",
+            "registry+https://registry.npmjs.org",
+            "root/@emotion/react@11.14.0",
+        );
+
         let mut lockfile = lpm_lockfile::Lockfile::new();
         let react_18 = lpm_lockfile::LockedPackage {
             name: "react".to_string(),
@@ -1914,24 +2867,28 @@ singletons = ["react", "@emotion/react"]
             instance_id: Some(react_19_id),
             ..Default::default()
         };
-        let emo_1_id = lpm_common::PackageInstanceId::derive(
-            "@emotion/react",
-            "11.14.0",
-            "registry+https://registry.npmjs.org",
-            "apps/a/react@18.3.1",
-        );
-        let emo_2_id = lpm_common::PackageInstanceId::derive(
-            "@emotion/react",
-            "11.14.0",
-            "registry+https://registry.npmjs.org",
-            "apps/b/react@19.0.0",
-        );
+        let sched_a = lpm_lockfile::LockedPackage {
+            name: "scheduler".to_string(),
+            version: "0.25.0".to_string(),
+            source: src_url.clone(),
+            integrity: Some(sri_s.clone()),
+            instance_id: Some(sched_a_id),
+            ..Default::default()
+        };
+        let sched_b = lpm_lockfile::LockedPackage {
+            name: "scheduler".to_string(),
+            version: "0.25.0".to_string(),
+            source: src_url.clone(),
+            integrity: Some(sri_s),
+            instance_id: Some(sched_b_id),
+            ..Default::default()
+        };
         let mut emo_1 = lpm_lockfile::LockedPackage {
             name: "@emotion/react".to_string(),
             version: "11.14.0".to_string(),
             source: src_url.clone(),
             integrity: Some(sri_c.clone()),
-            instance_id: Some(emo_1_id),
+            instance_id: Some(shared_emo_id),
             ..Default::default()
         };
         emo_1
@@ -1943,7 +2900,7 @@ singletons = ["react", "@emotion/react"]
             version: "11.14.0".to_string(),
             source: src_url.clone(),
             integrity: Some(sri_c),
-            instance_id: Some(emo_2_id),
+            instance_id: Some(shared_emo_id),
             ..Default::default()
         };
         emo_2
@@ -1954,6 +2911,7 @@ singletons = ["react", "@emotion/react"]
         let mut imp_a = lpm_lockfile::Lockfile::new();
         imp_a.add_package(react_18);
         imp_a.add_package(emo_1);
+        imp_a.add_package(sched_a);
         imp_a.root_resolutions.insert(
             "react".to_string(),
             lpm_lockfile::LockedRootResolution {
@@ -1966,9 +2924,18 @@ singletons = ["react", "@emotion/react"]
         imp_a.root_resolutions.insert(
             "@emotion/react".to_string(),
             lpm_lockfile::LockedRootResolution {
-                instance_id: Some(emo_1_id),
+                instance_id: Some(shared_emo_id),
                 package: "@emotion/react".to_string(),
                 version: "11.14.0".to_string(),
+                source: src_url.clone(),
+            },
+        );
+        imp_a.root_resolutions.insert(
+            "scheduler".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(sched_a_id),
+                package: "scheduler".to_string(),
+                version: "0.25.0".to_string(),
                 source: src_url.clone(),
             },
         );
@@ -1980,11 +2947,13 @@ singletons = ["react", "@emotion/react"]
             .extend([
                 ("react".to_string(), "^18.0.0".to_string()),
                 ("@emotion/react".to_string(), "^11.14.0".to_string()),
+                ("scheduler".to_string(), "0.25.0".to_string()),
             ]);
 
         let mut imp_b = lpm_lockfile::Lockfile::new();
         imp_b.add_package(react_19);
         imp_b.add_package(emo_2);
+        imp_b.add_package(sched_b);
         imp_b.root_resolutions.insert(
             "react".to_string(),
             lpm_lockfile::LockedRootResolution {
@@ -1997,9 +2966,18 @@ singletons = ["react", "@emotion/react"]
         imp_b.root_resolutions.insert(
             "@emotion/react".to_string(),
             lpm_lockfile::LockedRootResolution {
-                instance_id: Some(emo_2_id),
+                instance_id: Some(shared_emo_id),
                 package: "@emotion/react".to_string(),
                 version: "11.14.0".to_string(),
+                source: src_url.clone(),
+            },
+        );
+        imp_b.root_resolutions.insert(
+            "scheduler".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(sched_b_id),
+                package: "scheduler".to_string(),
+                version: "0.25.0".to_string(),
                 source: src_url,
             },
         );
@@ -2011,6 +2989,7 @@ singletons = ["react", "@emotion/react"]
             .extend([
                 ("react".to_string(), "^19.0.0".to_string()),
                 ("@emotion/react".to_string(), "^11.14.0".to_string()),
+                ("scheduler".to_string(), "0.25.0".to_string()),
             ]);
 
         lockfile.replace_importer("apps/a", imp_a).unwrap();
@@ -2022,14 +3001,21 @@ singletons = ["react", "@emotion/react"]
             .expect("workspace");
         let report = evaluate_workspace_check(&ws, None).unwrap();
         assert!(!report.success);
-        assert_eq!(report.singleton_violations.len(), 2);
-
+        // `scheduler` MUST NOT be flagged despite differing `instance_id`s!
+        assert!(
+            !report
+                .singleton_violations
+                .iter()
+                .any(|v| v.package == "scheduler"),
+            "different BFS-path instance_ids without peer splits must not fail: {:#?}",
+            report.singleton_violations
+        );
         let react_v = report
             .singleton_violations
             .iter()
             .find(|v| v.package == "react")
             .unwrap();
-        assert!(react_v.split_kinds.contains(&"version"));
+        assert_eq!(react_v.split_kinds, vec!["version"]);
         assert!(react_v.remediation.contains("19.0.0"));
 
         let emo_v = report
@@ -2037,7 +3023,7 @@ singletons = ["react", "@emotion/react"]
             .iter()
             .find(|v| v.package == "@emotion/react")
             .unwrap();
-        assert!(emo_v.split_kinds.contains(&"peer_context"));
+        assert_eq!(emo_v.split_kinds, vec!["peer_context"]);
         assert_eq!(emo_v.instances.len(), 2);
     }
 }
