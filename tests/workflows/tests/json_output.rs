@@ -2569,3 +2569,139 @@ fn focused_direct_sync_commands_verify_deps_and_install_fast_lane_enforce_focus_
         "invalid LPM_FOCUS must fail even when workspace sync-noop state is warm"
     );
 }
+
+#[test]
+fn workspace_impact_json_contract_traces_all_four_edges_and_focus_warning() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "impact-contract-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0","exports":{".":"./src/index.ts"}}"#,
+    );
+    project.write_file(
+        "packages/core/src/math.ts",
+        "export function add(a: number, b: number) { return a + b; }\n",
+    );
+    project.write_file(
+        "packages/core/src/index.ts",
+        "export { add } from './math';\n",
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"}}"#,
+    );
+    project.write_file(
+        "apps/web/src/app.ts",
+        "import { add } from '@acme/core';\nexport const result = add(1, 2);\n",
+    );
+    project.write_file(
+        "apps/admin/package.json",
+        r##"{
+            "name":"@acme/admin",
+            "version":"1.0.0",
+            "imports": {
+                "#core-math": "../../packages/core/src/math.ts"
+            }
+        }"##,
+    );
+    project.write_file(
+        "apps/admin/src/page.ts",
+        "import { add } from '#core-math';\nconsole.log(add(2, 3));\n",
+    );
+
+    lpm(&project)
+        .args(["workspace", "focus", "@acme/web"])
+        .assert()
+        .success();
+
+    let out = lpm(&project)
+        .args(["workspace", "impact", "packages/core/src/math.ts", "--json"])
+        .output()
+        .expect("run workspace impact");
+    assert!(
+        out.status.success(),
+        "workspace impact failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let env = parse_json_output(&out.stdout);
+    insta::assert_json_snapshot!(env, @r###"
+    {
+      "success": true,
+      "target": {
+        "path": "packages/core/src/math.ts",
+        "kind": "file",
+        "member": "@acme/core",
+        "member_path": "packages/core",
+        "exported_bindings": [
+          "add"
+        ]
+      },
+      "focus": {
+        "active": true,
+        "source": "file",
+        "filters": [
+          "@acme/web"
+        ],
+        "member_count": 2,
+        "workspace_member_count": 3,
+        "unchecked_dependents": []
+      },
+      "direct_importers": [
+        {
+          "file": "apps/admin/src/page.ts",
+          "member": "@acme/admin",
+          "line": 1,
+          "specifier": "#core-math",
+          "edge_kind": "static_import",
+          "via": "subpath_imports"
+        },
+        {
+          "file": "packages/core/src/index.ts",
+          "member": "@acme/core",
+          "line": 1,
+          "specifier": "./math",
+          "edge_kind": "re_export",
+          "via": "direct"
+        }
+      ],
+      "transitive_importers": [
+        {
+          "file": "apps/web/src/app.ts",
+          "member": "@acme/web",
+          "line": 1,
+          "specifier": "@acme/core",
+          "edge_kind": "static_import",
+          "via": "direct"
+        }
+      ],
+      "affected_members": [
+        {
+          "name": "@acme/admin",
+          "path": "apps/admin",
+          "reason": "direct_import",
+          "in_focus": false
+        },
+        {
+          "name": "@acme/web",
+          "path": "apps/web",
+          "reason": "transitive_import",
+          "in_focus": true
+        },
+        {
+          "name": "@acme/core",
+          "path": "packages/core",
+          "reason": "target",
+          "in_focus": true
+        }
+      ],
+      "recommended_verify": "lpm verify --filter @acme/admin --filter @acme/web --filter @acme/core --json",
+      "focus_warning": "active focus excludes 1 affected member(s) (@acme/admin). Expand with: lpm workspace focus '...@acme/core'"
+    }
+    "###);
+}

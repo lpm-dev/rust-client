@@ -42,17 +42,20 @@ pub(super) fn check(
         .chain(package.optional_dependencies.keys())
         .chain(package.peer_dependencies.keys())
         .map(String::as_str)
-        .chain(package.name.as_deref())
         .collect();
-    let mut missing = BTreeMap::new();
-    for import in &imports {
-        if let Some(name) = import.package_name.as_deref()
-            && !declared.contains(name)
-            && !lpm_common::node_builtins::is_runtime_builtin(&import.specifier)
-        {
-            missing.entry(name).or_insert(import);
-        }
-    }
+    let excluded: HashSet<&str> = package.name.as_deref().into_iter().collect();
+    let empty_installed = HashSet::new();
+    let analysis = crate::intelligence::analyze_phantom_deps_from_imports(
+        &imports,
+        &declared,
+        &excluded,
+        &empty_installed,
+    );
+    let missing: BTreeMap<&str, &crate::intelligence::PhantomImport> = analysis
+        .phantom_imports
+        .iter()
+        .map(|phantom| (phantom.package_name.as_str(), phantom))
+        .collect();
     if missing.is_empty() {
         return Ok(Some(imports));
     }
@@ -61,13 +64,13 @@ pub(super) fn check(
         missing.len(),
         project_dir.display()
     );
-    for (name, import) in missing.iter().take(10) {
+    for (name, phantom) in missing.iter().take(10) {
         use std::fmt::Write;
-        let file = import
+        let file = phantom
             .file
             .strip_prefix(project_dir)
-            .unwrap_or(import.file.as_ref());
-        let _ = write!(message, "\n  {name} ({}:{})", file.display(), import.line);
+            .unwrap_or(phantom.file.as_path());
+        let _ = write!(message, "\n  {name} ({}:{})", file.display(), phantom.line);
     }
     if missing.len() > 10 {
         use std::fmt::Write;

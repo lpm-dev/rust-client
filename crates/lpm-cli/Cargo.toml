@@ -23,6 +23,7 @@ lpm-cli-self-update = { workspace = true }
 lpm-cli-sessions = { workspace = true }
 lpm-cli-ui = { workspace = true }
 lpm-common = { workspace = true }
+lpm-ast = { workspace = true }
 lpm-auth = { workspace = true }
 lpm-http = { workspace = true }
 lpm-env = { workspace = true }

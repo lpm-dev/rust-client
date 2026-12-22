@@ -685,6 +685,9 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 } => Some(commands::workspace_cmd::run_focus(
                     &cwd, filters, *clear, *prune, cli.json,
                 )),
+                build_args::WorkspaceSubcommand::Impact { path } => {
+                    Some(commands::workspace_impact::run_impact(&cwd, path, cli.json))
+                }
             }
         }
         Commands::Sessions(args) => {

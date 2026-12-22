@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Hot install, rebuild, workspace resolution, linking, and security-policy core for lpm-cli"
 
 [dependencies]
+lpm-ast = { workspace = true }
 lpm-auth = { workspace = true }
 lpm-cli-approval = { workspace = true }
 lpm-cli-config = { workspace = true }
@@ -44,11 +45,6 @@ hex = { workspace = true }
 hmac = { workspace = true }
 indicatif = { workspace = true }
 memchr = "2"
-oxc_allocator = "=0.161.0"
-oxc_ast = "=0.161.0"
-oxc_ast_visit = "=0.161.0"
-oxc_parser = "=0.161.0"
-oxc_span = "=0.161.0"
 pathdiff = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }

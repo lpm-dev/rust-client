@@ -109,3 +109,4 @@ pub mod web_auth;
 pub mod whoami;
 pub mod whoami_ui;
 pub mod workspace_cmd;
+pub mod workspace_impact;
