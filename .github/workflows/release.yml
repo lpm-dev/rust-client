@@ -2143,7 +2143,7 @@ jobs:
       (needs.release-metadata.outputs.mode == 'candidate' || needs.release-metadata.outputs.mode == 'full')
     runs-on: ubuntu-latest
     environment: release
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       actions: read
       contents: write
@@ -2179,7 +2179,7 @@ jobs:
             lpm-linux-x64 lpm-linux-x64-musl lpm-linux-arm64 \
             lpm-win32-x64.exe lpm-win32-arm64.exe
           do
-            gzip -9 -n -c "$binary" > "$binary.gz"
+            gzip -n -c "$binary" > "$binary.gz"
           done
 
       - name: Generate SHA256SUMS.txt

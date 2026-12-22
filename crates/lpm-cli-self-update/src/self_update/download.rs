@@ -353,7 +353,8 @@ pub(super) fn unpack_staged_asset(
         .map_err(LpmError::Io)?;
     file.seek(std::io::SeekFrom::Start(0))
         .map_err(LpmError::Io)?;
-    let mut decoder = flate2::read::GzDecoder::new(file);
+    let mut decoder =
+        flate2::bufread::GzDecoder::new(std::io::BufReader::with_capacity(128 * 1024, file));
     let mut staged = StagedAssetWriter::beside(current_exe, max_bytes)?;
     let mut buffer = vec![0_u8; 128 * 1024];
     loop {

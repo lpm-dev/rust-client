@@ -500,7 +500,7 @@ test("releases ship a signed compressed copy beside each Linux and Windows binar
 }, () => {
   const release = new Map(jobsOf(read(".github/workflows/release.yml"))).get("release");
   const scripts = runScripts(release).map(({ script }) => script);
-  const compress = scripts.findIndex((script) => script.includes("gzip -9 -n -c"));
+  const compress = scripts.findIndex((script) => script.includes("gzip -n -c"));
   const checksums = scripts.findIndex((script) => script.includes("> SHA256SUMS.txt"));
   assert.ok(compress >= 0 && compress < checksums, "binaries must be compressed before they are listed");
 
@@ -543,6 +543,15 @@ test("releases ship a signed compressed copy beside each Linux and Windows binar
     assert.ok(Buffer.byteLength(manifest) < 4 * 1024);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the update check of the newest release serves every file an updater may ask for", () => {
+  const trust = read(".github/workflows/release-trust.yml");
+  const job = new Map(jobsOf(trust)).get("previous-stable-updates-to-newest");
+  const { script } = runScripts(job).find(({ script }) => script.includes("gh release download"));
+  for (const pattern of ["SHA256SUMS.txt", "SHA256SUMS.txt.sigstore", '"$ASSET"', '"$ASSET.gz"']) {
+    assert.ok(script.includes(`--pattern ${pattern}`), pattern);
   }
 });
 

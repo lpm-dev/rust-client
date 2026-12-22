@@ -3487,8 +3487,14 @@ fn install_staged_macos_bundle(
     Ok(())
 }
 
+/// Release files are checked against signed digests of the bytes GitHub
+/// serves, so the client must not decode a response a mirror labels as
+/// encoded, as it would a `.gz` file served with `Content-Encoding: gzip`.
 fn release_http_client() -> Result<reqwest::Client, LpmError> {
     lpm_http::artifact_download_client_builder()
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
         .build()
         .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))
 }
@@ -3675,8 +3681,10 @@ async fn stage_release_binary(
 ) -> Result<(StagedAsset, AttestationAudit), StagingFailure> {
     let compressed_name = format!("{binary_name}.gz");
     let staged = if release.entries.contains_key(&compressed_name) {
+        let mut archive = staging_anchor.as_os_str().to_owned();
+        archive.push(".gz");
         let compressed =
-            stage_listed_asset(client, version, &compressed_name, staging_anchor).await?;
+            stage_listed_asset(client, version, &compressed_name, Path::new(&archive)).await?;
         verify_release_asset_digest(release, compressed.sha256.clone(), &compressed_name)
             .map_err(StagingFailure::ReleaseVerification)?;
         unpack_staged_asset(
@@ -5703,6 +5711,37 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
             ensure_staged_file_unchanged(&staged.temporary, &staged.sha256).unwrap();
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_compressed_binary_is_checked_as_served_when_a_mirror_labels_it_an_encoding() {
+        let binary = b"release binary".repeat(1000);
+        let compressed = gzip(&binary);
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/download/v0.42.0/{COMPRESSED_BINARY}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(compressed.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let entries: [(&str, &[u8]); 2] =
+            [(RELEASE_BINARY, &binary), (COMPRESSED_BINARY, &compressed)];
+        stage_listed_binary(&server, &entries, |staged, _| {
+            let (staged, _) = staged.expect("the served bytes are the signed ones");
+            assert_eq!(staged.sha256, sha256_hex(&binary));
+        })
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            !requests[0].headers.contains_key("accept-encoding"),
+            "a server must not be asked to compress a release file"
+        );
     }
 
     #[tokio::test]

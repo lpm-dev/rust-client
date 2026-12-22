@@ -248,7 +248,8 @@ jobs:
           fi
           release="$RUNNER_TEMP/release"
           gh release download "v$target" --repo lpm-dev/rust-client --dir "$release" \
-            --pattern SHA256SUMS.txt --pattern SHA256SUMS.txt.sigstore --pattern "$ASSET"
+            --pattern SHA256SUMS.txt --pattern SHA256SUMS.txt.sigstore \
+            --pattern "$ASSET" --pattern "$ASSET.gz"
           gh release view "v$target" --repo lpm-dev/rust-client --json targetCommitish,publishedAt \
             > "$RUNNER_TEMP/release.json"
           {
