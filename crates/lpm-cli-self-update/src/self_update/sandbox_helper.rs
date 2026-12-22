@@ -565,7 +565,7 @@ async fn refresh_sandbox_helper(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::run_standalone_against_server;
+    use super::super::tests::{release_listing, run_standalone_against_server};
     use super::super::{
         create_staged_binary, finish_staged_binary, install_staged_binary_noting,
         release_http_client, sha256_hex,
@@ -976,24 +976,6 @@ mod tests {
             file_names_in(directory.path()),
             ["lpm-sandbox-helper.exe", "lpm-sandbox-helper.exe.previous"]
         );
-    }
-
-    fn release_listing(entries: &[(&str, &[u8])]) -> VerifiedReleaseManifest {
-        VerifiedReleaseManifest {
-            publisher: None,
-            workflow_path: None,
-            workflow_ref: None,
-            signed_at: lpm_common::Timestamp::now(),
-            log_index: 0,
-            log_id: String::new(),
-            leaf_cert_sha256: String::new(),
-            manifest_sha256: String::new(),
-            source_commit: String::new(),
-            entries: entries
-                .iter()
-                .map(|(name, contents)| ((*name).to_string(), sha256_hex(contents)))
-                .collect(),
-        }
     }
 
     #[tokio::test]

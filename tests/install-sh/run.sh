@@ -484,6 +484,75 @@ rm -rf "$fdir" "$CLEAN_PATH_DIR"
 build_clean_path
 pass "Linux x64 musl selects the musl artifact"
 
+# ── Case 3a: Linux installs the compressed binary a release lists ─
+# Serves a Linux x64 musl release from $fdir, whose manifest lists the binary
+# and its compressed copy, to an installer that can run gzip when $1 is 1.
+compressed_binary="lpm-linux-x64-musl"
+make_compressed_release() {
+  build_clean_path
+  rm -f "$CLEAN_PATH_DIR/uname"
+  printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n' > "$CLEAN_PATH_DIR/uname"
+  printf '#!/bin/sh\necho "musl libc (x86_64)" >&2\nexit 1\n' > "$CLEAN_PATH_DIR/ldd"
+  chmod +x "$CLEAN_PATH_DIR/uname" "$CLEAN_PATH_DIR/ldd"
+  if [ "$1" = "1" ]; then
+    ln -s "$(command -v gzip)" "$CLEAN_PATH_DIR/gzip"
+  fi
+  fdir="$(mktemp -d)"
+  printf '{"tag_name": "%s"}\n' "$FIXTURE_VERSION" > "$fdir/api.json"
+  fixture_executable 'compressed-binary-bytes' "$FIXTURE_VERSION" > "$fdir/$compressed_binary"
+  gzip -9 -n -c "$fdir/$compressed_binary" > "$fdir/$compressed_binary.gz"
+  (cd "$fdir" && $SHA_TOOL "$compressed_binary" "$compressed_binary.gz" > SHA256SUMS.txt)
+  printf 'dummy-sigstore-bundle' > "$fdir/SHA256SUMS.txt.sigstore"
+}
+run_compressed_release() {
+  trap 'stop_server' EXIT
+  start_server "$fdir"
+  run_install_sh
+  stop_server
+  trap - EXIT
+}
+
+make_compressed_release 1
+expected_binary="$(mktemp)"
+mv "$fdir/$compressed_binary" "$expected_binary"
+run_compressed_release
+[ "$RUN_RC" -eq 0 ] || fail "compressed install failed with exit $RUN_RC; out: $RUN_OUT"
+cmp -s "$expected_binary" "$RUN_INSTALL_DIR/lpm" || fail "compressed install did not install the unpacked binary"
+[ -x "$RUN_INSTALL_DIR/lpm" ] || fail "compressed install did not install an executable"
+[ "$(readlink "$RUN_INSTALL_DIR/lpx")" = "lpm" ] || fail "compressed install did not link lpx"
+rm -rf "$fdir" "$expected_binary" "$CLEAN_PATH_DIR"
+pass "Linux installs the compressed binary a release lists"
+
+make_compressed_release 1
+printf 'tampered' >> "$fdir/$compressed_binary.gz"
+run_compressed_release
+[ "$RUN_RC" -ne 0 ] || fail "a compressed binary other than the listed one was installed: $RUN_OUT"
+echo "$RUN_OUT" | grep -Fq "SHA-256 mismatch for $compressed_binary.gz" \
+  || fail "a tampered compressed binary was not refused by its checksum: $RUN_OUT"
+[ ! -e "$RUN_INSTALL_DIR/lpm" ] || fail "a tampered compressed binary was left installed"
+rm -rf "$fdir" "$CLEAN_PATH_DIR"
+pass "Linux refuses a compressed binary that isn't the listed one"
+
+make_compressed_release 1
+fixture_executable 'another-binary' "$FIXTURE_VERSION" > "$fdir/$compressed_binary"
+(cd "$fdir" && $SHA_TOOL "$compressed_binary" "$compressed_binary.gz" > SHA256SUMS.txt)
+run_compressed_release
+[ "$RUN_RC" -ne 0 ] || fail "a compressed binary that unpacks to another one was installed: $RUN_OUT"
+echo "$RUN_OUT" | grep -Eq "SHA-256 mismatch for $compressed_binary\$" \
+  || fail "the unpacked binary was not checked against its own checksum: $RUN_OUT"
+[ ! -e "$RUN_INSTALL_DIR/lpm" ] || fail "a compressed binary that unpacks to another one was left installed"
+rm -rf "$fdir" "$CLEAN_PATH_DIR"
+pass "Linux checks the unpacked binary against its own checksum"
+
+make_compressed_release 0
+rm -f "$fdir/$compressed_binary.gz"
+run_compressed_release
+[ "$RUN_RC" -eq 0 ] || fail "an installer without gzip did not fall back to the raw binary: $RUN_OUT"
+cmp -s "$fdir/$compressed_binary" "$RUN_INSTALL_DIR/lpm" || fail "an installer without gzip installed the wrong binary"
+rm -rf "$fdir" "$CLEAN_PATH_DIR"
+build_clean_path
+pass "Linux without gzip installs the raw binary"
+
 # ── Case 3: Linux ARM64 musl fails instead of selecting GNU ────
 rm -f "$CLEAN_PATH_DIR/uname"
 printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo aarch64 ;; esac\n' > "$CLEAN_PATH_DIR/uname"

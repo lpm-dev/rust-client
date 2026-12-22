@@ -2169,6 +2169,19 @@ jobs:
           set -euo pipefail
           find binaries -maxdepth 1 -type f -printf '%f\n' | sort
 
+      # `lpm self-update` and install.sh download these copies. The raw binaries
+      # stay for the versions that ask for them by name.
+      - name: Compress the Linux and Windows binaries
+        working-directory: binaries
+        run: |
+          set -euo pipefail
+          for binary in \
+            lpm-linux-x64 lpm-linux-x64-musl lpm-linux-arm64 \
+            lpm-win32-x64.exe lpm-win32-arm64.exe
+          do
+            gzip -9 -n -c "$binary" > "$binary.gz"
+          done
+
       - name: Generate SHA256SUMS.txt
         working-directory: binaries
         run: |
@@ -2176,8 +2189,10 @@ jobs:
           assets=(
             lpm-darwin-arm64.zip lpm-darwin-x64.zip
             lpm-linux-x64 lpm-linux-x64-musl lpm-linux-arm64
+            lpm-linux-x64.gz lpm-linux-x64-musl.gz lpm-linux-arm64.gz
             lpm-win32-x64.exe lpm-sandbox-helper-win32-x64.exe
             lpm-win32-arm64.exe lpm-sandbox-helper-win32-arm64.exe
+            lpm-win32-x64.exe.gz lpm-win32-arm64.exe.gz
           )
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           echo "Manifest contents:"

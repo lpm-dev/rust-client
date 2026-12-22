@@ -7,6 +7,8 @@ pub(super) enum StagedAssetError {
     /// The asset is larger than this updater accepts, which is the release's
     /// doing.
     TooLarge(LpmError),
+    /// The asset the release signed can't be unpacked.
+    Corrupt(LpmError),
     /// Downloading or staging it failed.
     Failed(LpmError),
 }
@@ -20,7 +22,9 @@ impl From<LpmError> for StagedAssetError {
 impl From<StagedAssetError> for LpmError {
     fn from(error: StagedAssetError) -> Self {
         match error {
-            StagedAssetError::TooLarge(error) | StagedAssetError::Failed(error) => error,
+            StagedAssetError::TooLarge(error)
+            | StagedAssetError::Corrupt(error)
+            | StagedAssetError::Failed(error) => error,
         }
     }
 }
@@ -28,7 +32,9 @@ impl From<StagedAssetError> for LpmError {
 impl std::fmt::Display for StagedAssetError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge(error) | Self::Failed(error) => error.fmt(formatter),
+            Self::TooLarge(error) | Self::Corrupt(error) | Self::Failed(error) => {
+                error.fmt(formatter)
+            }
         }
     }
 }
@@ -255,20 +261,65 @@ pub(super) fn ensure_staged_file_unchanged(
     Ok(())
 }
 
+/// Writes a staged binary while measuring and hashing it.
+struct StagedAssetWriter {
+    temporary: tempfile::NamedTempFile,
+    hasher: Sha256,
+    byte_len: usize,
+    max_bytes: usize,
+}
+
+impl StagedAssetWriter {
+    fn beside(current_exe: &std::path::Path, max_bytes: usize) -> Result<Self, LpmError> {
+        Ok(Self {
+            temporary: create_staged_binary(current_exe)?,
+            hasher: Sha256::new(),
+            byte_len: 0,
+            max_bytes,
+        })
+    }
+
+    /// Adds `chunk`, or returns `false`, adding nothing, when that would
+    /// exceed the cap.
+    fn append(&mut self, chunk: &[u8]) -> Result<bool, LpmError> {
+        use std::io::Write as _;
+
+        if self.byte_len.saturating_add(chunk.len()) > self.max_bytes {
+            return Ok(false);
+        }
+        self.temporary
+            .as_file_mut()
+            .write_all(chunk)
+            .map_err(|error| {
+                LpmError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("failed to write staged self-update binary: {error}"),
+                ))
+            })?;
+        self.hasher.update(chunk);
+        self.byte_len += chunk.len();
+        Ok(true)
+    }
+
+    fn finish(self) -> Result<StagedAsset, LpmError> {
+        Ok(StagedAsset {
+            temporary: finish_staged_binary(self.temporary)?,
+            byte_len: self.byte_len,
+            sha256: hex::encode(self.hasher.finalize()),
+        })
+    }
+}
+
 pub(super) async fn fetch_asset_to_staged_file(
     client: &reqwest::Client,
     url: &str,
     max_bytes: usize,
     current_exe: &std::path::Path,
 ) -> Result<Option<StagedAsset>, StagedAssetError> {
-    use std::io::Write as _;
-
     let Some(mut response) = fetch_bounded_response(client, url, max_bytes).await? else {
         return Ok(None);
     };
-    let mut temporary = create_staged_binary(current_exe)?;
-    let mut hasher = Sha256::new();
-    let mut byte_len = 0_usize;
+    let mut staged = StagedAssetWriter::beside(current_exe, max_bytes)?;
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         LpmError::Network(format!(
             "fetch {} body read failed: {}",
@@ -276,27 +327,59 @@ pub(super) async fn fetch_asset_to_staged_file(
             lpm_http::display_error(&error.without_url())
         ))
     })? {
-        if byte_len.saturating_add(chunk.len()) > max_bytes {
+        if !staged.append(&chunk)? {
             return Err(StagedAssetError::TooLarge(body_exceeded_cap(
                 url, max_bytes,
             )));
         }
-        temporary.as_file_mut().write_all(&chunk).map_err(|error| {
-            LpmError::Io(std::io::Error::new(
-                error.kind(),
-                format!("failed to write staged self-update binary: {error}"),
-            ))
-        })?;
-        hasher.update(&chunk);
-        byte_len += chunk.len();
     }
-    let temporary = finish_staged_binary(temporary)?;
+    Ok(Some(staged.finish()?))
+}
 
-    Ok(Some(StagedAsset {
-        temporary,
-        byte_len,
-        sha256: hex::encode(hasher.finalize()),
-    }))
+/// Unpacks `compressed`, a staged gzip file, into a staged binary beside
+/// `current_exe`. `name` is what errors call the compressed asset.
+pub(super) fn unpack_staged_asset(
+    compressed: &StagedAsset,
+    name: &str,
+    max_bytes: usize,
+    current_exe: &std::path::Path,
+) -> Result<StagedAsset, StagedAssetError> {
+    use std::io::{ErrorKind, Read as _, Seek as _};
+
+    let mut file = compressed
+        .temporary
+        .as_file()
+        .try_clone()
+        .map_err(LpmError::Io)?;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(LpmError::Io)?;
+    let mut decoder = flate2::read::GzDecoder::new(file);
+    let mut staged = StagedAssetWriter::beside(current_exe, max_bytes)?;
+    let mut buffer = vec![0_u8; 128 * 1024];
+    loop {
+        let read = match decoder.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Err(StagedAssetError::Corrupt(LpmError::SelfUpdate(format!(
+                    "`{name}` could not be unpacked: {error}"
+                ))));
+            }
+            Err(error) => return Err(StagedAssetError::Failed(LpmError::Io(error))),
+        };
+        if !staged.append(&buffer[..read])? {
+            return Err(StagedAssetError::TooLarge(LpmError::SelfUpdate(format!(
+                "`{name}` unpacks to more than the cap of {max_bytes} bytes — refusing it"
+            ))));
+        }
+    }
+    Ok(staged.finish()?)
 }
 
 #[cfg(test)]
@@ -445,6 +528,30 @@ mod tests {
             std::fs::read_dir(destination_dir.path()).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn unpacking_a_staged_asset_stops_at_the_size_cap_and_leaves_no_file() {
+        use std::io::Write as _;
+
+        const CAP: usize = 1024 * 1024;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&vec![0_u8; CAP + 1]).unwrap();
+        let downloads = tempdir().unwrap();
+        let mut compressed = StagedAssetWriter::beside(&downloads.path().join("lpm"), CAP).unwrap();
+        assert!(compressed.append(&encoder.finish().unwrap()).unwrap());
+        let compressed = compressed.finish().unwrap();
+        let destination = tempdir().unwrap();
+        let current_exe = destination.path().join("lpm");
+
+        let error = unpack_staged_asset(&compressed, "lpm-linux-x64.gz", CAP, &current_exe)
+            .expect_err("an archive that unpacks past the cap must be refused");
+        assert!(matches!(error, StagedAssetError::TooLarge(_)), "{error:?}");
+        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
+
+        let unpacked =
+            unpack_staged_asset(&compressed, "lpm-linux-x64.gz", CAP + 1, &current_exe).unwrap();
+        assert_eq!(unpacked.byte_len, CAP + 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

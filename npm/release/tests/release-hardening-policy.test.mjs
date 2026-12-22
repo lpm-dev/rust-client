@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
+import { gunzipSync } from "node:zlib";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
@@ -490,6 +492,57 @@ test("BOLT runs under its memory limit and stages the optimized binary only on s
     assert.equal(fs.readFileSync(path.join(root, "wrapped"), "utf8").match(/MemoryMax=13G/g)?.length, 2);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("releases ship a signed compressed copy beside each Linux and Windows binary", {
+  skip: process.platform === "win32" && "runs the release steps with bash",
+}, () => {
+  const release = new Map(jobsOf(read(".github/workflows/release.yml"))).get("release");
+  const scripts = runScripts(release).map(({ script }) => script);
+  const compress = scripts.findIndex((script) => script.includes("gzip -9 -n -c"));
+  const checksums = scripts.findIndex((script) => script.includes("> SHA256SUMS.txt"));
+  assert.ok(compress >= 0 && compress < checksums, "binaries must be compressed before they are listed");
+
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-release-assets-"));
+  try {
+    const binaries = [
+      "lpm-linux-x64", "lpm-linux-x64-musl", "lpm-linux-arm64", "lpm-win32-x64.exe", "lpm-win32-arm64.exe",
+    ];
+    const others = [
+      "lpm-darwin-arm64.zip", "lpm-darwin-x64.zip",
+      "lpm-sandbox-helper-win32-x64.exe", "lpm-sandbox-helper-win32-arm64.exe",
+    ];
+    for (const name of [...binaries, ...others]) fs.writeFileSync(path.join(directory, name), `bytes of ${name}`);
+    fs.mkdirSync(path.join(directory, "bin"));
+    fs.writeFileSync(
+      path.join(directory, "bin/sha256sum"),
+      '#!/bin/sh\nif [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum "$@"; fi\nexec shasum -a 256 "$@"\n',
+      { mode: 0o755 },
+    );
+    for (const script of [scripts[compress], scripts[checksums]]) {
+      const run = spawnSync("bash", ["-c", script], {
+        cwd: directory,
+        encoding: "utf8",
+        env: { PATH: `${directory}/bin:${process.env.PATH}` },
+      });
+      assert.equal(run.status, 0, run.stderr);
+    }
+    const manifest = fs.readFileSync(path.join(directory, "SHA256SUMS.txt"), "utf8");
+    const listed = new Map(manifest.trim().split("\n").map((line) => line.split("  ").reverse()));
+    assert.deepEqual(
+      [...listed.keys()].sort(),
+      [...binaries, ...others, ...binaries.map((name) => `${name}.gz`)].sort(),
+    );
+    for (const name of binaries) {
+      const compressed = fs.readFileSync(path.join(directory, `${name}.gz`));
+      assert.equal(gunzipSync(compressed).toString(), `bytes of ${name}`);
+      assert.equal(listed.get(`${name}.gz`), createHash("sha256").update(compressed).digest("hex"));
+    }
+    // Released updaters refuse a longer list.
+    assert.ok(Buffer.byteLength(manifest) < 4 * 1024);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
