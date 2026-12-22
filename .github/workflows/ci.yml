@@ -875,6 +875,11 @@ jobs:
       - name: npm release artifact tests
         run: node --test npm/release/tests/*.test.mjs
 
+      # Windows passes a program its own name inside the command line, so how
+      # the wrapper starts lpx has to run there.
+      - name: npm launcher tests
+        run: node --test npm/cli/tests/launcher.test.mjs
+
       # Release jobs download artifacts on this image, whose Git Bash is not
       # promised to carry Info-ZIP.
       - name: Fail-closed artifact downloads on Windows

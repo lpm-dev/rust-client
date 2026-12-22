@@ -25,7 +25,10 @@ where
     S: AsRef<OsStr>,
 {
     let mut iter = args.into_iter();
-    let _program = iter.next()?;
+    let program = iter.next()?;
+    if lpm_common::is_lpx_program(Some(program.as_ref())) {
+        return None;
+    }
     let cmd = iter.next()?;
     if cmd.as_ref() != OsStr::new("internal-cron-tick") {
         return None;
@@ -221,6 +224,11 @@ mod tests {
             Some((PathBuf::from("/tmp/home"), Some(1_781_517_600)))
         );
         assert_eq!(argv_fast_internal_cron_tick(["lpm", "cron", "list"]), None);
+        assert_eq!(
+            argv_fast_internal_cron_tick(["lpx", "internal-cron-tick", "--home", "/tmp/home"]),
+            None,
+            "lpx runs a package of that name"
+        );
         assert_eq!(
             argv_fast_internal_cron_tick(["lpm", "internal-cron-tick"]),
             None

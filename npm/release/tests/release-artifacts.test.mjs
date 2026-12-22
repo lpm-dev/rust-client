@@ -784,7 +784,7 @@ test("platform release manifest must match its declared operating system and arc
     version: "0.1.0",
     os: ["win32"],
     cpu: ["x64"],
-    files: ["lpm.exe", "lpx.exe", "lpm-sandbox-helper.exe"],
+    files: ["lpm.exe", "lpm-sandbox-helper.exe"],
   };
 
   assert.equal(manifestForRelease(source, "0.69.0", platform).version, "0.69.0");
@@ -792,6 +792,13 @@ test("platform release manifest must match its declared operating system and arc
     () => manifestForRelease({ ...source, os: ["linux"] }, "0.69.0", platform),
     /operating-system contract/,
   );
+});
+
+test("every platform package ships each release binary once", () => {
+  for (const platform of PLATFORM_PACKAGES) {
+    const artifacts = platform.binaries.map(entry => entry.artifact);
+    assert.deepEqual(artifacts, [...new Set(artifacts)], platform.packageName);
+  }
 });
 
 test("packed-file inventory expands declared directories without allowing traversal", () => {

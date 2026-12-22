@@ -1,4 +1,5 @@
 use crate::{commands, output, update_check};
+use lpm_common::is_lpx_program;
 
 use super::args::{Commands, InstallOmitCli};
 
@@ -78,12 +79,6 @@ fn canonicalize_self_update_probe_executable(
             "could not resolve the running executable during self-update preflight: {error}"
         ))
     })
-}
-
-fn is_lpx_program(program: Option<&std::ffi::OsStr>) -> bool {
-    program
-        .and_then(|value| std::path::Path::new(value).file_stem())
-        .is_some_and(|stem| stem == std::ffi::OsStr::new("lpx"))
 }
 
 fn is_valid_color_choice_str(value: &str) -> bool {
@@ -222,13 +217,7 @@ where
     I: IntoIterator<Item = std::ffi::OsString>,
 {
     let mut args: Vec<std::ffi::OsString> = args.into_iter().collect();
-    let Some(program) = args.first() else {
-        return args;
-    };
-    let Some(stem) = std::path::Path::new(program).file_stem() else {
-        return args;
-    };
-    if stem == std::ffi::OsStr::new("lpx") {
+    if is_lpx_program(args.first().map(AsRef::as_ref)) {
         args.insert(1, std::ffi::OsString::from("dlx"));
         return args;
     }

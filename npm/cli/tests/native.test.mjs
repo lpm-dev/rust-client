@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   LpmWrapperError,
+  PLATFORMS,
   detectLinuxLibc,
   platformKey,
   resolveNativeBinary,
@@ -132,20 +133,41 @@ test("resolveNativeBinary finds lpm.exe in the Windows ARM64 package", () => {
   assert.equal(resolved.source, "@lpm-registry/cli-win32-arm64");
 });
 
-test("resolveNativeBinary uses the macOS app bundle and preserves lpx fallback behavior", () => {
+test("resolveNativeBinary starts the one packaged binary as lpx on every platform", () => {
+  for (const [key, spec] of Object.entries(PLATFORMS)) {
+    const [platform, arch, musl] = key.split("-");
+    const root = makePackageTree(key);
+    const resolve = command =>
+      resolveNativeBinary({
+        command,
+        platform,
+        arch,
+        libc: musl,
+        requireFn: createFakeRequire(root),
+        env: {},
+      });
+    const lpm = resolve("lpm");
+    const lpx = resolve("lpx");
+
+    assert.equal(lpx.path, lpm.path, key);
+    assert.equal(lpx.source, spec.pkg);
+    assert.equal(lpm.argv0, undefined, key);
+    assert.equal(lpx.argv0, "lpx", key);
+    assert.deepEqual(lpx.argsPrefix, [], key);
+  }
+});
+
+test("resolveNativeBinary uses the executable inside the macOS app bundle", () => {
   const root = makePackageTree("darwin-arm64");
   const requireFn = createFakeRequire(root);
 
-  const resolve = command =>
-    resolveNativeBinary({
-      command,
-      platform: "darwin",
-      arch: "arm64",
-      requireFn,
-      env: {},
-    });
-  const lpm = resolve("lpm");
-  const lpx = resolve("lpx");
+  const lpm = resolveNativeBinary({
+    command: "lpm",
+    platform: "darwin",
+    arch: "arm64",
+    requireFn,
+    env: {},
+  });
 
   assert.equal(
     lpm.path,
@@ -160,9 +182,7 @@ test("resolveNativeBinary uses the macOS app bundle and preserves lpx fallback b
       "lpm-rs",
     ),
   );
-  assert.equal(lpx.path, lpm.path);
   assert.deepEqual(lpm.argsPrefix, []);
-  assert.deepEqual(lpx.argsPrefix, ["dlx"]);
 });
 
 test("LPM_BINARY_PATH bypasses package resolution", () => {
@@ -343,7 +363,7 @@ test("legacy lpx.js wrapper still preserves dlx argv behavior", () => {
 test("postinstall validates and hard-links unix binaries into bin targets", () => {
   const tree = makeInstallTree("linux-x64", {
     version: "1.2.3",
-    packageBinaryNames: ["lpm", "lpx"],
+    packageBinaryNames: ["lpm"],
   });
 
   const result = installNativeBinaries({
@@ -368,7 +388,7 @@ test("postinstall validates and hard-links unix binaries into bin targets", () =
     fs.statSync(path.join(tree.wrapperRoot, "bin", "lpm")).ino,
   );
   assert.equal(
-    fs.statSync(path.join(tree.packageDir, "lpx")).ino,
+    fs.statSync(path.join(tree.packageDir, "lpm")).ino,
     fs.statSync(path.join(tree.wrapperRoot, "bin", "lpx")).ino,
   );
   assert.equal(
@@ -384,7 +404,7 @@ test("postinstall validates and hard-links unix binaries into bin targets", () =
 test("postinstall stages the musl package on Linux x64 musl", () => {
   const tree = makeInstallTree("linux-x64-musl", {
     version: "1.2.3",
-    packageBinaryNames: ["lpm", "lpx"],
+    packageBinaryNames: ["lpm"],
   });
 
   const result = installNativeBinaries({
@@ -477,7 +497,7 @@ test("postinstall retains macOS launcher files for pnpm bin-link compatibility",
 test("postinstall keeps windows extensionless JS shims and stages local exe binaries", () => {
   const tree = makeInstallTree("win32-x64", {
     version: "3.0.0",
-    packageBinaryNames: ["lpm.exe", "lpx.exe"],
+    packageBinaryNames: ["lpm.exe"],
   });
 
   const result = installNativeBinaries({
@@ -507,16 +527,19 @@ test("postinstall keeps windows extensionless JS shims and stages local exe bina
     fs.readFileSync(path.join(tree.wrapperRoot, "bin", "lpx.js"), "utf8"),
     tree.legacyLpxShim,
   );
-  assert.equal(
-    fs.readFileSync(path.join(tree.wrapperRoot, "bin", "lpm.exe"), "utf8"),
-    fs.readFileSync(path.join(tree.packageDir, "lpm.exe"), "utf8"),
-  );
+  for (const command of ["lpm.exe", "lpx.exe"]) {
+    assert.equal(
+      fs.readFileSync(path.join(tree.wrapperRoot, "bin", command), "utf8"),
+      fs.readFileSync(path.join(tree.packageDir, "lpm.exe"), "utf8"),
+      command,
+    );
+  }
 });
 
 test("postinstall validation failure leaves JS shims in place", () => {
   const tree = makeInstallTree("linux-x64", {
     version: "4.0.0",
-    packageBinaryNames: ["lpm", "lpx"],
+    packageBinaryNames: ["lpm"],
   });
 
   assert.throws(
@@ -552,7 +575,7 @@ function makePackageTree(platform) {
     path.join(pkgDir, "package.json"),
     JSON.stringify({ name: `@lpm-registry/cli-${platform}`, version: "1.0.0" }),
   );
-  for (const name of ["lpm", "lpx", "lpm.exe", "lpx.exe"]) {
+  for (const name of ["lpm", "lpm.exe"]) {
     fs.writeFileSync(path.join(pkgDir, name), "");
   }
   const macOSExecutable = path.join(pkgDir, "LPM CLI.app", "Contents", "MacOS", "lpm-rs");

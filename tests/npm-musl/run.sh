@@ -14,14 +14,10 @@ cp -R "$repo_root/npm/cli" "$work_dir/cli"
 cp -R "$repo_root/npm/cli-linux-x64" "$work_dir/cli-linux-x64"
 cp -R "$repo_root/npm/cli-linux-x64-musl" "$work_dir/cli-linux-x64-musl"
 cp "$1" "$work_dir/cli-linux-x64/lpm"
-cp "$1" "$work_dir/cli-linux-x64/lpx"
 cp "$1" "$work_dir/cli-linux-x64-musl/lpm"
-cp "$1" "$work_dir/cli-linux-x64-musl/lpx"
 chmod +x \
   "$work_dir/cli-linux-x64/lpm" \
-  "$work_dir/cli-linux-x64/lpx" \
-  "$work_dir/cli-linux-x64-musl/lpm" \
-  "$work_dir/cli-linux-x64-musl/lpx"
+  "$work_dir/cli-linux-x64-musl/lpm"
 
 glibc_package=$(cd "$work_dir/cli-linux-x64" && npm pack --silent --pack-destination "$work_dir")
 musl_package=$(cd "$work_dir/cli-linux-x64-musl" && npm pack --silent --pack-destination "$work_dir")
@@ -48,4 +44,5 @@ test -d node_modules/@lpm-registry/cli-linux-x64-musl
 test ! -e node_modules/@lpm-registry/cli-linux-x64
 test "$(node -p "require('./node_modules/@lpm-registry/cli-linux-x64-musl/package.json').libc[0]")" = musl
 ./node_modules/.bin/lpm --version
+test "$(./node_modules/.bin/lpx --version)" = "$(./node_modules/.bin/lpm --version)"
 ./node_modules/.bin/lpx --help >/dev/null
