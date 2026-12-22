@@ -53,7 +53,7 @@ fn context_error(context: &str, msg: String) -> LpmError {
 /// top-level manifest object and strip the projected override keys from
 /// `publishConfig`.
 ///
-/// Fails closed if `publishConfig.files` is non-null and not an array of
+/// Fails closed if `publishConfig.files` is present and not an array of
 /// strings so a malformed override never silently drops an existing allowlist.
 /// Returns `Ok(true)` if `pkg` was modified.
 pub(crate) fn apply_publish_config_projection(

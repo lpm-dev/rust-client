@@ -10,7 +10,7 @@ let childProcessModule = null;
 let workerThreadsModule = null;
 function cryptoMod() {
   if (cryptoModule === null) {
-    cryptoModule = require("crypto");
+    cryptoModule = require("node:crypto");
   }
   return cryptoModule;
 }
@@ -139,12 +139,56 @@ function isExternalTsRunnerModuleSpec(spec) {
   return /(?:^|[\\/])node_modules[\\/](?:tsx|ts-node|@swc-node[\\/]register)(?:[\\/]|$)/.test(lower);
 }
 
-function isExternalTsRunner() {
-  const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
-  for (let i = 0; i < execArgv.length; i += 1) {
-    const arg = String(execArgv[i]);
-    if (arg === "--import" || arg === "--require" || arg === "-r" || arg === "--loader") {
-      if (i + 1 < execArgv.length && isExternalTsRunnerModuleSpec(execArgv[i + 1])) {
+function isExternalTsRunnerFlag(flag) {
+  return (
+    flag === "--import" ||
+    flag === "--require" ||
+    flag === "-r" ||
+    flag === "--loader" ||
+    flag === "--experimental-loader"
+  );
+}
+
+function tokenizeNodeOptions(raw) {
+  if (!raw || typeof raw !== "string") {
+    return [];
+  }
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < raw.length && quote === '"') {
+        i += 1;
+        current += raw[i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function argvHasExternalTsRunner(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (isExternalTsRunnerFlag(arg)) {
+      if (i + 1 < argv.length && isExternalTsRunnerModuleSpec(argv[i + 1])) {
         return true;
       }
       i += 1;
@@ -153,12 +197,25 @@ function isExternalTsRunner() {
     const eqIdx = arg.indexOf("=");
     if (eqIdx !== -1) {
       const flag = arg.slice(0, eqIdx);
-      if (flag === "--import" || flag === "--require" || flag === "-r" || flag === "--loader") {
-        if (isExternalTsRunnerModuleSpec(arg.slice(eqIdx + 1))) {
-          return true;
-        }
+      if (isExternalTsRunnerFlag(flag) && isExternalTsRunnerModuleSpec(arg.slice(eqIdx + 1))) {
+        return true;
       }
     }
+  }
+  return false;
+}
+
+function isExternalTsRunner() {
+  const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
+  if (argvHasExternalTsRunner(execArgv)) {
+    return true;
+  }
+  if (
+    typeof process.env.NODE_OPTIONS === "string" &&
+    process.env.NODE_OPTIONS.length > 0 &&
+    argvHasExternalTsRunner(tokenizeNodeOptions(process.env.NODE_OPTIONS))
+  ) {
+    return true;
   }
   const entry = typeof process.argv[1] === "string" ? process.argv[1].toLowerCase() : "";
   if (
@@ -1699,7 +1756,11 @@ function resolveSpecifier(specifier, parentURL) {
   if (specifier.startsWith("file:")) {
     return { fileUrl: specifier };
   }
-  if (specifier.startsWith("node:") || specifier.startsWith("data:")) {
+  if (
+    specifier.startsWith("node:") ||
+    specifier.startsWith("data:") ||
+    (typeof moduleApi.isBuiltin === "function" && moduleApi.isBuiltin(specifier))
+  ) {
     return null;
   }
 

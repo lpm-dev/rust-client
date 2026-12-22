@@ -277,6 +277,7 @@ pub async fn run(
             .map(
                 |preferred_versions| crate::commands::install::DedupeInstallOptions {
                     bypass_lockfile_reuse: false,
+                    reuse_fresh_lockfile: false,
                     pin_unchanged_locked_roots: false,
                     preferred_versions: Some(preferred_versions),
                     output_mode: crate::commands::install::InstallOutputMode::Full,
@@ -349,7 +350,7 @@ pub async fn run(
         false,        // reserve_stdout: deploy owns no stdio protocol channel
         Some(crate::commands::install::InstallCallerContext {
             route_table: Some(crate::commands::install::load_install_route_table(
-                &plan.output_dir,
+                &plan.member_dir,
                 client,
             )?),
             policy_project_dir: None,

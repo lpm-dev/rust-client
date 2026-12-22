@@ -1860,3 +1860,27 @@ async fn deploy_strict_frozen_and_provider_deploys_preserve_locked_registry_pins
         "provider deploy must preserve locked 1.0.0 pin, got:\n{provider_lock}"
     );
 }
+
+#[test]
+fn standalone_lpm_ts_file_execution_runs_without_lazy_crypto_recursion() {
+    let project = TempProject::empty(r#"{"name":"ts-exec-test","version":"1.0.0"}"#);
+    project.write_file(
+        "hello.ts",
+        "import crypto from 'crypto';\nconst tag: string = crypto.createHash('sha256').update('ok').digest('hex').slice(0, 8);\nconsole.log('TS_EXEC=' + tag);\n",
+    );
+    let output = lpm(&project)
+        .args(["hello.ts"])
+        .output()
+        .expect("run standalone TS file");
+    assert!(
+        output.status.success(),
+        "standalone TS exec failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TS_EXEC=2689367b"),
+        "expected standalone TS exec output, got: {stdout}"
+    );
+}

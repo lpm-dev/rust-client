@@ -80,11 +80,79 @@ fn collect_allowed_pins<'a>(
 }
 
 fn is_local_or_protocol_override_spec(spec: &str) -> bool {
-    spec.starts_with("workspace:")
-        || spec.starts_with("file:")
-        || spec.starts_with("link:")
-        || spec.starts_with("portal:")
-        || spec.starts_with("catalog:")
+    let trimmed = spec.trim();
+    trimmed.starts_with("workspace:")
+        || trimmed.starts_with("file:")
+        || trimmed.starts_with("link:")
+        || trimmed.starts_with("portal:")
+        || trimmed.starts_with("catalog:")
+        || trimmed.starts_with("patch:")
+}
+
+fn override_selector_target_name(selector: &str) -> &str {
+    let leaf = selector.rsplit('>').next().unwrap_or(selector).trim();
+    if let Some(rest) = leaf.strip_prefix('@') {
+        if let Some((scope_pkg, _)) = rest.split_once('@') {
+            &leaf[..scope_pkg.len() + 1]
+        } else {
+            leaf
+        }
+    } else {
+        leaf.split_once('@').map_or(leaf, |(name, _)| name)
+    }
+}
+
+fn expand_root_override_spec(
+    workspace_root_pkg: &lpm_workspace::PackageJson,
+    selector: &str,
+    raw_spec: &str,
+) -> Option<String> {
+    let trimmed = raw_spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = if let Some(ref_name) = trimmed.strip_prefix('$') {
+        let ref_spec = workspace_root_pkg
+            .dependencies
+            .get(ref_name)
+            .or_else(|| workspace_root_pkg.optional_dependencies.get(ref_name))
+            .or_else(|| workspace_root_pkg.dev_dependencies.get(ref_name))
+            .or_else(|| workspace_root_pkg.peer_dependencies.get(ref_name))?;
+        ref_spec.trim().to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let final_spec = if let Some(catalog_rest) = resolved.strip_prefix("catalog:") {
+        let catalog_name = catalog_rest.trim();
+        let pkg_name = if let Some(ref_name) = trimmed.strip_prefix('$') {
+            ref_name
+        } else {
+            override_selector_target_name(selector)
+        };
+        let entry = if catalog_name.is_empty() || catalog_name == "default" {
+            workspace_root_pkg
+                .catalogs
+                .get("default")
+                .and_then(|c| c.get(pkg_name))
+        } else {
+            workspace_root_pkg
+                .catalogs
+                .get(catalog_name)
+                .and_then(|c| c.get(pkg_name))
+        }?;
+        entry.trim().to_string()
+    } else {
+        resolved
+    };
+
+    if final_spec.is_empty()
+        || final_spec.starts_with('$')
+        || is_local_or_protocol_override_spec(&final_spec)
+    {
+        return None;
+    }
+    Some(final_spec)
 }
 
 fn propagate_workspace_root_overrides_to_output(
@@ -118,10 +186,13 @@ fn propagate_workspace_root_overrides_to_output(
                             source: &HashMap<String, String>,
                             changed: &mut bool| {
         for (key, value) in source {
-            if is_local_or_protocol_override_spec(value) || target.contains_key(key) {
+            if target.contains_key(key) {
                 continue;
             }
-            target.insert(key.clone(), serde_json::Value::String(value.clone()));
+            let Some(expanded) = expand_root_override_spec(workspace_root_pkg, key, value) else {
+                continue;
+            };
+            target.insert(key.clone(), serde_json::Value::String(expanded));
             *changed = true;
         }
     };
@@ -175,10 +246,14 @@ fn propagate_workspace_root_overrides_to_output(
                     let Some(spec) = value.as_str() else {
                         continue;
                     };
-                    if is_local_or_protocol_override_spec(spec) || map.contains_key(key) {
+                    if map.contains_key(key) {
                         continue;
                     }
-                    map.insert(key.clone(), serde_json::Value::String(spec.to_string()));
+                    let Some(expanded) = expand_root_override_spec(workspace_root_pkg, key, spec)
+                    else {
+                        continue;
+                    };
+                    map.insert(key.clone(), serde_json::Value::String(expanded));
                     changed = true;
                 }
             }
@@ -288,6 +363,8 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
                 "deploy: source must be inside a workspace (no workspace found)".into(),
             )
         })?;
+    propagate_workspace_root_overrides_to_output(&workspace.root_package, output_dir)?;
+
     let source_lockfile_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
     if !source_lockfile_path.is_file() {
         return Ok(None);
@@ -299,18 +376,15 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
             e,
         )
     })?;
-    if union.packages.is_empty()
-        && union.workspace_packages.is_empty()
-        && union.importers.is_empty()
-    {
-        return Ok(None);
-    }
 
     let member_key =
         workspace_importer_key(&workspace.root, member_dir).unwrap_or_else(|| ".".to_string());
     let source_lockfile = if union.has_workspace_projections() {
         if !union.importers.contains_key(&member_key) {
-            return Ok(None);
+            return Err(LpmError::Deploy(format!(
+                "deploy: workspace member `{member_key}` is not recorded in {}; run `lpm install` to update lpm.lock before deploying",
+                source_lockfile_path.display()
+            )));
         }
         union.project_importer(&member_key).map_err(|e| {
             lockfile_failure(
@@ -344,8 +418,6 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
             }
         }
     }
-
-    propagate_workspace_root_overrides_to_output(&workspace.root_package, output_dir)?;
 
     let (allowed_remote, allowed_local_tarballs) =
         collect_allowed_pins(std::iter::once(&source_lockfile).chain(provider_lockfiles.iter()));
@@ -472,13 +544,26 @@ pub(in crate::commands::deploy) fn write_pruned_deploy_lockfile_if_possible(
         output_dir,
         exact_schema,
     )?;
+    if !strict_frozen {
+        // Do not pre-write `output_dir/lpm.lock` when standalone frozen mode is
+        // unsafe: let standalone install resolve freshly with `preferred_versions`
+        // and then enforce exact pin verification afterwards.
+        return Ok(Some(PrunedDeployLockfile {
+            package_count: 0,
+            strict_frozen: false,
+            preferred_versions,
+            source_lock_path: source_lockfile_path,
+            allowed_remote,
+            allowed_local_tarballs,
+        }));
+    }
     pruned
         .write_all(&output_dir.join(lpm_lockfile::LOCKFILE_NAME))
         .map_err(|e| lockfile_failure("deploy: failed to write pruned lockfile", e))?;
 
     Ok(Some(PrunedDeployLockfile {
         package_count,
-        strict_frozen,
+        strict_frozen: true,
         preferred_versions,
         source_lock_path: source_lockfile_path,
         allowed_remote,
@@ -594,6 +679,33 @@ fn populate_deploy_root_importer(
         .lpm
         .as_ref()
         .is_some_and(|l| !l.patched_dependencies.is_empty());
+    let has_patch_protocol_override = snapshot
+        .overrides
+        .values()
+        .chain(snapshot.resolutions.values())
+        .chain(snapshot.pnpm_overrides.values())
+        .chain(snapshot.lpm_overrides.values())
+        .any(|spec| spec.trim().starts_with("patch:"));
+    let has_standalone_catalogs = !pkg.catalogs.is_empty();
+    let json_val_non_empty =
+        |v: &serde_json::Value| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty());
+    let has_standalone_peer_rules = pkg
+        .lpm
+        .as_ref()
+        .is_some_and(|l| !l.peer_dependency_rules.is_empty())
+        || pkg
+            .pnpm
+            .as_ref()
+            .is_some_and(|p| json_val_non_empty(&p.peer_dependency_rules));
+    let has_standalone_extensions = pkg
+        .lpm
+        .as_ref()
+        .and_then(|l| l.package_extensions.as_ref())
+        .is_some_and(json_val_non_empty)
+        || pkg
+            .pnpm
+            .as_ref()
+            .is_some_and(|p| json_val_non_empty(&p.package_extensions));
     let has_workspace_only_resolver_settings = source_importer.is_some_and(|src| {
         src.auto_install_peers
             .is_some_and(|v| v != effective_auto_install_peers)
@@ -614,6 +726,10 @@ fn populate_deploy_root_importer(
         || has_local_dep
         || has_workspace_only_resolver_settings
         || standalone_has_patches
+        || has_patch_protocol_override
+        || has_standalone_catalogs
+        || has_standalone_peer_rules
+        || has_standalone_extensions
         || !pruned.ambient_peer_installs.is_empty()
     {
         return Ok(false);

@@ -2753,6 +2753,7 @@ fn build_configured_local_bin_command(
         .as_ref()
         .map(crate::local_domains::configured_hostnames)
         .unwrap_or_default();
+    let workspace_ts_trusted = crate::exec::workspace_ts_runtime_trusted_env(project_dir);
     let broker_guard = crate::broker_session::BrokerRuntimeGuard::open_for_layers(
         project_dir,
         &resolved.canonical,
@@ -2763,7 +2764,7 @@ fn build_configured_local_bin_command(
         Some(&command_label),
         Some(&banner_hint),
         &local_domains,
-        &[],
+        &workspace_ts_trusted,
         env_vars.vars(),
         crate::broker_session::BrokerPolicy::Open,
     )?;

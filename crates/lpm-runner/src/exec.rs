@@ -607,111 +607,223 @@ fn read_manifest_json_if_ts_candidate(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw)).ok()
 }
 
+struct WorkspaceTsNode {
+    canon_dir: PathBuf,
+    deps: Vec<usize>,
+    root_direct_deps: Vec<usize>,
+    ts_state: OnceLock<(bool, bool)>,
+}
+
+struct CachedWorkspaceTsGraph {
+    workspace_root: PathBuf,
+    nodes: Vec<WorkspaceTsNode>,
+}
+
+impl CachedWorkspaceTsGraph {
+    fn from_workspace(workspace: &lpm_workspace::Workspace, workspace_root: PathBuf) -> Self {
+        let mut raw_nodes: Vec<(PathBuf, &lpm_workspace::PackageJson)> =
+            Vec::with_capacity(workspace.members.len() + 1);
+        raw_nodes.push((workspace_root.clone(), &workspace.root_package));
+        for member in &workspace.members {
+            raw_nodes.push((plain_canonical_path(&member.path), &member.package));
+        }
+
+        let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(raw_nodes.len());
+        let mut dir_to_idx: HashMap<&Path, usize> = HashMap::with_capacity(raw_nodes.len());
+        for (idx, (dir, pkg)) in raw_nodes.iter().enumerate() {
+            if let Some(name) = pkg.name.as_deref() {
+                name_to_idx.insert(name, idx);
+            }
+            dir_to_idx.insert(dir.as_path(), idx);
+        }
+
+        let resolve_dep_target = |owner_dir: &Path, dep_name: &str, spec: &str| -> Option<usize> {
+            let trimmed = spec.trim();
+            if let Some(rel) = trimmed
+                .strip_prefix("link:")
+                .or_else(|| trimmed.strip_prefix("file:"))
+                .or_else(|| trimmed.strip_prefix("portal:"))
+            {
+                let target = plain_canonical_path(&owner_dir.join(rel));
+                if let Some(&idx) = dir_to_idx.get(target.as_path()) {
+                    return Some(idx);
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("npm:") {
+                let target_name = if let Some(scoped) = rest.strip_prefix('@') {
+                    scoped
+                        .split_once('@')
+                        .map_or(rest, |(head, _)| &rest[..head.len() + 1])
+                } else {
+                    rest.split_once('@').map_or(rest, |(name, _)| name)
+                };
+                if let Some(&idx) = name_to_idx.get(target_name) {
+                    return Some(idx);
+                }
+            }
+            name_to_idx.get(dep_name).copied()
+        };
+
+        let mut nodes = Vec::with_capacity(raw_nodes.len());
+        for (idx, (dir, pkg)) in raw_nodes.iter().enumerate() {
+            let mut deps = Vec::new();
+            for (dep_name, spec) in pkg
+                .dependencies
+                .iter()
+                .chain(pkg.dev_dependencies.iter())
+                .chain(pkg.optional_dependencies.iter())
+                .chain(pkg.peer_dependencies.iter())
+            {
+                if let Some(dep_idx) = resolve_dep_target(dir, dep_name, spec)
+                    && dep_idx != idx
+                    && !deps.contains(&dep_idx)
+                {
+                    deps.push(dep_idx);
+                }
+            }
+            let root_direct_deps = if idx == 0 {
+                let mut direct = Vec::new();
+                for (dep_name, spec) in pkg
+                    .dependencies
+                    .iter()
+                    .chain(pkg.dev_dependencies.iter())
+                    .chain(pkg.optional_dependencies.iter())
+                {
+                    if let Some(dep_idx) = resolve_dep_target(dir, dep_name, spec)
+                        && dep_idx != 0
+                        && !direct.contains(&dep_idx)
+                    {
+                        direct.push(dep_idx);
+                    }
+                }
+                direct
+            } else {
+                Vec::new()
+            };
+            nodes.push(WorkspaceTsNode {
+                canon_dir: dir.clone(),
+                deps,
+                root_direct_deps,
+                ts_state: OnceLock::new(),
+            });
+        }
+
+        Self {
+            workspace_root,
+            nodes,
+        }
+    }
+
+    fn node_ts_flags(&self, idx: usize) -> (bool, bool) {
+        let node = &self.nodes[idx];
+        *node.ts_state.get_or_init(|| {
+            let Some(doc) = read_manifest_json_if_ts_candidate(&node.canon_dir) else {
+                return (false, false);
+            };
+            (
+                manifest_declares_executable_ts_entrypoint(&doc),
+                manifest_declares_executable_ts_bin(&doc),
+            )
+        })
+    }
+
+    fn project_is_eligible(&self, canonical_project: &Path) -> bool {
+        let start_idx = self
+            .nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, node)| {
+                canonical_project == node.canon_dir
+                    || canonical_project.starts_with(&node.canon_dir)
+            })
+            .max_by_key(|(_, node)| node.canon_dir.components().count())
+            .map_or(0, |(idx, _)| idx);
+
+        let mut visited = vec![false; self.nodes.len()];
+        let mut queue = VecDeque::new();
+        visited[start_idx] = true;
+        queue.push_back(start_idx);
+
+        while let Some(idx) = queue.pop_front() {
+            let (has_entry, has_bin) = self.node_ts_flags(idx);
+            if has_entry || has_bin {
+                return true;
+            }
+            for &dep_idx in &self.nodes[idx].deps {
+                if !visited[dep_idx] {
+                    visited[dep_idx] = true;
+                    queue.push_back(dep_idx);
+                }
+            }
+        }
+
+        if start_idx != 0 {
+            for &dep_idx in &self.nodes[0].root_direct_deps {
+                if !visited[dep_idx] {
+                    let (_, has_bin) = self.node_ts_flags(dep_idx);
+                    if has_bin {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+}
+
 fn eligible_workspace_root_for_project(project_dir: &Path) -> Option<PathBuf> {
-    static WORKSPACE_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+    static PROJECT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+    static GRAPH_CACHE: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<CachedWorkspaceTsGraph>>>> =
+        OnceLock::new();
+
     let canonical_project = plain_canonical_path(project_dir);
-    let cache = WORKSPACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
+    let project_cache = PROJECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = project_cache.lock()
         && let Some(cached) = guard.get(&canonical_project)
     {
         return cached.clone();
     }
 
-    let result = compute_eligible_workspace_root_for_project(project_dir, &canonical_project);
-    if let Ok(mut guard) = cache.lock() {
+    // Reuse a cached workspace graph for this workspace root so `lpm run --all`
+    // across N members discovers the workspace once instead of O(N) times.
+    let ws_root_hint = lpm_workspace::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .map(|p| plain_canonical_path(&p));
+    let graph_opt = if let Some(ws_root) = ws_root_hint {
+        let graph_cache = GRAPH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let existing = graph_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&ws_root).cloned());
+        if let Some(graph) = existing {
+            Some(graph)
+        } else {
+            let workspace = lpm_workspace::discover_workspace(&ws_root).ok().flatten()?;
+            let graph = std::sync::Arc::new(CachedWorkspaceTsGraph::from_workspace(
+                &workspace,
+                ws_root.clone(),
+            ));
+            if let Ok(mut guard) = graph_cache.lock() {
+                guard.insert(ws_root, std::sync::Arc::clone(&graph));
+            }
+            Some(graph)
+        }
+    } else {
+        None
+    };
+
+    let result = graph_opt.and_then(|graph| {
+        graph
+            .project_is_eligible(&canonical_project)
+            .then(|| graph.workspace_root.clone())
+    });
+    if let Ok(mut guard) = project_cache.lock() {
         guard.insert(canonical_project, result.clone());
     }
     result
-}
-
-fn compute_eligible_workspace_root_for_project(
-    project_dir: &Path,
-    canonical_project: &Path,
-) -> Option<PathBuf> {
-    let workspace = lpm_workspace::discover_workspace(project_dir).ok()??;
-    let workspace_root = plain_canonical_path(&workspace.root);
-
-    let mut nodes: Vec<(PathBuf, &lpm_workspace::PackageJson)> =
-        Vec::with_capacity(workspace.members.len() + 1);
-    nodes.push((workspace_root.clone(), &workspace.root_package));
-    for member in &workspace.members {
-        nodes.push((plain_canonical_path(&member.path), &member.package));
-    }
-
-    let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
-    for (idx, (_, pkg)) in nodes.iter().enumerate() {
-        if let Some(name) = pkg.name.as_deref() {
-            name_to_idx.insert(name, idx);
-        }
-    }
-
-    // Match the deepest workspace member containing `canonical_project`,
-    // falling back to the workspace root (index 0) only when `canonical_project`
-    // is the root itself or not inside any member directory.
-    let start_idx = nodes
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(_, (dir, _))| canonical_project == dir || canonical_project.starts_with(dir))
-        .max_by_key(|(_, (dir, _))| dir.components().count())
-        .map_or(0, |(idx, _)| idx);
-
-    // Walk only `project_dir`'s own transitive workspace dependency closure.
-    let mut visited = vec![false; nodes.len()];
-    let mut queue = VecDeque::new();
-    visited[start_idx] = true;
-    queue.push_back(start_idx);
-
-    while let Some(idx) = queue.pop_front() {
-        let (dir, pkg) = &nodes[idx];
-        if let Some(doc) = read_manifest_json_if_ts_candidate(dir)
-            && (manifest_declares_executable_ts_entrypoint(&doc)
-                || manifest_declares_executable_ts_bin(&doc))
-        {
-            return Some(workspace_root);
-        }
-        for dep_name in pkg
-            .dependencies
-            .keys()
-            .chain(pkg.dev_dependencies.keys())
-            .chain(pkg.optional_dependencies.keys())
-            .chain(pkg.peer_dependencies.keys())
-        {
-            if let Some(&dep_idx) = name_to_idx.get(dep_name.as_str())
-                && !visited[dep_idx]
-            {
-                visited[dep_idx] = true;
-                queue.push_back(dep_idx);
-            }
-        }
-    }
-
-    // Root-installed workspace CLI tools are exposed on `PATH` via
-    // `workspace_root/node_modules/.bin`, so check root's direct workspace
-    // dependencies specifically for executable `.ts` bins without leaking
-    // non-bin library exports from root to unrelated plain-JS members.
-    if start_idx != 0 {
-        let (_, root_pkg) = &nodes[0];
-        for dep_name in root_pkg
-            .dependencies
-            .keys()
-            .chain(root_pkg.dev_dependencies.keys())
-            .chain(root_pkg.optional_dependencies.keys())
-        {
-            if let Some(&dep_idx) = name_to_idx.get(dep_name.as_str())
-                && !visited[dep_idx]
-            {
-                let (dir, _) = &nodes[dep_idx];
-                if let Some(doc) = read_manifest_json_if_ts_candidate(dir)
-                    && manifest_declares_executable_ts_bin(&doc)
-                {
-                    return Some(workspace_root);
-                }
-            }
-        }
-    }
-
-    None
 }
 
 /// Build trusted environment variables to preload LPM's embedded OXC
@@ -801,6 +913,9 @@ fn manifest_declares_executable_ts_entrypoint(doc: &serde_json::Value) -> bool {
     }
     obj.get("exports")
         .is_some_and(json_exports_contains_executable_ts)
+        || obj
+            .get("imports")
+            .is_some_and(json_exports_contains_executable_ts)
 }
 
 const NODE_SELECTABLE_CONDITIONS: &[&str] = &[
@@ -817,16 +932,45 @@ fn json_exports_contains_executable_ts(value: &serde_json::Value) -> bool {
         serde_json::Value::String(s) => is_executable_ts_path(s),
         serde_json::Value::Array(items) => items.iter().any(json_exports_contains_executable_ts),
         serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
-            (k.starts_with('.') || NODE_SELECTABLE_CONDITIONS.contains(&k.as_str()))
+            (k.starts_with('.')
+                || k.starts_with('#')
+                || NODE_SELECTABLE_CONDITIONS.contains(&k.as_str()))
                 && json_exports_contains_executable_ts(v)
         }),
         _ => false,
     }
 }
 
+fn percent_decode_ascii_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
 fn is_executable_ts_path(raw: &str) -> bool {
     let path_only = raw.trim().split(['?', '#']).next().unwrap_or("");
-    let lower = path_only.to_ascii_lowercase();
+    let decoded = if path_only.contains('%') {
+        std::borrow::Cow::Owned(percent_decode_ascii_path(path_only))
+    } else {
+        std::borrow::Cow::Borrowed(path_only)
+    };
+    let lower = decoded.to_ascii_lowercase();
     if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
         return false;
     }
