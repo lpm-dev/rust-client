@@ -4159,6 +4159,7 @@ fn detect_platform() -> Result<(&'static str, &'static str), LpmError> {
         std::env::consts::OS,
         std::env::consts::ARCH,
         resolve_linux_libc(EXECUTABLE_LINUX_LIBC, lpm_common::platform::detect_libc()),
+        lpm_common::platform::translated_by_rosetta(),
     )
 }
 
@@ -4196,9 +4197,11 @@ fn detect_platform_for(
     os: &str,
     arch: &str,
     libc: Option<&str>,
+    translated_by_rosetta: bool,
 ) -> Result<(&'static str, &'static str), LpmError> {
     match (os, arch) {
         ("macos", "aarch64") => Ok(("darwin-arm64", "")),
+        ("macos", "x86_64") if translated_by_rosetta => Ok(("darwin-arm64", "")),
         ("macos", "x86_64") => Ok(("darwin-x64", "")),
         ("linux", "x86_64") if libc == Some("musl") => Ok(("linux-x64-musl", "")),
         ("linux", "x86_64") => Ok(("linux-x64", "")),
@@ -4282,9 +4285,25 @@ mod tests {
     }
 
     #[test]
+    fn detect_platform_migrates_rosetta_macos_x64_to_darwin_arm64() {
+        assert_eq!(
+            detect_platform_for("macos", "x86_64", None, true).unwrap(),
+            ("darwin-arm64", "")
+        );
+    }
+
+    #[test]
+    fn detect_platform_keeps_native_intel_macos_on_darwin_x64() {
+        assert_eq!(
+            detect_platform_for("macos", "x86_64", None, false).unwrap(),
+            ("darwin-x64", "")
+        );
+    }
+
+    #[test]
     fn detect_platform_selects_musl_asset_on_linux_x64_musl() {
         assert_eq!(
-            detect_platform_for("linux", "x86_64", Some("musl")).unwrap(),
+            detect_platform_for("linux", "x86_64", Some("musl"), false).unwrap(),
             ("linux-x64-musl", "")
         );
     }
@@ -4292,24 +4311,24 @@ mod tests {
     #[test]
     fn detect_platform_preserves_gnu_asset_on_linux_x64_glibc() {
         assert_eq!(
-            detect_platform_for("linux", "x86_64", Some("glibc")).unwrap(),
+            detect_platform_for("linux", "x86_64", Some("glibc"), false).unwrap(),
             ("linux-x64", "")
         );
     }
 
     #[test]
     fn detect_platform_rejects_linux_arm64_musl_without_release_asset() {
-        assert!(detect_platform_for("linux", "aarch64", Some("musl")).is_err());
+        assert!(detect_platform_for("linux", "aarch64", Some("musl"), false).is_err());
     }
 
     #[test]
     fn detect_platform_selects_the_windows_asset_for_each_architecture() {
         assert_eq!(
-            detect_platform_for("windows", "x86_64", None).unwrap(),
+            detect_platform_for("windows", "x86_64", None, false).unwrap(),
             ("win32-x64", ".exe")
         );
         assert_eq!(
-            detect_platform_for("windows", "aarch64", None).unwrap(),
+            detect_platform_for("windows", "aarch64", None, false).unwrap(),
             ("win32-arm64", ".exe")
         );
     }

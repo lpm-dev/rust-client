@@ -12,6 +12,7 @@ import {
   detectLinuxLibc,
   platformKey,
   resolveNativeBinary,
+  resolveRosetta,
 } from "../bin/native.js";
 
 export { UnsupportedMacosError };
@@ -41,6 +42,7 @@ export function installNativeBinaries(options = {}) {
   const fsModule = options.fsModule ?? fs;
   const spawnSyncFn = options.spawnSyncFn ?? spawnSync;
   const logFn = options.logFn ?? console.log;
+  const warnFn = options.warnFn ?? console.warn;
   const validateTimeoutMs =
     options.validateTimeoutMs ?? defaultValidateTimeoutMs;
   const geteuid =
@@ -64,6 +66,7 @@ export function installNativeBinaries(options = {}) {
     return { status: "unsupported", platform: key, optimized: [] };
   }
 
+  const rosetta = resolveRosetta({ platform, arch, rosetta: options.rosetta });
   const expectedVersion = readWrapperVersion(wrapperRoot, fsModule);
   const lpmBinary = resolveNativeBinary({
     command: "lpm",
@@ -71,6 +74,7 @@ export function installNativeBinaries(options = {}) {
     arch,
     libc,
     osRelease: options.osRelease,
+    rosetta,
     env,
     requireFn,
   });
@@ -95,6 +99,7 @@ export function installNativeBinaries(options = {}) {
             arch,
             libc,
             osRelease: options.osRelease,
+            rosetta,
             env,
             requireFn,
           });
@@ -115,14 +120,35 @@ export function installNativeBinaries(options = {}) {
     });
   }
 
+  const resolvedPlatform = lpmBinary.platformKey ?? key;
+  const resolvedPackage = lpmBinary.source === "env" ? spec.pkg : lpmBinary.source;
+
   if (retainLauncherShims) {
     logFn(
-      `[lpm] Validated native binary from ${spec.pkg}; retaining pnpm-compatible launchers.`,
+      `[lpm] Validated native binary from ${resolvedPackage}; retaining pnpm-compatible launchers.`,
     );
   } else {
-    logFn(`[lpm] Installed native binary from ${spec.pkg}`);
+    logFn(`[lpm] Installed native binary from ${resolvedPackage}`);
   }
-  return { status: "installed", platform: key, package: spec.pkg, optimized };
+
+  if (rosetta && resolvedPlatform === "darwin-x64") {
+    const reinstallCommand = retainLauncherShims
+      ? "pnpm add -g --cpu=arm64 @lpm-registry/cli"
+      : "npm install -g --cpu=arm64 @lpm-registry/cli";
+    warnFn(
+      "[lpm] Warning: installed the Intel (x64) LPM binary because Node.js is running under Rosetta on Apple Silicon.",
+    );
+    warnFn(
+      `[lpm] Switch to an Apple Silicon Node.js build, or reinstall with: ${reinstallCommand}`,
+    );
+  }
+
+  return {
+    status: "installed",
+    platform: resolvedPlatform,
+    package: resolvedPackage,
+    optimized,
+  };
 }
 
 export function shouldRetainLauncherShims({ platform, env = process.env } = {}) {

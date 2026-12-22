@@ -81,6 +81,44 @@ export function detectLinuxLibc(
   return report.header?.glibcVersionRuntime ? "glibc" : "musl";
 }
 
+export function isTranslatedByRosetta({
+  platform = process.platform,
+  arch = os.arch(),
+  spawnSyncFn = spawnSync,
+} = {}) {
+  if (platform !== "darwin" || arch !== "x64") {
+    return false;
+  }
+  const result = spawnSyncFn("/usr/sbin/sysctl", ["-in", "sysctl.proc_translated"], {
+    stdio: ["ignore", "pipe", "ignore"],
+    encoding: "utf8",
+    timeout: 1_000,
+  });
+  return (
+    !result.error &&
+    result.status === 0 &&
+    String(result.stdout ?? "").trim() === "1"
+  );
+}
+
+export function resolveRosetta({
+  platform = process.platform,
+  arch = os.arch(),
+  rosetta,
+  spawnSyncFn = spawnSync,
+} = {}) {
+  if (rosetta !== undefined) {
+    return Boolean(rosetta);
+  }
+  if (platform !== "darwin" || arch !== "x64") {
+    return false;
+  }
+  if (platform !== process.platform || arch !== os.arch()) {
+    return false;
+  }
+  return isTranslatedByRosetta({ platform, arch, spawnSyncFn });
+}
+
 export function resolveNativeBinary(options = {}) {
   const command = options.command ?? "lpm";
   const env = options.env ?? process.env;
@@ -113,37 +151,65 @@ export function resolveNativeBinary(options = {}) {
     );
   }
 
-  let packageJsonPath;
-  try {
-    packageJsonPath = requireFn.resolve(`${spec.pkg}/package.json`);
-  } catch (error) {
+  const rosetta = resolveRosetta({
+    platform,
+    arch,
+    rosetta: options.rosetta,
+  });
+  const candidateKeys =
+    rosetta && key === "darwin-x64" ? ["darwin-arm64", "darwin-x64"] : [key];
+
+  let lastError;
+  for (const candidateKey of candidateKeys) {
+    const candidateSpec = PLATFORMS[candidateKey];
+    let packageJsonPath;
+    try {
+      packageJsonPath = requireFn.resolve(`${candidateSpec.pkg}/package.json`);
+    } catch (error) {
+      lastError = error;
+      continue;
+    }
+
+    const binaryPath = path.join(path.dirname(packageJsonPath), candidateSpec.binary);
+    if (!fs.existsSync(binaryPath)) {
+      throw new LpmWrapperError(
+        `Native package ${candidateSpec.pkg} is installed, but ${candidateSpec.binary} is missing.`,
+        ["Reinstall LPM with `npm install -g @lpm-registry/cli`."],
+      );
+    }
+
+    return {
+      path: binaryPath,
+      source: candidateSpec.pkg,
+      platformKey: candidateKey,
+      // One binary serves both commands: LPM runs as lpx when started under that
+      // name. A `dlx` prefix would make `lpx --version` an option of `lpm dlx`.
+      argv0: command === "lpx" ? "lpx" : undefined,
+      argsPrefix: [],
+    };
+  }
+
+  if (rosetta && key === "darwin-x64") {
     throw new LpmWrapperError(
-      `Native package ${spec.pkg} is not installed.`,
+      `Native package ${PLATFORMS["darwin-arm64"].pkg} (or ${spec.pkg}) is not installed.`,
       [
-        "Reinstall with optional dependencies enabled:",
-        "  npm install -g @lpm-registry/cli",
+        "Reinstall with optional dependencies enabled (or force the Apple Silicon package under Rosetta Node):",
+        "  npm install -g --cpu=arm64 @lpm-registry/cli",
         "If you used --omit=optional, --no-optional, or a package-manager policy that blocks optional dependencies, remove that setting.",
       ],
-      error,
+      lastError,
     );
   }
 
-  const binaryPath = path.join(path.dirname(packageJsonPath), spec.binary);
-  if (!fs.existsSync(binaryPath)) {
-    throw new LpmWrapperError(
-      `Native package ${spec.pkg} is installed, but ${spec.binary} is missing.`,
-      ["Reinstall LPM with `npm install -g @lpm-registry/cli`."],
-    );
-  }
-
-  return {
-    path: binaryPath,
-    source: spec.pkg,
-    // One binary serves both commands: LPM runs as lpx when started under that
-    // name. A `dlx` prefix would make `lpx --version` an option of `lpm dlx`.
-    argv0: command === "lpx" ? "lpx" : undefined,
-    argsPrefix: [],
-  };
+  throw new LpmWrapperError(
+    `Native package ${spec.pkg} is not installed.`,
+    [
+      "Reinstall with optional dependencies enabled:",
+      "  npm install -g @lpm-registry/cli",
+      "If you used --omit=optional, --no-optional, or a package-manager policy that blocks optional dependencies, remove that setting.",
+    ],
+    lastError,
+  );
 }
 
 export function runNativeCommand(command) {
