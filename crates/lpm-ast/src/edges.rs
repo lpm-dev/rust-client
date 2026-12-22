@@ -820,7 +820,7 @@ fn normalize_relative_segments(base_dir: &str, rel_spec: &str) -> Option<String>
 /// Resolve a relative specifier against a physical `canonical_workspace_root`,
 /// catching bounce-back paths (`../../../../<repo-name>/apps/web/src/secret`)
 /// that leave and re-enter the workspace root.
-fn resolve_relative_with_bounce_back(
+pub fn resolve_relative_with_bounce_back(
     canonical_workspace_root: &Path,
     base_dir_rel: &str,
     rel_spec: &str,
@@ -3964,19 +3964,11 @@ type PackageEdgeMetadata = (
     Vec<String>,
 );
 
-fn parse_package_json_edge_metadata(
-    json_text: &str,
+/// Extract `package.json#imports` mappings from an already-parsed JSON object.
+pub fn parse_subpath_imports_from_json_value(
+    value: &serde_json::Value,
     strict: bool,
-) -> io::Result<PackageEdgeMetadata> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_text) else {
-        if strict {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed package.json",
-            ));
-        }
-        return Ok((HashMap::new(), None, Vec::new()));
-    };
+) -> io::Result<HashMap<String, Option<Vec<String>>>> {
     let mut subpath_imports = HashMap::new();
     if let Some(imports) = value.get("imports").and_then(serde_json::Value::as_object) {
         for (key, target_value) in imports {
@@ -4006,6 +3998,23 @@ fn parse_package_json_edge_metadata(
             }
         }
     }
+    Ok(subpath_imports)
+}
+
+fn parse_package_json_edge_metadata(
+    json_text: &str,
+    strict: bool,
+) -> io::Result<PackageEdgeMetadata> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        if strict {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed package.json",
+            ));
+        }
+        return Ok((HashMap::new(), None, Vec::new()));
+    };
+    let subpath_imports = parse_subpath_imports_from_json_value(&value, strict)?;
 
     let package_exports = value.get("exports").and_then(|v| {
         matches!(
