@@ -140,46 +140,47 @@ pub fn run_focus(
         })?;
     let graph = WorkspaceGraph::from_workspace(&workspace);
 
-    let (action, resolved, pruned_members, env_override_active) = if clear {
+    let (action, resolved, report_graph, pruned_members, env_override_active) = if clear {
         crate::workspace_focus::clear_focus_file(&workspace.root)?;
         let current = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
         let env_override =
             (current.source == crate::workspace_focus::FocusSource::Env).then_some(true);
-        ("clear", current, Vec::new(), env_override)
+        ("clear", current, graph, Vec::new(), env_override)
     } else if !filters.is_empty() {
         let written = crate::workspace_focus::write_focus_file(&workspace, &graph, filters)?;
         let effective = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
         let env_override =
             (effective.source == crate::workspace_focus::FocusSource::Env).then_some(true);
-        let pruned = if prune {
-            prune_with_install_lock(&workspace.root)?
+        if prune {
+            let (fresh_graph, fresh_focus, pruned) = prune_with_install_lock(&workspace.root)?;
+            let post_env_override =
+                (fresh_focus.source == crate::workspace_focus::FocusSource::Env).then_some(true);
+            ("set", fresh_focus, fresh_graph, pruned, post_env_override)
         } else {
-            Vec::new()
-        };
-        let shown = if env_override.is_some() {
-            effective
-        } else {
-            written
-        };
-        ("set", shown, pruned, env_override)
+            let shown = if env_override.is_some() {
+                effective
+            } else {
+                written
+            };
+            ("set", shown, graph, Vec::new(), env_override)
+        }
+    } else if prune {
+        let (fresh_graph, fresh_focus, pruned) = prune_with_install_lock(&workspace.root)?;
+        let env_override =
+            (fresh_focus.source == crate::workspace_focus::FocusSource::Env).then_some(true);
+        ("prune", fresh_focus, fresh_graph, pruned, env_override)
     } else {
         let current = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
-        let pruned = if prune {
-            prune_with_install_lock(&workspace.root)?
-        } else {
-            Vec::new()
-        };
-        let action = if prune { "prune" } else { "show" };
         let env_override =
             (current.source == crate::workspace_focus::FocusSource::Env).then_some(true);
-        (action, current, pruned, env_override)
+        ("show", current, graph, Vec::new(), env_override)
     };
 
     let report = WorkspaceFocusReport {
         success: true,
         action,
         focus: resolved.to_envelope(),
-        focused_members: resolved.focused_member_names(&graph),
+        focused_members: resolved.focused_member_names(&report_graph),
         pruned_members,
         env_override_active,
     };
@@ -195,7 +196,16 @@ pub fn run_focus(
     Ok(())
 }
 
-fn prune_with_install_lock(workspace_root: &Path) -> Result<Vec<String>, LpmError> {
+fn prune_with_install_lock(
+    workspace_root: &Path,
+) -> Result<
+    (
+        WorkspaceGraph,
+        crate::workspace_focus::ResolvedWorkspaceFocus,
+        Vec<String>,
+    ),
+    LpmError,
+> {
     let canonical_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
@@ -214,10 +224,21 @@ fn prune_with_install_lock(workspace_root: &Path) -> Result<Vec<String>, LpmErro
             let fresh_workspace = lpm_workspace::discover_workspace(&canonical_root)
                 .map_err(|err| LpmError::Workspace(err.to_string()))?
                 .ok_or_else(|| LpmError::Workspace("no workspace found".into()))?;
+            if !lpm_workspace::is_same_directory(&fresh_workspace.root, &canonical_root) {
+                return Err(LpmError::Workspace(format!(
+                    "workspace root changed while acquiring install lock (expected {}, found {})",
+                    canonical_root.display(),
+                    fresh_workspace.root.display()
+                )));
+            }
             let fresh_graph = WorkspaceGraph::from_workspace(&fresh_workspace);
             let fresh_focus =
                 crate::workspace_focus::resolve_workspace_focus(&fresh_workspace, &fresh_graph)?;
-            crate::workspace_focus::prune_unfocused_node_modules(&fresh_workspace, &fresh_focus)
+            let pruned = crate::workspace_focus::prune_unfocused_node_modules(
+                &fresh_workspace,
+                &fresh_focus,
+            )?;
+            Ok((fresh_graph, fresh_focus, pruned))
         },
     )
 }

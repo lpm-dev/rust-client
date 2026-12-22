@@ -204,7 +204,7 @@ pub fn has_potential_focus_near(dir: &Path) -> bool {
     {
         return true;
     }
-    let mut hit_ancestor: Option<&Path> = None;
+    let mut saw_any_hint = false;
     for ancestor in dir.ancestors() {
         let state_dir = ancestor.join(lpm_common::PROJECT_STATE_DIR);
         if let Ok(meta) = std::fs::symlink_metadata(&state_dir) {
@@ -213,25 +213,35 @@ pub fn has_potential_focus_near(dir: &Path) -> bool {
                 // when it sits in a project directory (avoiding a symlinked
                 // `~/.lpm` user home penalizing every unfocused project).
                 if ancestor.join("package.json").is_file() {
-                    hit_ancestor = Some(ancestor);
+                    saw_any_hint = true;
                     break;
                 }
             } else if meta.is_dir()
                 && std::fs::symlink_metadata(state_dir.join("focus.json")).is_ok()
             {
-                hit_ancestor = Some(ancestor);
+                saw_any_hint = true;
                 break;
             }
         }
     }
-    let Some(hit) = hit_ancestor else {
+    if !saw_any_hint {
         return false;
-    };
-    // Confirm the hit actually belongs to `dir`'s workspace root so a nested
-    // standalone repo or worktree inside a focused parent checkout keeps the
-    // fast lane.
+    }
+    // Inspect `dir`'s actual workspace root directly so a stray member-local
+    // `.lpm/focus.json` cannot shadow an active workspace root focus, while a
+    // nested standalone repo or unfocused nested workspace keeps the fast lane.
     match lpm_workspace::find_workspace_root(dir) {
-        Ok(Some(ws_root)) => lpm_workspace::is_same_directory(&ws_root, hit),
+        Ok(Some(ws_root)) => {
+            let state_dir = ws_root.join(lpm_common::PROJECT_STATE_DIR);
+            match std::fs::symlink_metadata(&state_dir) {
+                Ok(meta) => {
+                    lpm_common::symlink::is_symlink_or_junction(&meta)
+                        || (meta.is_dir()
+                            && std::fs::symlink_metadata(state_dir.join("focus.json")).is_ok())
+                }
+                Err(_) => false,
+            }
+        }
         Ok(None) => false,
         Err(_) => true,
     }
@@ -396,6 +406,16 @@ pub fn resolve_focus_from_filters(
     source: FocusSource,
     filters: Vec<String>,
 ) -> Result<ResolvedWorkspaceFocus, LpmError> {
+    resolve_focus_from_filters_inner(workspace, graph, source, filters, true)
+}
+
+fn resolve_focus_from_filters_inner(
+    workspace: &Workspace,
+    graph: &WorkspaceGraph,
+    source: FocusSource,
+    filters: Vec<String>,
+    compute_unchecked_dependents: bool,
+) -> Result<ResolvedWorkspaceFocus, LpmError> {
     let total = graph.len();
     if source == FocusSource::None || filters.is_empty() {
         return Ok(ResolvedWorkspaceFocus {
@@ -502,37 +522,39 @@ pub fn resolve_focus_from_filters(
         }
     }
 
-    // Build reverse link-graph edges across all workspace members so excluded
-    // consumers connected via `link:`, `file:`, or aliased `workspace:` specs
-    // are also reported in `unchecked_dependents`.
-    let mut reverse_link_edges: Vec<Vec<usize>> = vec![Vec::new(); total];
-    for consumer_idx in 0..total {
-        for &linked in link_graph.links(consumer_idx + 1) {
-            if linked > 0 {
-                let provider_idx = linked - 1;
-                if provider_idx < total {
-                    reverse_link_edges[provider_idx].push(consumer_idx);
+    let mut unchecked: BTreeSet<String> = BTreeSet::new();
+    if compute_unchecked_dependents {
+        // Build reverse link-graph edges across all workspace members so excluded
+        // consumers connected via `link:`, `file:`, or aliased `workspace:` specs
+        // are also reported in `unchecked_dependents`.
+        let mut reverse_link_edges: Vec<Vec<usize>> = vec![Vec::new(); total];
+        for consumer_idx in 0..total {
+            for &linked in link_graph.links(consumer_idx + 1) {
+                if linked > 0 {
+                    let provider_idx = linked - 1;
+                    if provider_idx < total {
+                        reverse_link_edges[provider_idx].push(consumer_idx);
+                    }
                 }
             }
         }
-    }
 
-    // Compute upward transitive dependents of the focused set that sit OUTSIDE
-    // the focused set so agents know which consumers are unchecked.
-    let mut visited_up: HashSet<usize> = member_indices.clone();
-    let mut up_queue: VecDeque<usize> = member_indices.iter().copied().collect();
-    let mut unchecked: BTreeSet<String> = BTreeSet::new();
-    while let Some(idx) = up_queue.pop_front() {
-        let name_revs = graph.reverse_edges.get(idx).map_or(&[][..], Vec::as_slice);
-        let link_revs = reverse_link_edges.get(idx).map_or(&[][..], Vec::as_slice);
-        for &rev_idx in name_revs.iter().chain(link_revs.iter()) {
-            if visited_up.insert(rev_idx) {
-                if !member_indices.contains(&rev_idx)
-                    && let Some(member) = graph.members.get(rev_idx)
-                {
-                    unchecked.insert(member.name.clone());
+        // Compute upward transitive dependents of the focused set that sit OUTSIDE
+        // the focused set so agents know which consumers are unchecked.
+        let mut visited_up: HashSet<usize> = member_indices.clone();
+        let mut up_queue: VecDeque<usize> = member_indices.iter().copied().collect();
+        while let Some(idx) = up_queue.pop_front() {
+            let name_revs = graph.reverse_edges.get(idx).map_or(&[][..], Vec::as_slice);
+            let link_revs = reverse_link_edges.get(idx).map_or(&[][..], Vec::as_slice);
+            for &rev_idx in name_revs.iter().chain(link_revs.iter()) {
+                if visited_up.insert(rev_idx) {
+                    if !member_indices.contains(&rev_idx)
+                        && let Some(member) = graph.members.get(rev_idx)
+                    {
+                        unchecked.insert(member.name.clone());
+                    }
+                    up_queue.push_back(rev_idx);
                 }
-                up_queue.push_back(rev_idx);
             }
         }
     }
@@ -547,6 +569,16 @@ pub fn resolve_focus_from_filters(
     })
 }
 
+/// Resolve active worktree focus for hot-path gates (skips computing
+/// `unchecked_dependents` across all workspace members).
+pub fn resolve_workspace_focus_for_gate(
+    workspace: &Workspace,
+    graph: &WorkspaceGraph,
+) -> Result<ResolvedWorkspaceFocus, LpmError> {
+    let (source, filters) = load_focus_spec(&workspace.root)?;
+    resolve_focus_from_filters_inner(workspace, graph, source, filters, false)
+}
+
 /// Resolve active worktree focus for a workspace (combining `LPM_FOCUS` and
 /// `<workspace.root>/.lpm/focus.json`).
 pub fn resolve_workspace_focus(
@@ -554,7 +586,7 @@ pub fn resolve_workspace_focus(
     graph: &WorkspaceGraph,
 ) -> Result<ResolvedWorkspaceFocus, LpmError> {
     let (source, filters) = load_focus_spec(&workspace.root)?;
-    resolve_focus_from_filters(workspace, graph, source, filters)
+    resolve_focus_from_filters_inner(workspace, graph, source, filters, true)
 }
 
 /// Persist `<workspace.root>/.lpm/focus.json` atomically without following
@@ -692,7 +724,8 @@ pub fn prune_unfocused_node_modules(
             continue;
         };
 
-        // Walk each path segment without following symlinks/junctions.
+        // Walk each path segment strictly relative to `root_dir` without
+        // following symlinks or Windows directory junctions.
         let mut current = root_dir.try_clone().map_err(LpmError::Io)?;
         let mut current_host = workspace.root.clone();
         let mut walk_ok = true;
@@ -701,9 +734,15 @@ pub fn prune_unfocused_node_modules(
                 std::path::Component::CurDir => {}
                 std::path::Component::Normal(seg) => {
                     current_host.push(seg);
-                    if std::fs::symlink_metadata(&current_host)
-                        .is_ok_and(|m| lpm_common::symlink::is_symlink_or_junction(&m))
-                    {
+                    let seg_meta = match current.symlink_metadata(seg) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            walk_ok = false;
+                            break;
+                        }
+                        Err(err) => return Err(LpmError::Io(err)),
+                    };
+                    if lpm_common::symlink::cap_metadata_is_link(&seg_meta) {
                         return Err(LpmError::Workspace(format!(
                             "refusing to prune through linked workspace member path {}",
                             current_host.display()
@@ -712,7 +751,7 @@ pub fn prune_unfocused_node_modules(
                     match current.open_dir_nofollow(seg) {
                         Ok(next) => {
                             let meta = next.dir_metadata().map_err(LpmError::Io)?;
-                            if !meta.is_dir() || meta.file_type().is_symlink() {
+                            if !meta.is_dir() || lpm_common::symlink::cap_metadata_is_link(&meta) {
                                 return Err(LpmError::Workspace(format!(
                                     "refusing to prune through linked workspace member path {}",
                                     current_host.display()
@@ -742,16 +781,13 @@ pub fn prune_unfocused_node_modules(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(LpmError::Io(err)),
         };
-        let nm_host = current_host.join("node_modules");
-        let is_link = nm_meta.file_type().is_symlink()
-            || std::fs::symlink_metadata(&nm_host)
-                .is_ok_and(|m| lpm_common::symlink::is_symlink_or_junction(&m));
-        if is_link {
-            if nm_meta.file_type().is_symlink() {
-                current.remove_file("node_modules").map_err(LpmError::Io)?;
-            } else {
-                lpm_common::symlink::remove_path_entry(&nm_host).map_err(LpmError::Io)?;
-            }
+        if lpm_common::symlink::cap_metadata_is_link(&nm_meta) {
+            lpm_common::symlink::cap_remove_link(
+                &current,
+                std::ffi::OsStr::new("node_modules"),
+                &nm_meta,
+            )
+            .map_err(LpmError::Io)?;
         } else if nm_meta.is_dir() {
             current
                 .remove_dir_all("node_modules")
@@ -853,15 +889,161 @@ pub fn check_targets_within_focus(
     }))
 }
 
+fn normalize_target_path_for_focus(base_dir: &Path, raw: &Path) -> PathBuf {
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base_dir.join(raw)
+    };
+    // Strip glob suffixes (first component containing `*`, `?`, `[`, or `{`)
+    // and lexically collapse `.` / `..` so non-existent or glob targets map to
+    // the exact directory subtree they cover.
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            std::path::Component::Normal(seg) => {
+                if let Some(s) = seg.to_str()
+                    && (s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{'))
+                {
+                    break;
+                }
+                normalized.push(seg);
+            }
+        }
+    }
+    if let Ok(canon) = normalized.canonicalize() {
+        return canon;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return normalized;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return normalized;
+        };
+        cur = parent;
+    }
+    let mut out = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+    for seg in suffix.into_iter().rev() {
+        out.push(seg);
+    }
+    out
+}
+
+/// Check `project_dir` plus optional positional file/directory/glob targets
+/// against the active worktree focus of `project_dir`'s workspace.
+///
+/// Anchors strictly on `project_dir`'s workspace (so foreign-workspace targets
+/// cannot bypass or hijack the check), canonicalizes concrete files (so a
+/// symlink inside a focused member pointing into an excluded member is caught),
+/// and expands non-root directory/glob prefixes to any workspace members they
+/// cover (so `lpm fmt apps` or `lpm fmt 'apps/*/src/**'` fails closed when an
+/// unfocused member sits under `apps/`).
+pub fn check_paths_within_focus(
+    project_dir: &Path,
+    target_paths: &[PathBuf],
+) -> Result<Option<ResolvedWorkspaceFocus>, LpmError> {
+    if !has_potential_focus_near(project_dir) {
+        return Ok(None);
+    }
+    let Some(workspace) = lpm_workspace::discover_workspace(project_dir)
+        .map_err(|err| LpmError::Workspace(err.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let graph = WorkspaceGraph::from_workspace(&workspace);
+    let focus = resolve_workspace_focus_for_gate(&workspace, &graph)?;
+    if !focus.active {
+        return Ok(Some(focus));
+    }
+    check_paths_within_resolved_focus(&workspace, &graph, &focus, project_dir, target_paths)?;
+    Ok(Some(focus))
+}
+
+/// Check `project_dir` plus positional targets against an already-resolved
+/// workspace focus without re-discovering the workspace.
+pub fn check_paths_within_resolved_focus(
+    workspace: &Workspace,
+    graph: &WorkspaceGraph,
+    focus: &ResolvedWorkspaceFocus,
+    project_dir: &Path,
+    target_paths: &[PathBuf],
+) -> Result<(), LpmError> {
+    if !focus.active {
+        return Ok(());
+    }
+    let canon_ws_root = workspace
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.root.clone());
+    let mut canon_members: Vec<(usize, PathBuf)> = workspace
+        .members
+        .iter()
+        .enumerate()
+        .map(|(idx, member)| {
+            let canon = member
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| member.path.clone());
+            (idx, canon)
+        })
+        .collect();
+    canon_members.sort_by_key(|(_, path)| std::cmp::Reverse(path.as_os_str().len()));
+
+    let mut requested = HashSet::new();
+    let canon_project = normalize_target_path_for_focus(project_dir, Path::new("."));
+    if canon_project != canon_ws_root
+        && canon_project.starts_with(&canon_ws_root)
+        && let Some((member_idx, _)) = canon_members
+            .iter()
+            .find(|(_, member_path)| canon_project.starts_with(member_path))
+    {
+        requested.insert(*member_idx);
+    }
+
+    for target in target_paths {
+        let canon_target = normalize_target_path_for_focus(project_dir, target);
+        if !canon_target.starts_with(&canon_ws_root) {
+            continue;
+        }
+        if canon_target == canon_ws_root {
+            continue;
+        }
+        if let Some((member_idx, _)) = canon_members
+            .iter()
+            .find(|(_, member_path)| canon_target.starts_with(member_path))
+        {
+            requested.insert(*member_idx);
+        } else {
+            for (member_idx, member_path) in &canon_members {
+                if member_path.starts_with(&canon_target) {
+                    requested.insert(*member_idx);
+                }
+            }
+        }
+    }
+
+    if !requested.is_empty() {
+        check_targets_within_focus(workspace, graph, focus, &requested, None, false)?;
+    }
+    Ok(())
+}
+
 /// Check whether a single project directory (or any subdirectory of a member)
 /// is inside the active worktree focus. Root `.` is always in focus.
 pub fn check_project_dir_within_focus(
     project_dir: &Path,
 ) -> Result<Option<ResolvedWorkspaceFocus>, LpmError> {
-    if !has_potential_focus_near(project_dir) {
-        return Ok(None);
-    }
-    check_project_dirs_within_focus(std::slice::from_ref(&project_dir.to_path_buf()))
+    check_paths_within_focus(project_dir, &[])
 }
 
 /// Check multiple project/service directories against active worktree focus in
@@ -872,29 +1054,37 @@ pub fn check_project_dirs_within_focus(
     if project_dirs.is_empty() || !project_dirs.iter().any(|dir| has_potential_focus_near(dir)) {
         return Ok(None);
     }
-    // Sort deterministically so randomized map iteration (e.g. `dev` services)
-    // never changes workspace discovery or error reporting order.
+    // Anchor workspace discovery on `project_dirs[0]` when it belongs to a
+    // workspace, falling back to deterministic sorted order for multi-service
+    // sets (e.g. `dev` services).
+    let mut discovered = lpm_workspace::discover_workspace(&project_dirs[0])
+        .map_err(|err| LpmError::Workspace(err.to_string()))?;
     let mut ordered_dirs = project_dirs.to_vec();
     ordered_dirs.sort();
     ordered_dirs.dedup();
-    let mut discovered = None;
-    for dir in &ordered_dirs {
-        if let Some(ws) = lpm_workspace::discover_workspace(dir)
-            .map_err(|err| LpmError::Workspace(err.to_string()))?
-        {
-            discovered = Some(ws);
-            break;
+    if discovered.is_none() {
+        for dir in &ordered_dirs {
+            if let Some(ws) = lpm_workspace::discover_workspace(dir)
+                .map_err(|err| LpmError::Workspace(err.to_string()))?
+            {
+                discovered = Some(ws);
+                break;
+            }
         }
     }
     let Some(workspace) = discovered else {
         return Ok(None);
     };
     let graph = WorkspaceGraph::from_workspace(&workspace);
-    let focus = resolve_workspace_focus(&workspace, &graph)?;
+    let focus = resolve_workspace_focus_for_gate(&workspace, &graph)?;
     if !focus.active {
         return Ok(Some(focus));
     }
 
+    let canon_ws_root = workspace
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.root.clone());
     let mut canon_members: Vec<(usize, PathBuf)> = workspace
         .members
         .iter()
@@ -911,10 +1101,10 @@ pub fn check_project_dirs_within_focus(
 
     let mut requested = HashSet::new();
     for dir in &ordered_dirs {
-        if lpm_workspace::is_same_directory(&workspace.root, dir) {
+        let canon_dir = normalize_target_path_for_focus(dir, Path::new("."));
+        if canon_dir == canon_ws_root || !canon_dir.starts_with(&canon_ws_root) {
             continue;
         }
-        let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
         if let Some((member_idx, _)) = canon_members
             .iter()
             .find(|(_, member_path)| canon_dir.starts_with(member_path))
@@ -1364,5 +1554,89 @@ mod tests {
         assert!(read_focus_file(&ws.root).is_err());
         assert!(clear_focus_file(&ws.root).is_err());
         assert!(outside.path().join("focus.json").exists());
+    }
+
+    #[test]
+    fn member_local_lpm_focus_file_does_not_shadow_workspace_root_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, graph) = make_workspace(dir.path());
+        write_focus_file(&ws, &graph, &["@acme/web".to_string()]).unwrap();
+
+        let admin_dir = ws.root.join("apps/admin");
+        std::fs::create_dir_all(admin_dir.join(".lpm")).unwrap();
+        std::fs::write(
+            admin_dir.join(".lpm/focus.json"),
+            r#"{"version":1,"filters":["@acme/admin"]}"#,
+        )
+        .unwrap();
+
+        assert!(has_potential_focus_near(&admin_dir));
+        let err = check_project_dir_within_focus(&admin_dir).unwrap_err();
+        assert_eq!(err.error_code(), FOCUS_EXCLUDES_TARGET_CODE);
+    }
+
+    #[test]
+    fn path_focus_gate_catches_parent_dirs_globs_and_symlinked_files_to_excluded_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, graph) = make_workspace(dir.path());
+        write_focus_file(&ws, &graph, &["@acme/web".to_string()]).unwrap();
+
+        let web_dir = ws.root.join("apps/web");
+        let admin_file = ws.root.join("apps/admin/secret.ts");
+        std::fs::write(&admin_file, "export const x = 1;\n").unwrap();
+
+        // Parent directory covering an unfocused member fails closed.
+        let err = check_paths_within_focus(&ws.root, &[PathBuf::from("apps")]).unwrap_err();
+        assert_eq!(err.error_code(), FOCUS_EXCLUDES_TARGET_CODE);
+
+        // Glob covering an unfocused member fails closed.
+        let err =
+            check_paths_within_focus(&ws.root, &[PathBuf::from("apps/*/src/**/*.ts")]).unwrap_err();
+        assert_eq!(err.error_code(), FOCUS_EXCLUDES_TARGET_CODE);
+
+        // Relative `..` path escaping from focused member into unfocused sibling fails closed.
+        let err =
+            check_paths_within_focus(&web_dir, &[PathBuf::from("../admin/secret.ts")]).unwrap_err();
+        assert_eq!(err.error_code(), FOCUS_EXCLUDES_TARGET_CODE);
+
+        // Focused target inside `apps/web` succeeds.
+        assert!(check_paths_within_focus(&web_dir, &[PathBuf::from("src/index.ts")]).is_ok());
+
+        // Symlinked file inside focused `apps/web` pointing to unfocused `apps/admin` fails closed.
+        #[cfg(unix)]
+        {
+            let escape_link = web_dir.join("escape.ts");
+            std::os::unix::fs::symlink(&admin_file, &escape_link).unwrap();
+            let err =
+                check_paths_within_focus(&web_dir, &[PathBuf::from("escape.ts")]).unwrap_err();
+            assert_eq!(err.error_code(), FOCUS_EXCLUDES_TARGET_CODE);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_refuses_to_follow_symlinked_member_directory_outside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_nm = outside.path().join("node_modules");
+        std::fs::create_dir_all(&outside_nm).unwrap();
+        std::fs::write(outside_nm.join("sentinel.txt"), "keep").unwrap();
+
+        let (ws, graph) = make_workspace(dir.path());
+        let focus = resolve_focus_from_filters(
+            &ws,
+            &graph,
+            FocusSource::File,
+            vec!["@acme/web".to_string()],
+        )
+        .unwrap();
+
+        let admin_dir = ws.root.join("apps/admin");
+        std::fs::remove_dir_all(&admin_dir).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &admin_dir).unwrap();
+
+        let err = prune_unfocused_node_modules(&ws, &focus).unwrap_err();
+        assert!(err.to_string().contains("refusing to prune"), "{err}");
+        assert!(outside_nm.join("sentinel.txt").exists());
     }
 }

@@ -2512,7 +2512,7 @@ async fn run_with_options_under_store_lock(
         );
         workspace_resolution::enter_commit();
         if skip_node_modules_mutation {
-            if !offline {
+            if !offline || workspace_lockfile::active() {
                 let mut empty_lockfile = lpm_lockfile::Lockfile::default();
                 empty_lockfile
                     .importers

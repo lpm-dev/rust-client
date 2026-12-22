@@ -769,18 +769,14 @@ fn exec_with_hint(
     Ok(())
 }
 
-fn check_file_target_within_focus(project_dir: &Path, file_path: &str) -> Result<(), LpmError> {
-    let target = Path::new(file_path);
-    let resolved = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        project_dir.join(target)
-    };
-    let target_dir = resolved.parent().unwrap_or(project_dir).to_path_buf();
-    crate::workspace_focus::check_project_dirs_within_focus(&[
-        project_dir.to_path_buf(),
-        target_dir,
-    ])?;
+pub(crate) fn check_file_target_within_focus(
+    project_dir: &Path,
+    file_path: &str,
+) -> Result<(), LpmError> {
+    crate::workspace_focus::check_paths_within_focus(
+        project_dir,
+        &[std::path::PathBuf::from(file_path)],
+    )?;
     Ok(())
 }
 

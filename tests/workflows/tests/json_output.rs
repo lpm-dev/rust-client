@@ -2131,6 +2131,71 @@ fn workspace_focus_json_contract_set_show_prune_and_clear() {
 }
 
 #[test]
+fn focused_offline_install_records_newly_added_empty_member_in_lockfile() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "focus-offline-empty-ws",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"}}"#,
+    );
+    let initial = lpm(&project)
+        .args(["install"])
+        .output()
+        .expect("initial install");
+    assert!(
+        initial.status.success(),
+        "initial offline install failed: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+
+    let focus = lpm(&project)
+        .args(["workspace", "focus", "@acme/web"])
+        .output()
+        .expect("set focus");
+    assert!(focus.status.success());
+
+    // Add a new dependency-free unfocused member and re-install offline under focus.
+    project.write_file(
+        "packages/new-empty/package.json",
+        r#"{"name":"@acme/new-empty","version":"1.0.0"}"#,
+    );
+    let focused_offline = lpm(&project)
+        .args(["install", "--offline"])
+        .output()
+        .expect("focused offline install");
+    assert!(
+        focused_offline.status.success(),
+        "focused offline install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&focused_offline.stdout),
+        String::from_utf8_lossy(&focused_offline.stderr),
+    );
+    let lock_text = std::fs::read_to_string(project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lock_text.contains("packages/new-empty"),
+        "lockfile must still record newly added empty member under focus:\n{lock_text}"
+    );
+    let frozen = lpm(&project)
+        .args(["install", "--offline", "--frozen-lockfile"])
+        .output()
+        .expect("frozen offline install");
+    assert!(
+        frozen.status.success(),
+        "frozen offline install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&frozen.stdout),
+        String::from_utf8_lossy(&frozen.stderr),
+    );
+}
+
+#[test]
 fn verify_affected_fails_loudly_with_focus_excludes_target_when_core_edit_reaches_unfocused_dependent()
  {
     let project = TempProject::empty(

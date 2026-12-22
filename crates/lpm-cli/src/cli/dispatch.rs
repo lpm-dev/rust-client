@@ -3093,16 +3093,18 @@ async fn async_main(
                 }
             }
             if !scripts.is_empty() {
-                preflight_focus_before_verify_deps(
-                    &cwd,
-                    workspace_mode,
-                    &filter,
-                    &filter_prod,
-                    &changed_files_ignore_pattern,
-                    &test_pattern,
-                    affected,
-                    &base,
-                )?;
+                if workspace_mode {
+                    preflight_focus_before_verify_deps(
+                        &cwd,
+                        true,
+                        &filter,
+                        &filter_prod,
+                        &changed_files_ignore_pattern,
+                        &test_pattern,
+                        affected,
+                        &base,
+                    )?;
+                }
                 crate::verify_deps::verify_deps_async(
                     &client,
                     crate::verify_deps_config::VerifyDepsCommand::Run,
@@ -3192,7 +3194,7 @@ async fn async_main(
             } = args;
             lpm_runner::script::set_skip_env_validation(no_env_check);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
+            commands::run::check_file_target_within_focus(&cwd, &file)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,
@@ -4730,7 +4732,7 @@ fn preflight_focus_before_verify_deps(
         return Ok(());
     };
     let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
-    let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+    let focus = crate::workspace_focus::resolve_workspace_focus_for_gate(&workspace, &graph)?;
     if !focus.active {
         return Ok(());
     }

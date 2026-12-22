@@ -225,24 +225,41 @@ pub async fn run_recursive_workspace_install(
             // the exact complete workspace `lpm.lock` via a LockfileOnly pass before
             // linking only the focused closure, so lockfile bytes stay focus-independent
             // (including under `--offline` and `--force`).
+            let is_dedupe_bypass = options
+                .dedupe_options
+                .as_ref()
+                .is_some_and(|d| d.bypass_lockfile_reuse);
             if !workspace_frozen
                 && (options.force
+                    || is_dedupe_bypass
                     || !lockfile_already_covers_complete_workspace(&workspace, &options))
             {
                 let mut lockfile_only_options = options.clone();
                 lockfile_only_options.respect_focus = false;
                 lockfile_only_options.emit_summary = false;
                 lockfile_only_options.skip_root_lifecycle = true;
-                lockfile_only_options.dedupe_options = Some(super::DedupeInstallOptions {
-                    bypass_lockfile_reuse: false,
-                    reuse_fresh_lockfile: false,
-                    pin_unchanged_locked_roots: false,
-                    preferred_versions: None,
-                    output_mode: super::InstallOutputMode::LockfileOnly,
-                    captured_lockfile: None,
-                    updated_lockfile: Arc::new(AtomicBool::new(false)),
-                    linked_node_modules: Arc::new(AtomicBool::new(false)),
-                });
+                lockfile_only_options.dedupe_options = match options.dedupe_options.as_ref() {
+                    Some(existing) => Some(super::DedupeInstallOptions {
+                        bypass_lockfile_reuse: existing.bypass_lockfile_reuse,
+                        reuse_fresh_lockfile: false,
+                        pin_unchanged_locked_roots: existing.pin_unchanged_locked_roots,
+                        preferred_versions: existing.preferred_versions.clone(),
+                        output_mode: super::InstallOutputMode::LockfileOnly,
+                        captured_lockfile: existing.captured_lockfile.clone(),
+                        updated_lockfile: Arc::clone(&existing.updated_lockfile),
+                        linked_node_modules: Arc::new(AtomicBool::new(false)),
+                    }),
+                    None => Some(super::DedupeInstallOptions {
+                        bypass_lockfile_reuse: false,
+                        reuse_fresh_lockfile: false,
+                        pin_unchanged_locked_roots: false,
+                        preferred_versions: None,
+                        output_mode: super::InstallOutputMode::LockfileOnly,
+                        captured_lockfile: None,
+                        updated_lockfile: Arc::new(AtomicBool::new(false)),
+                        linked_node_modules: Arc::new(AtomicBool::new(false)),
+                    }),
+                };
                 let lockfile_completion = run_selected_workspace_install(
                     client,
                     cwd,
@@ -262,7 +279,18 @@ pub async fn run_recursive_workspace_install(
                 // Pass 1 just wrote the complete lockfile; replay it in Pass 2
                 // without re-resolving from the registry while keeping `force`
                 // intact so `--force` still re-downloads and re-links.
-                if options.force && !options.offline {
+                if let Some(existing) = options.dedupe_options.as_ref() {
+                    pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
+                        bypass_lockfile_reuse: false,
+                        reuse_fresh_lockfile: true,
+                        pin_unchanged_locked_roots: false,
+                        preferred_versions: None,
+                        output_mode: super::InstallOutputMode::Full,
+                        captured_lockfile: None,
+                        updated_lockfile: Arc::clone(&existing.updated_lockfile),
+                        linked_node_modules: Arc::clone(&existing.linked_node_modules),
+                    });
+                } else if options.force && !options.offline {
                     pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
                         bypass_lockfile_reuse: false,
                         reuse_fresh_lockfile: true,
@@ -1524,7 +1552,7 @@ async fn run_selected_workspace_install(
                 &active_workspace,
                 &sync_noop_targets,
                 &options,
-                selection.selects_everything(),
+                effective_selection.selects_everything(),
                 workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
                 Some(initial_engine_strict),
             );

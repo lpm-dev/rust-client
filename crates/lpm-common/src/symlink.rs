@@ -649,19 +649,19 @@ fn windows_delete_open_file(file: &std::fs::File) -> bool {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn cap_metadata_is_link(metadata: &cap_std::fs::Metadata) -> bool {
+pub fn cap_metadata_is_link(metadata: &cap_std::fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
 #[cfg(windows)]
-pub(crate) fn cap_metadata_is_link(metadata: &cap_std::fs::Metadata) -> bool {
+pub fn cap_metadata_is_link(metadata: &cap_std::fs::Metadata) -> bool {
     use cap_std::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.is_symlink() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[cfg(not(windows))]
-fn cap_remove_link(
+pub fn cap_remove_link(
     parent_dir: &cap_std::fs::Dir,
     name: &std::ffi::OsStr,
     _metadata: &cap_std::fs::Metadata,
@@ -671,7 +671,7 @@ fn cap_remove_link(
 }
 
 #[cfg(windows)]
-fn cap_remove_link(
+pub fn cap_remove_link(
     parent_dir: &cap_std::fs::Dir,
     name: &std::ffi::OsStr,
     metadata: &cap_std::fs::Metadata,
