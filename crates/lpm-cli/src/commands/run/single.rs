@@ -466,6 +466,10 @@ pub fn run_watch(
     let dir = project_dir.to_path_buf();
     let env_access = lpm_runner::env_access::EnvAccessScope::default();
     let cycle_env_access = env_access.clone();
+    // A stop during a run also ends the session: the running task takes it to
+    // stop its own process, and reports it as any other failure.
+    let signals = Arc::new(lpm_runner::execution::ExecutionSignals::new()?);
+    let run_signals = Arc::clone(&signals);
     let (_, extra_watch_dirs) = lpm_runner::lpm_json::workspace_env_contract_watch_targets(&dir);
     lpm_task::watch::watch_and_run_until_with_extra_dirs(
         project_dir,
@@ -568,6 +572,7 @@ pub fn run_watch(
                     &args,
                     mode.as_deref(),
                     super::TaskExecutionOptions {
+                        stop: Some(&run_signals),
                         defer_json_report: false,
                         parallel,
                         continue_on_error,
@@ -599,6 +604,9 @@ pub fn run_watch(
                     (Err(task_error), Ok(_)) => Err(task_error),
                 }
             });
+            if run_signals.is_stopped() {
+                return;
+            }
             match result {
                 Ok(()) => install_ui::done_line(crate::install_ui::terminal_line!(
                     "{} completed. Waiting for changes...",
@@ -615,10 +623,11 @@ pub fn run_watch(
             }
         }),
         filter,
-        || env_access.check().is_err(),
+        || signals.is_stopped() || env_access.check().is_err(),
     )
     .map_err(|error| LpmError::Task(format!("watch error: {error}")))?;
-    env_access.check()
+    env_access.check()?;
+    signals.check()
 }
 
 fn task_watch_filter(
@@ -628,6 +637,7 @@ fn task_watch_filter(
     let mut inputs = std::collections::BTreeSet::new();
     let mut outputs = std::collections::BTreeSet::new();
     let mut all_inputs = false;
+    let mut package_files = false;
     for task_name in plan.levels.iter().flatten() {
         let task = plan.tasks().get(task_name);
         if let Some(task) = task {
@@ -641,7 +651,8 @@ fn task_watch_filter(
             continue;
         }
         if let Some(task) = task {
-            inputs.extend(task.effective_inputs());
+            package_files |= task.inputs.is_empty();
+            inputs.extend(task.inputs.iter().cloned());
         } else {
             all_inputs = true;
         }
@@ -678,6 +689,11 @@ fn task_watch_filter(
         } else {
             paths.extend(lpm_runner::lpm_json::workspace_env_contract_watch_targets(project_dir).0);
         }
+        let filter = if package_files && !all_inputs {
+            filter.with_package_files()
+        } else {
+            filter
+        };
         filter.with_config_files().with_config_dependencies(&paths)
     })
     .map_err(LpmError::Task)
@@ -886,7 +902,7 @@ pub async fn run_file_watch(
             ));
             let start = std::time::Instant::now();
 
-            match cycle_env_access.run(|| {
+            let result = cycle_env_access.run(|| {
                 let config = cycle_config
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -902,7 +918,11 @@ pub async fn run_file_watch(
                     config.as_ref(),
                     &run_signals,
                 )
-            }) {
+            });
+            if run_signals.is_stopped() {
+                return;
+            }
+            match result {
                 Ok(()) => {
                     install_ui::done_line(crate::install_ui::terminal_line!(
                         "{} completed in {}. Waiting for changes...",

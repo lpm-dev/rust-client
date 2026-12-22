@@ -68,6 +68,7 @@ const MAX_PAIRING_CODE_LEN: usize = 32;
 const MAX_PRINCIPAL_LEN: usize = 128;
 
 const CACHE_FINGERPRINT_DOMAIN: &[u8] = b"lpm-cache-hmac-v1\0";
+const ENV_FILES_FINGERPRINT_DOMAIN: &[u8] = b"lpm-env-files-fingerprint-v1\0";
 
 #[cfg(target_os = "macos")]
 fn vault_service() -> String {
@@ -252,6 +253,12 @@ pub fn hmac_sha256(key: &[u8], chunks: &[&[u8]]) -> [u8; 32] {
         mac.update(chunk);
     }
     mac.finalize().into_bytes().into()
+}
+
+/// Fingerprint the `.env` files a cached task's tools read themselves, keyed by
+/// `__lpm_cache_hmac__`.
+pub fn fingerprint_env_files(key: &[u8; CACHE_HMAC_LEN], files: &[u8]) -> [u8; 32] {
+    hmac_sha256(key, &[ENV_FILES_FINGERPRINT_DOMAIN, files])
 }
 
 /// Compute a domain-separated, length-prefixed HMAC-SHA256 fingerprint for a

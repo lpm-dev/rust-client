@@ -407,6 +407,7 @@ fn two_task_project() -> TempProject {
         },
     });
     let project = TempProject::empty(&package.to_string());
+    project.write_file(".gitignore", "*-marker\n");
     project.write_file(
         "lpm.json",
         r#"{

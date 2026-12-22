@@ -4942,6 +4942,7 @@ dependencies = [
  "glob",
  "globset",
  "hex",
+ "ignore",
  "lpm-common",
  "lpm-extractor",
  "lpm-workspace",

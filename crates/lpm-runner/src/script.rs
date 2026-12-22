@@ -41,6 +41,20 @@ pub const LPM_DEPS_VERIFIED_ENV: &str = "LPM_DEPS_VERIFIED";
 pub const LPM_PM_POLICY_WARNED_ENV: &str = "LPM_PM_POLICY_WARNED";
 pub const LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV: &str = "LPM_INTERNAL_NESTED_PM_TRANSLATED";
 
+/// Whether LPM passes `name` only to tell a nested `lpm` what this one has
+/// done already. A script's result doesn't depend on it, and its value can
+/// differ between two runs of the same script.
+pub fn tells_nested_lpm_only(name: &std::ffi::OsStr) -> bool {
+    [
+        LPM_VERIFY_ACTIVE_ENV,
+        LPM_DEPS_VERIFIED_ENV,
+        LPM_PM_POLICY_WARNED_ENV,
+        LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV,
+    ]
+    .iter()
+    .any(|marker| name == std::ffi::OsStr::new(marker))
+}
+
 static VERIFY_ACTIVE_ROOT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static VERIFIED_DEPS_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static PM_WARNED_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -138,7 +152,6 @@ fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
 }
 
 /// Append `arg` to `command` in single quotes, so `sh -c` takes it as data.
-#[cfg(not(windows))]
 fn push_posix_quoted_arg(command: &mut String, arg: &str) {
     command.push('\'');
     for character in arg.chars() {
@@ -961,9 +974,12 @@ pub fn assemble_shell_command(
     if extra_args.is_empty() {
         return Ok(script_cmd.to_string());
     }
-    // Finding the receiver looks for files along PATH, so once per command.
+    // Finding the receiver looks for files along PATH, so once per command. A
+    // shell the user chose in place of cmd.exe reads arguments as `sh` does.
     #[cfg(windows)]
-    let receiver = windows_argument_receiver(script_cmd, project_dir, path, envs);
+    let receiver = crate::shell::script_shell(project_dir)?
+        .is_none()
+        .then(|| windows_argument_receiver(script_cmd, project_dir, path, envs));
     #[cfg(not(windows))]
     let _ = (project_dir, path, envs);
     let mut full_command = String::with_capacity(
@@ -973,8 +989,10 @@ pub fn assemble_shell_command(
     for arg in extra_args {
         full_command.push(' ');
         #[cfg(windows)]
-        full_command.push_str(&windows_shell_quote_arg(arg, receiver)?);
-        #[cfg(not(windows))]
+        if let Some(receiver) = receiver {
+            full_command.push_str(&windows_shell_quote_arg(arg, receiver)?);
+            continue;
+        }
         push_posix_quoted_arg(&mut full_command, arg);
     }
     Ok(full_command)

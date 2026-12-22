@@ -2,6 +2,7 @@
 
 mod reconcile;
 
+use crate::package_files::{PackageIgnore, is_dotenv_file, is_state_directory, is_tool_residue};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -12,14 +13,121 @@ use std::time::{Duration, Instant};
 /// Callback invoked initially and after relevant file changes settle.
 pub type OnChange = Box<dyn FnMut() + Send>;
 
+/// The files a set of `outputs` patterns names.
+pub(crate) struct OutputGlobs {
+    files: GlobSet,
+    trees: GlobSet,
+    empty: bool,
+    /// When every output pattern is a literal top-level `<dir>/**` tree,
+    /// checking membership avoids `GlobSet` completely: only depth-1 names
+    /// matching one of these trees can match.
+    only_root_trees: Option<Vec<std::ffi::OsString>>,
+}
+
+impl OutputGlobs {
+    pub(crate) fn new(patterns: &[String]) -> Result<Self, String> {
+        let mut files = GlobSetBuilder::new();
+        let mut trees = GlobSetBuilder::new();
+        let mut root_trees = Some(Vec::with_capacity(patterns.len()));
+        for pattern in patterns {
+            let pattern = normalize_watch_glob(pattern);
+            files.add(compile_watch_glob(&pattern)?);
+            if pattern == "**" {
+                trees.add(compile_watch_glob("")?);
+                root_trees = None;
+            } else if pattern.ends_with("/**") {
+                let mut prefix = pattern.as_str();
+                while let Some(trimmed) = prefix.strip_suffix("/**") {
+                    prefix = trimmed;
+                    trees.add(compile_watch_glob(prefix)?);
+                    files.add(compile_watch_glob(prefix)?);
+                }
+                if let Some(names) = &mut root_trees {
+                    if !prefix.is_empty() && !prefix.contains(['/', '*', '?', '[']) {
+                        names.push(std::ffi::OsString::from(prefix));
+                    } else {
+                        root_trees = None;
+                    }
+                }
+            } else {
+                root_trees = None;
+            }
+        }
+        Ok(Self {
+            files: files.build().map_err(|error| error.to_string())?,
+            trees: trees.build().map_err(|error| error.to_string())?,
+            empty: patterns.is_empty(),
+            only_root_trees: if patterns.is_empty() {
+                None
+            } else {
+                root_trees
+            },
+        })
+    }
+
+    pub(crate) fn contains(&self, relative: &Path) -> bool {
+        if self.empty {
+            return false;
+        }
+        if let Some(root_trees) = &self.only_root_trees {
+            let mut parts = relative.iter();
+            let Some(first) = parts.next() else {
+                return false;
+            };
+            return root_trees.iter().any(|tree| tree.as_os_str() == first);
+        }
+        self.files.is_match(relative)
+    }
+
+    /// Whether everything below the directory `relative` is an output.
+    pub(crate) fn contains_tree(&self, relative: &Path) -> bool {
+        if self.empty {
+            return false;
+        }
+        if let Some(root_trees) = &self.only_root_trees {
+            let mut parts = relative.iter();
+            let Some(first) = parts.next() else {
+                return false;
+            };
+            return root_trees.iter().any(|tree| tree.as_os_str() == first);
+        }
+        self.trees.is_match(relative)
+    }
+
+    /// Fast-path check during a recursive walk where callers already know
+    /// whether `name` sits at depth 1 (package root) and skip matched trees
+    /// before descending into them.
+    pub(crate) fn contains_at_depth(
+        &self,
+        name: &std::ffi::OsStr,
+        relative: &Path,
+        is_directory: bool,
+        at_root: bool,
+    ) -> bool {
+        if self.empty {
+            return false;
+        }
+        if let Some(root_trees) = &self.only_root_trees {
+            return at_root && root_trees.iter().any(|tree| tree.as_os_str() == name);
+        }
+        if is_directory {
+            self.trees.is_match(relative)
+        } else {
+            self.files.is_match(relative)
+        }
+    }
+}
+
 /// Compiled input and output rules for a watched directory.
 pub struct WatchFilter {
     root: PathBuf,
     inputs: GlobSet,
-    outputs: GlobSet,
-    output_trees: GlobSet,
+    outputs: OutputGlobs,
     input_prefixes: Vec<PathBuf>,
     all_inputs: bool,
+    /// Git's ignore rules, when the inputs include every file they don't
+    /// cover.
+    package_files: Option<PackageIgnore>,
     config_files: bool,
     literal_files: Vec<PathBuf>,
     config_dependencies: HashSet<PathBuf>,
@@ -40,26 +148,13 @@ impl WatchFilter {
                     .collect(),
             );
         }
-        let mut output_builder = GlobSetBuilder::new();
-        let mut output_trees = GlobSetBuilder::new();
-        for pattern in outputs {
-            let pattern = normalize_watch_glob(pattern);
-            output_builder.add(compile_watch_glob(&pattern)?);
-            if pattern == "**" {
-                output_trees.add(compile_watch_glob("")?);
-            }
-            if pattern.ends_with("/**") {
-                output_trees.add(compile_watch_glob(pattern.trim_end_matches("/**"))?);
-                output_builder.add(compile_watch_glob(pattern.trim_end_matches("/**"))?);
-            }
-        }
         Ok(Self {
             root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
             inputs: input_builder.build().map_err(|error| error.to_string())?,
-            outputs: output_builder.build().map_err(|error| error.to_string())?,
-            output_trees: output_trees.build().map_err(|error| error.to_string())?,
+            outputs: OutputGlobs::new(outputs)?,
             input_prefixes,
             all_inputs: inputs.is_empty(),
+            package_files: None,
             config_files: false,
             literal_files: Vec::new(),
             config_dependencies: HashSet::new(),
@@ -105,6 +200,23 @@ impl WatchFilter {
         Ok(filter)
     }
 
+    /// Also observe every file of the package that Git doesn't ignore, and its
+    /// `.env` files, which Git usually does.
+    pub fn with_package_files(mut self) -> Self {
+        self.package_files = Some(PackageIgnore::load(&self.root));
+        self
+    }
+
+    /// Whether the package-file rules, when they apply, leave `relative` out.
+    fn package_files_exclude(&self, relative: &Path, is_directory: bool) -> Option<bool> {
+        self.package_files.as_ref().map(|ignore| {
+            let name = relative.file_name().unwrap_or_default();
+            is_tool_residue(name)
+                || !is_dotenv_file(relative)
+                    && ignore.ignores_path_or_parent(relative, is_directory)
+        })
+    }
+
     /// Observe task configuration changes even outside the declared inputs.
     pub fn with_config_files(mut self) -> Self {
         self.config_files = true;
@@ -141,7 +253,7 @@ impl WatchFilter {
         };
         if relative.components().any(|part| match part {
             Component::ParentDir => true,
-            Component::Normal(name) => name == ".git" || name == "node_modules" || name == ".lpm",
+            Component::Normal(name) => is_state_directory(name),
             _ => false,
         }) {
             return false;
@@ -155,7 +267,16 @@ impl WatchFilter {
         {
             return true;
         }
-        !self.outputs.is_match(relative) && (self.all_inputs || self.inputs.is_match(relative))
+        if self.outputs.contains(relative) {
+            return false;
+        }
+        if self.inputs.is_match(relative) {
+            return true;
+        }
+        match self.package_files_exclude(relative, path.is_dir()) {
+            Some(excluded) => !excluded,
+            None => self.all_inputs,
+        }
     }
 }
 
@@ -763,6 +884,30 @@ pub fn matches_input_globs(path: &Path, project_dir: &Path, globs: &[String]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watching_a_packages_files_leaves_out_what_tools_record_beside_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let filter = WatchFilter::new(directory.path(), &[], &[])
+            .map(|filter| WatchFilter {
+                all_inputs: false,
+                ..filter.with_package_files()
+            })
+            .unwrap();
+
+        for (file, watched) in [
+            ("src/a.ts", true),
+            (".env.production", true),
+            ("tsconfig.tsbuildinfo", false),
+            (".DS_Store", false),
+        ] {
+            assert_eq!(
+                filter.matches_path(&filter.root.join(file)),
+                watched,
+                "{file}"
+            );
+        }
+    }
 
     #[test]
     fn failed_definition_repair_paths_replace_obsolete_dependencies() {

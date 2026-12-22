@@ -24,6 +24,86 @@ struct CachedHashEntry {
     sha256: [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EntrySpan {
+    path_start: u32,
+    path_len: u32,
+    id_start: u32,
+    id_len: u16,
+    hash_start: u32,
+}
+
+/// The entries of an `.input-hashes` file, as offsets into the bytes read.
+#[derive(Default)]
+struct DecodedCache {
+    raw: Vec<u8>,
+    slots: Vec<EntrySpan>,
+    /// Power-of-two open-addressing table storing indices into `slots`
+    /// (`u32::MAX` marks an empty bucket).
+    table: Vec<u32>,
+    live_count: usize,
+}
+
+impl DecodedCache {
+    fn lookup(&self, rel_path_bytes: &[u8]) -> Option<(&[u8], [u8; 32])> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot_pos = (fnv1a_64(rel_path_bytes) as usize) & mask;
+        loop {
+            let idx = self.table[slot_pos];
+            if idx == u32::MAX {
+                return None;
+            }
+            let span = self.slots[idx as usize];
+            let path =
+                &self.raw[span.path_start as usize..(span.path_start + span.path_len) as usize];
+            if path == rel_path_bytes {
+                let id = &self.raw
+                    [span.id_start as usize..(span.id_start as usize + usize::from(span.id_len))];
+                let mut sha256 = [0u8; 32];
+                sha256.copy_from_slice(
+                    &self.raw[span.hash_start as usize..span.hash_start as usize + 32],
+                );
+                return Some((id, sha256));
+            }
+            slot_pos = (slot_pos + 1) & mask;
+        }
+    }
+
+    fn iter_live(&self) -> impl Iterator<Item = (&[u8], &[u8], &[u8; 32])> + '_ {
+        self.table.iter().filter_map(|&idx| {
+            if idx == u32::MAX {
+                return None;
+            }
+            let span = self.slots[idx as usize];
+            let path =
+                &self.raw[span.path_start as usize..(span.path_start + span.path_len) as usize];
+            let id = &self.raw
+                [span.id_start as usize..(span.id_start as usize + usize::from(span.id_len))];
+            let hash: &[u8; 32] = self.raw[span.hash_start as usize..span.hash_start as usize + 32]
+                .try_into()
+                .ok()?;
+            Some((path, id, hash))
+        })
+    }
+
+    fn live_len(&self) -> usize {
+        self.live_count
+    }
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CacheFileStamp {
     identity: lpm_common::FileIdentity,
@@ -47,7 +127,7 @@ impl CacheFileStamp {
 
 struct InProcessCacheEntry {
     stamp: CacheFileStamp,
-    entries: Arc<HashMap<Vec<u8>, CachedHashEntry>>,
+    entries: Arc<DecodedCache>,
 }
 
 static IN_PROCESS_CACHE: LazyLock<Mutex<HashMap<PathBuf, InProcessCacheEntry>>> =
@@ -82,7 +162,7 @@ pub(crate) struct InputHashCache {
     root: Option<LpmRoot>,
     project_key: Option<String>,
     loaded_stamp: Option<CacheFileStamp>,
-    entries: Arc<HashMap<Vec<u8>, CachedHashEntry>>,
+    entries: Arc<DecodedCache>,
     pending_inserts: HashMap<Vec<u8>, CachedHashEntry>,
     dirty: bool,
 }
@@ -100,7 +180,7 @@ impl InputHashCache {
         let file_name = format!("{project_key}.bin");
         let load_entries = || {
             read_verified_cache_entries(&root, &file_name)
-                .unwrap_or_else(|| (None, Arc::new(HashMap::new())))
+                .unwrap_or_else(|| (None, Arc::new(DecodedCache::default())))
         };
         let (loaded_stamp, entries) =
             match lpm_common::with_shared_lock(root.cache_clean_lock(), || Ok(load_entries())) {
@@ -124,7 +204,7 @@ impl InputHashCache {
             root: None,
             project_key: None,
             loaded_stamp: None,
-            entries: Arc::new(HashMap::new()),
+            entries: Arc::new(DecodedCache::default()),
             pending_inserts: HashMap::new(),
             dirty: false,
         }
@@ -135,14 +215,19 @@ impl InputHashCache {
     }
 
     pub(crate) fn lookup(&self, rel_path_bytes: &[u8], identity: &[u8]) -> Option<[u8; 32]> {
-        let entry = self
-            .pending_inserts
-            .get(rel_path_bytes)
-            .or_else(|| self.entries.get(rel_path_bytes))?;
-        if entry.identity.as_slice() == identity {
+        if let Some(entry) = self.pending_inserts.get(rel_path_bytes) {
+            if entry.identity.as_slice() == identity {
+                #[cfg(test)]
+                HASH_CACHE_HITS.with(|count| count.set(count.get() + 1));
+                return Some(entry.sha256);
+            }
+            return None;
+        }
+        let (cached_id, sha256) = self.entries.lookup(rel_path_bytes)?;
+        if cached_id == identity {
             #[cfg(test)]
             HASH_CACHE_HITS.with(|count| count.set(count.get() + 1));
-            Some(entry.sha256)
+            Some(sha256)
         } else {
             None
         }
@@ -166,11 +251,15 @@ impl InputHashCache {
         {
             return;
         }
-        let unchanged = self
-            .pending_inserts
-            .get(&rel_path_bytes)
-            .or_else(|| self.entries.get(&rel_path_bytes))
-            .is_some_and(|existing| existing.identity == identity && existing.sha256 == sha256);
+        let unchanged = if let Some(existing) = self.pending_inserts.get(&rel_path_bytes) {
+            existing.identity == identity && existing.sha256 == sha256
+        } else {
+            self.entries
+                .lookup(&rel_path_bytes)
+                .is_some_and(|(existing_id, existing_hash)| {
+                    existing_id == identity.as_slice() && existing_hash == sha256
+                })
+        };
         if unchanged {
             return;
         }
@@ -211,10 +300,10 @@ impl InputHashCache {
             {
                 Some((stamp, disk_entries)) if stamp != self.loaded_stamp => disk_entries,
                 Some(_) => Arc::clone(&self.entries),
-                None => Arc::new(HashMap::new()),
+                None => Arc::new(DecodedCache::default()),
             };
 
-            let (encoded, persisted) =
+            let encoded =
                 encode_merged_entries(&self.pending_inserts, &base_entries, MAX_CACHE_FILE_BYTES);
             let write_result = lpm_common::write_file_atomic_in_dir_with_options(
                 &dir,
@@ -227,7 +316,7 @@ impl InputHashCache {
             );
             match write_result {
                 Ok(()) => {
-                    let persisted = Arc::new(persisted);
+                    let persisted = Arc::new(decode_slab(encoded).unwrap_or_default());
                     let new_stamp =
                         open_verified_cache_file(&dir, &file_name).and_then(|(file, metadata)| {
                             CacheFileStamp::from_open_file(&file, &metadata)
@@ -270,16 +359,17 @@ fn project_cache_key(canonical_project: &Path) -> String {
 }
 
 /// Encodes `pending` entries first and then non-overlapping `base` entries up
-/// to both `MAX_ENTRIES` and `max_file_bytes`, returning the wire bytes along
-/// with the exact map of entries written so the in-process cache never diverges
-/// from the bounded on-disk snapshot.
+/// to both `MAX_ENTRIES` and `max_file_bytes`.
 fn encode_merged_entries(
     pending: &HashMap<Vec<u8>, CachedHashEntry>,
-    base: &HashMap<Vec<u8>, CachedHashEntry>,
+    base: &DecodedCache,
     max_file_bytes: u64,
-) -> (Vec<u8>, HashMap<Vec<u8>, CachedHashEntry>) {
+) -> Vec<u8> {
     let max_bytes = usize::try_from(max_file_bytes).unwrap_or(usize::MAX);
-    let unique_hint = pending.len().saturating_add(base.len()).min(MAX_ENTRIES);
+    let unique_hint = pending
+        .len()
+        .saturating_add(base.live_len())
+        .min(MAX_ENTRIES);
     let initial_cap = HEADER_BYTES
         .saturating_add(unique_hint.saturating_mul(128))
         .min(max_bytes)
@@ -288,30 +378,29 @@ fn encode_merged_entries(
     encoded.extend_from_slice(MAGIC);
     encoded.extend_from_slice(&0u32.to_le_bytes());
 
-    let mut persisted = HashMap::with_capacity(unique_hint.min(4096));
     let mut written_count: u32 = 0;
 
-    let mut push_entry = |path_bytes: &Vec<u8>, entry: &CachedHashEntry| -> bool {
+    let mut push_entry = |path_bytes: &[u8], identity: &[u8], sha256: &[u8; 32]| -> bool {
         if written_count as usize >= MAX_ENTRIES {
             return false;
         }
         let Ok(path_len) = u32::try_from(path_bytes.len()) else {
             return true;
         };
-        let Ok(id_len) = u16::try_from(entry.identity.len()) else {
+        let Ok(id_len) = u16::try_from(identity.len()) else {
             return true;
         };
         if path_bytes.is_empty()
             || path_bytes.len() > MAX_PATH_BYTES
-            || entry.identity.is_empty()
-            || entry.identity.len() > MAX_IDENTITY_BYTES
+            || identity.is_empty()
+            || identity.len() > MAX_IDENTITY_BYTES
         {
             return true;
         }
         let record_len = 4usize
             .saturating_add(path_bytes.len())
             .saturating_add(2)
-            .saturating_add(entry.identity.len())
+            .saturating_add(identity.len())
             .saturating_add(32);
         if encoded.len().saturating_add(record_len) > max_bytes {
             return false;
@@ -319,76 +408,124 @@ fn encode_merged_entries(
         encoded.extend_from_slice(&path_len.to_le_bytes());
         encoded.extend_from_slice(path_bytes);
         encoded.extend_from_slice(&id_len.to_le_bytes());
-        encoded.extend_from_slice(&entry.identity);
-        encoded.extend_from_slice(&entry.sha256);
-        persisted.insert(path_bytes.clone(), entry.clone());
+        encoded.extend_from_slice(identity);
+        encoded.extend_from_slice(sha256);
         written_count += 1;
         true
     };
 
     for (path_bytes, entry) in pending {
-        if !push_entry(path_bytes, entry) {
+        if !push_entry(path_bytes, &entry.identity, &entry.sha256) {
             break;
         }
     }
-    for (path_bytes, entry) in base {
+    for (path_bytes, identity, sha256) in base.iter_live() {
         if pending.contains_key(path_bytes) {
             continue;
         }
-        if !push_entry(path_bytes, entry) {
+        if !push_entry(path_bytes, identity, sha256) {
             break;
         }
     }
 
     encoded[8..12].copy_from_slice(&written_count.to_le_bytes());
-    (encoded, persisted)
+    encoded
 }
 
-fn decode_entries(bytes: &[u8]) -> Option<HashMap<Vec<u8>, CachedHashEntry>> {
-    if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
+fn decode_slab(raw: Vec<u8>) -> Option<DecodedCache> {
+    if raw.len() < HEADER_BYTES || &raw[..8] != MAGIC {
         return None;
     }
-    let count = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+    let count = u32::from_le_bytes(raw.get(8..12)?.try_into().ok()?) as usize;
     if count > MAX_ENTRIES {
         return None;
     }
     let mut cursor = HEADER_BYTES;
-    let mut entries = HashMap::with_capacity(count.min(4096));
+    let mut slots = Vec::with_capacity(count);
     for _ in 0..count {
         let path_len_end = cursor.checked_add(4)?;
-        let path_len =
-            u32::from_le_bytes(bytes.get(cursor..path_len_end)?.try_into().ok()?) as usize;
+        let path_len = u32::from_le_bytes(raw.get(cursor..path_len_end)?.try_into().ok()?) as usize;
         if path_len == 0 || path_len > MAX_PATH_BYTES {
             return None;
         }
         cursor = path_len_end;
+        let path_start = u32::try_from(cursor).ok()?;
         let path_end = cursor.checked_add(path_len)?;
-        let path_bytes = bytes.get(cursor..path_end)?.to_vec();
+        raw.get(cursor..path_end)?;
         cursor = path_end;
 
         let id_len_end = cursor.checked_add(2)?;
-        let id_len = u16::from_le_bytes(bytes.get(cursor..id_len_end)?.try_into().ok()?) as usize;
+        let id_len = u16::from_le_bytes(raw.get(cursor..id_len_end)?.try_into().ok()?) as usize;
         if id_len == 0 || id_len > MAX_IDENTITY_BYTES {
             return None;
         }
         cursor = id_len_end;
+        let id_start = u32::try_from(cursor).ok()?;
         let id_end = cursor.checked_add(id_len)?;
-        let identity = bytes.get(cursor..id_end)?.to_vec();
+        raw.get(cursor..id_end)?;
         cursor = id_end;
 
+        let hash_start = u32::try_from(cursor).ok()?;
         let hash_end = cursor.checked_add(32)?;
-        let sha256: [u8; 32] = bytes.get(cursor..hash_end)?.try_into().ok()?;
+        raw.get(cursor..hash_end)?;
         cursor = hash_end;
 
-        entries.insert(path_bytes, CachedHashEntry { identity, sha256 });
+        slots.push(EntrySpan {
+            path_start,
+            path_len: path_len as u32,
+            id_start,
+            id_len: id_len as u16,
+            hash_start,
+        });
     }
-    if cursor != bytes.len() {
+    if cursor != raw.len() {
         return None;
     }
-    Some(entries)
+
+    if slots.is_empty() {
+        return Some(DecodedCache {
+            raw,
+            slots,
+            table: Vec::new(),
+            live_count: 0,
+        });
+    }
+
+    // Load factor <= 0.5 guarantees short linear probe runs.
+    let table_len = (slots.len().saturating_mul(2)).next_power_of_two().max(8);
+    let mask = table_len - 1;
+    let mut table = vec![u32::MAX; table_len];
+    let mut live_count = 0usize;
+    for (idx, span) in slots.iter().enumerate() {
+        let path = &raw[span.path_start as usize..(span.path_start + span.path_len) as usize];
+        let mut slot_pos = (fnv1a_64(path) as usize) & mask;
+        loop {
+            let existing = table[slot_pos];
+            if existing == u32::MAX {
+                table[slot_pos] = idx as u32;
+                live_count += 1;
+                break;
+            }
+            let prev = slots[existing as usize];
+            let prev_path =
+                &raw[prev.path_start as usize..(prev.path_start + prev.path_len) as usize];
+            if prev_path == path {
+                table[slot_pos] = idx as u32;
+                break;
+            }
+            slot_pos = (slot_pos + 1) & mask;
+        }
+    }
+
+    Some(DecodedCache {
+        raw,
+        slots,
+        table,
+        live_count,
+    })
 }
 
-type CachedEntriesMap = Arc<HashMap<Vec<u8>, CachedHashEntry>>;
+type CachedEntriesMap = Arc<DecodedCache>;
 type LoadedCacheEntries = (Option<CacheFileStamp>, CachedEntriesMap);
 
 fn read_verified_cache_entries(root: &LpmRoot, file_name: &str) -> Option<LoadedCacheEntries> {
@@ -411,7 +548,7 @@ fn read_verified_cache_entries_in_dir(
     }
     let (bytes, _) =
         lpm_common::read_file_capped_from_open_file(file, &full_path, MAX_CACHE_FILE_BYTES).ok()?;
-    let decoded = Arc::new(decode_entries(&bytes)?);
+    let decoded = Arc::new(decode_slab(bytes)?);
     if let Some(stamp) = stamp {
         store_in_process_cache(full_path, stamp, Arc::clone(&decoded));
     }
@@ -500,10 +637,7 @@ fn cache_file_is_owner_only(
     }
 }
 
-fn lookup_in_process_cache(
-    path: &Path,
-    stamp: CacheFileStamp,
-) -> Option<Arc<HashMap<Vec<u8>, CachedHashEntry>>> {
+fn lookup_in_process_cache(path: &Path, stamp: CacheFileStamp) -> Option<Arc<DecodedCache>> {
     let guard = IN_PROCESS_CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -513,11 +647,7 @@ fn lookup_in_process_cache(
         .map(|entry| Arc::clone(&entry.entries))
 }
 
-fn store_in_process_cache(
-    path: PathBuf,
-    stamp: CacheFileStamp,
-    entries: Arc<HashMap<Vec<u8>, CachedHashEntry>>,
-) {
+fn store_in_process_cache(path: PathBuf, stamp: CacheFileStamp, entries: Arc<DecodedCache>) {
     let mut guard = IN_PROCESS_CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -628,9 +758,9 @@ mod tests {
 
     #[test]
     fn encode_prioritizes_pending_entries_and_matches_persisted_map() {
-        let mut base = HashMap::new();
+        let mut base_pending = HashMap::new();
         for i in 0..50u32 {
-            base.insert(
+            base_pending.insert(
                 format!("src/old-{i:04}.ts").into_bytes(),
                 CachedHashEntry {
                     identity: vec![1, 2, 3, 4],
@@ -638,6 +768,13 @@ mod tests {
                 },
             );
         }
+        let base_bytes = encode_merged_entries(
+            &base_pending,
+            &DecodedCache::default(),
+            MAX_CACHE_FILE_BYTES,
+        );
+        let base = decode_slab(base_bytes).expect("base encode must decode");
+
         let mut pending = HashMap::new();
         pending.insert(
             b"src/new.ts".to_vec(),
@@ -646,12 +783,14 @@ mod tests {
                 sha256: [0xffu8; 32],
             },
         );
-        let (encoded, persisted) = encode_merged_entries(&pending, &base, 256);
+        let encoded = encode_merged_entries(&pending, &base, 256);
         assert!(encoded.len() <= 256);
-        let decoded = decode_entries(&encoded).expect("capped encode must decode cleanly");
-        assert_eq!(decoded, persisted);
-        assert!(decoded.contains_key(b"src/new.ts".as_slice()));
-        assert!(decoded.len() < base.len());
+        let decoded = decode_slab(encoded).expect("capped encode must decode cleanly");
+        assert_eq!(
+            decoded.lookup(b"src/new.ts"),
+            Some((&[9, 9, 9, 9][..], [0xffu8; 32]))
+        );
+        assert!(decoded.live_len() < base.live_len());
     }
 
     #[test]
@@ -664,16 +803,16 @@ mod tests {
                 sha256: [0xabu8; 32],
             },
         );
-        let (bytes, _) = encode_merged_entries(&pending, &HashMap::new(), MAX_CACHE_FILE_BYTES);
-        assert!(decode_entries(&bytes).is_some());
+        let bytes = encode_merged_entries(&pending, &DecodedCache::default(), MAX_CACHE_FILE_BYTES);
+        assert!(decode_slab(bytes.clone()).is_some());
 
         let mut truncated = bytes.clone();
         truncated.pop();
-        assert!(decode_entries(&truncated).is_none());
+        assert!(decode_slab(truncated).is_none());
 
         let mut trailing = bytes;
         trailing.push(0);
-        assert!(decode_entries(&trailing).is_none());
+        assert!(decode_slab(trailing).is_none());
     }
 
     #[cfg(unix)]

@@ -1,6 +1,7 @@
 use lpm_common::LpmError;
 use lpm_runtime::task_identity::{TaskRuntimeIdentity, TaskRuntimeScope, TaskRuntimeVersions};
 use lpm_task::cache::LocalRestore;
+use lpm_task::package_files::TaskInputs;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,13 +131,18 @@ impl CompletedTaskCacheIdentity {
     }
 
     pub(crate) fn from_package_source(project_dir: &Path) -> Result<Arc<Self>, LpmError> {
-        let (fingerprint, validation) =
-            lpm_task::hasher::capture_package_source_validation(project_dir)?;
+        let protected = lpm_vault::read_effective_protection(project_dir)
+            .map_err(LpmError::Task)?
+            .is_protected();
+        let source =
+            lpm_task::hasher::capture_package_source_validation(project_dir, &|listing| {
+                dotenv_digest(protected, None, listing).map(|(digest, _)| digest)
+            })?;
         Ok(Arc::new(Self {
-            value: fingerprint,
-            output_validation: Some(validation),
+            value: source.key,
+            output_validation: Some(source.validation),
             dependencies: Vec::new(),
-            local_only: false,
+            local_only: protected && source.has_private_dotenv_files,
         }))
     }
 
@@ -218,6 +224,8 @@ pub(crate) struct CacheContext {
     pub(super) remote_cache: Option<crate::commands::remote_cache::RemoteCacheClient>,
     workspace_validation: Option<lpm_task::hasher::FilesystemValidation>,
     input_validation: lpm_task::hasher::FilesystemValidation,
+    /// When the inputs were captured, for naming one that changed since.
+    captured_at: std::time::SystemTime,
     runtime: RuntimeCheck,
     schema_snapshot: Option<Arc<lpm_env_source::SchemaSnapshot>>,
     dependencies: Vec<TaskDependencyIdentity>,
@@ -229,6 +237,14 @@ pub(crate) struct CacheContext {
     /// Active masking pattern set for this task's hidden values; `None` when
     /// unprotected or when the task receives no maskable hidden values.
     pattern_set: Option<Arc<lpm_common::secret_mask::PatternSet>>,
+    /// Digest of every non-filesystem cache contract input so store verification
+    /// can detect contract drift without re-walking or re-hashing package files.
+    non_fs_contract_digest: [u8; 32],
+    dotenv_files: Vec<PathBuf>,
+    has_private_dotenv_files: bool,
+    may_change_unseen: bool,
+    is_protected: bool,
+    dotenv_hmac_check: Option<[u8; 32]>,
 }
 
 impl CacheContext {
@@ -260,11 +276,6 @@ pub(crate) struct CacheStoreRequest<'a> {
 enum CommandPreference {
     Task,
     PackageScript,
-}
-
-enum RemoteCacheResolution {
-    Resolve(Option<Arc<lpm_auth::SessionManager>>),
-    Omit,
 }
 
 pub(crate) type WorkspaceDependencyIdentities =
@@ -310,8 +321,27 @@ pub(crate) fn resolve_task_dependency_identities(
 fn effective_cache_inputs(
     task_config: &lpm_runner::lpm_json::TaskConfig,
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
-) -> Vec<String> {
-    let mut inputs = task_config.effective_inputs();
+) -> TaskInputs {
+    let mut inputs = task_config.inputs.clone();
+    // Another task's results aren't this one's inputs unless it depends on
+    // them, and may be written while this one runs. Code generated among the
+    // sources is read by whatever reads those.
+    let package_files_except = inputs.is_empty().then(|| {
+        let mut outputs = task_config.outputs.clone();
+        if let Some(config) = lpm_config {
+            outputs.extend(
+                config
+                    .tasks
+                    .values()
+                    .flat_map(|task| &task.outputs)
+                    .filter(|output| !lpm_task::package_files::may_match_source(output))
+                    .cloned(),
+            );
+        }
+        outputs.sort_unstable();
+        outputs.dedup();
+        outputs
+    });
     if let Some(config) = lpm_config {
         for dependency in task_config
             .depends_on
@@ -325,7 +355,60 @@ fn effective_cache_inputs(
     }
     inputs.sort_unstable();
     inputs.dedup();
-    inputs
+    TaskInputs {
+        globs: inputs,
+        package_files_except,
+        dotenv_files: true,
+    }
+}
+
+/// The program a project's scripts run under, by its path and contents: a
+/// wrapper can change what every script does.
+fn shell_identity(shell: &Path) -> Result<String, LpmError> {
+    use sha2::Digest as _;
+    let unreadable = |error: std::io::Error| {
+        LpmError::Task(format!(
+            "could not read the shell that script-shell names in .npmrc: {error}"
+        ))
+    };
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(shell.as_os_str().as_encoded_bytes());
+    hasher.update([0]);
+    let mut file = std::fs::File::open(shell).map_err(unreadable)?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match std::io::Read::read(&mut file, &mut buffer).map_err(unreadable)? {
+            0 => return Ok(hex::encode(hasher.finalize())),
+            read => hasher.update(&buffer[..read]),
+        }
+    }
+}
+
+/// What a key holds of a package's `.env` files. A protected project's secret
+/// keys the digest of files only this computer has, so nobody can test guesses
+/// at their values with it.
+fn dotenv_digest(
+    protected: bool,
+    hmac_key: Option<&zeroize::Zeroizing<[u8; 32]>>,
+    listing: lpm_task::hasher::DotenvListing<'_>,
+) -> Result<(String, Option<[u8; 32]>), LpmError> {
+    if !protected || !listing.private {
+        return Ok((lpm_task::hasher::plain_dotenv_digest(listing)?, None));
+    }
+    let key = match hmac_key {
+        Some(key) => key.clone(),
+        None => lpm_vault::protection_records::get_or_create_cache_hmac_key()
+            .map_err(|error| LpmError::Task(format!("could not read cache HMAC key: {error}")))?,
+    };
+    let check =
+        lpm_vault::protection_records::fingerprint_env_files(&key, b"lpm-dotenv-hmac-check-v1");
+    Ok((
+        hex::encode(lpm_vault::protection_records::fingerprint_env_files(
+            &key,
+            listing.bytes,
+        )),
+        Some(check),
+    ))
 }
 
 /// Build the cache context for a task: reads lpm.json (or uses provided config),
@@ -350,7 +433,7 @@ pub(super) fn build_cache_context(
         extra_args,
         bin_hint,
         lpm_config,
-        RemoteCacheResolution::Resolve(None),
+        None,
         CommandPreference::Task,
         true,
     )
@@ -402,11 +485,120 @@ fn read_effective_lpm_json_with_workspace_root(
         .map_err(LpmError::EnvValidation)
 }
 
+struct NonFsCacheContract {
+    task_config: lpm_runner::lpm_json::TaskConfig,
+    keyed_entries: Vec<String>,
+    command: String,
+    package_json: String,
+    env_vars: HashMap<String, String>,
+    inherited_env: HashMap<std::ffi::OsString, std::ffi::OsString>,
+    child_env: HashMap<std::ffi::OsString, std::ffi::OsString>,
+    project_variables: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    child_path: String,
+    cache_inputs: TaskInputs,
+    schema_snapshot: Option<Arc<lpm_env_source::SchemaSnapshot>>,
+    dependency_pairs: Vec<(String, String)>,
+    is_protected: bool,
+    cache_hmac_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    personal_overrides: usize,
+    has_project_overrides: bool,
+    has_hidden_values: bool,
+    hidden_vault_keys: std::collections::BTreeSet<String>,
+    pattern_set: Option<Arc<lpm_common::secret_mask::PatternSet>>,
+    key_root: PathBuf,
+    non_fs_contract_digest: [u8; 32],
+    owned_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "digests each distinct non-filesystem cache contract input"
+)]
+fn compute_non_fs_contract_digest(
+    command: &str,
+    extra_args: &[String],
+    package_json: &str,
+    child_env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    project_variables: &[(std::ffi::OsString, std::ffi::OsString)],
+    dependency_pairs: &[(String, String)],
+    cache_inputs: &TaskInputs,
+    is_protected: bool,
+    cache_hmac_key: Option<&zeroize::Zeroizing<[u8; 32]>>,
+) -> [u8; 32] {
+    use sha2::Digest as _;
+
+    let mut hasher = sha2::Sha256::new();
+    let hash_field = |hasher: &mut sha2::Sha256, bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    hash_field(&mut hasher, b"non-fs-contract-v1");
+    hash_field(&mut hasher, command.as_bytes());
+    hasher.update((extra_args.len() as u64).to_le_bytes());
+    for arg in extra_args {
+        hash_field(&mut hasher, arg.as_bytes());
+    }
+    hash_field(&mut hasher, package_json.as_bytes());
+
+    let mut env_keys: Vec<&std::ffi::OsString> = child_env.keys().collect();
+    env_keys.sort();
+    hasher.update((env_keys.len() as u64).to_le_bytes());
+    for key in env_keys {
+        hash_field(&mut hasher, key.as_encoded_bytes());
+        hash_field(&mut hasher, child_env[key].as_encoded_bytes());
+    }
+
+    let mut proj_vars: Vec<_> = project_variables.iter().collect();
+    proj_vars.sort();
+    hasher.update((proj_vars.len() as u64).to_le_bytes());
+    for (k, v) in proj_vars {
+        hash_field(&mut hasher, k.as_encoded_bytes());
+        hash_field(&mut hasher, v.as_encoded_bytes());
+    }
+
+    let mut deps: Vec<_> = dependency_pairs.iter().collect();
+    deps.sort_unstable();
+    hasher.update((deps.len() as u64).to_le_bytes());
+    for (k, v) in deps {
+        hash_field(&mut hasher, k.as_bytes());
+        hash_field(&mut hasher, v.as_bytes());
+    }
+
+    hasher.update((cache_inputs.globs.len() as u64).to_le_bytes());
+    for glob in &cache_inputs.globs {
+        hash_field(&mut hasher, glob.as_bytes());
+    }
+    match &cache_inputs.package_files_except {
+        Some(except) => {
+            hasher.update([1]);
+            hasher.update((except.len() as u64).to_le_bytes());
+            for glob in except {
+                hash_field(&mut hasher, glob.as_bytes());
+            }
+        }
+        None => hasher.update([0]),
+    }
+    hasher.update([u8::from(cache_inputs.dotenv_files)]);
+    hasher.update([u8::from(is_protected)]);
+    match cache_hmac_key {
+        Some(key) => {
+            hasher.update([1]);
+            let tag = lpm_vault::protection_records::fingerprint_env_files(
+                key,
+                b"lpm-cache-hmac-check-v1",
+            );
+            hasher.update(tag);
+        }
+        None => hasher.update([0]),
+    }
+    hasher.finalize().into()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "cache context preserves distinct execution inputs"
 )]
-fn build_task_context(
+fn evaluate_non_fs_cache_contract(
     project_dir: &Path,
     workspace_contract: Option<&WorkspaceCacheContract>,
     dependency_identities: &[TaskDependencyIdentity],
@@ -415,10 +607,9 @@ fn build_task_context(
     extra_args: &[String],
     bin_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
-    remote_cache: RemoteCacheResolution,
     command_preference: CommandPreference,
     with_patterns: bool,
-) -> Result<Option<CacheContext>, LpmError> {
+) -> Result<Option<NonFsCacheContract>, LpmError> {
     let mut reloaded_dep_contract_meta: Option<lpm_runner::lpm_json::WorkspaceEnvContractMeta> =
         None;
     if let Some(provided_config) = lpm_config {
@@ -517,8 +708,7 @@ fn build_task_context(
         }
     }
 
-    // Use provided config or read from disk
-    let owned_config;
+    let mut owned_config = None;
     let config_ref = if let Some(cfg) = lpm_config {
         Some(cfg)
     } else {
@@ -622,8 +812,8 @@ fn build_task_context(
     };
     // The project a nested lpm reports reading is the one lpm.json names: a
     // folder that may not use it failed the read above. A name read before
-    // lpm.json changed only keeps the task out; the store's rebuild compares
-    // these entries again.
+    // lpm.json changed only keeps the task out; the store compares these
+    // entries again.
     let keyed_entries = config_ref
         .and_then(|config| config.vault.as_deref())
         .filter(|vault_id| lpm_vault::vault_id::is_safe_vault_id(vault_id))
@@ -708,12 +898,11 @@ fn build_task_context(
             })
             .map(|(key, value)| (key.into(), value.into())),
     );
-    // Where a nested lpm reports what it uses differs every run and
-    // changes nothing a task builds, and `LPM_VERIFY_ACTIVE` is a recursion
-    // guard that must not split cache keys between `lpm run` and `lpm verify`.
+    // Where a nested lpm reports what it uses, and what this one tells it,
+    // can differ every run and change nothing a task builds.
     child_env.retain(|key, _| {
         !lpm_vault::override_marker::names_the_marker(key)
-            && key != std::ffi::OsStr::new(lpm_runner::script::LPM_VERIFY_ACTIVE_ENV)
+            && !lpm_runner::script::tells_nested_lpm_only(key)
     });
     if !hidden_keys.is_empty() {
         #[cfg(windows)]
@@ -765,21 +954,6 @@ fn build_task_context(
         })
         .map(|(name, value)| (name.into(), value.into()))
         .collect();
-    let Some(runtime) = TaskRuntimeIdentity::capture(
-        project_dir,
-        std::ffi::OsStr::new(&child_path),
-        TaskRuntimeScope {
-            workspace_root: &root,
-            project_variables: &project_variables,
-        },
-        &TASK_RUNTIME_VERSIONS,
-    ) else {
-        tracing::warn!(
-            "the runtime of task '{}' changed or could not be identified; not using the cache for it",
-            lpm_common::sanitize_terminal_inline(script_name)
-        );
-        return Ok(None);
-    };
 
     let cache_inputs = effective_cache_inputs(&task_config, config_ref);
     let schema_snapshot = config_ref.and_then(|config| config.env_schema_resolution.clone());
@@ -796,6 +970,7 @@ fn build_task_context(
             .map_err(LpmError::EnvValidation)?;
     }
     let mut dependency_pairs = dependency_identity_pairs(dependency_identities);
+    let has_project_overrides = project_overrides.is_some();
     // A command the task starts can read any environment's overrides, so
     // all of them key what it builds here. In a protected project, derive the
     // digest with `__lpm_cache_hmac__` so overrides never reach the key via
@@ -825,7 +1000,8 @@ fn build_task_context(
             lpm_vault::ValuesIdentity::of_keyed(hmac_key, &hidden_vault_values).to_hex(),
         ));
     }
-    if !hidden_keys.is_empty() {
+    let has_hidden_values = !hidden_keys.is_empty();
+    if has_hidden_values {
         let hmac_key = cache_hmac_key
             .as_deref()
             .expect("cache HMAC key required for hidden child values");
@@ -836,6 +1012,9 @@ fn build_task_context(
                 dependency_pairs.push((format!("lpm-hidden-env:v1:{key}"), hex::encode(tag)));
             }
         }
+    }
+    if let Some(shell) = lpm_runner::shell::script_shell(project_dir)? {
+        dependency_pairs.push(("lpm-script-shell:v2".into(), shell_identity(&shell)?));
     }
     if let Some(meta) = dep_contract_meta.filter(|meta| !meta.contributing_packages.is_empty()) {
         dependency_pairs.push((
@@ -852,19 +1031,139 @@ fn build_task_context(
         "lpm-effective-task-config:v1".into(),
         task_config.canonical_cache_identity_json(),
     ));
-    let cache_snapshot = lpm_task::hasher::compute_cache_key_snapshot_with_workspace_contract(
-        project_dir,
-        workspace_contract.map(|contract| &contract.fingerprint),
-        &dependency_pairs,
+
+    let non_fs_contract_digest = compute_non_fs_contract_digest(
         &command,
         extra_args,
-        runtime.identities(),
-        &cache_inputs,
-        &child_env,
         &package_json,
-    )?;
+        &child_env,
+        &project_variables,
+        &dependency_pairs,
+        &cache_inputs,
+        protection.is_protected(),
+        cache_hmac_key.as_ref(),
+    );
 
-    if let Some(snapshot) = &schema_snapshot {
+    Ok(Some(NonFsCacheContract {
+        task_config,
+        keyed_entries,
+        command,
+        package_json,
+        env_vars,
+        inherited_env,
+        child_env,
+        project_variables,
+        child_path,
+        cache_inputs,
+        schema_snapshot,
+        dependency_pairs,
+        is_protected: protection.is_protected(),
+        cache_hmac_key,
+        personal_overrides,
+        has_project_overrides,
+        has_hidden_values,
+        hidden_vault_keys,
+        pattern_set,
+        key_root: root,
+        non_fs_contract_digest,
+        owned_config,
+    }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache context preserves distinct execution inputs"
+)]
+fn build_task_context(
+    project_dir: &Path,
+    workspace_contract: Option<&WorkspaceCacheContract>,
+    dependency_identities: &[TaskDependencyIdentity],
+    script_name: &str,
+    env_mode: Option<&str>,
+    extra_args: &[String],
+    bin_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    session: Option<Arc<lpm_auth::SessionManager>>,
+    command_preference: CommandPreference,
+    with_patterns: bool,
+) -> Result<Option<CacheContext>, LpmError> {
+    let Some(contract) = evaluate_non_fs_cache_contract(
+        project_dir,
+        workspace_contract,
+        dependency_identities,
+        script_name,
+        env_mode,
+        extra_args,
+        bin_hint,
+        lpm_config,
+        command_preference,
+        with_patterns,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let config_ref = lpm_config.or(contract.owned_config.as_ref());
+    let Some(runtime) = TaskRuntimeIdentity::capture(
+        project_dir,
+        std::ffi::OsStr::new(&contract.child_path),
+        TaskRuntimeScope {
+            workspace_root: &contract.key_root,
+            project_variables: &contract.project_variables,
+        },
+        &TASK_RUNTIME_VERSIONS,
+    ) else {
+        tracing::warn!(
+            "the runtime of task '{}' changed or could not be identified; not using the cache for it",
+            lpm_common::sanitize_terminal_inline(script_name)
+        );
+        return Ok(None);
+    };
+
+    let dotenv_failed = std::cell::Cell::new(false);
+    let dotenv_hmac_check = std::cell::Cell::new(None);
+    let cache_snapshot = lpm_task::hasher::compute_cache_key_snapshot_with_workspace_contract(
+        project_dir,
+        workspace_contract.map(|c| &c.fingerprint),
+        &contract.dependency_pairs,
+        &contract.command,
+        extra_args,
+        runtime.identities(),
+        &contract.cache_inputs,
+        &contract.child_env,
+        &contract.package_json,
+        &|listing| {
+            dotenv_digest(
+                contract.is_protected,
+                contract.cache_hmac_key.as_ref(),
+                listing,
+            )
+            .inspect_err(|_| dotenv_failed.set(true))
+            .map(|(digest, check)| {
+                if let Some(check) = check {
+                    dotenv_hmac_check.set(Some(check));
+                }
+                digest
+            })
+        },
+    );
+    let cache_snapshot = match cache_snapshot {
+        Ok(snapshot) => snapshot,
+        // The user never named these files, so one LPM can't read isn't a
+        // reason to refuse the run.
+        Err(error)
+            if contract.cache_inputs.package_files_except.is_some() || dotenv_failed.get() =>
+        {
+            tracing::warn!(
+                "not using the cache for task '{}': {error}; set `inputs` in lpm.json to the files it reads",
+                lpm_common::sanitize_terminal_inline(script_name)
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+
+    if let Some(snapshot) = &contract.schema_snapshot {
         snapshot
             .verify_dependencies()
             .map_err(|error| LpmError::EnvValidation(error.to_string()))?;
@@ -872,63 +1171,72 @@ fn build_task_context(
     // Outputs and logs built with personal overrides or hidden Vault values —
     // or by any task that depends on such a task — stay on this computer:
     // artifacts may embed them, so they never enter or leave the remote cache.
-    let has_hidden_values = !hidden_keys.is_empty();
-    let local_only = personal_overrides > 0
-        || project_overrides.is_some()
-        || has_hidden_values
+    let has_private_dotenv_files = cache_snapshot.has_private_dotenv_files && contract.is_protected;
+    let local_only = contract.personal_overrides > 0
+        || contract.has_project_overrides
+        || contract.has_hidden_values
+        || has_private_dotenv_files
         || any_local_only(dependency_identities);
-    let remote_cache = match remote_cache {
-        RemoteCacheResolution::Resolve(_) if local_only => {
-            if crate::commands::remote_cache::remote_cache_requested(config_ref) {
-                if !hidden_vault_keys.is_empty() {
-                    static HIDDEN_SHOWN: AtomicBool = AtomicBool::new(false);
-                    announce_once(&HIDDEN_SHOWN, || {
-                        format_hidden_remote_cache_notice(script_name, &hidden_vault_keys)
-                    });
-                } else if personal_overrides > 0 || project_overrides.is_some() {
-                    static SHOWN: AtomicBool = AtomicBool::new(false);
-                    announce_once(&SHOWN, || {
-                        format!(
-                            "the remote cache is off for tasks of a project with personal overrides on {}, and for the tasks that depend on them",
-                            lpm_runner::dotenv::THIS_MACHINE
-                        )
-                    });
-                }
+    let remote_cache = if local_only {
+        if crate::commands::remote_cache::remote_cache_requested(config_ref) {
+            if !contract.hidden_vault_keys.is_empty() {
+                static HIDDEN_SHOWN: AtomicBool = AtomicBool::new(false);
+                announce_once(&HIDDEN_SHOWN, || {
+                    format_hidden_remote_cache_notice(script_name, &contract.hidden_vault_keys)
+                });
+            } else if contract.personal_overrides > 0 || contract.has_project_overrides {
+                static SHOWN: AtomicBool = AtomicBool::new(false);
+                announce_once(&SHOWN, || {
+                    format!(
+                        "the remote cache is off for tasks of a project with personal overrides on {}, and for the tasks that depend on them",
+                        lpm_runner::dotenv::THIS_MACHINE
+                    )
+                });
+            } else if has_private_dotenv_files {
+                static SHOWN: AtomicBool = AtomicBool::new(false);
+                announce_once(&SHOWN, || {
+                    "the remote cache is off for tasks of a protected project with `.env` files Git doesn't track, and for the tasks that depend on them".to_string()
+                });
             }
-            tracing::debug!(
-                "task '{}' uses hidden Vault values or personal overrides, or depends on a task that does; not using the remote cache for it",
-                lpm_common::sanitize_terminal_inline(script_name)
-            );
-            None
         }
-        RemoteCacheResolution::Resolve(session) => {
-            crate::commands::remote_cache::client_from_config(config_ref, session)
-        }
-        RemoteCacheResolution::Omit => None,
+        tracing::debug!(
+            "task '{}' uses values only this computer has, or depends on a task that does; not using the remote cache for it",
+            lpm_common::sanitize_terminal_inline(script_name)
+        );
+        None
+    } else {
+        crate::commands::remote_cache::client_from_config(config_ref, session)
     };
-    if remote_cache.is_some() && task_config.cache_env.is_none() {
+    if remote_cache.is_some() && contract.task_config.cache_env.is_none() {
         crate::commands::remote_cache::warn_task_without_cache_env(script_name);
     }
     Ok(Some(CacheContext {
         command_preference,
-        task_config,
+        task_config: contract.task_config,
         cache_key: cache_snapshot.key,
-        keyed_entries,
-        command,
-        env_vars,
-        inherited_env,
+        keyed_entries: contract.keyed_entries,
+        command: contract.command,
+        env_vars: contract.env_vars,
+        inherited_env: contract.inherited_env,
         remote_cache,
-        workspace_validation: workspace_contract.map(|contract| contract.validation.clone()),
+        workspace_validation: workspace_contract.map(|c| c.validation.clone()),
         input_validation: cache_snapshot.validation,
+        captured_at: std::time::SystemTime::now(),
         runtime: RuntimeCheck {
             bin_hint: bin_hint.clone(),
             identity: runtime,
         },
-        schema_snapshot,
+        schema_snapshot: contract.schema_snapshot,
         dependencies: dependency_identities.to_vec(),
         local_only,
-        key_root: root,
-        pattern_set,
+        key_root: contract.key_root,
+        pattern_set: contract.pattern_set,
+        non_fs_contract_digest: contract.non_fs_contract_digest,
+        dotenv_files: cache_snapshot.dotenv_files,
+        has_private_dotenv_files: cache_snapshot.has_private_dotenv_files,
+        may_change_unseen: cache_snapshot.may_change_unseen,
+        is_protected: contract.is_protected,
+        dotenv_hmac_check: dotenv_hmac_check.get(),
     }))
 }
 
@@ -1022,7 +1330,7 @@ pub(crate) fn prepare_cache_context_with_config(
         extra_args,
         bin_hint,
         lpm_config,
-        RemoteCacheResolution::Resolve(session),
+        session,
         CommandPreference::Task,
         true,
     )
@@ -1051,7 +1359,7 @@ pub(super) fn prepare_package_script_cache_context(
         extra_args,
         bin_hint,
         lpm_config,
-        RemoteCacheResolution::Resolve(session),
+        session,
         CommandPreference::PackageScript,
         true,
     )
@@ -1061,9 +1369,6 @@ pub(crate) fn try_cache_hit_with_context(
     project_dir: &Path,
     ctx: &CacheContext,
 ) -> Result<Option<lpm_task::cache::CacheHit>, LpmError> {
-    if !cache_context_is_unchanged(ctx)? {
-        return Ok(None);
-    }
     let check = HitCheck::new(project_dir, ctx);
     let restored = lpm_task::cache::restore_cache_if(
         &ctx.cache_key,
@@ -1090,6 +1395,9 @@ pub(crate) fn try_cache_hit_with_context(
     let Some(remote_cache) = &ctx.remote_cache else {
         return Ok(None);
     };
+    if !cache_context_is_unchanged(ctx)? {
+        return Ok(None);
+    }
     // A remote hit also fills the local cache, from the downloaded artifact,
     // as an entry turned down for a folder that has an env project now does:
     // the next lookup turns it down there, without a download, until the
@@ -1459,9 +1767,26 @@ fn warn_execution_context_changed(script_name: &str, expected: &CacheContext) {
             "task '{script_name}' writes {}, which its cache inputs also match, so it is never reused from the cache; set `inputs` in lpm.json to leave out generated files",
             lpm_common::sanitize_terminal_inline(&pattern_spelling(&path))
         ),
-        _ => tracing::warn!(
-            "task cache contract, inputs, dependencies, or runtime changed while task '{script_name}' ran; skipping cache publication"
-        ),
+        _ => match expected
+            .input_validation
+            .first_package_file_changed_since(expected.captured_at)
+        {
+            Ok(Some(path)) => {
+                // Ignoring a file among the sources doesn't leave it out.
+                let ignore = if lpm_task::package_files::holds_source(&path) {
+                    ""
+                } else {
+                    " ignore it in Git,"
+                };
+                tracing::warn!(
+                    "{} changed while task '{script_name}' ran, so its result isn't cached; if the task writes it, list it in `outputs`,{ignore} or set `inputs` in lpm.json",
+                    lpm_common::sanitize_terminal_inline(&pattern_spelling(&path))
+                );
+            }
+            _ => tracing::warn!(
+                "task cache contract, inputs, dependencies, or runtime changed while task '{script_name}' ran; skipping cache publication"
+            ),
+        },
     }
 }
 
@@ -1514,12 +1839,12 @@ fn store_cache_with_context(
     expected: &CacheContext,
     folders: &TaskFolders,
 ) -> Result<Option<Arc<CompletedTaskCacheIdentity>>, LpmError> {
-    // The rebuild rereads what the input snapshot doesn't cover, such as env
-    // files and vault values, from disk and the vault rather than from the
-    // run's earlier reads. The execution context is checked after it, so that
-    // one check also covers the time the rebuild took.
+    // This rereads what the input snapshot doesn't cover, such as vault values
+    // and lpm.json, from disk and the vault rather than from the run's earlier
+    // reads. The execution context is checked after it, so that one check also
+    // covers the time the rereading took.
     let fresh_vault_reads = lpm_runner::env_access::fresh_vault_reads();
-    let current = match build_task_context(
+    let current = match evaluate_non_fs_cache_contract(
         request.project_dir,
         request.workspace_contract,
         &expected.dependencies,
@@ -1528,7 +1853,6 @@ fn store_cache_with_context(
         request.extra_args,
         request.bin_hint,
         None,
-        RemoteCacheResolution::Omit,
         expected.command_preference,
         false,
     )? {
@@ -1547,7 +1871,55 @@ fn store_cache_with_context(
         warn_execution_context_changed(request.script_name, expected);
         return Ok(None);
     }
-    if current.cache_key != expected.cache_key {
+    let changed_unseen = expected.may_change_unseen
+        && build_task_context(
+            request.project_dir,
+            request.workspace_contract,
+            &expected.dependencies,
+            request.script_name,
+            request.env_mode,
+            request.extra_args,
+            request.bin_hint,
+            None,
+            None,
+            expected.command_preference,
+            false,
+        )?
+        .is_none_or(|current| current.cache_key != expected.cache_key);
+    let dotenv_privacy_changed =
+        if !expected.dotenv_files.is_empty() && (expected.is_protected || current.is_protected) {
+            let current_private = lpm_task::package_files::has_private_dotenv_files(
+                request.project_dir,
+                &expected.dotenv_files,
+            );
+            if current_private != expected.has_private_dotenv_files {
+                true
+            } else if current_private && current.is_protected {
+                let current_tag = match current.cache_hmac_key.as_ref() {
+                    Some(key) => Some(lpm_vault::protection_records::fingerprint_env_files(
+                        key,
+                        b"lpm-dotenv-hmac-check-v1",
+                    )),
+                    None => lpm_vault::protection_records::get_or_create_cache_hmac_key()
+                        .ok()
+                        .map(|key| {
+                            lpm_vault::protection_records::fingerprint_env_files(
+                                &key,
+                                b"lpm-dotenv-hmac-check-v1",
+                            )
+                        }),
+                };
+                current_tag != expected.dotenv_hmac_check
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+    if current.non_fs_contract_digest != expected.non_fs_contract_digest
+        || dotenv_privacy_changed
+        || changed_unseen
+    {
         tracing::warn!(
             "task cache inputs changed while task '{}' ran; skipping cache publication",
             request.script_name
@@ -1822,7 +2194,8 @@ mod tests {
 
         let inputs = effective_cache_inputs(&build, Some(&config));
 
-        assert_eq!(inputs, vec!["build.js", "generated/**"]);
+        assert_eq!(inputs.globs, vec!["build.js", "generated/**"]);
+        assert_eq!(inputs.package_files_except, None);
     }
 
     #[test]
@@ -1854,7 +2227,7 @@ mod tests {
 
         let inputs = effective_cache_inputs(&build, Some(&config));
 
-        assert_eq!(inputs, vec!["build.js"]);
+        assert_eq!(inputs.globs, vec!["build.js"]);
     }
 
     #[test]

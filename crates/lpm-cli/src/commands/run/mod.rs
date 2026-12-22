@@ -32,7 +32,7 @@ pub use runtime::{ensure_runtime, prepare_runtime, try_prepare_runtime_sync};
 pub use single::{exec, run_file, run_file_watch, run_watch, try_exec_sync, try_run_file_sync};
 pub use workspace::run_workspace;
 
-use parallel::run_tasks_parallel;
+use parallel::{TaskStart, run_tasks_parallel};
 use sequential::run_tasks_sequential;
 use task::reject_direct_hidden_scripts;
 
@@ -68,7 +68,8 @@ pub fn try_run_multi_sync(
     }
     reject_direct_hidden_scripts(scripts)?;
     let (pkg_content, package) = read_optional_package_with_content(project_dir);
-    let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
+    let (lpm_config, workspace_root) =
+        read_effective_lpm_json_and_root(project_dir, package.as_ref())?;
     let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package.clone())?;
     // Remote task cache requires an authenticated SessionManager and async
     // background-upload drain (`finish_background_work`); fall back before
@@ -77,7 +78,7 @@ pub fn try_run_multi_sync(
         return Ok(None);
     }
     // Refreshing injected copies installs, which runs async.
-    if sync_injected::may_follow(project_dir, &plan.task_names()) {
+    if sync_injected::may_follow(workspace_root.as_ref(), &plan.task_names()) {
         return Ok(None);
     }
     // Authorize the project folder before probing project-local `node_modules/.bin/node`
@@ -283,6 +284,7 @@ fn run_single_package_plan_sync(
         extra_args,
         env_mode,
         TaskExecutionOptions {
+            stop: None,
             defer_json_report: json_output,
             parallel,
             continue_on_error,
@@ -320,6 +322,7 @@ struct SinglePackageTaskPlan {
     package: Option<lpm_workspace::PackageJson>,
     levels: Vec<Vec<String>>,
     sequential: Vec<String>,
+    requested: Vec<String>,
 }
 
 impl SinglePackageTaskPlan {
@@ -356,8 +359,29 @@ pub(super) fn read_effective_lpm_json_for_project(
     project_dir: &Path,
     package: Option<&lpm_workspace::PackageJson>,
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    Ok(read_effective_lpm_json_and_root(project_dir, package)?.0)
+}
+
+/// [`read_effective_lpm_json_for_project`], and the manifest of the root of
+/// the project's workspace, which finding the tasks reads.
+fn read_effective_lpm_json_and_root(
+    project_dir: &Path,
+    package: Option<&lpm_workspace::PackageJson>,
+) -> Result<
+    (
+        Option<lpm_runner::lpm_json::LpmJsonConfig>,
+        Option<lpm_workspace::PackageJson>,
+    ),
+    LpmError,
+> {
     let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
-    merge_effective_lpm_json_for_project(project_dir, member_config, package)
+    let Some((location, root)) = lpm_workspace::find_workspace_location_with_package(project_dir)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    else {
+        return Ok((member_config, None));
+    };
+    let config = inherit_tasks(project_dir, member_config, package, &location)?;
+    Ok((config, Some(root)))
 }
 
 pub(super) fn merge_effective_lpm_json_for_project(
@@ -370,6 +394,15 @@ pub(super) fn merge_effective_lpm_json_for_project(
     else {
         return Ok(member_config);
     };
+    inherit_tasks(project_dir, member_config, package, &location)
+}
+
+fn inherit_tasks(
+    project_dir: &Path,
+    member_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
+    package: Option<&lpm_workspace::PackageJson>,
+    location: &lpm_workspace::WorkspaceLocation<'_>,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
     if lpm_workspace::is_same_directory(&location.root, project_dir) {
         return lpm_runner::lpm_json::apply_workspace_env_contract(
             project_dir,
@@ -523,11 +556,15 @@ fn prepare_single_package_task_plan_with_loaded(
         package,
         levels,
         sequential,
+        requested: scripts.to_vec(),
     })
 }
 
 #[derive(Clone, Copy)]
-struct TaskExecutionOptions {
+struct TaskExecutionOptions<'a> {
+    /// The signals of a session these tasks run in. One that arrived ends the
+    /// session, so no other task starts.
+    stop: Option<&'a lpm_runner::execution::ExecutionSignals>,
     /// With `json_output`, leave the JSON report for the caller to print.
     defer_json_report: bool,
     parallel: bool,
@@ -542,11 +579,12 @@ fn execute_single_package_task_plan(
     plan: &SinglePackageTaskPlan,
     extra_args: &[String],
     env_mode: Option<&str>,
-    options: TaskExecutionOptions,
+    options: TaskExecutionOptions<'_>,
     bin_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     session: Option<Arc<lpm_auth::SessionManager>>,
 ) -> Result<format::TaskRunReport, LpmError> {
     let TaskExecutionOptions {
+        stop,
         defer_json_report,
         parallel,
         continue_on_error,
@@ -598,12 +636,19 @@ fn execute_single_package_task_plan(
                 .collect::<Vec<_>>();
             &serial_levels
         };
-        // Parallel: run independent tasks concurrently within each level
+        let start = if parallel {
+            TaskStart::WhenReady {
+                requested: &plan.requested,
+            }
+        } else {
+            TaskStart::OneByOne
+        };
         run_tasks_parallel(
             project_dir,
             workspace_contract.as_ref(),
             &workspace_dependency_identities,
             execution_levels,
+            start,
             extra_args,
             env_mode,
             continue_on_error,
@@ -617,6 +662,7 @@ fn execute_single_package_task_plan(
             &initially_failed_tasks,
             session,
             None,
+            stop,
         )
     } else {
         // Sequential: run tasks in topological order (deps before dependents)
@@ -636,6 +682,7 @@ fn execute_single_package_task_plan(
             pkg_scripts,
             &initially_failed_tasks,
             session,
+            stop,
         )
     }?;
     Ok(report)
@@ -678,7 +725,8 @@ pub fn try_run_external_shortcut_sync(
     let in_pkg_scripts = package
         .as_ref()
         .is_some_and(|pkg| pkg.scripts.contains_key(command_name));
-    let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
+    let (lpm_config, workspace_root) =
+        read_effective_lpm_json_and_root(project_dir, package.as_ref())?;
     let in_lpm_tasks = lpm_config
         .as_ref()
         .and_then(|config| config.tasks.get(command_name))
@@ -706,7 +754,7 @@ pub fn try_run_external_shortcut_sync(
         };
         let scripts = std::slice::from_ref(command_name);
         let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)?;
-        if sync_injected::may_follow(project_dir, &plan.task_names()) {
+        if sync_injected::may_follow(workspace_root.as_ref(), &plan.task_names()) {
             return Ok(None);
         }
         run_single_package_plan_sync(

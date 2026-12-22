@@ -12,7 +12,9 @@
 pub mod affected;
 pub mod cache;
 pub mod filter;
+mod git_index;
 pub mod graph;
 mod hash_cache;
 pub mod hasher;
+pub mod package_files;
 pub mod watch;

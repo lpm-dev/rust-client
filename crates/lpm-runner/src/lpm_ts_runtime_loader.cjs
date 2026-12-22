@@ -77,14 +77,9 @@ if (
   throw new Error("LPM TS runtime helper protocol mismatch. Re-run `lpm exec` so LPM can refresh the runtime.");
 }
 
-const tsconfig = loadTsconfig(PROJECT_DIR);
-const compilerOptions = tsconfig.compilerOptions || {};
-const tsconfigFingerprint = hashJson(compilerOptions);
-const BASE_URL_DIR =
-  typeof compilerOptions.baseUrl === "string" && compilerOptions.baseUrl.length > 0
-    ? path.resolve(PROJECT_DIR, compilerOptions.baseUrl)
-    : null;
-const PATHS_BASE_DIR = BASE_URL_DIR || PROJECT_DIR;
+const { compilerOptions, baseUrlDir: BASE_URL_DIR, pathsDir } = loadTsconfig(PROJECT_DIR);
+const PATHS_BASE_DIR = BASE_URL_DIR || pathsDir;
+const tsconfigFingerprint = hashJson({ compilerOptions, pathsBaseDir: PATHS_BASE_DIR });
 const COMPILED_PATHS = compileTsconfigPaths(compilerOptions.paths);
 const PACKAGE_TYPE_CACHE = new Map();
 const DIR_ENTRIES_CACHE = new Map();
@@ -1019,19 +1014,146 @@ function hashJson(value) {
 function loadTsconfig(projectDir) {
   const tsconfigPath = path.join(projectDir, "tsconfig.json");
   const traceStart = TRACE_ENABLED ? process.hrtime.bigint() : 0n;
-  try {
-    const text = fs.readFileSync(tsconfigPath, "utf8");
-    const parsed = JSON.parse(normalizeJsonc(text));
-    if (TRACE_ENABLED) {
-      traceEvent("tsconfig_load", traceStart, { tsconfigPath, found: true });
-    }
-    return parsed;
-  } catch (_error) {
-    if (TRACE_ENABLED) {
-      traceEvent("tsconfig_load", traceStart, { tsconfigPath, found: false });
-    }
-    return {};
+  const config = readTsconfig(tsconfigPath, []);
+  if (TRACE_ENABLED) {
+    traceEvent("tsconfig_load", traceStart, { tsconfigPath, found: !config.missing });
   }
+  // `${configDir}` is the directory of the config being used, whichever file
+  // of its `extends` chain says it.
+  const { compilerOptions } = config;
+  if (compilerOptions.paths && typeof compilerOptions.paths === "object") {
+    compilerOptions.paths = Object.fromEntries(
+      Object.entries(compilerOptions.paths).map(([pattern, targets]) => [
+        pattern,
+        Array.isArray(targets)
+          ? targets.map((target) => expandConfigDir(target, projectDir))
+          : targets,
+      ]),
+    );
+  }
+  return config;
+}
+
+function expandConfigDir(value, projectDir) {
+  return typeof value === "string" && value.startsWith("${configDir}")
+    ? path.join(projectDir, value.slice("${configDir}".length))
+    : value;
+}
+
+/// A config with the ones it extends merged as tsc merges them: a later one
+/// wins, each option is replaced whole, and a relative `baseUrl` or `paths`
+/// belongs to the file that sets it.
+function readTsconfig(file, chain, known = new Map()) {
+  if (known.has(file)) {
+    return known.get(file);
+  }
+  const merged = { compilerOptions: {}, baseUrlDir: null, pathsDir: path.dirname(file) };
+  known.set(file, merged);
+  let parsed;
+  try {
+    parsed = JSON.parse(normalizeJsonc(fs.readFileSync(file, "utf8")));
+  } catch (error) {
+    if (error.code === "ENOENT" && chain.length === 0) {
+      merged.missing = true;
+    } else {
+      warnAboutTsconfig(`could not read ${displayPath(file)}: ${error.message}`);
+    }
+    return merged;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return merged;
+  }
+  const directory = path.dirname(file);
+  const bases = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends];
+  for (const base of bases) {
+    if (typeof base !== "string" || base === "") {
+      continue;
+    }
+    const baseFile = resolveExtendedTsconfig(base, directory);
+    if (baseFile === null) {
+      warnAboutTsconfig(`${displayPath(file)} extends ${JSON.stringify(base)}, which was not found`);
+      continue;
+    }
+    if (baseFile === file || chain.includes(baseFile)) {
+      continue;
+    }
+    const inherited = readTsconfig(baseFile, [...chain, file], known);
+    Object.assign(merged.compilerOptions, inherited.compilerOptions);
+    merged.baseUrlDir = inherited.baseUrlDir ?? merged.baseUrlDir;
+    if (inherited.compilerOptions.paths) {
+      merged.pathsDir = inherited.pathsDir;
+    }
+  }
+  const own = parsed.compilerOptions;
+  if (own && typeof own === "object") {
+    Object.assign(merged.compilerOptions, own);
+    if (typeof own.baseUrl === "string" && own.baseUrl.length > 0) {
+      merged.baseUrlDir = path.resolve(directory, expandConfigDir(own.baseUrl, PROJECT_DIR));
+    }
+    if (own.paths) {
+      merged.pathsDir = directory;
+    }
+  }
+  return merged;
+}
+
+function resolveExtendedTsconfig(base, directory) {
+  const isFile = (file) => {
+    try {
+      return fs.statSync(file).isFile();
+    } catch (_error) {
+      return false;
+    }
+  };
+  if (/^\.{1,2}(?:[/\\]|$)/.test(base) || path.isAbsolute(base)) {
+    const file = path.resolve(directory, base);
+    return [file, `${file}.json`].find(isFile) ?? null;
+  }
+  const packageRequire = moduleApi.createRequire(path.join(directory, "tsconfig.json"));
+  const resolveFile = (specifier) => {
+    try {
+      const file = packageRequire.resolve(specifier);
+      return file.endsWith(".json") && isFile(file) ? file : null;
+    } catch (_error) {
+      return null;
+    }
+  };
+  // A package named without a file offers its `tsconfig` or its tsconfig.json.
+  // Its `main` is what `require` loads, which only `exports` shares.
+  const root = /^(?:@[^/]+\/)?[^/]+$/.test(base)
+    ? (packageRequire.resolve.paths(base) ?? [])
+        .map((modules) => path.join(modules, base))
+        .find((candidate) => isFile(path.join(candidate, "package.json")))
+    : undefined;
+  if (root !== undefined) {
+    let manifest = {};
+    try {
+      manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) ?? {};
+    } catch (_error) {
+      // Its tsconfig.json is still tried.
+    }
+    const named =
+      typeof manifest.tsconfig === "string" ? path.resolve(root, manifest.tsconfig) : null;
+    const candidates = named === null ? [] : [named, `${named}.json`];
+    const offered = [...candidates, path.join(root, "tsconfig.json")].find(isFile);
+    return offered ?? (manifest.exports === undefined ? null : resolveFile(base));
+  }
+  return resolveFile(base) ?? resolveFile(`${base}.json`) ?? resolveFile(`${base}/tsconfig.json`);
+}
+
+function displayPath(file) {
+  const relative = path.relative(PROJECT_DIR, file);
+  return relative.startsWith("..") ? file : relative;
+}
+
+/// Says a problem once for a command: Node processes the script starts load
+/// this runtime too.
+function warnAboutTsconfig(message) {
+  if (process.env.LPM_TS_RUNTIME_TSCONFIG_WARNED === "1") {
+    return;
+  }
+  process.env.LPM_TS_RUNTIME_TSCONFIG_WARNED = "1";
+  process.stderr.write(`lpm: ${message}\n`);
 }
 
 function normalizeJsonc(text) {

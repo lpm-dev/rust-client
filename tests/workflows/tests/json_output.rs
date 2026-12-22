@@ -809,6 +809,8 @@ fn workspace_root_lpm_json_tasks_inherit_and_keep_cache_across_unrelated_root_ta
             }
         }"#,
     );
+    project.write_file(".gitignore", "runs.log\n");
+    std::fs::create_dir(project.path().join(".git")).unwrap();
     project.write_file(
         "packages/core/package.json",
         r#"{
@@ -942,6 +944,8 @@ fn inherited_upstream_depends_on_skips_scriptless_upstreams_and_allows_direct_me
             }
         }"#,
     );
+    project.write_file(".gitignore", "runs.log\n");
+    std::fs::create_dir(project.path().join(".git")).unwrap();
     project.write_file(
         "packages/tsconfig/package.json",
         r#"{

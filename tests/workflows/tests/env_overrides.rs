@@ -1848,7 +1848,7 @@ fn a_warning_after_a_run_with_overrides_still_shows() {
         .success();
     extend_lpm_json(
         &project,
-        serde_json::json!({"tasks":{"build":{"cache":true,"outputs":["src/generated/**"]}}}),
+        serde_json::json!({"tasks":{"build":{"cache":true,"inputs":["src/**"],"outputs":["src/generated/**"]}}}),
     );
     project.write_file("src/index.ts", "export const value = 1;\n");
     project.write_file(
