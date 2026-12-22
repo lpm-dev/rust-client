@@ -1815,7 +1815,9 @@ pub fn classify_protected_env(
     classify_run_environment(environment, &raw, schema, true)
 }
 
-fn build_vault_key_set<'a>(keys: &'a [String]) -> std::collections::HashSet<std::borrow::Cow<'a, str>> {
+fn build_vault_key_set<'a>(
+    keys: &'a [String],
+) -> std::collections::HashSet<std::borrow::Cow<'a, str>> {
     keys.iter()
         .map(|k| {
             if cfg!(windows) {
@@ -1827,7 +1829,10 @@ fn build_vault_key_set<'a>(keys: &'a [String]) -> std::collections::HashSet<std:
         .collect()
 }
 
-fn key_in_vault_key_set(key: &str, allowed: &std::collections::HashSet<std::borrow::Cow<'_, str>>) -> bool {
+fn key_in_vault_key_set(
+    key: &str,
+    allowed: &std::collections::HashSet<std::borrow::Cow<'_, str>>,
+) -> bool {
     if cfg!(windows) {
         let lower = key.to_ascii_lowercase();
         allowed.contains(lower.as_str())
@@ -4651,7 +4656,7 @@ mod tests {
     }
 
     #[test]
-    fn unfiltered_platform_loader_retains_undeclared_dotenv_and_vault_keys_under_strict_closure() {
+    fn unfiltered_platform_loader_retains_undeclared_dotenv_keys_under_strict_closure() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".env"),

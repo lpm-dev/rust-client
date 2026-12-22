@@ -1245,6 +1245,15 @@ mod tests {
 
     #[test]
     fn scoped_approval_window_enforces_worktree_and_closure_binding_ceiling() {
+        #[cfg(windows)]
+        fn wt(suffix: &str) -> String {
+            format!("C:\\repo\\worktrees\\{suffix}")
+        }
+        #[cfg(not(windows))]
+        fn wt(suffix: &str) -> String {
+            format!("/repo/worktrees/{suffix}")
+        }
+
         let mut core = BrokerCore::new();
         let now_ms = 1_800_000_000_000u64;
         let vault_id = "0123456789abcdef0123456789abcdef".to_owned();
@@ -1253,6 +1262,12 @@ mod tests {
         let mut allowed = BTreeSet::new();
         allowed.insert(pg_id.clone());
 
+        let wt_a = wt("agent-a");
+        let wt_b = wt("agent-b");
+        let wt_evil = wt("agent-a-evil");
+        let wt_escape = wt("agent-a/../agent-b");
+        let wt_nested = wt("agent-a/.claude/worktrees/agent-b");
+
         let scoped_key = WindowKey {
             home: sample_home(),
             vault_id: vault_id.clone(),
@@ -1260,7 +1275,7 @@ mod tests {
             environment_class: EnvironmentClass::Development,
             app_label: "Terminal".to_owned(),
             agent_qualifier: Some("agent-a".to_owned()),
-            worktree_scope: Some("/repo/worktrees/agent-a".to_owned()),
+            worktree_scope: Some(wt_a.clone()),
             allowed_binding_ids: Some(allowed),
         };
         let (summary, _, _) = core.windows.pre_approve(scoped_key, 1, Some(600), now_ms);
@@ -1294,12 +1309,8 @@ mod tests {
             };
 
         // 1) Sibling worktree, prefix-colliding path, and traversal are refused.
-        for bad_wt in [
-            "/repo/worktrees/agent-b",
-            "/repo/worktrees/agent-a-evil",
-            "/repo/worktrees/agent-a/../agent-b",
-        ] {
-            let wrong_wt = make_req(Some(bad_wt), Some(vec![pg_id.as_str()]));
+        for bad_wt in [&wt_b, &wt_evil, &wt_escape] {
+            let wrong_wt = make_req(Some(bad_wt.as_str()), Some(vec![pg_id.as_str()]));
             let err = core
                 .open_session(
                     &wrong_wt,
@@ -1315,7 +1326,7 @@ mod tests {
         }
 
         // 2) Wildcard binding_ids (None) is refused when window has a binding ceiling.
-        let wildcard = make_req(Some("/repo/worktrees/agent-a"), None);
+        let wildcard = make_req(Some(wt_a.as_str()), None);
         let err = core
             .open_session(
                 &wildcard,
@@ -1330,10 +1341,7 @@ mod tests {
         assert!(err.message.contains("contract closure"));
 
         // 3) Widened binding subset exceeding closure is refused.
-        let widened = make_req(
-            Some("/repo/worktrees/agent-a"),
-            Some(vec![pg_id.as_str(), "pg-admin"]),
-        );
+        let widened = make_req(Some(wt_a.as_str()), Some(vec![pg_id.as_str(), "pg-admin"]));
         let err = core
             .open_session(
                 &widened,
@@ -1347,8 +1355,8 @@ mod tests {
         assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
         assert!(err.message.contains("contract closure"));
 
-        // 4) Matching worktree root AND descendant workspace member inside it succeed.
-        let exact = make_req(Some("/repo/worktrees/agent-a"), Some(vec![pg_id.as_str()]));
+        // 4) Matching normalized worktree root succeeds while nested worktrees fail closed.
+        let exact = make_req(Some(wt_a.as_str()), Some(vec![pg_id.as_str()]));
         core.open_session(
             &exact,
             &meta,
@@ -1359,10 +1367,7 @@ mod tests {
         )
         .expect("matching worktree and closure subset must succeed");
 
-        let nested_worktree = make_req(
-            Some("/repo/worktrees/agent-a/.claude/worktrees/agent-b"),
-            Some(vec![pg_id.as_str()]),
-        );
+        let nested_worktree = make_req(Some(wt_nested.as_str()), Some(vec![pg_id.as_str()]));
         let err = core
             .open_session(&nested_worktree, &meta, &[pg], &[], None, now_ms + 50)
             .expect_err("nested worktree must not match parent worktree scope");

@@ -77,6 +77,15 @@ impl WindowKey {
             allowed_binding_ids: None,
         }
     }
+
+    fn normalized(mut self) -> Self {
+        if let Some(scope) = self.worktree_scope.as_deref()
+            && let Some(canon) = canonicalize_worktree_scope(scope)
+        {
+            self.worktree_scope = Some(canon);
+        }
+        self
+    }
 }
 
 /// Validates that a worktree scope string is an absolute, non-root path
@@ -85,13 +94,31 @@ pub fn is_valid_worktree_scope(raw: &str) -> bool {
     normalize_worktree_path(raw).is_some()
 }
 
+/// Normalizes a valid absolute worktree scope into a canonical string so
+/// equivalent spellings (trailing slashes, Windows `\\?\` verbatim prefixes)
+/// map to the same [`WindowKey`].
+pub fn canonicalize_worktree_scope(raw: &str) -> Option<String> {
+    let parts = normalize_worktree_path(raw)?;
+    let mut out = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if part == "/" {
+            if !out.ends_with('/') {
+                out.push('/');
+            }
+        } else {
+            if idx > 0 && !out.is_empty() && !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(part);
+        }
+    }
+    Some(out)
+}
+
 fn normalize_worktree_path(raw: &str) -> Option<Vec<String>> {
     use std::path::{Component, Path, Prefix};
 
-    if raw.is_empty()
-        || raw.len() > 4096
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
+    if raw.is_empty() || raw.len() > 4096 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
     let path = Path::new(raw);
@@ -375,6 +402,7 @@ impl WindowManager {
         screen_locked: bool,
         now_ms: u64,
     ) -> (WindowAccessDecision, WindowRemoval) {
+        let key = key.normalized();
         let mut removal = self.reap_expired(now_ms);
 
         // If the project's policy generation advanced, drop stale window first.
@@ -442,21 +470,25 @@ impl WindowManager {
             );
         }
 
-        // Allow at most one pending prompt per base identity so varying
-        // `worktree_scope` or `allowed_binding_ids` cannot multiply prompts,
-        // evict unrelated apps' dialogs, or leave sibling prompts alive across
-        // a decline cooldown.
-        let sibling_keys: Vec<WindowKey> = self
+        // Keep any in-flight pending prompt for the same base identity intact
+        // instead of cancelling/evicting it when a sibling scope arrives: this
+        // preserves the user's active dialog and ensures a decline still arms
+        // the base-key cooldown while preventing prompt multiplication.
+        if let Some(existing) = self
             .pending_by_key
-            .keys()
-            .filter(|existing| existing.matches_base_identity(&key))
-            .cloned()
-            .collect();
-        for sibling_key in sibling_keys {
-            if let Some(evicted) = self.pending_by_key.remove(&sibling_key) {
-                self.key_by_prompt_id.remove(&evicted.prompt_id);
-                removal.dismissed_prompt_ids.push(evicted.prompt_id);
-            }
+            .iter()
+            .find(|(existing_key, _)| existing_key.matches_base_identity(&key))
+            .map(|(_, pending)| pending)
+        {
+            let retry_after_ms = existing
+                .created_at_ms
+                .saturating_add(PENDING_PROMPT_TTL_MS)
+                .saturating_sub(now_ms)
+                .max(1);
+            return (
+                WindowAccessDecision::CooldownActive { retry_after_ms },
+                removal,
+            );
         }
 
         // Bound total pending prompts so orphaned waiters cannot grow unbounded.
@@ -559,22 +591,9 @@ impl WindowManager {
         let base = key.base_key();
         let cooldown_until = now_ms.saturating_add(DECLINE_COOLDOWN_MS);
         self.cooldowns.insert(base, cooldown_until);
-        let mut waiter_ids = pending.waiter_ids;
-        let sibling_keys: Vec<WindowKey> = self
-            .pending_by_key
-            .keys()
-            .filter(|existing| existing.matches_base_identity(&key))
-            .cloned()
-            .collect();
-        for sibling_key in sibling_keys {
-            if let Some(evicted) = self.pending_by_key.remove(&sibling_key) {
-                self.key_by_prompt_id.remove(&evicted.prompt_id);
-                waiter_ids.extend(evicted.waiter_ids);
-            }
-        }
         Some(ResolvedPrompt {
             prompt_id: pending.prompt_id,
-            waiter_ids: waiter_ids.into_iter().collect(),
+            waiter_ids: pending.waiter_ids.into_iter().collect(),
             window_id: None,
             expires_at_ms: None,
             cooldown_until_ms: Some(cooldown_until),
@@ -591,6 +610,7 @@ impl WindowManager {
         duration_secs: Option<u64>,
         now_ms: u64,
     ) -> (ApprovalWindowSummary, Option<ResolvedPrompt>, WindowRemoval) {
+        let key = key.normalized();
         let mut removal = self.reap_expired(now_ms);
         self.cooldowns.remove(&key.base_key());
         let pending = self.pending_by_key.remove(&key).inspect(|p| {
@@ -1021,42 +1041,65 @@ mod tests {
     }
 
     #[test]
-    fn single_pending_prompt_per_base_identity_prevents_prompt_eviction_and_cooldown_bypass() {
+    fn single_pending_prompt_per_base_identity_preserves_active_prompt_and_cooldown() {
+        #[cfg(windows)]
+        fn sample_wt(suffix: &str) -> String {
+            format!("C:\\repo\\worktrees\\{suffix}")
+        }
+        #[cfg(not(windows))]
+        fn sample_wt(suffix: &str) -> String {
+            format!("/repo/worktrees/{suffix}")
+        }
+
         let mut mgr = WindowManager::new();
         assert!(!is_valid_worktree_scope(""));
         assert!(!is_valid_worktree_scope("/"));
         assert!(!is_valid_worktree_scope("relative/path"));
-        assert!(!is_valid_worktree_scope("/repo/../escape"));
-        assert!(is_valid_worktree_scope("/repo/worktrees/agent-a"));
+        assert!(!is_valid_worktree_scope(&sample_wt("a/../escape")));
+        let wt_a = sample_wt("agent-a");
+        let wt_b = sample_wt("agent-b");
+        assert!(is_valid_worktree_scope(&wt_a));
+        assert_eq!(
+            canonicalize_worktree_scope(&wt_a),
+            canonicalize_worktree_scope(&format!("{wt_a}/")),
+            "trailing slash must normalize to the same WindowKey"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            canonicalize_worktree_scope(r"\\?\C:\repo\worktrees\agent-a"),
+            canonicalize_worktree_scope(r"C:\repo\worktrees\agent-a")
+        );
 
         let mut key_a = sample_key(EnvironmentClass::Development);
-        key_a.worktree_scope = Some("/repo/worktrees/agent-a".to_owned());
+        key_a.worktree_scope = Some(wt_a);
         let mut key_b = key_a.clone();
-        key_b.worktree_scope = Some("/repo/worktrees/agent-b".to_owned());
+        key_b.worktree_scope = Some(wt_b);
 
         let (WindowAccessDecision::NeedsPrompt { prompt_id: pa, .. }, _) =
             mgr.request_access(key_a.clone(), "w1".into(), 1, false, 1_000)
         else {
             panic!("expected prompt A");
         };
-        let (
-            WindowAccessDecision::NeedsPrompt { prompt_id: pb, .. },
-            removal_b,
-        ) = mgr.request_access(key_b, "w2".into(), 1, false, 1_001)
-        else {
-            panic!("expected prompt B");
-        };
-        assert_eq!(
-            removal_b.dismissed_prompt_ids,
-            vec![pa.clone()],
-            "sibling scope prompt for same base identity must replace prior pending prompt"
+        // A sibling scope on the same base identity must NOT cancel prompt A.
+        let (decision_b, removal_b) =
+            mgr.request_access(key_b.clone(), "w2".into(), 1, false, 1_001);
+        assert!(
+            matches!(decision_b, WindowAccessDecision::CooldownActive { .. }),
+            "sibling scope while prompt A is pending must wait rather than evicting A"
         );
-        // Declining B arms the base-key cooldown; A cannot be approved or re-prompted.
-        mgr.resolve_prompt_declined(&pb, 1_002)
-            .expect("prompt B must decline");
-        let (approve_stale, _) = mgr.resolve_prompt_approved(&pa, 1_003);
-        assert!(approve_stale.is_none(), "dismissed prompt A must not approve");
-        let (retry_a, _) = mgr.request_access(key_a, "w3".into(), 1, false, 1_004);
+        assert!(
+            removal_b.dismissed_prompt_ids.is_empty(),
+            "prompt A must stay active for the user to answer"
+        );
+        // Declining A arms the base-key cooldown for both A and B.
+        mgr.resolve_prompt_declined(&pa, 1_002)
+            .expect("prompt A must remain resolvable and decline cleanly");
+        let (retry_b, _) = mgr.request_access(key_b, "w3".into(), 1, false, 1_003);
+        assert!(
+            matches!(retry_b, WindowAccessDecision::CooldownActive { .. }),
+            "base-key cooldown must block sibling scope after decline"
+        );
+        let (retry_a, _) = mgr.request_access(key_a, "w4".into(), 1, false, 1_004);
         assert!(
             matches!(retry_a, WindowAccessDecision::CooldownActive { .. }),
             "base-key cooldown must remain active after decline"

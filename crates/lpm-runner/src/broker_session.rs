@@ -98,7 +98,13 @@ struct SharedSessionKey {
 fn broker_worktree_scope_root(canonical_project_dir: &Path) -> PathBuf {
     const MAX_ANCESTORS: usize = 64;
     let home = lpm_common::npm_home_dir().map(|h| h.canonicalize().unwrap_or(h));
-    for ancestor in canonical_project_dir.ancestors().take(MAX_ANCESTORS) {
+    for (depth, ancestor) in canonical_project_dir.ancestors().enumerate() {
+        if depth >= MAX_ANCESTORS {
+            // Fail closed if depth exceeds the ancestor limit so a nested
+            // `.git` marker beyond the cap cannot fall back to an outer
+            // workspace root.
+            return canonical_project_dir.to_path_buf();
+        }
         if let Some(ref home_dir) = home
             && ancestor == home_dir.as_path()
             && canonical_project_dir != *home_dir

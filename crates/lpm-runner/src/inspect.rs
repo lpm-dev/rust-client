@@ -341,11 +341,27 @@ pub fn inspect_project_env_key(
         .as_ref()
         .and_then(|c| c.env_schema.as_ref())
         .is_some_and(|s| s.strict_closure);
-    let vault_env_filter_source = match (vault_env.is_some(), strict_closure_active) {
-        (true, true) => Some(VaultEnvFilterSource::TaskAndStrictClosure),
-        (true, false) => Some(VaultEnvFilterSource::TaskVaultEnv),
-        (false, true) => Some(VaultEnvFilterSource::StrictClosure),
-        (false, false) => None,
+    let vault_env_filter_source = if stripped_by_vault_env {
+        let excluded_by_task =
+            vault_env.is_some_and(|allow| !allow.iter().any(|k| keys_match(k, key)));
+        let excluded_by_strict = strict_closure_active
+            && config
+                .as_ref()
+                .and_then(|c| c.env_schema.as_ref())
+                .is_some_and(|s| !s.vars.keys().any(|k| keys_match(k, key)));
+        match (excluded_by_task, excluded_by_strict) {
+            (true, true) => Some(VaultEnvFilterSource::TaskAndStrictClosure),
+            (true, false) => Some(VaultEnvFilterSource::TaskVaultEnv),
+            (false, true) => Some(VaultEnvFilterSource::StrictClosure),
+            (false, false) => None,
+        }
+    } else {
+        match (vault_env.is_some(), strict_closure_active) {
+            (true, true) => Some(VaultEnvFilterSource::TaskAndStrictClosure),
+            (true, false) => Some(VaultEnvFilterSource::TaskVaultEnv),
+            (false, true) => Some(VaultEnvFilterSource::StrictClosure),
+            (false, false) => None,
+        }
     };
     let effective_vault_env_allowlist = layers
         .vault_env_allowlist()

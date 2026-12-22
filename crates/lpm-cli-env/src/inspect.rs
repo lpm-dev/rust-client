@@ -211,14 +211,14 @@ fn print_human(result: &InspectKeyResult, opened: bool) {
     println!("  {} {}", "Environment:".dimmed(), env_line);
     let winner_label =
         if result.winning_source == lpm_runner::inspect::WinningSource::FilteredByVaultEnv {
-        result
-            .vault_env_filter_source
-            .map_or(result.winning_source.display_label(), |src| {
-                src.filtered_winner_label()
-            })
-    } else {
-        result.winning_source.display_label()
-    };
+            result
+                .vault_env_filter_source
+                .map_or(result.winning_source.display_label(), |src| {
+                    src.filtered_winner_label()
+                })
+        } else {
+            result.winning_source.display_label()
+        };
     if let Some(winning_env) = &result.winning_env {
         println!(
             "  {} {} ({})",

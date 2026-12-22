@@ -110,7 +110,8 @@ pub struct OpenSessionRequest {
     pub home: HomeScope,
     pub vault_id: String,
     pub environment: String,
-    /// Optional project root path for display/audit only (never a trust boundary).
+    /// Optional normalized worktree or project root path for display, audit,
+    /// and worktree-scoped approval window matching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<String>,
     /// Optional command label (for example `lpm dev` or `lpm exec`) for Vault UI.
