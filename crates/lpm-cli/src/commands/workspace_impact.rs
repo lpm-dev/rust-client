@@ -6,9 +6,10 @@ use std::path::Path;
 
 use lpm_ast::edges::{
     EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget,
-    expand_wildcard_bounded, is_unc_or_device_path, resolve_absolute_path_in_workspace,
-    resolve_edge_targets_with_root, resolve_member_relative_to_workspace, run_in_scan_pool,
-    safe_canonicalize_confined, safe_canonicalize_unc_checked, scan_member_edges_with_options,
+    expand_wildcard_bounded, is_unc_or_device_path, is_unc_path_inside_allowed_root,
+    resolve_absolute_path_in_workspace, resolve_edge_targets_with_root,
+    resolve_member_relative_to_workspace, run_in_scan_pool, safe_canonicalize_confined,
+    safe_canonicalize_unc_checked, scan_member_edges_with_options,
     strip_windows_drive_verbatim_prefix,
 };
 use lpm_common::{LpmError, sanitize_terminal_inline};
@@ -394,36 +395,43 @@ pub fn compute_workspace_impact(
                                 &mut probe_buf,
                             ) {
                                 matched_files.push(found);
-                            } else {
-                                // Preserve direct match on the explicitly requested non-JS/TS
-                                // or compiled file target (e.g. `dist/feature.js` or `data.json`)
-                                // BEFORE and alongside any `#imports` `dist/` -> `src/` fallback.
-                                if !target_is_dir && workspace_rel_path == target_rel_posix {
-                                    matched_files.push(workspace_rel_path.clone());
-                                }
-                                if via == EdgeResolutionVia::SubpathImports {
-                                    let member_sub = if src_rel_dir == "." {
-                                        Some(workspace_rel_path.as_str())
-                                    } else {
-                                        workspace_rel_path
-                                            .strip_prefix(src_rel_dir)
-                                            .and_then(|s| s.strip_prefix('/'))
-                                    };
-                                    if let Some(sub) = member_sub {
-                                        for build_prefix in ["dist/", "build/"] {
-                                            if let Some(rest) = sub.strip_prefix(build_prefix) {
-                                                let src_candidate = join_workspace_rel(
-                                                    src_rel_dir,
-                                                    &format!("src/{rest}"),
-                                                );
-                                                if let Some(found) = probe_workspace_file(
-                                                    &src_candidate,
-                                                    &file_owner,
-                                                    &mut probe_buf,
-                                                ) && !matched_files.contains(&found)
-                                                {
-                                                    matched_files.push(found);
-                                                }
+                            }
+                            // Preserve direct match on the explicitly requested non-JS/TS
+                            // or compiled file target (e.g. `dist/feature.js` or `data.json`
+                            // beside `data.json.d.ts`) independently of extension probing.
+                            if !target_is_dir
+                                && workspace_rel_path == target_rel_posix
+                                && !matched_files.contains(&workspace_rel_path)
+                            {
+                                matched_files.push(workspace_rel_path.clone());
+                            }
+                            if via == EdgeResolutionVia::SubpathImports
+                                && (matched_files.is_empty()
+                                    || (matched_files.len() == 1
+                                        && matched_files[0] == workspace_rel_path
+                                        && !file_owner.contains_key(&workspace_rel_path)))
+                            {
+                                let member_sub = if src_rel_dir == "." {
+                                    Some(workspace_rel_path.as_str())
+                                } else {
+                                    workspace_rel_path
+                                        .strip_prefix(src_rel_dir)
+                                        .and_then(|s| s.strip_prefix('/'))
+                                };
+                                if let Some(sub) = member_sub {
+                                    for build_prefix in ["dist/", "build/"] {
+                                        if let Some(rest) = sub.strip_prefix(build_prefix) {
+                                            let src_candidate = join_workspace_rel(
+                                                src_rel_dir,
+                                                &format!("src/{rest}"),
+                                            );
+                                            if let Some(found) = probe_workspace_file(
+                                                &src_candidate,
+                                                &file_owner,
+                                                &mut probe_buf,
+                                            ) && !matched_files.contains(&found)
+                                            {
+                                                matched_files.push(found);
                                             }
                                         }
                                     }
@@ -812,7 +820,9 @@ fn resolve_target_under_workspace(
     raw_target: &str,
 ) -> Result<(String, bool), LpmError> {
     let clean_target = strip_windows_drive_verbatim_prefix(raw_target);
-    if is_unc_or_device_path(clean_target) {
+    if is_unc_or_device_path(clean_target)
+        && !is_unc_path_inside_allowed_root(clean_target, Some(canonical_root))
+    {
         return Err(LpmError::Workspace(format!(
             "target path is outside the workspace or unreadable: {raw_target}"
         )));
@@ -1291,7 +1301,8 @@ pub(crate) fn resolve_manifest_dep_to_member(
         // `is_unc_or_device_path` so canonicalized Windows paths work while
         // `\\?\UNC\...` and `\\?\GLOBALROOT\...` remain rejected.
         let rel = strip_windows_drive_verbatim_prefix(raw_rel);
-        if is_unc_or_device_path(rel) {
+        if is_unc_or_device_path(rel) && !is_unc_path_inside_allowed_root(rel, Some(canonical_root))
+        {
             return None;
         }
         let is_windows_drive = rel.len() >= 3
