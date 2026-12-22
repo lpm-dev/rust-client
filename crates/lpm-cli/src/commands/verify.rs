@@ -332,6 +332,66 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         }
     }
 
+    // Stage 2: Workspace governance (`lpm workspace check`) when rules are configured.
+    if let Some(ws) = workspace.as_ref()
+        && let Some(project_cfg) =
+            lpm_cli_config::project_config::load_project_config_dir(&ws.root)?
+        && project_cfg.has_workspace_governance()
+    {
+        let gov_start = Instant::now();
+        let gov_report = crate::commands::workspace_check::evaluate_workspace_check(ws, None)?;
+        if gov_report.success {
+            steps.push(VerifyStepReport {
+                name: "workspace_governance",
+                status: "passed",
+                targets_run: None,
+                cached: None,
+                reason: None,
+                duration_ms: gov_start.elapsed().as_millis() as u64,
+            });
+        } else {
+            let tail =
+                crate::commands::workspace_check::format_compact_governance_failure(&gov_report);
+            let reason = gov_report
+                .error
+                .unwrap_or_else(|| "workspace governance check failed".to_string());
+            let rerun_argv = vec![
+                "lpm".to_string(),
+                "workspace".to_string(),
+                "check".to_string(),
+                "--json".to_string(),
+            ];
+            let rerun_command = format_rerun_command(&rerun_argv);
+            log_writer.write_entry("workspace_governance", &tail);
+            failures.push(VerifyFailure {
+                step: "workspace_governance",
+                package: None,
+                script: None,
+                exit_code: Some(1),
+                failure_tail: tail,
+                rerun_command,
+                rerun_argv,
+            });
+            steps.push(VerifyStepReport {
+                name: "workspace_governance",
+                status: "failed",
+                targets_run: None,
+                cached: None,
+                reason: Some(reason),
+                duration_ms: gov_start.elapsed().as_millis() as u64,
+            });
+            return finish_verify(
+                scope,
+                plan.focus.clone(),
+                steps,
+                failures,
+                log_writer,
+                total_start,
+                options.json,
+            );
+        }
+    }
+
     // Lazily expand all 3 stage plans so only selected + traversed `^task`
     // members have their `lpm.json` parsed, runtimes probed, and cache checked.
     let stage_specs: [(&'static str, &[&str]); 3] = [

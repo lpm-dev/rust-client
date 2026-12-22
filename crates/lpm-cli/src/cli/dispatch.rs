@@ -688,6 +688,9 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 build_args::WorkspaceSubcommand::Impact { path } => {
                     Some(commands::workspace_impact::run_impact(&cwd, path, cli.json))
                 }
+                build_args::WorkspaceSubcommand::Check { against } => Some(
+                    commands::workspace_check::run_check(&cwd, against.as_deref(), cli.json),
+                ),
             }
         }
         Commands::Sessions(args) => {
