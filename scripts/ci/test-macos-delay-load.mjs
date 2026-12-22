@@ -95,6 +95,32 @@ int main(int c, char **v) {
   printf("%lx %ld", h, counter);
 }`,
 
+  'cleanup code loads a value after a call that threw': `
+NOINLINE void mayThrow(int x) { touch(&x); if (x == 1) throw 5; }
+struct Cleanup {
+  uint32x4_t *p; const void **out;
+  __attribute__((always_inline)) ~Cleanup() {
+    ${range(28, (i) => `uint32x4_t a${i} = p[${i}];`)}
+    *out = kCFBooleanTrue;
+    ${range(28, (i) => `p[${i}] = vaddq_u32(a${i}, a${(i + 3) % 28});`)}
+    touch(p);
+  }
+};
+NOINLINE void load(int x, uint32x4_t *p, const void **out) {
+  Cleanup cleanup{p, out};
+  mayThrow(x);
+  CFRetain(kCFBooleanFalse);
+  if (x == 77) abort();
+  touch(p);
+}
+int main(int c, char **v) {
+  alarm(1); uint32x4_t p[28]; const void *out;
+  for (int i = 0; i < 28; i++) p[i] = vdupq_n_u32(i * 77777);
+  try { load(c, p, &out); } catch (int) {}
+  unsigned long h = 0; for (int i = 0; i < 28; i++) h = h * 31 + p[i][0] + 7 * p[i][3];
+  printf("%lx", h);
+}`,
+
   'a plain function loads several values': `
 NOINLINE const void *load(int x) {
   const void *values[] = {kSecClass, kSecAttrAccount, kSecValueData};
@@ -147,6 +173,18 @@ function refusesUnreadablePrograms(safe) {
   fs.writeFileSync(damaged, 'not a program');
   assert.notEqual(check(damaged).status, 0);
   assert.notEqual(check(`${safe}-missing`).status, 0);
+  // otool may print part of a program and fail.
+  const failing = `${safe}-otool`;
+  fs.writeFileSync(failing, '#!/bin/bash\notool "$@"\n[[ "$*" != *"$FAILS_FOR"* ]]\n', { mode: 0o755 });
+  const withOtool = (failsFor) =>
+    spawnSync(process.execPath, [CHECK, safe], {
+      env: { ...process.env, LPM_OTOOL_BIN: failing, FAILS_FOR: failsFor },
+      encoding: 'utf8',
+    }).status;
+  assert.equal(withOtool('nothing'), 0);
+  for (const call of ['-lv', '__delay_helper', '__delay_stubs', '-tvVj']) {
+    assert.notEqual(withOtool(call), 0, `the check must not trust a failed otool ${call}`);
+  }
 
   const source = `${safe}.s`;
   fs.writeFileSync(source, '.section __TEXT,__cold,regular,pure_instructions\n.globl _main\n.p2align 2\n_main:\n adrp x8, _kSecClass@GOTPAGE\n ldr x8, [x8, _kSecClass@GOTPAGEOFF]\n mov w0, #0\n ret\n');
@@ -159,14 +197,15 @@ function refusesUnreadablePrograms(safe) {
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lpm-delay-load-'));
 try {
   for (const [index, [description, source]] of Object.entries(PROGRAMS).entries()) {
-    const file = path.join(work, `${index}.c`);
+    const cxx = source.includes('throw');
+    const file = path.join(work, `${index}.${cxx ? 'cc' : 'c'}`);
     fs.writeFileSync(file, HEADER + source);
     let broken = 0;
     for (const level of ['-O1', '-O2', '-Os', '-Oz']) {
       const build = (name, ...options) => {
         const program = path.join(work, `${index}${level}-${name}`);
         const result = spawnSync(
-          'clang',
+          cxx ? 'clang++' : 'clang',
           ['-w', level, '-arch', 'arm64', '-mmacosx-version-min=15.0', file, '-o', program, '-framework', 'CoreFoundation', '-framework', 'Security', ...options],
           { encoding: 'utf8' },
         );

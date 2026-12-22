@@ -51,14 +51,45 @@ const registersIn = (args) =>
 const savesReturnAddress = ({ op, args }) => /^st[rp]$/.test(op) && registersIn(args).includes('x30');
 const restoresReturnAddress = ({ op, args }) => /^ld[rp]$/.test(op) && registersIn(args).includes('x30');
 
-// Each object file numbers its own outlined functions, so many share a name.
-// Only the instruction says which one it calls.
-function outlinedCallee({ address, code, op, args }) {
-  if ((op !== 'bl' && op !== 'b') || !isOutlined(args)) {
-    return undefined;
-  }
+// Where a `b` or `bl` leads. Names don't tell: each object file numbers its own
+// outlined functions, so many share one.
+function branchAddress({ address, code }) {
   const words = (parseInt(code, 16) << 6) >> 6;
   return (parseInt(address, 16) + words * 4).toString(16).padStart(16, '0');
+}
+const outlinedCallee = (instruction) =>
+  (instruction.op === 'bl' || instruction.op === 'b') && isOutlined(instruction.args)
+    ? branchAddress(instruction)
+    : undefined;
+
+// System functions known to return. Any other might not.
+const RETURNING = new Set(
+  ['malloc', 'calloc', 'realloc', 'free', 'posix_memalign', 'memcpy', 'memmove', 'memset', 'bzero', 'memcmp', 'strlen'].map(
+    (name) => `_${name}`,
+  ),
+);
+
+// Whether a call returns, judged by the code of the function it reaches.
+function returnsWith(functions) {
+  const known = new Map();
+  const functionReturns = (address) => {
+    if (!known.has(address)) {
+      known.set(address, false);
+      const { returns, jumps } = functions.get(address) ?? { returns: false, jumps: [] };
+      known.set(address, returns || jumps.some(callReturns));
+    }
+    return known.get(address);
+  };
+  const callReturns = (instruction) => {
+    if (instruction.op !== 'bl' && instruction.op !== 'b') {
+      return false;
+    }
+    if (DELAYED_SYMBOL.test(instruction.args)) {
+      return true;
+    }
+    return instruction.stub ? RETURNING.has(instruction.stub) : functionReturns(branchAddress(instruction));
+  };
+  return callReturns;
 }
 
 function targetIndex({ op, args }, indexByAddress) {
@@ -211,8 +242,10 @@ function lostValueRead(body, successors, call, outlined) {
 }
 
 // The frameworks that are open whichever way `body` got to each instruction.
-// Both a load of a framework's value and a call into it open it.
-function openFrameworks(body, successors, openedBy) {
+// Both a load of a framework's value and a call into it open it. The compiler
+// puts cleanup code right behind calls that never return, and an earlier call
+// that threw leads there, so nothing counts as open behind a call that may not.
+function openFrameworks(body, successors, openedBy, callReturns) {
   const open = new Array(body.length);
   for (const start of body.keys()) {
     // Only an unwinding call leads to code that nothing above reached.
@@ -225,14 +258,17 @@ function openFrameworks(body, successors, openedBy) {
         continue;
       }
       open[index] = now;
-      const after = new Set([...now, ...openedBy(body[index])]);
+      const after =
+        /^blr?$/.test(body[index].op) && !callReturns(body[index])
+          ? new Set()
+          : new Set([...now, ...openedBy(body[index])]);
       successors[index].forEach((next) => pending.push([next, after]));
     }
   }
   return open;
 }
 
-function problemsIn({ name, body }, outlined, opening, frameworkOf) {
+function problemsIn({ name, body }, outlined, opening, frameworkOf, callReturns) {
   const calls = body.flatMap((instruction, index) =>
     callsHelper(instruction) || opening.has(outlinedCallee(instruction)) ? [index] : [],
   );
@@ -242,7 +278,7 @@ function problemsIn({ name, body }, outlined, opening, frameworkOf) {
     const symbol = DELAYED_SYMBOL.exec(instruction.args)?.[1];
     return symbol ? [frameworkOf.get(symbol) ?? symbol] : [...(opening.get(outlinedCallee(instruction)) ?? [])];
   };
-  const open = openFrameworks(body, successors, openedBy);
+  const open = openFrameworks(body, successors, openedBy, callReturns);
   const problems = new Set([returnAddressProblem(body, indexByAddress)]);
   if (body.some(({ args }) => BELOW_THE_STACK.test(args))) {
     problems.add('it uses memory below the stack pointer');
@@ -265,7 +301,8 @@ function parse(lines) {
       return [];
     }
     const [, address, code, op, args = ''] = instruction;
-    return [{ address, code, op, args: args.split(' ; ')[0].trim() }];
+    const stub = /; symbol stub for: (\S+)/.exec(args)?.[1];
+    return [{ address, code, op, stub, args: args.split(' ; ')[0].trim() }];
   });
 }
 
@@ -292,24 +329,62 @@ async function* functionsIn(lines, matters) {
   }
 }
 
-async function checkDisassembly(disassemble, frameworkOf) {
+// What the check needs to know about every function: whether it has a `ret`,
+// where it may jump at its end, and the code of the outlined ones.
+async function survey(lines) {
+  const functions = new Map();
   const outlined = new Map();
-  for await (const { body } of functionsIn(disassemble(), isOutlined)) {
-    outlined.set(body[0]?.address, body);
+  let name = '';
+  let current;
+  const finish = () => {
+    if (current?.first) {
+      const [{ address }] = parse([current.first]);
+      const jumps = parse(current.jumps).filter(({ stub, args }) => stub || !args.startsWith('0x'));
+      functions.set(address, { returns: current.returns, jumps });
+      if (isOutlined(name)) {
+        outlined.set(address, parse(current.lines));
+      }
+    }
+  };
+  for await (const line of lines) {
+    if (line.endsWith(':') && !line.includes('\t')) {
+      finish();
+      name = line.slice(0, -1);
+      current = { first: undefined, returns: false, jumps: [], lines: [] };
+    } else if (current) {
+      current.first ??= INSTRUCTION.test(line) ? line : undefined;
+      current.returns ||= line.endsWith('\tret');
+      if (line.includes('\tb\t')) {
+        current.jumps.push(line);
+      }
+      if (isOutlined(name)) {
+        current.lines.push(line);
+      }
+    }
   }
+  finish();
+  return { functions, outlined };
+}
+
+async function checkDisassembly(disassemble, frameworkOf) {
+  const { functions, outlined } = await survey(disassemble());
+  const callReturns = returnsWith(functions);
   // The outlined functions that open a framework, and which. They are straight
   // code, so each opens all of them.
   const opening = new Map();
-  for (let before = -1; before !== opening.size; ) {
-    before = opening.size;
+  for (let grew = true; grew; ) {
+    grew = false;
     for (const [address, body] of outlined) {
-      const frameworks = body.flatMap((instruction) =>
-        callsHelper(instruction)
-          ? [frameworkOf.get(DELAYED_SYMBOL.exec(instruction.args)[1]) ?? instruction.args]
-          : (opening.get(outlinedCallee(instruction)) ?? []),
+      const frameworks = new Set(
+        body.flatMap((instruction) =>
+          callsHelper(instruction)
+            ? [frameworkOf.get(DELAYED_SYMBOL.exec(instruction.args)[1]) ?? instruction.args]
+            : [...(opening.get(outlinedCallee(instruction)) ?? [])],
+        ),
       );
-      if (frameworks.length > 0) {
-        opening.set(address, new Set(frameworks));
+      if (frameworks.size > (opening.get(address)?.size ?? 0)) {
+        opening.set(address, frameworks);
+        grew = true;
       }
     }
   }
@@ -320,7 +395,7 @@ async function checkDisassembly(disassemble, frameworkOf) {
   const problems = [];
   for await (const found of functionsIn(disassemble(), opens)) {
     loads += found.body.filter(callsHelper).length;
-    problems.push(...problemsIn(found, outlined, opening, frameworkOf));
+    problems.push(...problemsIn(found, outlined, opening, frameworkOf, callReturns));
   }
   return { loads, problems };
 }
@@ -447,7 +522,8 @@ function disassembly(functions) {
       const callee = names.indexOf(args.join(' '));
       const words = callee === -1 ? 0 : (base(callee) - address) / 4;
       const code = ((0x94000000 | (words & 0x3ffffff)) >>> 0).toString(16);
-      return `${address.toString(16).padStart(16, '0')}\t${code}\t${op}\t${args.join(' ').replace('~', '')}`;
+      const operands = args.length > 0 ? `\t${args.join(' ').replace('~', '')}` : '';
+      return `${address.toString(16).padStart(16, '0')}\t${code}\t${op}${operands}`;
     }),
   ]);
 }
@@ -466,6 +542,7 @@ async function selfTest() {
     ['_kSecClass', 'Security'],
     ['_SecItemAdd', 'Security'],
     ['_CFRetain', 'CoreFoundation'],
+    ['_kCFBooleanTrue', 'CoreFoundation'],
   ]);
   const cases = [
     ['a load inside the frame', [save, load, 'ldr x8, [x8]', restore, 'ret']],
@@ -476,11 +553,20 @@ async function selfTest() {
     ['a jump table before the frame', ['br x9', save, 'bl _g', restore, 'ret', load, 'ret'], notSaved],
     ['a loop whose first pass opened the framework', [save, load, 'cmp x20, x21', load, 'b.ne 0x100000008', restore, 'ret']],
     ['a loop that calls into the framework before it loads', [save, 'bl _SecItemAdd$delayInitStub', 'cmp x20, x21', load, 'b.ne 0x100000004', restore, 'ret']],
+    ['a loop with calls that return', [save, load, 'bl _g', 'bl 0x100000800 ; symbol stub for: _free', 'cmp x20, x21', load, 'b.ne 0x100000008', restore, 'ret'], undefined, { _g: ['b _h'], _h: ['cbz x0, 0x100002008', 'brk #0x1', 'ret'] }],
+    ['cleanup code behind a function that never returns', [save, 'bl _may_throw', load, 'bl _die', 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], flags, { _may_throw: ['ret'], _die: ['bl _g', 'brk #0x1'], _g: ['ret'] }],
+    ['cleanup code behind a function that ends in one that never returns', [save, load, 'bl _die', 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], flags, { _die: ['b _panic'], _panic: ['bl 0x100000800 ; symbol stub for: _abort'] }],
+    ['cleanup code behind a system function', [save, load, 'bl 0x100000800 ; symbol stub for: _abort', 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], flags],
+    ['cleanup code behind a call through a register', [save, load, 'blr x8', 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], flags],
+    ['cleanup code behind outlined code that never returns', [save, load, 'bl _OUTLINED_FUNCTION_0', 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: ['b 0x100000800 ; symbol stub for: _abort'] }],
     ['a call into another framework before the load', [save, 'bl _CFRetain$delayInitStub', 'cmp x20, x21', load, 'b.ne 0x100000004', restore, 'ret'], flags],
     ['a framework that only one of two branches opened', [save, 'cbz x0, 0x10000000c', load, 'cmp x20, x21', load, 'b.ne 0x100000004', restore, 'ret'], flags],
     ['a framework opened only on the way to an unwinding call', [save, load, restore, 'ret', 'cmp x20, x21', load, 'b.ne 0x100000010', 'bl __Unwind_Resume'], flags],
     ['a jump table that skips the load that opens the framework', [save, 'br x9', load, 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], flags],
     ['an outlined load of a framework that is open', [save, load, 'cmp x20, x21', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: [frameless, 'ret'] }],
+    ['a nested outlined load of a framework that is open', [save, load, 'cmp x20, x21', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: [save, 'bl _OUTLINED_FUNCTION_1', restore, 'ret'], _OUTLINED_FUNCTION_1: [frameless, 'ret'] }],
+    ['an outlined load of two frameworks when one is open', [save, load, 'cmp x20, x21', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: [frameless, 'b "_kCFBooleanTrue$loadHelper_x9$for$_f+0"', 'ret'] }],
+    ['outlined loads three levels deep, the last of another framework', [save, load, 'cmp x20, x21', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: [save, frameless, 'bl _OUTLINED_FUNCTION_1', restore, 'ret'], _OUTLINED_FUNCTION_1: [save, frameless, 'bl _OUTLINED_FUNCTION_2', restore, 'ret'], _OUTLINED_FUNCTION_2: ['b "_kCFBooleanTrue$loadHelper_x9$for$_f+0"', 'ret'] }],
     ['a load after an outlined one opened the framework', [save, 'bl _OUTLINED_FUNCTION_0', 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: [frameless, 'ret'] }],
     ['a load before the frame', [load, save, 'bl _g', restore, 'ret'], notSaved],
     ['no frame at all', [load, 'ret'], notSaved],
@@ -531,6 +617,10 @@ async function selfTest() {
       assert.deepEqual(problems, [], description);
     }
   }
+
+  const branch = (code) => branchAddress({ address: '0000000100001000', code });
+  assert.equal(branch('94000400'), '0000000100002000');
+  assert.equal(branch('97fffc00'), '0000000100000000');
 
   const saves = [
     ...Array.from({ length: 9 }, (_, pair) => `stp x${pair * 2 + 1}, x${pair * 2}, [sp, #0x10]`),
