@@ -120,9 +120,12 @@ function verifyInstalledBinaries({ platform, platformRecord, nativeRoot, wrapper
     assertFileHash(installed, record.sha256);
 
     if (platform.os === "darwin" || mapping.destination.startsWith("lpm-sandbox-helper")) continue;
-    const staged = path.join(wrapperRoot, "bin", mapping.destination);
-    assertRegularFile(staged, `postinstall-staged ${mapping.destination}`);
-    assertFileHash(staged, record.sha256);
+    const extension = path.extname(mapping.destination);
+    for (const command of [`lpm${extension}`, `lpx${extension}`]) {
+      const staged = path.join(wrapperRoot, "bin", command);
+      assertRegularFile(staged, `postinstall-staged ${command}`);
+      assertFileHash(staged, record.sha256);
+    }
   }
 
   if (platform.os === "darwin") {
@@ -209,7 +212,6 @@ function verifyPlatformSignatures({ platform, nativeRoot, wrapperRoot, expectedV
   if (platform.os === "win32") {
     const signatureTargets = [
       path.join(nativeRoot, "lpm.exe"),
-      path.join(nativeRoot, "lpx.exe"),
       path.join(nativeRoot, "lpm-sandbox-helper.exe"),
       path.join(wrapperRoot, "bin", "lpm.exe"),
       path.join(wrapperRoot, "bin", "lpx.exe"),
@@ -250,6 +252,7 @@ function verifyGeneratedCommands({ installPrefix, expectedVersion }) {
 
     const cmdVersion = runWindowsCommand(cmdLpm, ["--version"]);
     assertCliVersion(cmdVersion.stdout, expectedVersion);
+    assertCliVersion(runWindowsCommand(cmdLpx, ["--version"]).stdout, expectedVersion);
     runWindowsCommand(cmdLpx, ["--help"]);
 
     const powerShellVersion = runChecked(
@@ -272,6 +275,7 @@ function verifyGeneratedCommands({ installPrefix, expectedVersion }) {
   const lpx = path.join(binDir, "lpx");
   const version = runChecked(lpm, ["--version"]);
   assertCliVersion(version.stdout, expectedVersion);
+  assertCliVersion(runChecked(lpx, ["--version"]).stdout, expectedVersion);
   runChecked(lpx, ["--help"]);
 }
 

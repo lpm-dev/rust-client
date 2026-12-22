@@ -3380,8 +3380,22 @@ pub fn argv_qualifies_for_fast_lane() -> Option<FastLaneMode> {
     // Use args_os() to avoid panicking on non-UTF-8 arguments.
     // Any argument that isn't valid UTF-8 causes a conservative bail
     // (fall through to the full pipeline where clap handles it).
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let args: Vec<&str> = raw_args
+    fast_lane_mode_from_argv(&std::env::args_os().collect::<Vec<_>>())
+}
+
+/// Whether `program`, the name a process was started under, asks for `lpx`,
+/// which runs a package instead of an LPM command.
+pub fn is_lpx_program(program: Option<&std::ffi::OsStr>) -> bool {
+    program
+        .and_then(|value| std::path::Path::new(value).file_stem())
+        .is_some_and(|stem| stem == std::ffi::OsStr::new("lpx"))
+}
+
+fn fast_lane_mode_from_argv(argv: &[std::ffi::OsString]) -> Option<FastLaneMode> {
+    if is_lpx_program(argv.first().map(AsRef::as_ref)) {
+        return None;
+    }
+    let args: Vec<&str> = argv
         .iter()
         .skip(1)
         .map(|a| a.to_str())
@@ -3839,6 +3853,20 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn fast_lane_leaves_packages_run_through_lpx_alone() {
+        for program in ["lpx", "/usr/local/bin/lpx", "lpx.exe"] {
+            for package in ["install", "i", "ci"] {
+                assert_eq!(
+                    fast_lane_mode_from_argv(&[program.into(), package.into()]),
+                    None,
+                    "{program} {package}"
+                );
+            }
+        }
+        assert!(fast_lane_mode_from_argv(&["lpm".into(), "install".into()]).is_some());
     }
 
     #[test]

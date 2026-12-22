@@ -1,3 +1,4 @@
+use crate::install_state::is_lpx_program;
 use crate::{commands, output, update_check};
 
 use super::args::{Commands, InstallOmitCli};
@@ -78,12 +79,6 @@ fn canonicalize_self_update_probe_executable(
             "could not resolve the running executable during self-update preflight: {error}"
         ))
     })
-}
-
-fn is_lpx_program(program: Option<&std::ffi::OsStr>) -> bool {
-    program
-        .and_then(|value| std::path::Path::new(value).file_stem())
-        .is_some_and(|stem| stem == std::ffi::OsStr::new("lpx"))
 }
 
 fn is_valid_color_choice_str(value: &str) -> bool {

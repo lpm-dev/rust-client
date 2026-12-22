@@ -33,38 +33,31 @@ export function assertSupportedMacosVersion({
 export const PLATFORMS = Object.freeze({
   "darwin-arm64": {
     pkg: "@lpm-registry/cli-darwin-arm64",
-    lpm: "LPM CLI.app/Contents/MacOS/lpm-rs",
-    lpx: "LPM CLI.app/Contents/MacOS/lpm-rs",
+    binary: "LPM CLI.app/Contents/MacOS/lpm-rs",
   },
   "darwin-x64": {
     pkg: "@lpm-registry/cli-darwin-x64",
-    lpm: "LPM CLI.app/Contents/MacOS/lpm-rs",
-    lpx: "LPM CLI.app/Contents/MacOS/lpm-rs",
+    binary: "LPM CLI.app/Contents/MacOS/lpm-rs",
   },
   "linux-arm64": {
     pkg: "@lpm-registry/cli-linux-arm64",
-    lpm: "lpm",
-    lpx: "lpx",
+    binary: "lpm",
   },
   "linux-x64": {
     pkg: "@lpm-registry/cli-linux-x64",
-    lpm: "lpm",
-    lpx: "lpx",
+    binary: "lpm",
   },
   "linux-x64-musl": {
     pkg: "@lpm-registry/cli-linux-x64-musl",
-    lpm: "lpm",
-    lpx: "lpx",
+    binary: "lpm",
   },
   "win32-arm64": {
     pkg: "@lpm-registry/cli-win32-arm64",
-    lpm: "lpm.exe",
-    lpx: "lpx.exe",
+    binary: "lpm.exe",
   },
   "win32-x64": {
     pkg: "@lpm-registry/cli-win32-x64",
-    lpm: "lpm.exe",
-    lpx: "lpx.exe",
+    binary: "lpm.exe",
   },
 });
 
@@ -101,6 +94,7 @@ export function resolveNativeBinary(options = {}) {
     return {
       path: override,
       source: "env",
+      argv0: undefined,
       argsPrefix: command === "lpx" ? ["dlx"] : [],
     };
   }
@@ -134,10 +128,10 @@ export function resolveNativeBinary(options = {}) {
     );
   }
 
-  const binaryPath = path.join(path.dirname(packageJsonPath), spec[command]);
+  const binaryPath = path.join(path.dirname(packageJsonPath), spec.binary);
   if (!fs.existsSync(binaryPath)) {
     throw new LpmWrapperError(
-      `Native package ${spec.pkg} is installed, but ${spec[command]} is missing.`,
+      `Native package ${spec.pkg} is installed, but ${spec.binary} is missing.`,
       ["Reinstall LPM with `npm install -g @lpm-registry/cli`."],
     );
   }
@@ -145,7 +139,10 @@ export function resolveNativeBinary(options = {}) {
   return {
     path: binaryPath,
     source: spec.pkg,
-    argsPrefix: command === "lpx" && spec.lpm === spec.lpx ? ["dlx"] : [],
+    // One binary serves both commands: LPM runs as lpx when started under that
+    // name. A `dlx` prefix would make `lpx --version` an option of `lpm dlx`.
+    argv0: command === "lpx" ? "lpx" : undefined,
+    argsPrefix: [],
   };
 }
 
@@ -161,6 +158,7 @@ export function runNativeCommand(command) {
   const args = native.argsPrefix.concat(process.argv.slice(2));
   waitThroughConsoleInterrupts();
   const result = spawnSync(native.path, args, {
+    argv0: native.argv0,
     stdio: "inherit",
     env: process.env,
   });

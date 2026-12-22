@@ -17,8 +17,7 @@
     "glibc"
   ],
   "files": [
-    "lpm",
-    "lpx"
+    "lpm"
   ],
   "preferUnplugged": true
 }
