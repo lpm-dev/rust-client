@@ -125,6 +125,7 @@ impl LoadedEnv {
         let local_domains = config
             .map(crate::local_domains::configured_hostnames)
             .unwrap_or_default();
+        let workspace_ts_trusted = crate::exec::workspace_ts_runtime_trusted_env(project_dir);
         crate::broker_session::BrokerRuntimeGuard::open_for_layers(
             project_dir,
             env,
@@ -135,7 +136,7 @@ impl LoadedEnv {
             command_label,
             banner_command_hint,
             &local_domains,
-            &[],
+            &workspace_ts_trusted,
             child_vars_for_warnings,
             crate::broker_session::BrokerPolicy::Open,
         )

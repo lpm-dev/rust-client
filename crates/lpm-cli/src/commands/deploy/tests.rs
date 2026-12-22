@@ -1815,7 +1815,7 @@ fn write_pruned_deploy_lockfile_reports_an_unparsable_source_lockfile_as_a_lockf
     .unwrap();
     let output = deploy_output_without_dependencies();
 
-    let error = write_pruned_deploy_lockfile_if_possible(&workspace_root, output.path())
+    let error = write_pruned_deploy_lockfile_if_possible(&workspace_root, &[], output.path())
         .expect_err("an unparsable source lockfile must stop the deploy");
 
     assert!(
@@ -1841,7 +1841,7 @@ fn write_pruned_deploy_lockfile_reports_a_failed_write_into_the_output_as_an_io_
     std::fs::create_dir(&blocked).unwrap();
     std::fs::write(blocked.join("keep"), "").unwrap();
 
-    let error = write_pruned_deploy_lockfile_if_possible(&workspace_root, output.path())
+    let error = write_pruned_deploy_lockfile_if_possible(&workspace_root, &[], output.path())
         .expect_err("a lockfile path the output cannot take must stop the deploy");
 
     assert!(
@@ -1942,7 +1942,8 @@ fn write_pruned_deploy_lockfile_keeps_only_reachable_registry_packages() {
     )
     .unwrap();
 
-    let count = write_pruned_deploy_lockfile_if_possible(&workspace_root, output.path()).unwrap();
+    let pruned =
+        write_pruned_deploy_lockfile_if_possible(&workspace_root, &[], output.path()).unwrap();
     let deployed_lockfile =
         lpm_lockfile::Lockfile::read_from_file(&output.path().join(lpm_lockfile::LOCKFILE_NAME))
             .unwrap();
@@ -1952,7 +1953,11 @@ fn write_pruned_deploy_lockfile_keeps_only_reachable_registry_packages() {
         .map(|package| package.name.clone())
         .collect();
 
-    assert_eq!(count, Some(2));
+    assert_eq!(pruned.as_ref().map(|p| p.package_count), Some(2));
+    assert!(
+        pruned.as_ref().is_some_and(|p| p.strict_frozen),
+        "pure registry pruned deploy lockfile must be strict-frozen eligible"
+    );
     assert!(names.contains("runtime"));
     assert!(names.contains("transitive"));
     assert!(!names.contains("unrelated"));
@@ -1975,6 +1980,168 @@ fn write_pruned_deploy_lockfile_keeps_only_reachable_registry_packages() {
             .iter()
             .any(|package| package.instance_id == Some(selected_transitive_id))
     );
+}
+
+#[test]
+fn deploy_pin_verification_rejects_sibling_member_version_and_missing_output_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace_root = tmp.path().join("workspace");
+    write_workspace_fixture(
+        &workspace_root,
+        &[("app", "packages/app"), ("sibling", "packages/sibling")],
+    );
+
+    let source = "registry+https://registry.npmjs.org";
+    let app_dep_id = lpm_common::PackageInstanceId::derive("foo", "1.0.0", source, "app/foo");
+    let sib_dep_id = lpm_common::PackageInstanceId::derive("foo", "1.1.0", source, "sibling/foo");
+
+    let mut app_lock = lpm_lockfile::Lockfile::new();
+    app_lock.add_package(lpm_lockfile::LockedPackage {
+        instance_id: Some(app_dep_id),
+        name: "foo".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some(source.to_string()),
+        integrity: Some(
+            "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                .to_string(),
+        ),
+        ..Default::default()
+    });
+    app_lock.root_resolutions.insert(
+        "foo".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(app_dep_id),
+            package: "foo".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    app_lock.importers.insert(
+        ".".to_string(),
+        lpm_lockfile::ImporterSnapshot {
+            dependencies: std::collections::BTreeMap::from([(
+                "foo".to_string(),
+                "^1.0.0".to_string(),
+            )]),
+            ..Default::default()
+        },
+    );
+
+    let mut sib_lock = lpm_lockfile::Lockfile::new();
+    sib_lock.add_package(lpm_lockfile::LockedPackage {
+        instance_id: Some(sib_dep_id),
+        name: "foo".to_string(),
+        version: "1.1.0".to_string(),
+        source: Some(source.to_string()),
+        integrity: Some(
+            "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=="
+                .to_string(),
+        ),
+        ..Default::default()
+    });
+    sib_lock.root_resolutions.insert(
+        "foo".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(sib_dep_id),
+            package: "foo".to_string(),
+            version: "1.1.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    sib_lock.importers.insert(
+        ".".to_string(),
+        lpm_lockfile::ImporterSnapshot {
+            dependencies: std::collections::BTreeMap::from([(
+                "foo".to_string(),
+                "^1.0.0".to_string(),
+            )]),
+            ..Default::default()
+        },
+    );
+
+    let mut union = lpm_lockfile::Lockfile::new();
+    union.absorb_importer("packages/app", app_lock).unwrap();
+    union.absorb_importer("packages/sibling", sib_lock).unwrap();
+    union
+        .write_all(&workspace_root.join(lpm_lockfile::LOCKFILE_NAME))
+        .unwrap();
+
+    let output = tempfile::tempdir().unwrap();
+    std::fs::write(
+        output.path().join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "app",
+            "dependencies": { "foo": "^1.0.0" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let pruned = write_pruned_deploy_lockfile_if_possible(
+        &workspace_root.join("packages/app"),
+        &[],
+        output.path(),
+    )
+    .unwrap()
+    .expect("pruned lockfile should be written for member");
+    assert_eq!(pruned.package_count, 1);
+    assert!(pruned.strict_frozen);
+    super::lockfile_prune::verify_deployed_registry_pins_match_pruned(Some(&pruned), output.path())
+        .unwrap();
+
+    // Missing output lockfile when dependencies are declared must fail closed.
+    std::fs::remove_file(output.path().join(lpm_lockfile::LOCKFILE_NAME)).unwrap();
+    let missing_err = super::lockfile_prune::verify_deployed_registry_pins_match_pruned(
+        Some(&pruned),
+        output.path(),
+    )
+    .expect_err("missing output lockfile must fail verification");
+    assert!(
+        missing_err.to_string().contains("expected output lockfile"),
+        "{missing_err}"
+    );
+
+    let mut bad_out_lock = lpm_lockfile::Lockfile::new();
+    bad_out_lock.add_package(lpm_lockfile::LockedPackage {
+        instance_id: Some(sib_dep_id),
+        name: "foo".to_string(),
+        version: "1.1.0".to_string(),
+        source: Some(source.to_string()),
+        integrity: Some(
+            "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=="
+                .to_string(),
+        ),
+        ..Default::default()
+    });
+    bad_out_lock.root_resolutions.insert(
+        "foo".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(sib_dep_id),
+            package: "foo".to_string(),
+            version: "1.1.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    bad_out_lock.importers.insert(
+        ".".to_string(),
+        lpm_lockfile::ImporterSnapshot {
+            dependencies: std::collections::BTreeMap::from([(
+                "foo".to_string(),
+                "^1.0.0".to_string(),
+            )]),
+            ..Default::default()
+        },
+    );
+    bad_out_lock
+        .write_all(&output.path().join(lpm_lockfile::LOCKFILE_NAME))
+        .unwrap();
+
+    let drift_err = super::lockfile_prune::verify_deployed_registry_pins_match_pruned(
+        Some(&pruned),
+        output.path(),
+    )
+    .expect_err("sibling member version must not be accepted for app deploy");
+    assert!(drift_err.to_string().contains("foo@1.1.0"), "{drift_err}");
 }
 
 #[cfg(unix)]

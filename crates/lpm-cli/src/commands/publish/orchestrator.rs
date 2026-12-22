@@ -783,7 +783,24 @@ fn publish_intent_from_manifest(
     let publish_config = serde_json::to_vec(&manifest.publish_config).map_err(|error| {
         LpmError::Internal(format!("failed to fingerprint publish config: {error}"))
     })?;
-    let projected_manifest_fingerprint = projected_manifest_fingerprint(manifest, workspace)?;
+    let (projected_manifest_fingerprint, projected_pkg) =
+        projected_manifest_fingerprint(manifest, workspace)?;
+    let lpm_config_path = manifest.package_json_path.parent().map_or_else(
+        || PathBuf::from("lpm.config.json"),
+        |p| p.join("lpm.config.json"),
+    );
+    let has_lpm_config = super::prepare::read_optional_lpm_config_from_source_root(
+        &manifest.package_json_parent,
+        &lpm_config_path,
+    )?
+    .is_some();
+    if !has_lpm_config {
+        crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
+            &projected_pkg,
+            &manifest.name,
+            "publish",
+        )?;
+    }
     Ok(PublishIntent {
         project_directory_identity:
             crate::commands::publish_common::DirectoryIdentity::from_directory(
@@ -841,18 +858,24 @@ pub(super) fn validate_publish_intent(
 fn projected_manifest_fingerprint(
     manifest: &super::prepare::PublishManifest,
     workspace: &lpm_workspace::Workspace,
-) -> Result<[u8; 32], LpmError> {
+) -> Result<([u8; 32], serde_json::Value), LpmError> {
     let source = manifest.package_json_content.as_bytes();
     let mut projected = manifest.pkg_json.clone();
-    if !publish_common::rewrite_workspace_deps_in_package_json_value(&mut projected, workspace)? {
-        return Ok(Sha256::digest(source).into());
+    let ws_rewritten =
+        publish_common::rewrite_workspace_deps_in_package_json_value(&mut projected, workspace)?;
+    let cfg_projected = crate::commands::manifest_projection::apply_publish_config_projection(
+        &mut projected,
+        "publish",
+    )?;
+    if !ws_rewritten && !cfg_projected {
+        return Ok((Sha256::digest(source).into(), projected));
     }
-    let projected = serde_json::to_vec_pretty(&projected).map_err(|error| {
+    let projected_bytes = serde_json::to_vec_pretty(&projected).map_err(|error| {
         LpmError::Internal(format!(
             "failed to fingerprint projected package.json: {error}"
         ))
     })?;
-    Ok(Sha256::digest(projected).into())
+    Ok((Sha256::digest(projected_bytes).into(), projected))
 }
 
 #[allow(clippy::too_many_arguments)]

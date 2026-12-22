@@ -37,7 +37,6 @@ mod tests;
 
 use crate::install_ui;
 use copy::{retarget_internal_node_modules_symlinks, select_member_source, write_member_source};
-use lockfile_prune::write_pruned_deploy_lockfile_if_possible;
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
 use manifest_rewrite::{
@@ -149,6 +148,11 @@ pub async fn run(
     // a refusal leaves the output as it was, and a dry run reports what a
     // deploy would.
     let mut secrets = (!allow_secrets).then(DeploySecretScan::new);
+    let expanded_root_overrides = lockfile_prune::preflight_workspace_lockfile_and_overrides(
+        &plan.member_dir,
+        &member_name,
+        secrets.as_mut(),
+    )?;
     let member = select_member_source(&plan.member_dir, None, secrets.as_mut())?;
     let closure = plan_workspace_dependency_closure(
         &plan.output_dir,
@@ -250,8 +254,50 @@ pub async fn run(
     ) = write_workspace_dependency_closure(&closure, &plan.output_dir, no_optional)?;
     selection_stats.add(&workspace_selection_stats);
 
-    let pruned_lockfile_packages =
-        write_pruned_deploy_lockfile_if_possible(cwd, &plan.output_dir)?.unwrap_or(0);
+    let provider_source_dirs = closure.provider_source_dirs();
+    let pruned_lockfile = lockfile_prune::write_pruned_deploy_lockfile_with_overrides(
+        &plan.member_dir,
+        &provider_source_dirs,
+        &plan.output_dir,
+        Some(&expanded_root_overrides),
+    )?;
+    let pruned_lockfile_packages = pruned_lockfile
+        .as_ref()
+        .map_or(0, |pruned| pruned.package_count);
+    let deploy_frozen_mode = if pruned_lockfile
+        .as_ref()
+        .is_some_and(|pruned| pruned.strict_frozen)
+    {
+        crate::commands::install::FrozenLockfileMode::Always
+    } else {
+        crate::commands::install::FrozenLockfileMode::Never
+    };
+    let deploy_dedupe_options = if matches!(
+        deploy_frozen_mode,
+        crate::commands::install::FrozenLockfileMode::Never
+    ) {
+        pruned_lockfile
+            .as_ref()
+            .and_then(|pruned| pruned.preferred_versions.clone())
+            .map(
+                |preferred_versions| crate::commands::install::DedupeInstallOptions {
+                    bypass_lockfile_reuse: false,
+                    reuse_fresh_lockfile: false,
+                    pin_unchanged_locked_roots: false,
+                    preferred_versions: Some(preferred_versions),
+                    output_mode: crate::commands::install::InstallOutputMode::Full,
+                    captured_lockfile: None,
+                    updated_lockfile: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                        false,
+                    )),
+                    linked_node_modules: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                        false,
+                    )),
+                },
+            )
+    } else {
+        None
+    };
     output.verify()?;
 
     let target_set: Vec<String> = vec![plan.output_dir.display().to_string()];
@@ -263,7 +309,7 @@ pub async fn run(
         &plan.output_dir,
         json_output,
         false, // offline
-        crate::commands::install::FrozenLockfileMode::Never,
+        deploy_frozen_mode,
         false, // force — don't force re-link, the output dir is fresh
         false, // allow_new — deploy should not bypass minimumReleaseAge
         false, // strict_integrity — deploy uses lockfile, integrity is recorded
@@ -309,7 +355,7 @@ pub async fn run(
         false,        // reserve_stdout: deploy owns no stdio protocol channel
         Some(crate::commands::install::InstallCallerContext {
             route_table: Some(crate::commands::install::load_install_route_table(
-                &plan.output_dir,
+                &plan.member_dir,
                 client,
             )?),
             policy_project_dir: None,
@@ -319,7 +365,7 @@ pub async fn run(
             firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
             manifest_finalizer: None,
             skip_root_lifecycle: false,
-            dedupe_options: None,
+            dedupe_options: deploy_dedupe_options,
             resolution_mode_override: Some(source_resolution_mode),
             before_cutoff_nanos: None,
         }),
@@ -329,6 +375,10 @@ pub async fn run(
     let firewall_bypassed = firewall_bypass_report.take();
 
     output.verify()?;
+    lockfile_prune::verify_deployed_registry_pins_match_pruned(
+        pruned_lockfile.as_ref(),
+        &plan.output_dir,
+    )?;
     let internal_symlinks_retargeted = retarget_internal_node_modules_symlinks(&plan.output_dir)?;
     output.verify()?;
     // The output's `.lpm` holds its package store and workspace sources,

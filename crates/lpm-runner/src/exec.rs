@@ -11,12 +11,14 @@ use lpm_common::LpmError;
 use lpm_common::paths::LpmRoot;
 use lpm_runtime::effective::{PathNodeVersionCache, RecordedNodeVersions};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::{Mutex, OnceLock};
 
 const SUPPORTED_FILE_TYPES: &str = ".js, .mjs, .cjs, .ts, .tsx, .mts, .cts";
-const LPM_TS_RUNTIME_LOADER_VERSION: &str = "3";
+const LPM_TS_RUNTIME_LOADER_VERSION: &str = "4";
 const LPM_TS_RUNTIME_LOADER_SOURCE: &str = include_str!("lpm_ts_runtime_loader.cjs");
 const LPM_TS_RUNTIME_WORKER_SOURCE: &str = include_str!("lpm_ts_runtime_worker.cjs");
 const LPM_TS_RUNTIME_NODE_OPTIONS_PREFIX: &str = "--disable-warning=ExperimentalWarning";
@@ -496,6 +498,16 @@ fn lpm_ts_runtime_root(options: &ExecOptions) -> Result<PathBuf, LpmError> {
 }
 
 fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError> {
+    static LOADER_CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = LOADER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(runtime_root)
+        && cached.is_file()
+        && runtime_root.join("lpm-ts-runtime-worker.cjs").is_file()
+    {
+        return Ok(cached.clone());
+    }
+
     fs::create_dir_all(runtime_root).map_err(|e| {
         LpmError::Exec(format!(
             "failed to create LPM TS runtime cache at {}: {e}",
@@ -515,6 +527,10 @@ fn ensure_lpm_ts_runtime_loader(runtime_root: &Path) -> Result<PathBuf, LpmError
         LPM_TS_RUNTIME_WORKER_SOURCE,
         "worker",
     )?;
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(runtime_root.to_path_buf(), loader_path.clone());
+    }
 
     Ok(loader_path)
 }
@@ -560,6 +576,581 @@ fn lpm_ts_runtime_node_options(loader: &Path) -> String {
         "{LPM_TS_RUNTIME_NODE_OPTIONS_PREFIX} --require={}",
         quote_node_options_path(loader)
     )
+}
+
+fn plain_canonical_path(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    lpm_common::symlink::windows_plain_path(&resolved)
+}
+
+fn raw_manifest_might_contain_ts(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    for (idx, window) in bytes.windows(3).enumerate() {
+        if window[0] == b'.'
+            && matches!(window[1], b't' | b'T' | b'm' | b'M' | b'c' | b'C')
+            && matches!(window[2], b's' | b'S' | b't' | b'T')
+        {
+            return true;
+        }
+        if window[0] == b'%' && window[1].is_ascii_hexdigit() && window[2].is_ascii_hexdigit() {
+            return true;
+        }
+        if window[0] == b'\\' && window[1] == b'u' && idx + 5 < bytes.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_manifest_json_if_ts_candidate(dir: &Path) -> Option<serde_json::Value> {
+    let manifest_path = dir.join("package.json");
+    let raw =
+        lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    if !raw_manifest_might_contain_ts(&raw) {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw)).ok()
+}
+
+struct WorkspaceTsNode {
+    canon_dir: PathBuf,
+    deps: Vec<usize>,
+    root_direct_deps: Vec<usize>,
+    ts_state: OnceLock<(bool, bool)>,
+}
+
+struct CachedWorkspaceTsGraph {
+    workspace_root: PathBuf,
+    nodes: Vec<WorkspaceTsNode>,
+}
+
+impl CachedWorkspaceTsGraph {
+    fn from_workspace(workspace: &lpm_workspace::Workspace, workspace_root: PathBuf) -> Self {
+        let mut raw_nodes: Vec<(PathBuf, &lpm_workspace::PackageJson)> =
+            Vec::with_capacity(workspace.members.len() + 1);
+        raw_nodes.push((workspace_root.clone(), &workspace.root_package));
+        for member in &workspace.members {
+            raw_nodes.push((plain_canonical_path(&member.path), &member.package));
+        }
+
+        let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(raw_nodes.len());
+        let mut dir_to_idx: HashMap<&Path, usize> = HashMap::with_capacity(raw_nodes.len());
+        for (idx, (dir, pkg)) in raw_nodes.iter().enumerate() {
+            if let Some(name) = pkg.name.as_deref() {
+                name_to_idx.insert(name, idx);
+            }
+            dir_to_idx.insert(dir.as_path(), idx);
+        }
+
+        let resolve_dep_target = |owner_dir: &Path, dep_name: &str, spec: &str| -> Option<usize> {
+            let trimmed = spec.trim();
+            if let Some(rel) = trimmed
+                .strip_prefix("link:")
+                .or_else(|| trimmed.strip_prefix("file:"))
+                .or_else(|| trimmed.strip_prefix("portal:"))
+                .or_else(|| lpm_workspace::workspace_relative_path(trimmed))
+            {
+                let target = plain_canonical_path(&owner_dir.join(rel));
+                return dir_to_idx.get(target.as_path()).copied();
+            }
+            if let Some(ws_rest) = trimmed.strip_prefix("workspace:") {
+                // `workspace:@scope/pkg@*` / `workspace:pkg@*` aliases name the
+                // target member explicitly; plain `workspace:*`/`^`/`~`/range
+                // specs target `dep_name`.
+                if let Some(scoped) = ws_rest.strip_prefix('@') {
+                    if let Some((head, _)) = scoped.split_once('@') {
+                        let target_name = &ws_rest[..head.len() + 1];
+                        return name_to_idx.get(target_name).copied();
+                    }
+                } else if let Some((name, _)) = ws_rest.split_once('@')
+                    && !name.is_empty()
+                {
+                    return name_to_idx.get(name).copied();
+                }
+                return name_to_idx.get(dep_name).copied();
+            }
+            if let Some(rest) = trimmed.strip_prefix("npm:") {
+                let target_name = if let Some(scoped) = rest.strip_prefix('@') {
+                    scoped
+                        .split_once('@')
+                        .map_or(rest, |(head, _)| &rest[..head.len() + 1])
+                } else {
+                    rest.split_once('@').map_or(rest, |(name, _)| name)
+                };
+                return name_to_idx.get(target_name).copied();
+            }
+            name_to_idx.get(dep_name).copied()
+        };
+
+        let mut nodes = Vec::with_capacity(raw_nodes.len());
+        for (idx, (dir, pkg)) in raw_nodes.iter().enumerate() {
+            let mut deps = Vec::new();
+            for (dep_name, spec) in pkg
+                .dependencies
+                .iter()
+                .chain(pkg.dev_dependencies.iter())
+                .chain(pkg.optional_dependencies.iter())
+                .chain(pkg.peer_dependencies.iter())
+            {
+                if let Some(dep_idx) = resolve_dep_target(dir, dep_name, spec)
+                    && dep_idx != idx
+                    && !deps.contains(&dep_idx)
+                {
+                    deps.push(dep_idx);
+                }
+            }
+            let root_direct_deps = if idx == 0 {
+                let mut direct = Vec::new();
+                for (dep_name, spec) in pkg
+                    .dependencies
+                    .iter()
+                    .chain(pkg.dev_dependencies.iter())
+                    .chain(pkg.optional_dependencies.iter())
+                {
+                    if let Some(dep_idx) = resolve_dep_target(dir, dep_name, spec)
+                        && dep_idx != 0
+                        && !direct.contains(&dep_idx)
+                    {
+                        direct.push(dep_idx);
+                    }
+                }
+                direct
+            } else {
+                Vec::new()
+            };
+            nodes.push(WorkspaceTsNode {
+                canon_dir: dir.clone(),
+                deps,
+                root_direct_deps,
+                ts_state: OnceLock::new(),
+            });
+        }
+
+        Self {
+            workspace_root,
+            nodes,
+        }
+    }
+
+    fn node_ts_flags(&self, idx: usize) -> (bool, bool) {
+        let node = &self.nodes[idx];
+        *node.ts_state.get_or_init(|| {
+            let Some(doc) = read_manifest_json_if_ts_candidate(&node.canon_dir) else {
+                return (false, false);
+            };
+            (
+                manifest_declares_executable_ts_entrypoint(&doc),
+                manifest_declares_executable_ts_bin(&doc),
+            )
+        })
+    }
+
+    fn project_is_eligible(&self, canonical_project: &Path) -> bool {
+        let start_idx = self
+            .nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, node)| {
+                canonical_project == node.canon_dir
+                    || canonical_project.starts_with(&node.canon_dir)
+            })
+            .max_by_key(|(_, node)| node.canon_dir.components().count())
+            .map_or(0, |(idx, _)| idx);
+
+        let mut visited = vec![false; self.nodes.len()];
+        let mut queue = VecDeque::new();
+        visited[start_idx] = true;
+        queue.push_back(start_idx);
+
+        while let Some(idx) = queue.pop_front() {
+            let (has_entry, has_bin) = self.node_ts_flags(idx);
+            if has_entry || has_bin {
+                return true;
+            }
+            for &dep_idx in &self.nodes[idx].deps {
+                if !visited[dep_idx] {
+                    visited[dep_idx] = true;
+                    queue.push_back(dep_idx);
+                }
+            }
+        }
+
+        if start_idx != 0 {
+            for &dep_idx in &self.nodes[0].root_direct_deps {
+                if !visited[dep_idx] {
+                    let (_, has_bin) = self.node_ts_flags(dep_idx);
+                    if has_bin {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+}
+
+fn dir_ts_flags_direct(dir: &Path) -> (bool, bool) {
+    let Some(doc) = read_manifest_json_if_ts_candidate(dir) else {
+        return (false, false);
+    };
+    (
+        manifest_declares_executable_ts_entrypoint(&doc),
+        manifest_declares_executable_ts_bin(&doc),
+    )
+}
+
+fn is_workspace_member_dir_under(ws_root: &Path, candidate: &Path) -> bool {
+    let Ok(rel) = candidate.strip_prefix(ws_root) else {
+        return false;
+    };
+    !rel.as_os_str().is_empty()
+        && !rel
+            .components()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new("node_modules"))
+}
+
+/// Resolve a dependency edge from `owner_dir` using only local filesystem links
+/// (`link:`/`file:`/`portal:`/`workspace:./...` or installed `node_modules`)
+/// without enumerating the entire workspace.
+///
+/// Returns `Ok(Some(member_dir))` when the edge resolves to a workspace member
+/// inside `ws_root`, `Ok(None)` when it is definitely external (or non-member),
+/// and `Err(())` when resolution is inconclusive (e.g. not installed yet) and
+/// the caller must fall back to full `discover_workspace`.
+fn try_resolve_dep_without_discovery(
+    ws_root: &Path,
+    owner_dir: &Path,
+    dep_name: &str,
+    spec: &str,
+) -> Result<Option<PathBuf>, ()> {
+    let trimmed = spec.trim();
+    if let Some(rel) = trimmed
+        .strip_prefix("link:")
+        .or_else(|| trimmed.strip_prefix("file:"))
+        .or_else(|| trimmed.strip_prefix("portal:"))
+        .or_else(|| lpm_workspace::workspace_relative_path(trimmed))
+    {
+        let joined = owner_dir.join(rel);
+        if !joined.exists() {
+            return Err(());
+        }
+        let target = plain_canonical_path(&joined);
+        return Ok(is_workspace_member_dir_under(ws_root, &target).then_some(target));
+    }
+
+    // Walk `owner_dir` up to `ws_root` checking `node_modules/<dep_name>`.
+    let mut cur = owner_dir;
+    loop {
+        let nm_dep = cur.join("node_modules").join(dep_name);
+        if std::fs::symlink_metadata(&nm_dep).is_ok() {
+            let target = plain_canonical_path(&nm_dep);
+            if target.is_dir() {
+                return Ok(is_workspace_member_dir_under(ws_root, &target).then_some(target));
+            }
+            return Ok(None);
+        }
+        if cur == ws_root {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+
+    Err(())
+}
+
+/// Fast O(reachable workspace members) eligibility check that avoids reading all
+/// workspace member manifests on single-process `lpm run` / `lpm exec` calls.
+/// Returns `Some(eligible)` when conclusively decided, or `None` to fall back
+/// to full `discover_workspace`.
+fn try_fast_workspace_ts_eligibility(ws_root: &Path, canonical_project: &Path) -> Option<bool> {
+    let mut start_dir = canonical_project.to_path_buf();
+    while !start_dir.join("package.json").is_file() {
+        if start_dir == ws_root {
+            break;
+        }
+        start_dir = start_dir.parent()?.to_path_buf();
+    }
+
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    visited.insert(start_dir.clone());
+    queue.push_back(start_dir.clone());
+
+    while let Some(dir) = queue.pop_front() {
+        let (has_entry, has_bin) = dir_ts_flags_direct(&dir);
+        if has_entry || has_bin {
+            return Some(true);
+        }
+        let pkg = lpm_workspace::read_package_json(&dir.join("package.json")).ok()?;
+        for (dep_name, spec) in pkg
+            .dependencies
+            .iter()
+            .chain(pkg.dev_dependencies.iter())
+            .chain(pkg.optional_dependencies.iter())
+            .chain(pkg.peer_dependencies.iter())
+        {
+            match try_resolve_dep_without_discovery(ws_root, &dir, dep_name, spec) {
+                Ok(Some(member_dir)) => {
+                    if visited.insert(member_dir.clone()) {
+                        queue.push_back(member_dir);
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+    }
+
+    if start_dir != ws_root {
+        let root_pkg = lpm_workspace::read_package_json(&ws_root.join("package.json")).ok()?;
+        for (dep_name, spec) in root_pkg
+            .dependencies
+            .iter()
+            .chain(root_pkg.dev_dependencies.iter())
+            .chain(root_pkg.optional_dependencies.iter())
+        {
+            match try_resolve_dep_without_discovery(ws_root, ws_root, dep_name, spec) {
+                Ok(Some(member_dir)) => {
+                    if !visited.contains(&member_dir) {
+                        let (_, has_bin) = dir_ts_flags_direct(&member_dir);
+                        if has_bin {
+                            return Some(true);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+    }
+
+    Some(false)
+}
+
+fn eligible_workspace_root_for_project(project_dir: &Path) -> Option<PathBuf> {
+    static PROJECT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+    static GRAPH_CACHE: OnceLock<
+        Mutex<HashMap<PathBuf, Option<std::sync::Arc<CachedWorkspaceTsGraph>>>>,
+    > = OnceLock::new();
+
+    let canonical_project = plain_canonical_path(project_dir);
+    let project_cache = PROJECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = project_cache.lock()
+        && let Some(cached) = guard.get(&canonical_project)
+    {
+        return cached.clone();
+    }
+
+    let ws_root_hint = lpm_workspace::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .map(|p| plain_canonical_path(&p));
+
+    let result = if let Some(ws_root) = ws_root_hint {
+        // Fast path: check `project_dir` and its locally linked closure before
+        // paying for full workspace discovery across large monorepos.
+        let graph_cache = GRAPH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cached_graph = graph_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&ws_root).cloned());
+        if let Some(graph_opt) = cached_graph {
+            graph_opt.and_then(|graph| {
+                graph
+                    .project_is_eligible(&canonical_project)
+                    .then(|| graph.workspace_root.clone())
+            })
+        } else if let Some(eligible) =
+            try_fast_workspace_ts_eligibility(&ws_root, &canonical_project)
+        {
+            eligible.then_some(ws_root)
+        } else {
+            let built = lpm_workspace::discover_workspace(&ws_root)
+                .ok()
+                .flatten()
+                .map(|workspace| {
+                    std::sync::Arc::new(CachedWorkspaceTsGraph::from_workspace(
+                        &workspace,
+                        ws_root.clone(),
+                    ))
+                });
+            if let Ok(mut guard) = graph_cache.lock() {
+                guard.insert(ws_root, built.clone());
+            }
+            built.and_then(|graph| {
+                graph
+                    .project_is_eligible(&canonical_project)
+                    .then(|| graph.workspace_root.clone())
+            })
+        }
+    } else {
+        None
+    };
+
+    if let Ok(mut guard) = project_cache.lock() {
+        guard.insert(canonical_project, result.clone());
+    }
+    result
+}
+
+/// Build trusted environment variables to preload LPM's embedded OXC
+/// TypeScript runtime loader for workspace scripts (`lpm run`, `lpm dev`,
+/// `lpm test`) when `project_dir` itself or a workspace member in its
+/// transitive dependency closure exports executable `.ts`/`.tsx`/`.mts`/`.cts`
+/// entrypoints.
+///
+/// Security invariants:
+/// - Never derives `NODE_OPTIONS` from repository text; only uses LPM's own
+///   content-verified loader path inside `LpmRoot`.
+/// - Scopes transformation strictly to canonical realpaths beneath the
+///   discovered workspace root outside `node_modules`.
+/// - Sets `LPM_TS_RUNTIME_OPTIONAL=1` and omits `--disable-warning` so child
+///   processes on older Node versions keep working.
+pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(String, String)> {
+    let Some(workspace_root) = eligible_workspace_root_for_project(project_dir) else {
+        return Vec::new();
+    };
+    let canonical_project = plain_canonical_path(project_dir);
+    let Ok(lpm_root) = LpmRoot::from_env() else {
+        return Vec::new();
+    };
+    let runtime_root = lpm_root
+        .cache_root()
+        .join("exec-ts-runtime")
+        .join(format!("v{LPM_TS_RUNTIME_LOADER_VERSION}"));
+    let Ok(loader) = ensure_lpm_ts_runtime_loader(&runtime_root) else {
+        return Vec::new();
+    };
+    let Ok(transformer) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let cache_dir = runtime_root.join("transform-cache");
+    vec![
+        (
+            "NODE_OPTIONS".to_string(),
+            format!("--require={}", quote_node_options_path(&loader)),
+        ),
+        (
+            "LPM_TS_RUNTIME_PROJECT_DIR".to_string(),
+            canonical_project.to_string_lossy().into_owned(),
+        ),
+        (
+            "LPM_TS_RUNTIME_WORKSPACE_ROOT".to_string(),
+            workspace_root.to_string_lossy().into_owned(),
+        ),
+        (
+            "LPM_TS_RUNTIME_CACHE_DIR".to_string(),
+            cache_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "LPM_TS_RUNTIME_TRANSFORMER".to_string(),
+            transformer.to_string_lossy().into_owned(),
+        ),
+        (
+            "LPM_TS_RUNTIME_PROTOCOL_VERSION".to_string(),
+            crate::ts_transform::TRANSFORM_PROTOCOL_VERSION.to_string(),
+        ),
+        ("LPM_TS_RUNTIME_OPTIONAL".to_string(), "1".to_string()),
+    ]
+}
+
+fn manifest_declares_executable_ts_bin(doc: &serde_json::Value) -> bool {
+    match doc.get("bin") {
+        Some(serde_json::Value::String(s)) => is_executable_ts_path(s),
+        Some(serde_json::Value::Object(map)) => map
+            .values()
+            .filter_map(serde_json::Value::as_str)
+            .any(is_executable_ts_path),
+        _ => false,
+    }
+}
+
+fn manifest_declares_executable_ts_entrypoint(doc: &serde_json::Value) -> bool {
+    let Some(obj) = doc.as_object() else {
+        return false;
+    };
+    for field in ["main", "module"] {
+        if obj
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_executable_ts_path)
+        {
+            return true;
+        }
+    }
+    obj.get("exports")
+        .is_some_and(json_exports_contains_executable_ts)
+        || obj
+            .get("imports")
+            .is_some_and(json_exports_contains_executable_ts)
+}
+
+const NODE_SELECTABLE_CONDITIONS: &[&str] = &[
+    "node",
+    "node-addons",
+    "import",
+    "require",
+    "module-sync",
+    "default",
+];
+
+fn json_exports_contains_executable_ts(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => is_executable_ts_path(s),
+        serde_json::Value::Array(items) => items.iter().any(json_exports_contains_executable_ts),
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            (k.starts_with('.')
+                || k.starts_with('#')
+                || NODE_SELECTABLE_CONDITIONS.contains(&k.as_str()))
+                && json_exports_contains_executable_ts(v)
+        }),
+        _ => false,
+    }
+}
+
+fn percent_decode_ascii_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn is_executable_ts_path(raw: &str) -> bool {
+    let path_only = raw.trim().split(['?', '#']).next().unwrap_or("");
+    let decoded = if path_only.contains('%') {
+        std::borrow::Cow::Owned(percent_decode_ascii_path(path_only))
+    } else {
+        std::borrow::Cow::Borrowed(path_only)
+    };
+    let lower = decoded.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return false;
+    }
+    lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
 }
 
 fn quote_node_options_path(path: &Path) -> String {
@@ -633,7 +1224,7 @@ fn build_command_plan(
             transformer,
         } => {
             let node_options = lpm_ts_runtime_node_options(loader);
-            let mut env_overrides = Vec::with_capacity(7);
+            let mut env_overrides = Vec::with_capacity(9);
             env_overrides.extend([
                 (
                     "LPM_TS_RUNTIME_PROJECT_DIR".to_string(),
@@ -651,6 +1242,8 @@ fn build_command_plan(
                     "LPM_TS_RUNTIME_PROTOCOL_VERSION".to_string(),
                     crate::ts_transform::TRANSFORM_PROTOCOL_VERSION.to_string(),
                 ),
+                ("LPM_TS_RUNTIME_WORKSPACE_ROOT".to_string(), String::new()),
+                ("LPM_TS_RUNTIME_OPTIONAL".to_string(), String::new()),
                 ("NODE_OPTIONS".to_string(), node_options),
             ]);
             env_overrides.extend(lpm_ts_runtime_trace_env_overrides());
@@ -1321,5 +1914,54 @@ mod tests {
                 .as_deref(),
             Some("v22.9.0")
         );
+    }
+
+    #[test]
+    fn workspace_ts_eligibility_handles_percent_encoded_exports_and_workspace_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app_dir = root.join("apps/web");
+        let helper_dir = root.join("packages/helper");
+        let aliased_dir = root.join("packages/aliased");
+        for p in [&app_dir, &helper_dir, &aliased_dir] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+        )
+        .unwrap();
+        // Percent-encoded `.ts` must pass the raw manifest prefilter.
+        fs::write(
+            helper_dir.join("package.json"),
+            r#"{"name":"@fixture/helper","version":"1.0.0","exports":"./src/index%2Ets"}"#,
+        )
+        .unwrap();
+        fs::write(
+            aliased_dir.join("package.json"),
+            r#"{"name":"@fixture/aliased","version":"1.0.0","exports":"./src/index.%74s"}"#,
+        )
+        .unwrap();
+        // `workspace:../helper` relative alias and `workspace:@fixture/aliased@*` alias.
+        fs::write(
+            app_dir.join("package.json"),
+            r#"{
+                "name": "@fixture/web",
+                "version": "1.0.0",
+                "dependencies": {
+                    "assist": "workspace:../../packages/helper",
+                    "ui": "workspace:@fixture/aliased@*"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert!(raw_manifest_might_contain_ts(
+            r#"{"exports":"./src/index%2Ets"}"#
+        ));
+        assert!(raw_manifest_might_contain_ts(
+            r#"{"exports":"./src/index.%74s"}"#
+        ));
+        assert!(eligible_workspace_root_for_project(&app_dir).is_some());
     }
 }

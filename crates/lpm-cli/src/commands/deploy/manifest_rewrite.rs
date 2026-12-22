@@ -294,7 +294,11 @@ pub(in crate::commands::deploy) fn apply_dependency_selection_to_manifest_path(
         }
     }
 
-    if stats.dev_dependencies_stripped > 0
+    let publish_config_projected =
+        crate::commands::manifest_projection::apply_publish_config_projection(&mut doc, "deploy")?;
+
+    if publish_config_projected
+        || stats.dev_dependencies_stripped > 0
         || stats.production_dependencies_stripped > 0
         || stats.optional_dependencies_stripped > 0
     {
@@ -389,6 +393,15 @@ pub(in crate::commands::deploy) struct WorkspaceClosure {
     providers: Vec<(PathBuf, MemberSelection)>,
     destination_by_name: HashMap<String, PathBuf>,
     catalogs: HashMap<String, HashMap<String, String>>,
+}
+
+impl WorkspaceClosure {
+    pub(in crate::commands::deploy) fn provider_source_dirs(&self) -> Vec<PathBuf> {
+        self.providers
+            .iter()
+            .map(|(_, selection)| selection.src_dir().to_path_buf())
+            .collect()
+    }
 }
 
 /// The [`WorkspaceClosure`] `root_member_name` needs in a deploy to

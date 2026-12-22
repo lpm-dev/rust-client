@@ -37,6 +37,7 @@ mod lifecycle_scope;
 pub mod login;
 pub mod logout;
 pub mod manifest_metadata;
+pub(crate) mod manifest_projection;
 pub use lpm_cli_mcp as mcp;
 pub mod migrate;
 pub mod migrate_audit_config;

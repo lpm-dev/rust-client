@@ -1354,3 +1354,563 @@ async fn deploy_names_the_dependency_ignore_files_a_commit_of_the_output_would_o
     }
     assert!(!named.contains(&".lpm/.gitignore"), "{summary}");
 }
+
+#[test]
+fn source_first_library_runs_ts_in_workspace_refuses_raw_ts_deploy_and_ships_projected_publish_config_bytes()
+ {
+    let project = TempProject::empty(
+        r#"{"name":"sf-mono","private":true,"workspaces":["packages/*","apps/*"]}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{
+            "name": "@sf/lib",
+            "version": "1.0.0",
+            "type": "module",
+            "main": "./src/index.ts",
+            "exports": {
+                ".": {
+                    "types": "./src/index.ts",
+                    "import": "./src/index.ts"
+                }
+            },
+            "publishConfig": {
+                "access": "public",
+                "main": "./dist/index.mjs",
+                "types": "./dist/index.d.ts",
+                "exports": {
+                    ".": {
+                        "types": "./dist/index.d.ts",
+                        "import": "./dist/index.mjs"
+                    }
+                },
+                "files": ["dist"]
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/src/index.ts",
+        "export enum Mode { Live = 42 }\nexport function greet(name: string): string { return `hello ${name}:${Mode.Live}`; }\n",
+    );
+    project.write_file(
+        "packages/lib/dist/index.mjs",
+        "export const Mode = { Live: 42 };\nexport function greet(name) { return `hello ${name}:${Mode.Live}`; }\n",
+    );
+    project.write_file(
+        "packages/lib/dist/index.d.ts",
+        "export declare enum Mode { Live = 42 }\nexport declare function greet(name: string): string;\n",
+    );
+
+    // A raw-TS library WITHOUT publishConfig must fail closed on deploy.
+    project.write_file(
+        "packages/raw-bad/package.json",
+        r#"{
+            "name": "@sf/raw-bad",
+            "version": "1.0.0",
+            "type": "module",
+            "exports": { ".": "./src/index.ts" }
+        }"#,
+    );
+    project.write_file(
+        "packages/raw-bad/src/index.ts",
+        "export const x: number = 1;\n",
+    );
+
+    project.write_file(
+        "apps/web/package.json",
+        r#"{
+            "name": "@sf/web",
+            "version": "1.0.0",
+            "type": "module",
+            "dependencies": { "@sf/lib": "workspace:*" },
+            "scripts": { "smoke": "node index.mjs" }
+        }"#,
+    );
+    project.write_file(
+        "apps/web/index.mjs",
+        "import { greet } from '@sf/lib';\nconsole.log(greet('world'));\n",
+    );
+
+    let install = lpm(&project).args(["install"]).output().expect("install");
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    // Inside the workspace, `lpm run smoke` executes `@sf/lib`'s raw TypeScript enum/types via OXC loader.
+    let run_smoke = lpm(&project)
+        .args(["run", "--filter", "@sf/web", "smoke"])
+        .output()
+        .expect("run smoke");
+    assert!(
+        run_smoke.status.success(),
+        "workspace source-first TS run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_smoke.stdout),
+        String::from_utf8_lossy(&run_smoke.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&run_smoke.stdout).contains("hello world:42"),
+        "expected TS enum output, got: {}",
+        String::from_utf8_lossy(&run_smoke.stdout)
+    );
+
+    // Deploying raw-bad (executable .ts without publishConfig) must fail closed before writing output.
+    let bad_out = external_output_dir();
+    let bad_deploy = lpm(&project)
+        .args([
+            "deploy",
+            bad_out.path().to_str().unwrap(),
+            "--filter",
+            "@sf/raw-bad",
+        ])
+        .output()
+        .expect("deploy raw-bad");
+    assert!(
+        !bad_deploy.status.success(),
+        "deploy of raw executable .ts without publishConfig must fail closed"
+    );
+    let bad_err = String::from_utf8_lossy(&bad_deploy.stderr);
+    assert!(
+        bad_err.contains("raw executable TypeScript"),
+        "unexpected error: {bad_err}"
+    );
+
+    // Deploying @sf/web projects @sf/lib's publishConfig so shipped bytes pass Node ESM import + .d.ts check outside the workspace.
+    let good_out = external_output_dir();
+    let good_deploy = lpm(&project)
+        .args([
+            "deploy",
+            good_out.path().to_str().unwrap(),
+            "--filter",
+            "@sf/web",
+        ])
+        .output()
+        .expect("deploy @sf/web");
+    assert!(
+        good_deploy.status.success(),
+        "deploy @sf/web failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&good_deploy.stdout),
+        String::from_utf8_lossy(&good_deploy.stderr),
+    );
+
+    // Run plain `node index.mjs` completely outside the workspace (no LPM TS loader!).
+    let node_out = std::process::Command::new("node")
+        .arg("index.mjs")
+        .current_dir(good_out.path())
+        .env_remove("NODE_OPTIONS")
+        .env_remove("LPM_TS_RUNTIME_TRANSFORMER")
+        .output()
+        .expect("run plain node on deployed output");
+    assert!(
+        node_out.status.success(),
+        "plain node import on deployed bytes failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&node_out.stdout).contains("hello world:42"),
+        "expected projected dist output, got: {}",
+        String::from_utf8_lossy(&node_out.stdout)
+    );
+
+    // Verify shipped provider manifest has projected dist exports and ships dist/index.d.ts without raw src/.
+    let shipped_lib = good_out.path().join("node_modules/@sf/lib");
+    let shipped_pkg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(shipped_lib.join("package.json")).unwrap())
+            .unwrap();
+    assert_eq!(shipped_pkg["main"], "./dist/index.mjs");
+    assert_eq!(shipped_pkg["types"], "./dist/index.d.ts");
+    assert_eq!(shipped_pkg["exports"]["."]["import"], "./dist/index.mjs");
+    assert_eq!(shipped_pkg["exports"]["."]["types"], "./dist/index.d.ts");
+    assert!(shipped_lib.join("dist/index.d.ts").is_file());
+    assert!(!shipped_lib.join("src/index.ts").exists());
+}
+
+#[test]
+fn source_first_workspace_ts_loader_preserves_plain_cjs_nested_runs_and_nodenext_imports() {
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "sf-loader-root",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{
+            "name": "@sf/lib",
+            "version": "1.0.0",
+            "type": "module",
+            "exports": { ".": "./src/index.ts" }
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/src/helper.ts",
+        "export const label: string = 'nodenext-ok';\n",
+    );
+    project.write_file(
+        "packages/lib/src/index.ts",
+        "import { label } from './helper.js';\nexport function value(): string { return label; }\n",
+    );
+
+    let bin_path = lpm(&project).get_program().to_string_lossy().into_owned();
+    project.write_file(
+        "apps/web/package.json",
+        &format!(
+            r#"{{
+                "name": "@sf/web",
+                "version": "1.0.0",
+                "dependencies": {{ "@sf/lib": "workspace:*" }},
+                "scripts": {{
+                    "inner": "node check.mjs",
+                    "outer": "\"{bin}\" run inner",
+                    "cjs": "node cjs-check.cjs"
+                }}
+            }}"#,
+            bin = bin_path.replace('\\', "\\\\")
+        ),
+    );
+    project.write_file(
+        "apps/web/check.mjs",
+        "import { value } from '@sf/lib';\nconsole.log('VAL=' + value());\nconsole.log('TRACE=' + (process.env.LPM_TS_RUNTIME_TRACE || 'none'));\n",
+    );
+    project.write_file("apps/web/sib.js", "module.exports = 'from-js';\n");
+    project.write_file("apps/web/sib.ts", "export default 'from-ts';\n");
+    project.write_file(
+        "apps/web/cjs-check.cjs",
+        "console.log('SIB=' + require('./sib'));\n",
+    );
+    // Untrusted .env must not be able to turn on LPM_TS_RUNTIME_TRACE.
+    project.write_file(
+        "apps/web/.env",
+        "LPM_TS_RUNTIME_TRACE=1\nLPM_TS_RUNTIME_TRACE_FILE=/tmp/should-never-be-written\n",
+    );
+
+    // Plain JS member that does NOT depend on @sf/lib must not get workspace loader env at all.
+    project.write_file(
+        "apps/plain/package.json",
+        r#"{
+            "name": "@sf/plain",
+            "version": "1.0.0",
+            "scripts": { "envcheck": "node -e \"console.log('WSROOT=' + (process.env.LPM_TS_RUNTIME_WORKSPACE_ROOT || 'none'))\"" }
+        }"#,
+    );
+
+    let install = lpm(&project).args(["install"]).output().expect("install");
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    let outer = lpm(&project)
+        .args(["run", "--filter", "@sf/web", "outer"])
+        .output()
+        .expect("nested lpm run");
+    assert!(
+        outer.status.success(),
+        "nested lpm run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&outer.stdout),
+        String::from_utf8_lossy(&outer.stderr),
+    );
+    let outer_out = String::from_utf8_lossy(&outer.stdout);
+    assert!(
+        outer_out.contains("VAL=nodenext-ok"),
+        "expected NodeNext .js->.ts across nested lpm run, got: {outer_out}"
+    );
+    assert!(
+        outer_out.contains("TRACE=none"),
+        "untrusted .env must not set LPM_TS_RUNTIME_TRACE, got: {outer_out}"
+    );
+
+    let cjs = lpm(&project)
+        .args(["run", "--filter", "@sf/web", "cjs"])
+        .output()
+        .expect("cjs check");
+    assert!(
+        cjs.status.success(),
+        "cjs check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cjs.stdout),
+        String::from_utf8_lossy(&cjs.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&cjs.stdout).contains("SIB=from-js"),
+        "workspace TS loader must not hijack plain CJS require('./sib') when sib.js exists, got: {}",
+        String::from_utf8_lossy(&cjs.stdout)
+    );
+
+    let plain = lpm(&project)
+        .args(["run", "--filter", "@sf/plain", "envcheck"])
+        .output()
+        .expect("plain envcheck");
+    assert!(
+        plain.status.success(),
+        "plain envcheck failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&plain.stdout),
+        String::from_utf8_lossy(&plain.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&plain.stdout).contains("WSROOT=none"),
+        "plain JS member outside TS dependency closure must not preload workspace TS loader, got: {}",
+        String::from_utf8_lossy(&plain.stdout)
+    );
+}
+
+#[tokio::test]
+async fn deploy_strict_frozen_and_provider_deploys_preserve_locked_registry_pins_when_newer_version_exists()
+ {
+    use support::lpm_with_registry;
+    use support::mock_registry::{MockRegistry, compute_integrity, make_tarball_with_files};
+
+    let registry = MockRegistry::start().await;
+    let package = "@lpm.dev/test.tiny-dep";
+    let tarball_100 = make_tarball_with_files(
+        package,
+        "1.0.0",
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let tarball_110 = make_tarball_with_files(
+        package,
+        "1.1.0",
+        &[("index.js", b"module.exports = '1.1.0';\n")],
+    );
+    let integrity_100 = compute_integrity(&tarball_100);
+    let integrity_110 = compute_integrity(&tarball_110);
+    let meta_100 = serde_json::json!({
+        "name": package,
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": package,
+                "version": "1.0.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}{}", registry.url(), MockRegistry::tarball_path(package, "1.0.0")),
+                    "integrity": integrity_100,
+                },
+            }
+        },
+    });
+    registry
+        .with_package_metadata_and_tarballs(package, meta_100, &[("1.0.0", tarball_100.clone())])
+        .await;
+
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "reg-deploy-root",
+            "private": true,
+            "workspaces": ["packages/*", "apps/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        &format!(
+            r#"{{
+                "name": "@reg/lib",
+                "version": "1.0.0",
+                "main": "index.js",
+                "dependencies": {{ "{package}": "^1.0.0" }}
+            }}"#
+        ),
+    );
+    project.write_file(
+        "packages/lib/index.js",
+        &format!("module.exports = require('{package}');\n"),
+    );
+    project.write_file(
+        "apps/pure/package.json",
+        &format!(
+            r#"{{
+                "name": "@reg/pure",
+                "version": "1.0.0",
+                "main": "index.js",
+                "dependencies": {{ "{package}": "^1.0.0" }}
+            }}"#
+        ),
+    );
+    project.write_file(
+        "apps/pure/index.js",
+        &format!("module.exports = require('{package}');\n"),
+    );
+    project.write_file(
+        "apps/with-provider/package.json",
+        r#"{
+            "name": "@reg/with-provider",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "@reg/lib": "workspace:*" }
+        }"#,
+    );
+    project.write_file(
+        "apps/with-provider/index.js",
+        "module.exports = require('@reg/lib');\n",
+    );
+
+    let install = lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("workspace install");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    // Publish a newer in-range version AFTER the workspace lockfile was written.
+    // Mount with priority 1 so the mock registry keeps its built-in handlers.
+    let meta_both = serde_json::json!({
+        "name": package,
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": {
+            "1.0.0": {
+                "name": package,
+                "version": "1.0.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}{}", registry.url(), MockRegistry::tarball_path(package, "1.0.0")),
+                    "integrity": integrity_100,
+                },
+            },
+            "1.1.0": {
+                "name": package,
+                "version": "1.1.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}{}", registry.url(), MockRegistry::tarball_path(package, "1.1.0")),
+                    "integrity": integrity_110,
+                },
+            },
+        },
+    });
+    for meta_path in [format!("/api/registry/{package}"), format!("/{package}")] {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(meta_path))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(meta_both.clone()))
+            .with_priority(1)
+            .mount(registry.server())
+            .await;
+    }
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(MockRegistry::tarball_path(
+            package, "1.1.0",
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/gzip")
+                .set_body_bytes(tarball_110),
+        )
+        .with_priority(1)
+        .mount(registry.server())
+        .await;
+
+    // 1. Pure-registry deploy (strict_frozen = true path under default autoInstallPeers).
+    let out_pure = external_output_dir();
+    let deploy_pure = lpm_with_registry(&project, &registry.url())
+        .args([
+            "deploy",
+            out_pure.path().to_str().unwrap(),
+            "--filter",
+            "@reg/pure",
+            "--force",
+        ])
+        .output()
+        .expect("deploy pure-registry member");
+    assert!(
+        deploy_pure.status.success(),
+        "pure-registry deploy must succeed under strict frozen mode:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&deploy_pure.stdout),
+        String::from_utf8_lossy(&deploy_pure.stderr),
+    );
+    let pure_lock = std::fs::read_to_string(out_pure.path().join("lpm.lock")).unwrap();
+    assert!(
+        pure_lock.contains("version = \"1.0.0\"") && !pure_lock.contains("version = \"1.1.0\""),
+        "pure-registry deploy must preserve locked 1.0.0 pin, got:\n{pure_lock}"
+    );
+
+    // 2. Workspace-provider deploy (file: local provider + preferred_versions + post-install pin check).
+    let out_provider = external_output_dir();
+    let deploy_provider = lpm_with_registry(&project, &registry.url())
+        .args([
+            "deploy",
+            out_provider.path().to_str().unwrap(),
+            "--filter",
+            "@reg/with-provider",
+            "--force",
+        ])
+        .output()
+        .expect("deploy member with workspace provider");
+    assert!(
+        deploy_provider.status.success(),
+        "provider deploy must succeed and keep locked pins:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&deploy_provider.stdout),
+        String::from_utf8_lossy(&deploy_provider.stderr),
+    );
+    let provider_lock = std::fs::read_to_string(out_provider.path().join("lpm.lock")).unwrap();
+    assert!(
+        provider_lock.contains("version = \"1.0.0\"")
+            && !provider_lock.contains("version = \"1.1.0\""),
+        "provider deploy must preserve locked 1.0.0 pin, got:\n{provider_lock}"
+    );
+}
+
+#[test]
+fn standalone_lpm_ts_file_execution_runs_without_lazy_crypto_recursion() {
+    let project = TempProject::empty(r#"{"name":"ts-exec-test","version":"1.0.0"}"#);
+    project.write_file(
+        "hello.ts",
+        "import crypto from 'crypto';\nconst tag: string = crypto.createHash('sha256').update('ok').digest('hex').slice(0, 8);\nconsole.log('TS_EXEC=' + tag);\n",
+    );
+    let output = lpm(&project)
+        .args(["hello.ts"])
+        .output()
+        .expect("run standalone TS file");
+    assert!(
+        output.status.success(),
+        "standalone TS exec failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("TS_EXEC=2689367b"),
+        "expected standalone TS exec output, got: {stdout}"
+    );
+}
+
+#[test]
+fn ts_loader_resolves_tsconfig_baseurl_modules_sharing_node_builtin_names() {
+    let project = TempProject::empty(r#"{"name":"ts-baseurl-builtin","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./src","paths":{"events":["./events.ts"]}}}"#,
+    );
+    project.write_file("src/constants.ts", "export const LIMIT: number = 42;\n");
+    project.write_file("src/events.ts", "export const TAG = 'local-events';\n");
+    project.write_file(
+        "main.ts",
+        "import crypto from 'crypto';\nimport { LIMIT } from 'constants';\nimport { TAG } from 'events';\nconsole.log(`${LIMIT} ${TAG} ${crypto.createHash('sha256').update('ok').digest('hex').slice(0, 8)}`);\n",
+    );
+    let output = lpm(&project)
+        .args(["main.ts"])
+        .output()
+        .expect("run TS file with baseUrl builtin-named modules");
+    assert!(
+        output.status.success(),
+        "TS exec with baseUrl builtin-named modules failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("42 local-events 2689367b"),
+        "expected local constants/events + crypto output, got: {stdout}"
+    );
+}

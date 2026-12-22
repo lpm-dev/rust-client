@@ -52,6 +52,8 @@ const STRIPPED_INHERITED_ENV_SUFFIXES: &[&str] = &[
     "_TOKEN",
 ];
 
+const STRIPPED_INHERITED_ENV_PREFIXES: &[&str] = &["LPM_TS_RUNTIME_"];
+
 /// Whether LPM removes the inherited variable `name` from its child processes.
 pub fn inherited_env_is_stripped(name: &str) -> bool {
     inherited_env_key_is_stripped(OsStr::new(name))
@@ -70,6 +72,9 @@ pub fn inherited_env_key_is_stripped(name: &OsStr) -> bool {
         || STRIPPED_INHERITED_ENV_SUFFIXES
             .iter()
             .any(|suffix| upper.ends_with(suffix.as_bytes()))
+        || STRIPPED_INHERITED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix.as_bytes()))
 }
 
 /// Strip the inherited credentials of [`strip_inherited_env_hooks`] from

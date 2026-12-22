@@ -28,8 +28,9 @@ pub(crate) use orchestrator::{
 pub(crate) use output::format_failure_help;
 pub(crate) use prepare::{
     PublishManifest, PublishSource, bundled_lpm_json, configured_publish_targets, lpm_json_refusal,
-    prepare_publish_project, read_publish_manifest_from_source, select_publish_projection,
-    shipped_lpm_json, validate_publish_tarball_size, validate_publish_version,
+    prepare_publish_project, read_optional_lpm_config_from_source_root,
+    read_publish_manifest_from_source, select_publish_projection, shipped_lpm_json,
+    validate_publish_tarball_size, validate_publish_version,
 };
 pub(crate) use provenance::{
     ProvenanceRequest, materialize_provenance_request,
