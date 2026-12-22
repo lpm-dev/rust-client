@@ -17,6 +17,7 @@ lpm-sigstore = { workspace = true }
 lpm-workspace = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
+flate2 = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }
 same-file = "1"

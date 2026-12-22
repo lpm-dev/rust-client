@@ -590,7 +590,27 @@ verify_manifest_signer() {
   return 1
 }
 
+# Refuses $1 unless its SHA-256 is the one the manifest lists for $2.
+require_listed_sha() {
+  ACTUAL_SHA=$($SHA_TOOL "$1" | awk '{print $1}')
+  EXPECTED_SHA=$(awk -v p="$2" '$2 == p { print $1; count++ } END { if (count != 1) exit 1 }' "$MANIFEST_TMP") || EXPECTED_SHA=""
+  if [ -z "$EXPECTED_SHA" ]; then
+    echo "ERROR: manifest must enumerate $2 exactly once; cannot verify download."
+    echo "       This is a release-pipeline bug. Report at https://github.com/$REPO/issues"
+    exit 1
+  fi
+  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    echo "ERROR: SHA-256 mismatch for $2"
+    echo "  expected: $EXPECTED_SHA  (from signed manifest)"
+    echo "  actual:   $ACTUAL_SHA"
+    echo "Refusing to install — this is a strong tampering signal."
+    exit 1
+  fi
+  echo "Verified SHA-256: $ACTUAL_SHA  $2"
+}
+
 RELEASE_ASSET="$PLATFORM"
+COMPRESSED=0
 if [ "$MACOS_BUNDLE" = "1" ]; then
   RELEASE_ASSET="$PLATFORM.zip"
   if [ "${LPM_INSTALL_INSECURE:-0}" != "1" ] && [ -n "$SHA_TOOL" ]; then
@@ -606,6 +626,11 @@ if [ "$MACOS_BUNDLE" = "1" ]; then
       fi
     fi
   fi
+elif [ "${LPM_INSTALL_INSECURE:-0}" != "1" ] && [ -n "$SHA_TOOL" ] && \
+     command -v gzip >/dev/null 2>&1 && \
+     awk -v p="$PLATFORM.gz" '$2 == p { found=1 } END { exit !found }' "$MANIFEST_TMP"; then
+  RELEASE_ASSET="$PLATFORM.gz"
+  COMPRESSED=1
 fi
 
 URL="$BASE_URL/$RELEASE_ASSET"
@@ -627,21 +652,7 @@ fi
 if [ "${LPM_INSTALL_INSECURE:-0}" = "1" ]; then
   : # already warned above
 elif [ -n "$SHA_TOOL" ]; then
-  ACTUAL_SHA=$($SHA_TOOL "$DOWNLOAD_TMP" | awk '{print $1}')
-  EXPECTED_SHA=$(awk -v p="$RELEASE_ASSET" '$2 == p { print $1; count++ } END { if (count != 1) exit 1 }' "$MANIFEST_TMP") || EXPECTED_SHA=""
-  if [ -z "$EXPECTED_SHA" ]; then
-    echo "ERROR: manifest must enumerate $RELEASE_ASSET exactly once; cannot verify download."
-    echo "       This is a release-pipeline bug. Report at https://github.com/$REPO/issues"
-    exit 1
-  fi
-  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-    echo "ERROR: SHA-256 mismatch for $RELEASE_ASSET"
-    echo "  expected: $EXPECTED_SHA  (from signed manifest)"
-    echo "  actual:   $ACTUAL_SHA"
-    echo "Refusing to install — this is a strong tampering signal."
-    exit 1
-  fi
-  echo "Verified SHA-256: $ACTUAL_SHA"
+  require_listed_sha "$DOWNLOAD_TMP" "$RELEASE_ASSET"
 
   # Opportunistic Sigstore. `cosign` present + bundle present →
   # fail-closed on rejection. `cosign` absent → SHA-only floor.
@@ -665,6 +676,18 @@ elif [ -n "$SHA_TOOL" ]; then
     echo "      Install cosign to verify the publisher, or set LPM_INSTALL_REQUIRE_SIGSTORE=1"
     echo "      to refuse to install without that check."
   fi
+fi
+
+# The binary is unpacked where it will be installed, so the temporary directory
+# needs room only for the download. The limit is 256 MiB in the 512-byte units
+# POSIX gives ulimit, and 512 MiB in a shell that counts in KiB.
+if [ "$COMPRESSED" = "1" ]; then
+  STAGED_BINARY=$(mktemp "$INSTALL_DIR/.$BINARY_NAME.new.XXXXXX")
+  if ! (ulimit -f 524288 2>/dev/null || :; gzip -d -c "$DOWNLOAD_TMP" > "$STAGED_BINARY"); then
+    echo "ERROR: couldn't unpack $RELEASE_ASSET into $INSTALL_DIR."
+    exit 1
+  fi
+  require_listed_sha "$STAGED_BINARY" "$PLATFORM"
 fi
 
 # A release's binary must report the version the installer asked for. Its
@@ -966,9 +989,12 @@ install_macos_bundle() {
 if [ "$MACOS_BUNDLE" = "1" ] && [ "$LEGACY_MACOS" != "1" ]; then
   install_macos_bundle "$DOWNLOAD_TMP"
 else
-  STAGED_BINARY=$(mktemp "$INSTALL_DIR/.$BINARY_NAME.new.XXXXXX")
-  mv "$DOWNLOAD_TMP" "$STAGED_BINARY"
-  chmod +x "$STAGED_BINARY"
+  if [ -z "$STAGED_BINARY" ]; then
+    STAGED_BINARY=$(mktemp "$INSTALL_DIR/.$BINARY_NAME.new.XXXXXX")
+    mv "$DOWNLOAD_TMP" "$STAGED_BINARY"
+  fi
+  # Without "a", the permissions follow the umask, whichever way it was staged.
+  chmod '=rwx' "$STAGED_BINARY"
   require_reported_version "$STAGED_BINARY" "$INSTALL_DIR" || exit 1
   mv "$STAGED_BINARY" "$INSTALL_DIR/$BINARY_NAME"
   STAGED_BINARY=""

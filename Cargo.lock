@@ -3996,6 +3996,7 @@ version = "0.90.0"
 dependencies = [
  "clap",
  "dirs",
+ "flate2",
  "hex",
  "insta",
  "libc",

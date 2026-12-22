@@ -32,7 +32,7 @@ mod windows_trust;
 
 use self::download::{
     StagedAsset, StagedAssetError, ensure_staged_file_unchanged, fetch_asset_to_staged_file,
-    fetch_bounded, safe_remote_label,
+    fetch_bounded, safe_remote_label, unpack_staged_asset,
 };
 #[cfg(test)]
 use self::download::{create_staged_binary, finish_staged_binary};
@@ -1818,10 +1818,9 @@ fn cargo_install_args(source_commit: &str, install_root: Option<&Path>) -> Vec<O
     args
 }
 
-/// `SHA256SUMS.txt` size cap (4 KiB). The real manifest is ~600 B
-/// today (six lines of `<sha>  <name>`); 4 KiB leaves comfortable
-/// headroom for future binaries without giving a hostile server an
-/// unbounded body.
+/// `SHA256SUMS.txt` size cap (4 KiB). The real manifest is about 1.2 KiB,
+/// one `<sha>  <name>` line per asset; 4 KiB leaves comfortable headroom for
+/// future binaries without giving a hostile server an unbounded body.
 const MANIFEST_MAX_BYTES: usize = 4 * 1024;
 
 /// `SHA256SUMS.txt.sigstore` size cap (1 MiB). Real bundles are
@@ -1829,9 +1828,9 @@ const MANIFEST_MAX_BYTES: usize = 4 * 1024;
 /// can grow; mirror the `SIGSTORE_RESPONSE_CAP_BYTES` used elsewhere.
 const BUNDLE_MAX_BYTES: usize = 1024 * 1024;
 
-/// Per-asset download cap (256 MiB). Today's largest published binary
-/// is ~30 MiB; the cap is set well above realistic growth so the
-/// guard only trips on a hostile server streaming junk.
+/// Per-asset cap (256 MiB) on a download and on what it unpacks to. The
+/// largest published binary is about 105 MiB; the cap is set well above
+/// realistic growth so the guard only trips on a hostile server.
 const ASSET_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Replay-window: the bundle's signing time must lie within
@@ -3487,8 +3486,14 @@ fn install_staged_macos_bundle(
     Ok(())
 }
 
+/// Release files are checked against signed digests of the bytes GitHub
+/// serves, so the client must not decode a response a mirror labels as
+/// encoded, as it would a `.gz` file served with `Content-Encoding: gzip`.
 fn release_http_client() -> Result<reqwest::Client, LpmError> {
     lpm_http::artifact_download_client_builder()
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
         .build()
         .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))
 }
@@ -3571,11 +3576,13 @@ impl From<LpmError> for StagingFailure {
 }
 
 impl StagingFailure {
-    /// An asset larger than this updater accepts is the release's doing, so
-    /// a release that outgrows the cap still names the installer.
+    /// An asset larger than this updater accepts, or one that can't be
+    /// unpacked, is the release's doing, so it still names the installer.
     fn from_asset_error(error: StagedAssetError) -> Self {
         match error {
-            StagedAssetError::TooLarge(error) => Self::ReleaseVerification(error),
+            StagedAssetError::TooLarge(error) | StagedAssetError::Corrupt(error) => {
+                Self::ReleaseVerification(error)
+            }
             StagedAssetError::Failed(error) => Self::Local(error),
         }
     }
@@ -3603,7 +3610,6 @@ async fn verify_and_stage_for_standalone_inner(
 ) -> Result<StandaloneAssets, StagingFailure> {
     let (platform, ext) = detect_platform()?;
     let binary_name = standalone_asset_name_for(std::env::consts::OS, platform, ext);
-    let asset_url = github_release_download_url(version, &binary_name);
 
     let client = release_http_client()?;
     let release = fetch_verified_release_manifest(&client, version, human_output)
@@ -3627,18 +3633,8 @@ async fn verify_and_stage_for_standalone_inner(
         )));
     }
 
-    let staged = fetch_asset_to_staged_file(&client, &asset_url, ASSET_MAX_BYTES, staging_anchor)
-        .await
-        .map_err(StagingFailure::from_asset_error)?
-        .ok_or_else(|| {
-            StagingFailure::ReleaseVerification(LpmError::SelfUpdate(format!(
-                "release v{version} advertises `{binary_name}` in SHA256SUMS.txt but the asset is missing at {} — release-pipeline bug",
-                safe_remote_label(&asset_url)
-            )))
-        })?;
-
-    let audit = verify_release_asset_digest(&release, staged.sha256.clone(), &binary_name)
-        .map_err(StagingFailure::ReleaseVerification)?;
+    let (staged, audit) =
+        stage_release_binary(&client, &release, version, &binary_name, staging_anchor).await?;
 
     if human_output {
         install_ui::done_untrusted(&format!(
@@ -3668,6 +3664,64 @@ async fn verify_and_stage_for_standalone_inner(
         staged_helper,
         audit,
     })
+}
+
+/// Downloads the release's `binary_name` and checks it against the signed
+/// manifest, taking the compressed copy when the manifest lists one. That
+/// copy is checked before it is unpacked, and the binary it unpacks to is
+/// checked against its own entry, so the audit describes what gets installed
+/// however it was downloaded.
+///
+/// A mirror may carry only the files earlier versions ask for, so a listed
+/// copy that isn't there gives way to the raw binary. One that doesn't match
+/// its digest is refused.
+async fn stage_release_binary(
+    client: &reqwest::Client,
+    release: &VerifiedReleaseManifest,
+    version: &str,
+    binary_name: &str,
+    staging_anchor: &Path,
+) -> Result<(StagedAsset, AttestationAudit), StagingFailure> {
+    let compressed_name = format!("{binary_name}.gz");
+    let compressed = if release.entries.contains_key(&compressed_name) {
+        let mut archive = staging_anchor.as_os_str().to_owned();
+        archive.push(".gz");
+        fetch_asset_to_staged_file(
+            client,
+            &github_release_download_url(version, &compressed_name),
+            ASSET_MAX_BYTES,
+            Path::new(&archive),
+        )
+        .await
+        .map_err(StagingFailure::from_asset_error)?
+    } else {
+        None
+    };
+    let staged = if let Some(compressed) = compressed {
+        verify_release_asset_digest(release, compressed.sha256.clone(), &compressed_name)
+            .map_err(StagingFailure::ReleaseVerification)?;
+        unpack_staged_asset(
+            &compressed,
+            &compressed_name,
+            ASSET_MAX_BYTES,
+            staging_anchor,
+        )
+        .map_err(StagingFailure::from_asset_error)?
+    } else {
+        let asset_url = github_release_download_url(version, binary_name);
+        fetch_asset_to_staged_file(client, &asset_url, ASSET_MAX_BYTES, staging_anchor)
+            .await
+            .map_err(StagingFailure::from_asset_error)?
+            .ok_or_else(|| {
+                StagingFailure::ReleaseVerification(LpmError::SelfUpdate(format!(
+                    "release v{version} advertises `{binary_name}` in SHA256SUMS.txt but the asset is missing at {} — release-pipeline bug",
+                    safe_remote_label(&asset_url)
+                )))
+            })?
+    };
+    let audit = verify_release_asset_digest(release, staged.sha256.clone(), binary_name)
+        .map_err(StagingFailure::ReleaseVerification)?;
+    Ok((staged, audit))
 }
 
 /// Verified release binary (and platform sidecars) staged inside a private
@@ -5574,6 +5628,243 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
         let _guard = acquire_standalone_env(&download_template, &release_by_tag_template);
         let _ = version; // version is captured by the caller's future
         fut().await;
+    }
+
+    pub(super) fn release_listing(entries: &[(&str, &[u8])]) -> VerifiedReleaseManifest {
+        VerifiedReleaseManifest {
+            publisher: None,
+            workflow_path: None,
+            workflow_ref: None,
+            signed_at: lpm_common::Timestamp::now(),
+            log_index: 0,
+            log_id: String::new(),
+            leaf_cert_sha256: String::new(),
+            manifest_sha256: String::new(),
+            source_commit: String::new(),
+            entries: entries
+                .iter()
+                .map(|(name, contents)| ((*name).to_string(), sha256_hex(contents)))
+                .collect(),
+        }
+    }
+
+    async fn mount_asset(server: &wiremock::MockServer, name: &str, body: &[u8], requests: u64) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/download/v0.42.0/{name}"
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .expect(requests)
+            .mount(server)
+            .await;
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    const RELEASE_BINARY: &str = "lpm-linux-x64";
+    const COMPRESSED_BINARY: &str = "lpm-linux-x64.gz";
+
+    async fn stage_listed_binary(
+        server: &wiremock::MockServer,
+        entries: &[(&str, &[u8])],
+        check: impl FnOnce(Result<(StagedAsset, AttestationAudit), StagingFailure>, &Path),
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let release = release_listing(entries);
+        run_standalone_against_server(server, "0.42.0", || async {
+            let staged = stage_release_binary(
+                &release_http_client().unwrap(),
+                &release,
+                "0.42.0",
+                RELEASE_BINARY,
+                &directory.path().join("lpm"),
+            )
+            .await;
+            check(staged, directory.path());
+        })
+        .await;
+    }
+
+    fn files_in(directory: &Path) -> usize {
+        std::fs::read_dir(directory).unwrap().count()
+    }
+
+    #[tokio::test]
+    async fn a_listed_compressed_binary_is_downloaded_and_unpacked_instead_of_the_raw_one() {
+        let binary = b"release binary".repeat(100_000);
+        let compressed = gzip(&binary);
+        let server = wiremock::MockServer::start().await;
+        mount_asset(&server, COMPRESSED_BINARY, &compressed, 1).await;
+        mount_asset(&server, RELEASE_BINARY, &binary, 0).await;
+
+        let entries: [(&str, &[u8]); 2] =
+            [(RELEASE_BINARY, &binary), (COMPRESSED_BINARY, &compressed)];
+        stage_listed_binary(&server, &entries, |staged, directory| {
+            let (staged, audit) = staged.expect("a listed compressed binary is staged");
+            assert_eq!(std::fs::read(staged.temporary.path()).unwrap(), binary);
+            assert_eq!(staged.byte_len, binary.len());
+            assert_eq!(staged.sha256, sha256_hex(&binary));
+            assert_eq!(audit.asset_name, RELEASE_BINARY);
+            assert_eq!(audit.asset_sha256, sha256_hex(&binary));
+            assert_eq!(files_in(directory), 1, "the compressed copy must be gone");
+            ensure_staged_file_unchanged(&staged.temporary, &staged.sha256).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_compressed_binary_is_checked_as_served_when_a_mirror_labels_it_an_encoding() {
+        let binary = b"release binary".repeat(1000);
+        let compressed = gzip(&binary);
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/download/v0.42.0/{COMPRESSED_BINARY}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(compressed.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let entries: [(&str, &[u8]); 2] =
+            [(RELEASE_BINARY, &binary), (COMPRESSED_BINARY, &compressed)];
+        stage_listed_binary(&server, &entries, |staged, _| {
+            let (staged, _) = staged.expect("the served bytes are the signed ones");
+            assert_eq!(staged.sha256, sha256_hex(&binary));
+        })
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            !requests[0].headers.contains_key("accept-encoding"),
+            "a server must not be asked to compress a release file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mirror_without_the_listed_compressed_binary_serves_the_raw_one() {
+        let compressed = gzip(b"release binary");
+        let entries: [(&str, &[u8]); 2] = [
+            (RELEASE_BINARY, b"release binary"),
+            (COMPRESSED_BINARY, &compressed),
+        ];
+        let mirror = wiremock::MockServer::start().await;
+        mount_asset(&mirror, RELEASE_BINARY, b"release binary", 1).await;
+        stage_listed_binary(&mirror, &entries, |staged, directory| {
+            let (staged, audit) = staged.expect("the raw binary has a signed digest too");
+            assert_eq!(
+                std::fs::read(staged.temporary.path()).unwrap(),
+                b"release binary"
+            );
+            assert_eq!(audit.asset_sha256, sha256_hex(b"release binary"));
+            assert_eq!(files_in(directory), 1);
+        })
+        .await;
+
+        let tampered = wiremock::MockServer::start().await;
+        mount_asset(&tampered, RELEASE_BINARY, b"another binary", 1).await;
+        stage_listed_binary(&tampered, &entries, |staged, _| {
+            let error = staged.expect_err("the raw binary is checked as well");
+            assert!(
+                format!("{error:?}").contains("SHA-256 mismatch"),
+                "{error:?}"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_release_without_a_compressed_binary_is_downloaded_raw() {
+        let server = wiremock::MockServer::start().await;
+        mount_asset(&server, RELEASE_BINARY, b"release binary", 1).await;
+
+        stage_listed_binary(
+            &server,
+            &[(RELEASE_BINARY, b"release binary")],
+            |staged, _| {
+                let (staged, audit) = staged.expect("a raw binary is staged");
+                assert_eq!(
+                    std::fs::read(staged.temporary.path()).unwrap(),
+                    b"release binary"
+                );
+                assert_eq!(audit.asset_name, RELEASE_BINARY);
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_compressed_binary_other_than_the_signed_one_is_refused_before_it_is_unpacked() {
+        let server = wiremock::MockServer::start().await;
+        mount_asset(&server, COMPRESSED_BINARY, b"not gzip at all", 1).await;
+
+        let signed = gzip(b"release binary");
+        let entries: [(&str, &[u8]); 2] = [
+            (RELEASE_BINARY, b"release binary"),
+            (COMPRESSED_BINARY, &signed),
+        ];
+        stage_listed_binary(&server, &entries, |staged, directory| {
+            let error = staged.expect_err("an unsigned download is refused");
+            assert!(
+                matches!(&error, StagingFailure::ReleaseVerification(LpmError::SelfUpdate(reason))
+                    if reason.contains(COMPRESSED_BINARY) && reason.contains("SHA-256 mismatch")),
+                "{error:?}"
+            );
+            assert_eq!(files_in(directory), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_compressed_binary_that_unpacks_to_another_binary_is_refused() {
+        let compressed = gzip(b"another binary");
+        let server = wiremock::MockServer::start().await;
+        mount_asset(&server, COMPRESSED_BINARY, &compressed, 1).await;
+
+        let entries: [(&str, &[u8]); 2] = [
+            (RELEASE_BINARY, b"release binary"),
+            (COMPRESSED_BINARY, &compressed),
+        ];
+        stage_listed_binary(&server, &entries, |staged, directory| {
+            let error = staged.expect_err("the unpacked binary has a signed digest of its own");
+            assert!(
+                matches!(&error, StagingFailure::ReleaseVerification(LpmError::SelfUpdate(reason))
+                    if reason.contains("`lpm-linux-x64` SHA-256 mismatch")),
+                "{error:?}"
+            );
+            assert_eq!(files_in(directory), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_truncated_compressed_binary_is_the_releases_failure() {
+        let mut compressed = gzip(&b"release binary".repeat(1000));
+        compressed.truncate(compressed.len() / 2);
+        let server = wiremock::MockServer::start().await;
+        mount_asset(&server, COMPRESSED_BINARY, &compressed, 1).await;
+
+        let entries: [(&str, &[u8]); 2] = [
+            (RELEASE_BINARY, b"release binary"),
+            (COMPRESSED_BINARY, &compressed),
+        ];
+        stage_listed_binary(&server, &entries, |staged, directory| {
+            let error = staged.expect_err("a truncated archive is refused");
+            assert!(
+                matches!(&error, StagingFailure::ReleaseVerification(LpmError::SelfUpdate(reason))
+                    if reason.contains("could not be unpacked")),
+                "{error:?}"
+            );
+            assert_eq!(files_in(directory), 0);
+        })
+        .await;
     }
 
     fn mount_release_tag_with_published_at(server_uri_path: &str) -> serde_json::Value {
