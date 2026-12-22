@@ -574,6 +574,7 @@ pub(crate) async fn run(
         let linked_node_modules_flag = Arc::new(AtomicBool::new(false));
         let dedupe_options = DedupeInstallOptions {
             bypass_lockfile_reuse: true,
+            reuse_fresh_lockfile: false,
             pin_unchanged_locked_roots: args.strategy == DedupeStrategyCli::Locked,
             preferred_versions,
             output_mode,

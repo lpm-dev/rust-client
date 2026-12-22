@@ -152,7 +152,7 @@ pub fn run_focus(
         let env_override =
             (effective.source == crate::workspace_focus::FocusSource::Env).then_some(true);
         let pruned = if prune {
-            prune_with_install_lock(&workspace, &effective)?
+            prune_with_install_lock(&workspace.root)?
         } else {
             Vec::new()
         };
@@ -165,7 +165,7 @@ pub fn run_focus(
     } else {
         let current = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
         let pruned = if prune {
-            prune_with_install_lock(&workspace, &current)?
+            prune_with_install_lock(&workspace.root)?
         } else {
             Vec::new()
         };
@@ -195,14 +195,10 @@ pub fn run_focus(
     Ok(())
 }
 
-fn prune_with_install_lock(
-    workspace: &lpm_workspace::Workspace,
-    focus: &crate::workspace_focus::ResolvedWorkspaceFocus,
-) -> Result<Vec<String>, LpmError> {
-    let canonical_root = workspace
-        .root
+fn prune_with_install_lock(workspace_root: &Path) -> Result<Vec<String>, LpmError> {
+    let canonical_root = workspace_root
         .canonicalize()
-        .unwrap_or_else(|_| workspace.root.clone());
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
     let project_directory =
         cap_std::fs::Dir::open_ambient_dir(&canonical_root, cap_std::ambient_authority())
             .map_err(LpmError::Io)?;
@@ -211,7 +207,18 @@ fn prune_with_install_lock(
     lpm_common::with_project_exclusive_lock(
         lock_directory,
         lpm_common::ProjectLockKind::Install,
-        || crate::workspace_focus::prune_unfocused_node_modules(workspace, focus),
+        || {
+            // Re-discover workspace and resolve focus AFTER acquiring the
+            // install lock so concurrent installs cannot publish new links
+            // that a stale pre-lock closure would prune.
+            let fresh_workspace = lpm_workspace::discover_workspace(&canonical_root)
+                .map_err(|err| LpmError::Workspace(err.to_string()))?
+                .ok_or_else(|| LpmError::Workspace("no workspace found".into()))?;
+            let fresh_graph = WorkspaceGraph::from_workspace(&fresh_workspace);
+            let fresh_focus =
+                crate::workspace_focus::resolve_workspace_focus(&fresh_workspace, &fresh_graph)?;
+            crate::workspace_focus::prune_unfocused_node_modules(&fresh_workspace, &fresh_focus)
+        },
     )
 }
 

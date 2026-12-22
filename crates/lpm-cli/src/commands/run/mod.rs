@@ -792,6 +792,7 @@ pub async fn run_external_shortcut(
     let Some(command_name) = args.first() else {
         return Ok(());
     };
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
 
     if script_or_task_exists(project_dir, command_name)? {

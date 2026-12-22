@@ -235,6 +235,7 @@ pub async fn run_recursive_workspace_install(
                 lockfile_only_options.skip_root_lifecycle = true;
                 lockfile_only_options.dedupe_options = Some(super::DedupeInstallOptions {
                     bypass_lockfile_reuse: false,
+                    reuse_fresh_lockfile: false,
                     pin_unchanged_locked_roots: false,
                     preferred_versions: None,
                     output_mode: super::InstallOutputMode::LockfileOnly,
@@ -259,9 +260,19 @@ pub async fn run_recursive_workspace_install(
                 lockfile_completion
                     .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
                 // Pass 1 just wrote the complete lockfile; replay it in Pass 2
-                // without re-resolving focused members from the registry again.
-                if !options.offline {
-                    pass2_options.force = false;
+                // without re-resolving from the registry while keeping `force`
+                // intact so `--force` still re-downloads and re-links.
+                if options.force && !options.offline {
+                    pass2_options.dedupe_options = Some(super::DedupeInstallOptions {
+                        bypass_lockfile_reuse: false,
+                        reuse_fresh_lockfile: true,
+                        pin_unchanged_locked_roots: false,
+                        preferred_versions: None,
+                        output_mode: super::InstallOutputMode::Full,
+                        captured_lockfile: None,
+                        updated_lockfile: Arc::new(AtomicBool::new(false)),
+                        linked_node_modules: Arc::new(AtomicBool::new(false)),
+                    });
                 }
             }
 
@@ -684,7 +695,7 @@ async fn run_selected_workspace_install(
             }
             workspace_lockfile_coordinator.mark_frozen();
             if targets.is_empty() {
-                if selection.selects_everything() {
+                if effective_selection.selects_everything() {
                     workspace_lockfile_coordinator.validate_frozen_preflight()?;
                 }
             } else {
@@ -957,7 +968,7 @@ async fn run_selected_workspace_install(
             ),
         );
         if lockfile_replay_ready {
-            let scoped_importers: Option<HashSet<String>> = (!selection.selects_everything())
+            let scoped_importers: Option<HashSet<String>> = (!effective_selection.selects_everything())
                 .then(|| {
                     targets
                         .iter()
@@ -1040,7 +1051,7 @@ async fn run_selected_workspace_install(
             || {
                 maybe_spawn_workspace_replay_prefetch(
                     lockfile_replay_ready,
-                    selection.selects_everything(),
+                    effective_selection.selects_everything(),
                     &targets,
                     &workspace_root,
                     &lpm_root,
@@ -1368,7 +1379,7 @@ async fn run_selected_workspace_install(
         let reports_replay_prefetch = options.emit_summary
             && options.json_output
             && options.timing
-            && selection.selects_everything();
+            && effective_selection.selects_everything();
         let workspace_replay_prefetch_stats = match workspace_replay_prefetch {
             Some(prefetch) if reports_replay_prefetch => {
                 prefetch.drain().await.ok().map(|drain| drain.stats)
@@ -1505,7 +1516,7 @@ async fn run_selected_workspace_install(
         // A filtered run that changed nothing leaves the record of the
         // whole workspace's last run as it was.
         let filtered_run_changed_nothing =
-            !selection.selects_everything() && !targets_changed_state;
+            !effective_selection.selects_everything() && !targets_changed_state;
         if install_records_withheld.load(Ordering::Acquire) {
             sync_noop::remove_workspace_sync_noop_state(&workspace_root);
         } else if !filtered_run_changed_nothing {
@@ -3066,7 +3077,12 @@ fn select_workspace_install_targets(
     for linked in edges.iter().flatten() {
         dependents[*linked] = true;
     }
-    let root_last = everything && !root_linked;
+    let root_last = (everything
+        || matches!(
+            selection,
+            TargetSelection::Focused { .. } | TargetSelection::FocusedActive
+        ))
+        && !root_linked;
     let root_links = if root_last {
         std::mem::take(&mut edges[ROOT])
     } else {

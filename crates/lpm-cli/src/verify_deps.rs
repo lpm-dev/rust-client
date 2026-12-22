@@ -120,16 +120,19 @@ fn scope_freshness_stamp(canonical_root: &Path) -> String {
     let nm_exists = u8::from(canonical_root.join("node_modules").is_dir());
     let env_mode =
         std::env::var(crate::resolution_mode_config::RESOLUTION_MODE_ENV).unwrap_or_default();
+    let focus_env = std::env::var(crate::workspace_focus::FOCUS_ENV_VAR).unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         file_mtime_size_tag(&canonical_root.join("package.json")),
         file_mtime_size_tag(&canonical_root.join(lpm_lockfile::LOCKFILE_NAME)),
         file_mtime_size_tag(&canonical_root.join("pnpm-workspace.yaml")),
         file_mtime_size_tag(&canonical_root.join(".yarnrc.yml")),
         file_mtime_size_tag(&canonical_root.join("lpm.toml")),
         file_mtime_size_tag(&canonical_root.join(".lpm").join("workspace-sync-noop.json")),
+        file_mtime_size_tag(&canonical_root.join(".lpm").join("focus.json")),
         nm_exists,
         env_mode,
+        focus_env,
     )
 }
 
@@ -1048,30 +1051,10 @@ fn evaluate_freshness(
                     let (target_dirs, effective_workspace_wide): (Vec<PathBuf>, bool) =
                         match discovered.as_ref() {
                             Some(ws) => {
-                                let focused_indices =
-                                    if crate::workspace_focus::has_potential_focus_near(ws_root) {
-                                        let graph =
-                                            lpm_task::graph::WorkspaceGraph::from_workspace(ws);
-                                        crate::workspace_focus::resolve_workspace_focus(ws, &graph)
-                                            .ok()
-                                            .filter(|focus| focus.active)
-                                            .map(|focus| focus.member_indices)
-                                    } else {
-                                        None
-                                    };
                                 let mut dirs = Vec::with_capacity(ws.members.len() + 1);
                                 dirs.push(ws_root.to_path_buf());
-                                if let Some(indices) = focused_indices {
-                                    for (idx, m) in ws.members.iter().enumerate() {
-                                        if indices.contains(&idx) {
-                                            dirs.push(m.path.clone());
-                                        }
-                                    }
-                                    (dirs, false)
-                                } else {
-                                    dirs.extend(ws.members.iter().map(|m| m.path.clone()));
-                                    (dirs, true)
-                                }
+                                dirs.extend(ws.members.iter().map(|m| m.path.clone()));
+                                (dirs, true)
                             }
                             None => (vec![ws_root.to_path_buf()], true),
                         };
@@ -1397,6 +1380,9 @@ pub(crate) async fn verify_missing_shortcut_bin_if_needed(
     if mode == VerifyDepsMode::Prompt && !prompt_to_install_stale_deps(json_output)? {
         return Err(stale_deps_error());
     }
+    let focus_active = workspace_root
+        .as_deref()
+        .is_some_and(crate::workspace_focus::has_potential_focus_near);
     run_auto_install(
         client,
         &effective_project_dir,
@@ -1405,11 +1391,13 @@ pub(crate) async fn verify_missing_shortcut_bin_if_needed(
         json_output,
     )
     .await?;
-    record_verified_scope_with_outcome(
-        workspace_root.as_deref().unwrap_or(&effective_project_dir),
-        VerifiedOutcome::Fresh,
-        workspace_root.is_some(),
-    );
+    if !focus_active {
+        record_verified_scope_with_outcome(
+            workspace_root.as_deref().unwrap_or(&effective_project_dir),
+            VerifiedOutcome::Fresh,
+            workspace_root.is_some(),
+        );
+    }
     Ok(true)
 }
 

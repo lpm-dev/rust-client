@@ -1907,6 +1907,9 @@ async fn async_main(
                     }
                 }
             } else {
+                if filter.is_empty() && filter_prod.is_empty() && !workspace_root {
+                    crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
+                }
                 commands::install::run_install_filtered_add(
                     client,
                     &cwd,
@@ -1993,6 +1996,9 @@ async fn async_main(
                     return Err(lpm_common::LpmError::Lockfile(
                         "CI freezes the lockfile. Run `lpm uninstall` locally and commit the changes, or pass --no-frozen-lockfile to allow removal in CI.".into()
                     ));
+                }
+                if filter.is_empty() && filter_prod.is_empty() && !workspace_root {
+                    crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
                 }
                 commands::uninstall::run(
                     &client,
@@ -2537,6 +2543,7 @@ async fn async_main(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
+            crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
                 &cwd,
                 prefer_offline,
@@ -2679,6 +2686,7 @@ async fn async_main(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
+            crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
                 &cwd,
                 args.prefer_offline,
@@ -3059,6 +3067,7 @@ async fn async_main(
                 project_root_for(&invocation_dir, cli.json)
             };
             if !workspace_mode {
+                crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
                 commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             }
             debug_assert!(
@@ -4072,6 +4081,7 @@ async fn async_main(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             )?;
+            crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             let lpm_config = lpm_runner::lpm_json::read_lpm_json(&cwd)
                 .map_err(lpm_common::LpmError::Task)?;

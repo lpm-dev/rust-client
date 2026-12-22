@@ -195,26 +195,46 @@ fn parse_env_filters(raw: &str) -> Vec<String> {
 }
 
 /// Cheap pre-check without workspace discovery or JSON parsing: returns `true`
-/// if `LPM_FOCUS` is set (even if invalid/non-UTF-8) or any ancestor directory
-/// holds a `.lpm/focus.json` entry (or a symlinked `.lpm` directory).
+/// if `LPM_FOCUS` is set (even if invalid/non-UTF-8) or an ancestor project
+/// holds a `.lpm/focus.json` entry (or a symlinked `.lpm` directory belonging
+/// to this project's workspace root).
 pub fn has_potential_focus_near(dir: &Path) -> bool {
     if let Some(raw_env) = std::env::var_os(FOCUS_ENV_VAR)
         && raw_env.to_str().is_none_or(|s| !s.trim().is_empty())
     {
         return true;
     }
+    let mut hit_ancestor: Option<&Path> = None;
     for ancestor in dir.ancestors() {
         let state_dir = ancestor.join(lpm_common::PROJECT_STATE_DIR);
         if let Ok(meta) = std::fs::symlink_metadata(&state_dir) {
             if lpm_common::symlink::is_symlink_or_junction(&meta) {
-                return true;
-            }
-            if meta.is_dir() && std::fs::symlink_metadata(state_dir.join("focus.json")).is_ok() {
-                return true;
+                // Only treat a symlinked `.lpm` as potential workspace focus
+                // when it sits in a project directory (avoiding a symlinked
+                // `~/.lpm` user home penalizing every unfocused project).
+                if ancestor.join("package.json").is_file() {
+                    hit_ancestor = Some(ancestor);
+                    break;
+                }
+            } else if meta.is_dir()
+                && std::fs::symlink_metadata(state_dir.join("focus.json")).is_ok()
+            {
+                hit_ancestor = Some(ancestor);
+                break;
             }
         }
     }
-    false
+    let Some(hit) = hit_ancestor else {
+        return false;
+    };
+    // Confirm the hit actually belongs to `dir`'s workspace root so a nested
+    // standalone repo or worktree inside a focused parent checkout keeps the
+    // fast lane.
+    match lpm_workspace::find_workspace_root(dir) {
+        Ok(Some(ws_root)) => lpm_workspace::is_same_directory(&ws_root, hit),
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 /// Read `<workspace_root>/.lpm/focus.json` safely (refusing symlinked `.lpm`
@@ -461,12 +481,10 @@ pub fn resolve_focus_from_filters(
 
     let ws_arc = std::sync::Arc::new(workspace.clone());
     let mut link_graph =
-        crate::install::member_closure::WorkspaceLinkGraph::new(&ws_arc, Default::default()).ok();
-    if let Some(lg) = link_graph.as_mut() {
-        for &linked in lg.links(crate::install::member_closure::ROOT) {
-            if linked > 0 && member_indices.insert(linked - 1) {
-                queue.push_back(linked - 1);
-            }
+        crate::install::member_closure::WorkspaceLinkGraph::new(&ws_arc, Default::default())?;
+    for &linked in link_graph.links(crate::install::member_closure::ROOT) {
+        if linked > 0 && member_indices.insert(linked - 1) {
+            queue.push_back(linked - 1);
         }
     }
     while let Some(idx) = queue.pop_front() {
@@ -477,10 +495,23 @@ pub fn resolve_focus_from_filters(
                 }
             }
         }
-        if let Some(lg) = link_graph.as_mut() {
-            for &linked in lg.links(idx + 1) {
-                if linked > 0 && member_indices.insert(linked - 1) {
-                    queue.push_back(linked - 1);
+        for &linked in link_graph.links(idx + 1) {
+            if linked > 0 && member_indices.insert(linked - 1) {
+                queue.push_back(linked - 1);
+            }
+        }
+    }
+
+    // Build reverse link-graph edges across all workspace members so excluded
+    // consumers connected via `link:`, `file:`, or aliased `workspace:` specs
+    // are also reported in `unchecked_dependents`.
+    let mut reverse_link_edges: Vec<Vec<usize>> = vec![Vec::new(); total];
+    for consumer_idx in 0..total {
+        for &linked in link_graph.links(consumer_idx + 1) {
+            if linked > 0 {
+                let provider_idx = linked - 1;
+                if provider_idx < total {
+                    reverse_link_edges[provider_idx].push(consumer_idx);
                 }
             }
         }
@@ -492,16 +523,16 @@ pub fn resolve_focus_from_filters(
     let mut up_queue: VecDeque<usize> = member_indices.iter().copied().collect();
     let mut unchecked: BTreeSet<String> = BTreeSet::new();
     while let Some(idx) = up_queue.pop_front() {
-        if let Some(revs) = graph.reverse_edges.get(idx) {
-            for &rev_idx in revs {
-                if visited_up.insert(rev_idx) {
-                    if !member_indices.contains(&rev_idx)
-                        && let Some(member) = graph.members.get(rev_idx)
-                    {
-                        unchecked.insert(member.name.clone());
-                    }
-                    up_queue.push_back(rev_idx);
+        let name_revs = graph.reverse_edges.get(idx).map_or(&[][..], Vec::as_slice);
+        let link_revs = reverse_link_edges.get(idx).map_or(&[][..], Vec::as_slice);
+        for &rev_idx in name_revs.iter().chain(link_revs.iter()) {
+            if visited_up.insert(rev_idx) {
+                if !member_indices.contains(&rev_idx)
+                    && let Some(member) = graph.members.get(rev_idx)
+                {
+                    unchecked.insert(member.name.clone());
                 }
+                up_queue.push_back(rev_idx);
             }
         }
     }
@@ -618,14 +649,26 @@ pub fn clear_focus_file(workspace_root: &Path) -> Result<bool, LpmError> {
 
 /// Remove `node_modules` directories of workspace members outside `focus`.
 /// Never touches the workspace root's `node_modules` (root `.` is always in
-/// focus). Returns sorted relative paths of pruned members.
+/// focus), and walks every relative directory component from `workspace.root`
+/// without following symlinks or junctions so a swapped member directory can
+/// never redirect deletion outside the workspace.
 pub fn prune_unfocused_node_modules(
     workspace: &Workspace,
     focus: &ResolvedWorkspaceFocus,
 ) -> Result<Vec<String>, LpmError> {
+    use cap_fs_ext::DirExt as _;
+
     if !focus.active {
         return Ok(Vec::new());
     }
+    let root_dir =
+        cap_std::fs::Dir::open_ambient_dir(&workspace.root, cap_std::ambient_authority())
+            .map_err(LpmError::Io)?;
+    let canon_root = workspace
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.root.clone());
+
     let mut pruned = Vec::new();
     for (idx, member) in workspace.members.iter().enumerate() {
         if focus.member_indices.contains(&idx)
@@ -633,19 +676,90 @@ pub fn prune_unfocused_node_modules(
         {
             continue;
         }
-        let nm = member.path.join("node_modules");
-        match std::fs::symlink_metadata(&nm) {
-            Ok(meta) => {
-                if lpm_common::symlink::is_symlink_or_junction(&meta) || meta.is_file() {
-                    lpm_common::symlink::remove_path_entry(&nm).map_err(LpmError::Io)?;
-                } else {
-                    std::fs::remove_dir_all(&nm).map_err(LpmError::Io)?;
+        let rel = member
+            .path
+            .strip_prefix(&workspace.root)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                member
+                    .path
+                    .canonicalize()
+                    .ok()
+                    .and_then(|c| c.strip_prefix(&canon_root).ok().map(Path::to_path_buf))
+            });
+        let Some(rel) = rel else {
+            continue;
+        };
+
+        // Walk each path segment without following symlinks/junctions.
+        let mut current = root_dir.try_clone().map_err(LpmError::Io)?;
+        let mut current_host = workspace.root.clone();
+        let mut walk_ok = true;
+        for component in rel.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => {
+                    current_host.push(seg);
+                    if std::fs::symlink_metadata(&current_host)
+                        .is_ok_and(|m| lpm_common::symlink::is_symlink_or_junction(&m))
+                    {
+                        return Err(LpmError::Workspace(format!(
+                            "refusing to prune through linked workspace member path {}",
+                            current_host.display()
+                        )));
+                    }
+                    match current.open_dir_nofollow(seg) {
+                        Ok(next) => {
+                            let meta = next.dir_metadata().map_err(LpmError::Io)?;
+                            if !meta.is_dir() || meta.file_type().is_symlink() {
+                                return Err(LpmError::Workspace(format!(
+                                    "refusing to prune through linked workspace member path {}",
+                                    current_host.display()
+                                )));
+                            }
+                            current = next;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            walk_ok = false;
+                            break;
+                        }
+                        Err(err) => return Err(LpmError::Io(err)),
+                    }
                 }
-                pruned.push(relative_posix_path(&workspace.root, &member.path));
+                _ => {
+                    walk_ok = false;
+                    break;
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(LpmError::Io(err)),
         }
+        if !walk_ok {
+            continue;
+        }
+
+        let nm_meta = match current.symlink_metadata("node_modules") {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(LpmError::Io(err)),
+        };
+        let nm_host = current_host.join("node_modules");
+        let is_link = nm_meta.file_type().is_symlink()
+            || std::fs::symlink_metadata(&nm_host)
+                .is_ok_and(|m| lpm_common::symlink::is_symlink_or_junction(&m));
+        if is_link {
+            if nm_meta.file_type().is_symlink() {
+                current.remove_file("node_modules").map_err(LpmError::Io)?;
+            } else {
+                lpm_common::symlink::remove_path_entry(&nm_host).map_err(LpmError::Io)?;
+            }
+        } else if nm_meta.is_dir() {
+            current
+                .remove_dir_all("node_modules")
+                .map_err(LpmError::Io)?;
+        } else {
+            current.remove_file("node_modules").map_err(LpmError::Io)?;
+        }
+        pruned.push(relative_posix_path(&workspace.root, &member.path));
     }
     if !pruned.is_empty() {
         crate::install::sync_noop::remove_workspace_sync_noop_state(&workspace.root);

@@ -769,6 +769,21 @@ fn exec_with_hint(
     Ok(())
 }
 
+fn check_file_target_within_focus(project_dir: &Path, file_path: &str) -> Result<(), LpmError> {
+    let target = Path::new(file_path);
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        project_dir.join(target)
+    };
+    let target_dir = resolved.parent().unwrap_or(project_dir).to_path_buf();
+    crate::workspace_focus::check_project_dirs_within_focus(&[
+        project_dir.to_path_buf(),
+        target_dir,
+    ])?;
+    Ok(())
+}
+
 /// Synchronous fast path for `lpm <file>` when dependencies are verified and no managed runtime needs downloading.
 #[allow(clippy::too_many_arguments)]
 pub fn try_run_file_sync(
@@ -781,7 +796,7 @@ pub fn try_run_file_sync(
     plain_node: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
-    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+    check_file_target_within_focus(project_dir, file_path)?;
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     if matches!(
         crate::verify_deps::verify_deps_sync(
@@ -812,7 +827,7 @@ pub async fn run_file(
     no_env_check: bool,
     plain_node: bool,
 ) -> Result<(), LpmError> {
-    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+    check_file_target_within_focus(project_dir, file_path)?;
     let bin_hint = prepare_runtime(project_dir, false).await?;
     let options = exec_options(env_mode, no_env_check, plain_node, bin_hint);
     exec_once(project_dir, file_path, extra_args, &options)
@@ -847,7 +862,7 @@ pub async fn run_file_watch(
     no_env_check: bool,
     plain_node: bool,
 ) -> Result<(), LpmError> {
-    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+    check_file_target_within_focus(project_dir, file_path)?;
     let bin_hint = prepare_runtime(project_dir, false).await?;
     let options = exec_options(env_mode, no_env_check, plain_node, bin_hint);
     let plan = lpm_runner::exec::build_exec_plan(project_dir, file_path, extra_args, &options)?;

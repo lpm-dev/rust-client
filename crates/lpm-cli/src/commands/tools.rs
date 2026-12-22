@@ -332,6 +332,34 @@ pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Res
     finish_tool_outcome("lint", outcome, json_output)
 }
 
+fn check_fmt_targets_within_focus(project_dir: &Path, args: &[String]) -> Result<(), LpmError> {
+    let mut dirs: Vec<PathBuf> = vec![project_dir.to_path_buf()];
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            continue;
+        }
+        let candidate = Path::new(arg);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            project_dir.join(candidate)
+        };
+        let target_dir = if resolved.is_dir() {
+            resolved
+        } else {
+            resolved.parent().unwrap_or(project_dir).to_path_buf()
+        };
+        dirs.push(target_dir);
+    }
+    crate::workspace_focus::check_project_dirs_within_focus(&dirs)?;
+    Ok(())
+}
+
 /// Synchronous fast path for single-package `lpm fmt` when Oxfmt is already
 /// cached locally. Returns `Ok(None)` when async download is needed.
 pub fn try_fmt_sync(
@@ -340,7 +368,7 @@ pub fn try_fmt_sync(
     check: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
-    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+    check_fmt_targets_within_focus(project_dir, args)?;
     let effective_check = check || oxfmt_args_specify_check_mode(args);
     validate_fmt_args(args, effective_check)?;
     if !json_output {
@@ -391,7 +419,7 @@ pub async fn fmt(
     check: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+    check_fmt_targets_within_focus(project_dir, args)?;
     let effective_check = check || oxfmt_args_specify_check_mode(args);
     validate_fmt_args(args, effective_check)?;
     if !json_output {
