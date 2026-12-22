@@ -388,6 +388,9 @@ pub(super) fn build_push_schema_value(
         if !env_schema.groups.is_empty() {
             policy.insert("groups".into(), serde_json::json!(env_schema.groups));
         }
+        if env_schema.strict_closure {
+            policy.insert("strictClosure".into(), serde_json::json!(true));
+        }
         if !policy.is_empty() {
             obj.insert("envSchemaConfig".into(), serde_json::Value::Object(policy));
         }

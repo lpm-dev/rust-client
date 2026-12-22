@@ -81,17 +81,46 @@ pub enum BrokerPolicy {
     Omit,
 }
 
-/// Process-scoped cache key so parallel workspace tasks targeting the same
-/// vault, environment, binding subset, and local-domain set share one session
-/// and port allocation until the last task exits.
+/// Process-scoped cache key so parallel workspace tasks in the same checkout
+/// targeting the same vault, environment, binding subset, and local-domain set
+/// share one session and port allocation until the last task exits, while
+/// distinct git worktrees remain isolated.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SharedSessionKey {
-    project_root: PathBuf,
+    worktree_root: PathBuf,
     vault_id: String,
     environment: String,
     binding_ids: Option<Vec<String>>,
     local_domains: Vec<String>,
     endpoint_key: Option<String>,
+}
+
+fn broker_worktree_scope_root(canonical_project_dir: &Path) -> PathBuf {
+    const MAX_ANCESTORS: usize = 64;
+    let home = lpm_common::npm_home_dir().map(|h| h.canonicalize().unwrap_or(h));
+    for ancestor in canonical_project_dir.ancestors().take(MAX_ANCESTORS) {
+        if let Some(ref home_dir) = home
+            && ancestor == home_dir.as_path()
+            && canonical_project_dir != *home_dir
+        {
+            break;
+        }
+        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return ancestor.to_path_buf();
+        }
+    }
+    if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(canonical_project_dir) {
+        let ws_canon = ws_root.canonicalize().unwrap_or(ws_root);
+        let crosses_home = home.as_ref().is_some_and(|home_dir| {
+            canonical_project_dir.starts_with(home_dir)
+                && canonical_project_dir != *home_dir
+                && (ws_canon == *home_dir || !ws_canon.starts_with(home_dir))
+        });
+        if !crosses_home {
+            return ws_canon;
+        }
+    }
+    canonical_project_dir.to_path_buf()
 }
 
 #[derive(Clone)]
@@ -658,7 +687,7 @@ pub fn open_broker_session_if_needed(
         .canonicalize()
         .unwrap_or_else(|_| project_dir.to_path_buf());
     let shared_key = SharedSessionKey {
-        project_root: canonical_project_root,
+        worktree_root: broker_worktree_scope_root(&canonical_project_root),
         vault_id: vault_id.clone(),
         environment: effective_env.to_owned(),
         binding_ids: normalized_binding_ids.clone(),
@@ -775,7 +804,7 @@ pub fn open_broker_session_if_needed(
             home,
             vault_id,
             environment: effective_env.to_owned(),
-            project_root: Some(project_dir.to_string_lossy().into_owned()),
+            project_root: Some(canonical_project_root.to_string_lossy().into_owned()),
             command_label: safe_label,
             binding_ids: normalized_binding_ids,
             requested_lifetime_secs: None,

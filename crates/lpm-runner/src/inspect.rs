@@ -307,6 +307,10 @@ pub fn inspect_project_env_key(
         .stripped_vault_keys()
         .iter()
         .any(|k| keys_match(k, key));
+    let effective_vault_env_allowlist = layers
+        .vault_env_allowlist()
+        .map(|slice| slice.to_vec())
+        .or_else(|| vault_env.map(|slice| slice.to_vec()));
 
     let active_broker_lookup =
         lookup_brokered_for_env(layers.brokered(), &requested_vault_env, &values_env, key)?;
@@ -976,7 +980,7 @@ pub fn inspect_project_env_key(
         fallback_explanation,
         override_unset_passthrough,
         override_unset_note,
-        vault_env_allowlist: vault_env.map(|slice| slice.to_vec()),
+        vault_env_allowlist: effective_vault_env_allowlist,
         layers: layer_list,
         schema: schema_inspection,
         brokered: brokered_summary,

@@ -59,13 +59,12 @@ pub struct EnvSchemaDefinition {
     pub group_overrides: HashMap<String, VarGroup>,
     /// When true, Vault values and Level-3 broker leases are narrowed strictly
     /// to variables declared in this (or composed workspace dependency) schema.
-    #[serde(default, rename = "strictClosure", skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        rename = "strictClosure",
+        skip_serializing_if = "crate::schema::is_false"
+    )]
     pub strict_closure: bool,
-}
-
-#[inline]
-const fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 crate::object::object_only!(EnvSchemaDefinition);

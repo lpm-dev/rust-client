@@ -1293,20 +1293,26 @@ mod tests {
                 mode: RequestMode::Normal,
             };
 
-        // 1) Sibling worktree is refused.
-        let wrong_wt = make_req(Some("/repo/worktrees/agent-b"), Some(vec![pg_id.as_str()]));
-        let err = core
-            .open_session(
-                &wrong_wt,
-                &meta,
-                std::slice::from_ref(&pg),
-                &[],
-                None,
-                now_ms + 10,
-            )
-            .expect_err("sibling worktree must be refused");
-        assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
-        assert!(err.message.contains("different worktree"));
+        // 1) Sibling worktree, prefix-colliding path, and traversal are refused.
+        for bad_wt in [
+            "/repo/worktrees/agent-b",
+            "/repo/worktrees/agent-a-evil",
+            "/repo/worktrees/agent-a/../agent-b",
+        ] {
+            let wrong_wt = make_req(Some(bad_wt), Some(vec![pg_id.as_str()]));
+            let err = core
+                .open_session(
+                    &wrong_wt,
+                    &meta,
+                    std::slice::from_ref(&pg),
+                    &[],
+                    None,
+                    now_ms + 10,
+                )
+                .expect_err("out-of-scope worktree path must be refused");
+            assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+            assert!(err.message.contains("different worktree"), "{bad_wt}");
+        }
 
         // 2) Wildcard binding_ids (None) is refused when window has a binding ceiling.
         let wildcard = make_req(Some("/repo/worktrees/agent-a"), None);
@@ -1339,10 +1345,79 @@ mod tests {
             )
             .expect_err("widened binding subset must be refused");
         assert_eq!(err.code, BrokerErrorCode::ScopeDenied);
+        assert!(err.message.contains("contract closure"));
 
-        // 4) Matching worktree and binding subset inside closure succeeds.
+        // 4) Matching worktree root AND descendant workspace member inside it succeed.
         let exact = make_req(Some("/repo/worktrees/agent-a"), Some(vec![pg_id.as_str()]));
-        core.open_session(&exact, &meta, &[pg], &[], None, now_ms + 40)
-            .expect("matching worktree and closure subset must succeed");
+        core.open_session(
+            &exact,
+            &meta,
+            std::slice::from_ref(&pg),
+            &[],
+            None,
+            now_ms + 40,
+        )
+        .expect("matching worktree and closure subset must succeed");
+
+        let member = make_req(
+            Some("/repo/worktrees/agent-a/apps/web"),
+            Some(vec![pg_id.as_str()]),
+        );
+        core.open_session(&member, &meta, &[pg], &[], None, now_ms + 50)
+            .expect("workspace member inside approved worktree must succeed");
+
+        // 5) Scoped window still passes window_copy verification via base identity.
+        let home_scope = sample_home();
+        let cache_scope = LockedCacheCallerScope {
+            home: &home_scope,
+            vault_id: &vault_id,
+            desktop_session_id: "501-aqua",
+            environment_class: EnvironmentClass::Development,
+            app_label: "Terminal",
+            agent_qualifier: Some("agent-a"),
+            generation: 1,
+        };
+        assert!(
+            core.window_copy_put(
+                &cache_scope,
+                meta.window_id.as_deref().unwrap(),
+                "development",
+                "fp1".to_string(),
+                b"secret-payload",
+                now_ms + 60,
+            ),
+            "scoped approval window must work with window_copy_put"
+        );
+
+        // 6) Decline cooldown applies across base identity (cannot be bypassed by changing worktree).
+        let other_base_a = WindowKey {
+            home: sample_home(),
+            vault_id: "vault-cooldown-test".to_owned(),
+            desktop_session_id: "501-aqua".to_owned(),
+            environment_class: EnvironmentClass::Development,
+            app_label: "Terminal".to_owned(),
+            agent_qualifier: Some("agent-a".to_owned()),
+            worktree_scope: Some("/repo/worktrees/agent-a".to_owned()),
+            allowed_binding_ids: None,
+        };
+        let mut other_base_b = other_base_a.clone();
+        other_base_b.worktree_scope = Some("/repo/worktrees/agent-b".to_owned());
+        let (decision, _) =
+            core.windows
+                .request_access(other_base_a, "w1".into(), 1, false, now_ms + 70);
+        let prompt_id = match decision {
+            WindowAccessDecision::NeedsPrompt { prompt_id, .. } => prompt_id,
+            other => panic!("expected NeedsPrompt, got {other:?}"),
+        };
+        core.windows
+            .resolve_prompt_declined(&prompt_id, now_ms + 71)
+            .expect("prompt must decline");
+        let (retry, _) =
+            core.windows
+                .request_access(other_base_b, "w2".into(), 1, false, now_ms + 72);
+        assert!(
+            matches!(retry, WindowAccessDecision::CooldownActive { .. }),
+            "varying worktree_scope must not bypass decline cooldown: {retry:?}"
+        );
     }
 }

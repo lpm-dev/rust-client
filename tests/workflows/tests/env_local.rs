@@ -5710,4 +5710,56 @@ fn strict_closure_narrows_vault_injection_to_composed_workspace_env_contract() {
         serde_json::Value::Null,
         "undeclared Vault secret must be stripped under strictClosure"
     );
+
+    // Direct file execution (`lpm ./dump.js`) also enforces inherited strictClosure
+    // and strips inherited parent-shell copies of undeclared Vault keys.
+    project.write_file(
+        "apps/web/dump.js",
+        r#"console.log(JSON.stringify({ db: Boolean(process.env.DATABASE_URL), admin: process.env.UNRELATED_ADMIN_SECRET ?? null }));"#,
+    );
+    let exec_out = lpm(&project)
+        .current_dir(&web_dir)
+        .env("UNRELATED_ADMIN_SECRET", "leaked-from-parent-shell")
+        .args(["./dump.js"])
+        .output()
+        .expect("exec dump.js under strictClosure");
+    assert!(
+        exec_out.status.success(),
+        "lpm ./dump.js failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&exec_out.stdout),
+        String::from_utf8_lossy(&exec_out.stderr),
+    );
+    let exec_stdout = String::from_utf8_lossy(&exec_out.stdout);
+    let exec_parsed: serde_json::Value = exec_stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line.trim()).ok())
+        .unwrap_or_else(|| panic!("expected JSON dump line in exec stdout:\n{exec_stdout}"));
+    assert_eq!(exec_parsed["db"], true);
+    assert_eq!(exec_parsed["admin"], serde_json::Value::Null);
+
+    // `lpm env schema --json` surfaces `strictClosure: true`, and `lpm env inspect`
+    // exposes the effective allowlist when strictClosure filters a Vault key.
+    let schema_json = parse_json_stdout(
+        &lpm(&project)
+            .current_dir(&web_dir)
+            .args(["env", "schema", "--json"])
+            .output()
+            .unwrap(),
+        "strict closure schema",
+    );
+    assert_eq!(schema_json["strictClosure"], true);
+
+    let inspect_json = parse_json_stdout(
+        &lpm(&project)
+            .current_dir(&web_dir)
+            .args(["env", "inspect", "UNRELATED_ADMIN_SECRET", "--json"])
+            .output()
+            .unwrap(),
+        "strict closure inspect",
+    );
+    assert_eq!(
+        inspect_json["vault_env_allowlist"],
+        serde_json::json!(["DATABASE_URL"])
+    );
 }

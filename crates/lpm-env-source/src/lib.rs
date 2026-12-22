@@ -487,6 +487,11 @@ pub fn schema_json(schema: &EnvSchema) -> Result<Vec<u8>, SourceError> {
 
 /// Borrow schema payloads while ordering declarations for deterministic serialization.
 pub fn ordered_schema(schema: &EnvSchema) -> impl Serialize + '_ {
+    #[inline]
+    const fn is_false(value: &bool) -> bool {
+        !*value
+    }
+
     #[derive(Serialize)]
     struct OrderedSchema<'a> {
         vars: BTreeMap<&'a str, &'a lpm_env::EnvVarRule>,
@@ -494,6 +499,8 @@ pub fn ordered_schema(schema: &EnvSchema) -> impl Serialize + '_ {
         client_prefixes: &'a Vec<String>,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         groups: BTreeMap<&'a str, &'a lpm_env::VarGroup>,
+        #[serde(rename = "strictClosure", skip_serializing_if = "is_false")]
+        strict_closure: bool,
     }
     OrderedSchema {
         vars: schema
@@ -507,5 +514,6 @@ pub fn ordered_schema(schema: &EnvSchema) -> impl Serialize + '_ {
             .iter()
             .map(|(key, value)| (key.as_str(), value))
             .collect(),
+        strict_closure: schema.strict_closure,
     }
 }

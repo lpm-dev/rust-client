@@ -62,6 +62,59 @@ impl WindowKey {
             && self.app_label == other.app_label
             && self.agent_qualifier == other.agent_qualifier
     }
+
+    /// Returns the base identity key without optional worktree/binding narrowing
+    /// so decline cooldowns cannot be bypassed by varying scope fields.
+    pub fn base_key(&self) -> Self {
+        Self {
+            home: self.home.clone(),
+            vault_id: self.vault_id.clone(),
+            desktop_session_id: self.desktop_session_id.clone(),
+            environment_class: self.environment_class,
+            app_label: self.app_label.clone(),
+            agent_qualifier: self.agent_qualifier.clone(),
+            worktree_scope: None,
+            allowed_binding_ids: None,
+        }
+    }
+}
+
+/// Returns true when `candidate` equals `approved_root` or is a strict descendant
+/// path of `approved_root`, rejecting `..` traversal and control characters.
+fn path_within_worktree_scope(approved_root: &str, candidate: &str) -> bool {
+    use std::path::{Component, Path};
+
+    if approved_root.is_empty()
+        || candidate.is_empty()
+        || approved_root.len() > 4096
+        || candidate.len() > 4096
+        || approved_root.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || candidate.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let root_path = Path::new(approved_root);
+    let cand_path = Path::new(candidate);
+    if root_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || cand_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let root_parts: Vec<Component<'_>> = root_path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let cand_parts: Vec<Component<'_>> = cand_path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    !root_parts.is_empty()
+        && cand_parts.len() >= root_parts.len()
+        && cand_parts[..root_parts.len()] == root_parts[..]
 }
 
 /// Decision returned by [`WindowManager::request_access`].
@@ -222,7 +275,8 @@ impl WindowManager {
         let removal = self.reap_expired(now_ms);
         let expiry = self.key_by_window_id.get(window_id).and_then(|key| {
             let win = self.windows_by_key.get(key)?;
-            if win.key == *expected_key && win.generation == expected_generation {
+            if win.key.matches_base_identity(expected_key) && win.generation == expected_generation
+            {
                 Some(win.effective_expires_at_ms())
             } else {
                 None
@@ -262,7 +316,8 @@ impl WindowManager {
             }
             Some(win) => {
                 if let Some(approved_wt) = win.key.worktree_scope.as_deref()
-                    && requested_project_root != Some(approved_wt)
+                    && !requested_project_root
+                        .is_some_and(|req| path_within_worktree_scope(approved_wt, req))
                 {
                     Err("approval window is scoped to a different worktree")
                 } else if let Some(approved_bindings) = win.key.allowed_binding_ids.as_ref() {
@@ -332,7 +387,7 @@ impl WindowManager {
             return (WindowAccessDecision::ScreenLocked, removal);
         }
 
-        if let Some(&until) = self.cooldowns.get(&key)
+        if let Some(&until) = self.cooldowns.get(&key.base_key())
             && now_ms < until
         {
             return (
@@ -433,7 +488,7 @@ impl WindowManager {
         let Some(pending) = self.pending_by_key.remove(&key) else {
             return (None, removal);
         };
-        self.cooldowns.remove(&key);
+        self.cooldowns.remove(&key.base_key());
         let (win, replaced) = self.open_window_inner(key, pending.generation, None, now_ms);
         (
             Some((
@@ -461,7 +516,7 @@ impl WindowManager {
         let key = self.key_by_prompt_id.remove(prompt_id)?;
         let pending = self.pending_by_key.remove(&key)?;
         let cooldown_until = now_ms.saturating_add(DECLINE_COOLDOWN_MS);
-        self.cooldowns.insert(key, cooldown_until);
+        self.cooldowns.insert(key.base_key(), cooldown_until);
         Some(ResolvedPrompt {
             prompt_id: pending.prompt_id,
             waiter_ids: pending.waiter_ids.into_iter().collect(),
@@ -482,7 +537,7 @@ impl WindowManager {
         now_ms: u64,
     ) -> (ApprovalWindowSummary, Option<ResolvedPrompt>, WindowRemoval) {
         let mut removal = self.reap_expired(now_ms);
-        self.cooldowns.remove(&key);
+        self.cooldowns.remove(&key.base_key());
         let pending = self.pending_by_key.remove(&key).inspect(|p| {
             self.key_by_prompt_id.remove(&p.prompt_id);
         });
