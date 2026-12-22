@@ -622,7 +622,11 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             !args.all && !args.affected && args.filter.is_empty() && args.filter_prod.is_empty()
         }
         Commands::Check(args) => {
-            !args.all && !args.affected && args.filter.is_empty() && args.filter_prod.is_empty()
+            !args.all
+                && !args.affected
+                && !args.grouped
+                && args.filter.is_empty()
+                && args.filter_prod.is_empty()
         }
         Commands::Bundle(args) => {
             !args.all && !args.affected && args.filter.is_empty() && args.filter_prod.is_empty()
@@ -3543,29 +3547,33 @@ async fn async_main(
                 test_pattern,
                 fail_if_no_match,
                 engine,
+                grouped,
                 args,
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
             if all || affected || !filter.is_empty() || !filter_prod.is_empty() {
                 let affected_ref = if affected { Some(base.as_str()) } else { None };
-                commands::tools::tool_workspace(
+                commands::check::workspace(
                     &cwd,
-                    "check",
                     &args,
-                    false,
                     engine,
+                    grouped,
                     &filter,
                     &filter_prod,
                     &changed_files_ignore_pattern,
                     &test_pattern,
                     affected_ref,
                     fail_if_no_match,
-                    commands::tools::WorkspaceConcurrency::HostDefault,
                     cli.json,
                 )
                 .await
             } else {
+                if grouped && !cli.json {
+                    crate::install_ui::warn_untrusted(
+                        "`--grouped` requires a workspace selector (`--all`, `--filter`, `--filter-prod`, or `--affected`); running single-project check",
+                    );
+                }
                 commands::tools::check(&cwd, &args, engine, cli.json).await
             }
         }

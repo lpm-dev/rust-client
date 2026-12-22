@@ -143,6 +143,9 @@ pub(crate) struct Candidate {
     /// A direct dependency of the project, or of the workspace member that
     /// installed it.
     pub(crate) direct: bool,
+    /// True when this skill comes directly from a first-party workspace member's
+    /// `skills/<name>/SKILL.md` directory rather than an external dependency.
+    pub(crate) workspace_member: bool,
 }
 
 /// What a skill's check found.
@@ -283,7 +286,29 @@ pub(crate) fn importer_directories(project_dir: &Path) -> Vec<PathBuf> {
     if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
         && same_directory(&workspace.root, project_dir)
     {
-        directories.extend(workspace.members.into_iter().map(|member| member.path));
+        if crate::workspace_focus::has_potential_focus_near(&workspace.root) {
+            let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
+            match crate::workspace_focus::resolve_workspace_focus(&workspace, &graph) {
+                Ok(focus) if focus.active => {
+                    // Emit focused members in deterministic workspace discovery order
+                    // rather than HashSet iteration order so readiness checks stay stable.
+                    for (idx, member) in workspace.members.iter().enumerate() {
+                        if focus.member_indices.contains(&idx) {
+                            directories.push(member.path.clone());
+                        }
+                    }
+                }
+                Ok(_) => {
+                    directories.extend(workspace.members.into_iter().map(|member| member.path));
+                }
+                Err(_) => {
+                    // Fail closed on malformed/stale focus rather than expanding to
+                    // every workspace member and linking out-of-focus skills.
+                }
+            }
+        } else {
+            directories.extend(workspace.members.into_iter().map(|member| member.path));
+        }
     }
     directories
 }
@@ -410,6 +435,16 @@ fn plan(
             }
         })
         .collect();
+    let workspace_members_enabled = automatic_lpm_dev && (sources.lpm_dev || sources.other);
+    let workspace_member_dirs: Vec<PathBuf> = if automatic_lpm_dev && directories.len() > 1 {
+        directories[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let has_workspace_skills = workspace_members_enabled
+        && workspace_member_dirs
+            .iter()
+            .any(|dir| member_has_skills_dir(dir));
     let kinds = Sources {
         lpm_dev: sources.lpm_dev
             && sets.iter().any(|sets| !sets.is_empty())
@@ -417,10 +452,44 @@ fn plan(
         other: sources.other && !policy.allow.is_empty(),
         ..sources
     };
-    plan.considered = kinds.lpm_dev || kinds.other;
+    plan.considered = kinds.lpm_dev || kinds.other || has_workspace_skills;
     if mode == PlanMode::Apply && !plan.considered {
         return Ok(plan);
     }
+
+    // Fast path: when only first-party workspace member skills are considered
+    // during apply, skip expensive `node_modules` inventory discovery.
+    let skip_dependency_discovery = mode == PlanMode::Apply && !kinds.lpm_dev && !kinds.other;
+    if skip_dependency_discovery {
+        if let Importers::Project {
+            dir: project_root, ..
+        } = importers
+        {
+            for member_dir in &workspace_member_dirs {
+                if read_manifest(member_dir)
+                    .ok()
+                    .is_some_and(|manifest| manifest.pointer("/lpm/skills").is_some())
+                {
+                    plan.problems
+                        .push(member_policy_problem(project_root, member_dir));
+                }
+            }
+            let member_policy = plan.policy.as_ref().unwrap_or(&empty);
+            collect_workspace_member_candidates(
+                project_root,
+                &workspace_member_dirs,
+                member_policy,
+                mode,
+                workspace_members_enabled,
+                packages,
+                &mut plan.candidates,
+                &mut plan.unlisted,
+                &mut plan.problems,
+            );
+        }
+        return Ok(plan);
+    }
+
     let needs_analysis = policy
         .allow
         .iter()
@@ -564,7 +633,426 @@ fn plan(
     plan.pending_reviews = found.pending_reviews;
     plan.automatic_unlisted = found.automatic_unlisted;
     plan.relied = found.relied;
+
+    if let Importers::Project {
+        dir: project_root, ..
+    } = importers
+        && !workspace_member_dirs.is_empty()
+        && (workspace_members_enabled || mode == PlanMode::Inspect)
+    {
+        let member_policy = plan.policy.as_ref().unwrap_or(&empty);
+        collect_workspace_member_candidates(
+            project_root,
+            &workspace_member_dirs,
+            member_policy,
+            mode,
+            workspace_members_enabled,
+            packages,
+            &mut plan.candidates,
+            &mut plan.unlisted,
+            &mut plan.problems,
+        );
+    }
+
     Ok(plan)
+}
+
+/// Fast check: whether `member_dir` is a real non-symlink directory whose
+/// `skills/` subdirectory is a non-empty real directory.
+pub(crate) fn member_has_skills_dir(member_dir: &Path) -> bool {
+    let member_ok = std::fs::symlink_metadata(member_dir)
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::symlink::is_symlink_or_junction(&meta));
+    if !member_ok {
+        return false;
+    }
+    let skills_dir = member_dir.join(lpm_skill::SKILL_DIRECTORIES_ROOT);
+    let skills_ok = std::fs::symlink_metadata(&skills_dir)
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::symlink::is_symlink_or_junction(&meta));
+    if !skills_ok {
+        return false;
+    }
+    std::fs::read_dir(&skills_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some())
+}
+
+/// Whether any workspace member directory in `importers` (excluding `project_dir`
+/// regardless of element order) holds a non-empty real `skills/` directory.
+pub(crate) fn has_workspace_member_skills(project_dir: &Path, importers: &[PathBuf]) -> bool {
+    let mut canon_project: Option<PathBuf> = None;
+    importers.iter().any(|member_dir| {
+        if member_dir == project_dir || !member_has_skills_dir(member_dir) {
+            return false;
+        }
+        let project_canon = canon_project.get_or_insert_with(|| {
+            project_dir
+                .canonicalize()
+                .unwrap_or_else(|_| project_dir.to_path_buf())
+        });
+        let member_canon = member_dir
+            .canonicalize()
+            .unwrap_or_else(|_| member_dir.clone());
+        member_canon != *project_canon
+    })
+}
+
+/// Deterministic fingerprint covering all workspace members' `skills/` directories
+/// so edits, additions, or removals trigger skill reconciliation on the next install.
+pub(crate) fn workspace_member_skills_fingerprint(
+    project_dir: &Path,
+    importers: &[PathBuf],
+) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut canon_project: Option<PathBuf> = None;
+    let mut members: Vec<&PathBuf> = importers
+        .iter()
+        .filter(|dir| {
+            if *dir == project_dir || !member_has_skills_dir(dir) {
+                return false;
+            }
+            let project_canon = canon_project.get_or_insert_with(|| {
+                project_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| project_dir.to_path_buf())
+            });
+            let member_canon = dir.canonicalize().unwrap_or_else(|_| (*dir).clone());
+            member_canon != *project_canon
+        })
+        .collect();
+    if members.is_empty() {
+        return String::new();
+    }
+    members.sort();
+
+    let mut hasher = Sha256::new();
+    for member_path in members {
+        hasher.update(member_path.to_string_lossy().as_bytes());
+        hasher.update([0]);
+        if let Ok(manifest) = read_manifest(member_path) {
+            if let Some(name) = manifest.get("name").and_then(|v| v.as_str()) {
+                hasher.update(name.as_bytes());
+            }
+            hasher.update([0]);
+            if let Some(version) = manifest.get("version").and_then(|v| v.as_str()) {
+                hasher.update(version.as_bytes());
+            }
+        }
+        hasher.update([0]);
+        let Ok(member_dir) =
+            cap_std::fs::Dir::open_ambient_dir(member_path, cap_std::ambient_authority())
+        else {
+            hasher.update("unopenable");
+            hasher.update([0]);
+            continue;
+        };
+        match skill_directory_listing(&member_dir) {
+            Ok(listing) => {
+                hasher.update([u8::from(listing.unconfirmed)]);
+                let skills_root = cap_fs_ext::DirExt::open_dir_nofollow(
+                    &member_dir,
+                    lpm_skill::SKILL_DIRECTORIES_ROOT,
+                )
+                .ok();
+                for name in listing.names {
+                    hasher.update(name.as_bytes());
+                    hasher.update([0]);
+                    let digest = skills_root
+                        .as_ref()
+                        .and_then(|root| cap_fs_ext::DirExt::open_dir_nofollow(root, &name).ok())
+                        .and_then(|skill_dir| super::discovery::tree_digest(&skill_dir, None));
+                    match digest {
+                        Some(digest) => hasher.update(digest.as_bytes()),
+                        None => hasher.update("unreadable"),
+                    }
+                    hasher.update([0]);
+                }
+            }
+            Err(_) => {
+                hasher.update("list-error");
+                hasher.update([0]);
+            }
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_workspace_member_candidates(
+    workspace_root: &Path,
+    member_dirs: &[PathBuf],
+    policy: &SkillsPolicy,
+    mode: PlanMode,
+    enabled: bool,
+    only_packages: Option<&HashSet<String>>,
+    candidates: &mut Vec<Candidate>,
+    unlisted: &mut BTreeMap<String, String>,
+    problems: &mut Vec<String>,
+) {
+    let empty_entries: Vec<DepGraphEntry<'_>> = Vec::new();
+    let empty_keys: Vec<Option<&str>> = Vec::new();
+    let empty_graph =
+        DepGraph::from_instances_with_snapshot_keys(&empty_entries, &empty_keys, &HashSet::new());
+    let empty_packages: HashMap<&str, PackageContext<'_>> = HashMap::new();
+    let mut eval_cache = EvalCache::default();
+    let mut seen_member_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut added_any = false;
+
+    for member_path in member_dirs {
+        if !member_has_skills_dir(member_path) {
+            continue;
+        }
+        let canon_member = member_path
+            .canonicalize()
+            .unwrap_or_else(|_| member_path.clone());
+        if !seen_member_dirs.insert(canon_member) {
+            continue;
+        }
+        let manifest = read_manifest(member_path).ok();
+        let fallback_name = member_path
+            .strip_prefix(workspace_root)
+            .unwrap_or(member_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let package_name = manifest
+            .as_ref()
+            .and_then(|m| m.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map_or(fallback_name, ToOwned::to_owned);
+        let version = manifest
+            .as_ref()
+            .and_then(|m| m.get("version"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("0.0.0")
+            .to_string();
+
+        if only_packages.is_some_and(|only| !only.contains(&package_name)) {
+            continue;
+        }
+
+        let member_dir =
+            match cap_std::fs::Dir::open_ambient_dir(member_path, cap_std::ambient_authority()) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    unlisted
+                        .entry(package_name)
+                        .or_insert_with(|| error.to_string());
+                    continue;
+                }
+            };
+
+        let listing = match skill_directory_listing(&member_dir) {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                let message = format!("{package_name}: {error}");
+                if !problems.contains(&message) {
+                    problems.push(message);
+                }
+                continue;
+            }
+            Err(error) => {
+                unlisted
+                    .entry(package_name)
+                    .or_insert_with(|| error.to_string());
+                continue;
+            }
+        };
+
+        if listing.names.is_empty() {
+            continue;
+        }
+
+        let base_context = PackageContext {
+            name: &package_name,
+            version: &version,
+            path: "",
+            analysis: None,
+            has_scripts: None,
+            is_built: None,
+            is_vulnerable: None,
+            is_deprecated: None,
+            is_root: false,
+            is_workspace_root_dep: true,
+            skills: Some(&listing.names),
+            skill: None,
+            malware: Some(false),
+            ..Default::default()
+        };
+
+        for skill in &listing.names {
+            // If a non-LPM.dev local workspace symlink (`workspace_member: false`,
+            // `integrity: None`) produced the same `(package, skill)`, prefer the
+            // first-party workspace member candidate so it keeps workspace trust
+            // without duplicating itself; never skip duplicate sibling members or
+            // drop registry/LPM.dev reviewed candidates before conflict detection.
+            candidates.retain(|existing| {
+                existing.workspace_member
+                    || existing.integrity.is_some()
+                    || is_lpm_dev(&existing.package)
+                    || existing.package != package_name
+                    || existing.skill != *skill
+            });
+
+            let mut context = copy_context(&base_context);
+            context.skill = Some(skill);
+            let ruling = if enabled {
+                decide(
+                    policy,
+                    &context,
+                    "",
+                    &empty_graph,
+                    &empty_packages,
+                    Some(Naming::None),
+                    &mut eval_cache,
+                )
+            } else {
+                Ruling::NOT_ALLOWED
+            };
+
+            let (checked_status, details) =
+                prepare_fully(Some(&member_dir), &package_name, skill, Review::Local);
+
+            let (status, blocker) = match ruling.decision {
+                Decision::NotAllowed => {
+                    let blocker = match checked_status {
+                        CandidateStatus::Held { reason, detail } => Some((reason, detail)),
+                        _ => None,
+                    };
+                    (CandidateStatus::NotAllowed, blocker)
+                }
+                Decision::Denied => {
+                    let blocker = match checked_status {
+                        CandidateStatus::Held { reason, detail } => Some((reason, detail)),
+                        _ => None,
+                    };
+                    (CandidateStatus::Denied, blocker)
+                }
+                Decision::Unknown => {
+                    let blocker = match checked_status {
+                        CandidateStatus::Held { reason, detail } => Some((reason, detail)),
+                        _ => None,
+                    };
+                    (held(HoldReason::NeedsData, UNDECIDED), blocker)
+                }
+                Decision::Allowed(naming) => {
+                    let final_status = require_naming(checked_status, details.as_ref(), naming);
+                    let final_status = match (&final_status, &details) {
+                        (
+                            CandidateStatus::Held {
+                                reason: HoldReason::NeedsPackageName | HoldReason::NeedsSkillName,
+                                ..
+                            },
+                            Some(found),
+                        ) if found.requires <= ruling.possible_naming => {
+                            held(HoldReason::NeedsData, UNDECIDED_NAMING)
+                        }
+                        _ => final_status,
+                    };
+                    (final_status, None)
+                }
+            };
+
+            let instances = if mode == PlanMode::Inspect {
+                vec![InstanceRuling {
+                    version: version.clone(),
+                    ruling: ruling.decision.kind(),
+                    open_denials: ruling.open_denials,
+                    may_link: matches!(status, CandidateStatus::Linkable(_)),
+                }]
+            } else {
+                Vec::new()
+            };
+
+            candidates.push(Candidate {
+                package: package_name.clone(),
+                version: version.clone(),
+                integrity: None,
+                skill: skill.clone(),
+                status,
+                naming: match ruling.decision {
+                    Decision::Allowed(naming) => naming,
+                    _ => Naming::None,
+                },
+                possible_naming: match ruling.decision {
+                    Decision::Allowed(naming) => naming.max(ruling.possible_naming),
+                    Decision::Unknown => ruling.possible_naming,
+                    _ => Naming::None,
+                },
+                undecided: ruling.decision == Decision::Unknown,
+                open_denials: ruling.open_denials,
+                instances,
+                details,
+                blocker,
+                direct: true,
+                workspace_member: true,
+            });
+            added_any = true;
+        }
+    }
+
+    if added_any {
+        resolve_cross_source_name_conflicts(candidates);
+        candidates.sort_by(|left, right| {
+            left.skill
+                .cmp(&right.skill)
+                .then_with(|| left.package.cmp(&right.package))
+        });
+    }
+}
+
+fn resolve_cross_source_name_conflicts(candidates: &mut [Candidate]) {
+    // Track every contesting candidate per skill name, including candidates
+    // already held for a dependency-vs-dependency `NameConflict` (3-way
+    // conflict) and duplicate package names across sibling workspace members.
+    let mut contestants: HashMap<String, Vec<String>> = HashMap::new();
+    for candidate in candidates.iter() {
+        let contests = matches!(
+            candidate.status,
+            CandidateStatus::Linkable(_)
+                | CandidateStatus::Held {
+                    reason: HoldReason::NameConflict,
+                    ..
+                }
+        );
+        if contests {
+            contestants
+                .entry(candidate.skill.clone())
+                .or_default()
+                .push(candidate.package.clone());
+        }
+    }
+    for candidate in candidates.iter_mut() {
+        if !matches!(candidate.status, CandidateStatus::Linkable(_)) {
+            continue;
+        }
+        if let Some(packages) = contestants.get(&candidate.skill)
+            && packages.len() > 1
+        {
+            let mut others: Vec<&str> = Vec::new();
+            let mut skipped_self = false;
+            for pkg in packages {
+                if !skipped_self && pkg == &candidate.package {
+                    skipped_self = true;
+                    continue;
+                }
+                if !others.contains(&pkg.as_str()) {
+                    others.push(pkg.as_str());
+                }
+            }
+            others.sort_unstable();
+            candidate.status = held(
+                HoldReason::NameConflict,
+                format!(
+                    "{} also ship a skill named `{}`; name one with `#<package>:skill({})` and deny the others",
+                    others.join(", "),
+                    candidate.skill,
+                    candidate.skill
+                ),
+            );
+        }
+    }
 }
 
 /// What one plan decides with.
@@ -625,7 +1113,7 @@ pub(crate) fn is_lpm_dev(package: &str) -> bool {
     package.starts_with("@lpm.dev/")
 }
 
-fn same_directory(left: &Path, right: &Path) -> bool {
+pub(super) fn same_directory(left: &Path, right: &Path) -> bool {
     match (left.canonicalize(), right.canonicalize()) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
@@ -1375,6 +1863,7 @@ fn candidates_from_importers(
             details,
             blocker,
             direct: entry.direct,
+            workspace_member: false,
         });
     }
     candidates.sort_by(|left, right| {

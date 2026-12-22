@@ -15,6 +15,7 @@ pub mod normalize;
 pub mod npm;
 pub mod pnpm;
 mod registry_config;
+pub mod turbo;
 pub mod validate;
 pub mod yarn;
 

@@ -1,4 +1,5 @@
 mod arguments;
+mod grouped;
 
 use self::arguments::Arguments;
 use super::tool_execution::{
@@ -459,6 +460,7 @@ pub async fn workspace(
     cwd: &Path,
     args: &[String],
     cli_engine: Option<CheckEngine>,
+    grouped: bool,
     filters: &[String],
     filter_prod: &[String],
     changed_files_ignore_pattern: &[String],
@@ -600,6 +602,46 @@ pub async fn workspace(
             .map_err(PreparationFailure::from);
         tsgo_entries.insert(pin, entry);
     }
+
+    // Group compatible workspace `tsgo` members into single-program invocations
+    // only when explicitly opted in via `--grouped` and no custom args were supplied.
+    if grouped && !args.is_empty() && !json_output {
+        install_ui::warn_untrusted(
+            "`--grouped` is ignored when extra compiler arguments are passed; running per-member checks",
+        );
+    }
+    let tsgo_groups = if grouped && args.is_empty() {
+        let candidates: Vec<grouped::GroupedMemberInput> = graph
+            .members
+            .iter()
+            .enumerate()
+            .zip(&member_plans)
+            .filter_map(|((index, member), plan)| {
+                let Ok(plan) = plan else {
+                    return None;
+                };
+                if !matches!(plan.engine, CheckEngine::Tsgo) {
+                    return None;
+                }
+                if !tsgo_entries.get(&plan.tsgo_pin).is_some_and(Result::is_ok) {
+                    return None;
+                }
+                Some(grouped::GroupedMemberInput {
+                    index,
+                    path: member.path.clone(),
+                    tsgo_pin: plan.tsgo_pin.clone(),
+                })
+            })
+            .collect();
+        grouped::plan_tsgo_groups(&workspace.root, &candidates)
+    } else {
+        Vec::new()
+    };
+    let grouped_indices: std::collections::HashSet<usize> = tsgo_groups
+        .iter()
+        .flat_map(|group| group.member_indices.iter().copied())
+        .collect();
+
     let runtimes = if any_valid_tsc {
         Some(InstalledRuntimes::new(&workspace.root)?)
     } else {
@@ -608,8 +650,14 @@ pub async fn workspace(
     let tasks = graph
         .members
         .iter()
+        .enumerate()
         .zip(member_plans)
-        .map(|(member, plan)| {
+        .map(|((index, member), plan)| {
+            if grouped_indices.contains(&index) {
+                return Err(PreparationFailure::from(LpmError::Internal(
+                    "handled by grouped tsgo invocation".into(),
+                )));
+            }
             plan.and_then(|plan| {
                 let prepared = match plan.engine {
                     CheckEngine::Tsgo => {
@@ -652,13 +700,104 @@ pub async fn workspace(
         StdioMode::Inherit
     };
     let limit = std::thread::available_parallelism().map_or(4, |count| count.get());
-    let mut running = FuturesUnordered::new();
     let mut results = Vec::with_capacity(targets.len());
+
+    if !tsgo_groups.is_empty() {
+        let member_paths: HashMap<usize, PathBuf> = graph
+            .members
+            .iter()
+            .enumerate()
+            .map(|(idx, member)| (idx, member.path.clone()))
+            .collect();
+        let mut group_iter = tsgo_groups.iter();
+        let mut running_groups = FuturesUnordered::new();
+        loop {
+            while running_groups.len() < limit {
+                if signals.check().is_err() {
+                    break;
+                }
+                let Some(group) = group_iter.next() else {
+                    break;
+                };
+                let Some(Ok(tsgo_entry)) = tsgo_entries.get(&group.tsgo_pin) else {
+                    continue;
+                };
+                if !json_output {
+                    let names: Vec<&str> = group
+                        .member_indices
+                        .iter()
+                        .map(|&idx| graph.members[idx].name.as_str())
+                        .collect();
+                    install_ui::detail_line(crate::install_ui::terminal_line!(
+                        "  {} grouped tsgo check ({} packages)",
+                        install_ui::bold(&format!("[{}]", names.join(", "))),
+                        names.len()
+                    ));
+                }
+                let workspace_root = workspace.root.clone();
+                let tsgo_entry = tsgo_entry.clone();
+                let group_ref = group;
+                let member_paths_ref = &member_paths;
+                let signals = Arc::clone(&signals);
+                running_groups.push(async move {
+                    let started = std::time::Instant::now();
+                    let outcomes = grouped::run_grouped_tsgo(
+                        &workspace_root,
+                        &tsgo_entry,
+                        group_ref,
+                        member_paths_ref,
+                        json_output,
+                        signals,
+                    )
+                    .await;
+                    (group_ref, outcomes, started.elapsed())
+                });
+            }
+            let Some((group, mut outcomes, elapsed)) = running_groups.next().await else {
+                break;
+            };
+            for &idx in &group.member_indices {
+                let outcome = outcomes.remove(&idx).unwrap_or_default();
+                results.push((
+                    idx,
+                    member_result(graph.members[idx].name.clone(), outcome, elapsed),
+                ));
+            }
+        }
+        // Record interrupted/cancelled outcomes for any remaining unlaunched groups.
+        if let Err(err) = signals.check() {
+            for group in group_iter {
+                for &idx in &group.member_indices {
+                    results.push((
+                        idx,
+                        member_result(
+                            graph.members[idx].name.clone(),
+                            ToolOutcome::failed(&err),
+                            std::time::Duration::ZERO,
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut running = FuturesUnordered::new();
     loop {
         while running.len() < limit {
             let Some(index) = ready.pop_front() else {
                 break;
             };
+            if grouped_indices.contains(&index) {
+                for &dependent in &graph.reverse_edges[index] {
+                    if targets.contains(&dependent) {
+                        unmet[dependent] -= 1;
+                        if unmet[dependent] == 0 {
+                            ready.push_back(dependent);
+                        }
+                    }
+                }
+                continue;
+            }
             let member = &graph.members[index];
             let task = &tasks[index];
             let signals = Arc::clone(&signals);

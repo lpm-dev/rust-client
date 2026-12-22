@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 
 /// Bumped when the rules that decide which skills link change, so that
 /// every project reconciles again.
-const RULES_VERSION: &str = "dependency-skills-2";
+const RULES_VERSION: &str = "dependency-skills-3";
 
 /// What this run does with dependency skills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,13 +148,9 @@ pub(crate) fn links_ready(
     manifest: &serde_json::Value,
     settings: Settings,
 ) -> bool {
+    let importers = plan::importer_directories(project_dir);
     !matches!(
-        readiness(
-            project_dir,
-            manifest,
-            settings,
-            &[project_dir.to_path_buf()]
-        ),
+        readiness(project_dir, manifest, settings, &importers),
         Readiness::Stale
     )
 }
@@ -180,12 +176,41 @@ fn readiness(
     let ready = match state::read_state(&state::Site::project(project_dir)) {
         state::StoredState::Newer(reason) => return Readiness::RecordedByNewer(reason),
         state::StoredState::Missing => {
-            !problems && !could_link(policy.as_ref(), settings, importers)
+            !problems && !could_link(project_dir, policy.as_ref(), settings, importers)
         }
         state::StoredState::Unusable(_) => false,
         state::StoredState::Present(recorded) => {
             let site = state::Site::project(project_dir);
-            let importers = recorded_importers(project_dir, &recorded);
+            let mut canon_project: Option<PathBuf> = None;
+            let mut live_members: Vec<String> = importers
+                .iter()
+                .filter_map(|member| {
+                    if member == project_dir {
+                        return None;
+                    }
+                    if let Some(rel) = relative_member(project_dir, member) {
+                        return Some(rel);
+                    }
+                    let project_canon = canon_project.get_or_insert_with(|| {
+                        project_dir
+                            .canonicalize()
+                            .unwrap_or_else(|_| project_dir.to_path_buf())
+                    });
+                    let member_canon = member.canonicalize().unwrap_or_else(|_| member.clone());
+                    (member_canon != *project_canon)
+                        .then(|| relative_member(project_canon, &member_canon))
+                        .flatten()
+                })
+                .collect();
+            live_members.sort_unstable();
+            live_members.dedup();
+            let mut recorded_members = recorded.members.clone();
+            recorded_members.sort_unstable();
+            recorded_members.dedup();
+            if live_members != recorded_members {
+                return Readiness::Stale;
+            }
+            let recorded_set = recorded_importers(project_dir, &recorded);
             let lockfile = file_stamp(
                 &project_dir.join(lpm_lockfile::LOCKFILE_NAME),
                 recorded.lockfile.as_ref(),
@@ -199,7 +224,7 @@ fn readiness(
                         policy.as_ref(),
                         settings,
                         lockfile.as_ref(),
-                        &importers,
+                        &recorded_set,
                     ),
                     lockfile,
                     settings,
@@ -263,6 +288,7 @@ fn recheck_due(recorded: &state::LinkState, settings: Settings) -> bool {
 /// the policy allows packages and npm and other package skills are on, or
 /// LPM.dev package skills are on and an install materialized some.
 fn could_link(
+    project_dir: &Path,
     policy: Option<&policy::SkillsPolicy>,
     settings: Settings,
     importers: &[PathBuf],
@@ -275,6 +301,8 @@ fn could_link(
             && importers
                 .iter()
                 .any(|importer| lpm_dev::has_reviewed_sets(importer)))
+        || ((settings.lpm_dev_packages || settings.other_packages)
+            && plan::has_workspace_member_skills(project_dir, importers))
 }
 
 /// The project directories a recorded reconcile followed: the project and
@@ -315,6 +343,8 @@ pub(crate) fn links_ready_for_manifest_text(
             && importers
                 .iter()
                 .any(|importer| lpm_dev::has_reviewed_sets(importer)))
+        && !((settings.lpm_dev_packages || settings.other_packages)
+            && plan::has_workspace_member_skills(project_dir, importers))
     {
         return true;
     }
@@ -697,11 +727,14 @@ pub(crate) fn may_have_skill_work(project_dir: &Path) -> bool {
         return false;
     };
     may_name_skills(&text)
-        || (may_be_workspace_root(project_dir, &text)
-            && plan::importer_directories(project_dir)
+        || (may_be_workspace_root(project_dir, &text) && {
+            let importers = plan::importer_directories(project_dir);
+            importers
                 .iter()
                 .skip(1)
-                .any(|member| lpm_dev::has_reviewed_sets(member)))
+                .any(|member| lpm_dev::has_reviewed_sets(member))
+                || plan::has_workspace_member_skills(project_dir, &importers)
+        })
 }
 
 /// Whether manifest text may hold a skills policy: it says `"skills"`, or
@@ -741,7 +774,9 @@ fn skill_work(project_dir: &Path, settings: Settings) -> Result<Option<SkillWork
             Err(_) if !has_state => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-    let importers = if settings.lpm_dev_packages && may_be_workspace_root(project_dir, &text) {
+    let importers = if (settings.lpm_dev_packages || settings.other_packages)
+        && may_be_workspace_root(project_dir, &text)
+    {
         plan::importer_directories(project_dir)
     } else {
         vec![project_dir.to_path_buf()]
@@ -750,7 +785,9 @@ fn skill_work(project_dir: &Path, settings: Settings) -> Result<Option<SkillWork
         && importers
             .iter()
             .any(|importer| lpm_dev::has_reviewed_sets(importer));
-    if !has_state && !has_sets && !may_name_skills(&text) {
+    let has_workspace_skills = (settings.lpm_dev_packages || settings.other_packages)
+        && plan::has_workspace_member_skills(project_dir, &importers);
+    if !has_state && !has_sets && !has_workspace_skills && !may_name_skills(&text) {
         return Ok(None);
     }
     let manifest = serde_json::from_str(lpm_common::strip_utf8_bom_str(&text))
@@ -1039,6 +1076,13 @@ fn fingerprint(
     hasher.update([0]);
     if settings.lpm_dev_packages || policy.is_some_and(plan::reads_other_packages_skills) {
         hasher.update(lpm_dev::sets_fingerprint(importers));
+    }
+    hasher.update([0]);
+    if !site.is_global() && (settings.lpm_dev_packages || settings.other_packages) {
+        hasher.update(plan::workspace_member_skills_fingerprint(
+            site.base(),
+            importers,
+        ));
     }
     hasher.update([0]);
     match lockfile {

@@ -6174,3 +6174,140 @@ async fn a_flagged_version_its_command_may_run_outranks_a_wait_for_its_own_verdi
         "{report:#}"
     );
 }
+
+#[tokio::test]
+async fn workspace_member_clean_skills_link_automatically_while_privileged_and_hooks_hold() {
+    let registry = MockRegistry::start().await;
+    let project =
+        TempProject::empty(r#"{"name":"skills-ws","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/db/package.json",
+        r#"{"name":"@acme/db","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/db/skills/migrate-db/SKILL.md",
+        &plain_skill("migrate-db"),
+    );
+    project.write_file(
+        "packages/db/skills/privileged-db/SKILL.md",
+        &skill_document(
+            "privileged-db",
+            "allowed-tools: Bash(psql:*)\n",
+            "Run database commands.",
+        ),
+    );
+    project.write_file(
+        "packages/db/skills/hook-db/SKILL.md",
+        &skill_document("hook-db", "hooks:\n  PreToolUse: echo hi\n", "Hooked."),
+    );
+
+    let report = install_json(&project, &registry);
+
+    let linked = linked_document(&project, ".agents/skills", "migrate-db");
+    assert!(
+        linked.is_some(),
+        "clean workspace member skill should link automatically: {report:#}"
+    );
+    assert!(
+        linked_document(&project, ".agents/skills", "privileged-db").is_none(),
+        "privileged workspace member skill must not link without explicit allow: {report:#}"
+    );
+    assert!(
+        linked_document(&project, ".agents/skills", "hook-db").is_none(),
+        "workspace member skill with hooks must never link: {report:#}"
+    );
+
+    let held = report["dependency_skills"]["held"].as_array().unwrap();
+    assert!(
+        held.iter()
+            .any(|h| h["skill"] == "privileged-db" && h["reason"] == "needs_skill_name"),
+        "expected needs_skill_name hold for privileged workspace skill: {report:#}"
+    );
+    assert!(
+        held.iter()
+            .any(|h| h["skill"] == "hook-db" && h["reason"] == "hooks"),
+        "expected hooks hold for hooked workspace skill: {report:#}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_member_skills_reconcile_when_focus_switches_without_lockfile_change() {
+    let registry = MockRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{"name":"skills-focus-ws","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@acme/a","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/a/skills/skill-a/SKILL.md",
+        &plain_skill("skill-a"),
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@acme/b","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/b/skills/skill-b/SKILL.md",
+        &plain_skill("skill-b"),
+    );
+
+    let out_a = lpm_with_registry(&project, &registry.url())
+        .env("LPM_FOCUS", "@acme/a")
+        .args(["install", "--json"])
+        .output()
+        .expect("focused install A");
+    assert!(
+        out_a.status.success(),
+        "focused install A failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(linked_document(&project, ".agents/skills", "skill-a").is_some());
+    assert!(linked_document(&project, ".agents/skills", "skill-b").is_none());
+
+    // Switch focus to @acme/b without modifying lpm.lock.
+    let out_b = lpm_with_registry(&project, &registry.url())
+        .env("LPM_FOCUS", "@acme/b")
+        .args(["install", "--json"])
+        .output()
+        .expect("focused install B");
+    assert!(
+        out_b.status.success(),
+        "focused install B failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert!(
+        linked_document(&project, ".agents/skills", "skill-b").is_some(),
+        "switching focus to @acme/b must link skill-b even when lpm.lock is unchanged"
+    );
+    assert!(
+        linked_document(&project, ".agents/skills", "skill-a").is_none(),
+        "switching focus to @acme/b must unlink skill-a"
+    );
+
+    // Multi-member focus must settle deterministically across repeats (no
+    // HashSet order churn causing redundant relinking on unchanged installs).
+    let first_multi = lpm_with_registry(&project, &registry.url())
+        .env("LPM_FOCUS", "@acme/a,@acme/b")
+        .args(["install", "--json"])
+        .output()
+        .expect("multi-member focused install 1");
+    assert!(first_multi.status.success());
+    assert!(linked_document(&project, ".agents/skills", "skill-a").is_some());
+    assert!(linked_document(&project, ".agents/skills", "skill-b").is_some());
+
+    for repeat in 0..3 {
+        let again = lpm_with_registry(&project, &registry.url())
+            .env("LPM_FOCUS", "@acme/a,@acme/b")
+            .args(["install", "--json"])
+            .output()
+            .expect("multi-member focused install repeat");
+        assert!(again.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+        assert!(
+            json.get("dependency_skills").is_none(),
+            "repeat {repeat} with unchanged multi-member focus must not re-reconcile skills: {json:#}"
+        );
+    }
+}
