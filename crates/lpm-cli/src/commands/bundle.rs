@@ -171,6 +171,7 @@ pub fn try_bundle_sync(
     options: &BundleOptions,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     if args_imply_watch(&options.args) && json_output {
         return Err(LpmError::Usage {
             kind: lpm_common::UsageKind::ArgumentConflict,
@@ -209,6 +210,7 @@ pub async fn bundle(
     options: &BundleOptions,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     if args_imply_watch(&options.args) && json_output {
         return Err(LpmError::Usage {
             kind: lpm_common::UsageKind::ArgumentConflict,
@@ -345,6 +347,18 @@ async fn bundle_workspace(
         test_pattern,
         affected_base.is_some(),
         affected_base.unwrap_or("main"),
+    )?;
+    let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+    let seeds = affected_base
+        .is_some()
+        .then(|| crate::workspace_focus::minimal_affected_seeds(&graph, &targets));
+    crate::workspace_focus::check_targets_within_focus(
+        &workspace,
+        &graph,
+        &focus,
+        &targets,
+        seeds.as_ref(),
+        filters.is_empty() && filter_prod.is_empty() && affected_base.is_none(),
     )?;
     if args_imply_watch(&options.args) && targets.len() != 1 {
         return Err(LpmError::Workspace(format!(

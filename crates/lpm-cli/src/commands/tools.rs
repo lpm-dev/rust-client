@@ -340,6 +340,7 @@ pub fn try_fmt_sync(
     check: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let effective_check = check || oxfmt_args_specify_check_mode(args);
     validate_fmt_args(args, effective_check)?;
     if !json_output {
@@ -390,6 +391,7 @@ pub async fn fmt(
     check: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let effective_check = check || oxfmt_args_specify_check_mode(args);
     validate_fmt_args(args, effective_check)?;
     if !json_output {

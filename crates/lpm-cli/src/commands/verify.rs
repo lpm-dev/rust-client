@@ -648,7 +648,7 @@ fn emit_focus_exclusion_verify(
         lpm_common::secret_mask::mask_json_values_only(&mut value);
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        eprintln!("{} {}", install_ui::red("error:"), exclusion.message);
+        install_ui::failed_untrusted(&exclusion.message);
     }
 
     Err(LpmError::ExitCode(1))

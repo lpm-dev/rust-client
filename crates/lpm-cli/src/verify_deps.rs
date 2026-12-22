@@ -947,6 +947,54 @@ fn evaluate_freshness(
 
     if let (Some(ws_root), Some(ws_pkg)) = (workspace_root.as_deref(), workspace_root_pkg.as_ref())
     {
+        // When sticky worktree focus (file or `LPM_FOCUS`) is active, skip the
+        // full-workspace sync-noop fast path (which checks every member) and
+        // evaluate freshness strictly for root + focused members.
+        let active_focus = if crate::workspace_focus::has_potential_focus_near(ws_root) {
+            if let Some(ws) = lpm_workspace::discover_workspace(ws_root)
+                .map_err(|err| LpmError::Workspace(err.to_string()))?
+            {
+                let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&ws);
+                let focus = crate::workspace_focus::resolve_workspace_focus(&ws, &graph)?;
+                focus.active.then_some((ws, focus))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((ws, focus)) = active_focus {
+            let mut target_dirs = Vec::with_capacity(focus.member_indices.len() + 1);
+            target_dirs.push(ws_root.to_path_buf());
+            for (idx, member) in ws.members.iter().enumerate() {
+                if focus.member_indices.contains(&idx) {
+                    target_dirs.push(member.path.clone());
+                }
+            }
+            let (all_fresh, omit_policy) = check_workspace_targets_fresh(
+                ws_root,
+                &target_dirs,
+                Some(Arc::new(ws)),
+                global,
+                false,
+            );
+            if !all_fresh {
+                return Ok(FreshnessDecision::Stale {
+                    mode,
+                    scope_root: ws_root.to_path_buf(),
+                    scope_workspace_wide: false,
+                    workspace_root,
+                    project_dir: effective_project_dir,
+                    omit_policy,
+                });
+            }
+            return Ok(FreshnessDecision::Fresh {
+                scope_root: ws_root.to_path_buf(),
+                scope_workspace_wide: false,
+            });
+        }
+
         match crate::commands::install::sync_noop::check_workspace_fresh_fast(
             ws_root, ws_pkg, global,
         ) {
@@ -1409,6 +1457,9 @@ pub(crate) async fn verify_deps_async(
                 if !prompt_to_install_stale_deps(json_output)? {
                     return Err(stale_deps_error());
                 }
+                let focus_active = workspace_root
+                    .as_deref()
+                    .is_some_and(crate::workspace_focus::has_potential_focus_near);
                 run_auto_install(
                     client,
                     &effective_project_dir,
@@ -1417,14 +1468,19 @@ pub(crate) async fn verify_deps_async(
                     json_output,
                 )
                 .await?;
-                record_verified_scope_with_outcome(
-                    workspace_root.as_deref().unwrap_or(&effective_project_dir),
-                    VerifiedOutcome::Fresh,
-                    workspace_root.is_some(),
-                );
+                if !focus_active {
+                    record_verified_scope_with_outcome(
+                        workspace_root.as_deref().unwrap_or(&effective_project_dir),
+                        VerifiedOutcome::Fresh,
+                        workspace_root.is_some(),
+                    );
+                }
                 Ok(())
             }
             VerifyDepsMode::Install => {
+                let focus_active = workspace_root
+                    .as_deref()
+                    .is_some_and(crate::workspace_focus::has_potential_focus_near);
                 run_auto_install(
                     client,
                     &effective_project_dir,
@@ -1433,11 +1489,13 @@ pub(crate) async fn verify_deps_async(
                     json_output,
                 )
                 .await?;
-                record_verified_scope_with_outcome(
-                    workspace_root.as_deref().unwrap_or(&effective_project_dir),
-                    VerifiedOutcome::Fresh,
-                    workspace_root.is_some(),
-                );
+                if !focus_active {
+                    record_verified_scope_with_outcome(
+                        workspace_root.as_deref().unwrap_or(&effective_project_dir),
+                        VerifiedOutcome::Fresh,
+                        workspace_root.is_some(),
+                    );
+                }
                 Ok(())
             }
             VerifyDepsMode::Off => unreachable!("Off returns FreshnessDecision::Skip"),

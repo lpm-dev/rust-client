@@ -222,7 +222,10 @@ pub(crate) fn run() -> Result<()> {
                 Err(error) => exit_with_lpm_error(&error, fast_lane.json),
             }
 
-            let is_ci_subcommand = std::env::args_os().nth(1).is_some_and(|arg| arg == "ci");
+            let is_ci_subcommand = std::env::args_os()
+                .skip(1)
+                .find(|arg| !arg.to_string_lossy().starts_with('-'))
+                .is_some_and(|arg| arg == "ci");
             let focus_bypasses_fast_lane =
                 !is_ci_subcommand && crate::workspace_focus::has_potential_focus_near(&cwd);
 
@@ -250,7 +253,10 @@ pub(crate) fn run() -> Result<()> {
                         exit_with_lpm_error(&error, fast_lane.json);
                     }
                 }
-            } else if let Some(pkg_content) = pkg_content_opt.as_deref() {
+            } else if !workspace_root_install
+                && !focus_bypasses_fast_lane
+                && let Some(pkg_content) = pkg_content_opt.as_deref()
+            {
                 match commands::install::sync_noop::is_up_to_date(&cwd, pkg_content, &fast_lane) {
                     Ok(true) => {
                         if !cwd.join(".lpm").join(".gitignore").exists() {
@@ -1830,6 +1836,10 @@ async fn async_main(
                     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
                 })
                     } else {
+                        // A non-recursive `lpm install` inside an unfocused workspace
+                        // member must respect worktree focus rather than writing a
+                        // partial lockfile or materializing excluded members.
+                        crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
                         // A frozen install that can't keep lpm.lock fails
                         // before pnpm:devPreinstall, as a recursive one does.
                         let root_lifecycle =
@@ -3148,6 +3158,7 @@ async fn async_main(
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,
@@ -3172,6 +3183,7 @@ async fn async_main(
             } = args;
             lpm_runner::script::set_skip_env_validation(no_env_check);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,

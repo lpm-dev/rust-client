@@ -43,7 +43,7 @@ mod lockfile;
 pub use lockfile::compile_package_extensions;
 mod lockfile_libc;
 mod manifest;
-mod member_closure;
+pub(crate) mod member_closure;
 mod package;
 mod patches;
 mod peer;
@@ -2791,6 +2791,10 @@ async fn run_with_options_under_store_lock(
             resolution_mode,
             firewall_bypass_report: expectations.firewall_bypass_report.as_deref(),
             before_cutoff_nanos,
+            skip_node_modules_mutation: expectations
+                .dedupe_options
+                .as_ref()
+                .is_some_and(|opts| opts.output_mode != InstallOutputMode::Full),
         })
         .await
         // An offline install sends no Pool report.

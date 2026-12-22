@@ -213,9 +213,6 @@ pub fn has_potential_focus_near(dir: &Path) -> bool {
                 return true;
             }
         }
-        if ancestor.join(".git").exists() {
-            break;
-        }
     }
     false
 }
@@ -415,6 +412,20 @@ pub fn resolve_focus_from_filters(
     }
 
     let engine = FilterEngine::new(graph, &workspace.root);
+    // Reject mistyped positive filters individually so `workspace focus a typo --prune`
+    // cannot silently persist an unmatched filter and delete intended members.
+    for (expr, raw_filter) in exprs.iter().zip(&filters) {
+        if !raw_filter.trim_start().starts_with('!') {
+            let single = engine
+                .evaluate(std::slice::from_ref(expr))
+                .map_err(|err| LpmError::Workspace(format!("focus filter error: {err}")))?;
+            if single.is_empty() {
+                return Err(LpmError::Workspace(format!(
+                    "focus filter {raw_filter:?} matched no workspace members (run `lpm workspace focus --clear` to reset)"
+                )));
+            }
+        }
+    }
     let matched: HashSet<usize> = engine
         .evaluate(&exprs)
         .map_err(|err| LpmError::Workspace(format!("focus filter error: {err}")))?
@@ -429,7 +440,9 @@ pub fn resolve_focus_from_filters(
 
     // Seed closure with matched members plus root `.`'s own internal workspace
     // dependencies (since root `.` is always in focus), then expand downward
-    // through transitive workspace dependencies.
+    // through BOTH `WorkspaceGraph` name edges and `WorkspaceLinkGraph` edges
+    // (`link:`, `file:`, aliased `workspace:`, and lockfile-recorded links) so
+    // install, gates, `--prune`, and `verify-deps` share the exact same closure.
     let mut member_indices = matched.clone();
     let mut queue: VecDeque<usize> = matched.into_iter().collect();
     for dep_name in workspace
@@ -445,11 +458,29 @@ pub fn resolve_focus_from_filters(
             queue.push_back(dep_idx);
         }
     }
+
+    let ws_arc = std::sync::Arc::new(workspace.clone());
+    let mut link_graph =
+        crate::install::member_closure::WorkspaceLinkGraph::new(&ws_arc, Default::default()).ok();
+    if let Some(lg) = link_graph.as_mut() {
+        for &linked in lg.links(crate::install::member_closure::ROOT) {
+            if linked > 0 && member_indices.insert(linked - 1) {
+                queue.push_back(linked - 1);
+            }
+        }
+    }
     while let Some(idx) = queue.pop_front() {
         if let Some(deps) = graph.edges.get(idx) {
             for &dep_idx in deps {
                 if member_indices.insert(dep_idx) {
                     queue.push_back(dep_idx);
+                }
+            }
+        }
+        if let Some(lg) = link_graph.as_mut() {
+            for &linked in lg.links(idx + 1) {
+                if linked > 0 && member_indices.insert(linked - 1) {
+                    queue.push_back(linked - 1);
                 }
             }
         }
@@ -564,13 +595,23 @@ pub fn clear_focus_file(workspace_root: &Path) -> Result<bool, LpmError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(LpmError::Io(err)),
     };
-    if meta.is_dir() && !meta.file_type().is_symlink() {
+    let focus_path = focus_file_path(workspace_root);
+    let host_meta = std::fs::symlink_metadata(&focus_path).ok();
+    let is_link = meta.file_type().is_symlink()
+        || host_meta
+            .as_ref()
+            .is_some_and(lpm_common::symlink::is_symlink_or_junction);
+    if meta.is_dir() && !is_link {
         return Err(LpmError::Workspace(format!(
             "cannot clear {}: path is a directory; remove it manually",
-            focus_file_path(workspace_root).display()
+            focus_path.display()
         )));
     }
-    state_dir.remove_file("focus.json").map_err(LpmError::Io)?;
+    if is_link {
+        lpm_common::symlink::remove_path_entry(&focus_path).map_err(LpmError::Io)?;
+    } else {
+        state_dir.remove_file("focus.json").map_err(LpmError::Io)?;
+    }
     crate::install::sync_noop::remove_workspace_sync_noop_state(workspace_root);
     Ok(true)
 }
@@ -666,6 +707,7 @@ pub fn check_targets_within_focus(
     let excluded_idx_set: HashSet<usize> = excluded.iter().map(|(_, _, idx)| *idx).collect();
 
     let expand_command = compute_expand_command(
+        &workspace.root,
         graph,
         focus,
         &excluded_members,
@@ -713,15 +755,24 @@ pub fn check_project_dir_within_focus(
 pub fn check_project_dirs_within_focus(
     project_dirs: &[PathBuf],
 ) -> Result<Option<ResolvedWorkspaceFocus>, LpmError> {
-    let Some(first_dir) = project_dirs.first() else {
-        return Ok(None);
-    };
-    if !project_dirs.iter().any(|dir| has_potential_focus_near(dir)) {
+    if project_dirs.is_empty() || !project_dirs.iter().any(|dir| has_potential_focus_near(dir)) {
         return Ok(None);
     }
-    let Some(workspace) = lpm_workspace::discover_workspace(first_dir)
-        .map_err(|err| LpmError::Workspace(err.to_string()))?
-    else {
+    // Sort deterministically so randomized map iteration (e.g. `dev` services)
+    // never changes workspace discovery or error reporting order.
+    let mut ordered_dirs = project_dirs.to_vec();
+    ordered_dirs.sort();
+    ordered_dirs.dedup();
+    let mut discovered = None;
+    for dir in &ordered_dirs {
+        if let Some(ws) = lpm_workspace::discover_workspace(dir)
+            .map_err(|err| LpmError::Workspace(err.to_string()))?
+        {
+            discovered = Some(ws);
+            break;
+        }
+    }
+    let Some(workspace) = discovered else {
         return Ok(None);
     };
     let graph = WorkspaceGraph::from_workspace(&workspace);
@@ -745,7 +796,7 @@ pub fn check_project_dirs_within_focus(
     canon_members.sort_by_key(|(_, path)| std::cmp::Reverse(path.as_os_str().len()));
 
     let mut requested = HashSet::new();
-    for dir in project_dirs {
+    for dir in &ordered_dirs {
         if lpm_workspace::is_same_directory(&workspace.root, dir) {
             continue;
         }
@@ -763,10 +814,21 @@ pub fn check_project_dirs_within_focus(
     Ok(Some(focus))
 }
 
-fn format_focus_command(source: FocusSource, filters: &[String], clear_all: bool) -> String {
+fn format_focus_command(
+    workspace_root: &Path,
+    source: FocusSource,
+    filters: &[String],
+    clear_all: bool,
+) -> String {
     if clear_all {
         return match source {
-            FocusSource::Env => format!("unset {FOCUS_ENV_VAR}"),
+            FocusSource::Env => {
+                if focus_file_path(workspace_root).exists() {
+                    format!("unset {FOCUS_ENV_VAR} && lpm workspace focus --clear")
+                } else {
+                    format!("unset {FOCUS_ENV_VAR}")
+                }
+            }
             FocusSource::File | FocusSource::None => "lpm workspace focus --clear".to_string(),
         };
     }
@@ -780,6 +842,7 @@ fn format_focus_command(source: FocusSource, filters: &[String], clear_all: bool
 }
 
 fn compute_expand_command(
+    workspace_root: &Path,
     graph: &WorkspaceGraph,
     focus: &ResolvedWorkspaceFocus,
     excluded_members: &[String],
@@ -788,7 +851,7 @@ fn compute_expand_command(
     requested_all: bool,
 ) -> String {
     if requested_all {
-        return format_focus_command(focus.source, &[], true);
+        return format_focus_command(workspace_root, focus.source, &[], true);
     }
 
     // Preserve existing positive filters; drop any `!` negation filters so
@@ -836,7 +899,7 @@ fn compute_expand_command(
                     next_filters.push(seed_filter);
                 }
             }
-            return format_focus_command(focus.source, &next_filters, false);
+            return format_focus_command(workspace_root, focus.source, &next_filters, false);
         }
     }
 
@@ -846,7 +909,7 @@ fn compute_expand_command(
             next_filters.push(name.clone());
         }
     }
-    format_focus_command(focus.source, &next_filters, false)
+    format_focus_command(workspace_root, focus.source, &next_filters, false)
 }
 
 fn upward_closure(graph: &WorkspaceGraph, seed: usize) -> HashSet<usize> {

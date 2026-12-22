@@ -205,6 +205,7 @@ pub async fn run_recursive_workspace_install(
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
 ) -> Result<InstallCompletion, LpmError> {
+    let total_started = Instant::now();
     if options.respect_focus
         && filters.is_empty()
         && filter_prod.is_empty()
@@ -219,6 +220,7 @@ pub async fn run_recursive_workspace_install(
                 || (options.frozen_lockfile == super::FrozenLockfileMode::Auto
                     && super::install_running_in_ci()
                     && workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file());
+            let mut pass2_options = options.clone();
             // Cold, `--force`, or stale-lockfile installs under focus still compute
             // the exact complete workspace `lpm.lock` via a LockfileOnly pass before
             // linking only the focused closure, so lockfile bytes stay focus-independent
@@ -251,23 +253,25 @@ pub async fn run_recursive_workspace_install(
                     },
                     false,
                     lockfile_only_options,
-                    None,
+                    total_started,
                 )
                 .await?;
                 lockfile_completion
                     .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+                // Pass 1 just wrote the complete lockfile; replay it in Pass 2
+                // without re-resolving focused members from the registry again.
+                if !options.offline {
+                    pass2_options.force = false;
+                }
             }
 
-            let envelope = focus.to_envelope();
             return run_selected_workspace_install(
                 client,
                 cwd,
-                TargetSelection::Focused {
-                    member_indices: &focus.member_indices,
-                },
+                TargetSelection::FocusedActive,
                 fail_if_no_match,
-                options,
-                Some(&envelope),
+                pass2_options,
+                total_started,
             )
             .await;
         }
@@ -284,7 +288,7 @@ pub async fn run_recursive_workspace_install(
         },
         fail_if_no_match,
         options,
-        None,
+        total_started,
     )
     .await
 }
@@ -303,7 +307,7 @@ pub(super) async fn run_workspace_install_for_projects(
         TargetSelection::Projects(dirs),
         false,
         options,
-        None,
+        Instant::now(),
     )
     .await
 }
@@ -369,8 +373,11 @@ enum TargetSelection<'a> {
         changed_files_ignore_pattern: &'a [String],
         test_pattern: &'a [String],
     },
-    /// Sticky worktree focus: root `.` is always included alongside the exact
-    /// resolved focused member closure (`member_indices`).
+    /// Sticky worktree focus: resolved inside the workspace install lock from
+    /// the freshly discovered workspace so member indices stay consistent.
+    FocusedActive,
+    /// Sticky worktree focus with pre-resolved member indices (used internally
+    /// by `select_workspace_install_targets` and unit tests).
     Focused { member_indices: &'a HashSet<usize> },
     /// Exactly these projects, by directory.
     Projects(&'a [PathBuf]),
@@ -397,7 +404,7 @@ impl TargetSelection<'_> {
     }
 
     fn is_focused(self) -> bool {
-        matches!(self, Self::Focused { .. })
+        matches!(self, Self::FocusedActive | Self::Focused { .. })
     }
 }
 
@@ -407,11 +414,10 @@ async fn run_selected_workspace_install(
     selection: TargetSelection<'_>,
     fail_if_no_match: bool,
     options: RecursiveInstallOptions,
-    active_focus: Option<&crate::workspace_focus::WorkspaceFocusEnvelope>,
+    command_started: Instant,
 ) -> Result<InstallCompletion, LpmError> {
     let member_installs = super::workspace::MemberInstallScope::enter();
     super::lockfile_libc::reset_report();
-    let command_started = Instant::now();
     let shared_node_versions = Arc::new(crate::engine_check::path_node_versions());
     let shared_managed_policy = crate::security_approval::new_managed_policy_cache();
     let socket_scope = super::socket_firewall::SocketScope::new();
@@ -455,6 +461,31 @@ async fn run_selected_workspace_install(
                 workspace.root.display(),
             )));
         }
+        // Resolve active worktree focus AFTER acquiring the install lock and
+        // discovering the workspace so member indices cannot go stale.
+        let resolved_focus = if matches!(selection, TargetSelection::FocusedActive) {
+            let graph = WorkspaceGraph::from_workspace(&workspace);
+            let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+            focus.active.then_some(focus)
+        } else {
+            None
+        };
+        let active_focus_owned = resolved_focus
+            .as_ref()
+            .map(crate::workspace_focus::ResolvedWorkspaceFocus::to_envelope);
+        let active_focus = active_focus_owned.as_ref();
+        let effective_selection = match (&selection, resolved_focus.as_ref()) {
+            (TargetSelection::FocusedActive, Some(focus)) => TargetSelection::Focused {
+                member_indices: &focus.member_indices,
+            },
+            (TargetSelection::FocusedActive, None) => TargetSelection::Filtered {
+                filters: &[],
+                filter_prod: &[],
+                changed_files_ignore_pattern: &[],
+                test_pattern: &[],
+            },
+            _ => selection,
+        };
         // One cache for the selection, the replay check and every target, so
         // each path is resolved and the member index built once.
         let workspace_freshness_cache =
@@ -462,7 +493,7 @@ async fn run_selected_workspace_install(
         let mut targets = crate::workspace_discovery_cache::with_discovery(
             Arc::clone(&workspace),
             Arc::clone(&workspace_freshness_cache),
-            || select_workspace_install_targets(&workspace, selection, options.omit_policy),
+            || select_workspace_install_targets(&workspace, effective_selection, options.omit_policy),
         )?;
         let discovery_ms = duration_ms(discovery_started.elapsed());
         let legacy_importers = workspace
@@ -513,12 +544,22 @@ async fn run_selected_workspace_install(
                 )
                 .collect();
         let preflight_members = super::workspace::workspace_member_index(Some(&workspace))?;
-        for target in &targets {
-            crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(&target.path)?;
-            if target.path != workspace.root {
-                validation::validate_project_layout(&target.path)?;
+        // Under sticky focus, validate workspace/catalog protocol constraints across
+        // EVERY workspace member so an incompatible `workspace:` range outside focus
+        // never passes frozen or normal installs silently.
+        let preflight_paths: Vec<&Path> = if selection.is_focused() {
+            std::iter::once(workspace.root.as_path())
+                .chain(workspace.members.iter().map(|m| m.path.as_path()))
+                .collect()
+        } else {
+            targets.iter().map(|t| t.path.as_path()).collect()
+        };
+        for target_path in preflight_paths {
+            crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(target_path)?;
+            if target_path != workspace.root {
+                validation::validate_project_layout(target_path)?;
             }
-            if let Some(pkg) = preflight_packages.get(target.path.as_path()).copied() {
+            if let Some(pkg) = preflight_packages.get(target_path).copied() {
                 let has_protocol_dep = pkg
                     .dependencies
                     .values()
@@ -2973,6 +3014,9 @@ fn select_workspace_install_targets(
                 }
             }
         }
+        TargetSelection::FocusedActive => {
+            selected.fill(true);
+        }
         TargetSelection::Focused { member_indices } => {
             // Root `.` is always in focus alongside the exact resolved focused
             // member closure (which already includes root's workspace deps and
@@ -3384,11 +3428,21 @@ fn emit_workspace_install_report(
         }
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
-        output::success(&format!(
-            "Installed {} workspace package{} in {duration_ms}ms",
-            outcomes.len(),
-            if outcomes.len() == 1 { "" } else { "s" },
-        ));
+        if let Some(focus) = active_focus {
+            output::success(&format!(
+                "Installed {} workspace package{} in {duration_ms}ms (focused on {} of {} members)",
+                outcomes.len(),
+                if outcomes.len() == 1 { "" } else { "s" },
+                focus.member_count,
+                focus.workspace_member_count,
+            ));
+        } else {
+            output::success(&format!(
+                "Installed {} workspace package{} in {duration_ms}ms",
+                outcomes.len(),
+                if outcomes.len() == 1 { "" } else { "s" },
+            ));
+        }
         dependency_skills.print();
     }
 }
@@ -4394,7 +4448,7 @@ mod tests {
             EVERYTHING,
             false,
             options.clone(),
-            None,
+            Instant::now(),
         )
         .await
         .unwrap()
@@ -4402,11 +4456,18 @@ mod tests {
         .unwrap();
         assert!(dir.path().join("lpm.lock").is_file());
         let before = locked_integrity::DETECTIONS.get();
-        run_selected_workspace_install(&client, dir.path(), EVERYTHING, false, options, None)
-            .await
-            .unwrap()
-            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-            .unwrap();
+        run_selected_workspace_install(
+            &client,
+            dir.path(),
+            EVERYTHING,
+            false,
+            options,
+            Instant::now(),
+        )
+        .await
+        .unwrap()
+        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        .unwrap();
         assert_eq!(locked_integrity::DETECTIONS.get() - before, 0);
     }
 
