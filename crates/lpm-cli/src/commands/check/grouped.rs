@@ -1,0 +1,867 @@
+use super::super::tool_execution::{Captured, StdioMode, ToolOutcome};
+use lpm_common::LpmError;
+use lpm_runner::execution::ExecutionSignals;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_EXTENDS_DEPTH: usize = 8;
+static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub(super) struct GroupedMemberInput {
+    pub(super) index: usize,
+    pub(super) path: PathBuf,
+    pub(super) tsgo_pin: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TsgoGroup {
+    pub(super) tsgo_pin: Option<String>,
+    pub(super) member_indices: Vec<usize>,
+    pub(super) compiler_options: Map<String, Value>,
+    pub(super) files: Vec<String>,
+    pub(super) include: Vec<String>,
+    pub(super) exclude: Vec<String>,
+}
+
+struct ParsedMemberTsconfig {
+    compiler_options: Map<String, Value>,
+    compatibility_key: String,
+    files: Vec<String>,
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+/// Partition eligible workspace `tsgo` members into compatible single-program
+/// groups (each having at least 2 members). Members with incompatible options,
+/// project references, path-sensitive compiler options, or unresolvable
+/// `extends` chains are omitted so the caller runs them individually.
+pub(super) fn plan_tsgo_groups(
+    workspace_root: &Path,
+    members: &[GroupedMemberInput],
+) -> Vec<TsgoGroup> {
+    if members.len() < 2 {
+        return Vec::new();
+    }
+    let user_home = dirs::home_dir();
+    let active_home = lpm_common::LpmRoot::from_env().ok();
+    if lpm_workspace::lpm_home_at_project_state(
+        workspace_root,
+        active_home.as_ref(),
+        user_home.as_deref(),
+    )
+    .is_some()
+    {
+        return Vec::new();
+    }
+
+    let canon_root = match workspace_root.canonicalize() {
+        Ok(root) => root,
+        Err(_) => return Vec::new(),
+    };
+
+    type GroupBucketKey = (Option<String>, String);
+    type GroupBucketEntry = (usize, ParsedMemberTsconfig);
+    let mut buckets: BTreeMap<GroupBucketKey, Vec<GroupBucketEntry>> = BTreeMap::new();
+
+    for member in members {
+        let Some(parsed) = parse_groupable_member_tsconfig(&canon_root, &member.path) else {
+            continue;
+        };
+        buckets
+            .entry((member.tsgo_pin.clone(), parsed.compatibility_key.clone()))
+            .or_default()
+            .push((member.index, parsed));
+    }
+
+    let mut groups = Vec::new();
+    for ((tsgo_pin, _), entries) in buckets {
+        if entries.len() < 2 {
+            continue;
+        }
+        let compiler_options = entries[0].1.compiler_options.clone();
+        let mut member_indices = Vec::with_capacity(entries.len());
+        let mut files = Vec::new();
+        let mut include = Vec::new();
+        let mut exclude = vec!["**/node_modules/**".to_string()];
+
+        for (index, parsed) in entries {
+            member_indices.push(index);
+            files.extend(parsed.files);
+            include.extend(parsed.include);
+            exclude.extend(parsed.exclude);
+        }
+
+        groups.push(TsgoGroup {
+            tsgo_pin,
+            member_indices,
+            compiler_options,
+            files,
+            include,
+            exclude,
+        });
+    }
+
+    groups
+}
+
+fn parse_groupable_member_tsconfig(
+    canon_workspace_root: &Path,
+    member_dir: &Path,
+) -> Option<ParsedMemberTsconfig> {
+    let canon_member = member_dir.canonicalize().ok()?;
+    let rel_member = canon_member.strip_prefix(canon_workspace_root).ok()?;
+    let rel_prefix = normalized_rel_path(rel_member)?;
+    if rel_prefix.is_empty() {
+        return None;
+    }
+
+    let tsconfig_path = canon_member.join("tsconfig.json");
+    let resolved =
+        resolve_tsconfig_chain(canon_workspace_root, &tsconfig_path, 0, &mut HashSet::new())?;
+
+    if resolved
+        .get("references")
+        .and_then(Value::as_array)
+        .is_some_and(|refs| !refs.is_empty())
+    {
+        return None;
+    }
+
+    let raw_compiler_options = resolved
+        .get("compilerOptions")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    // Refuse grouping when options depend on member-relative path resolution
+    // or composite/rootDir project boundaries.
+    for sensitive in [
+        "baseUrl",
+        "paths",
+        "rootDirs",
+        "typeRoots",
+        "rootDir",
+        "composite",
+        "plugins",
+    ] {
+        if raw_compiler_options.contains_key(sensitive) {
+            return None;
+        }
+    }
+
+    // Strip pure emit-output/cache path keys since `lpm check` always runs `--noEmit`.
+    let mut normalized_options = Map::new();
+    let mut sorted_keys: Vec<&String> = raw_compiler_options.keys().collect();
+    sorted_keys.sort();
+    for key in sorted_keys {
+        if matches!(
+            key.as_str(),
+            "outDir" | "declarationDir" | "tsBuildInfoFile" | "incremental" | "noEmit"
+        ) {
+            continue;
+        }
+        normalized_options.insert(key.clone(), canonicalize_json(&raw_compiler_options[key]));
+    }
+    normalized_options.insert("noEmit".to_string(), Value::Bool(true));
+
+    let compatibility_key = serde_json::to_string(&normalized_options).ok()?;
+
+    let files = match resolved.get("files") {
+        Some(Value::Array(items)) => prefix_member_patterns(&rel_prefix, items)?,
+        Some(_) => return None,
+        None => Vec::new(),
+    };
+
+    let include = match resolved.get("include") {
+        Some(Value::Array(items)) => prefix_member_patterns(&rel_prefix, items)?,
+        Some(_) => return None,
+        None if !files.is_empty() => Vec::new(),
+        None => vec![format!("{rel_prefix}/**/*")],
+    };
+
+    let exclude = match resolved.get("exclude") {
+        Some(Value::Array(items)) => prefix_member_patterns(&rel_prefix, items)?,
+        Some(_) => return None,
+        None => Vec::new(),
+    };
+
+    Some(ParsedMemberTsconfig {
+        compiler_options: normalized_options,
+        compatibility_key,
+        files,
+        include,
+        exclude,
+    })
+}
+
+fn resolve_tsconfig_chain(
+    canon_workspace_root: &Path,
+    tsconfig_path: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+) -> Option<Map<String, Value>> {
+    if depth > MAX_EXTENDS_DEPTH {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(tsconfig_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon_path = tsconfig_path.canonicalize().ok()?;
+    if !canon_path.starts_with(canon_workspace_root) || !visited.insert(canon_path.clone()) {
+        return None;
+    }
+
+    let raw = lpm_common::read_text_file_capped_nofollow(
+        &canon_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let value = parse_jsonc(&raw).ok()?;
+    let obj = value.as_object()?.clone();
+
+    let Some(extends_val) = obj.get("extends") else {
+        return Some(obj);
+    };
+    let extends_spec = extends_val.as_str()?;
+    // Only follow relative workspace-internal extends targets; package extends
+    // fall back to individual per-member tsgo invocations.
+    if !extends_spec.starts_with("./") && !extends_spec.starts_with("../") {
+        return None;
+    }
+
+    let base_dir = canon_path.parent()?;
+    let mut candidate = base_dir.join(extends_spec);
+    if !candidate.is_file() && candidate.extension().is_none() {
+        let with_ext = candidate.with_extension("json");
+        if with_ext.is_file() {
+            candidate = with_ext;
+        }
+    }
+    let mut merged = resolve_tsconfig_chain(canon_workspace_root, &candidate, depth + 1, visited)?;
+
+    let base_opts = merged
+        .get("compilerOptions")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let child_opts = obj
+        .get("compilerOptions")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut combined_opts = base_opts;
+    for (k, v) in child_opts {
+        combined_opts.insert(k, v);
+    }
+
+    for (k, v) in obj {
+        if k == "extends" || k == "compilerOptions" {
+            continue;
+        }
+        merged.insert(k, v);
+    }
+    merged.remove("extends");
+    if !combined_opts.is_empty() {
+        merged.insert("compilerOptions".to_string(), Value::Object(combined_opts));
+    }
+
+    Some(merged)
+}
+
+fn normalized_rel_path(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(seg) => parts.push(seg.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn prefix_member_patterns(rel_prefix: &str, items: &[Value]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let raw = item.as_str()?.trim();
+        if raw.is_empty() || raw.contains('\0') {
+            return None;
+        }
+        let normalized = raw.replace('\\', "/");
+        if normalized.starts_with('/')
+            || normalized == ".."
+            || normalized.starts_with("../")
+            || normalized.contains("/../")
+            || normalized.ends_with("/..")
+        {
+            return None;
+        }
+        if normalized.len() >= 2 {
+            let bytes = normalized.as_bytes();
+            if bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return None;
+            }
+        }
+        let stripped = normalized.trim_start_matches("./");
+        if stripped.is_empty() || stripped == "." {
+            out.push(format!("{rel_prefix}/**/*"));
+        } else {
+            out.push(format!("{rel_prefix}/{stripped}"));
+        }
+    }
+    Some(out)
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                sorted.insert(key.clone(), canonicalize_json(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Strip UTF-8 BOM, `//` and `/* */` comments, and trailing commas from JSONC.
+pub(crate) fn parse_jsonc(raw: &str) -> Result<Value, serde_json::Error> {
+    let stripped = strip_jsonc_comments_and_trailing_commas(raw);
+    serde_json::from_str(&stripped)
+}
+
+pub(crate) fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let bytes = text.as_bytes();
+    let mut no_comments = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        if in_string {
+            let ch = text[i..].chars().next().unwrap();
+            no_comments.push(ch);
+            i += ch.len_utf8();
+            if ch == '\\' && i < bytes.len() {
+                let escaped = text[i..].chars().next().unwrap();
+                no_comments.push(escaped);
+                i += escaped.len_utf8();
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Remove trailing commas before `}` or `]`.
+    let nbytes = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_string = false;
+    while j < nbytes.len() {
+        if in_string {
+            let ch = no_comments[j..].chars().next().unwrap();
+            out.push(ch);
+            j += ch.len_utf8();
+            if ch == '\\' && j < nbytes.len() {
+                let escaped = no_comments[j..].chars().next().unwrap();
+                out.push(escaped);
+                j += escaped.len_utf8();
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if nbytes[j] == b'"' {
+            in_string = true;
+            out.push('"');
+            j += 1;
+            continue;
+        }
+        if nbytes[j] == b',' {
+            let mut lookahead = j + 1;
+            while lookahead < nbytes.len() && nbytes[lookahead].is_ascii_whitespace() {
+                lookahead += 1;
+            }
+            if lookahead < nbytes.len() && matches!(nbytes[lookahead], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        let ch = no_comments[j..].chars().next().unwrap();
+        out.push(ch);
+        j += ch.len_utf8();
+    }
+    out
+}
+
+struct GeneratedTsconfigGuard {
+    path: PathBuf,
+}
+
+impl Drop for GeneratedTsconfigGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_grouped_tsconfig(
+    workspace_root: &Path,
+    group: &TsgoGroup,
+) -> Result<GeneratedTsconfigGuard, LpmError> {
+    let root_dir = cap_std::fs::Dir::open_ambient_dir(workspace_root, cap_std::ambient_authority())
+        .map_err(LpmError::Io)?;
+    let state_dir = lpm_common::ensure_project_state_dir_in(&root_dir, workspace_root)?;
+    let state_path = lpm_common::project_state_dir(workspace_root);
+    let cache_path = state_path.join("cache");
+    let cache_dir = super::ensure_real_subdir(&state_dir, "cache", &cache_path)?;
+    let check_path = cache_path.join("check");
+    let check_dir = super::ensure_real_subdir(&cache_dir, "check", &check_path)?;
+
+    let id = NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed);
+    let file_name = format!("grouped-{}-{id}.tsconfig.json", std::process::id());
+    let full_path = check_path.join(&file_name);
+
+    // Paths inside `.lpm/cache/check/*.tsconfig.json` are resolved relative to
+    // `.lpm/cache/check/`, so prepend `../../../` to reach workspace_root.
+    let to_config_rel = |p: &str| format!("../../../{p}");
+    let mut doc = Map::new();
+    doc.insert(
+        "compilerOptions".to_string(),
+        Value::Object(group.compiler_options.clone()),
+    );
+    if !group.files.is_empty() {
+        doc.insert(
+            "files".to_string(),
+            Value::Array(
+                group
+                    .files
+                    .iter()
+                    .map(|p| Value::String(to_config_rel(p)))
+                    .collect(),
+            ),
+        );
+    }
+    if !group.include.is_empty() {
+        doc.insert(
+            "include".to_string(),
+            Value::Array(
+                group
+                    .include
+                    .iter()
+                    .map(|p| Value::String(to_config_rel(p)))
+                    .collect(),
+            ),
+        );
+    }
+    if !group.exclude.is_empty() {
+        doc.insert(
+            "exclude".to_string(),
+            Value::Array(
+                group
+                    .exclude
+                    .iter()
+                    .map(|p| Value::String(to_config_rel(p)))
+                    .collect(),
+            ),
+        );
+    }
+
+    let bytes = serde_json::to_vec_pretty(&Value::Object(doc)).map_err(|err| {
+        LpmError::Internal(format!("failed to serialize grouped tsconfig: {err}"))
+    })?;
+    lpm_common::write_file_atomic_in_dir_with(
+        &check_dir,
+        std::ffi::OsStr::new(&file_name),
+        |file| -> Result<(), LpmError> {
+            use std::io::Write as _;
+            file.write_all(&bytes).map_err(LpmError::Io)
+        },
+    )?;
+
+    Ok(GeneratedTsconfigGuard { path: full_path })
+}
+
+/// Run a single grouped `tsgo` invocation covering all members in `group`
+/// and return one `ToolOutcome` per member index in `group.member_indices`.
+pub(super) async fn run_grouped_tsgo(
+    workspace_root: &Path,
+    tsgo_entry: &Path,
+    group: &TsgoGroup,
+    member_paths: &HashMap<usize, PathBuf>,
+    json_output: bool,
+    signals: Arc<ExecutionSignals>,
+) -> HashMap<usize, ToolOutcome> {
+    let guard = match write_grouped_tsconfig(workspace_root, group) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return group
+                .member_indices
+                .iter()
+                .map(|&idx| (idx, ToolOutcome::failed(&error)))
+                .collect();
+        }
+    };
+
+    let mut command = Command::new(tsgo_entry);
+    command
+        .arg("--project")
+        .arg(&guard.path)
+        .args(["--noEmit", "--noEmit", "--pretty", "false"])
+        .current_dir(workspace_root);
+
+    let outcome = super::super::tool_execution::run(command, StdioMode::Capture, signals).await;
+
+    if !json_output {
+        if !outcome.captured.stdout.is_empty() {
+            print!("{}", outcome.captured.stdout);
+        }
+        if !outcome.captured.stderr.is_empty() {
+            eprint!("{}", outcome.captured.stderr);
+        }
+    }
+
+    attribute_grouped_outcome(workspace_root, group, member_paths, outcome)
+}
+
+fn attribute_grouped_outcome(
+    workspace_root: &Path,
+    group: &TsgoGroup,
+    member_paths: &HashMap<usize, PathBuf>,
+    outcome: ToolOutcome,
+) -> HashMap<usize, ToolOutcome> {
+    if outcome.success() {
+        return group
+            .member_indices
+            .iter()
+            .map(|&idx| {
+                (
+                    idx,
+                    ToolOutcome {
+                        exit_code: Some(0),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+    }
+
+    if outcome.error.is_some() {
+        return group
+            .member_indices
+            .iter()
+            .map(|&idx| {
+                (
+                    idx,
+                    ToolOutcome {
+                        exit_code: outcome.exit_code,
+                        captured: Captured {
+                            stdout: outcome.captured.stdout.clone(),
+                            stderr: outcome.captured.stderr.clone(),
+                        },
+                        error: outcome.error.clone(),
+                        error_code: outcome.error_code,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    let canon_root = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut member_prefixes: Vec<(usize, PathBuf)> = group
+        .member_indices
+        .iter()
+        .filter_map(|&idx| {
+            let path = member_paths.get(&idx)?;
+            let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+            Some((idx, canon))
+        })
+        .collect();
+    // Match deepest member path first in case of nested members.
+    member_prefixes.sort_by_key(|a| std::cmp::Reverse(a.1.as_os_str().len()));
+
+    let mut per_member_lines: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut saw_unattributed_error = false;
+    let mut current_owner: Option<usize> = None;
+
+    for line in outcome
+        .captured
+        .stdout
+        .lines()
+        .chain(outcome.captured.stderr.lines())
+    {
+        if let Some(diag_path) = parse_diagnostic_file_path(line) {
+            let resolved = resolve_diagnostic_path(&canon_root, diag_path);
+            if let Some((owner, _)) = member_prefixes
+                .iter()
+                .find(|(_, prefix)| resolved.starts_with(prefix))
+            {
+                current_owner = Some(*owner);
+                per_member_lines
+                    .entry(*owner)
+                    .or_default()
+                    .push(line.to_string());
+            } else {
+                current_owner = None;
+                saw_unattributed_error = true;
+            }
+        } else if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(owner) = current_owner
+        {
+            per_member_lines
+                .entry(owner)
+                .or_default()
+                .push(line.to_string());
+        } else if line.contains("error TS") {
+            current_owner = None;
+            saw_unattributed_error = true;
+        }
+    }
+
+    // Fail closed: if any diagnostic couldn't be mapped cleanly to a member,
+    // mark every member in the group as failed with the full compiler output.
+    if saw_unattributed_error || per_member_lines.is_empty() {
+        return group
+            .member_indices
+            .iter()
+            .map(|&idx| {
+                (
+                    idx,
+                    ToolOutcome {
+                        exit_code: outcome.exit_code.or(Some(1)),
+                        captured: Captured {
+                            stdout: outcome.captured.stdout.clone(),
+                            stderr: outcome.captured.stderr.clone(),
+                        },
+                        error: None,
+                        error_code: None,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    group
+        .member_indices
+        .iter()
+        .map(|&idx| {
+            if let Some(lines) = per_member_lines.remove(&idx) {
+                (
+                    idx,
+                    ToolOutcome {
+                        exit_code: outcome.exit_code.or(Some(1)),
+                        captured: Captured {
+                            stdout: lines.join("\n"),
+                            stderr: String::new(),
+                        },
+                        error: None,
+                        error_code: None,
+                    },
+                )
+            } else {
+                (
+                    idx,
+                    ToolOutcome {
+                        exit_code: Some(0),
+                        ..Default::default()
+                    },
+                )
+            }
+        })
+        .collect()
+}
+
+fn parse_diagnostic_file_path(line: &str) -> Option<&str> {
+    // Classic tsc/tsgo `--pretty false` format: `path/to/file.ts(12,5): error TS2322: ...`
+    if let Some((before_paren, rest)) = line.split_once('(')
+        && let Some((coords, after)) = rest.split_once("): ")
+        && after.starts_with("error TS")
+        && let Some((row, col)) = coords.split_once(',')
+        && row.chars().all(|c| c.is_ascii_digit())
+        && col.chars().all(|c| c.is_ascii_digit())
+        && !before_paren.is_empty()
+    {
+        return Some(before_paren);
+    }
+    // Pretty/colon format: `path/to/file.ts:12:5 - error TS2322: ...`
+    if let Some((before_err, _)) = line.split_once(" - error TS") {
+        let mut parts = before_err.rsplitn(3, ':');
+        let col = parts.next()?;
+        let row = parts.next()?;
+        let path = parts.next()?;
+        if !path.is_empty()
+            && !row.is_empty()
+            && !col.is_empty()
+            && row.chars().all(|c| c.is_ascii_digit())
+            && col.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn resolve_diagnostic_path(canon_workspace_root: &Path, raw: &str) -> PathBuf {
+    let candidate = Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canon_workspace_root.join(candidate)
+    };
+    joined.canonicalize().unwrap_or(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatible_members_sharing_base_tsconfig_group_into_single_tsgo_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("tsconfig.base.json"),
+            r#"{
+                // shared workspace options
+                "compilerOptions": {
+                    "strict": true,
+                    "target": "ES2022",
+                    "moduleResolution": "bundler",
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        let pkg_c = root.join("packages/c");
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::create_dir_all(&pkg_c).unwrap();
+
+        std::fs::write(
+            pkg_a.join("tsconfig.json"),
+            r#"{"extends": "../../tsconfig.base.json", "include": ["src/**/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_b.join("tsconfig.json"),
+            r#"{"extends": "../../tsconfig.base.json", "compilerOptions": {"outDir": "dist"}, "include": ["src/**/*"]}"#,
+        )
+        .unwrap();
+        // Incompatible: disables strict
+        std::fs::write(
+            pkg_c.join("tsconfig.json"),
+            r#"{"extends": "../../tsconfig.base.json", "compilerOptions": {"strict": false}}"#,
+        )
+        .unwrap();
+
+        let groups = plan_tsgo_groups(
+            root,
+            &[
+                GroupedMemberInput {
+                    index: 0,
+                    path: pkg_a,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 1,
+                    path: pkg_b,
+                    tsgo_pin: None,
+                },
+                GroupedMemberInput {
+                    index: 2,
+                    path: pkg_c,
+                    tsgo_pin: None,
+                },
+            ],
+        );
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].member_indices, vec![0, 1]);
+        assert_eq!(
+            groups[0].include,
+            vec!["packages/a/src/**/*", "packages/b/src/**/*"]
+        );
+    }
+
+    #[test]
+    fn diagnostics_from_grouped_tsgo_attribute_errors_only_to_failing_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        std::fs::create_dir_all(pkg_a.join("src")).unwrap();
+        std::fs::create_dir_all(pkg_b.join("src")).unwrap();
+        std::fs::write(
+            pkg_a.join("src/index.ts"),
+            "export const a: number = 'bad';\n",
+        )
+        .unwrap();
+        std::fs::write(pkg_b.join("src/index.ts"), "export const b: number = 1;\n").unwrap();
+
+        let group = TsgoGroup {
+            tsgo_pin: None,
+            member_indices: vec![0, 1],
+            compiler_options: Map::new(),
+            files: Vec::new(),
+            include: vec!["packages/a/**/*".into(), "packages/b/**/*".into()],
+            exclude: Vec::new(),
+        };
+        let member_paths = HashMap::from([(0, pkg_a), (1, pkg_b)]);
+        let raw_outcome = ToolOutcome {
+            exit_code: Some(2),
+            captured: Captured {
+                stdout: "packages/a/src/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n".into(),
+                stderr: String::new(),
+            },
+            error: None,
+            error_code: None,
+        };
+
+        let attributed = attribute_grouped_outcome(root, &group, &member_paths, raw_outcome);
+        assert!(!attributed[&0].success());
+        assert!(attributed[&0].captured.stdout.contains("TS2322"));
+        assert!(attributed[&1].success());
+    }
+}

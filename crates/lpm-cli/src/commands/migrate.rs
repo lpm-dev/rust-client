@@ -66,7 +66,9 @@ pub async fn run(
     } else {
         super::install::workspace_lockfile::with_project_install_lock(cwd, migration).await?
     };
-    let Some((result, mut migration_backup, registry_changes, completion)) = migrated else {
+    let Some((result, mut migration_backup, registry_changes, completion, turbo_tasks_translated)) =
+        migrated
+    else {
         return Ok(());
     };
 
@@ -121,6 +123,9 @@ pub async fn run(
         });
         if let Some(security) = firewall_bypass_report.take().security_json() {
             output["security"] = security;
+        }
+        if turbo_tasks_translated > 0 {
+            output["turbo_tasks_translated"] = serde_json::json!(turbo_tasks_translated);
         }
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
@@ -187,6 +192,7 @@ async fn migrate_and_install(
         MigrationBackup,
         Vec<RegistryChange>,
         super::install::InstallCompletion,
+        usize,
     )>,
     LpmError,
 > {
@@ -296,6 +302,30 @@ async fn migrate_and_install(
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
     let package_extensions_plan =
         super::migrate_package_extensions::build_plan(&pkg, workspace_root_pkg);
+    let workspace_member_pairs: Vec<(String, std::path::PathBuf)> = workspace
+        .as_ref()
+        .map(|ws| {
+            ws.members
+                .iter()
+                .filter_map(|member| {
+                    member
+                        .package
+                        .name
+                        .as_ref()
+                        .map(|name| (name.clone(), member.path.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut turbo_plan = lpm_migrate::turbo::build_plan(cwd, &workspace_member_pairs);
+    for write in &turbo_plan.files_to_write {
+        if let Err(err) = lpm_runner::lpm_json::parse_lpm_json(&write.rendered_json) {
+            turbo_plan.errors.push(format!(
+                "translated {} failed validation: {err}",
+                write.path.display()
+            ));
+        }
+    }
 
     if overrides_plan.has_blocking_errors() {
         render_overrides_plan_errors(&overrides_plan, json);
@@ -342,10 +372,26 @@ async fn migrate_and_install(
         ));
     }
 
+    if turbo_plan.has_blocking_errors() {
+        render_turbo_plan_errors(&turbo_plan, json);
+        return Err(LpmError::Migrate(
+            "cannot translate `turbo.json` to `lpm.json` — see errors above. \
+             No files were modified."
+                .to_string(),
+        ));
+    }
+
+    if !json && !turbo_plan.warnings.is_empty() {
+        eprintln!();
+        for warning in &turbo_plan.warnings {
+            install_ui::warn_untrusted(warning);
+        }
+    }
+
     // Dry-run: stop here
     if dry_run {
         if json {
-            let output = serde_json::json!({
+            let mut output = serde_json::json!({
                 "success": true,
                 "dry_run": true,
                 "source": format!("{}", result.source.kind),
@@ -364,6 +410,12 @@ async fn migrate_and_install(
                 "pnpm_audit_ignores_to_translate": audit_config_plan.ids_to_apply.len(),
                 "pnpm_package_extensions_to_translate": package_extensions_plan.to_apply.len(),
             });
+            if turbo_plan.has_entries() || !turbo_plan.warnings.is_empty() {
+                output["turbo_tasks_to_translate"] = serde_json::json!(turbo_plan.task_count());
+                if !turbo_plan.warnings.is_empty() {
+                    output["turbo_warnings"] = serde_json::json!(turbo_plan.warnings);
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
             eprintln!();
@@ -428,6 +480,18 @@ async fn migrate_and_install(
                     if n == 1 { "y" } else { "ies" },
                 );
             }
+            if turbo_plan.has_entries() {
+                let n = turbo_plan.task_count();
+                let files = turbo_plan.files_to_write.len();
+                eprintln!(
+                    "  {} {} `turbo.json` task{} would be translated into {} `lpm.json` file{}",
+                    "dry-run".cyan().bold(),
+                    n,
+                    if n == 1 { "" } else { "s" },
+                    files,
+                    if files == 1 { "" } else { "s" },
+                );
+            }
             eprintln!("  {} No files written.", "dry-run".cyan().bold());
         }
         return Ok(None);
@@ -471,6 +535,9 @@ async fn migrate_and_install(
         if !translation.is_self_copy {
             backup_paths.push(&translation.dest_absolute);
         }
+    }
+    for write in &turbo_plan.files_to_write {
+        backup_paths.push(write.path.as_path());
     }
     migration_backup.backup_files(cwd, &backup_paths)?;
     // Every exit that keeps the migration records what it wrote, so a later
@@ -556,6 +623,26 @@ async fn migrate_and_install(
                         if n == 1 { "y" } else { "ies" },
                     ));
                 }
+            }
+        }
+
+        if turbo_plan.has_entries() {
+            for write in &turbo_plan.files_to_write {
+                if let Err(e) =
+                    backup::write_output(cwd, &write.path, write.rendered_json.as_bytes())
+                {
+                    render_migration_failure_with_rollback(&e, &mut migration_backup);
+                    return Err(e);
+                }
+            }
+            if !json {
+                let n = turbo_plan.task_count();
+                let files = turbo_plan.files_to_write.len();
+                install_ui::done_untrusted(&format!(
+                    "Translated {n} `turbo.json` task{} -> {files} `lpm.json` file{}",
+                    if n == 1 { "" } else { "s" },
+                    if files == 1 { "" } else { "s" },
+                ));
             }
         }
 
@@ -698,11 +785,13 @@ async fn migrate_and_install(
     let completion = applied?;
     sealed?;
 
+    let turbo_tasks_translated = turbo_plan.task_count();
     Ok(Some((
         result,
         migration_backup,
         registry_changes,
         completion,
+        turbo_tasks_translated,
     )))
 }
 
@@ -1419,6 +1508,24 @@ fn apply_overrides_into_value(
         overrides_obj.insert(key.clone(), serde_json::Value::String(target.clone()));
     }
     Ok(())
+}
+
+fn render_turbo_plan_errors(plan: &lpm_migrate::turbo::TurboMigrationPlan, json: bool) {
+    if json {
+        let payload = serde_json::json!({
+            "success": false,
+            "error": "turbo-json-translation",
+            "errors": plan.errors,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            eprintln!("{text}");
+        }
+        return;
+    }
+    eprintln!();
+    for err in &plan.errors {
+        install_ui::failed_untrusted(err);
+    }
 }
 
 /// Render a structured `pnpm.patchedDependencies` translation-plan

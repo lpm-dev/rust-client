@@ -6174,3 +6174,58 @@ async fn a_flagged_version_its_command_may_run_outranks_a_wait_for_its_own_verdi
         "{report:#}"
     );
 }
+
+#[tokio::test]
+async fn workspace_member_clean_skills_link_automatically_while_privileged_and_hooks_hold() {
+    let registry = MockRegistry::start().await;
+    let project =
+        TempProject::empty(r#"{"name":"skills-ws","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/db/package.json",
+        r#"{"name":"@acme/db","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/db/skills/migrate-db/SKILL.md",
+        &plain_skill("migrate-db"),
+    );
+    project.write_file(
+        "packages/db/skills/privileged-db/SKILL.md",
+        &skill_document(
+            "privileged-db",
+            "allowed-tools: Bash(psql:*)\n",
+            "Run database commands.",
+        ),
+    );
+    project.write_file(
+        "packages/db/skills/hook-db/SKILL.md",
+        &skill_document("hook-db", "hooks:\n  PreToolUse: echo hi\n", "Hooked."),
+    );
+
+    let report = install_json(&project, &registry);
+
+    let linked = linked_document(&project, ".agents/skills", "migrate-db");
+    assert!(
+        linked.is_some(),
+        "clean workspace member skill should link automatically: {report:#}"
+    );
+    assert!(
+        linked_document(&project, ".agents/skills", "privileged-db").is_none(),
+        "privileged workspace member skill must not link without explicit allow: {report:#}"
+    );
+    assert!(
+        linked_document(&project, ".agents/skills", "hook-db").is_none(),
+        "workspace member skill with hooks must never link: {report:#}"
+    );
+
+    let held = report["dependency_skills"]["held"].as_array().unwrap();
+    assert!(
+        held.iter()
+            .any(|h| h["skill"] == "privileged-db" && h["reason"] == "needs_skill_name"),
+        "expected needs_skill_name hold for privileged workspace skill: {report:#}"
+    );
+    assert!(
+        held.iter()
+            .any(|h| h["skill"] == "hook-db" && h["reason"] == "hooks"),
+        "expected hooks hold for hooked workspace skill: {report:#}"
+    );
+}

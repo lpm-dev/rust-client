@@ -1277,3 +1277,91 @@ fn migrate_translates_pnpm_audit_config_and_emits_structured_json_errors() {
         "JSON migrate failure must include the invalid entry detail:\n{stderr_text}"
     );
 }
+
+#[test]
+fn migrate_translates_turbo_json_tasks_and_restores_on_rollback() {
+    let project = TempProject::from_fixture("migrate-npm");
+    project.write_file(
+        "turbo.json",
+        r#"{
+            "globalEnv": ["CI"],
+            "tasks": {
+                "build": {
+                    "dependsOn": ["^build"],
+                    "outputs": ["dist/**"],
+                    "env": ["API_URL"]
+                },
+                "dev": {
+                    "cache": false,
+                    "persistent": true
+                }
+            }
+        }"#,
+    );
+
+    let dry = lpm(&project)
+        .args(["migrate", "--dry-run", "--json"])
+        .output()
+        .expect("run migrate --dry-run --json");
+    assert!(
+        dry.status.success(),
+        "dry-run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr),
+    );
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_json["turbo_tasks_to_translate"], 2, "{dry_json:#}");
+    assert!(
+        !project.path().join("lpm.json").exists(),
+        "dry-run must not write lpm.json"
+    );
+
+    let run = lpm(&project)
+        .args([
+            "migrate",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+            "--force",
+            "--json",
+        ])
+        .output()
+        .expect("run migrate --json");
+    assert!(
+        run.status.success(),
+        "migrate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let run_json: serde_json::Value = serde_json::from_slice(&run.stdout).expect("valid JSON");
+    assert_eq!(run_json["turbo_tasks_translated"], 2, "{run_json:#}");
+
+    let lpm_json: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm.json")).expect("parse generated lpm.json");
+    assert_eq!(lpm_json["tasks"]["build"]["cache"], serde_json::json!(true));
+    assert_eq!(
+        lpm_json["tasks"]["build"]["dependsOn"],
+        serde_json::json!(["^build"])
+    );
+    assert_eq!(
+        lpm_json["tasks"]["build"]["outputs"],
+        serde_json::json!(["dist/**"])
+    );
+    assert_eq!(
+        lpm_json["tasks"]["build"]["cacheEnv"],
+        serde_json::json!(["API_URL", "CI"])
+    );
+    assert_eq!(lpm_json["tasks"]["dev"]["cache"], serde_json::json!(false));
+
+    // Rollback removes the generated lpm.json cleanly.
+    lpm(&project)
+        .args(["migrate", "--rollback"])
+        .assert()
+        .success();
+    assert!(
+        !project.path().join("lpm.json").exists(),
+        "rollback must remove lpm.json created during migration"
+    );
+}

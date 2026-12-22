@@ -1120,3 +1120,96 @@ fn check_rejects_unapproved_tsgo_pin_from_lpm_json() {
     let envelope = parse_json_output(&output.stdout);
     assert_eq!(envelope["error_code"], "engine", "{envelope}");
 }
+
+#[cfg(unix)]
+#[test]
+fn workspace_tsgo_groups_compatible_members_into_one_invocation_and_attributes_errors() {
+    let project =
+        TempProject::empty(r#"{"name":"grouped-ws","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "tsconfig.base.json",
+        r#"{"compilerOptions":{"strict":true,"target":"ES2022"}}"#,
+    );
+    for pkg in ["a", "b", "c"] {
+        project.write_file(
+            &format!("packages/{pkg}/package.json"),
+            &format!(r#"{{"name":"@ws/{pkg}","version":"1.0.0"}}"#),
+        );
+        project.write_file(
+            &format!("packages/{pkg}/tsconfig.json"),
+            r#"{"extends":"../../tsconfig.base.json","include":["src/**/*"]}"#,
+        );
+        project.write_file(
+            &format!("packages/{pkg}/src/index.ts"),
+            &format!("export const {pkg} = 1;\n"),
+        );
+    }
+
+    // Fake tsgo script records each invocation count and emits an error only for packages/a.
+    let script = r#"#!/bin/sh
+echo "call" >> .tsgo-calls.log
+if [ -f .fail-a ]; then
+  printf 'packages/a/src/index.ts(1,14): error TS2322: Type string is not assignable to number.\n'
+  exit 2
+fi
+exit 0
+"#;
+    seed_fake_tsgo_engine(&project, script);
+
+    // Passing run: all 3 members checked in 1 tsgo invocation.
+    let pass_out = lpm(&project)
+        .args(["check", "--all", "--engine", "tsgo", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "grouped check should pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr),
+    );
+    let calls = project.read_file(".tsgo-calls.log");
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "3 compatible members should run in 1 grouped tsgo call, got:\n{calls}"
+    );
+    let pass_json = parse_json_output(&pass_out.stdout);
+    assert_eq!(pass_json["succeeded"], 3, "{pass_json:#}");
+    assert_eq!(pass_json["failed"], 0, "{pass_json:#}");
+
+    // Failing run: error in packages/a attributes failure only to @ws/a.
+    project.write_file(".fail-a", "1");
+    let fail_out = lpm(&project)
+        .args(["check", "--all", "--engine", "tsgo", "--json"])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let fail_json = parse_json_output(&fail_out.stdout);
+    assert_eq!(fail_json["succeeded"], 2, "{fail_json:#}");
+    assert_eq!(fail_json["failed"], 1, "{fail_json:#}");
+    let results = fail_json["members"].as_array().unwrap();
+    let a = results.iter().find(|r| r["name"] == "@ws/a").unwrap();
+    let b = results.iter().find(|r| r["name"] == "@ws/b").unwrap();
+    let c = results.iter().find(|r| r["name"] == "@ws/c").unwrap();
+    assert_eq!(a["success"], false, "{a:#}");
+    assert!(
+        a["stdout"].as_str().unwrap_or("").contains("TS2322"),
+        "{a:#}"
+    );
+    assert_eq!(b["success"], true, "{b:#}");
+    assert_eq!(c["success"], true, "{c:#}");
+
+    // Generated temporary tsconfig must be cleaned up.
+    let check_cache = project.path().join(".lpm/cache/check");
+    if check_cache.exists() {
+        let leftover: Vec<_> = std::fs::read_dir(&check_cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tsconfig.json"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "temporary grouped tsconfig should be removed after check: {leftover:?}"
+        );
+    }
+}

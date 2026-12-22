@@ -683,9 +683,10 @@ pub(crate) fn apply(
                         reviewed_by: super::plan::is_lpm_dev(&candidate.package).then(|| {
                             crate::commands::skills::reviews::issuing_registry().to_string()
                         }),
-                        checked_as: checked_as
-                            .clone()
-                            .filter(|_| !super::plan::is_lpm_dev(&candidate.package)),
+                        checked_as: checked_as.clone().filter(|_| {
+                            !super::plan::is_lpm_dev(&candidate.package)
+                                && !candidate.workspace_member
+                        }),
                         links: Vec::new(),
                         blocked: Vec::new(),
                     },
