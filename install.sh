@@ -606,7 +606,7 @@ require_listed_sha() {
     echo "Refusing to install — this is a strong tampering signal."
     exit 1
   fi
-  echo "Verified SHA-256: $ACTUAL_SHA"
+  echo "Verified SHA-256: $ACTUAL_SHA  $2"
 }
 
 RELEASE_ASSET="$PLATFORM"

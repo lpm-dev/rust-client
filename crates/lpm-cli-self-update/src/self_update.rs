@@ -1818,10 +1818,9 @@ fn cargo_install_args(source_commit: &str, install_root: Option<&Path>) -> Vec<O
     args
 }
 
-/// `SHA256SUMS.txt` size cap (4 KiB). The real manifest is ~600 B
-/// today (six lines of `<sha>  <name>`); 4 KiB leaves comfortable
-/// headroom for future binaries without giving a hostile server an
-/// unbounded body.
+/// `SHA256SUMS.txt` size cap (4 KiB). The real manifest is about 1.2 KiB,
+/// one `<sha>  <name>` line per asset; 4 KiB leaves comfortable headroom for
+/// future binaries without giving a hostile server an unbounded body.
 const MANIFEST_MAX_BYTES: usize = 4 * 1024;
 
 /// `SHA256SUMS.txt.sigstore` size cap (1 MiB). Real bundles are
@@ -1829,9 +1828,9 @@ const MANIFEST_MAX_BYTES: usize = 4 * 1024;
 /// can grow; mirror the `SIGSTORE_RESPONSE_CAP_BYTES` used elsewhere.
 const BUNDLE_MAX_BYTES: usize = 1024 * 1024;
 
-/// Per-asset download cap (256 MiB). Today's largest published binary
-/// is ~30 MiB; the cap is set well above realistic growth so the
-/// guard only trips on a hostile server streaming junk.
+/// Per-asset cap (256 MiB) on a download and on what it unpacks to. The
+/// largest published binary is about 105 MiB; the cap is set well above
+/// realistic growth so the guard only trips on a hostile server.
 const ASSET_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Replay-window: the bundle's signing time must lie within
@@ -3672,6 +3671,10 @@ async fn verify_and_stage_for_standalone_inner(
 /// copy is checked before it is unpacked, and the binary it unpacks to is
 /// checked against its own entry, so the audit describes what gets installed
 /// however it was downloaded.
+///
+/// A mirror may carry only the files earlier versions ask for, so a listed
+/// copy that isn't there gives way to the raw binary. One that doesn't match
+/// its digest is refused.
 async fn stage_release_binary(
     client: &reqwest::Client,
     release: &VerifiedReleaseManifest,
@@ -3680,11 +3683,21 @@ async fn stage_release_binary(
     staging_anchor: &Path,
 ) -> Result<(StagedAsset, AttestationAudit), StagingFailure> {
     let compressed_name = format!("{binary_name}.gz");
-    let staged = if release.entries.contains_key(&compressed_name) {
+    let compressed = if release.entries.contains_key(&compressed_name) {
         let mut archive = staging_anchor.as_os_str().to_owned();
         archive.push(".gz");
-        let compressed =
-            stage_listed_asset(client, version, &compressed_name, Path::new(&archive)).await?;
+        fetch_asset_to_staged_file(
+            client,
+            &github_release_download_url(version, &compressed_name),
+            ASSET_MAX_BYTES,
+            Path::new(&archive),
+        )
+        .await
+        .map_err(StagingFailure::from_asset_error)?
+    } else {
+        None
+    };
+    let staged = if let Some(compressed) = compressed {
         verify_release_asset_digest(release, compressed.sha256.clone(), &compressed_name)
             .map_err(StagingFailure::ReleaseVerification)?;
         unpack_staged_asset(
@@ -3695,29 +3708,20 @@ async fn stage_release_binary(
         )
         .map_err(StagingFailure::from_asset_error)?
     } else {
-        stage_listed_asset(client, version, binary_name, staging_anchor).await?
+        let asset_url = github_release_download_url(version, binary_name);
+        fetch_asset_to_staged_file(client, &asset_url, ASSET_MAX_BYTES, staging_anchor)
+            .await
+            .map_err(StagingFailure::from_asset_error)?
+            .ok_or_else(|| {
+                StagingFailure::ReleaseVerification(LpmError::SelfUpdate(format!(
+                    "release v{version} advertises `{binary_name}` in SHA256SUMS.txt but the asset is missing at {} — release-pipeline bug",
+                    safe_remote_label(&asset_url)
+                )))
+            })?
     };
     let audit = verify_release_asset_digest(release, staged.sha256.clone(), binary_name)
         .map_err(StagingFailure::ReleaseVerification)?;
     Ok((staged, audit))
-}
-
-async fn stage_listed_asset(
-    client: &reqwest::Client,
-    version: &str,
-    asset_name: &str,
-    staging_anchor: &Path,
-) -> Result<StagedAsset, StagingFailure> {
-    let asset_url = github_release_download_url(version, asset_name);
-    fetch_asset_to_staged_file(client, &asset_url, ASSET_MAX_BYTES, staging_anchor)
-        .await
-        .map_err(StagingFailure::from_asset_error)?
-        .ok_or_else(|| {
-            StagingFailure::ReleaseVerification(LpmError::SelfUpdate(format!(
-                "release v{version} advertises `{asset_name}` in SHA256SUMS.txt but the asset is missing at {} — release-pipeline bug",
-                safe_remote_label(&asset_url)
-            )))
-        })
 }
 
 /// Verified release binary (and platform sidecars) staged inside a private
@@ -5742,6 +5746,38 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
             !requests[0].headers.contains_key("accept-encoding"),
             "a server must not be asked to compress a release file"
         );
+    }
+
+    #[tokio::test]
+    async fn a_mirror_without_the_listed_compressed_binary_serves_the_raw_one() {
+        let compressed = gzip(b"release binary");
+        let entries: [(&str, &[u8]); 2] = [
+            (RELEASE_BINARY, b"release binary"),
+            (COMPRESSED_BINARY, &compressed),
+        ];
+        let mirror = wiremock::MockServer::start().await;
+        mount_asset(&mirror, RELEASE_BINARY, b"release binary", 1).await;
+        stage_listed_binary(&mirror, &entries, |staged, directory| {
+            let (staged, audit) = staged.expect("the raw binary has a signed digest too");
+            assert_eq!(
+                std::fs::read(staged.temporary.path()).unwrap(),
+                b"release binary"
+            );
+            assert_eq!(audit.asset_sha256, sha256_hex(b"release binary"));
+            assert_eq!(files_in(directory), 1);
+        })
+        .await;
+
+        let tampered = wiremock::MockServer::start().await;
+        mount_asset(&tampered, RELEASE_BINARY, b"another binary", 1).await;
+        stage_listed_binary(&tampered, &entries, |staged, _| {
+            let error = staged.expect_err("the raw binary is checked as well");
+            assert!(
+                format!("{error:?}").contains("SHA-256 mismatch"),
+                "{error:?}"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
