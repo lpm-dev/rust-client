@@ -221,8 +221,9 @@ impl WorkspaceLockfileCoordinator {
             match lpm_lockfile::ValidatedLockfile::read_fast(&path) {
                 Ok(lockfile) => Some(lockfile),
                 Err(error) => {
-                    if let Ok(raw) = lpm_lockfile::read_conflicted_lockfile_text(&path)
-                        && lpm_lockfile::has_git_conflict_markers(&raw)
+                    let raw_text = lpm_lockfile::read_conflicted_lockfile_text(&path).ok();
+                    if let Some(raw) = raw_text.as_deref()
+                        && lpm_lockfile::has_git_conflict_markers(raw)
                     {
                         if !allow_conflict_repair {
                             return Err(LpmError::Lockfile(format!(
@@ -233,7 +234,7 @@ impl WorkspaceLockfileCoordinator {
                         let root_pkg =
                             lpm_workspace::read_package_json(&root.join("package.json")).ok();
                         let repaired = lpm_lockfile::repair_conflicted_lockfile_with_selector(
-                            &raw,
+                            raw,
                             |importer, ours_snap, theirs_snap| {
                                 importer_side_prefers_theirs(
                                     root,
@@ -246,7 +247,7 @@ impl WorkspaceLockfileCoordinator {
                         )
                         .map_err(|repair_err| {
                             LpmError::Lockfile(format!(
-                                "failed to repair git merge conflicts in {}: {repair_err}",
+                                "failed to repair git merge conflicts in {}: {repair_err}\n  hint: run `git checkout --ours lpm.lock && lpm install` (or `--theirs`) to regenerate a clean lockfile",
                                 path.display()
                             ))
                         })?;
@@ -277,8 +278,8 @@ impl WorkspaceLockfileCoordinator {
                         }
                         Some(repaired.merged_lockfile)
                     } else if allow_conflict_repair
-                        && let Ok(raw) = lpm_lockfile::read_conflicted_lockfile_text(&path)
-                        && let Some(repaired) = lpm_lockfile::repair_clean_merged_lockfile(&raw)
+                        && let Some(raw) = raw_text.as_deref()
+                        && let Some(repaired) = lpm_lockfile::repair_clean_merged_lockfile(raw)
                             .map_err(|repair_err| {
                                 LpmError::Lockfile(format!(
                                     "failed to read workspace lockfile {}: {repair_err}",
