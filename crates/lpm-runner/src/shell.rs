@@ -1287,6 +1287,81 @@ pub fn reach_directory_through_drive(
     )?)
 }
 
+/// Finds the shell the user chose for the scripts of a directory.
+/// Whether a setting has the values of the variables it refers to, which can
+/// be secrets.
+#[derive(Clone, Copy)]
+pub enum Expansion {
+    Expanded,
+    AsWritten,
+}
+
+type ScriptShellLookup = fn(&Path, Expansion) -> Option<String>;
+
+static SCRIPT_SHELL_LOOKUP: std::sync::OnceLock<ScriptShellLookup> = std::sync::OnceLock::new();
+
+/// Sets how scripts find the shell npm's `script-shell` names. Without one,
+/// they run in the platform's.
+pub fn set_script_shell_lookup(lookup: ScriptShellLookup) {
+    let _ = SCRIPT_SHELL_LOOKUP.set(lookup);
+}
+
+/// The shell chosen for scripts in `directory`, or `None` for the platform's.
+/// A bare name is found on LPM's own `PATH`, never among the project's tools.
+pub fn script_shell(directory: &Path) -> Result<Option<PathBuf>, LpmError> {
+    let Some(chosen) = SCRIPT_SHELL_LOOKUP
+        .get()
+        .and_then(|lookup| lookup(directory, Expansion::Expanded))
+    else {
+        return Ok(None);
+    };
+    #[cfg(windows)]
+    {
+        let name = Path::new(&chosen).file_name().unwrap_or_default();
+        if name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe") {
+            return Ok(None);
+        }
+    }
+    let shell = Path::new(&chosen);
+    let found = if shell.components().count() > 1 {
+        let shell = directory.join(shell);
+        can_run(&shell).then_some(shell)
+    } else {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .filter(|directory| directory.is_absolute())
+                .flat_map(|directory| {
+                    let name = directory.join(shell);
+                    let with_extension = name.with_extension("exe");
+                    [Some(name), cfg!(windows).then_some(with_extension)]
+                })
+                .flatten()
+                .find(|candidate| can_run(candidate))
+        })
+    };
+    found.map(Some).ok_or_else(|| {
+        let written = SCRIPT_SHELL_LOOKUP
+            .get()
+            .and_then(|lookup| lookup(directory, Expansion::AsWritten))
+            .unwrap_or_default();
+        LpmError::Script(format!(
+            "the shell {} that script-shell names in .npmrc was not found, or is not executable",
+            sanitize_terminal_inline(&written)
+        ))
+    })
+}
+
+fn can_run(program: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        unix_path_is_executable(program)
+    }
+    #[cfg(not(unix))]
+    {
+        program.is_file()
+    }
+}
+
 /// Explicit `argv[0]` set by [`shell_process`] on macOS so the PTY interposer's
 /// `execve` preserves POSIX `/bin/sh` mode when running `/bin/bash`.
 #[cfg_attr(
@@ -1316,6 +1391,22 @@ pub(crate) fn prepare_shell_command_with_extra_args(
     raw_command: &str,
     extra_args: &[String],
 ) -> Result<PreparedCommand, LpmError> {
+    if let Some(shell) = script_shell(cmd.cwd)? {
+        let mut command = Command::new(shell);
+        command.arg("-c").arg(cmd.command);
+        configure_command_env(
+            &mut command,
+            cmd.cwd,
+            cmd.path,
+            cmd.envs,
+            cmd.remove_envs,
+            false,
+        );
+        return Ok(PreparedCommand {
+            command,
+            arg0: None,
+        });
+    }
     if let Some(prepared) = try_prepare_direct_command(
         raw_command,
         extra_args,

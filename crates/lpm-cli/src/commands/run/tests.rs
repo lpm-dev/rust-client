@@ -70,22 +70,6 @@ fn workspace_member_header_formats_as_slim_detail_row() {
 
 // --- transitive skip propagation ---
 
-/// Helper matching the skip-check logic in `run_tasks_parallel`.
-fn should_skip_task(
-    task_name: &str,
-    tasks: &std::collections::HashMap<String, lpm_runner::lpm_json::TaskConfig>,
-    failed_tasks: &HashSet<String>,
-) -> bool {
-    if let Some(tc) = tasks.get(task_name) {
-        tc.depends_on
-            .iter()
-            .filter(|d| !d.starts_with('^'))
-            .any(|d| failed_tasks.contains(d.as_str()))
-    } else {
-        failed_tasks.contains(task_name)
-    }
-}
-
 #[test]
 fn transitive_skip_propagation() {
     // Chain: A depends on B, B depends on C. C fails.
@@ -110,13 +94,21 @@ fn transitive_skip_propagation() {
     failed_tasks.insert("C".into());
 
     // B should be skipped (depends on C which failed)
-    assert!(should_skip_task("B", &tasks, &failed_tasks));
+    assert!(super::parallel::is_blocked_by_a_failure(
+        "B",
+        &tasks,
+        &failed_tasks
+    ));
 
     // After marking B as skipped, add it to failed_tasks (the fix)
     failed_tasks.insert("B".into());
 
     // A should now also be skipped (depends on B which is in failed_tasks)
-    assert!(should_skip_task("A", &tasks, &failed_tasks));
+    assert!(super::parallel::is_blocked_by_a_failure(
+        "A",
+        &tasks,
+        &failed_tasks
+    ));
 }
 
 #[test]
@@ -132,7 +124,11 @@ fn no_skip_when_deps_ok() {
     tasks.insert("B".into(), lpm_runner::lpm_json::TaskConfig::default());
 
     let failed_tasks: HashSet<String> = HashSet::new();
-    assert!(!should_skip_task("A", &tasks, &failed_tasks));
+    assert!(!super::parallel::is_blocked_by_a_failure(
+        "A",
+        &tasks,
+        &failed_tasks
+    ));
 }
 
 // Selection logic itself lives in `crate::workspace_select` and is tested there.
@@ -1119,4 +1115,81 @@ fn truncate_output_preserves_unicode_at_the_byte_limit() {
     let result = truncate_output(output);
     assert!(result.starts_with(&"a".repeat(MAX_CAPTURED_OUTPUT - 1)));
     assert!(result.contains("output truncated"));
+}
+
+#[test]
+fn parallel_scheduler_preserves_plan_order_and_propagates_transitive_skips() {
+    use super::format::TaskOutputPolicy;
+    use super::parallel::{TaskStart, run_tasks_parallel};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"sched-test","version":"1.0.0","scripts":{"a":"exit 1","b":"true","c":"true","d":"true","e":"true"}}"#,
+    )
+    .unwrap();
+
+    let mut tasks = std::collections::HashMap::new();
+    tasks.insert(
+        "c".into(),
+        lpm_runner::lpm_json::TaskConfig {
+            depends_on: vec!["a".into()],
+            ..Default::default()
+        },
+    );
+    tasks.insert(
+        "d".into(),
+        lpm_runner::lpm_json::TaskConfig {
+            depends_on: vec!["c".into()],
+            ..Default::default()
+        },
+    );
+    tasks.insert(
+        "e".into(),
+        lpm_runner::lpm_json::TaskConfig {
+            depends_on: vec!["b".into()],
+            ..Default::default()
+        },
+    );
+
+    let levels = vec![
+        vec!["a".into(), "b".into()],
+        vec!["c".into(), "e".into()],
+        vec!["d".into()],
+    ];
+    let requested = vec!["d".into(), "e".into()];
+    let scripts = pkg_scripts_at(dir.path());
+    let report = run_tasks_parallel(
+        dir.path(),
+        None,
+        &std::collections::HashMap::new(),
+        &levels,
+        TaskStart::WhenReady {
+            requested: &requested,
+        },
+        &[],
+        None,
+        true,
+        false,
+        true,
+        &tasks,
+        None,
+        TaskOutputPolicy::standalone_unreported(true),
+        &Unknown,
+        scripts.as_ref(),
+        &std::collections::HashSet::new(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let results = report.results();
+    let names: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["a", "b", "c", "e", "d"]);
+    assert!(!results[0].success && !results[0].skipped);
+    assert!(results[1].success && !results[1].skipped);
+    assert!(!results[2].success && results[2].skipped);
+    assert!(results[3].success && !results[3].skipped);
+    assert!(!results[4].success && results[4].skipped);
 }

@@ -3149,7 +3149,9 @@ pub struct TaskConfig {
     #[serde(default)]
     pub outputs: Vec<String>,
 
-    /// Input globs that invalidate cache. Empty lists use the documented project defaults.
+    /// Input globs that invalidate cache. An empty list covers every file of
+    /// the package that Git doesn't ignore, and everything in its source
+    /// folders (such as `src` and `lib`), except its tasks' outputs.
     #[serde(default)]
     pub inputs: Vec<String>,
 
@@ -3182,29 +3184,6 @@ pub struct TaskConfig {
     #[schemars(skip)]
     pub inherited_depends_on: bool,
 }
-
-const DEFAULT_TASK_INPUTS: &[&str] = &[
-    "src/**",
-    "lib/**",
-    "app/**",
-    "pages/**",
-    "components/**",
-    "scripts/**",
-    "bin/**",
-    "*.js",
-    "*.cjs",
-    "*.mjs",
-    "*.ts",
-    "*.tsx",
-    "*.jsx",
-    "package.json",
-    "lpm.json",
-    "tsconfig.json",
-    "tsconfig.*.json",
-    "*.config.js",
-    "*.config.ts",
-    "*.config.mjs",
-];
 
 /// Tracks which fields of a [`TaskConfig`] were explicitly present in JSON
 /// so workspace-member overrides can distinguish an explicit `false` or `[]`
@@ -3335,35 +3314,6 @@ impl TaskConfig {
     #[inline]
     pub fn is_cache_portable(&self) -> bool {
         self.cache_portable.unwrap_or(true)
-    }
-
-    /// Get the effective inputs globs (defaults to common source dirs + config files if empty).
-    ///
-    /// A default input tree that this task declares as an output tree, such as
-    /// `lib/**` for `tsc --outDir lib`, is left out: those files are the task's
-    /// results, and hashing them would change the key every time it runs.
-    pub fn effective_inputs(&self) -> Vec<String> {
-        if !self.inputs.is_empty() {
-            return self.inputs.clone();
-        }
-        DEFAULT_TASK_INPUTS
-            .iter()
-            .filter(|pattern| !self.declares_output_tree(pattern))
-            .map(|pattern| (*pattern).to_owned())
-            .collect()
-    }
-
-    fn declares_output_tree(&self, input_tree: &str) -> bool {
-        let Some(directory) = input_tree.strip_suffix("/**") else {
-            return false;
-        };
-        self.outputs.iter().any(|output| {
-            let output = output.trim_start_matches("./");
-            output
-                .strip_suffix("/**")
-                .or_else(|| output.strip_suffix("/**/*"))
-                .is_some_and(|tree| tree.trim_end_matches('/') == directory)
-        })
     }
 
     /// Whether this task has upstream dependencies (`^` prefix).
@@ -4524,65 +4474,6 @@ mod tests {
     }
 
     #[test]
-    fn task_config_effective_inputs_default() {
-        let t = TaskConfig::default();
-        let inputs = t.effective_inputs();
-        assert!(inputs.contains(&"src/**".to_string()));
-        assert!(inputs.contains(&"package.json".to_string()));
-        assert!(inputs.contains(&"*.js".to_string()));
-        assert!(inputs.contains(&"lpm.json".to_string()));
-    }
-
-    #[test]
-    fn default_inputs_leave_out_a_tree_the_task_declares_as_output() {
-        let t = TaskConfig {
-            outputs: vec!["lib/**".into(), "./bin/**/*".into()],
-            ..Default::default()
-        };
-
-        let inputs = t.effective_inputs();
-
-        assert!(!inputs.contains(&"lib/**".to_string()));
-        assert!(!inputs.contains(&"bin/**".to_string()));
-        assert!(inputs.contains(&"src/**".to_string()));
-        assert!(inputs.contains(&"*.js".to_string()));
-    }
-
-    #[test]
-    fn default_inputs_keep_a_tree_when_only_some_of_its_files_are_outputs() {
-        let t = TaskConfig {
-            outputs: vec!["src/**/*.js".into(), "lib/index.js".into()],
-            ..Default::default()
-        };
-
-        let inputs = t.effective_inputs();
-
-        assert!(inputs.contains(&"src/**".to_string()));
-        assert!(inputs.contains(&"lib/**".to_string()));
-    }
-
-    #[test]
-    fn explicit_inputs_are_kept_even_when_they_overlap_outputs() {
-        let t = TaskConfig {
-            inputs: vec!["lib/**".into()],
-            outputs: vec!["lib/**".into()],
-            ..Default::default()
-        };
-
-        assert_eq!(t.effective_inputs(), vec!["lib/**"]);
-    }
-
-    #[test]
-    fn task_config_effective_inputs_custom() {
-        let t = TaskConfig {
-            inputs: vec!["custom/**".into()],
-            ..Default::default()
-        };
-        let inputs = t.effective_inputs();
-        assert_eq!(inputs, vec!["custom/**"]);
-    }
-
-    #[test]
     fn read_lpm_json_with_services() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
@@ -5094,33 +4985,6 @@ mod tests {
         // but they should not appear as valid upstream either.
         // local_deps should only return "lint"
         assert_eq!(t.local_deps(), vec!["lint"]);
-    }
-
-    // effective_inputs() should include config files
-    #[test]
-    fn effective_inputs_includes_config_files() {
-        let t = TaskConfig::default();
-        let inputs = t.effective_inputs();
-        assert!(
-            inputs.contains(&"tsconfig.json".to_string()),
-            "missing tsconfig.json"
-        );
-        assert!(
-            inputs.contains(&"tsconfig.*.json".to_string()),
-            "missing tsconfig.*.json"
-        );
-        assert!(
-            inputs.contains(&"*.config.js".to_string()),
-            "missing *.config.js"
-        );
-        assert!(
-            inputs.contains(&"*.config.ts".to_string()),
-            "missing *.config.ts"
-        );
-        assert!(
-            inputs.contains(&"*.config.mjs".to_string()),
-            "missing *.config.mjs"
-        );
     }
 
     // ── HTTPS auto-detection from lpm.json ──

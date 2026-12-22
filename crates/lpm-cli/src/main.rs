@@ -462,6 +462,19 @@ fn main() -> Result<()> {
     commands::install::register_allocator_trimmer(trim_allocator_after_phase);
     commands::install_host::register();
     install_masking_panic_hook();
+    lpm_runner::shell::set_script_shell_lookup(|directory, expansion| {
+        let read = match expansion {
+            lpm_runner::shell::Expansion::Expanded => lpm_registry::NpmrcConfig::read_setting,
+            lpm_runner::shell::Expansion::AsWritten => {
+                lpm_registry::NpmrcConfig::setting_as_written
+            }
+        };
+        read(
+            directory,
+            lpm_common::npm_home_dir().as_deref(),
+            "script-shell",
+        )
+    });
 
     // dhat profiler must be the first live value because it instruments the
     // allocator for the whole process and flushes when dropped.

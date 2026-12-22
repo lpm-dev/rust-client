@@ -118,6 +118,9 @@ fn checkout(server: &MockServer, cache_portable: Option<bool>) -> TempProject {
     let project = TempProject::empty(
         r#"{"name":"portable-build","version":"1.0.0","scripts":{"build":"node build.js"}}"#,
     );
+    // A repository, so that the root's rules reach workspace members too.
+    std::fs::create_dir(project.path().join(".git")).unwrap();
+    project.write_file(".gitignore", "executed-marker\ncontext.json\n");
     project.write_file("build.js", BUILD_SCRIPT);
     project.write_file("src/value.txt", "portable-output");
     let mut task = serde_json::json!({"cache": true, "cacheEnv": [], "outputs": ["dist/**"]});

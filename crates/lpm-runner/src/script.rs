@@ -144,7 +144,6 @@ fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
 }
 
 /// Append `arg` to `command` in single quotes, so `sh -c` takes it as data.
-#[cfg(not(windows))]
 fn push_posix_quoted_arg(command: &mut String, arg: &str) {
     command.push('\'');
     for character in arg.chars() {
@@ -967,9 +966,12 @@ pub fn assemble_shell_command(
     if extra_args.is_empty() {
         return Ok(script_cmd.to_string());
     }
-    // Finding the receiver looks for files along PATH, so once per command.
+    // Finding the receiver looks for files along PATH, so once per command. A
+    // shell the user chose in place of cmd.exe reads arguments as `sh` does.
     #[cfg(windows)]
-    let receiver = windows_argument_receiver(script_cmd, project_dir, path, envs);
+    let receiver = crate::shell::script_shell(project_dir)?
+        .is_none()
+        .then(|| windows_argument_receiver(script_cmd, project_dir, path, envs));
     #[cfg(not(windows))]
     let _ = (project_dir, path, envs);
     let mut full_command = String::with_capacity(
@@ -979,8 +981,10 @@ pub fn assemble_shell_command(
     for arg in extra_args {
         full_command.push(' ');
         #[cfg(windows)]
-        full_command.push_str(&windows_shell_quote_arg(arg, receiver)?);
-        #[cfg(not(windows))]
+        if let Some(receiver) = receiver {
+            full_command.push_str(&windows_shell_quote_arg(arg, receiver)?);
+            continue;
+        }
         push_posix_quoted_arg(&mut full_command, arg);
     }
     Ok(full_command)

@@ -13,17 +13,20 @@ use lpm_registry::RegistryClient;
 use crate::commands::install::{RelinkSkip, Relinked};
 use crate::install_ui;
 
-/// Whether running any of `tasks` in the project at `project_dir` can call
-/// for a refresh: its workspace lists one of them. Reads only the workspace
-/// root's settings.
-pub(super) fn may_follow(project_dir: &Path, tasks: &[&str]) -> bool {
-    listed_script(project_dir, tasks).is_some()
+/// Whether running any of `tasks` in a project of the workspace with `root`
+/// for its manifest can call for a refresh: the workspace lists one of them.
+pub(super) fn may_follow(root: Option<&lpm_workspace::PackageJson>, tasks: &[&str]) -> bool {
+    root.is_some_and(|root| listed_among(root, tasks).is_some())
 }
 
 fn listed_script(project_dir: &Path, tasks: &[&str]) -> Option<String> {
     let (_, root) = crate::workspace_discovery_cache::find_workspace_root_package(project_dir)
         .ok()
         .flatten()?;
+    listed_among(&root, tasks)
+}
+
+fn listed_among(root: &lpm_workspace::PackageJson, tasks: &[&str]) -> Option<String> {
     let listed = root.sync_injected_deps_after_scripts();
     tasks
         .iter()
@@ -787,14 +790,18 @@ mod tests {
 
     #[test]
     fn only_a_listed_task_can_call_for_a_refresh() {
-        let dir = workspace(LISTED);
-        let lib = dir.path().join("packages/lib");
-        assert!(may_follow(&lib, &["test", "compile"]));
-        assert!(!may_follow(&lib, &["test", "lint"]));
-        assert!(!may_follow(
-            &workspace("").path().join("packages/lib"),
-            &["build"]
-        ));
+        let may_follow = |settings: &str, tasks: &[&str]| {
+            let dir = workspace(settings);
+            let (_, root) =
+                lpm_workspace::find_workspace_root_package(&dir.path().join("packages/lib"))
+                    .unwrap()
+                    .unwrap();
+            may_follow(Some(&root), tasks)
+        };
+        assert!(may_follow(LISTED, &["test", "compile"]));
+        assert!(!may_follow(LISTED, &["test", "lint"]));
+        assert!(!may_follow("", &["build"]));
+        assert!(!super::may_follow(None, &["build"]));
     }
 
     #[test]
@@ -805,7 +812,6 @@ mod tests {
             "package.json",
             r#"{ "name": "solo", "lpm": { "syncInjectedDepsAfterScripts": ["build"] } }"#,
         );
-        assert!(!may_follow(dir.path(), &["build"]));
         assert!(InjectedCopyRefresh::after(dir.path(), &["build"]).is_none());
     }
 

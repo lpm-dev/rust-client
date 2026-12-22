@@ -20,6 +20,7 @@ rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 globset = { workspace = true }
+ignore = { workspace = true }
 tar = { workspace = true }
 zstd = { workspace = true }
 glob = { workspace = true }

@@ -5,7 +5,7 @@ use super::cache::{
 use super::format::{
     TaskResult, TaskRunReport, format_run_failure_detail, format_workspace_member_scripts_header,
 };
-use super::parallel::run_tasks_parallel;
+use super::parallel::{TaskStart, run_tasks_parallel};
 use super::runtime::{
     ensure_runtime, validate_runtime_requirements_with_cache_and_root_constraints,
 };
@@ -1272,11 +1272,17 @@ fn run_workspace_package(
                 .collect::<Vec<_>>();
             &serial_levels
         };
+        let start = if parallel {
+            TaskStart::WhenReady { requested: scripts }
+        } else {
+            TaskStart::OneByOne
+        };
         run_tasks_parallel(
             member_dir,
             workspace_contract,
             workspace_dependency_identities,
             execution_levels,
+            start,
             extra_args,
             env_mode,
             continue_on_error,
@@ -1290,6 +1296,7 @@ fn run_workspace_package(
             initially_failed_tasks,
             session,
             Some(member_name),
+            None,
         )
     } else {
         let topo_order = &member_task_plan.sequential_tasks;
@@ -1309,6 +1316,7 @@ fn run_workspace_package(
             Some(&member_task_config.package_scripts),
             initially_failed_tasks,
             session,
+            None,
         )
     }
 }

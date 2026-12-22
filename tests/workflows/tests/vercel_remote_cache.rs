@@ -154,6 +154,7 @@ fn vercel_project() -> TempProject {
         }
     }"#,
     );
+    project.write_file(".gitignore", "executed-marker\n");
     project.write_file(
         "lpm.json",
         r#"{

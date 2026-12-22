@@ -16,6 +16,7 @@ use super::task::{
 use crate::install_ui;
 use lpm_common::LpmError;
 use lpm_runner::bin_path::ManagedRuntimeHint;
+use lpm_runner::execution::ExecutionSignals;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -37,6 +38,7 @@ pub(super) fn run_tasks_sequential(
     pkg_scripts: Option<&HashMap<String, String>>,
     initially_failed_tasks: &HashSet<String>,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    stop: Option<&ExecutionSignals>,
 ) -> Result<TaskRunReport, LpmError> {
     let env_access = lpm_runner::env_access::EnvAccessScope::current_or_new();
     let _env_access_binding = env_access.bind();
@@ -57,7 +59,7 @@ pub(super) fn run_tasks_sequential(
                     .any(|dependency| failed_tasks.contains(dependency.as_str()))
             });
 
-        if deps_failed {
+        if deps_failed || stop.is_some_and(ExecutionSignals::is_stopped) {
             results.push(TaskResult {
                 name: script.clone(),
                 success: false,
