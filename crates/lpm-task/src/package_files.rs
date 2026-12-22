@@ -689,11 +689,65 @@ pub(crate) fn package_files(root: &Path, outputs: &[String]) -> Result<PackageFi
     Walk {
         root,
         outputs: OutputGlobs::new(outputs).map_err(LpmError::Task)?,
+        enters_other_packages: true,
         ignore: OuterIgnore::load(root),
         found: PackageFiles::default(),
         linked_directories: Vec::new(),
     }
     .run()
+}
+
+/// The files of the package in `root` that Git tracks or doesn't ignore,
+/// relative to it and without those below its links. Nested packages are left
+/// out.
+pub fn own_files(root: &Path) -> Result<Vec<PathBuf>, LpmError> {
+    let root = root
+        .canonicalize()
+        .map_err(|error| unreadable(root, &error))?;
+    let walk = Walk {
+        root: &root,
+        outputs: OutputGlobs::new(&[]).map_err(LpmError::Task)?,
+        enters_other_packages: false,
+        ignore: OuterIgnore::load(&root),
+        found: PackageFiles::default(),
+        linked_directories: Vec::new(),
+    };
+    let walked = walk.visit()?;
+    let mut files = walked.files;
+    files.extend(walked.dotenv);
+    let mut is_other_package: HashMap<PathBuf, bool> = HashMap::new();
+    for tracked in walk.tracked_among(&walked.ignored) {
+        let is_in_other_package = tracked
+            .ancestors()
+            .skip(1)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .any(|folder| {
+                *is_other_package
+                    .entry(folder.to_path_buf())
+                    .or_insert_with(|| {
+                        let manifest = root.join(folder).join("package.json");
+                        manifest.is_file() && names_a_package(&manifest)
+                    })
+            });
+        if !is_in_other_package
+            && std::fs::symlink_metadata(root.join(&tracked)).is_ok_and(|found| found.is_file())
+        {
+            files.push(tracked);
+        }
+    }
+    Ok(files)
+}
+
+/// Whether a manifest is a package's own. One without a name only sets how the
+/// files beside it load, such as their module type.
+fn names_a_package(manifest: &Path) -> bool {
+    lpm_common::read_file_capped(manifest, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES).map_or(
+        true,
+        |content| {
+            serde_json::from_slice::<serde_json::Value>(lpm_common::strip_utf8_bom_bytes(&content))
+                .map_or(true, |manifest| manifest.get("name").is_some())
+        },
+    )
 }
 
 /// Beyond this many files behind its links, listing and hashing them on every
@@ -707,6 +761,7 @@ const PARALLEL_WALK_DIR_THRESHOLD: usize = 4;
 struct Walk<'a> {
     root: &'a Path,
     outputs: OutputGlobs,
+    enters_other_packages: bool,
     ignore: OuterIgnore,
     found: PackageFiles,
     /// Links to a directory, with where each leads.
@@ -739,7 +794,15 @@ impl WalkChunk {
 }
 
 impl Walk<'_> {
-    fn run(mut self) -> Result<PackageFiles, LpmError> {
+    /// Whether a folder below the root holds a package the walk stays out of.
+    fn stays_out_of(&self, folder: &Path, depth: usize, has_manifest: bool) -> bool {
+        !self.enters_other_packages
+            && depth > 0
+            && has_manifest
+            && names_a_package(&folder.join("package.json"))
+    }
+
+    fn visit(&self) -> Result<WalkChunk, LpmError> {
         let mut full_path = self.root.to_path_buf();
         let mut relative = PathBuf::new();
         let mut local_rules = Vec::new();
@@ -770,7 +833,6 @@ impl Walk<'_> {
                 &mut local_rules,
                 &mut chunk,
             )?;
-            self.found.pre_statted = chunk.pre_statted;
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -783,25 +845,37 @@ impl Walk<'_> {
                 &mut chunk,
             )?;
         }
+        Ok(chunk)
+    }
+
+    /// What Git tracks of the files and folders its rules ignore.
+    fn tracked_among(&self, ignored: &[PathBuf]) -> Vec<PathBuf> {
+        if ignored.is_empty() {
+            return Vec::new();
+        }
+        let Some((package, tracked)) = self.ignore.repository_index() else {
+            return Vec::new();
+        };
+        ignored
+            .iter()
+            .flat_map(|relative| tracked.at_or_below(&package.join(relative)))
+            .filter_map(|path| Some(path.strip_prefix(package).ok()?.to_path_buf()))
+            .collect()
+    }
+
+    fn run(mut self) -> Result<PackageFiles, LpmError> {
+        let chunk = self.visit()?;
+        #[cfg(target_os = "macos")]
+        {
+            self.found.pre_statted = chunk.pre_statted;
+        }
         self.found.files = chunk.files;
         self.found.dotenv = chunk.dotenv;
         for link in chunk.symlinks {
             self.follow_link(link)?;
         }
-        if !chunk.ignored.is_empty()
-            && let Some((package, tracked)) = self.ignore.repository_index()
-        {
-            let mut tracked_paths = Vec::new();
-            for relative in chunk.ignored {
-                for path in tracked.at_or_below(&package.join(&relative)) {
-                    if let Ok(stripped) = path.strip_prefix(package) {
-                        tracked_paths.push(stripped.to_path_buf());
-                    }
-                }
-            }
-            for tracked_path in tracked_paths {
-                self.add_tracked(tracked_path)?;
-            }
+        for tracked in self.tracked_among(&chunk.ignored) {
+            self.add_tracked(tracked)?;
         }
         self.follow_linked_directories()?;
         self.found.has_private_dotenv_files = !self.found.dotenv.is_empty()
@@ -842,6 +916,10 @@ impl Walk<'_> {
                 chunk,
             );
         };
+        let has_manifest = entries.iter().any(|entry| entry.name == "package.json");
+        if self.stays_out_of(full_path, depth, has_manifest) {
+            return Ok(());
+        }
         let has_gitignore = entries.iter().any(|entry| entry.name == ".gitignore");
         let pushed_rules = if !in_source_folder
             && has_gitignore
@@ -986,16 +1064,19 @@ impl Walk<'_> {
             std::fs::read_dir(&*full_path).map_err(|error| unreadable(full_path, &error))?;
         let mut entries = Vec::new();
         let mut has_gitignore = false;
+        let mut has_manifest = false;
         for entry in read_dir {
             let entry = entry.map_err(|error| unreadable(full_path, &error))?;
             let name = entry.file_name();
             let kind = entry
                 .file_type()
                 .map_err(|error| unreadable(&entry.path(), &error))?;
-            if name == ".gitignore" {
-                has_gitignore = true;
-            }
+            has_gitignore |= name == ".gitignore";
+            has_manifest |= name == "package.json";
             entries.push((name, kind));
+        }
+        if self.stays_out_of(full_path, depth, has_manifest) {
+            return Ok(());
         }
 
         let pushed_rules = if !in_source_folder

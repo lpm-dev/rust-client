@@ -7,7 +7,7 @@ use futures::stream::{self, StreamExt};
 pub use lpm_ast::{
     ImportVerification, PhantomDepResult, PhantomImport, ProjectAliases, SourceImport,
     SourcePathFilter, UnresolvedImport, analyze_phantom_deps_from_imports, detect_phantom_deps,
-    detect_phantom_deps_from_imports, extract_package_name, extract_package_name_str,
+    detect_phantom_deps_from_imports, extract_package_name, extract_package_name_str, parse_jsonc,
     scan_dependency_imports_checked, scan_source_imports, scan_source_imports_cancellable,
     scan_source_imports_checked, verify_imports, verify_imports_from_imports,
 };
