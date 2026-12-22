@@ -1725,7 +1725,7 @@ pub fn run_services_with_config(
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 crate::shell::strip_inherited_env_hooks(&mut cmd);
                 crate::shell::strip_command_env_keys(&mut cmd, env.stripped_vault_keys());
-                cmd.envs(env.vars());
+                cmd.envs(&*env.vars_for(project_dir, &cwd, &service_command));
                 cmd.env(crate::passive_session::LPM_NO_SESSION_ENV, "1");
 
                 let mut child = spawn_service_command_with(

@@ -884,7 +884,7 @@ fn start_restart_service(
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     crate::shell::strip_inherited_env_hooks(&mut command);
     crate::shell::strip_command_env_keys(&mut command, env.stripped_vault_keys());
-    command.envs(env.vars());
+    command.envs(&*env.vars_for(context.project_dir, &cwd, &service_command));
     command.env(crate::passive_session::LPM_NO_SESSION_ENV, "1");
 
     let mut new_child = match super::spawn_service_command_with(

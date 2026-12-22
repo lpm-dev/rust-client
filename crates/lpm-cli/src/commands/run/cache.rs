@@ -359,6 +359,7 @@ fn effective_cache_inputs(
         globs: inputs,
         package_files_except,
         dotenv_files: true,
+        env_files: Vec::new(),
     }
 }
 
@@ -567,6 +568,10 @@ fn compute_non_fs_contract_digest(
     hasher.update((cache_inputs.globs.len() as u64).to_le_bytes());
     for glob in &cache_inputs.globs {
         hash_field(&mut hasher, glob.as_bytes());
+    }
+    hasher.update((cache_inputs.env_files.len() as u64).to_le_bytes());
+    for file in &cache_inputs.env_files {
+        hash_field(&mut hasher, file.as_os_str().as_encoded_bytes());
     }
     match &cache_inputs.package_files_except {
         Some(except) => {
@@ -952,7 +957,27 @@ fn evaluate_non_fs_cache_contract(
         .map(|(name, value)| (name.into(), value.into()))
         .collect();
 
-    let cache_inputs = effective_cache_inputs(&task_config, config_ref);
+    let mut cache_inputs = effective_cache_inputs(&task_config, config_ref);
+    let hook = |prefix: &str| {
+        let package = package.as_ref()?;
+        Some(
+            package
+                .scripts
+                .get(&format!("{prefix}{script_name}"))?
+                .as_str(),
+        )
+    };
+    let commands: Vec<(&str, &[String])> = hook("pre")
+        .map(|script| (script, &[][..]))
+        .into_iter()
+        .chain([(command.as_str(), extra_args)])
+        .chain(hook("post").map(|script| (script, &[][..])))
+        .collect();
+    cache_inputs.env_files = lpm_runner::env_file_tools::variable_sources(
+        &commands,
+        project_dir,
+        lpm_runner::dotenv::env_map_get(&env_vars, "NODE_ENV").cloned(),
+    );
     let schema_snapshot = config_ref.and_then(|config| config.env_schema_resolution.clone());
     if let Some(snapshot) = &schema_snapshot {
         snapshot

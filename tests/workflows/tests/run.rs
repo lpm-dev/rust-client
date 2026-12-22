@@ -10965,6 +10965,11 @@ fn the_contents_of_env_files_leave_no_digest_in_the_cache_folder() {
     project.write_file(".env.production", "SECRET=guessable");
     project.write_file(".ENV.staging", "SECRET=shouted");
     project.write_file(".npmrc", "//registry.example.com/:_authToken=dummy");
+    project.write_file("secrets.conf", "SECRET=named");
+    project.write_file(
+        "package.json",
+        r#"{"name":"gathering","version":"1.0.0","scripts":{"build":"node --env-file=secrets.conf src/build.js"}}"#,
+    );
     project.write_file("src/other.txt", "ordinary");
     // Only files unchanged for a while have their digest kept.
     std::thread::sleep(std::time::Duration::from_millis(2_200));
@@ -10992,6 +10997,7 @@ fn the_contents_of_env_files_leave_no_digest_in_the_cache_folder() {
     assert!(kept("ordinary"), "digests of other inputs are kept");
     assert!(!kept("SECRET=guessable"));
     assert!(!kept("SECRET=shouted"));
+    assert!(!kept("SECRET=named"));
     assert!(!kept("//registry.example.com/:_authToken=dummy"));
 }
 
@@ -11408,4 +11414,422 @@ fn a_build_that_read_an_input_before_it_was_put_back_is_not_cached() {
 
     assert!(printed.contains("src/in.txt changed while"), "{printed}");
     assert!(!run_build(&project).contains("restored from cache"));
+}
+
+/// Loads `.env`, `.env.local` and `.env.<mode>` as Vite, Next and Vitest do:
+/// never replacing a variable it was started with, and Vite and Vitest only
+/// names that start with `VITE_`. Records the values it ends up with, and the
+/// names it was started with.
+const ENV_FILE_TOOL: &str = r#"const fs = require('fs');
+const tool = require('path').basename(__filename, '.js');
+const words = process.argv.slice(2);
+const mode = words.includes('--mode') ? words[words.indexOf('--mode') + 1]
+  : words.includes('build') ? 'production'
+  : tool === 'vitest' ? 'test' : 'development';
+const files = ['.env', '.env.local', `.env.${mode}`].filter((file) => fs.existsSync(file));
+const loaded = {};
+for (const file of files)
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    const at = line.indexOf('=');
+    if (at > 0 && (tool === 'next' || line.startsWith('VITE_'))) loaded[line.slice(0, at)] = line.slice(at + 1);
+  }
+const names = ['VITE_API', 'VITE_URL', 'VITE_ONLY', 'SECRET'];
+const values = Object.fromEntries(names.map((name) => [name, process.env[name] ?? loaded[name]]));
+fs.mkdirSync('.lpm', { recursive: true });
+fs.writeFileSync('.lpm/seen.json', JSON.stringify({ ...values, given: names.filter((name) => name in process.env) }));
+"#;
+
+fn env_file_project(scripts: &str) -> TempProject {
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"env-files","version":"1.0.0","scripts":{scripts}}}"#
+    ));
+    for tool in ["vite", "vitest", "next"] {
+        project.write_file(
+            &format!("tools/node_modules/{tool}/{tool}.js"),
+            ENV_FILE_TOOL,
+        );
+    }
+    project.write_file(
+        ".env",
+        "VITE_API=base\nVITE_URL=https://${HOST}/v1\nVITE_ONLY=base\nSECRET=base\n",
+    );
+    project.write_file(
+        ".env.production",
+        "VITE_API=production\nSECRET=production\n",
+    );
+    project.write_file(".env.test", "VITE_API=test\nSECRET=test\n");
+    project
+}
+
+fn seen(project: &TempProject) -> serde_json::Value {
+    serde_json::from_str(&project.read_file(".lpm/seen.json")).unwrap()
+}
+
+const VITE_BUILD: &str = r#"{"go":"node tools/node_modules/vite/vite.js build"}"#;
+
+#[test]
+fn a_tool_that_loads_env_files_by_mode_gets_the_value_of_its_own_mode() {
+    for (case, script, expected) in [
+        (
+            "Vite builds for production, and doesn't load the secret",
+            "node tools/node_modules/vite/vite.js build",
+            serde_json::json!({"VITE_API": "production", "SECRET": "base", "given": ["VITE_ONLY", "SECRET"]}),
+        ),
+        (
+            "Next loads every name",
+            "node -e 0 && node tools/node_modules/next/next.js build",
+            serde_json::json!({"VITE_API": "production", "SECRET": "production", "given": ["VITE_ONLY"]}),
+        ),
+        (
+            "Vitest runs in the test mode",
+            "node tools/node_modules/vitest/vitest.js run",
+            serde_json::json!({"VITE_API": "test", "SECRET": "base", "given": ["VITE_ONLY", "SECRET"]}),
+        ),
+        (
+            "a folder change of a subshell ends with it",
+            "(cd tools && node -e 0) && node tools/node_modules/next/next.js build",
+            serde_json::json!({"VITE_API": "production", "SECRET": "production", "given": ["VITE_ONLY"]}),
+        ),
+        (
+            "a mode without a file",
+            "node tools/node_modules/vite/vite.js build --mode staging",
+            serde_json::json!({"VITE_API": "base", "SECRET": "base", "given": ["VITE_API", "VITE_ONLY", "SECRET"]}),
+        ),
+    ] {
+        for flags in [&[][..], &["--stream"][..], &["--json"][..]] {
+            let project = env_file_project(&serde_json::json!({ "go": script }).to_string());
+
+            let output = lpm(&project)
+                .args(["run", "go"])
+                .args(flags)
+                .output()
+                .unwrap();
+
+            assert!(output.status.success(), "{case}: {output:?}");
+            let seen = seen(&project);
+            for name in ["VITE_API", "SECRET", "given"] {
+                assert_eq!(
+                    seen[name], expected[name],
+                    "{case} {flags:?}, {name}: {seen}"
+                );
+            }
+            assert_eq!(
+                seen["VITE_URL"], "https://${HOST}/v1",
+                "the tool expands it: {seen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_task_command_and_its_hooks_leave_env_files_to_their_tool() {
+    let project = env_file_project("{}");
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"go":{"command":"node tools/node_modules/vite/vite.js build"}}}"#,
+    );
+    lpm(&project).args(["run", "go"]).assert().success();
+    assert_eq!(seen(&project)["VITE_API"], "production");
+
+    let project = env_file_project(
+        r#"{"prego":"node tools/node_modules/vite/vite.js build","go":"node -e \"process.exit(process.env.VITE_API==='base'?0:1)\""}"#,
+    );
+    lpm(&project).args(["run", "go"]).assert().success();
+    assert_eq!(seen(&project)["VITE_API"], "production");
+}
+
+#[test]
+fn a_config_that_loads_every_name_gets_the_secret_of_its_mode() {
+    let project = env_file_project(VITE_BUILD);
+    project.write_file(
+        "vite.config.ts",
+        "import { defineConfig, loadEnv } from 'vite'\nexport default defineConfig(({ mode }) => ({ define: loadEnv(mode, process.cwd(), '') }))\n",
+    );
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(seen(&project)["given"], serde_json::json!(["VITE_ONLY"]));
+}
+
+#[test]
+fn a_cached_build_reruns_when_an_env_file_its_tool_loads_elsewhere_changes() {
+    let outside = tempfile::tempdir().unwrap();
+    let outside_name = outside.path().file_name().unwrap().to_str().unwrap();
+    for (script, config) in [
+        (
+            "node tools/node_modules/vite/vite.js build",
+            "export default { envDir: '../OUTSIDE' }",
+        ),
+        (
+            "node tools/node_modules/vite/vite.js build",
+            "export default { envDir: 'hidden' }",
+        ),
+        ("node --env-file=../OUTSIDE/.env.production show.js", ""),
+    ] {
+        let [script, config] = [script, config].map(|text| text.replace("OUTSIDE", outside_name));
+        for inputs in [r#""inputs":["vite.config.ts"],"#, ""] {
+            let project = env_file_project(&serde_json::json!({ "go": script }).to_string());
+            let show = "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/out',process.env.VITE_API??'')";
+            project.write_file("show.js", show);
+            project.write_file(
+                "lpm.json",
+                &format!(
+                    r#"{{"tasks":{{"go":{{"cache":true,{inputs}"outputs":["dist/**",".lpm/seen.json"]}}}}}}"#
+                ),
+            );
+            project.write_file("vite.config.ts", &config);
+            project.write_file(".gitignore", "hidden/\n");
+            let folders = [outside.path().to_path_buf(), project.path().join("hidden")];
+            let set = |value: &str| {
+                for folder in &folders {
+                    std::fs::create_dir_all(folder).unwrap();
+                    std::fs::write(
+                        folder.join(".env.production"),
+                        format!("VITE_API={value}\n"),
+                    )
+                    .unwrap();
+                }
+            };
+            let run = || {
+                let output = lpm(&project).args(["run", "go"]).output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+                [output.stdout, output.stderr].concat()
+            };
+            let is_restored =
+                |output: Vec<u8>| String::from_utf8_lossy(&output).contains("restored from cache");
+            set("first");
+            run();
+            assert!(is_restored(run()), "{script} {config} {inputs}");
+
+            set("second");
+
+            assert!(!is_restored(run()), "{script} {config} {inputs}");
+        }
+    }
+}
+
+#[test]
+fn a_cached_build_reruns_when_a_config_elsewhere_leaves_other_names_to_its_tool() {
+    let outside = tempfile::tempdir().unwrap();
+    let config = outside.path().join("custom.js");
+    let script = format!(
+        "node tools/node_modules/vite/vite.js build --config ../{}/custom.js",
+        outside.path().file_name().unwrap().to_str().unwrap()
+    );
+    let project = env_file_project(&serde_json::json!({ "go": script }).to_string());
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"go":{"cache":true,"outputs":[".lpm/seen.json"]}}}"#,
+    );
+    let run = || {
+        lpm(&project).args(["run", "go"]).assert().success();
+        seen(&project)["SECRET"].clone()
+    };
+    std::fs::write(&config, "export default { envPrefix: 'VITE_' }").unwrap();
+    assert_eq!(run(), "base");
+
+    std::fs::write(&config, "export default { envPrefix: 'SEC' }").unwrap();
+
+    assert!(run().is_null(), "the tool sets the name itself");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cached_task_reruns_when_an_env_file_reached_back_out_of_a_link_changes() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(outside.path().join("x")).unwrap();
+    let project = env_file_project(r#"{"go":"node --env-file=link/../prod.env show.js"}"#);
+    std::os::unix::fs::symlink(outside.path().join("x"), project.path().join("link")).unwrap();
+    project.write_file("show.js", "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/out',process.env.A)");
+    project.write_file(".gitignore", "link\n");
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"go":{"cache":true,"outputs":["dist/**"]}}}"#,
+    );
+    let run = |value: &str| {
+        std::fs::write(outside.path().join("prod.env"), format!("A={value}\n")).unwrap();
+        lpm(&project).args(["run", "go"]).assert().success();
+        project.read_file("dist/out")
+    };
+
+    assert_eq!(run("first"), "first");
+    assert_eq!(run("second"), "second");
+}
+
+#[test]
+fn an_env_file_lpm_cannot_read_does_not_stop_a_run() {
+    let project = env_file_project(VITE_BUILD);
+    std::fs::write(
+        project.path().join(".env.production.gpg"),
+        [0xff, 0xfe, 0x00],
+    )
+    .unwrap();
+    std::fs::write(project.path().join(".env.staging"), [0xff, 0xfe, 0x00]).unwrap();
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(seen(&project)["VITE_API"], "production");
+}
+
+#[test]
+fn a_quote_nothing_closes_leaves_the_variables_after_it() {
+    let project = env_file_project(r#"{"go":"node show.js"}"#);
+    project.write_file(
+        "show.js",
+        "require('fs').writeFileSync('seen.txt', [process.env.NOTE, process.env.HINT, process.env.API].join('|'))",
+    );
+    project.write_file(".env", "NOTE=`unclosed\nHINT=\"open\nAPI=base\n");
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(project.read_file("seen.txt"), "`unclosed|\"open|base");
+}
+
+#[test]
+fn an_environment_the_user_chose_reaches_a_tool_that_loads_env_files() {
+    let project = env_file_project(VITE_BUILD);
+    project.write_file(".env.staging", "VITE_API=staging\n");
+
+    lpm(&project)
+        .args(["run", "go", "--env", "staging"])
+        .assert()
+        .success();
+    assert_eq!(seen(&project)["VITE_API"], "staging");
+
+    project.write_file("lpm.json", r#"{"tasks":{"go":{"env":"staging"}}}"#);
+    lpm(&project).args(["run", "go"]).assert().success();
+    assert_eq!(seen(&project)["VITE_API"], "staging");
+}
+
+#[test]
+fn stored_and_service_values_reach_a_tool_that_loads_env_files() {
+    let project = env_file_project(VITE_BUILD);
+    lpm(&project)
+        .args(["env", "set", "VITE_API=stored"])
+        .assert()
+        .success();
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(seen(&project)["VITE_API"], "stored");
+}
+
+#[test]
+fn a_schema_default_does_not_replace_a_value_from_the_tool_s_own_env_file() {
+    let project = env_file_project(VITE_BUILD);
+    project.write_file(".env", "VITE_ONLY=base\n");
+    project.write_file(
+        "lpm.json",
+        r#"{"envSchema":{"vars":{"VITE_API":{"client":true,"default":"from-schema"}}}}"#,
+    );
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(seen(&project)["VITE_API"], "production");
+}
+
+#[test]
+fn a_required_value_that_env_provides_is_still_checked_for_a_tool() {
+    let project = env_file_project(VITE_BUILD);
+    project.write_file(
+        "lpm.json",
+        r#"{"envSchema":{"vars":{"VITE_API":{"client":true,"required":true}}}}"#,
+    );
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    project.write_file(".env", "VITE_ONLY=base\n");
+    let output = lpm(&project).args(["run", "go"]).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_plain_script_still_gets_every_value_from_env() {
+    let project = env_file_project(r#"{"go":"node show.js"}"#);
+    project.write_file(
+        "show.js",
+        "require('fs').writeFileSync('seen.txt', process.env.API + ' ' + process.env.PORT)",
+    );
+    project.write_file(".env", "API=base\nPORT=3000 # dev port\n");
+
+    lpm(&project).args(["run", "go"]).assert().success();
+
+    assert_eq!(project.read_file("seen.txt"), "base 3000");
+}
+
+#[test]
+fn a_file_node_is_told_to_load_wins_over_env() {
+    for (case, script, forwarded) in [
+        (
+            "in the script",
+            "node --env-file=prod.conf show.cjs",
+            &[][..],
+        ),
+        (
+            "in arguments passed on",
+            "node",
+            &["--", "--env-file=prod.conf", "show.cjs"][..],
+        ),
+    ] {
+        let project = env_file_project(&serde_json::json!({ "go": script }).to_string());
+        project.write_file("prod.conf", "SECRET=production\n");
+        project.write_file(
+            "show.cjs",
+            "require('fs').writeFileSync('seen.txt', process.env.SECRET + ' ' + process.env.VITE_ONLY)",
+        );
+
+        lpm(&project)
+            .args(["run", "go"])
+            .args(forwarded)
+            .assert()
+            .success();
+
+        assert_eq!(project.read_file("seen.txt"), "production base", "{case}");
+    }
+}
+
+#[test]
+fn lpm_dev_leaves_env_files_to_the_server_that_loads_them() {
+    for (case, scripts, config) in [
+        (
+            "a dev script",
+            r#"{"dev":"node tools/node_modules/vite/vite.js && node wait.js"}"#,
+            "{}",
+        ),
+        (
+            "a service",
+            "{}",
+            r#"{"services":{"web":{"command":"node tools/node_modules/vite/vite.js && node wait.js"},"other":{"command":"node wait.js"}}}"#,
+        ),
+    ] {
+        let project = env_file_project(scripts);
+        project.write_file("wait.js", "setInterval(() => {}, 1000)");
+        project.write_file(".env.development", "VITE_API=development\n");
+        project.write_file("lpm.json", config);
+        let file = project.path().join(".lpm/seen.json");
+
+        let mut session = TaskWatcher::start_command(&project, &["dev", "--no-open"], &[]);
+        session.wait_until(|| file.exists() && !std::fs::read(&file).unwrap().is_empty());
+
+        assert_eq!(seen(&project)["VITE_API"], "development", "{case}");
+    }
+}
+
+#[test]
+fn a_service_with_its_own_folder_gets_the_values_of_that_folder() {
+    let project = env_file_project("{}");
+    project.write_file("wait.js", "setInterval(() => {}, 1000)");
+    project.write_file("web/.env.development", "VITE_API=web\n");
+    project.write_file(
+        "lpm.json",
+        r#"{"services":{"web":{"command":"node ../tools/node_modules/vite/vite.js && node ../wait.js","cwd":"web"},"other":{"command":"node wait.js"}}}"#,
+    );
+    let file = project.path().join("web/.lpm/seen.json");
+
+    let mut session = TaskWatcher::start_command(&project, &["dev", "--no-open"], &[]);
+    session.wait_until(|| file.exists() && !std::fs::read(&file).unwrap().is_empty());
+
+    let seen: serde_json::Value =
+        serde_json::from_str(&project.read_file("web/.lpm/seen.json")).unwrap();
+    assert_eq!(seen["VITE_API"], "web", "{seen}");
+    assert_eq!(seen["VITE_ONLY"], "base", "{seen}");
 }

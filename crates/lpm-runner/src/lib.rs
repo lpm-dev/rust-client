@@ -29,6 +29,7 @@ pub mod dev_session;
 pub mod dlx;
 pub mod dotenv;
 pub mod env_access;
+pub mod env_file_tools;
 pub mod exec;
 pub mod execution;
 pub mod hooks;

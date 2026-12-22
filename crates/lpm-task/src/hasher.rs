@@ -18,7 +18,7 @@ use lpm_common::LpmError;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
@@ -579,6 +579,7 @@ pub fn capture_package_source_validation(
         globs: vec!["**/*".to_string()],
         package_files_except: None,
         dotenv_files: true,
+        env_files: Vec::new(),
     };
     let (validation, mut captured) =
         capture_cache_input_validation_with_entries(project_dir, &inputs)?;
@@ -656,7 +657,11 @@ fn hash_captured_inputs(
             let Some((_, content_hash)) = hash_file_behind_link(path, &resolved, read_buf)? else {
                 return Ok(false);
             };
-            encode_relative_path_into(path, &mut path_buf)?;
+            if encode_relative_path_into(path, &mut path_buf).is_err() {
+                path_buf.clear();
+                path_buf.push(2);
+                path_buf.extend_from_slice(path.to_string_lossy().replace('\\', "/").as_bytes());
+            }
             for part in [path_buf.as_slice(), content_hash.as_bytes()] {
                 listing.extend_from_slice(&(part.len() as u64).to_le_bytes());
                 listing.extend_from_slice(part);
@@ -1473,6 +1478,23 @@ fn compute_validation_fingerprint_canonical_with_entries(
                 }
             }
         }
+    }
+    let mut own_env_files = HashSet::new();
+    for file in &inputs.env_files {
+        if let Ok(resolved) = canonical_root.join(file).canonicalize()
+            && resolved.is_file()
+        {
+            dotenv.push(file.clone());
+            package_dotenv_private = None;
+            behind_links.retain(|item| item.resolved != resolved);
+            own_env_files.insert(file.clone());
+            if let Ok(relative) = resolved.strip_prefix(canonical_root) {
+                own_env_files.insert(relative.to_path_buf());
+            }
+        }
+    }
+    if !own_env_files.is_empty() {
+        entries.retain(|entry| !own_env_files.contains(entry));
     }
     if !dotenv.is_empty() {
         dotenv.sort_unstable();
@@ -3565,6 +3587,7 @@ mod tests {
             globs: Vec::new(),
             package_files_except: Some(Vec::new()),
             dotenv_files: true,
+            env_files: Vec::new(),
         };
         compute_cache_key_snapshot_with_workspace_contract(
             project_dir,
@@ -5046,6 +5069,7 @@ mod tests {
             globs: Vec::new(),
             package_files_except: Some(vec!["dist/**".into()]),
             dotenv_files: true,
+            env_files: Vec::new(),
         };
         crate::hash_cache::with_test_hash_cache_root(&cache_root, || {
             let first = compute_cache_key_snapshot_with_workspace_contract(
