@@ -510,6 +510,8 @@ run_compressed_release() {
   run_install_sh
   stop_server
   trap - EXIT
+  set -- "$RUN_INSTALL_DIR"/.lpm.new.*
+  [ ! -e "$1" ] || fail "the installer left $1 behind: $RUN_OUT"
 }
 
 make_compressed_release 1
@@ -520,6 +522,7 @@ run_compressed_release
 cmp -s "$expected_binary" "$RUN_INSTALL_DIR/lpm" || fail "compressed install did not install the unpacked binary"
 [ -x "$RUN_INSTALL_DIR/lpm" ] || fail "compressed install did not install an executable"
 [ "$(readlink "$RUN_INSTALL_DIR/lpx")" = "lpm" ] || fail "compressed install did not link lpx"
+compressed_mode="$(ls -l "$RUN_INSTALL_DIR/lpm" | cut -c1-10)"
 rm -rf "$fdir" "$expected_binary" "$CLEAN_PATH_DIR"
 pass "Linux installs the compressed binary a release lists"
 
@@ -544,11 +547,25 @@ echo "$RUN_OUT" | grep -Eq "SHA-256 mismatch for $compressed_binary\$" \
 rm -rf "$fdir" "$CLEAN_PATH_DIR"
 pass "Linux checks the unpacked binary against its own checksum"
 
+make_compressed_release 1
+python3 -c 'import sys; [sys.stdout.buffer.write(bytes(1024 * 1024)) for _ in range(513)]' \
+  | gzip -1 -n -c > "$fdir/$compressed_binary.gz"
+(cd "$fdir" && $SHA_TOOL "$compressed_binary" "$compressed_binary.gz" > SHA256SUMS.txt)
+run_compressed_release
+[ "$RUN_RC" -ne 0 ] || fail "a compressed binary over the size limit was installed: $RUN_OUT"
+echo "$RUN_OUT" | grep -Fq "couldn't unpack $compressed_binary.gz" \
+  || fail "unpacking did not stop at the size limit: $RUN_OUT"
+[ ! -e "$RUN_INSTALL_DIR/lpm" ] || fail "a compressed binary over the size limit was left installed"
+rm -rf "$fdir" "$CLEAN_PATH_DIR"
+pass "Linux stops unpacking a binary at the size limit"
+
 make_compressed_release 0
 rm -f "$fdir/$compressed_binary.gz"
 run_compressed_release
 [ "$RUN_RC" -eq 0 ] || fail "an installer without gzip did not fall back to the raw binary: $RUN_OUT"
 cmp -s "$fdir/$compressed_binary" "$RUN_INSTALL_DIR/lpm" || fail "an installer without gzip installed the wrong binary"
+[ "$(ls -l "$RUN_INSTALL_DIR/lpm" | cut -c1-10)" = "$compressed_mode" ] \
+  || fail "a compressed install has other permissions ($compressed_mode) than a raw one"
 rm -rf "$fdir" "$CLEAN_PATH_DIR"
 build_clean_path
 pass "Linux without gzip installs the raw binary"

@@ -678,14 +678,16 @@ elif [ -n "$SHA_TOOL" ]; then
   fi
 fi
 
+# The binary is unpacked where it will be installed, so the temporary directory
+# needs room only for the download. The limit is 256 MiB in the 512-byte units
+# POSIX gives ulimit, and 512 MiB in a shell that counts in KiB.
 if [ "$COMPRESSED" = "1" ]; then
-  if ! gzip -d -c "$DOWNLOAD_TMP" > "$STAGE_DIR/$PLATFORM"; then
-    echo "ERROR: couldn't unpack $RELEASE_ASSET. Check that $STAGE_DIR has free space."
+  STAGED_BINARY=$(mktemp "$INSTALL_DIR/.$BINARY_NAME.new.XXXXXX")
+  if ! (ulimit -f 524288 2>/dev/null || :; gzip -d -c "$DOWNLOAD_TMP" > "$STAGED_BINARY"); then
+    echo "ERROR: couldn't unpack $RELEASE_ASSET into $INSTALL_DIR."
     exit 1
   fi
-  rm -f "$DOWNLOAD_TMP"
-  DOWNLOAD_TMP="$STAGE_DIR/$PLATFORM"
-  require_listed_sha "$DOWNLOAD_TMP" "$PLATFORM"
+  require_listed_sha "$STAGED_BINARY" "$PLATFORM"
 fi
 
 # A release's binary must report the version the installer asked for. Its
@@ -987,9 +989,12 @@ install_macos_bundle() {
 if [ "$MACOS_BUNDLE" = "1" ] && [ "$LEGACY_MACOS" != "1" ]; then
   install_macos_bundle "$DOWNLOAD_TMP"
 else
-  STAGED_BINARY=$(mktemp "$INSTALL_DIR/.$BINARY_NAME.new.XXXXXX")
-  mv "$DOWNLOAD_TMP" "$STAGED_BINARY"
-  chmod +x "$STAGED_BINARY"
+  if [ -z "$STAGED_BINARY" ]; then
+    STAGED_BINARY=$(mktemp "$INSTALL_DIR/.$BINARY_NAME.new.XXXXXX")
+    mv "$DOWNLOAD_TMP" "$STAGED_BINARY"
+  fi
+  # Without "a", the permissions follow the umask, whichever way it was staged.
+  chmod '=rwx' "$STAGED_BINARY"
   require_reported_version "$STAGED_BINARY" "$INSTALL_DIR" || exit 1
   mv "$STAGED_BINARY" "$INSTALL_DIR/$BINARY_NAME"
   STAGED_BINARY=""
