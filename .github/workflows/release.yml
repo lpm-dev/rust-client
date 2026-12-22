@@ -630,6 +630,7 @@ jobs:
         if: matrix.target != 'x86_64-unknown-linux-musl' && matrix.portable_glibc != true
         env:
           MATRIX_TARGET: ${{ matrix.target }}
+          REQUIRE_DELAYED_FRAMEWORKS: ${{ needs.release-metadata.outputs.channel == 'stable' && vars.ALLOW_SLOWER_MACOS_START != 'true' }}
         run: |
           set -euo pipefail
           PGO_DIR="$RUNNER_TEMP/pgo"

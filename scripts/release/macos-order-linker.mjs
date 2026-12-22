@@ -200,7 +200,8 @@ function invokeLinker(realLinker, args) {
 // normally otherwise. Only Apple silicon qualifies: on Intel, each load of a
 // delayed value changes the condition flags.
 function linkTarget(realLinker, args, expanded, outPath) {
-  if (expanded[expanded.indexOf('-arch') + 1] !== 'arm64') {
+  const architecture = expanded.indexOf('-arch');
+  if (architecture === -1 || expanded[architecture + 1] !== 'arm64') {
     return invokeLinker(realLinker, args);
   }
   const delayed = DELAYED_FRAMEWORKS.map((name) => `-Wl,-delay_framework,${name}`);
@@ -445,10 +446,10 @@ exit "\${FAKE_LINKER_EXIT:-0}"
 case "$1" in
   -s) printf '_dlopenHelper$Security:\\n'
       for pair in "x1, x0" "x3, x2" "x5, x4" "x7, x6" "x9, x8" "x11, x10" "x13, x12" "x15, x14" "x17, x16" "q1, q0" "q3, q2" "q5, q4" "q7, q6" "x29, x30"; do
-        printf '0000000100000000\\tstp\\t%s, [sp]\\n' "$pair"
+        printf '0000000100000000\\ta9bf7bfd\\tstp\\t%s, [sp]\\n' "$pair"
       done
-      printf '0000000100000004\\tbl\\t0x100000860\\n' ;;
-  -tvV) printf '%b' "$FAKE_DISASSEMBLY" ;;
+      printf '0000000100000004\\t94000000\\tbl\\t0x100000860\\n' ;;
+  -tvVj) printf '%b' "$FAKE_DISASSEMBLY" ;;
 esac
 `,
       { mode: 0o755 },
@@ -480,8 +481,8 @@ esac
       });
       return { status, stderr, links: fs.readFileSync(links, 'utf8').trim().split('\n') };
     };
-    const load = '0000000100000004\\tbl\\t_kSecClass$loadHelper_x8\\n';
-    const safe = `_f:\\n0000000100000000\\tstp\\tx29, x30, [sp, #-0x10]!\\n${load}`;
+    const load = '0000000100000004\\t94000000\\tbl\\t_kSecClass$loadHelper_x8\\n';
+    const safe = `_f:\\n0000000100000000\\ta9bf7bfd\\tstp\\tx29, x30, [sp, #-0x10]!\\n${load}`;
     const delayed = linkFor('arm64', { FAKE_DISASSEMBLY: safe });
     assert.deepEqual([delayed.status, delayed.links], [0, ['delayed']], delayed.stderr);
     const refused = linkFor('arm64', { FAKE_DISASSEMBLY: `_f:\\n${load}` });

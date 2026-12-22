@@ -15,14 +15,13 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import readline from 'node:readline';
 
-const INSTRUCTION = /^([0-9a-f]{16})\t(\S+)(?:\t(.*))?$/;
+const INSTRUCTION = /^([0-9a-f]{16})\t([0-9a-f]{8})\t(\S+)(?:\t(.*))?$/;
 const MEMORY_OPERAND = /\[(?:x\d+|sp)\b[^\]]*\]!?/g;
 const BELOW_THE_STACK = /\[sp, #-0x[0-9a-f]+\](?!!)/;
 const CONDITIONAL_BRANCH = /^(?:b\..+|bc\..+|cbn?z|tbn?z)$/;
 const LEAVES = /^(?:b|br|ret|brk|udf)$/;
 const READS_FLAGS =
-  /^(?:b\..+|bc\..+|csel|csetm?|csinc|csinv|csneg|cinc|cinv|cneg|fcsel|f?ccmpe?|ccmn|adcs?|sbcs?|ngcs?|cfinv|axflag|xaflag|mrs)$/;
-const COMPARES = /^(?:cmp|cmn|tst|fcmpe?|f?ccmpe?|ccmn)$/;
+  /^(?:b\..+|bc\..+|csel|csetm?|csinc|csinv|csneg|cinc|cinv|cneg|fcsel|f?ccmpe?|ccmn|adcs?|sbcs?|ngcs?|cfinv|axflag|xaflag)$/;
 const WRITES_FLAGS = /^(?:cmp|cmn|tst|fcmpe?|f?ccmpe?|ccmn|adds|subs|ands|bics|negs|adcs|sbcs|ngcs)$/;
 // Instructions that replace a whole vector register. Any other instruction
 // that names a register counts as reading it.
@@ -39,8 +38,7 @@ const CODE_SECTIONS = new Set([
 ]);
 
 const callsHelper = ({ op, args }) => (op === 'bl' || op === 'b') && args.includes('$loadHelper');
-const outlinedCallee = ({ op, args }) =>
-  op === 'bl' || op === 'b' ? /^_OUTLINED_FUNCTION_\w+$/.exec(args)?.[0] : undefined;
+const isOutlined = (name) => name.startsWith('_OUTLINED_FUNCTION_');
 const registersIn = (args) =>
   args
     .replace(MEMORY_OPERAND, '')
@@ -48,6 +46,16 @@ const registersIn = (args) =>
     .map((operand) => operand.trim());
 const savesReturnAddress = ({ op, args }) => /^st[rp]$/.test(op) && registersIn(args).includes('x30');
 const restoresReturnAddress = ({ op, args }) => /^ld[rp]$/.test(op) && registersIn(args).includes('x30');
+
+// Each object file numbers its own outlined functions, so many share a name.
+// Only the instruction says which one it calls.
+function outlinedCallee({ address, code, op, args }) {
+  if ((op !== 'bl' && op !== 'b') || !isOutlined(args)) {
+    return undefined;
+  }
+  const words = (parseInt(code, 16) << 6) >> 6;
+  return (parseInt(address, 16) + words * 4).toString(16).padStart(16, '0');
+}
 
 function targetIndex({ op, args }, indexByAddress) {
   if ((op !== 'b' && !CONDITIONAL_BRANCH.test(op)) || args.includes('$loadHelper')) {
@@ -125,7 +133,7 @@ function controlFlow(body, indexByAddress) {
 
 // What `instruction` reads of the lost values, or the values still lost after it.
 function afterInstruction({ op, args }, lost) {
-  if (lost.has('flags') && READS_FLAGS.test(op)) {
+  if (lost.has('flags') && (READS_FLAGS.test(op) || (op === 'mrs' && /nzcv/i.test(args)))) {
     return { read: 'condition flags' };
   }
   const left = new Set(lost);
@@ -136,8 +144,8 @@ function afterInstruction({ op, args }, lost) {
   const replaces =
     REPLACES_ITS_TARGET.test(op) &&
     !/^(?:v\d+|\{[^}]*\}\s*)\[/.test(args) &&
-    // With two operands these combine the target with a constant.
-    !(/^(?:and|orr|bic)/.test(op) && operands.length < 3);
+    // With a constant these change only some bits of the target.
+    !(/^(?:and|orr|bic)/.test(op) && args.includes('#'));
   const targets = !replaces ? 0 : /^ld[1-4]/.test(op) ? operands.length : /^ldn?p$/.test(op) ? 2 : 1;
   const written = [];
   for (const [position, operand] of operands.entries()) {
@@ -155,36 +163,31 @@ function afterInstruction({ op, args }, lost) {
 }
 
 // Outlined functions are pieces of their callers, which know every register
-// they touch, so a value can live across one or pass into it. Each object file
-// numbers its own, so a name can stand for several.
-function afterOutlinedFunction(name, outlined, lost, depth = 0) {
-  const bodies = outlined.get(name) ?? [];
-  if (bodies.length === 0 || depth > 8) {
-    return { read: `values in ${name}` };
+// they touch, so a value can live across one or pass into it.
+function afterOutlinedFunction(address, outlined, lost, depth = 0) {
+  const body = outlined.get(address);
+  if (!body || depth > 8) {
+    return { read: 'values in an outlined function' };
   }
-  const stillLost = new Set();
-  for (const body of bodies) {
-    let left = lost;
-    for (const instruction of body) {
-      const { op } = instruction;
-      const callee = outlinedCallee(instruction);
-      if (CONDITIONAL_BRANCH.test(op)) {
-        return { read: `values in ${name}` };
-      }
-      const result = callee
-        ? afterOutlinedFunction(callee, outlined, left, depth + 1)
-        : afterInstruction(instruction, left);
-      if (result.read) {
-        return result;
-      }
-      left = result.lost;
-      if (LEAVES.test(op) && !callsHelper(instruction)) {
-        break;
-      }
+  let left = lost;
+  for (const instruction of body) {
+    const { op } = instruction;
+    if (CONDITIONAL_BRANCH.test(op)) {
+      return { read: 'values in an outlined function' };
     }
-    left.forEach((value) => stillLost.add(value));
+    const callee = outlinedCallee(instruction);
+    const result = callee
+      ? afterOutlinedFunction(callee, outlined, left, depth + 1)
+      : afterInstruction(instruction, left);
+    if (result.read) {
+      return result;
+    }
+    left = result.lost;
+    if (LEAVES.test(op) && !callsHelper(instruction)) {
+      break;
+    }
   }
-  return { lost: stillLost };
+  return { lost: left };
 }
 
 function lostValueRead(body, successors, call, outlined) {
@@ -235,8 +238,8 @@ function parse(lines) {
     if (!instruction) {
       return [];
     }
-    const [, address, op, args = ''] = instruction;
-    return [{ address, op, args: args.split(' ; ')[0].trim() }];
+    const [, address, code, op, args = ''] = instruction;
+    return [{ address, code, op, args: args.split(' ; ')[0].trim() }];
   });
 }
 
@@ -265,22 +268,21 @@ async function* functionsIn(lines, matters) {
 
 async function checkDisassembly(disassemble) {
   const outlined = new Map();
-  const isOutlined = (line) => line.startsWith('_OUTLINED_FUNCTION_');
-  for await (const { name, body } of functionsIn(disassemble(), isOutlined)) {
-    outlined.set(name, [...(outlined.get(name) ?? []), body]);
+  for await (const { body } of functionsIn(disassemble(), isOutlined)) {
+    outlined.set(body[0]?.address, body);
   }
   const opening = new Set();
   for (let before = -1; before !== opening.size; ) {
     before = opening.size;
-    for (const [name, bodies] of outlined) {
-      if (bodies.flat().some((instruction) => callsHelper(instruction) || opening.has(outlinedCallee(instruction)))) {
-        opening.add(name);
+    for (const [address, body] of outlined) {
+      if (body.some((instruction) => callsHelper(instruction) || opening.has(outlinedCallee(instruction)))) {
+        opening.add(address);
       }
     }
   }
   const opens = (line) =>
     line.includes('$loadHelper') ||
-    (line.includes('\t_OUTLINED_FUNCTION_') && opening.has(line.slice(line.lastIndexOf('\t') + 1)));
+    (line.includes('\t_OUTLINED_FUNCTION_') && opening.has(outlinedCallee(parse([line])[0])));
   let loads = 0;
   const problems = [];
   for await (const found of functionsIn(disassemble(), opens)) {
@@ -306,7 +308,7 @@ async function helperProblems(lines) {
       openers += 1;
       const call = body.findIndex(({ op }) => op === 'bl');
       const saved = new Set(
-        body.slice(0, call).flatMap(({ op, args }) => (op === 'stp' ? registersIn(args) : [])),
+        body.slice(0, Math.max(call, 0)).flatMap(({ op, args }) => (op === 'stp' ? registersIn(args) : [])),
       );
       const lost = kept.filter((register) => !saved.has(register));
       if (lost.length > 0) {
@@ -343,7 +345,7 @@ function otool(...args) {
 }
 
 async function* disassemble(executable) {
-  const child = spawn(OTOOL, ['-tvV', executable], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(OTOOL, ['-tvVj', executable], { stdio: ['ignore', 'pipe', 'inherit'] });
   const exited = new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', resolve);
@@ -358,7 +360,7 @@ async function* disassemble(executable) {
 
 async function check(executable) {
   const unchecked = uncheckedCodeSections(otool('-lv', executable));
-  const problems = await helperProblems(otool('-s', '__TEXT', '__delay_helper', '-vV', executable).split('\n'));
+  const problems = await helperProblems(otool('-s', '__TEXT', '__delay_helper', '-vVj', executable).split('\n'));
   // Without names, the whole program would read as one function.
   const named = !problems.includes(NO_HELPER);
   const result = named ? await checkDisassembly(() => disassemble(executable)) : { loads: 0, problems: [] };
@@ -379,14 +381,21 @@ async function check(executable) {
   return 0;
 }
 
-function disassembly(name, instructions) {
-  return [
-    `${name}:`,
-    ...instructions.map(
-      (instruction, index) =>
-        `${(0x100000000 + index * 4).toString(16).padStart(16, '0')}\t${instruction.replace(' ', '\t')}`,
-    ),
-  ];
+// Prints functions the way otool does. A `~` tells apart two that share a name.
+function disassembly(functions) {
+  const base = (index) => 0x100000000 + index * 0x1000;
+  const names = Object.keys(functions);
+  return names.flatMap((name, position) => [
+    `${name.replace('~', '')}:`,
+    ...functions[name].map((instruction, index) => {
+      const address = base(position) + index * 4;
+      const [op, ...args] = instruction.split(' ');
+      const callee = names.indexOf(args.join(' '));
+      const words = callee === -1 ? 0 : (base(callee) - address) / 4;
+      const code = ((0x94000000 | (words & 0x3ffffff)) >>> 0).toString(16);
+      return `${address.toString(16).padStart(16, '0')}\t${code}\t${op}\t${args.join(' ').replace('~', '')}`;
+    }),
+  ]);
 }
 
 async function selfTest() {
@@ -417,11 +426,13 @@ async function selfTest() {
     ['a comparison read behind a jump table', [save, load, 'br x9', 'cset w0, eq', restore, 'ret'], flags],
     ['a comparison made after the load', [frameless, 'cmp w0, #0x3', 'csel x0, x8, x1, gt', 'ret']],
     ['flags copied to a register', [frameless, 'mrs x0, NZCV', 'ret'], flags],
+    ['a system register read after the load', [save, load, 'mrs x0, TPIDRRO_EL0', restore, 'ret']],
     ['a vector kept across the load', [save, load, 'str q16, [sp, #0x20]', restore, 'ret'], v16],
     ['a vector kept across the load and a call', [save, load, 'blr x8', 'str q16, [sp, #0x20]', restore, 'ret'], v16],
     ['a lane set in a kept vector', [save, load, 'mov.d v16[1], x0', restore, 'ret'], v16],
     ['a lane loaded into a kept vector', [save, load, 'ld1.d { v16 }[1], [x8]', restore, 'ret'], v16],
     ['a constant combined with a kept vector', [save, load, 'orr.4s v16, #0x1', restore, 'ret'], v16],
+    ['a shifted constant combined with a kept vector', [save, load, 'orr.4s v16, #0x1, lsl #8', restore, 'ret'], v16],
     ['a sum added to a kept vector', [save, load, 'mla.4s v16, v0, v1', restore, 'ret'], v16],
     ['a lane copied from a kept vector', [save, load, 'mov.d v0[1], v16[0]', restore, 'ret'], v16],
     ['the whole of v8 kept across the load', [save, load, 'mov.16b v0, v8', restore, 'ret'], /it may read v8/],
@@ -431,17 +442,13 @@ async function selfTest() {
     ['a comparison kept across an outlined load', [save, 'cmp x0, #0x2b', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: [frameless, 'ldr x8, [x8]', 'ret'] }],
     ['a comparison kept across a load outlined twice', [save, 'cmp x0, #0x2b', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: [save, 'bl _OUTLINED_FUNCTION_1', restore, 'ret'], _OUTLINED_FUNCTION_1: [frameless, 'ret'] }],
     ['a kept vector that outlined code reads', [save, load, 'bl _OUTLINED_FUNCTION_0', restore, 'ret'], v16, { _OUTLINED_FUNCTION_0: ['fmov x0, d16', 'ret'] }],
-    ['a kept vector that one of two outlined functions with the same name reads', [save, load, 'bl _OUTLINED_FUNCTION_0', restore, 'ret'], v16, { _OUTLINED_FUNCTION_0: ['fmov x0, d16', 'ret'], '_OUTLINED_FUNCTION_0~': ['ret'] }],
+    ['a kept vector that a second outlined function with the same name reads', [save, load, 'bl _OUTLINED_FUNCTION_0~', restore, 'ret'], v16, { _OUTLINED_FUNCTION_0: ['ret'], '_OUTLINED_FUNCTION_0~': ['fmov x0, d16', 'ret'] }],
+    ['an unrelated outlined function that shares its name with one that reads vectors', [save, load, 'bl _OUTLINED_FUNCTION_0~', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: ['fmov x0, d16', 'ret'], '_OUTLINED_FUNCTION_0~': ['ret'] }],
     ['a frame that shared code takes down', [save, load, restore, 'mov x1, x30', 'bl _OUTLINED_FUNCTION_0', 'mov x30, x1', 'b _g'], undefined, { _OUTLINED_FUNCTION_0: ['ldp x20, x19, [sp], #0x10', 'ret'] }],
     ['a vector that outlined code writes after the load', [save, load, 'bl _OUTLINED_FUNCTION_0', 'str q16, [x0]', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: ['ldr q16, [x8]', 'ret'] }],
   ];
   for (const [description, instructions, expected, outlined = {}] of cases) {
-    const lines = [
-      ...disassembly('_before', ['ret']),
-      ...disassembly('_f', instructions),
-      ...Object.entries(outlined).flatMap(([name, body]) => disassembly(name.replace('~', ''), body)),
-      ...disassembly('_after', ['ret']),
-    ];
+    const lines = disassembly({ _f: instructions, ...outlined, _after: ['ret'] });
     const { loads, problems } = await checkDisassembly(() => lines);
     assert.equal(loads, 1, description);
     if (expected) {
@@ -457,12 +464,12 @@ async function selfTest() {
     ...Array.from({ length: 4 }, (_, pair) => `stp q${pair * 2 + 1}, q${pair * 2}, [sp, #0x90]`),
     'stp x29, x30, [sp, #0x110]',
   ];
-  const opener = (instructions) => disassembly('_dlopenHelper$Security', [...instructions, 'bl 0x100000860', 'ret']);
+  const opener = (instructions) => disassembly({ _dlopenHelper$Security: [...instructions, 'bl 0x100000860', 'ret'] });
   assert.deepEqual(await helperProblems(opener(saves)), []);
   assert.match((await helperProblems(opener(saves.slice(1))))[0], /doesn't keep x0, x1$/);
-  assert.match((await helperProblems(disassembly('_f', ['ret'])))[0], /no helper/);
+  assert.match((await helperProblems(disassembly({ _f: ['ret'] })))[0], /no helper/);
   assert.match(
-    (await helperProblems([...opener(saves), ...disassembly('_kSecClass$loadHelper_x8', ['adrp x9, 8', 'ret'])]))[0],
+    (await helperProblems([...opener(saves), ...disassembly({ _kSecClass$loadHelper_x8: ['adrp x9, 8', 'ret'] })]))[0],
     /uses more registers/,
   );
 
