@@ -6285,4 +6285,29 @@ async fn workspace_member_skills_reconcile_when_focus_switches_without_lockfile_
         linked_document(&project, ".agents/skills", "skill-a").is_none(),
         "switching focus to @acme/b must unlink skill-a"
     );
+
+    // Multi-member focus must settle deterministically across repeats (no
+    // HashSet order churn causing redundant relinking on unchanged installs).
+    let first_multi = lpm_with_registry(&project, &registry.url())
+        .env("LPM_FOCUS", "@acme/a,@acme/b")
+        .args(["install", "--json"])
+        .output()
+        .expect("multi-member focused install 1");
+    assert!(first_multi.status.success());
+    assert!(linked_document(&project, ".agents/skills", "skill-a").is_some());
+    assert!(linked_document(&project, ".agents/skills", "skill-b").is_some());
+
+    for repeat in 0..3 {
+        let again = lpm_with_registry(&project, &registry.url())
+            .env("LPM_FOCUS", "@acme/a,@acme/b")
+            .args(["install", "--json"])
+            .output()
+            .expect("multi-member focused install repeat");
+        assert!(again.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+        assert!(
+            json.get("dependency_skills").is_none(),
+            "repeat {repeat} with unchanged multi-member focus must not re-reconcile skills: {json:#}"
+        );
+    }
 }

@@ -49,10 +49,12 @@ pub fn build_plan(
     let turbo_path = project_dir.join("turbo.json");
     let turbo_jsonc_path = project_dir.join("turbo.jsonc");
 
+    let mut members_with_own_turbo: Vec<PathBuf> = Vec::new();
     for (member_name, member_dir) in workspace_members {
         if member_dir.join("turbo.json").exists() || member_dir.join("turbo.jsonc").exists() {
+            members_with_own_turbo.push(member_dir.clone());
             plan.warnings.push(format!(
-                "workspace member `{member_name}` defines its own `turbo.json`/`turbo.jsonc`; package-level Turbo configs are not migrated automatically"
+                "workspace member `{member_name}` defines its own `turbo.json`/`turbo.jsonc`; disabled inherited root caching on that member until its package-level Turbo config is migrated manually"
             ));
         }
     }
@@ -247,6 +249,38 @@ pub fn build_plan(
         return plan;
     }
 
+    // Any workspace member that defines its own package-level `turbo.json` or
+    // `turbo.jsonc` may disable caching or exclude private outputs; do not let
+    // migrated root cached tasks silently inherit into that member.
+    if !members_with_own_turbo.is_empty()
+        && let Some(root_tasks) = per_dir_tasks.get(project_dir)
+    {
+        let root_cached_names: Vec<String> = root_tasks
+            .iter()
+            .filter_map(|(name, val)| {
+                val.get("cache")
+                    .and_then(Value::as_bool)
+                    .filter(|&c| c)
+                    .map(|_| name.clone())
+            })
+            .collect();
+        if !root_cached_names.is_empty() {
+            for member_dir in &members_with_own_turbo {
+                let entry = per_dir_tasks.entry(member_dir.clone()).or_default();
+                for task_name in &root_cached_names {
+                    entry.entry(task_name.clone()).or_insert_with(|| {
+                        serde_json::json!({
+                            "cache": false,
+                            "outputs": [],
+                            "inputs": [],
+                            "cacheEnv": null
+                        })
+                    });
+                }
+            }
+        }
+    }
+
     for (dir, tasks) in per_dir_tasks {
         if tasks.is_empty() {
             continue;
@@ -340,6 +374,15 @@ pub fn build_plan(
         };
         if !existed || !rendered.ends_with('\n') {
             rendered.push('\n');
+        }
+        if rendered.len() > CONFIG_FILE_SIZE_CAP_BYTES as usize {
+            plan.errors.push(format!(
+                "translated {} ({} bytes) exceeds the {}-byte `lpm.json` size limit; reduce `globalEnv` or task count before migrating",
+                target_path.display(),
+                rendered.len(),
+                CONFIG_FILE_SIZE_CAP_BYTES
+            ));
+            continue;
         }
 
         plan.files_to_write.push(TurboLpmJsonWrite {
@@ -479,11 +522,12 @@ fn translate_task(
     }
 
     let mut inputs: Vec<String> = Vec::new();
+    let mut saw_unsafe_input = false;
     if let Some(val) = task_obj.get("inputs") {
         match val.as_array() {
             Some(items) => {
                 let mut saw_turbo_default = false;
-                let mut skipped_input = false;
+                let mut skipped_negated_input = false;
                 let mut custom_inputs = Vec::new();
                 for item in items {
                     let Some(pattern) = item.as_str() else {
@@ -497,23 +541,23 @@ fn translate_task(
                         continue;
                     }
                     if pattern.starts_with('!') {
-                        skipped_input = true;
+                        skipped_negated_input = true;
                         warnings.push(format!(
                             "turbo.json task `{raw_key}.inputs` negated glob `{pattern}` is not supported in `lpm.json` and was skipped"
                         ));
                         continue;
                     }
                     if pattern.contains("$TURBO_") {
-                        skipped_input = true;
+                        saw_unsafe_input = true;
                         warnings.push(format!(
-                            "turbo.json task `{raw_key}.inputs` token `{pattern}` is not supported in `lpm.json` and was skipped"
+                            "turbo.json task `{raw_key}.inputs` token `{pattern}` is not supported in `lpm.json`; disabled caching on `{raw_key}` to avoid stale cache hits"
                         ));
                         continue;
                     }
                     if let Err(reason) = lpm_common::validate_project_glob(pattern) {
-                        skipped_input = true;
+                        saw_unsafe_input = true;
                         warnings.push(format!(
-                            "turbo.json task `{raw_key}.inputs` glob `{pattern}` was skipped ({reason})"
+                            "turbo.json task `{raw_key}.inputs` glob `{pattern}` was skipped ({reason}); disabled caching on `{raw_key}` to avoid stale cache hits"
                         ));
                         continue;
                     }
@@ -526,11 +570,14 @@ fn translate_task(
                             custom_inputs.join(", ")
                         ));
                     }
-                } else if skipped_input {
-                    warnings.push(format!(
-                        "turbo.json task `{raw_key}.inputs` had unsupported patterns skipped; omitted `inputs` to avoid incomplete cache keys"
-                    ));
-                } else {
+                } else if !saw_unsafe_input {
+                    // Dropping pure `!` negations while retaining positive `custom_inputs`
+                    // strictly over-approximates the cache key (safe, no stale hits).
+                    if skipped_negated_input && !custom_inputs.is_empty() {
+                        warnings.push(format!(
+                            "turbo.json task `{raw_key}.inputs` retained positive custom patterns after skipping negated globs"
+                        ));
+                    }
                     for custom in custom_inputs {
                         if !inputs.iter().any(|existing| existing == &custom) {
                             inputs.push(custom);
@@ -600,6 +647,7 @@ fn translate_task(
     let cache_enabled = if persistent
         || explicit_cache == Some(false)
         || saw_unsafe_output
+        || saw_unsafe_input
         || (is_member_override && outputs_present && outputs.is_empty())
     {
         if is_member_override
@@ -666,6 +714,9 @@ fn translate_task(
             combined.extend(global_env.iter().cloned());
             combined.extend(env_vars);
             if !combined.is_empty() {
+                warnings.push(format!(
+                    "turbo.json task `{raw_key}` set explicit `cacheEnv`; note that Turbo's framework-inferred env prefixes (such as `NEXT_PUBLIC_*` or `VITE_*`) are not added automatically"
+                ));
                 out.insert(
                     "cacheEnv".to_string(),
                     Value::Array(combined.into_iter().map(Value::String).collect()),
@@ -946,12 +997,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let web_dir = root.join("apps/web");
+        let api_dir = root.join("apps/api");
         let dup_a = root.join("packages/dup-a");
         let dup_b = root.join("packages/dup-b");
-        for p in [&web_dir, &dup_a, &dup_b] {
+        for p in [&web_dir, &api_dir, &dup_a, &dup_b] {
             std::fs::create_dir_all(p).unwrap();
         }
         std::fs::write(web_dir.join("turbo.json"), "{}").unwrap();
+        std::fs::write(
+            api_dir.join("turbo.json"),
+            r#"{"extends":["//"],"tasks":{"build":{"cache":false}}}"#,
+        )
+        .unwrap();
         std::fs::write(
             root.join("turbo.json"),
             r#"{
@@ -979,6 +1036,7 @@ mod tests {
             root,
             &[
                 ("@acme/web".to_string(), web_dir.clone()),
+                ("@acme/api".to_string(), api_dir.clone()),
                 ("@acme/dup".to_string(), dup_a),
                 ("@acme/dup".to_string(), dup_b),
             ],
@@ -1009,6 +1067,14 @@ mod tests {
         let web_json: Value = serde_json::from_str(&web_write.rendered_json).unwrap();
         assert_eq!(web_json["tasks"]["build"]["cache"], Value::Bool(false));
 
+        let api_write = plan
+            .files_to_write
+            .iter()
+            .find(|w| w.path == api_dir.join("lpm.json"))
+            .unwrap();
+        let api_json: Value = serde_json::from_str(&api_write.rendered_json).unwrap();
+        assert_eq!(api_json["tasks"]["build"]["cache"], Value::Bool(false));
+
         assert!(plan.warnings.iter().any(|w| w.contains("//#lint-root")));
         assert!(
             plan.warnings
@@ -1018,7 +1084,7 @@ mod tests {
         assert!(
             plan.warnings
                 .iter()
-                .any(|w| w.contains("package-level Turbo configs"))
+                .any(|w| w.contains("package-level Turbo config"))
         );
     }
 }

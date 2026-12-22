@@ -152,11 +152,18 @@ fn parse_groupable_member_tsconfig(
         return None;
     }
 
-    // Refuse grouping when the member has its own `node_modules/@types`
-    // directory, since member-local `@types` resolution differs from a
-    // workspace-root grouped program.
-    if canon_member.join("node_modules").join("@types").is_dir() {
-        return None;
+    // Refuse grouping when the member or any intermediate ancestor below the
+    // workspace root has its own `node_modules/@types` directory, since local
+    // `@types` resolution differs from a workspace-root grouped program.
+    let mut ancestor = Some(canon_member.as_path());
+    while let Some(dir) = ancestor {
+        if dir == canon_workspace_root {
+            break;
+        }
+        if dir.join("node_modules").join("@types").is_dir() {
+            return None;
+        }
+        ancestor = dir.parent();
     }
 
     let tsconfig_path = canon_member.join("tsconfig.json");
@@ -240,6 +247,19 @@ fn parse_groupable_member_tsconfig(
         None if !files.is_empty() => Vec::new(),
         None => vec![format!("{rel_prefix}/**/*")],
     };
+
+    // Refuse grouping if any `files` or `include` pattern reaches outside this
+    // member directory (for example, an inherited root `include: ["packages/*/src"]`
+    // or `shared/**/*.ts`), because a sibling's local `exclude` could then mask
+    // files that this member checks, or attribution could blame the wrong member.
+    let member_dir_prefix = format!("{rel_prefix}/");
+    if files
+        .iter()
+        .chain(include.iter())
+        .any(|pat| pat != &rel_prefix && !pat.starts_with(&member_dir_prefix))
+    {
+        return None;
+    }
 
     // Refuse grouping if a member explicitly includes files inside `node_modules`,
     // since grouped configs always exclude `**/node_modules/**`.
@@ -1113,11 +1133,16 @@ mod tests {
     }
 
     #[test]
-    fn planner_resolves_base_extends_includes_excludes_outdir_and_skips_types_or_config_dir() {
+    fn planner_resolves_base_extends_outdir_and_skips_external_include_types_or_config_dir() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
             root.join("tsconfig.base.json"),
+            r#"{"compilerOptions":{"strict":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tsconfig.shared-inc.json"),
             r#"{"compilerOptions":{"strict":true},"include":["shared/**/*.ts"]}"#,
         )
         .unwrap();
@@ -1125,7 +1150,8 @@ mod tests {
         let pkg_b = root.join("packages/b");
         let pkg_types = root.join("packages/types");
         let pkg_cfgdir = root.join("packages/cfgdir");
-        for p in [&pkg_a, &pkg_b, &pkg_types, &pkg_cfgdir] {
+        let pkg_shared_inc = root.join("packages/shared-inc");
+        for p in [&pkg_a, &pkg_b, &pkg_types, &pkg_cfgdir, &pkg_shared_inc] {
             std::fs::create_dir_all(p).unwrap();
         }
         std::fs::write(
@@ -1146,6 +1172,11 @@ mod tests {
         std::fs::write(
             pkg_cfgdir.join("tsconfig.json"),
             r#"{"compilerOptions":{"strict":true,"outDir":"${configDir}/dist"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_shared_inc.join("tsconfig.json"),
+            r#"{"extends":"../../tsconfig.shared-inc.json"}"#,
         )
         .unwrap();
 
@@ -1172,15 +1203,15 @@ mod tests {
                     path: pkg_cfgdir,
                     tsgo_pin: None,
                 },
+                GroupedMemberInput {
+                    index: 4,
+                    path: pkg_shared_inc,
+                    tsgo_pin: None,
+                },
             ],
         );
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].member_indices, vec![0, 1]);
-        assert!(
-            groups[0].include.iter().any(|p| p == "shared/**/*.ts"),
-            "base-declared include must resolve relative to base dir, got {:?}",
-            groups[0].include
-        );
         assert!(
             groups[0]
                 .exclude

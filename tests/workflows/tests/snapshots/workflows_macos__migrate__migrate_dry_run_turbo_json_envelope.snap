@@ -10,7 +10,7 @@ expression: dry_json
   "package_count": "[count]",
   "integrity_count": "[count]",
   "skipped_count": 0,
-  "warning_count": 1,
+  "warning_count": 2,
   "workspace_members": 0,
   "registry_changes": [],
   "pnpm_overrides_to_translate": 0,
@@ -20,6 +20,7 @@ expression: dry_json
   "pnpm_package_extensions_to_translate": 0,
   "turbo_tasks_to_translate": 2,
   "turbo_warnings": [
-    "turbo.json task `build` relies on default cache inputs; LPM's built-in input globs are narrower than Turbo's all-non-ignored-files default (add non-standard asset/schema globs to `inputs` if needed)"
+    "turbo.json task `build` relies on default cache inputs; LPM's built-in input globs are narrower than Turbo's all-non-ignored-files default (add non-standard asset/schema globs to `inputs` if needed)",
+    "turbo.json task `build` set explicit `cacheEnv`; note that Turbo's framework-inferred env prefixes (such as `NEXT_PUBLIC_*` or `VITE_*`) are not added automatically"
   ]
 }

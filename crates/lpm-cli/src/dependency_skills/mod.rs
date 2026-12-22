@@ -181,15 +181,33 @@ fn readiness(
         state::StoredState::Unusable(_) => false,
         state::StoredState::Present(recorded) => {
             let site = state::Site::project(project_dir);
-            let live_members: Vec<String> = importers
+            let mut canon_project: Option<PathBuf> = None;
+            let mut live_members: Vec<String> = importers
                 .iter()
                 .filter_map(|member| {
-                    (member != project_dir && !plan::same_directory(member, project_dir))
-                        .then(|| relative_member(project_dir, member))
+                    if member == project_dir {
+                        return None;
+                    }
+                    if let Some(rel) = relative_member(project_dir, member) {
+                        return Some(rel);
+                    }
+                    let project_canon = canon_project.get_or_insert_with(|| {
+                        project_dir
+                            .canonicalize()
+                            .unwrap_or_else(|_| project_dir.to_path_buf())
+                    });
+                    let member_canon = member.canonicalize().unwrap_or_else(|_| member.clone());
+                    (member_canon != *project_canon)
+                        .then(|| relative_member(project_canon, &member_canon))
                         .flatten()
                 })
                 .collect();
-            if live_members != recorded.members {
+            live_members.sort_unstable();
+            live_members.dedup();
+            let mut recorded_members = recorded.members.clone();
+            recorded_members.sort_unstable();
+            recorded_members.dedup();
+            if live_members != recorded_members {
                 return Readiness::Stale;
             }
             let recorded_set = recorded_importers(project_dir, &recorded);

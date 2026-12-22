@@ -286,18 +286,24 @@ pub(crate) fn importer_directories(project_dir: &Path) -> Vec<PathBuf> {
     if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
         && same_directory(&workspace.root, project_dir)
     {
-        let focused = if crate::workspace_focus::has_potential_focus_near(&workspace.root) {
+        if crate::workspace_focus::has_potential_focus_near(&workspace.root) {
             let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
-            crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)
-                .ok()
-                .filter(|focus| focus.active)
-        } else {
-            None
-        };
-        if let Some(focus) = focused {
-            for &idx in &focus.member_indices {
-                if let Some(member) = workspace.members.get(idx) {
-                    directories.push(member.path.clone());
+            match crate::workspace_focus::resolve_workspace_focus(&workspace, &graph) {
+                Ok(focus) if focus.active => {
+                    // Emit focused members in deterministic workspace discovery order
+                    // rather than HashSet iteration order so readiness checks stay stable.
+                    for (idx, member) in workspace.members.iter().enumerate() {
+                        if focus.member_indices.contains(&idx) {
+                            directories.push(member.path.clone());
+                        }
+                    }
+                }
+                Ok(_) => {
+                    directories.extend(workspace.members.into_iter().map(|member| member.path));
+                }
+                Err(_) => {
+                    // Fail closed on malformed/stale focus rather than expanding to
+                    // every workspace member and linking out-of-focus skills.
                 }
             }
         } else {
@@ -876,14 +882,15 @@ fn collect_workspace_member_candidates(
         };
 
         for skill in &listing.names {
-            // If an installed local workspace symlink (`workspace_member: false`,
+            // If a non-LPM.dev local workspace symlink (`workspace_member: false`,
             // `integrity: None`) produced the same `(package, skill)`, prefer the
             // first-party workspace member candidate so it keeps workspace trust
             // without duplicating itself; never skip duplicate sibling members or
-            // let a registry dependency (`integrity: Some(_)`) shadow a member.
+            // drop registry/LPM.dev reviewed candidates before conflict detection.
             candidates.retain(|existing| {
                 existing.workspace_member
                     || existing.integrity.is_some()
+                    || is_lpm_dev(&existing.package)
                     || existing.package != package_name
                     || existing.skill != *skill
             });
