@@ -85,6 +85,7 @@ impl MemberClosureOptions<'_> {
             dedupe_options: None,
             resolution_mode_override: self.resolution_mode_override,
             before_cutoff_nanos: self.before_cutoff_nanos,
+            respect_focus: false,
         }
     }
 }

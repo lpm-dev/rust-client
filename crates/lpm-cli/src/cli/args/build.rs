@@ -736,4 +736,16 @@ pub(crate) struct WorkspaceArgs {
 pub(crate) enum WorkspaceSubcommand {
     /// Print a compact workspace map (members, graph edges, scripts, tasks, and sibling worktree overlaps).
     Context,
+    /// Manage sticky per-worktree focus (`.lpm/focus.json` / `LPM_FOCUS`).
+    Focus {
+        /// Workspace filter expressions to focus on (e.g. `@acme/web`, `./apps/web`).
+        #[arg(value_name = "FILTER")]
+        filters: Vec<String>,
+        /// Clear sticky worktree focus so the whole workspace is active again.
+        #[arg(long, conflicts_with = "filters")]
+        clear: bool,
+        /// Remove `node_modules` directories of unfocused workspace members.
+        #[arg(long)]
+        prune: bool,
+    },
 }

@@ -1054,6 +1054,11 @@ pub enum LpmError {
     )]
     Workspace(String),
 
+    /// Active worktree focus excludes one or more requested or affected targets.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::focus_excludes_target))]
+    FocusExcludesTarget(String),
+
     /// A script `syncInjectedDepsAfterScripts` lists succeeded, but the
     /// copies of its member another project installs couldn't be refreshed.
     /// The message names the project and how to copy the member again.
@@ -1976,6 +1981,7 @@ impl LpmError {
             LpmError::Plugin(_) => "plugin",
             LpmError::Engine(_) => "engine",
             LpmError::Workspace(_) => "workspace",
+            LpmError::FocusExcludesTarget(_) => "focus_excludes_target",
             LpmError::InjectedCopyRefresh(_) => "injected_copy_refresh",
             LpmError::Global(_) => "global",
             LpmError::Patch(_) => "patch",
@@ -2420,6 +2426,7 @@ mod tests {
             LpmError::Plugin("x".into()),
             LpmError::Engine("x".into()),
             LpmError::Workspace("x".into()),
+            LpmError::FocusExcludesTarget("x".into()),
             LpmError::InjectedCopyRefresh("x".into()),
             LpmError::CatalogEntryInvalidRecursiveDefinition {
                 dependency: "react".into(),
@@ -2763,6 +2770,10 @@ mod tests {
         assert_eq!(LpmError::Plugin("x".into()).error_code(), "plugin");
         assert_eq!(LpmError::Engine("x".into()).error_code(), "engine");
         assert_eq!(LpmError::Workspace("x".into()).error_code(), "workspace");
+        assert_eq!(
+            LpmError::FocusExcludesTarget("x".into()).error_code(),
+            "focus_excludes_target"
+        );
         assert_eq!(
             LpmError::InjectedCopyRefresh("x".into()).error_code(),
             "injected_copy_refresh"

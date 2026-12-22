@@ -48,6 +48,7 @@ pub mod trust_policy_config;
 pub mod typosquat_guard;
 pub mod version_diff;
 pub mod workspace_discovery_cache;
+pub mod workspace_focus;
 pub mod workspace_select;
 
 pub(crate) use lpm_cli_approval::{

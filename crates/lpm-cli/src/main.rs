@@ -60,7 +60,7 @@ pub(crate) use lpm_cli_install::{
 pub use lpm_cli_install::{
     build_state, engine_check, engine_strict_config, install_state, intelligence, overrides_state,
     patch_engine, patch_state, security_check, triage_advisor_session, version_diff,
-    workspace_select,
+    workspace_focus, workspace_select,
 };
 pub(crate) use lpm_cli_self_update::{
     build_version, release_channel, release_lookup, update_check,

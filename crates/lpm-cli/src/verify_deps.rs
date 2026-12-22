@@ -1501,6 +1501,7 @@ async fn run_auto_install(
                 skip_root_lifecycle: true,
                 dedupe_options: None,
                 before_cutoff_nanos: None,
+                respect_focus: false,
             };
             crate::commands::install::run_recursive_workspace_install(
                 client,

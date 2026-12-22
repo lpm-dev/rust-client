@@ -134,6 +134,7 @@ pub async fn run_multi(
     if scripts.is_empty() {
         return list_scripts(project_dir, json_output);
     }
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let bin_hint = prepare_runtime(project_dir, json_output).await?;
     reject_direct_hidden_scripts(scripts)?;
 

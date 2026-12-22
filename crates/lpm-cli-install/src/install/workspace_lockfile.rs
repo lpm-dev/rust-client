@@ -798,6 +798,7 @@ impl WorkspaceLockfileCoordinator {
         route_table: &lpm_registry::route::RouteTable,
         gate_stats: &super::GateStats,
         dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
+        scoped_importers: Option<&[&str]>,
     ) -> Vec<super::InstallPackage> {
         let Some(existing) = self.existing.as_ref() else {
             return Vec::new();
@@ -805,6 +806,21 @@ impl WorkspaceLockfileCoordinator {
         let lockfile = existing.as_lockfile();
         let packages_iter = if lockfile.workspace_packages.is_empty() {
             lockfile.packages.iter().collect::<Vec<_>>()
+        } else if let Some(importers) = scoped_importers {
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut scoped = Vec::new();
+            for importer in importers {
+                if let Some(snapshot) = lockfile.importers.get(*importer) {
+                    for id in &snapshot.locked_packages {
+                        if seen_ids.insert(id.as_str())
+                            && let Some(pkg) = lockfile.workspace_packages.get(id)
+                        {
+                            scoped.push(pkg);
+                        }
+                    }
+                }
+            }
+            scoped
         } else {
             lockfile.workspace_packages.values().collect::<Vec<_>>()
         };
@@ -4052,6 +4068,7 @@ mod tests {
             &routes,
             &gate_stats,
             &dependency_engine_policy,
+            None,
         );
         let names: Vec<&str> = prefetched.iter().map(|pkg| pkg.name.as_str()).collect();
         assert_eq!(names, vec!["huge-pkg", "engine-pkg", "small-pkg"]);

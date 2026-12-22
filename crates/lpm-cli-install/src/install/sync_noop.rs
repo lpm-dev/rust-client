@@ -1316,7 +1316,7 @@ pub fn restamp_workspace_sync_noop(workspace_root: &Path, verified: &VerifiedWor
     }
 }
 
-pub(super) fn remove_workspace_sync_noop_state(workspace_root: &Path) {
+pub(crate) fn remove_workspace_sync_noop_state(workspace_root: &Path) {
     let path = workspace_sync_noop_state_path(workspace_root);
     if path.exists() {
         let _ = std::fs::remove_file(&path);

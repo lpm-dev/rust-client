@@ -620,6 +620,7 @@ pub(crate) async fn run(
                 skip_root_lifecycle: output_mode != InstallOutputMode::Full,
                 dedupe_options: Some(dedupe_options),
                 before_cutoff_nanos: None,
+                respect_focus: false,
             };
             crate::workspace_discovery_cache::scope_discovery(
                 &ws.root,

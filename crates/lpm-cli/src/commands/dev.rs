@@ -1424,6 +1424,7 @@ pub async fn run(
     allow_ca_bootstrap: bool,
 ) -> Result<(), LpmError> {
     let mut extra_env: Vec<(String, String)> = Vec::new();
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
 
     let lpm_config = if let Some(cfg) = pre_parsed_config {
         lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, Some(cfg), None)
@@ -1479,6 +1480,11 @@ pub async fn run(
         .map(Arc::new);
     if let Some(config) = lpm_config.as_ref() {
         preflight_service_directories(project_dir, &config.services)?;
+        for service in config.services.values() {
+            if let Some(cwd_rel) = service.cwd.as_deref() {
+                crate::workspace_focus::check_project_dir_within_focus(&project_dir.join(cwd_rel))?;
+            }
+        }
     }
     let launch_recorder = session_record::LaunchRecorder::new(lpm_config.clone(), env_mode);
     let has_services = lpm_config.as_ref().is_some_and(|c| !c.services.is_empty());

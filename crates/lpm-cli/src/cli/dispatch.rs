@@ -660,10 +660,17 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                     exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
                 }
             };
-            match args.command {
+            match &args.command {
                 build_args::WorkspaceSubcommand::Context => {
                     Some(commands::workspace_cmd::run_context(&cwd, cli.json))
                 }
+                build_args::WorkspaceSubcommand::Focus {
+                    filters,
+                    clear,
+                    prune,
+                } => Some(commands::workspace_cmd::run_focus(
+                    &cwd, filters, *clear, *prune, cli.json,
+                )),
             }
         }
         Commands::Sessions(args) => {
@@ -1811,6 +1818,7 @@ async fn async_main(
                                 skip_root_lifecycle: false,
                                 dedupe_options: None,
                                 before_cutoff_nanos,
+                                respect_focus: filter.is_empty() && filter_prod.is_empty(),
                             },
                         ))
                         .await
@@ -3911,6 +3919,7 @@ async fn async_main(
                         skip_root_lifecycle: false,
                         dedupe_options: None,
                         before_cutoff_nanos,
+                        respect_focus: false,
                     },
                 ))
                 .await

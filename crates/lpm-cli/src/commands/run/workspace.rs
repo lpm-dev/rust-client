@@ -588,6 +588,18 @@ pub async fn run_workspace(
         base_ref,
     )?;
 
+    let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &ws_graph)?;
+    let seeds =
+        affected.then(|| crate::workspace_focus::minimal_affected_seeds(&ws_graph, &target_set));
+    crate::workspace_focus::check_targets_within_focus(
+        &workspace,
+        &ws_graph,
+        &focus,
+        &target_set,
+        seeds.as_ref(),
+        filters.is_empty() && filter_prod.is_empty() && !affected,
+    )?;
+
     if target_set.is_empty() {
         // Surface the bare-filter migration hint when a name-like filter
         // would have matched under the old substring behavior.

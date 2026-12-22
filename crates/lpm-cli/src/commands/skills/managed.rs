@@ -3473,6 +3473,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::RunEngineMismatch(_)
         | LpmError::StandaloneSelfUpdate { .. }
         | LpmError::SecurityApprovalRequired(_)
+        | LpmError::FocusExcludesTarget(_)
         | LpmError::Cron { .. }) => error.to_string(),
     }
 }

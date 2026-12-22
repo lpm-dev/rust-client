@@ -278,6 +278,7 @@ pub fn try_lint_sync(
 
 /// Run `lpm lint` — delegates to oxlint via plugin system.
 pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Result<(), LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let start = std::time::Instant::now();
     let version = effective_tool_version(project_dir, "oxlint")?;
     let need_tsgolint = if (lint_args_need_tsgolint(args)
@@ -1826,6 +1827,18 @@ async fn member_tool_workspace(
         test_pattern,
         affected_base.is_some(),
         affected_base.unwrap_or("main"),
+    )?;
+    let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &ws_graph)?;
+    let seeds = affected_base
+        .is_some()
+        .then(|| crate::workspace_focus::minimal_affected_seeds(&ws_graph, &target_set));
+    crate::workspace_focus::check_targets_within_focus(
+        &workspace,
+        &ws_graph,
+        &focus,
+        &target_set,
+        seeds.as_ref(),
+        filters.is_empty() && filter_prod.is_empty() && affected_base.is_none(),
     )?;
 
     if target_set.is_empty() {

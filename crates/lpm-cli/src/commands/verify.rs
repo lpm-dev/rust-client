@@ -90,6 +90,8 @@ struct VerifyReport {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus: Option<crate::workspace_focus::WorkspaceFocusEnvelope>,
     scope: VerifyScope,
     steps: Vec<VerifyStepReport>,
     failures: Vec<VerifyFailure>,
@@ -133,6 +135,7 @@ impl VerifyTarget {
 
 struct VerifyPlan {
     workspace_root: Option<PathBuf>,
+    focus: Option<crate::workspace_focus::WorkspaceFocusEnvelope>,
     root_lpm_json: Option<lpm_runner::lpm_json::LpmJsonConfig>,
     targets: Vec<VerifyTarget>,
     selected_indices: Vec<usize>,
@@ -254,7 +257,13 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
     let workspace = lpm_workspace::discover_workspace(cwd)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
 
-    let (root_dir, scope, mut plan) = resolve_verify_plan(cwd, workspace.as_ref(), &options)?;
+    let (root_dir, scope, mut plan) = match resolve_verify_plan(cwd, workspace.as_ref(), &options)?
+    {
+        VerifyPlanResolution::Ready(ready) => *ready,
+        VerifyPlanResolution::FocusExcluded { scope, exclusion } => {
+            return emit_focus_exclusion_verify(scope, *exclusion, total_start, options.json);
+        }
+    };
 
     if lpm_runner::script::verify_active_matches_root(&root_dir) {
         return Err(LpmError::Task(
@@ -313,6 +322,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
             });
             return finish_verify(
                 scope,
+                plan.focus.clone(),
                 steps,
                 failures,
                 log_writer,
@@ -415,6 +425,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         WorkspaceCacheContract::for_cached_run(&root_dir, &mut no_cache)
     };
 
+    let focus_envelope = plan.focus.clone();
     let stage_result = tokio::task::spawn_blocking(move || {
         let signals = ExecutionSignals::new()?;
         let env_access = EnvAccessScope::current_or_new();
@@ -474,6 +485,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
 
     finish_verify(
         scope,
+        focus_envelope,
         steps,
         failures,
         log_writer,
@@ -597,11 +609,56 @@ async fn prepare_target_runtime_hints(
     Ok(hints)
 }
 
+enum VerifyPlanResolution {
+    Ready(Box<(PathBuf, VerifyScope, VerifyPlan)>),
+    FocusExcluded {
+        scope: VerifyScope,
+        exclusion: Box<crate::workspace_focus::FocusExclusionError>,
+    },
+}
+
+fn emit_focus_exclusion_verify(
+    scope: VerifyScope,
+    exclusion: crate::workspace_focus::FocusExclusionError,
+    total_start: Instant,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let report = VerifyReport {
+        success: false,
+        error: Some(exclusion.message.clone()),
+        error_code: Some(crate::workspace_focus::FOCUS_EXCLUDES_TARGET_CODE),
+        focus: Some(exclusion.focus),
+        scope,
+        steps: Vec::new(),
+        failures: Vec::new(),
+        log_path: None,
+        remediation: Some(VerifyRemediation {
+            actor: "agent",
+            summary: format!(
+                "Expand worktree focus to cover excluded target(s) ({}) and re-run `lpm verify`.",
+                exclusion.excluded_paths.join(", ")
+            ),
+            command: exclusion.expand_command.clone(),
+        }),
+        duration_ms: total_start.elapsed().as_millis() as u64,
+    };
+
+    if json_output {
+        let mut value = serde_json::to_value(&report)?;
+        lpm_common::secret_mask::mask_json_values_only(&mut value);
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        eprintln!("{} {}", install_ui::red("error:"), exclusion.message);
+    }
+
+    Err(LpmError::ExitCode(1))
+}
+
 fn resolve_verify_plan(
     cwd: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
     options: &VerifyOptions,
-) -> Result<(PathBuf, VerifyScope, VerifyPlan), LpmError> {
+) -> Result<VerifyPlanResolution, LpmError> {
     if workspace.is_none() {
         if options.affected.is_some() || options.base.is_some() || !options.filters.is_empty() {
             return Err(LpmError::Usage {
@@ -627,7 +684,7 @@ fn resolve_verify_plan(
             scripts: pkg.scripts,
             loaded_lpm_config: Some(lpm_config),
         };
-        return Ok((
+        return Ok(VerifyPlanResolution::Ready(Box::new((
             project_dir,
             VerifyScope {
                 mode: "project",
@@ -636,6 +693,7 @@ fn resolve_verify_plan(
             },
             VerifyPlan {
                 workspace_root: None,
+                focus: None,
                 root_lpm_json: None,
                 targets: vec![target],
                 selected_indices: vec![0],
@@ -645,7 +703,7 @@ fn resolve_verify_plan(
                 workspace_member_count: 0,
                 scoped_freshness_dirs: None,
             },
-        ));
+        ))));
     }
 
     let ws = workspace.expect("workspace checked above");
@@ -657,6 +715,7 @@ fn resolve_verify_plan(
     }
 
     let graph = WorkspaceGraph::from_workspace(ws);
+    let focus = crate::workspace_focus::resolve_workspace_focus(ws, &graph)?;
     let root_lpm_json = crate::commands::run::read_workspace_root_tasks_config(&ws.root)?;
     let raw_topo_levels = graph
         .topological_levels()
@@ -667,10 +726,11 @@ fn resolve_verify_plan(
         *name_counts.entry(member.name.as_str()).or_default() += 1;
     }
 
-    let (mode, base_ref, selected_set, include_root_candidate): (
+    let (mode, base_ref, selected_set, affected_seeds, include_root_candidate): (
         &'static str,
         Option<String>,
         HashSet<usize>,
+        Option<HashSet<usize>>,
         bool,
     ) = if let Some(raw_affected) = &options.affected {
         let explicit_affected = raw_affected.trim();
@@ -696,6 +756,7 @@ fn resolve_verify_plan(
 
         let (affected_set, root_changed) =
             select_affected_with_untracked(&graph, &ws.root, &resolved_ref)?;
+        let seeds = crate::workspace_focus::minimal_affected_seeds(&graph, &affected_set);
 
         if !options.filters.is_empty() {
             let filter_set = crate::workspace_select::select_workspace_target_set(
@@ -710,9 +771,21 @@ fn resolve_verify_plan(
             )?;
             let intersected: HashSet<usize> =
                 affected_set.intersection(&filter_set).copied().collect();
-            ("affected+filter", Some(resolved_ref), intersected, false)
+            (
+                "affected+filter",
+                Some(resolved_ref),
+                intersected,
+                Some(seeds),
+                false,
+            )
         } else {
-            ("affected", Some(resolved_ref), affected_set, root_changed)
+            (
+                "affected",
+                Some(resolved_ref),
+                affected_set,
+                Some(seeds),
+                root_changed,
+            )
         }
     } else if !options.filters.is_empty() {
         let filter_set = crate::workspace_select::select_workspace_target_set(
@@ -725,10 +798,33 @@ fn resolve_verify_plan(
             false,
             "HEAD",
         )?;
-        ("filter", None, filter_set, false)
+        ("filter", None, filter_set, None, false)
     } else {
-        ("all", None, (0..graph.members.len()).collect(), true)
+        ("all", None, (0..graph.members.len()).collect(), None, true)
     };
+
+    if let Err(exclusion) = crate::workspace_focus::check_targets_within_focus(
+        ws,
+        &graph,
+        &focus,
+        &selected_set,
+        affected_seeds.as_ref(),
+        mode == "all",
+    ) {
+        let mut target_names: Vec<String> = selected_set
+            .iter()
+            .filter_map(|&idx| graph.members.get(idx).map(|m| m.name.clone()))
+            .collect();
+        target_names.sort();
+        return Ok(VerifyPlanResolution::FocusExcluded {
+            scope: VerifyScope {
+                mode,
+                base_ref,
+                targets: target_names,
+            },
+            exclusion,
+        });
+    }
 
     let member_count = ws.members.len();
     let mut targets = Vec::with_capacity(member_count + 1);
@@ -839,7 +935,7 @@ fn resolve_verify_plan(
         Some(dirs)
     };
 
-    Ok((
+    Ok(VerifyPlanResolution::Ready(Box::new((
         ws.root.clone(),
         VerifyScope {
             mode,
@@ -848,6 +944,7 @@ fn resolve_verify_plan(
         },
         VerifyPlan {
             workspace_root: Some(ws.root.clone()),
+            focus: Some(focus.to_envelope()),
             root_lpm_json,
             targets,
             selected_indices,
@@ -857,7 +954,7 @@ fn resolve_verify_plan(
             workspace_member_count: member_count,
             scoped_freshness_dirs,
         },
-    ))
+    ))))
 }
 
 fn select_affected_with_untracked(
@@ -1940,6 +2037,7 @@ fn git_stdout_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 fn finish_verify(
     scope: VerifyScope,
+    focus: Option<crate::workspace_focus::WorkspaceFocusEnvelope>,
     steps: Vec<VerifyStepReport>,
     failures: Vec<VerifyFailure>,
     log_writer: FailureLogWriter,
@@ -1968,6 +2066,7 @@ fn finish_verify(
         success,
         error,
         error_code: (!success).then_some("verify_failed"),
+        focus,
         scope,
         steps,
         failures,
