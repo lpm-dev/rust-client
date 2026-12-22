@@ -8,7 +8,8 @@ use lpm_ast::edges::{
     EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdgeKind, WorkspaceEdgeTarget,
     expand_wildcard_bounded, is_unc_or_device_path, resolve_absolute_path_in_workspace,
     resolve_edge_targets_with_root, resolve_member_relative_to_workspace, run_in_scan_pool,
-    scan_member_edges_with_options,
+    safe_canonicalize_confined, scan_member_edges_with_options,
+    strip_windows_drive_verbatim_prefix,
 };
 use lpm_common::{LpmError, sanitize_terminal_inline};
 use lpm_task::graph::WorkspaceGraph;
@@ -161,9 +162,9 @@ pub fn compute_workspace_impact(
         .collect();
 
     // Scan workspace members inside LPM's single bounded scanner thread pool.
-    // `edges.rs` shares the active pool without nesting and reads files before
-    // queueing, so `allow_parallel: true` safely parallelizes both small/skewed
-    // workspaces and large multi-member workspaces without FD exhaustion.
+    // `edges.rs` shares the active pool without nesting and bounds held batch
+    // directory handles, so `allow_parallel: true` safely parallelizes both
+    // small/skewed workspaces and large multi-member workspaces without FD exhaustion.
     let member_scans: Vec<MemberEdgeScan> = if workspace.members.len() >= 4 {
         run_in_scan_pool(|| {
             workspace
@@ -302,15 +303,19 @@ pub fn compute_workspace_impact(
         }
     }
 
-    // Multi-map member package names -> indices (handles duplicate names cleanly).
+    // Multi-map member package names -> indices (handles duplicate names cleanly),
+    // plus an O(depth) directory lookup map (lowercased on macOS/Windows so
+    // nested case-insensitive members always pick the deepest match).
     let mut members_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut member_by_dir: HashMap<&str, usize> = HashMap::new();
+    let mut member_by_dir_lookup: HashMap<String, usize> = HashMap::new();
     for (idx, rel_dir) in member_rel_dirs.iter().enumerate() {
         members_by_name
             .entry(graph.members[idx].name.as_str())
             .or_default()
             .push(idx);
         member_by_dir.insert(rel_dir.as_str(), idx);
+        member_by_dir_lookup.insert(normalize_dir_lookup_key(rel_dir), idx);
     }
 
     // Reuse the workspace's already-merged catalogs (`package.json` `catalog` /
@@ -375,6 +380,37 @@ pub fn compute_workspace_impact(
                                 &mut probe_buf,
                             )
                             .or_else(|| {
+                                // Map compiled `dist/` / `build/` targets from `#imports`
+                                // back to `src/` just like bare package entrypoints do.
+                                if via == EdgeResolutionVia::SubpathImports {
+                                    let member_sub = if src_rel_dir == "." {
+                                        Some(workspace_rel_path.as_str())
+                                    } else {
+                                        workspace_rel_path
+                                            .strip_prefix(src_rel_dir)
+                                            .and_then(|s| s.strip_prefix('/'))
+                                    };
+                                    if let Some(sub) = member_sub {
+                                        for build_prefix in ["dist/", "build/"] {
+                                            if let Some(rest) = sub.strip_prefix(build_prefix) {
+                                                let src_candidate = join_workspace_rel(
+                                                    src_rel_dir,
+                                                    &format!("src/{rest}"),
+                                                );
+                                                if let Some(found) = probe_workspace_file(
+                                                    &src_candidate,
+                                                    &file_owner,
+                                                    &mut probe_buf,
+                                                ) {
+                                                    return Some(found);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                None
+                            })
+                            .or_else(|| {
                                 // Allow direct non-JS/TS asset targets (e.g. `data.json`).
                                 (!target_is_dir && workspace_rel_path == target_rel_posix)
                                     .then(|| workspace_rel_path.clone())
@@ -390,8 +426,10 @@ pub fn compute_workspace_impact(
                                     member_ast_reverse_edges[*dst_idx].insert(s_idx);
                                 } else if let Some(s_idx) = src_idx
                                     && !is_inside_rel_dir(&resolved_file, src_rel_dir)
-                                    && let Some(dst_idx) =
-                                        find_owning_member_by_map(&member_by_dir, &resolved_file)
+                                    && let Some(dst_idx) = find_owning_member_by_lookup(
+                                        &member_by_dir_lookup,
+                                        &resolved_file,
+                                    )
                                     && dst_idx != s_idx
                                 {
                                     member_ast_reverse_edges[dst_idx].insert(s_idx);
@@ -416,8 +454,10 @@ pub fn compute_workspace_impact(
                             } else if via != EdgeResolutionVia::TsconfigBaseUrl
                                 && let Some(s_idx) = src_idx
                                 && !is_inside_rel_dir(&workspace_rel_path, src_rel_dir)
-                                && let Some(dst_idx) =
-                                    find_owning_member_by_map(&member_by_dir, &workspace_rel_path)
+                                && let Some(dst_idx) = find_owning_member_by_lookup(
+                                    &member_by_dir_lookup,
+                                    &workspace_rel_path,
+                                )
                                 && dst_idx != s_idx
                             {
                                 member_ast_reverse_edges[dst_idx].insert(s_idx);
@@ -754,12 +794,13 @@ fn resolve_target_under_workspace(
     cwd: &Path,
     raw_target: &str,
 ) -> Result<(String, bool), LpmError> {
-    if is_unc_or_device_path(raw_target) {
+    let clean_target = strip_windows_drive_verbatim_prefix(raw_target);
+    if is_unc_or_device_path(clean_target) {
         return Err(LpmError::Workspace(format!(
             "target path is outside the workspace or unreadable: {raw_target}"
         )));
     }
-    let target_path = Path::new(raw_target);
+    let target_path = Path::new(clean_target);
     let candidate = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
@@ -859,23 +900,56 @@ fn is_inside_rel_dir(target_rel_posix: &str, rel_dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn normalize_dir_lookup_key(rel_dir: &str) -> String {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        rel_dir.to_ascii_lowercase()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        rel_dir.to_owned()
+    }
+}
+
+fn find_owning_member_by_lookup(
+    member_by_dir_lookup: &HashMap<String, usize>,
+    target_rel_posix: &str,
+) -> Option<usize> {
+    let key = normalize_dir_lookup_key(target_rel_posix);
+    if let Some(&idx) = member_by_dir_lookup.get(key.as_str()) {
+        return Some(idx);
+    }
+    let mut cursor = key.as_str();
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
+        if let Some(&idx) = member_by_dir_lookup.get(parent) {
+            return Some(idx);
+        }
+        cursor = parent;
+    }
+    member_by_dir_lookup.get(".").copied()
+}
+
 fn find_owning_member_by_map(
     member_by_dir: &HashMap<&str, usize>,
     target_rel_posix: &str,
 ) -> Option<usize> {
+    // Always select the deepest matching member across exact and (on macOS/Windows)
+    // case-insensitive directory keys so a nested member like `core/Nested` is
+    // never shadowed by its exact-case ancestor `core`.
+    let mut best: Option<(usize, usize)> = None;
     if let Some(&idx) = member_by_dir.get(target_rel_posix) {
         return Some(idx);
     }
     let mut cursor = target_rel_posix;
     while let Some((parent, _)) = cursor.rsplit_once('/') {
         if let Some(&idx) = member_by_dir.get(parent) {
-            return Some(idx);
+            best = Some((idx, parent.len()));
+            break;
         }
         cursor = parent;
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        let mut best: Option<(usize, usize)> = None;
         for (dir, &idx) in member_by_dir {
             if *dir == "." {
                 continue;
@@ -888,9 +962,9 @@ fn find_owning_member_by_map(
                 best = Some((idx, dir.len()));
             }
         }
-        if let Some((idx, _)) = best {
-            return Some(idx);
-        }
+    }
+    if let Some((idx, _)) = best {
+        return Some(idx);
     }
     member_by_dir.get(".").copied()
 }
@@ -923,8 +997,8 @@ fn probe_workspace_file(
     }
     for (js_ext, ts_exts) in [
         (".js", &[".ts", ".tsx", ".d.ts"][..]),
-        (".mjs", &[".mts", ".ts", ".tsx", ".d.mts", ".d.ts"][..]),
-        (".cjs", &[".cts", ".ts", ".tsx", ".d.cts", ".d.ts"][..]),
+        (".mjs", &[".mts", ".d.mts", ".ts", ".tsx", ".d.ts"][..]),
+        (".cjs", &[".cts", ".d.cts", ".ts", ".tsx", ".d.ts"][..]),
         (".jsx", &[".tsx"][..]),
     ] {
         if let Some(stem) = workspace_rel_path.strip_suffix(js_ext) {
@@ -1188,8 +1262,11 @@ pub(crate) fn resolve_manifest_dep_to_member(
                     .then_some(rest)
             })
         });
-    if let Some(rel) = local_rel {
-        // Reject UNC/device/network paths before touching the filesystem.
+    if let Some(raw_rel) = local_rel {
+        // Strip a Windows verbatim drive prefix (`\\?\C:\...`) BEFORE checking
+        // `is_unc_or_device_path` so canonicalized Windows paths work while
+        // `\\?\UNC\...` and `\\?\GLOBALROOT\...` remain rejected.
+        let rel = strip_windows_drive_verbatim_prefix(raw_rel);
         if is_unc_or_device_path(rel) {
             return None;
         }
@@ -1222,17 +1299,14 @@ pub(crate) fn resolve_manifest_dep_to_member(
 
 fn resolve_absolute_manifest_dep(raw: &str, canonical_root: &Path) -> Option<String> {
     let candidate = Path::new(raw);
-    if candidate.symlink_metadata().is_ok() {
-        let canon = candidate.canonicalize().ok()?;
-        if !canon.starts_with(canonical_root) {
-            return None;
-        }
+    if let Some(canon) = safe_canonicalize_confined(candidate, canonical_root) {
         return Some(relative_posix_path(canonical_root, &canon));
     }
 
-    // Walk forward through existing prefix components to find the deepest
-    // existing ancestor so dangling or outward symlinks fail closed and
-    // macOS `/var` -> `/private/var` unbuilt paths still resolve cleanly.
+    // Walk forward through existing prefix components, checking every symlink
+    // target against UNC/device paths BEFORE allowing subsequent components to
+    // traverse it, so dangling/outward/UNC symlinks fail closed while unbuilt
+    // subdirectories (including macOS `/var` -> `/private/var`) resolve.
     let mut cursor = std::path::PathBuf::new();
     let mut deepest_existing: Option<std::path::PathBuf> = None;
     let mut tail_components: Vec<String> = Vec::new();
@@ -1243,18 +1317,25 @@ fn resolve_absolute_manifest_dep(raw: &str, canonical_root: &Path) -> Option<Str
             continue;
         }
         cursor.push(comp);
-        if cursor.symlink_metadata().is_ok() {
-            deepest_existing = Some(cursor.clone());
-        } else {
-            missing_started = true;
-            tail_components.push(comp.as_os_str().to_string_lossy().into_owned());
+        match cursor.symlink_metadata() {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&cursor).ok()?;
+                    let target_str = target.to_string_lossy();
+                    if is_unc_or_device_path(strip_windows_drive_verbatim_prefix(&target_str)) {
+                        return None;
+                    }
+                }
+                deepest_existing = Some(cursor.clone());
+            }
+            Err(_) => {
+                missing_started = true;
+                tail_components.push(comp.as_os_str().to_string_lossy().into_owned());
+            }
         }
     }
     if let Some(existing) = deepest_existing {
-        let canon_anc = existing.canonicalize().ok()?;
-        if !canon_anc.starts_with(canonical_root) {
-            return None;
-        }
+        let canon_anc = safe_canonicalize_confined(&existing, canonical_root)?;
         let anc_rel = relative_posix_path(canonical_root, &canon_anc);
         return resolve_member_relative_to_workspace(&anc_rel, &tail_components.join("/"));
     }
@@ -1268,35 +1349,42 @@ fn resolve_relative_manifest_dep(
     canonical_root: &Path,
 ) -> Option<String> {
     let mut cursor = member_dir.to_path_buf();
-    let mut all_present = true;
+    let mut deepest_existing: Option<std::path::PathBuf> = None;
+    let mut tail_components: Vec<String> = Vec::new();
+    let mut missing_started = false;
     for comp in Path::new(rel).components() {
+        if missing_started {
+            tail_components.push(comp.as_os_str().to_string_lossy().into_owned());
+            continue;
+        }
         cursor.push(comp);
         match cursor.symlink_metadata() {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let canon = cursor.canonicalize().ok()?;
-                    if !canon.starts_with(canonical_root) {
-                        return None;
-                    }
+                    // Verify symlink hop-by-hop BEFORE allowing the next
+                    // component's `symlink_metadata()` to traverse it.
+                    let canon = safe_canonicalize_confined(&cursor, canonical_root)?;
+                    cursor = canon;
                 }
+                deepest_existing = Some(cursor.clone());
             }
             Err(_) => {
-                all_present = false;
-                break;
+                missing_started = true;
+                tail_components.push(comp.as_os_str().to_string_lossy().into_owned());
             }
         }
     }
-    if all_present {
-        let canon = member_dir.join(rel).canonicalize().ok()?;
-        if !canon.starts_with(canonical_root) {
-            return None;
-        }
-        Some(relative_posix_path(canonical_root, &canon))
-    } else {
-        // Target (or a subdirectory like `dist/`) does not exist on disk yet.
-        let member_rel = relative_posix_path(canonical_root, member_dir);
-        resolve_member_relative_to_workspace(&member_rel, rel)
+    if !missing_started {
+        let canon = safe_canonicalize_confined(&cursor, canonical_root)?;
+        return Some(relative_posix_path(canonical_root, &canon));
     }
+    // Canonicalize the deepest existing prefix safely (preserving in-workspace
+    // symlinks and rejecting outward/dangling/UNC symlinks) before applying the
+    // unbuilt tail (e.g. `file:./core_link/dist` -> `packages/core/dist`).
+    let existing = deepest_existing.unwrap_or_else(|| member_dir.to_path_buf());
+    let canon_anc = safe_canonicalize_confined(&existing, canonical_root)?;
+    let anc_rel = relative_posix_path(canonical_root, &canon_anc);
+    resolve_member_relative_to_workspace(&anc_rel, &tail_components.join("/"))
 }
 
 fn parse_aliased_package_name(rest: &str) -> Option<&str> {
@@ -1869,7 +1957,38 @@ mod tests {
             );
         }
 
-        // 4. Unbuilt relative subdirectory inside another member still resolves.
+        // 4. Unbuilt relative subdirectory inside another member still resolves,
+        //    including through an in-workspace symlink, while escaping via an
+        //    in-workspace symlink to root + `..` fails closed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&core_dir, app_dir.join("core_link")).unwrap();
+            std::os::unix::fs::symlink(&root, app_dir.join("to_root")).unwrap();
+            assert_eq!(
+                resolve_manifest_dep_to_member(
+                    &app_dir,
+                    &root,
+                    "core",
+                    "file:./core_link/dist",
+                    &member_by_dir,
+                    &members_by_name,
+                    &catalogs,
+                ),
+                Some(0)
+            );
+            assert_eq!(
+                resolve_manifest_dep_to_member(
+                    &app_dir,
+                    &root,
+                    "escape",
+                    "file:./to_root/../../../packages/core/unbuilt",
+                    &member_by_dir,
+                    &members_by_name,
+                    &catalogs,
+                ),
+                None
+            );
+        }
         assert_eq!(
             resolve_manifest_dep_to_member(
                 &app_dir,

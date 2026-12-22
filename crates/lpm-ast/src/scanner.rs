@@ -501,6 +501,20 @@ pub(crate) fn current_oxc_stack_floor() -> Option<usize> {
         .then(|| stack_address().saturating_sub(remaining) + OXC_STACK_RED_ZONE)
 }
 
+/// Run `op` with a guaranteed safe OXC stack floor. On stacks whose reported
+/// remaining space is below `2 * OXC_STACK_RED_ZONE` (notably musl's main
+/// thread where `pthread_getattr_np` reports only currently mapped pages),
+/// switches onto an 8 MiB `stacker::grow` segment before failing closed.
+pub(crate) fn with_oxc_stack_floor<R>(op: impl FnOnce(Option<usize>) -> R) -> R {
+    if let Some(floor) = current_oxc_stack_floor() {
+        op(Some(floor))
+    } else {
+        stacker::grow(SOURCE_SCAN_WORKER_STACK_BYTES, || {
+            op(current_oxc_stack_floor())
+        })
+    }
+}
+
 #[inline]
 pub(crate) fn parse_speculation_budget(source: &str) -> u64 {
     (source.len() as u64)
@@ -1534,8 +1548,35 @@ fn parse_imports_from_source(
     collect_raw_imports: bool,
     allocator: &mut Allocator,
 ) -> io::Result<(Vec<SourceImport>, Vec<CachedRawImport>, bool)> {
+    with_oxc_stack_floor(|stack_floor_opt| {
+        parse_imports_from_source_inner(
+            content,
+            source_type,
+            display_path,
+            aliases,
+            max_imports,
+            include_declarations,
+            collect_raw_imports,
+            allocator,
+            stack_floor_opt,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_imports_from_source_inner(
+    content: &str,
+    source_type: SourceType,
+    display_path: &Path,
+    aliases: &ProjectAliases,
+    max_imports: usize,
+    include_declarations: bool,
+    collect_raw_imports: bool,
+    allocator: &mut Allocator,
+    stack_floor_opt: Option<usize>,
+) -> io::Result<(Vec<SourceImport>, Vec<CachedRawImport>, bool)> {
     allocator.reset();
-    let Some(stack_floor) = current_oxc_stack_floor() else {
+    let Some(stack_floor) = stack_floor_opt else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
