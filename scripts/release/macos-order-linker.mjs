@@ -8,6 +8,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const DELAY_LOAD_CHECK = fileURLToPath(new URL('check-macos-delay-load.mjs', import.meta.url));
+// Opening these runs about 380 initializers, which commands that use no
+// Keychain, TLS trust, file events or Touch ID can skip.
+const DELAYED_FRAMEWORKS = ['CoreFoundation', 'Security', 'CoreServices', 'LocalAuthentication'];
 
 function parseResponseFile(text) {
   const tokens = [];
@@ -193,6 +196,25 @@ function invokeLinker(realLinker, args) {
   return res.status ?? 1;
 }
 
+// Links with the frameworks delayed where that is known to be safe, and
+// normally otherwise. Only Apple silicon qualifies: on Intel, each load of a
+// delayed value changes the condition flags.
+function linkTarget(realLinker, args, expanded, outPath) {
+  if (expanded[expanded.indexOf('-arch') + 1] !== 'arm64') {
+    return invokeLinker(realLinker, args);
+  }
+  const delayed = DELAYED_FRAMEWORKS.map((name) => `-Wl,-delay_framework,${name}`);
+  if (
+    invokeLinker(realLinker, [...args, ...delayed]) === 0 &&
+    // rustc strips the names this reads as soon as the linker returns.
+    invokeLinker(process.execPath, [DELAY_LOAD_CHECK, outPath]) === 0
+  ) {
+    return 0;
+  }
+  console.error('[macos-order-linker] linking again, with every framework loaded at start-up');
+  return invokeLinker(realLinker, args);
+}
+
 function parseMinMatched() {
   const raw = process.env.LPM_ORDER_MIN_MATCHED;
   if (!raw) {
@@ -283,12 +305,7 @@ function run(argv) {
     if (process.env.LPM_ORDER_FILE_STATS === '1') {
       linkArgs.push('-Xlinker', '-order_file_statistics');
     }
-    const status = invokeLinker(realLinker, linkArgs);
-    // rustc strips the names this check needs as soon as the linker returns.
-    if (status === 0 && expanded.some((arg) => arg.startsWith('-Wl,-delay_framework,'))) {
-      return invokeLinker(process.execPath, [DELAY_LOAD_CHECK, outPath]);
-    }
-    return status;
+    return linkTarget(realLinker, linkArgs, expanded, outPath);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -420,31 +437,60 @@ exit "\${FAKE_LINKER_EXIT:-0}"
     );
 
     const fakeOtool = path.join(rootTmp, 'fake-otool.sh');
-    const linkWithDelayedFramework = (disassembly) => {
-      fs.writeFileSync(fakeOtool, `#!/usr/bin/env bash\nprintf '%b' '${disassembly}'\n`, { mode: 0o755 });
-      return spawnSync(
-        process.execPath,
-        [selfScript, `@${outerRsp}`, '-Wl,-delay_framework,Security'],
-        {
-          env: {
-            ...process.env,
-            LPM_REAL_LINKER: fakeLinker,
-            LPM_NM_BIN: fakeNm,
-            LPM_OTOOL_BIN: fakeOtool,
-            LPM_MACOS_RAW_ORDER_FILE: rawOrder,
-          },
-          encoding: 'utf8',
-        },
-      );
-    };
-    const load = '\\tbl\\t_kSecClass$loadHelper_x8\\n';
-    const unsafeRes = linkWithDelayedFramework(`_f:\\n0000000100000000${load}`);
-    assert.equal(unsafeRes.status, 1, 'a delayed value that breaks its function must fail the link');
-    assert.match(unsafeRes.stderr, /_f at 0x100000000 \(_kSecClass\) never returns/);
-    const safeRes = linkWithDelayedFramework(
-      `_f:\\n0000000100000000\\tstp\\tx29, x30, [sp, #-0x10]!\\n0000000100000004${load}`,
+    fs.writeFileSync(
+      fakeOtool,
+      `#!/usr/bin/env bash
+case "$1" in
+  -s) printf '_dlopenHelper$Security:\\n'
+      for pair in "x1, x0" "x3, x2" "x5, x4" "x7, x6" "x9, x8" "x11, x10" "x13, x12" "x15, x14" "x17, x16" "q1, q0" "q3, q2" "q5, q4" "q7, q6" "x29, x30"; do
+        printf '0000000100000000\\tstp\\t%s, [sp]\\n' "$pair"
+      done
+      printf '0000000100000004\\tbl\\t0x100000860\\n' ;;
+  -tvV) printf '%b' "$FAKE_DISASSEMBLY" ;;
+esac
+`,
+      { mode: 0o755 },
     );
-    assert.equal(safeRes.status, 0, safeRes.stderr);
+    const links = path.join(rootTmp, 'links');
+    const countingLinker = path.join(rootTmp, 'counting-linker.sh');
+    fs.writeFileSync(
+      countingLinker,
+      `#!/usr/bin/env bash
+case "$*" in
+  *-delay_framework*) echo delayed >> ${links}; exit "\${FAKE_DELAYED_EXIT:-0}" ;;
+  *) echo normal >> ${links}; exit "\${FAKE_LINKER_EXIT:-0}" ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    const linkFor = (arch, env) => {
+      fs.rmSync(links, { force: true });
+      const { status, stderr } = spawnSync(process.execPath, [selfScript, `@${outerRsp}`, '-arch', arch], {
+        env: {
+          ...process.env,
+          LPM_REAL_LINKER: countingLinker,
+          LPM_NM_BIN: fakeNm,
+          LPM_OTOOL_BIN: fakeOtool,
+          LPM_MACOS_RAW_ORDER_FILE: rawOrder,
+          ...env,
+        },
+        encoding: 'utf8',
+      });
+      return { status, stderr, links: fs.readFileSync(links, 'utf8').trim().split('\n') };
+    };
+    const load = '0000000100000004\\tbl\\t_kSecClass$loadHelper_x8\\n';
+    const safe = `_f:\\n0000000100000000\\tstp\\tx29, x30, [sp, #-0x10]!\\n${load}`;
+    const delayed = linkFor('arm64', { FAKE_DISASSEMBLY: safe });
+    assert.deepEqual([delayed.status, delayed.links], [0, ['delayed']], delayed.stderr);
+    const refused = linkFor('arm64', { FAKE_DISASSEMBLY: `_f:\\n${load}` });
+    assert.deepEqual([refused.status, refused.links], [0, ['delayed', 'normal']], refused.stderr);
+    assert.match(refused.stderr, /_f: its return address may not be saved/);
+    const oldLinker = linkFor('arm64', { FAKE_DELAYED_EXIT: '1' });
+    assert.deepEqual([oldLinker.status, oldLinker.links], [0, ['delayed', 'normal']], oldLinker.stderr);
+    const failing = linkFor('arm64', { FAKE_DELAYED_EXIT: '1', FAKE_LINKER_EXIT: '42' });
+    assert.deepEqual([failing.status, failing.links], [42, ['delayed', 'normal']], failing.stderr);
+    const intel = linkFor('x86_64', { FAKE_DISASSEMBLY: safe });
+    assert.deepEqual([intel.status, intel.links], [0, ['normal']], intel.stderr);
 
     const missingOrderRes = spawnSync(process.execPath, [selfScript, `@${outerRsp}`], {
       env: {

@@ -36,21 +36,6 @@ fn macos_deployment_target_major() -> Option<u32> {
         .ok()
 }
 
-/// The linker's own version, such as 27200 for `ld-27200`.
-fn apple_linker_version() -> Option<u32> {
-    let output = std::process::Command::new("/usr/bin/ld")
-        .arg("-v")
-        .output()
-        .ok()?;
-    let version = String::from_utf8_lossy(&output.stderr);
-    let (_, version) = version.split_once("PROJECT:ld-")?;
-    version
-        .split(|character: char| !character.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
-}
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     compress_embedded_asset(
@@ -78,12 +63,9 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608");
         }
     }
-    println!("cargo:rustc-check-cfg=cfg(lpm_macos_delay_load)");
     println!("cargo:rustc-check-cfg=cfg(lpm_macos_min_15)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
-        println!("cargo:rerun-if-env-changed=LPM_DISABLE_MACOS_DELAY_LOAD");
-        println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
         // Drop unused system dylib load commands (such as libiconv.2.dylib);
         // our LocalAuthentication loader holds a direct `LAErrorDomain` symbol
         // reference so LocalAuthentication stays linked across Apple linkers.
@@ -92,32 +74,6 @@ fn main() {
             macos_deployment_target_major().is_some_and(|major| major >= 15);
         if targets_macos_15_or_newer {
             println!("cargo:rustc-cfg=lpm_macos_min_15");
-        }
-        let delay_load_disabled =
-            std::env::var("LPM_DISABLE_MACOS_DELAY_LOAD").as_deref() == Ok("1");
-        if !delay_load_disabled
-            && std::env::var("PROFILE").as_deref() == Ok("release")
-            && targets_macos_15_or_newer
-            // On Intel the linker's helper changes the condition flags and the
-            // red zone, which compiled code still reads after loading a value.
-            && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
-            // Linkers before Xcode 27 refuse small functions that load a value.
-            && apple_linker_version().is_some_and(|version| version >= 27000)
-        {
-            println!("cargo:rustc-cfg=lpm_macos_delay_load");
-            // Defer Apple frameworks that trigger ~380 dyld initializers (including
-            // CoreFoundation/Network) until a command actually calls into Keychain,
-            // TLS trust, FSEvents, or Touch ID. Gated on release builds (and
-            // opt-out for instrumented PGO pass 1) because oversized `__TEXT,__text`
-            // exceeds ARM64's ±128 MiB BL range for ld_prime GOT delay helpers.
-            for framework in [
-                "CoreFoundation",
-                "Security",
-                "CoreServices",
-                "LocalAuthentication",
-            ] {
-                println!("cargo:rustc-link-arg-bins=-Wl,-delay_framework,{framework}");
-            }
         }
     }
     // Chained fixups are default at macOS 15+, but keeping `-fixup_chains`

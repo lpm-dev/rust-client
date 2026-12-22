@@ -600,12 +600,23 @@ test("macOS signing checks the release executable for UI frameworks before assem
   assert.ok(check >= 0 && check < assemble);
 });
 
-test("the Apple silicon release links with Xcode 27 and runs on macOS 15 before it is published", () => {
+test("the Apple silicon release links with Xcode 27 and opens its delayed frameworks on macOS 15", () => {
   const jobs = new Map(jobsOf(read(".github/workflows/release.yml")));
-  // The oldest macOS that LPM supports, with an SDK newer than its own.
-  assert.match(jobs.get("smoke-npm-packages"), /- platform: darwin-arm64\n {12}os: macos-15\n/);
-  // An older linker can't delay the frameworks, which only the release build finds out.
+  const smoke = "bash scripts/ci/smoke-macos-frameworks.sh ";
+  // Only the release build finds out that an older linker can't delay them.
   assert.match(jobs.get("build"), /- target: aarch64-apple-darwin\n {12}os: xcode-27\n/);
+  assert.ok(jobs.get("build").includes(smoke));
+  const packages = jobs.get("smoke-npm-packages");
+  assert.match(packages, /- platform: darwin-arm64\n {12}os: macos-15\n/);
+  const step = stepsOf(packages).find((source) => source.includes(smoke));
+  assert.match(step ?? "", /^ {8}if: runner\.os == 'macOS'$/m);
+});
+
+test("ordinary builds never delay macOS frameworks, which only the release's linker script checks", () => {
+  for (const file of ["crates/lpm-cli/build.rs", ".cargo/config.toml"]) {
+    assert.doesNotMatch(read(file), /-delay_framework/);
+  }
+  assert.match(read("scripts/release/macos-order-linker.mjs"), /-Wl,-delay_framework,/);
 });
 
 test("macOS signing and ticket checks outlast transient Apple service failures", () => {

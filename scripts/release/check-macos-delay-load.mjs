@@ -2,104 +2,195 @@
 
 // Apple's linker delays a framework by turning each load of one of its values
 // into a call to a helper that opens the framework first. The compiler laid the
-// code out for a plain load, so the call can break it: the helper takes the
-// return address register, and its first call loses the condition flags and most
-// vector registers. The linker only looks for an earlier save of the return
-// address, not whether it is still saved, so a function that saves it on one
-// branch and loads the value on another never returns.
+// code out for a plain load, so the call can break it: every one takes the
+// return address register, and the first loses the condition flags, most vector
+// registers and memory below the stack pointer. The linker doesn't check for
+// any of that, and the result is a function that never returns or a wrong value.
+//
+// This accepts only functions plain enough to be sure about. The release links
+// normally when it refuses one, so refusing a safe function costs a slower
+// start, and accepting an unsafe one would ship a broken program.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
 
 const INSTRUCTION = /^([0-9a-f]{16})\t(\S+)(?:\t(.*))?$/;
+const MEMORY_OPERAND = /\[(?:x\d+|sp)\b[^\]]*\]!?/g;
+const BELOW_THE_STACK = /\[sp, #-0x[0-9a-f]+\](?!!)/;
+const CONDITIONAL_BRANCH = /^(?:b\..+|bc\..+|cbn?z|tbn?z)$/;
+const LEAVES = /^(?:b|br|ret|brk|udf)$/;
 const READS_FLAGS =
-  /^(?:b\.|bc\.|csel$|cset$|csetm$|csinc$|csinv$|csneg$|cinc$|cinv$|cneg$|fcsel$|f?ccmpe?$|ccmn$|adcs?$|sbcs?$|ngcs?$|cfinv$)/;
-const WRITES_FLAGS =
-  /^(?:cmp|cmn|tst|fcmpe?|f?ccmpe?|ccmn|adds|subs|ands|bics|negs|adcs|sbcs|ngcs)$/;
-const UPDATES_ITS_TARGET = /^(?:ins|mov\.[bhsd]$|f?ml[as]|bit|bif|bsl|tbx|aes|sha|sli|sri|\w+(?:al|sl|aba)2?\.)/;
-const LEAVES_THE_FUNCTION = /^(?:ret|br|brk|udf)$/;
+  /^(?:b\..+|bc\..+|csel|csetm?|csinc|csinv|csneg|cinc|cinv|cneg|fcsel|f?ccmpe?|ccmn|adcs?|sbcs?|ngcs?|cfinv|mrs)$/;
+const COMPARES = /^(?:cmp|cmn|tst|fcmpe?|f?ccmpe?|ccmn)$/;
+const WRITES_FLAGS = /^(?:cmp|cmn|tst|fcmpe?|f?ccmpe?|ccmn|adds|subs|ands|bics|negs|adcs|sbcs|ngcs)$/;
+// Instructions that replace a whole vector register. Any other instruction
+// that names a register counts as reading it.
+const REPLACES_ITS_TARGET =
+  /^(?:ldn?p|ldu?r|ld[1-4]r?\.\w+|movi|mvni|fmov|dup|mov\.(?:8b|16b)|add|sub|mul|and|eor3?|orr|orn|cm(?:eq|hi|hs|gt|ge|tst|lt|le)|shl|ushr|sshr|ushl|sshl|[us]hll2?|[us]xtl2?|shrn|xtn|ext|zip[12]|uzp[12]|trn[12]|tbl|rev\d+|[us](?:max|min)[pv]?|addp|addv|cnt|not|mvn|neg|abs|[us]?mull2?|pmull2?|[us]addl2?|f(?:add|sub|mul|div|neg|abs|sqrt|max|min)|[us]cvtf|fcvt[a-z]*)(?:\.\w+)?$/;
+const CODE_SECTIONS = new Set([
+  '__text',
+  '__stubs',
+  '__stub_helper',
+  '__auth_stubs',
+  '__objc_stubs',
+  '__delay_stubs',
+  '__delay_helper',
+]);
 
-const isHelperCall = ({ op, args }) => (op === 'bl' || op === 'b') && args.includes('$loadHelper');
+const callsHelper = ({ op, args }) => (op === 'bl' || op === 'b') && args.includes('$loadHelper');
+const outlinedCallee = ({ op, args }) =>
+  op === 'bl' || op === 'b' ? /^_OUTLINED_FUNCTION_\w+$/.exec(args)?.[0] : undefined;
+const registersIn = (args) =>
+  args
+    .replace(MEMORY_OPERAND, '')
+    .split(',')
+    .map((operand) => operand.trim());
+const savesReturnAddress = ({ op, args }) => /^st[rp]$/.test(op) && registersIn(args).includes('x30');
+const restoresReturnAddress = ({ op, args }) => /^ld[rp]$/.test(op) && registersIn(args).includes('x30');
 
-function branchTarget({ op, args }) {
-  if (!/^(?:b|b\..+|bc\..+|cbn?z|tbn?z)$/.test(op) || args.includes('$loadHelper')) {
+function targetIndex({ op, args }, indexByAddress) {
+  if ((op !== 'b' && !CONDITIONAL_BRANCH.test(op)) || args.includes('$loadHelper')) {
     return undefined;
   }
-  return args.match(/0x([0-9a-f]+)$/)?.[1].padStart(16, '0');
+  return indexByAddress.get(args.match(/0x([0-9a-f]+)$/)?.[1].padStart(16, '0'));
 }
 
-function successors(body, indexByAddress, index) {
-  const { op, args } = body[index];
-  if (LEAVES_THE_FUNCTION.test(op)) {
-    return [];
+// Why the return address may not be saved at every helper call, if so. In a
+// function this accepts, the save runs before any branch, and nothing but the
+// end of the function follows a restore.
+function returnAddressProblem(body, indexByAddress) {
+  const calls = body.flatMap((instruction, index) =>
+    instruction.op === 'bl' && callsHelper(instruction) ? [index] : [],
+  );
+  if (calls.length === 0) {
+    return undefined;
   }
-  const target = branchTarget(body[index]);
-  const next = [];
-  if (indexByAddress.has(target)) {
-    next.push(indexByAddress.get(target));
+  const save = body.findIndex(savesReturnAddress);
+  if (
+    save === -1 ||
+    calls[0] < save ||
+    body.slice(0, save).some(({ op }) => CONDITIONAL_BRANCH.test(op) || LEAVES.test(op))
+  ) {
+    return 'its return address may not be saved';
   }
-  if ((op !== 'b' || args.includes('$loadHelper')) && index + 1 < body.length) {
-    next.push(index + 1);
-  }
-  return next;
-}
-
-function sitesWithoutSavedReturnAddress(body, indexByAddress) {
-  const unsafe = new Set();
-  const visited = new Set();
-  const statesAtIndirectBranches = new Set();
-  const walk = (start, startSaved) => {
-    const pending = [[start, startSaved]];
-    while (pending.length > 0) {
-      const [index, savedBefore] = pending.pop();
-      const key = index * 2 + Number(savedBefore);
-      if (visited.has(key)) {
-        continue;
+  let restored = false;
+  for (const instruction of body.slice(save + 1)) {
+    const { op, args } = instruction;
+    if (restored) {
+      if (LEAVES.test(op)) {
+        if (targetIndex(instruction, indexByAddress) !== undefined) {
+          return 'its return address may be restored already';
+        }
+        restored = false;
+      } else if (callsHelper(instruction) || CONDITIONAL_BRANCH.test(op)) {
+        return 'its return address may be restored already';
       }
-      visited.add(key);
-      const { op, args } = body[index];
-      let saved = savedBefore;
-      if (op === 'br') {
-        statesAtIndirectBranches.add(saved);
-      } else if (op === 'bl' && isHelperCall(body[index]) && !saved) {
-        unsafe.add(index);
-      } else if (/^(?:st|ld)[rp]$/.test(op) && /\bx30\b/.test(args.split('[')[0])) {
-        saved = op.startsWith('st');
-      }
-      for (const next of successors(body, indexByAddress, index)) {
-        pending.push([next, saved]);
-      }
-    }
-  };
-  walk(0, false);
-  for (let index = 0; index < body.length; index += 1) {
-    if (!visited.has(index * 2) && !visited.has(index * 2 + 1)) {
-      // Only a jump table or an unwinding call leads here, and a call that can
-      // unwind has saved the return address.
-      for (const saved of new Set([true, ...statesAtIndirectBranches])) {
-        walk(index, saved);
-      }
+    } else if (restoresReturnAddress(instruction)) {
+      restored = true;
+    } else if (/\b[wx]30\b/.test(args) && !savesReturnAddress(instruction)) {
+      return 'its return address register may hold a value';
     }
   }
-  return unsafe;
+  return undefined;
 }
 
-function vectorRegisters(operand) {
-  return [...operand.matchAll(/\b([vqdshb])(\d+)\b/g)].map(([, kind, number]) => ({
-    kind,
-    number: Number(number),
-  }));
+function controlFlow(body, indexByAddress) {
+  const blocks = new Set([0]);
+  let restored = false;
+  const jumps = [];
+  const successors = body.map((instruction, index) => {
+    const { op } = instruction;
+    const leaves = LEAVES.test(op) && !callsHelper(instruction);
+    if (op === 'br' && !restored) {
+      jumps.push(index);
+    }
+    restored = !leaves && (restored || restoresReturnAddress(instruction));
+    const target = targetIndex(instruction, indexByAddress);
+    const next = target === undefined ? [] : [target];
+    next.forEach((block) => blocks.add(block));
+    if (leaves) {
+      blocks.add(index + 1);
+    } else {
+      next.push(index + 1);
+    }
+    return next.filter((block) => block < body.length);
+  });
+  // Where a jump table leads isn't known, so assume every block.
+  for (const index of jumps) {
+    successors[index] = [...blocks].filter((block) => block < body.length);
+  }
+  return successors;
 }
 
-function lostValueRead(body, indexByAddress, site) {
+// What `instruction` reads of the lost values, or the values still lost after it.
+function afterInstruction({ op, args }, lost) {
+  if (lost.has('flags') && READS_FLAGS.test(op)) {
+    return { read: 'condition flags' };
+  }
+  const left = new Set(lost);
+  if (WRITES_FLAGS.test(op)) {
+    left.delete('flags');
+  }
+  const operands = registersIn(args);
+  const replaces =
+    REPLACES_ITS_TARGET.test(op) &&
+    !/^(?:v\d+|\{[^}]*\}\s*)\[/.test(args) &&
+    // With two operands these combine the target with a constant.
+    !(/^(?:and|orr|bic)/.test(op) && operands.length < 3);
+  const targets = !replaces ? 0 : /^ld[1-4]/.test(op) ? operands.length : /^ldn?p$/.test(op) ? 2 : 1;
+  const written = [];
+  for (const [position, operand] of operands.entries()) {
+    for (const [, kind, number] of operand.matchAll(/\b([vqdshb])(\d+)\b/g)) {
+      const name = `v${number}`;
+      if (position < targets) {
+        written.push(name);
+      } else if (lost.has(name) && (Number(number) >= 16 || kind === 'q' || kind === 'v')) {
+        return { read: name };
+      }
+    }
+  }
+  written.forEach((name) => left.delete(name));
+  return { lost: left };
+}
+
+// Outlined functions are pieces of their callers, which know every register
+// they touch, so a value can live across one or pass into it. Each object file
+// numbers its own, so a name can stand for several.
+function afterOutlinedFunction(name, outlined, lost, depth = 0) {
+  const bodies = outlined.get(name) ?? [];
+  if (bodies.length === 0 || depth > 8) {
+    return { read: `values in ${name}` };
+  }
+  const stillLost = new Set();
+  for (const body of bodies) {
+    let left = lost;
+    for (const instruction of body) {
+      const { op } = instruction;
+      const callee = outlinedCallee(instruction);
+      if (CONDITIONAL_BRANCH.test(op)) {
+        return { read: `values in ${name}` };
+      }
+      const result = callee
+        ? afterOutlinedFunction(callee, outlined, left, depth + 1)
+        : afterInstruction(instruction, left);
+      if (result.read) {
+        return result;
+      }
+      left = result.lost;
+      if (LEAVES.test(op) && !callsHelper(instruction)) {
+        break;
+      }
+    }
+    left.forEach((value) => stillLost.add(value));
+  }
+  return { lost: stillLost };
+}
+
+function lostValueRead(body, successors, call, outlined) {
   // A call keeps only the low halves of v8–v15, and the helper keeps v0–v7.
-  const lostVectors = Array.from({ length: 24 }, (_, offset) => offset + 8);
-  const pending = successors(body, indexByAddress, site).map((index) => [
-    index,
-    new Set(['flags', ...lostVectors]),
-  ]);
+  const lostAtCall = ['flags', ...Array.from({ length: 24 }, (_, offset) => `v${offset + 8}`)];
+  const pending = successors[call].map((index) => [index, new Set(lostAtCall)]);
   const visited = new Set();
   while (pending.length > 0) {
     const [index, before] = pending.pop();
@@ -108,116 +199,182 @@ function lostValueRead(body, indexByAddress, site) {
       continue;
     }
     visited.add(key);
-    const { op, args } = body[index];
-    if (before.has('flags') && READS_FLAGS.test(op)) {
-      return 'condition flags';
+    const callee = outlinedCallee(body[index]);
+    const { read, lost } = callee
+      ? afterOutlinedFunction(callee, outlined, before)
+      : afterInstruction(body[index], before);
+    if (read) {
+      return read;
     }
-    if (op === 'bl' || op === 'blr') {
-      continue;
-    }
-    const lost = new Set(before);
-    if (WRITES_FLAGS.test(op)) {
-      lost.delete('flags');
-    }
-    const operands = args.split('[')[0].split(',');
-    const targets = op.startsWith('st') || WRITES_FLAGS.test(op) ? 0 : /^ldn?p$/.test(op) ? 2 : 1;
-    const written = [];
-    for (const [position, operand] of operands.entries()) {
-      for (const { kind, number } of vectorRegisters(operand)) {
-        if (position < targets && !UPDATES_ITS_TARGET.test(op)) {
-          written.push(number);
-        } else if (lost.has(number) && (number >= 16 || kind === 'q' || kind === 'v')) {
-          return `v${number}`;
-        }
-      }
-    }
-    for (const number of written) {
-      lost.delete(number);
-    }
-    for (const next of successors(body, indexByAddress, index)) {
-      pending.push([next, lost]);
-    }
+    successors[index].forEach((next) => pending.push([next, lost]));
   }
   return undefined;
 }
 
-function checkFunction(name, body) {
-  const sites = body.flatMap((instruction, index) => (isHelperCall(instruction) ? [index] : []));
-  if (sites.length === 0) {
-    return { sites: 0, problems: [] };
-  }
+function problemsIn({ name, body }, outlined, opening) {
+  const calls = body.flatMap((instruction, index) =>
+    callsHelper(instruction) || opening.has(outlinedCallee(instruction)) ? [index] : [],
+  );
   const indexByAddress = new Map(body.map(({ address }, index) => [address, index]));
-  const withoutReturnAddress = sitesWithoutSavedReturnAddress(body, indexByAddress);
-  const problems = [];
-  for (const site of sites) {
-    const { address, args } = body[site];
-    const where = `${name} at 0x${address.replace(/^0+/, '')} (${args.replace(/\$loadHelper.*/, '').replace(/^"/, '')})`;
-    if (withoutReturnAddress.has(site)) {
-      problems.push(`${where} never returns: its return address isn't saved`);
-    }
-    const lost = lostValueRead(body, indexByAddress, site);
-    if (lost) {
-      problems.push(`${where} reads ${lost} the call may have changed`);
-    }
+  const successors = controlFlow(body, indexByAddress);
+  const problems = new Set([returnAddressProblem(body, indexByAddress)]);
+  if (body.some(({ args }) => BELOW_THE_STACK.test(args))) {
+    problems.add('it uses memory below the stack pointer');
   }
-  return { sites: sites.length, problems };
+  for (const call of calls) {
+    const read = lostValueRead(body, successors, call, outlined);
+    problems.add(read && `it may read ${read} that opening a framework changed`);
+  }
+  problems.delete(undefined);
+  return [...problems].map((problem) => `${name}: ${problem}`);
 }
 
-async function checkDisassembly(lines) {
-  let sites = 0;
-  const problems = [];
+function parse(lines) {
+  return lines.flatMap((line) => {
+    const instruction = INSTRUCTION.exec(line);
+    if (!instruction) {
+      return [];
+    }
+    const [, address, op, args = ''] = instruction;
+    return [{ address, op, args: args.split(' ; ')[0].trim() }];
+  });
+}
+
+// The functions that `matters` picks by their label or one of their lines.
+async function* functionsIn(lines, matters) {
   let name = '';
   let body = [];
-  const finish = () => {
-    const result = checkFunction(name, body);
-    sites += result.sites;
-    problems.push(...result.problems);
-  };
+  let picked = false;
   for await (const line of lines) {
-    const instruction = INSTRUCTION.exec(line);
-    if (instruction) {
-      const [, address, op, args = ''] = instruction;
-      body.push({ address, op, args: args.split(' ; ')[0] });
-    } else if (line.endsWith(':')) {
-      finish();
+    if (line.endsWith(':') && !line.includes('\t')) {
+      if (picked) {
+        yield { name, body: parse(body) };
+      }
       name = line.slice(0, -1);
       body = [];
+      picked = matters(line);
+    } else {
+      body.push(line);
+      picked ||= matters(line);
     }
   }
-  finish();
-  return { sites, problems };
+  if (picked) {
+    yield { name, body: parse(body) };
+  }
 }
 
-async function checkExecutable(executable) {
-  const otool = spawn(process.env.LPM_OTOOL_BIN || 'otool', ['-tvV', executable], {
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
+async function checkDisassembly(disassemble) {
+  const outlined = new Map();
+  const isOutlined = (line) => line.startsWith('_OUTLINED_FUNCTION_');
+  for await (const { name, body } of functionsIn(disassemble(), isOutlined)) {
+    outlined.set(name, [...(outlined.get(name) ?? []), body]);
+  }
+  const opening = new Set();
+  for (let before = -1; before !== opening.size; ) {
+    before = opening.size;
+    for (const [name, bodies] of outlined) {
+      if (bodies.flat().some((instruction) => callsHelper(instruction) || opening.has(outlinedCallee(instruction)))) {
+        opening.add(name);
+      }
+    }
+  }
+  const opens = (line) =>
+    line.includes('$loadHelper') ||
+    (line.includes('\t_OUTLINED_FUNCTION_') && opening.has(line.slice(line.lastIndexOf('\t') + 1)));
+  let loads = 0;
+  const problems = [];
+  for await (const found of functionsIn(disassemble(), opens)) {
+    loads += found.body.filter(callsHelper).length;
+    problems.push(...problemsIn(found, outlined, opening));
+  }
+  return { loads, problems };
+}
+
+// The rules above rely on what the linker's helpers keep.
+async function helperProblems(lines) {
+  const kept = [
+    ...Array.from({ length: 18 }, (_, number) => `x${number}`),
+    ...Array.from({ length: 8 }, (_, number) => `q${number}`),
+    'x29',
+    'x30',
+  ];
+  const problems = [];
+  let openers = 0;
+  for await (const { name, body } of functionsIn(lines, () => true)) {
+    const loaded = /\$loadHelper_x(\d+)/.exec(name)?.[1];
+    if (name.startsWith('_dlopenHelper$')) {
+      openers += 1;
+      const call = body.findIndex(({ op }) => op === 'bl');
+      const saved = new Set(
+        body.slice(0, call).flatMap(({ op, args }) => (op === 'stp' ? registersIn(args) : [])),
+      );
+      const lost = kept.filter((register) => !saved.has(register));
+      if (lost.length > 0) {
+        problems.push(`${name}: it doesn't keep ${lost.join(', ')}`);
+      }
+    } else if (loaded) {
+      const allowed = new Set([loaded, '29', '30']);
+      if (body.some(({ args }) => [...args.matchAll(/\b[wxvqdshb](\d+)\b/g)].some(([, number]) => !allowed.has(number)))) {
+        problems.push(`${name}: it uses more registers than the one it loads`);
+      }
+    }
+  }
+  return openers > 0 ? problems : ['no helper that opens a framework was found'];
+}
+
+function uncheckedCodeSections(loadCommands) {
+  return loadCommands
+    .split('sectname ')
+    .slice(1)
+    .filter((section) => /^\s*attributes .*SOME_INSTRUCTIONS/m.test(section))
+    .map((section) => section.split(/\s/, 1)[0])
+    .filter((section) => !CODE_SECTIONS.has(section));
+}
+
+const OTOOL = process.env.LPM_OTOOL_BIN || 'otool';
+
+function otool(...args) {
+  const result = spawnSync(OTOOL, args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  if (result.status !== 0) {
+    throw new Error(`otool ${args.join(' ')} failed: ${result.stderr || result.error}`);
+  }
+  return result.stdout;
+}
+
+async function* disassemble(executable) {
+  const child = spawn(OTOOL, ['-tvV', executable], { stdio: ['ignore', 'pipe', 'inherit'] });
   const exited = new Promise((resolve, reject) => {
-    otool.once('error', reject);
-    otool.once('close', resolve);
+    child.once('error', reject);
+    child.once('close', resolve);
   });
-  const lines = readline.createInterface({ input: otool.stdout, crlfDelay: Infinity });
-  const [{ sites, problems }, status] = await Promise.all([checkDisassembly(lines), exited]);
+  exited.catch(() => {});
+  yield* readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const status = await exited;
   if (status !== 0) {
     throw new Error(`otool exited with ${status}`);
   }
-  if (sites === 0) {
-    throw new Error(`${executable} names no delayed value; check it before its symbols are stripped`);
+}
+
+async function check(executable) {
+  const unchecked = uncheckedCodeSections(otool('-lv', executable));
+  const { loads, problems } = await checkDisassembly(() => disassemble(executable));
+  problems.push(...(await helperProblems(otool('-s', '__TEXT', '__delay_helper', '-vV', executable).split('\n'))));
+  if (unchecked.length > 0) {
+    problems.push(`${unchecked.join(', ')}: code outside the sections this reads`);
   }
-  for (const problem of problems) {
-    console.error(`error: ${problem}`);
+  if (loads === 0) {
+    problems.push('no delayed value is named; check the program before its symbols are stripped');
   }
   if (problems.length > 0) {
-    console.error(
-      `error: delaying frameworks breaks ${problems.length} of the ${sites} places ${executable} reads their values`,
-    );
+    console.error(`Delaying frameworks may not be safe in ${executable}:`);
+    problems.forEach((problem) => console.error(`  ${problem}`));
     return 1;
   }
-  console.error(`All ${sites} places that read a delayed framework's values are safe in ${executable}`);
+  console.error(`All ${loads} loads of a delayed framework's values are safe in ${executable}`);
   return 0;
 }
 
-function disassembly(name, ...instructions) {
+function disassembly(name, instructions) {
   return [
     `${name}:`,
     ...instructions.map(
@@ -228,77 +385,97 @@ function disassembly(name, ...instructions) {
 }
 
 async function selfTest() {
-  const helper = 'bl _kSecClass$loadHelper_x8';
-  const leafHelper = 'b "_kSecClass$loadHelper_x8$for$_f+0"';
+  const load = 'bl _kSecClass$loadHelper_x8';
+  const frameless = 'b "_kSecClass$loadHelper_x8$for$_f+0"';
   const save = 'stp x29, x30, [sp, #-0x10]!';
   const restore = 'ldp x29, x30, [sp], #0x10';
+  const notSaved = /its return address may not be saved/;
+  const restored = /its return address may be restored already/;
+  const holdsValue = /its return address register may hold a value/;
+  const flags = /it may read condition flags/;
+  const v16 = /it may read v16/;
   const cases = [
-    ['a load inside the frame', [save, helper, 'ldr x8, [x8]', restore, 'ret'], []],
-    ['a load in a function without a frame', [leafHelper, 'ldr x8, [x8]', 'ret'], []],
-    [
-      'a load on the branch that saves nothing',
-      ['cbz w0, 0x100000014', save, 'bl _g', restore, 'ret', helper, 'ldr x8, [x8]', 'ret'],
-      [/never returns/],
-    ],
-    ['a load after the frame is gone', [save, 'bl _g', restore, helper, 'ret'], [/never returns/]],
-    [
-      'a load that only a jump table reaches, before the frame',
-      ['br x9', save, 'bl _g', restore, 'ret', helper, 'ret'],
-      [/never returns/],
-    ],
-    [
-      'a load that only an unwinding call reaches',
-      [save, 'bl _g', restore, 'ret', helper, 'bl __Unwind_Resume'],
-      [],
-    ],
-    [
-      'a comparison read after the load',
-      ['cmp w0, #0x3', leafHelper, 'ldr x8, [x8]', 'csel x0, x8, x1, gt', 'ret'],
-      [/reads condition flags/],
-    ],
-    [
-      'a comparison made after the load',
-      [leafHelper, 'ldr x8, [x8]', 'cmp w0, #0x3', 'csel x0, x8, x1, gt', 'ret'],
-      [],
-    ],
-    [
-      'a vector kept across the load',
-      [save, helper, 'str q16, [sp, #0x20]', restore, 'ret'],
-      [/reads v16/],
-    ],
-    ['the low half of v8 kept across the load', [save, helper, 'fmov x0, d8', restore, 'ret'], []],
-    [
-      'the whole of v8 kept across the load',
-      [save, helper, 'mov.16b v0, v8', restore, 'ret'],
-      [/reads v8/],
-    ],
-    [
-      'a vector written after the load',
-      [save, helper, 'ldp q16, q17, [x8]', 'stp q16, q17, [x0]', restore, 'ret'],
-      [],
-    ],
+    ['a load inside the frame', [save, load, 'ldr x8, [x8]', restore, 'ret']],
+    ['a load without a frame', [frameless, 'ldr x8, [x8]', 'ret']],
+    ['a frame that shared code sets up', ['mov x6, x30', 'bl _OUTLINED_FUNCTION_0', 'mov x30, x6', 'str x30, [sp, #0x8]', load, 'ldr x30, [sp, #0x8]', 'ret'], undefined, { _OUTLINED_FUNCTION_0: ['sub sp, sp, #0x20', 'ret'] }],
+    ['a jump table and an indirect tail call inside the frame', [save, 'br x9', load, 'b 0x100000010', restore, 'br x2']],
+    ['a branch before the frame', ['cbz w0, 0x100000014', save, 'bl _g', restore, 'ret', load, 'ret'], notSaved],
+    ['a jump table before the frame', ['br x9', save, 'bl _g', restore, 'ret', load, 'ret'], notSaved],
+    ['no frame at all', [load, 'ret'], notSaved],
+    ['a load after the frame is gone', [save, 'bl _g', restore, load, 'ret'], restored],
+    ['a branch after the frame is gone', [save, load, restore, 'cbz x0, 0x100000004', 'ret'], restored],
+    ['a jump back into the function after the frame is gone', [save, load, restore, 'b 0x100000004'], restored],
+    ['a value in the return address register', [save, 'mov w30, w0', load, 'mov w0, w30', restore, 'ret'], holdsValue],
+    ['a comparison read after the load', ['cmp w0, #0x3', frameless, 'csel x0, x8, x1, gt', 'ret'], flags],
+    ['a loop that compares before the load and branches after it', [save, 'cmp x20, x21', load, 'b.ne 0x100000004', restore, 'ret'], flags],
+    ['a comparison read on the branch taken after the load', [save, 'cmp x20, x21', load, 'cbz x8, 0x100000014', 'b 0x100000018', 'cset w0, eq', restore, 'ret'], flags],
+    ['a comparison read behind a jump table', [save, load, 'br x9', 'cset w0, eq', restore, 'ret'], flags],
+    ['a comparison made after the load', [frameless, 'cmp w0, #0x3', 'csel x0, x8, x1, gt', 'ret']],
+    ['flags copied to a register', [frameless, 'mrs x0, NZCV', 'ret'], flags],
+    ['a vector kept across the load', [save, load, 'str q16, [sp, #0x20]', restore, 'ret'], v16],
+    ['a vector kept across the load and a call', [save, load, 'blr x8', 'str q16, [sp, #0x20]', restore, 'ret'], v16],
+    ['a lane set in a kept vector', [save, load, 'mov.d v16[1], x0', restore, 'ret'], v16],
+    ['a lane loaded into a kept vector', [save, load, 'ld1.d { v16 }[1], [x8]', restore, 'ret'], v16],
+    ['a constant combined with a kept vector', [save, load, 'orr.4s v16, #0x1', restore, 'ret'], v16],
+    ['a sum added to a kept vector', [save, load, 'mla.4s v16, v0, v1', restore, 'ret'], v16],
+    ['a lane copied from a kept vector', [save, load, 'mov.d v0[1], v16[0]', restore, 'ret'], v16],
+    ['the whole of v8 kept across the load', [save, load, 'mov.16b v0, v8', restore, 'ret'], /it may read v8/],
+    ['the low half of v8 kept across the load', [save, load, 'fmov x0, d8', restore, 'ret']],
+    ['vectors written after the load', [save, load, 'ldp q16, q17, [x8]', 'ld1.16b { v18, v19 }, [x8]', 'add.4s v20, v16, v18', 'stp q19, q20, [x0]', restore, 'ret']],
+    ['a value below the stack pointer', ['stur x0, [sp, #-0x8]', frameless, 'ldur x0, [sp, #-0x8]', 'ret'], /below the stack pointer/],
+    ['a comparison kept across an outlined load', [save, 'cmp x0, #0x2b', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: [frameless, 'ldr x8, [x8]', 'ret'] }],
+    ['a comparison kept across a load outlined twice', [save, 'cmp x0, #0x2b', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], flags, { _OUTLINED_FUNCTION_0: [save, 'bl _OUTLINED_FUNCTION_1', restore, 'ret'], _OUTLINED_FUNCTION_1: [frameless, 'ret'] }],
+    ['a kept vector that outlined code reads', [save, load, 'bl _OUTLINED_FUNCTION_0', restore, 'ret'], v16, { _OUTLINED_FUNCTION_0: ['fmov x0, d16', 'ret'] }],
+    ['a kept vector that one of two outlined functions with the same name reads', [save, load, 'bl _OUTLINED_FUNCTION_0', restore, 'ret'], v16, { _OUTLINED_FUNCTION_0: ['fmov x0, d16', 'ret'], '_OUTLINED_FUNCTION_0~': ['ret'] }],
+    ['a frame that shared code takes down', [save, load, restore, 'mov x1, x30', 'bl _OUTLINED_FUNCTION_0', 'mov x30, x1', 'b _g'], undefined, { _OUTLINED_FUNCTION_0: ['ldp x20, x19, [sp], #0x10', 'ret'] }],
+    ['a vector that outlined code writes after the load', [save, load, 'bl _OUTLINED_FUNCTION_0', 'str q16, [x0]', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: ['ldr q16, [x8]', 'ret'] }],
   ];
-  for (const [description, instructions, expected] of cases) {
-    const { sites, problems } = await checkDisassembly([
-      ...disassembly('_before', 'ret'),
-      ...disassembly('_f', ...instructions),
-      ...disassembly('_after', 'ret'),
-    ]);
-    assert.equal(sites, 1, description);
-    assert.equal(problems.length, expected.length, `${description}: ${problems.join('; ')}`);
-    expected.forEach((pattern, index) => assert.match(problems[index], pattern, description));
+  for (const [description, instructions, expected, outlined = {}] of cases) {
+    const lines = [
+      ...disassembly('_before', ['ret']),
+      ...disassembly('_f', instructions),
+      ...Object.entries(outlined).flatMap(([name, body]) => disassembly(name.replace('~', ''), body)),
+      ...disassembly('_after', ['ret']),
+    ];
+    const { loads, problems } = await checkDisassembly(() => lines);
+    assert.equal(loads, 1, description);
+    if (expected) {
+      assert.equal(problems.length, 1, `${description}: ${problems.join('; ')}`);
+      assert.match(problems[0], expected, description);
+    } else {
+      assert.deepEqual(problems, [], description);
+    }
   }
+
+  const saves = [
+    ...Array.from({ length: 9 }, (_, pair) => `stp x${pair * 2 + 1}, x${pair * 2}, [sp, #0x10]`),
+    ...Array.from({ length: 4 }, (_, pair) => `stp q${pair * 2 + 1}, q${pair * 2}, [sp, #0x90]`),
+    'stp x29, x30, [sp, #0x110]',
+  ];
+  const opener = (instructions) => disassembly('_dlopenHelper$Security', [...instructions, 'bl 0x100000860', 'ret']);
+  assert.deepEqual(await helperProblems(opener(saves)), []);
+  assert.match((await helperProblems(opener(saves.slice(1))))[0], /doesn't keep x0, x1$/);
+  assert.match((await helperProblems(disassembly('_f', ['ret'])))[0], /no helper/);
+  assert.match(
+    (await helperProblems([...opener(saves), ...disassembly('_kSecClass$loadHelper_x8', ['adrp x9, 8', 'ret'])]))[0],
+    /uses more registers/,
+  );
+
+  const section = (name, attributes) => `Section\n  sectname ${name}\n   segname __TEXT\n attributes ${attributes}\n`;
+  const code = 'PURE_INSTRUCTIONS SOME_INSTRUCTIONS';
+  assert.deepEqual(
+    uncheckedCodeSections(section('__text', code) + section('__const', '(none)') + section('__cold', code)),
+    ['__cold'],
+  );
   console.log('check-macos-delay-load self-test passed');
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  if (process.argv.length !== 3) {
-    console.error('usage: check-macos-delay-load.mjs <executable | --self-test>');
-    process.exit(2);
-  }
-  if (process.argv[2] === '--self-test') {
-    await selfTest();
-  } else {
-    process.exit(await checkExecutable(process.argv[2]));
-  }
+if (process.argv.length !== 3) {
+  console.error('usage: check-macos-delay-load.mjs <executable | --self-test>');
+  process.exit(2);
+}
+if (process.argv[2] === '--self-test') {
+  await selfTest();
+} else {
+  process.exit(await check(process.argv[2]));
 }
