@@ -9,8 +9,9 @@ import { PLATFORMS, detectLinuxLibc, platformKey } from "../bin/native.js";
 
 const wrapperRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-test("lpx launcher starts the packaged binary under the lpx name with argv unchanged", () => {
-  const { wrapperRoot: installedWrapper } = makeRunnableInstall();
+test("lpx launcher starts the packaged binary under the lpx name with argv unchanged", t => {
+  const { root, wrapperRoot: installedWrapper } = makeRunnableInstall();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const printStart = "console.log(JSON.stringify([process.argv0, process.argv.slice(1)]))";
   const run = command =>
     spawnSync(
@@ -54,5 +55,5 @@ function makeRunnableInstall() {
   } else {
     fs.symlinkSync(process.execPath, executable);
   }
-  return { wrapperRoot: installedWrapper };
+  return { root, wrapperRoot: installedWrapper };
 }

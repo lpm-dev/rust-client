@@ -217,13 +217,7 @@ where
     I: IntoIterator<Item = std::ffi::OsString>,
 {
     let mut args: Vec<std::ffi::OsString> = args.into_iter().collect();
-    let Some(program) = args.first() else {
-        return args;
-    };
-    let Some(stem) = std::path::Path::new(program).file_stem() else {
-        return args;
-    };
-    if stem == std::ffi::OsStr::new("lpx") {
+    if is_lpx_program(args.first().map(AsRef::as_ref)) {
         args.insert(1, std::ffi::OsString::from("dlx"));
         return args;
     }
