@@ -343,6 +343,8 @@ test("a GNU Linux build without BOLT links a stripped binary without BOLT's relo
   skip: process.platform === "win32" && "exercises the Linux workflow step with bash",
 }, () => {
   const build = new Map(jobsOf(read(".github/workflows/release.yml"))).get("build");
+  const step = stepsOf(build).find((candidate) => candidate.startsWith("name: Build portable GNU Linux binary\n"));
+  assert.ok(step.includes("\n          MATRIX_BOLT: ${{ matrix.bolt }}\n"), "the script must see the matrix setting");
   const { script } = runScripts(build).find(({ script }) => script.includes("--features portable-linux") &&
     script.includes("-Cprofile-use=/pgo/merged.profdata"));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lpm-portable-link-"));
