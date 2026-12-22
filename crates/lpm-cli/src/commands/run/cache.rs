@@ -419,7 +419,8 @@ fn build_task_context(
     command_preference: CommandPreference,
     with_patterns: bool,
 ) -> Result<Option<CacheContext>, LpmError> {
-    let mut reloaded_config: Option<lpm_runner::lpm_json::LpmJsonConfig> = None;
+    let mut reloaded_dep_contract_meta: Option<lpm_runner::lpm_json::WorkspaceEnvContractMeta> =
+        None;
     if let Some(provided_config) = lpm_config {
         if !is_task_cached_with_config(script_name, Some(provided_config)) {
             return Ok(None);
@@ -509,15 +510,16 @@ fn build_task_context(
                 );
                 return Ok(None);
             }
-            reloaded_config = current_config;
+            if !dep_schemas_unchanged {
+                reloaded_dep_contract_meta =
+                    current_config.and_then(|config| config.env_contract_origins);
+            }
         }
     }
 
-    // Use reloaded equivalent config, provided config, or read from disk
+    // Use provided config or read from disk
     let owned_config;
-    let config_ref = if let Some(ref reloaded) = reloaded_config {
-        Some(reloaded)
-    } else if let Some(cfg) = lpm_config {
+    let config_ref = if let Some(cfg) = lpm_config {
         Some(cfg)
     } else {
         let ws_root = workspace_contract.map(|c| c.root.as_path());
@@ -786,7 +788,10 @@ fn build_task_context(
             .verify_dependencies()
             .map_err(|error| LpmError::EnvValidation(error.to_string()))?;
     }
-    if let Some(meta) = config_ref.and_then(|config| config.env_contract_origins.as_ref()) {
+    let dep_contract_meta = reloaded_dep_contract_meta
+        .as_ref()
+        .or_else(|| config_ref.and_then(|config| config.env_contract_origins.as_ref()));
+    if let Some(meta) = dep_contract_meta {
         meta.verify_dependency_schemas()
             .map_err(LpmError::EnvValidation)?;
     }
@@ -832,10 +837,7 @@ fn build_task_context(
             }
         }
     }
-    if let Some(meta) = config_ref
-        .and_then(|config| config.env_contract_origins.as_ref())
-        .filter(|meta| !meta.contributing_packages.is_empty())
-    {
+    if let Some(meta) = dep_contract_meta.filter(|meta| !meta.contributing_packages.is_empty()) {
         dependency_pairs.push((
             "lpm-env-schema-closure:v1".into(),
             hex::encode(meta.composed_fingerprint),
