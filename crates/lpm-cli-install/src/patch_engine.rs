@@ -3284,6 +3284,7 @@ mod tests {
             object_path: "objects/sha512-zzz".to_string(),
             tree_digest: None,
             linked_directory: false,
+            unshared: false,
             deps: Vec::new(),
             platform: std::sync::Arc::new(LinkMetaPlatform {
                 os: "test".into(),

@@ -37,6 +37,7 @@ pub mod host;
 pub use host::register_install_host;
 mod lifecycle;
 mod linking;
+pub(crate) use linking::package_name_glob_matches;
 pub use linking::security_policy_with_workspace_denials;
 mod locked_integrity;
 mod lockfile;
@@ -191,6 +192,77 @@ fn publish_ages_from_resolved_metadata(
         }
     }
     map
+}
+
+/// Whether the lockfile has `package` from the registry that serves its name
+/// now, rather than from a folder, an archive, Git or another registry, where
+/// a version is something else.
+fn is_from_its_registry(
+    package: &lpm_lockfile::LockedPackage,
+    routes: &RouteTable,
+    client: &lpm_registry::RegistryClient,
+) -> bool {
+    use crate::npm_public_source::{is_lpm_registry_origin, is_public_npm_origin};
+
+    let is_lpm_package = package.name.starts_with("@lpm.dev/");
+    let locked = match package.source_kind() {
+        Some(Ok(lpm_lockfile::Source::Registry { url })) => url,
+        None if is_lpm_package => client.base_url().to_string(),
+        None => lpm_common::NPM_REGISTRY_URL.to_string(),
+        Some(_) => return false,
+    };
+    let is = |registry: &str| registry.trim_end_matches('/') == locked.trim_end_matches('/');
+    let is_npm = || is_public_npm_origin(&locked) || is(client.npm_registry_url());
+    match routes.route_for_package(&package.name) {
+        lpm_registry::UpstreamRoute::Custom { target, .. } => is(target.base_url.as_ref()),
+        lpm_registry::UpstreamRoute::NpmDirect => is_npm(),
+        // It passes npm's packages on under npm's name.
+        lpm_registry::UpstreamRoute::LpmWorker => {
+            is_lpm_registry_origin(&locked, client) || (!is_lpm_package && is_npm())
+        }
+    }
+}
+
+/// The version of each package the lockfile has from its registry, read once
+/// for all members of a workspace that share it.
+fn locked_versions(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    routes: &RouteTable,
+    client: &lpm_registry::RegistryClient,
+) -> Arc<lpm_resolver::PreferredVersionSet> {
+    struct LockedVersions(Arc<lpm_resolver::PreferredVersionSet>);
+    let read = || {
+        let mut versions = lpm_resolver::PreferredVersionMap::default();
+        if let Ok(lockfile) = lpm_lockfile::Lockfile::read_from_file(lockfile_path) {
+            for package in &lockfile.packages {
+                if is_from_its_registry(package, routes, client)
+                    && let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version)
+                {
+                    versions
+                        .entry(lpm_resolver::CanonicalKey::from_dep_name(&package.name))
+                        .or_default()
+                        .push(version);
+                }
+            }
+        }
+        for versions in versions.values_mut() {
+            versions.sort_unstable();
+            versions.dedup();
+        }
+        Arc::new(lpm_resolver::PreferredVersionSet::new(versions))
+    };
+    match crate::workspace_discovery_cache::active_workspace(project_dir) {
+        Some(workspace) if lockfile_path == workspace.root.join(lpm_lockfile::LOCKFILE_NAME) => {
+            match crate::workspace_discovery_cache::memoized(&workspace, || {
+                Ok::<_, std::convert::Infallible>(LockedVersions(read()))
+            }) {
+                Ok(locked) => Arc::clone(&locked.0),
+                Err(never) => match never {},
+            }
+        }
+        _ => read(),
+    }
 }
 
 fn release_age_policy_applies_to_install_package(
@@ -2069,6 +2141,8 @@ async fn run_with_options_under_store_lock(
         effective_min_age_secs,
         resolver_min_age_secs,
         release_age_policy,
+        release_age_checks_locked_versions,
+        release_age_setting,
         resolver_trust_policy,
         trust_policy_exclude,
         trust_policy_ignore_after_secs,
@@ -2148,7 +2222,7 @@ async fn run_with_options_under_store_lock(
     )?;
     let release_age_policy_key = crate::install_state::release_age_freshness_key(
         effective_min_age_secs,
-        release_age_policy,
+        release_age_checks_locked_versions,
         &minimum_release_age_exclude,
         allow_new,
         resolution_mode,
@@ -2917,7 +2991,8 @@ async fn run_with_options_under_store_lock(
                     store_version,
                     object_integrity_policy,
                     security_analysis_policy,
-                ),
+                )
+                .with_warm_link_index_bypassed(force),
             ))
         } else {
             None
@@ -3002,7 +3077,7 @@ async fn run_with_options_under_store_lock(
                     .lpm
                     .as_ref()
                     .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty()),
-                strict_release_age_replay: release_age_policy.is_strict()
+                strict_release_age_replay: release_age_checks_locked_versions
                     && effective_min_age_secs > 0,
                 before_cutoff_active: before_cutoff_nanos.is_some(),
                 allow_new,
@@ -3139,6 +3214,23 @@ async fn run_with_options_under_store_lock(
         (!skip_node_modules_mutation).then(crate::build_state::SigningSecretPreparation::start);
     let fetch_coord: Arc<FetchCoordinator> = FetchCoordinator::process_global();
 
+    let mut resolver_policy = resolver_policy;
+    if let Some(setting) = release_age_setting
+        && lockfile_result.is_none()
+        && resolver_min_age_secs > 0
+    {
+        if !json_output {
+            crate::package_manager_release_age::announce(setting, resolver_min_age_secs);
+        }
+        if !release_age_checks_locked_versions {
+            resolver_policy = resolver_policy.with_release_age_kept_versions(locked_versions(
+                project_dir,
+                &lockfile_path,
+                &route_table,
+                &arc_client,
+            ));
+        }
+    }
     let online_resolution = run_online_resolution_phase(OnlineResolutionPhaseInput {
         start,
         lockfile_result,
@@ -3643,6 +3735,8 @@ async fn run_with_options_under_store_lock(
         allow_new,
         effective_min_age_secs,
         release_age_policy,
+        release_age_checks_locked_versions,
+        release_age_setting,
         minimum_release_age_exclude: &minimum_release_age_exclude,
         drift_ignore_policy,
         verify_policy,

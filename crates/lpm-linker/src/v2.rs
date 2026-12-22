@@ -112,6 +112,10 @@ pub struct V2Target {
     /// SRI of the source tarball. Required to locate the object dir
     /// at `<HOME>/.lpm/store/v2/objects/<sri>/`.
     pub source_sri: String,
+    /// The project that owns the package's link entry, when the project's
+    /// tools write into it. `None` for a package whose entry every project
+    /// with the same graph links to.
+    pub project_scope: Option<Arc<str>>,
     /// Verified object digest available on warm cache hits.
     pub verified_object_integrity: Option<VerifiedObjectIntegrity>,
     /// Object produced by the extraction path for immediate link-populate.

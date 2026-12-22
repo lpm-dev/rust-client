@@ -14,11 +14,17 @@
 //!    garbage value surfaces a file-pathed error rather than being
 //!    silently ignored as [`lpm_cli_config::GlobalConfig::load`]
 //!    would do).
-//! 4. **Default**: 0 (disabled).
+//! 4. **npm and pnpm**: the wait configured for them (see
+//!    [`crate::package_manager_release_age`]), or the one this machine
+//!    approved when that is longer.
+//! 5. **Default**: the age this machine approved, which is 0 (disabled)
+//!    unless a managed policy or an approval set one.
 //!
 //! `minimumReleaseAgePolicy` follows the same project/global/default
 //! tiers, using `direct` by default and `strict` for opt-in transitive
-//! enforcement.
+//! enforcement. npm and pnpm make every dependency wait when they pick a
+//! version, and never one a lockfile already has; an age taken from them
+//! does the same unless a tier sets a policy.
 //!
 //! `./lpm.toml` is deliberately NOT in this chain: the project-local
 //! TOML is scoped to save-policy keys, while release-age policy lives in
@@ -48,6 +54,7 @@
 //! via [`parse_duration`] and fans the resulting `Option<u64>` through
 //! the install entry points alongside `allow_new`.
 
+use crate::package_manager_release_age::PackageManagerReleaseAge;
 pub use lpm_cli_config::release_age_config::parse_duration;
 pub use lpm_cli_config::release_age_config::{
     DEFAULT_MIN_RELEASE_AGE_SECS, GLOBAL_KEY, GLOBAL_POLICY_KEY, PackageReleaseAgeConfig,
@@ -80,6 +87,13 @@ enum ReleaseAgePolicySource<'a> {
 /// `--min-release-age=<dur>` through [`parse_duration`] in the clap
 /// layer). This function treats `cli_override` as already-validated.
 pub struct ReleaseAgeResolver;
+
+/// Where the versions of an install come from.
+#[derive(Clone, Copy)]
+enum Versions {
+    ToPick,
+    Locked,
+}
 
 impl ReleaseAgeResolver {
     /// Walk the precedence chain and return the effective seconds value.
@@ -125,6 +139,47 @@ impl ReleaseAgeResolver {
         cli_exclude: &[String],
         json_output: bool,
     ) -> Result<ReleaseAgeConfig, LpmError> {
+        Self::resolve_for(
+            Versions::ToPick,
+            global,
+            package,
+            project_dir,
+            cli_override,
+            cli_exclude,
+            json_output,
+        )
+    }
+
+    /// [`Self::resolve_config_with_context`] for an install that takes every
+    /// version from the lockfile.
+    pub fn resolve_config_for_locked_versions(
+        global: &lpm_cli_config::GlobalConfig,
+        package: Option<&lpm_workspace::PackageJson>,
+        project_dir: &Path,
+        cli_override: Option<u64>,
+        cli_exclude: &[String],
+        json_output: bool,
+    ) -> Result<ReleaseAgeConfig, LpmError> {
+        Self::resolve_for(
+            Versions::Locked,
+            global,
+            package,
+            project_dir,
+            cli_override,
+            cli_exclude,
+            json_output,
+        )
+    }
+
+    fn resolve_for(
+        versions: Versions,
+        global: &lpm_cli_config::GlobalConfig,
+        package: Option<&lpm_workspace::PackageJson>,
+        project_dir: &Path,
+        cli_override: Option<u64>,
+        cli_exclude: &[String],
+        json_output: bool,
+    ) -> Result<ReleaseAgeConfig, LpmError> {
         let effective_authorized = crate::security_approval::load_effective_authorized_posture()?;
         let authorized_floor = effective_authorized.posture.minimum_release_age_secs();
         let authorized_policy = effective_authorized.posture.release_age_policy();
@@ -139,11 +194,11 @@ impl ReleaseAgeResolver {
             None => read_package_json_release_age_config(&project_dir.join("package.json"))?,
         }
         .unwrap_or_default();
-        let workspace_root_config = workspace_root_release_age_config(project_dir)?;
-        let (workspace_root_dir, workspace_root_age_config) = match workspace_root_config {
-            Some((root_dir, config)) => (Some(root_dir), config),
-            None => (None, PackageReleaseAgeConfig::default()),
-        };
+        let (workspace_root_dir, workspace_root_age_config) =
+            match declaring_workspace_root(project_dir)? {
+                Some((root_dir, config)) => (Some(root_dir), config.unwrap_or_default()),
+                None => (None, PackageReleaseAgeConfig::default()),
+            };
         let inherits_root_age = package_config.minimum_release_age_secs.is_none();
         extend_unique_excludes(
             &mut minimum_release_age_exclude,
@@ -215,6 +270,13 @@ impl ReleaseAgeResolver {
             authorized_policy,
             policy_floor,
         )?;
+        let config = |secs, minimum_release_age_exclude| ReleaseAgeConfig {
+            minimum_release_age_secs: secs,
+            minimum_release_age_exclude,
+            minimum_release_age_policy: effective_policy,
+            checks_locked_versions: effective_policy.is_strict(),
+            package_manager_setting: None,
+        };
 
         if let Some(secs) = cli_override {
             if secs < authorized_floor {
@@ -229,11 +291,7 @@ impl ReleaseAgeResolver {
                     Some(secs),
                     &[],
                 )?;
-                return Ok(ReleaseAgeConfig {
-                    minimum_release_age_secs: secs,
-                    minimum_release_age_exclude,
-                    minimum_release_age_policy: effective_policy,
-                });
+                return Ok(config(secs, minimum_release_age_exclude));
             }
             if force_security_floor && secs < floor {
                 crate::security_floor::record_suppression(
@@ -245,17 +303,9 @@ impl ReleaseAgeResolver {
                     ),
                     json_output,
                 );
-                return Ok(ReleaseAgeConfig {
-                    minimum_release_age_secs: floor,
-                    minimum_release_age_exclude,
-                    minimum_release_age_policy: effective_policy,
-                });
+                return Ok(config(floor, minimum_release_age_exclude));
             }
-            return Ok(ReleaseAgeConfig {
-                minimum_release_age_secs: secs,
-                minimum_release_age_exclude,
-                minimum_release_age_policy: effective_policy,
-            });
+            return Ok(config(secs, minimum_release_age_exclude));
         }
         let project_age = package_config
             .minimum_release_age_secs
@@ -286,11 +336,7 @@ impl ReleaseAgeResolver {
                     Some(secs),
                     &[],
                 )?;
-                return Ok(ReleaseAgeConfig {
-                    minimum_release_age_secs: secs,
-                    minimum_release_age_exclude,
-                    minimum_release_age_policy: effective_policy,
-                });
+                return Ok(config(secs, minimum_release_age_exclude));
             }
             if force_security_floor && secs < floor {
                 crate::security_floor::record_suppression(
@@ -302,19 +348,12 @@ impl ReleaseAgeResolver {
                     ),
                     json_output,
                 );
-                return Ok(ReleaseAgeConfig {
-                    minimum_release_age_secs: floor,
-                    minimum_release_age_exclude,
-                    minimum_release_age_policy: effective_policy,
-                });
+                return Ok(config(floor, minimum_release_age_exclude));
             }
-            return Ok(ReleaseAgeConfig {
-                minimum_release_age_secs: secs,
-                minimum_release_age_exclude,
-                minimum_release_age_policy: effective_policy,
-            });
+            return Ok(config(secs, minimum_release_age_exclude));
         }
-        if let Some(global_config) = global_release_age_config?
+        let global_release_age_config = global_release_age_config?;
+        if let Some(global_config) = global_release_age_config
             && let Some(secs) = global_config.minimum_release_age_secs
         {
             if secs < authorized_floor {
@@ -329,16 +368,32 @@ impl ReleaseAgeResolver {
                     Some(format!("lpm config set {GLOBAL_KEY} {secs}")),
                 ));
             }
-            return Ok(ReleaseAgeConfig {
-                minimum_release_age_secs: secs,
-                minimum_release_age_exclude,
-                minimum_release_age_policy: effective_policy,
-            });
+            return Ok(config(secs, minimum_release_age_exclude));
+        }
+        // npm and pnpm don't hold back a version the lockfile has, so finding
+        // their settings, in up to four files, would change nothing.
+        if matches!(versions, Versions::Locked) && !effective_policy.is_strict() {
+            return Ok(config(authorized_floor, minimum_release_age_exclude));
+        }
+        let Some(age) = crate::package_manager_release_age::read(
+            project_dir,
+            workspace_root_dir.as_deref(),
+            json_output,
+        )
+        .filter(|age| age.secs >= authorized_floor) else {
+            return Ok(config(authorized_floor, minimum_release_age_exclude));
+        };
+        // What npm or pnpm excludes would skip the approved wait as well.
+        if authorized_floor == 0 {
+            extend_unique_excludes(&mut minimum_release_age_exclude, age.exclude);
         }
         Ok(ReleaseAgeConfig {
-            minimum_release_age_secs: DEFAULT_MIN_RELEASE_AGE_SECS,
-            minimum_release_age_exclude,
-            minimum_release_age_policy: effective_policy,
+            minimum_release_age_policy: match policy_source {
+                ReleaseAgePolicySource::Default => ReleaseAgePolicy::Strict,
+                _ => effective_policy,
+            },
+            package_manager_setting: Some(age.setting),
+            ..config(age.secs, minimum_release_age_exclude)
         })
     }
 }
@@ -346,6 +401,27 @@ impl ReleaseAgeResolver {
 pub fn workspace_root_release_age_config(
     project_dir: &Path,
 ) -> Result<Option<(PathBuf, PackageReleaseAgeConfig)>, LpmError> {
+    Ok(declaring_workspace_root(project_dir)?.and_then(|(root, config)| Some((root, config?))))
+}
+
+/// The wait npm or pnpm is configured with for the project, which applies
+/// when no LPM setting gives one.
+pub fn package_manager_release_age(
+    project_dir: &Path,
+) -> Result<Option<PackageManagerReleaseAge>, LpmError> {
+    let root = declaring_workspace_root(project_dir)?.map(|(root, _)| root);
+    Ok(crate::package_manager_release_age::read(
+        project_dir,
+        root.as_deref(),
+        true,
+    ))
+}
+
+/// The root of the workspace that declares `project_dir` as a member, with
+/// the release age its manifest sets, if any.
+fn declaring_workspace_root(
+    project_dir: &Path,
+) -> Result<Option<(PathBuf, Option<PackageReleaseAgeConfig>)>, LpmError> {
     if crate::workspace_discovery_cache::active_workspace(project_dir).is_some() {
         // Only declared workspace members inherit the workspace root's cooldown
         // settings; arbitrary nested directories under the root (or the root
@@ -355,10 +431,10 @@ pub fn workspace_root_release_age_config(
         else {
             return Ok(None);
         };
-        return Ok(
-            package_release_age_config_from_package(&workspace.root_package)?
-                .map(|config| (workspace.root.clone(), config)),
-        );
+        return Ok(Some((
+            workspace.root.clone(),
+            package_release_age_config_from_package(&workspace.root_package)?,
+        )));
     }
     let workspace_root = match crate::workspace_discovery_cache::find_workspace_root(project_dir) {
         Ok(Some(workspace_root)) => workspace_root,
@@ -390,8 +466,8 @@ pub fn workspace_root_release_age_config(
     let root_package =
         crate::workspace_discovery_cache::read_workspace_root_package(&workspace_root)
             .map_err(|error| LpmError::Workspace(error.to_string()))?;
-    Ok(package_release_age_config_from_package(&root_package)?
-        .map(|config| (workspace_root, config)))
+    let config = package_release_age_config_from_package(&root_package)?;
+    Ok(Some((workspace_root, config)))
 }
 
 fn ensure_inherited_workspace_excludes_authorized(
@@ -529,7 +605,7 @@ fn enforce_release_age_policy_posture(
                     )),
                 ));
             }
-            ReleaseAgePolicySource::Default => {}
+            ReleaseAgePolicySource::Default => return Ok(authorized_floor),
         }
     }
     if force_security_floor && requested.loosens(force_floor) {

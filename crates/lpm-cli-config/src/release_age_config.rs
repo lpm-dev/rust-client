@@ -32,6 +32,10 @@ pub struct ReleaseAgeConfig {
     pub minimum_release_age_secs: u64,
     pub minimum_release_age_exclude: Vec<String>,
     pub minimum_release_age_policy: ReleaseAgePolicy,
+    /// Whether versions a lockfile already has must be this old too.
+    pub checks_locked_versions: bool,
+    /// The npm or pnpm setting the age comes from, when LPM has none.
+    pub package_manager_setting: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

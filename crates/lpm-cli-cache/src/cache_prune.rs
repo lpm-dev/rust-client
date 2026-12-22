@@ -1229,8 +1229,11 @@ fn discover_prune_inputs(
                 registry_entries_dropped = before.saturating_sub(registry.projects.len());
                 projects.reserve(registry.projects.len());
                 projects.extend(registry.projects.iter().map(|entry| entry.path.clone()));
-                if flags.apply && registry_entries_dropped > 0 {
-                    known_projects::write(&registry_path, &registry)?;
+                if flags.apply {
+                    if registry_entries_dropped > 0 {
+                        known_projects::write(&registry_path, &registry)?;
+                    }
+                    lpm_store::CopyOwners::of(root).sweep()?;
                 }
             }
             Err(known_projects::LoadError::NotFound) => {

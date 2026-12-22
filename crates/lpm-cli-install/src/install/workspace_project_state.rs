@@ -185,11 +185,14 @@ impl WorkspaceProjectStateTransaction {
             dot_lpm_existed,
             finalized: false,
         };
-        for (relative, backup_name) in [
-            ("node_modules", "node_modules"),
-            (".lpm/wrappers", "wrappers"),
-            (".lpm/hoisted", "hoisted"),
-        ] {
+        let lpm_root = lpm_common::LpmRoot::from_env().map_err(std::io::Error::other)?;
+        lpm_store::CopyOwners::of(&lpm_root)
+            .keeping_id(project_dir, || {
+                transaction.move_to_backup("node_modules", "node_modules")
+            })
+            .map_err(std::io::Error::other)?;
+        for (relative, backup_name) in [(".lpm/wrappers", "wrappers"), (".lpm/hoisted", "hoisted")]
+        {
             transaction.move_to_backup(relative, backup_name)?;
         }
         Ok(transaction)

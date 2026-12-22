@@ -1497,7 +1497,7 @@ pub fn clear_workspace_env_contract_cache() {
 
 /// Schema version shared between `.lpm/workspace-sync-noop.json` writers and
 /// the read-only verified member index loader.
-pub const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 8;
+pub const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 struct SyncNoopFileStampProjection {

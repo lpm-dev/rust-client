@@ -30,7 +30,7 @@ fn test_support_overrides_stay_inactive_until_explicit_opt_in() {
     std::fs::create_dir_all(project_before.path().join("node_modules")).unwrap();
     let hoisted_hash = lpm_cli_install::install_state::compute_install_hash(pkg_json, "");
     let hash_file = format!(
-        "{hoisted_hash}\ns:{}\nk:{}\nr:{}\nw:{}\n",
+        "{hoisted_hash}\ns:{}\nk:{}\nr:{}\nw:{}\nu:project:none\n",
         lpm_linker::BIN_SHIM_FORMAT,
         lpm_store::v2::GraphKey::SCHEMA_VERSION,
         lpm_security::INSTALL_SCRIPT_RULES,

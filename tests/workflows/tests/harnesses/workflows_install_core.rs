@@ -29,6 +29,8 @@ mod install_metadata;
 mod install_native_build;
 #[path = "../install_node_modules.rs"]
 mod install_node_modules;
+#[path = "../install_npm_cooldown.rs"]
+mod install_npm_cooldown;
 #[path = "../install_offline_capability_roundtrip.rs"]
 mod install_offline_capability_roundtrip;
 #[path = "../install_options.rs"]

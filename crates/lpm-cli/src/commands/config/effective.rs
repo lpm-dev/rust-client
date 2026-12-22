@@ -586,19 +586,26 @@ fn add_security_entries(
             .unwrap_or_default();
     let global_release_age =
         read_optional_u64(global, crate::release_age_config::GLOBAL_KEY, global_path)?;
-    let (candidate_age, candidate_age_source) =
-        if let Some(value) = lpm.and_then(|lpm| lpm.minimum_release_age) {
-            (value, PACKAGE_JSON_SOURCE)
-        } else if let Some(value) = workspace_root_age_config.minimum_release_age_secs {
-            (value, WORKSPACE_PACKAGE_JSON_SOURCE)
-        } else if let Some(value) = global_release_age {
-            (value, user_source)
-        } else {
-            (
-                crate::release_age_config::DEFAULT_MIN_RELEASE_AGE_SECS,
-                DEFAULT_SOURCE,
-            )
-        };
+    let mut package_manager_age = None;
+    let (candidate_age, candidate_age_source) = if let Some(value) =
+        lpm.and_then(|lpm| lpm.minimum_release_age)
+    {
+        (value, PACKAGE_JSON_SOURCE)
+    } else if let Some(value) = workspace_root_age_config.minimum_release_age_secs {
+        (value, WORKSPACE_PACKAGE_JSON_SOURCE)
+    } else if let Some(value) = global_release_age {
+        (value, user_source)
+    } else if let Some(age) = crate::release_age_config::package_manager_release_age(project_dir)?
+        .filter(|age| age.secs >= posture.posture.minimum_release_age_secs())
+    {
+        let age = package_manager_age.insert(age);
+        (age.secs, age.setting)
+    } else {
+        (
+            crate::release_age_config::DEFAULT_MIN_RELEASE_AGE_SECS,
+            DEFAULT_SOURCE,
+        )
+    };
     let (release_age, release_age_source) = select_security_value(
         candidate_age,
         candidate_age_source,
@@ -646,6 +653,11 @@ fn add_security_entries(
         (value, WORKSPACE_PACKAGE_JSON_SOURCE)
     } else if let Some(value) = global_policy {
         (value, user_source)
+    } else if let Some(age) = &package_manager_age {
+        (
+            crate::release_age_config::ReleaseAgePolicy::Strict,
+            age.setting,
+        )
     } else {
         (
             crate::release_age_config::ReleaseAgePolicy::Direct,
@@ -705,10 +717,17 @@ fn add_security_entries(
         Vec::new()
     };
     let has_workspace_excludes = !workspace_excludes.is_empty();
+    let package_manager_excludes = package_manager_age
+        .filter(|_| posture.posture.minimum_release_age_secs() == 0)
+        .filter(|age| !age.exclude.is_empty());
     let excludes = merge_unique(
         merge_unique(project_excludes, workspace_excludes),
         global_excludes,
     );
+    let excludes = match &package_manager_excludes {
+        Some(age) => merge_unique(excludes, age.exclude.clone()),
+        None => excludes,
+    };
     let excludes_source = merged_source([
         package_json
             .pointer("/lpm/minimumReleaseAgeExclude")
@@ -719,6 +738,7 @@ fn add_security_entries(
             .get_value("minimum-release-age-exclude")
             .is_some()
             .then_some(user_source),
+        package_manager_excludes.as_ref().map(|age| age.setting),
     ]);
     entries.push(EffectiveConfigEntry::new(
         "minimum-release-age-exclude",

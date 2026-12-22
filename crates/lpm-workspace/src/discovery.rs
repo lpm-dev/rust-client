@@ -2859,6 +2859,10 @@ struct PnpmWorkspaceManifest {
     public_hoist_pattern: Option<serde_yaml::Value>,
     #[serde(default, rename = "shamefullyHoist", alias = "shamefully-hoist")]
     shamefully_hoist: Option<bool>,
+    #[serde(default, rename = "minimumReleaseAge")]
+    minimum_release_age: Option<serde_yaml::Value>,
+    #[serde(default, rename = "minimumReleaseAgeExclude")]
+    minimum_release_age_exclude: Option<serde_yaml::Value>,
 }
 
 fn deserialize_present_yaml_value<'de, D>(
@@ -2895,6 +2899,25 @@ struct PnpmWorkspaceConfig {
     patched_dependencies: HashMap<String, String>,
     denied_build_packages: HashSet<String>,
     public_hoist_pattern: Vec<String>,
+    release_age: Option<PnpmReleaseAge>,
+}
+
+/// `minimumReleaseAge` and `minimumReleaseAgeExclude` in
+/// `pnpm-workspace.yaml`, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PnpmReleaseAge {
+    /// Minutes, unless the file gives something else.
+    pub minutes: String,
+    pub exclude: Vec<String>,
+}
+
+fn yaml_scalar_text(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(text) => Some(text.clone()),
+        serde_yaml::Value::Number(number) => Some(number.to_string()),
+        serde_yaml::Value::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
 }
 
 impl PnpmWorkspaceManifest {
@@ -2951,6 +2974,20 @@ impl PnpmWorkspaceManifest {
             }
         };
 
+        let release_age = self
+            .minimum_release_age
+            .as_ref()
+            .and_then(yaml_scalar_text)
+            .map(|minutes| PnpmReleaseAge {
+                minutes,
+                exclude: match &self.minimum_release_age_exclude {
+                    Some(serde_yaml::Value::Sequence(entries)) => {
+                        entries.iter().filter_map(yaml_scalar_text).collect()
+                    }
+                    _ => Vec::new(),
+                },
+            });
+
         PnpmWorkspaceConfig {
             packages: self.packages,
             catalogs,
@@ -2966,6 +3003,7 @@ impl PnpmWorkspaceManifest {
             patched_dependencies: self.patched_dependencies,
             denied_build_packages,
             public_hoist_pattern,
+            release_age,
         }
     }
 }
@@ -3342,6 +3380,7 @@ impl PnpmWorkspaceStamp {
 struct CachedPnpmWorkspacePolicy {
     denied_build_packages: HashSet<String>,
     public_hoist_pattern: Vec<String>,
+    release_age: Option<PnpmReleaseAge>,
 }
 
 fn read_cached_pnpm_workspace_policy(dir: &Path) -> std::sync::Arc<CachedPnpmWorkspacePolicy> {
@@ -3375,6 +3414,7 @@ fn read_cached_pnpm_workspace_policy(dir: &Path) -> std::sync::Arc<CachedPnpmWor
         Ok(Some(config)) => CachedPnpmWorkspacePolicy {
             denied_build_packages: config.denied_build_packages,
             public_hoist_pattern: config.public_hoist_pattern,
+            release_age: config.release_age,
         },
         _ => CachedPnpmWorkspacePolicy::default(),
     });
@@ -3403,6 +3443,12 @@ pub fn read_pnpm_workspace_public_hoist_patterns(dir: &Path) -> Vec<String> {
     read_cached_pnpm_workspace_policy(dir)
         .public_hoist_pattern
         .clone()
+}
+
+/// Read `minimumReleaseAge` and its exclusions from
+/// `<dir>/pnpm-workspace.yaml`, if it sets one.
+pub fn read_pnpm_workspace_release_age(dir: &Path) -> Option<PnpmReleaseAge> {
+    read_cached_pnpm_workspace_policy(dir).release_age.clone()
 }
 
 /// Patch settings (`patchedDependencies` and `allowUnusedPatches`) read from

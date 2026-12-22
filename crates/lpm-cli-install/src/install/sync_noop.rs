@@ -2,6 +2,8 @@ use std::path::Path;
 
 use lpm_common::LpmError;
 
+use crate::unshared_packages::WorkspaceRecord;
+
 pub fn is_up_to_date(
     project_dir: &Path,
     package_json: &str,
@@ -307,14 +309,15 @@ pub fn is_up_to_date(
             Err(_) => return Ok(false),
         }
     };
-    let resolved_age = crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context(
-        &global,
-        Some(&package),
-        project_dir,
-        cli_min_age,
-        &cli_excludes,
-        json_output,
-    )?;
+    let resolved_age =
+        crate::release_age_config::ReleaseAgeResolver::resolve_config_for_locked_versions(
+            &global,
+            Some(&package),
+            project_dir,
+            cli_min_age,
+            &cli_excludes,
+            json_output,
+        )?;
     let before_cutoff_nanos = match mode.before.as_deref() {
         Some(raw) => match crate::before_config::resolve_before_cutoff_nanos(Some(raw)) {
             Ok(cutoff) => cutoff,
@@ -324,7 +327,7 @@ pub fn is_up_to_date(
     };
     let current_release_age_key = crate::install_state::release_age_freshness_key(
         resolved_age.minimum_release_age_secs,
-        resolved_age.minimum_release_age_policy,
+        resolved_age.checks_locked_versions,
         &resolved_age.minimum_release_age_exclude,
         false,
         resolution_mode,
@@ -854,6 +857,7 @@ pub struct WorkspaceSyncNoopTarget {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct WorkspaceSyncNoopState {
     schema: u32,
+    root: std::path::PathBuf,
     lockfile_version: u32,
     bin_shim_format: String,
     graph_key_schema: String,
@@ -881,6 +885,7 @@ struct WorkspaceSyncNoopState {
     yarnrc_yml: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_lpm_toml: Option<FileStamp>,
+    unshared_packages: WorkspaceRecord,
     glob_parent_dirs: Vec<DirStamp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     absent_scan_roots: Vec<String>,
@@ -901,6 +906,12 @@ pub(super) struct WorkspaceSyncNoopTargetInput<'a> {
     pub(super) has_scripts: bool,
     pub(super) has_dev_preinstall: bool,
     pub(super) no_dependencies: bool,
+}
+
+fn canonical_root(workspace_root: &Path) -> std::path::PathBuf {
+    workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf())
 }
 
 fn workspace_sync_noop_state_path(workspace_root: &Path) -> std::path::PathBuf {
@@ -1069,6 +1080,10 @@ fn check_workspace_fresh_fast_inner(
         || state.store_version != store_version.to_string()
         || state.platform != platform
         || state.targets.is_empty()
+        || state.root != canonical_root(workspace_root)
+        || !state
+            .unshared_packages
+            .is_current(&state.root, root_package)
     {
         return WorkspaceFastFreshness::Stale;
     }
@@ -1749,7 +1764,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         let routes = lpm_registry::RouteTable::from_env_and_filesystem(root)
             .map_err(|e| format!("routes: {e}"))?;
         let resolved_age =
-            crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context(
+            crate::release_age_config::ReleaseAgeResolver::resolve_config_for_locked_versions(
                 &global,
                 Some(&workspace.root_package),
                 root,
@@ -1783,7 +1798,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         .map_err(|e| format!("before cutoff: {e}"))?;
         let release_age_policy_key = crate::install_state::release_age_freshness_key(
             resolved_age.minimum_release_age_secs,
-            resolved_age.minimum_release_age_policy,
+            resolved_age.checks_locked_versions,
             &resolved_age.minimum_release_age_exclude,
             false,
             resolution_mode,
@@ -2034,8 +2049,11 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             });
         }
 
+        let canonical = canonical_root(root);
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
+            unshared_packages: WorkspaceRecord::of(&canonical, workspace),
+            root: canonical,
             lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
             bin_shim_format: lpm_linker::BIN_SHIM_FORMAT.to_string(),
             graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
@@ -2171,6 +2189,11 @@ pub fn try_workspace_up_to_date(
     let Ok(package) = serde_json::from_str::<lpm_workspace::PackageJson>(package_json) else {
         return Ok(None);
     };
+    if state.root != canonical_root(workspace_root)
+        || !state.unshared_packages.is_current(&state.root, &package)
+    {
+        return Ok(None);
+    }
     let root_lifecycle = crate::commands::root_lifecycle::RootProjectLifecycle::from_package(
         workspace_root,
         &package,
@@ -2319,14 +2342,15 @@ pub fn try_workspace_up_to_date(
             Err(_) => return Ok(None),
         }
     };
-    let resolved_age = crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context(
-        &global,
-        Some(&package),
-        workspace_root,
-        cli_min_age,
-        &cli_excludes,
-        json_output,
-    )?;
+    let resolved_age =
+        crate::release_age_config::ReleaseAgeResolver::resolve_config_for_locked_versions(
+            &global,
+            Some(&package),
+            workspace_root,
+            cli_min_age,
+            &cli_excludes,
+            json_output,
+        )?;
     let Ok(env_resolution_mode) = crate::resolution_mode_config::read_resolution_mode_env() else {
         return Ok(None);
     };
@@ -2384,7 +2408,7 @@ pub fn try_workspace_up_to_date(
     };
     let current_release_age_key = crate::install_state::release_age_freshness_key(
         resolved_age.minimum_release_age_secs,
-        resolved_age.minimum_release_age_policy,
+        resolved_age.checks_locked_versions,
         &resolved_age.minimum_release_age_exclude,
         false,
         resolution_mode,
