@@ -117,6 +117,16 @@ impl SessionState {
     }
 }
 
+/// Validated service endpoint view rebuilt from structured endpoint parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceView {
+    pub name: String,
+    pub url: String,
+    pub port: u16,
+    pub ready: bool,
+    pub primary: bool,
+}
+
 /// One running `lpm dev` session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionView {
@@ -132,7 +142,13 @@ pub struct SessionView {
     /// session's folder of the same name, when the name alone doesn't.
     pub distinct_folder: Option<String>,
     pub service: Option<String>,
+    pub services: Vec<ServiceView>,
     pub script: Option<String>,
+    /// True when the underlying record is a passive script session (including
+    /// malformed/unprintable script values that `script` sanitized away).
+    pub is_passive_script: bool,
+    /// Worktree scope root captured when the session was published.
+    pub worktree_root: Option<PathBuf>,
     pub state: SessionState,
     pub readiness: Option<ReadinessEvidence>,
     pub started_at_ms: Option<u64>,
@@ -471,8 +487,24 @@ impl SessionView {
 /// Takes a snapshot of the sessions under `root`. Reads files only: no
 /// process is started and nothing is sent over the network.
 pub fn snapshot(root: &LpmRoot) -> Result<Snapshot, LpmError> {
-    let observation = lpm_runner::dev_session::observe_sessions(root)?;
     let mut labels = LabelCache::default();
+    snapshot_with_labels(root, &mut labels)
+}
+
+/// Recomputes disambiguating folder suffixes after filtering `snapshot.sessions`
+/// (e.g. for `--worktree`), so excluded checkouts never pollute titles.
+pub fn recompute_titles(snapshot: &mut Snapshot) {
+    for session in &mut snapshot.sessions {
+        session.show_folder = false;
+        session.distinct_folder = None;
+    }
+    mark_ambiguous_titles(&mut snapshot.sessions);
+}
+
+/// Takes a snapshot of the sessions under `root`, reusing `labels` across
+/// repeated polls without acquiring the prune lock.
+pub fn snapshot_with_labels(root: &LpmRoot, labels: &mut LabelCache) -> Result<Snapshot, LpmError> {
+    let observation = lpm_runner::dev_session::observe_sessions(root)?;
     Ok(snapshot_from(
         &observation,
         |project_dir| labels.label(project_dir),
@@ -495,6 +527,42 @@ pub fn snapshot_and_prune(root: &LpmRoot, labels: &mut LabelCache) -> Result<Sna
     );
     snapshot.discovery.stale_records = stale;
     Ok(snapshot)
+}
+
+/// Observes sessions without reading `package.json`/git labels or cache checks
+/// (for lightweight wait polling), optionally running a one-time stale prune
+/// first so expired `.prune` tombstones cannot wedge short-prefix lookups.
+pub fn observe_fast(
+    root: &LpmRoot,
+    id_prefix: Option<&str>,
+    prune: bool,
+) -> Result<(DevSessionObservation, Snapshot), LpmError> {
+    let observation = match (id_prefix, prune) {
+        (Some(prefix), _) if prefix.len() == 32 => {
+            lpm_runner::dev_session::observe_sessions_with_id(root, prefix)?
+        }
+        (_, true) => lpm_runner::dev_session::observe_and_prune_sessions(root)?.0,
+        (Some(prefix), false) => lpm_runner::dev_session::observe_sessions_with_id(root, prefix)?,
+        (None, false) => lpm_runner::dev_session::observe_sessions(root)?,
+    };
+    let snapshot = snapshot_from_observation(&observation);
+    Ok((observation, snapshot))
+}
+
+/// Hydrates full `ProjectLabel` (package name, git branch, worktree) and
+/// `task_cache` metadata from an existing `DevSessionObservation` without
+/// repeating listener discovery.
+pub fn hydrate_snapshot_from_observation(
+    root: &LpmRoot,
+    observation: &DevSessionObservation,
+    labels: &mut LabelCache,
+) -> Snapshot {
+    snapshot_from(
+        observation,
+        |project_dir| labels.label(project_dir),
+        recorded_checks(root),
+        now_ms(),
+    )
 }
 
 /// A snapshot of only the sessions whose ID starts with `id_prefix`, for
@@ -653,10 +721,35 @@ fn session_view(
             .as_deref()
             .map(sanitize_label)
             .filter(|service| !service.is_empty()),
+        services: launch
+            .map(|launch| {
+                launch
+                    .services
+                    .iter()
+                    .filter_map(|svc| {
+                        let name = sanitize_label(&svc.name);
+                        let host = browser_host(&svc.host).trim();
+                        if name.is_empty() || svc.port == 0 || is_foreign_address(host) {
+                            return None;
+                        }
+                        let url = preview_url(svc.scheme, host, svc.port, &svc.base_path)?;
+                        Some(ServiceView {
+                            name,
+                            url,
+                            port: svc.port,
+                            ready: svc.ready,
+                            primary: svc.primary,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         script: launch
             .and_then(|launch| launch.script.as_deref())
             .map(sanitize_label)
             .filter(|script| !script.is_empty()),
+        is_passive_script: observed.is_passive_script(),
+        worktree_root: launch.and_then(|launch| launch.worktree_root.clone()),
         state,
         readiness: launch.map(|launch| launch.readiness),
         started_at_ms: launch.and_then(|launch| launch.started_at_ms),
@@ -980,7 +1073,8 @@ fn browser_host(host: &str) -> &str {
 /// Whether `host` is an IP address literal that isn't loopback, which a
 /// local preview can never be.
 pub(crate) fn is_foreign_address(host: &str) -> bool {
-    host.trim_start_matches('[')
+    host.trim()
+        .trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<std::net::IpAddr>()
         .is_ok_and(|address| !address.is_loopback())
@@ -1362,7 +1456,10 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state,
             readiness: None,
             started_at_ms: None,
@@ -1442,7 +1539,10 @@ mod tests {
             show_folder: true,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1500,7 +1600,10 @@ mod tests {
             show_folder: true,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1534,7 +1637,10 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1578,7 +1684,10 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1619,7 +1728,10 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: None,
+            services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: None,
             started_at_ms: None,
@@ -1799,5 +1911,17 @@ mod tests {
         session.preview.as_mut().unwrap().listening = true;
         session.state = SessionState::NotListening;
         assert_eq!(session.display_address(), "http://localhost:4321/");
+    }
+
+    #[test]
+    fn service_view_normalizes_wildcard_hosts_and_rejects_padded_foreign_ips() {
+        assert!(!is_foreign_address(browser_host("0.0.0.0").trim()));
+        assert!(!is_foreign_address(browser_host("::").trim()));
+        assert_eq!(browser_host("0.0.0.0").trim(), "localhost");
+        assert_eq!(browser_host("::").trim(), "localhost");
+        assert!(is_foreign_address(" 10.0.0.1 "));
+        assert!(is_foreign_address(" [2001:db8::1] "));
+        assert!(!is_foreign_address(" 127.0.0.1 "));
+        assert!(!is_foreign_address(" [::1] "));
     }
 }

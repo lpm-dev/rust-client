@@ -4063,6 +4063,23 @@ pub const SURFACES_V2: &[SurfaceV2] = &[
         scenarios_by_file: &[("tests/workflows/tests/json_output.rs", 2)],
         last_audited_at: "2026-12-21",
     },
+    // ── id 189: lpm sessions wait ──
+    SurfaceV2 {
+        id: 189,
+        scenarios: 4,
+        failure_modes_tested: &[
+            "waits until a worktree dev server becomes ready with stable JSON snapshot",
+            "isolates linked git worktrees with --worktree",
+            "times out with sessions_wait_timeout error_code and agent remediation JSON snapshot",
+            "matches non-primary services via --service in multi-service dev launches",
+        ],
+        failure_modes_known: &[
+            "listener scan timeouts under extreme load leave discovery partial until retry",
+        ],
+        json_contract_depth: JsonContractDepth::InstaSnapshot,
+        scenarios_by_file: &[("tests/workflows/tests/sessions.rs", 4)],
+        last_audited_at: "2026-12-22",
+    },
 ];
 
 // ─── Cross-command flow inventory ─────────────────────────────────────

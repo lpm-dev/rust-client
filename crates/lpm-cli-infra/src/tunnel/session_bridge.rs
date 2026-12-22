@@ -219,6 +219,12 @@ fn verify_session_for_start(
 ) -> Result<VerifiedSession, BridgeError> {
     let observation = lpm_runner::dev_session::observe_sessions_with_id(root, session_id.as_str())?;
     let observed = find_unique_session(observation.sessions(), session_id, generation)?;
+    if observed.is_no_primary() {
+        return Err(BridgeError::coded(
+            "session_no_primary",
+            "This multi-service dev session has no primary service to tunnel.",
+        ));
+    }
     if observed.state() != DevSessionState::Active {
         return Err(BridgeError::coded(
             "session_not_running",

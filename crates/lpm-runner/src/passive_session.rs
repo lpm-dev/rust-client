@@ -423,6 +423,7 @@ fn run_observer_loop(
     let mut cached_task_cache: Option<Option<TaskCachePolicy>> = None;
     let mut active: Option<ActiveLease> = None;
     let mut poll_interval = timing.initial_poll_interval;
+    let worktree_root = crate::dev_session::worktree_scope_root(&config.project_dir);
 
     while !cancel.load(Ordering::Acquire) {
         if !root_matches_identity(root_pid, root_identity) {
@@ -566,7 +567,12 @@ fn run_observer_loop(
                         let task_cache =
                             resolve_cached_task_cache(&mut cached_task_cache, home, &config);
                         if let Some(replacement) = publish_passive_endpoint(
-                            home, &config, identity, task_cache, &confirmed,
+                            home,
+                            &config,
+                            &worktree_root,
+                            identity,
+                            task_cache,
+                            &confirmed,
                         ) {
                             if should_yield_to_claim(claim_for_candidate(
                                 home, my_lpm_pid, &confirmed,
@@ -638,9 +644,14 @@ fn run_observer_loop(
                 let identity = launch_identity
                     .get_or_insert_with(|| DevLaunchIdentity::new_with_start(started_at_ms));
                 let task_cache = resolve_cached_task_cache(&mut cached_task_cache, home, &config);
-                if let Some(lease) =
-                    publish_passive_endpoint(home, &config, identity, task_cache, &candidate)
-                {
+                if let Some(lease) = publish_passive_endpoint(
+                    home,
+                    &config,
+                    &worktree_root,
+                    identity,
+                    task_cache,
+                    &candidate,
+                ) {
                     if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &candidate)) {
                         drop(lease);
                     } else {
@@ -710,6 +721,7 @@ fn resolve_cached_task_cache(
 fn publish_passive_endpoint(
     home: &LpmRoot,
     config: &PassiveSessionConfig,
+    worktree_root: &Path,
     identity: &DevLaunchIdentity,
     task_cache: Option<TaskCachePolicy>,
     candidate: &PassiveCandidate,
@@ -723,7 +735,7 @@ fn publish_passive_endpoint(
         address: Some(endpoint.target.address),
         any_loopback_family: endpoint.target.any_loopback_family,
     };
-    let launch = identity.next(DevLaunchDetails {
+    let mut launch = identity.next(DevLaunchDetails {
         readiness: ReadinessEvidence::Listener,
         ready_at: Some(SystemTime::now()),
         preview: Some(preview),
@@ -733,7 +745,10 @@ fn publish_passive_endpoint(
         environment: config.environment.clone(),
         task_cache,
         script: Some(config.script_name.clone()),
+        services: Vec::new(),
+        no_primary: false,
     });
+    launch.worktree_root = Some(worktree_root.to_path_buf());
     let prepared = match PreparedDevSession::prepare_in(
         home,
         DevSessionEndpoint {

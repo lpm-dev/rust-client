@@ -42,7 +42,7 @@ impl SurfaceBaseline {
     }
 }
 
-pub const EXPECTED_SURFACE_COUNT: usize = 188;
+pub const EXPECTED_SURFACE_COUNT: usize = 189;
 
 pub const EXPECTED_COMMAND_VARIANTS: &[&str] = &[
     "Info",
@@ -2399,6 +2399,20 @@ pub const SURFACES: &[SurfaceBaseline] = &[
         references: &[
             "crates/lpm-cli/src/commands/workspace_cmd.rs",
             "tests/workflows/tests/json_output.rs",
+        ],
+    },
+    SurfaceBaseline {
+        id: 189,
+        name: "`lpm sessions wait`",
+        unit: true,
+        integration: false,
+        workflow: true,
+        cli_binary: false,
+        json_contract: JsonContractStatus::Covered,
+        references: &[
+            "crates/lpm-cli-sessions/src/lib.rs",
+            "crates/lpm-runner/src/dev_session.rs",
+            "tests/workflows/tests/sessions.rs",
         ],
     },
 ];

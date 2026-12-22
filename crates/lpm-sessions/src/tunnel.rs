@@ -173,6 +173,7 @@ impl TunnelFailure {
                         | "session_not_running"
                         | "session_ended"
                         | "session_changed"
+                        | "session_no_primary"
                         | "duplicate_session"
                         | "contested_port"
                         | "invalid_session_id"

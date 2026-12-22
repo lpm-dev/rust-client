@@ -19,6 +19,8 @@ pub mod update;
 
 pub use label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label, sanitize_path_label};
 pub use model::{
-    Action, CacheBadge, Discovery, LanAccess, Preview, ReadOnlyReason, SessionState, SessionView,
-    Snapshot, Tunnel, UnverifiedReason, ago, snapshot, snapshot_and_prune, snapshot_of,
+    Action, CacheBadge, Discovery, LanAccess, Preview, ReadOnlyReason, ServiceView, SessionState,
+    SessionView, Snapshot, Tunnel, UnverifiedReason, ago, hydrate_snapshot_from_observation,
+    observe_fast, recompute_titles, snapshot, snapshot_and_prune, snapshot_of,
+    snapshot_with_labels,
 };

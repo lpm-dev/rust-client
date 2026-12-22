@@ -3,17 +3,36 @@
 
 use lpm_cli_ui::install_ui;
 use lpm_common::{LpmError, LpmRoot};
+use lpm_runner::dev_session::worktree_scope_root;
 use lpm_sessions::{CacheBadge, LanAccess, SessionState, SessionView, Snapshot};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Version of the `lpm sessions` JSON documents.
 pub const SESSIONS_SCHEMA_VERSION: u32 = 1;
+
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_WAIT_TIMEOUT_SECS: u64 = 86_400;
+
+/// Options for `lpm sessions wait`.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitOptions<'a> {
+    pub worktree: bool,
+    pub service: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub timeout_secs: u64,
+}
 
 /// What `lpm sessions` was asked to do.
 pub enum Request<'a> {
     /// `lpm sessions`: the menu on a macOS desktop, the list elsewhere.
     Default,
-    List,
+    List {
+        worktree: bool,
+    },
+    Wait(WaitOptions<'a>),
     Open(&'a str),
     Quit,
 }
@@ -22,7 +41,9 @@ pub fn run(request: Request<'_>, json: bool) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
     match request {
         Request::Default if !json && menu::belongs_on_this_desktop() => menu::show(&root),
-        Request::Default | Request::List => list(&root, json),
+        Request::Default => list(&root, false, json),
+        Request::List { worktree } => list(&root, worktree, json),
+        Request::Wait(options) => wait(&root, options, json),
         Request::Open(id) => open(&root, id, json),
         Request::Quit => quit(&root, json),
     }
@@ -40,18 +61,467 @@ pub fn run_menu_process() -> i32 {
     1
 }
 
-fn list(root: &LpmRoot, json: bool) -> Result<(), LpmError> {
-    let snapshot =
+fn list(root: &LpmRoot, worktree: bool, json: bool) -> Result<(), LpmError> {
+    let worktree_root = worktree
+        .then(|| std::env::current_dir().map(|cwd| worktree_scope_root(&cwd)))
+        .transpose()
+        .map_err(LpmError::Io)?;
+    let mut snapshot =
         lpm_sessions::snapshot_and_prune(root, &mut lpm_sessions::LabelCache::default())?;
+    if let Some(ref scope_root) = worktree_root {
+        filter_snapshot_to_worktree(&mut snapshot, scope_root);
+    }
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&snapshot_json(&snapshot)).map_err(LpmError::from)?
+            serde_json::to_string_pretty(&snapshot_json(&snapshot, worktree_root.as_deref()))
+                .map_err(LpmError::from)?
         );
     } else {
-        print_snapshot(&snapshot);
+        print_snapshot(&snapshot, worktree_root.as_deref());
     }
     Ok(())
+}
+
+fn resolved_session_worktree_root(
+    session: &SessionView,
+    scope_cache: &mut HashMap<PathBuf, PathBuf>,
+) -> PathBuf {
+    if let Some(root) = &session.worktree_root {
+        return root.clone();
+    }
+    if let Some(cached) = scope_cache.get(&session.project_dir) {
+        return cached.clone();
+    }
+    let resolved = worktree_scope_root(&session.project_dir);
+    // Cache only live canonicalizable directories so a transiently missing
+    // worktree path is re-evaluated if it is recreated during a long wait.
+    if std::fs::canonicalize(&session.project_dir).is_ok() {
+        scope_cache.insert(session.project_dir.clone(), resolved.clone());
+    }
+    resolved
+}
+
+fn filter_snapshot_to_worktree(snapshot: &mut Snapshot, scope_root: &Path) {
+    let mut scope_cache = HashMap::new();
+    snapshot
+        .sessions
+        .retain(|session| resolved_session_worktree_root(session, &mut scope_cache) == scope_root);
+    lpm_sessions::recompute_titles(snapshot);
+}
+
+fn sanitize_selector_echo(raw: &str) -> String {
+    let cleaned = lpm_sessions::sanitize_label(raw);
+    let mut out: String = cleaned.chars().take(40).collect();
+    if cleaned.chars().count() > 40 {
+        out.push('…');
+    }
+    out
+}
+
+fn validate_session_selector(raw: &str) -> Result<String, LpmError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.len() < lpm_sessions::open::MIN_ID_PREFIX
+        || normalized.len() > 32
+        || !normalized.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let echo = sanitize_selector_echo(raw);
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!(
+                "`{echo}` is not a valid session ID; give between {} and 32 hexadecimal characters",
+                lpm_sessions::open::MIN_ID_PREFIX
+            ),
+        });
+    }
+    Ok(normalized)
+}
+
+fn session_matches_service(session: &SessionView, service: &str) -> bool {
+    session.service.as_deref() == Some(service)
+        || session.services.iter().any(|ep| ep.name == service)
+}
+
+fn session_is_ready_for_service(session: &SessionView, service: Option<&str>) -> bool {
+    match service {
+        None => {
+            session.state == SessionState::Ready
+                && session.preview.as_ref().is_none_or(|p| p.listening)
+        }
+        Some(name) => {
+            if let Some(ep) = session.services.iter().find(|ep| ep.name == name) {
+                ep.ready
+            } else {
+                session.state == SessionState::Ready
+                    && session.service.as_deref() == Some(name)
+                    && session.preview.as_ref().is_none_or(|p| p.listening)
+            }
+        }
+    }
+}
+
+enum WaitPollOutcome {
+    Ready(usize),
+    Waiting {
+        matched_states: Vec<String>,
+        discovery_incomplete: bool,
+        ignored_passive_count: usize,
+    },
+}
+
+fn evaluate_wait_snapshot(
+    snapshot: &Snapshot,
+    scope_root: Option<&Path>,
+    service: Option<&str>,
+    session_prefix: Option<&str>,
+    scope_cache: &mut HashMap<PathBuf, PathBuf>,
+) -> Result<WaitPollOutcome, LpmError> {
+    let mut ignored_passive_count = 0usize;
+    let mut matched: Vec<(usize, &SessionView)> = if let Some(prefix) = session_prefix {
+        let id_matched: Vec<(usize, &SessionView)> = snapshot
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| {
+                session
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str().starts_with(prefix))
+            })
+            .collect();
+
+        if id_matched.len() > 1 {
+            let first_id = id_matched[0].1.id.as_ref().map(|id| id.as_str());
+            if let Some(full_id) = first_id
+                && id_matched
+                    .iter()
+                    .all(|(_, s)| s.id.as_ref().map(|id| id.as_str()) == Some(full_id))
+            {
+                return Err(LpmError::Ambiguous(format!(
+                    "more than one session record carries the ID `{full_id}`"
+                )));
+            }
+            const MAX_SHOWN: usize = 5;
+            let ids: Vec<String> = id_matched
+                .iter()
+                .take(MAX_SHOWN)
+                .filter_map(|(_, s)| {
+                    s.id.as_ref()
+                        .map(|id| id.as_str().chars().take(12).collect::<String>())
+                })
+                .collect();
+            let more = id_matched.len().saturating_sub(MAX_SHOWN);
+            let shown = if more > 0 {
+                format!("{}, and {more} more", ids.join(", "))
+            } else {
+                ids.join(", ")
+            };
+            return Err(LpmError::Ambiguous(format!(
+                "`{prefix}` matches {} sessions ({shown}); give more of the ID",
+                id_matched.len()
+            )));
+        }
+        if id_matched.len() == 1 && prefix.len() < 32 {
+            if snapshot.discovery.unreadable_entries > 0 || snapshot.discovery.truncated {
+                return Err(LpmError::Ambiguous(format!(
+                    "`{prefix}` could match an unreadable or unlisted session; give the full session ID"
+                )));
+            }
+            if snapshot.discovery.skipped_records > 0 {
+                return Ok(WaitPollOutcome::Waiting {
+                    matched_states: vec!["unproven_prefix".to_string()],
+                    discovery_incomplete: true,
+                    ignored_passive_count: 0,
+                });
+            }
+        }
+
+        id_matched
+            .into_iter()
+            .filter(|(_, session)| {
+                if let Some(svc) = service
+                    && !session_matches_service(session, svc)
+                {
+                    return false;
+                }
+                if let Some(root) = scope_root
+                    && resolved_session_worktree_root(session, scope_cache) != root
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    } else {
+        snapshot
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| {
+                if let Some(svc) = service
+                    && !session_matches_service(session, svc)
+                {
+                    return false;
+                }
+                if let Some(root) = scope_root
+                    && resolved_session_worktree_root(session, scope_cache) != root
+                {
+                    return false;
+                }
+                if session.is_passive_script {
+                    ignored_passive_count += 1;
+                    return false;
+                }
+                true
+            })
+            .collect()
+    };
+
+    matched.sort_by(|(_, a), (_, b)| {
+        b.ready_at_ms
+            .cmp(&a.ready_at_ms)
+            .then_with(|| b.started_at_ms.cmp(&a.started_at_ms))
+            .then_with(|| {
+                a.id.as_ref()
+                    .map(|id| id.as_str())
+                    .cmp(&b.id.as_ref().map(|id| id.as_str()))
+            })
+    });
+
+    if let Some((idx, _)) = matched
+        .iter()
+        .copied()
+        .find(|(_, session)| session_is_ready_for_service(session, service))
+    {
+        return Ok(WaitPollOutcome::Ready(idx));
+    }
+
+    let matched_states: Vec<String> = matched
+        .into_iter()
+        .map(|(_, s)| {
+            if let Some(svc) = service
+                && let Some(ep) = s.services.iter().find(|ep| ep.name == svc)
+                && !ep.ready
+            {
+                format!("service:{svc}=not_ready")
+            } else if s.state == SessionState::Ready
+                && s.preview.as_ref().is_some_and(|p| !p.listening)
+            {
+                "preview_not_listening".to_string()
+            } else {
+                s.state.as_str().to_string()
+            }
+        })
+        .collect();
+
+    Ok(WaitPollOutcome::Waiting {
+        matched_states,
+        discovery_incomplete: !snapshot.discovery.complete(),
+        ignored_passive_count,
+    })
+}
+
+fn format_wait_timeout(
+    timeout_secs: u64,
+    worktree_root: Option<&Path>,
+    service: Option<&str>,
+    session_prefix: Option<&str>,
+    last_matched_states: &[String],
+    discovery_incomplete: bool,
+    ignored_passive_count: usize,
+) -> String {
+    let mut filters = Vec::new();
+    if let Some(root) = worktree_root {
+        filters.push(format!("worktree `{}`", root.display()));
+    }
+    if let Some(svc) = service {
+        filters.push(format!("service `{svc}`"));
+    }
+    if let Some(prefix) = session_prefix {
+        filters.push(format!("session `{prefix}`"));
+    }
+    let scope = if filters.is_empty() {
+        "any running dev session".to_string()
+    } else {
+        filters.join(", ")
+    };
+    let mut state_note = if last_matched_states.is_empty() {
+        if ignored_passive_count > 0 {
+            format!(
+                "no native `lpm dev` session was found ({ignored_passive_count} passive script session(s) were ignored; pass `--session <id>` to wait on a script session)"
+            )
+        } else {
+            "no matching session was found".to_string()
+        }
+    } else {
+        format!(
+            "matching session(s) remained not ready (state: {})",
+            last_matched_states.join(", ")
+        )
+    };
+    if discovery_incomplete {
+        state_note.push_str(
+            "; session discovery was incomplete (some records were unreadable or truncated)",
+        );
+    }
+    format!("timed out after {timeout_secs}s waiting for {scope}: {state_note}")
+}
+
+fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmError> {
+    if options.timeout_secs > MAX_WAIT_TIMEOUT_SECS {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!("`--timeout` must be between 0 and {MAX_WAIT_TIMEOUT_SECS} seconds"),
+        });
+    }
+    let service = match options.service {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: "`--service` cannot be empty".to_string(),
+                });
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let session_prefix = options.session.map(validate_session_selector).transpose()?;
+    let worktree_root: Option<PathBuf> = options
+        .worktree
+        .then(|| std::env::current_dir().map(|cwd| worktree_scope_root(&cwd)))
+        .transpose()
+        .map_err(LpmError::Io)?;
+
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(Duration::from_secs(options.timeout_secs))
+        .ok_or_else(|| LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "`--timeout` exceeds supported timer range".to_string(),
+        })?;
+    let mut labels = lpm_sessions::LabelCache::default();
+    let mut scope_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut first_poll = true;
+    let mut last_waiting: (Vec<String>, bool, usize) = (Vec::new(), false, 0);
+
+    loop {
+        let (observation, snapshot) =
+            lpm_sessions::observe_fast(root, session_prefix.as_deref(), first_poll)?;
+        first_poll = false;
+
+        match evaluate_wait_snapshot(
+            &snapshot,
+            worktree_root.as_deref(),
+            service,
+            session_prefix.as_deref(),
+            &mut scope_cache,
+        )? {
+            WaitPollOutcome::Ready(ready_idx) => {
+                // Revalidate worktree scope for records without a launch-time
+                // `worktree_root` in case a directory moved during a long wait.
+                let ready_session = &snapshot.sessions[ready_idx];
+                if let Some(ref expected_wt) = worktree_root
+                    && ready_session.worktree_root.is_none()
+                    && worktree_scope_root(&ready_session.project_dir) != *expected_wt
+                {
+                    scope_cache.remove(&ready_session.project_dir);
+                    if Instant::now() >= deadline {
+                        return Err(LpmError::SessionsWaitTimeout(format_wait_timeout(
+                            options.timeout_secs,
+                            worktree_root.as_deref(),
+                            service,
+                            session_prefix.as_deref(),
+                            &last_waiting.0,
+                            last_waiting.1,
+                            last_waiting.2,
+                        )));
+                    }
+                    continue;
+                }
+                let mut hydrated = lpm_sessions::hydrate_snapshot_from_observation(
+                    root,
+                    &observation,
+                    &mut labels,
+                );
+                let session = if let Some(ref wt) = worktree_root {
+                    let mut filter_cache = HashMap::new();
+                    let mut surviving_idx: Option<usize> = None;
+                    let mut out_idx = 0usize;
+                    let mut orig_idx = 0usize;
+                    hydrated.sessions.retain(|s| {
+                        let keep =
+                            resolved_session_worktree_root(s, &mut filter_cache) == wt.as_path();
+                        if keep {
+                            if orig_idx == ready_idx {
+                                surviving_idx = Some(out_idx);
+                            }
+                            out_idx += 1;
+                        }
+                        orig_idx += 1;
+                        keep
+                    });
+                    lpm_sessions::recompute_titles(&mut hydrated);
+                    let idx = surviving_idx.ok_or_else(|| {
+                        LpmError::Sessions("matched session disappeared during hydration".into())
+                    })?;
+                    hydrated.sessions.swap_remove(idx)
+                } else {
+                    hydrated.sessions.swap_remove(ready_idx)
+                };
+                let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if json {
+                    let mut doc = json!({
+                        "schema_version": SESSIONS_SCHEMA_VERSION,
+                        "success": true,
+                        "command": "sessions wait",
+                        "waited_ms": waited_ms,
+                        "session": session_json(&session),
+                    });
+                    if let Some(ref root_dir) = worktree_root {
+                        doc["worktree_root"] = json!(root_dir.display().to_string());
+                    }
+                    if let Some(svc) = service {
+                        doc["service"] = json!(svc);
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&doc).map_err(LpmError::from)?
+                    );
+                } else {
+                    let target_url = service
+                        .and_then(|svc| session.services.iter().find(|ep| ep.name == svc))
+                        .map_or_else(|| session.address_line(), |ep| ep.url.clone());
+                    install_ui::done_untrusted(&format!(
+                        "Ready: {} ({target_url})",
+                        session.title()
+                    ));
+                }
+                return Ok(());
+            }
+            WaitPollOutcome::Waiting {
+                matched_states,
+                discovery_incomplete,
+                ignored_passive_count,
+            } => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(LpmError::SessionsWaitTimeout(format_wait_timeout(
+                        options.timeout_secs,
+                        worktree_root.as_deref(),
+                        service,
+                        session_prefix.as_deref(),
+                        &matched_states,
+                        discovery_incomplete,
+                        ignored_passive_count,
+                    )));
+                }
+                last_waiting = (matched_states, discovery_incomplete, ignored_passive_count);
+                std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+            }
+        }
+    }
 }
 
 fn open(root: &LpmRoot, selector: &str, json: bool) -> Result<(), LpmError> {
@@ -192,7 +662,7 @@ pub(crate) mod menu {
 
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn show(root: &LpmRoot) -> Result<(), LpmError> {
-        super::list(root, false)
+        super::list(root, false, false)
     }
 
     /// Asks the menu for `root` to close. `false` when none was open.
@@ -211,10 +681,10 @@ pub(crate) mod menu {
     }
 }
 
-fn snapshot_json(snapshot: &Snapshot) -> Value {
+fn snapshot_json(snapshot: &Snapshot, worktree_root: Option<&Path>) -> Value {
     let sessions: Vec<Value> = snapshot.sessions.iter().map(session_json).collect();
     let discovery = &snapshot.discovery;
-    json!({
+    let mut doc = json!({
         "schema_version": SESSIONS_SCHEMA_VERSION,
         "success": true,
         "command": "sessions list",
@@ -227,11 +697,15 @@ fn snapshot_json(snapshot: &Snapshot) -> Value {
             "skipped_records": discovery.skipped_records,
             "unreadable_entries": discovery.unreadable_entries,
         },
-    })
+    });
+    if let Some(root_dir) = worktree_root {
+        doc["worktree_root"] = json!(root_dir.display().to_string());
+    }
+    doc
 }
 
 fn session_json(session: &SessionView) -> Value {
-    json!({
+    let mut doc = json!({
         "id": session.id.as_ref().map(|id| id.as_str()),
         "short_id": session.short_id(),
         "generation": session.generation,
@@ -286,7 +760,23 @@ fn session_json(session: &SessionView) -> Value {
         },
         "task_cache": session.cache.as_ref().map(cache_json),
         "actions": session.actions().iter().map(|action| action.as_str()).collect::<Vec<_>>(),
-    })
+    });
+    if !session.services.is_empty() {
+        doc["services"] = json!(
+            session
+                .services
+                .iter()
+                .map(|svc| json!({
+                    "name": svc.name,
+                    "url": svc.url,
+                    "port": svc.port,
+                    "ready": svc.ready,
+                    "primary": svc.primary,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    doc
 }
 
 fn cache_json(badge: &CacheBadge) -> Value {
@@ -313,7 +803,7 @@ fn cache_json(badge: &CacheBadge) -> Value {
     })
 }
 
-fn print_snapshot(snapshot: &Snapshot) {
+fn print_snapshot(snapshot: &Snapshot, worktree_root: Option<&Path>) {
     let header = snapshot.summary();
     println!(
         "{}",
@@ -326,14 +816,24 @@ fn print_snapshot(snapshot: &Snapshot) {
     if snapshot.sessions.is_empty() {
         println!();
         if snapshot.discovery.complete() {
-            println!(
-                "{}",
-                install_ui::terminal_line!(
-                    "  No sessions are running. Start a server with {} or a script such as {} and it appears here.",
-                    install_ui::cyan("lpm dev"),
-                    install_ui::cyan("lpm start")
-                )
-            );
+            if worktree_root.is_some() {
+                println!(
+                    "{}",
+                    install_ui::terminal_line!(
+                        "  No sessions are running in this worktree. Start a server with {} and it appears here.",
+                        install_ui::cyan("lpm dev")
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    install_ui::terminal_line!(
+                        "  No sessions are running. Start a server with {} or a script such as {} and it appears here.",
+                        install_ui::cyan("lpm dev"),
+                        install_ui::cyan("lpm start")
+                    )
+                );
+            }
         } else {
             println!(
                 "{}",
@@ -467,7 +967,10 @@ mod tests {
             show_folder: false,
             distinct_folder: None,
             service: Some("web".to_string()),
+            services: Vec::new(),
             script: None,
+            is_passive_script: false,
+            worktree_root: None,
             state: SessionState::Ready,
             readiness: Some(ReadinessEvidence::ReadinessCheck),
             started_at_ms: Some(1_000),
@@ -549,5 +1052,70 @@ mod tests {
             assert_eq!(json["reason"], name);
             assert_eq!(json["checked_at_ms"], 1_500);
         }
+    }
+
+    #[test]
+    fn wait_snapshot_evaluator_matches_service_and_detects_ambiguous_prefix() {
+        let mut s1 = session('a', BranchLabel::Branch("main".to_string()));
+        s1.services = vec![
+            lpm_sessions::ServiceView {
+                name: "web".to_string(),
+                url: "http://localhost:3000/".to_string(),
+                port: 3000,
+                ready: true,
+                primary: true,
+            },
+            lpm_sessions::ServiceView {
+                name: "api".to_string(),
+                url: "http://localhost:4000/".to_string(),
+                port: 4000,
+                ready: true,
+                primary: false,
+            },
+        ];
+        let mut s2 = session('a', BranchLabel::Branch("feat".to_string()));
+        s2.id = DevSessionId::try_from("aaaa1111222233334444555566667777".to_string()).ok();
+        let snap = Snapshot {
+            sessions: vec![s1, s2],
+            discovery: lpm_sessions::Discovery::default(),
+            observed_at_ms: 0,
+        };
+
+        let mut cache = HashMap::new();
+        let found = evaluate_wait_snapshot(&snap, None, Some("api"), None, &mut cache).unwrap();
+        assert!(matches!(
+            found,
+            WaitPollOutcome::Ready(idx) if snap.sessions[idx].services.len() == 2
+        ));
+
+        let err = evaluate_wait_snapshot(&snap, None, None, Some("aaaa"), &mut cache);
+        assert!(matches!(err, Err(LpmError::Ambiguous(_))));
+
+        // Unreadable entries fail fast on short prefixes, matching `open::find`.
+        let mut incomplete_snap = Snapshot {
+            sessions: vec![snap.sessions[0].clone()],
+            discovery: lpm_sessions::Discovery {
+                unreadable_entries: 1,
+                ..lpm_sessions::Discovery::default()
+            },
+            observed_at_ms: 0,
+        };
+        let unproven =
+            evaluate_wait_snapshot(&incomplete_snap, None, None, Some("aaaa"), &mut cache);
+        assert!(matches!(unproven, Err(LpmError::Ambiguous(_))));
+
+        // Passive scripts are excluded from unqualified waits via `is_passive_script`
+        // even when `script` sanitized to `None`.
+        incomplete_snap.discovery.unreadable_entries = 0;
+        incomplete_snap.sessions[0].is_passive_script = true;
+        let waiting =
+            evaluate_wait_snapshot(&incomplete_snap, None, None, None, &mut cache).unwrap();
+        assert!(matches!(
+            waiting,
+            WaitPollOutcome::Waiting {
+                ignored_passive_count: 1,
+                ..
+            }
+        ));
     }
 }

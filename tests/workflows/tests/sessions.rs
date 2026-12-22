@@ -1142,3 +1142,547 @@ fn dual_stack_node_script_publishes_localhost_preview_url_and_reports_listening(
     );
     assert_eq!(session["preview"]["listening"], true);
 }
+
+#[test]
+fn sessions_list_worktree_isolates_linked_git_worktrees() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let main_repo = project.path().join("repo");
+    write_dev_project(&main_repo, "storefront", "{}");
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "LPM Test")
+            .env("GIT_AUTHOR_EMAIL", "test@lpm.dev")
+            .env("GIT_COMMITTER_NAME", "LPM Test")
+            .env("GIT_COMMITTER_EMAIL", "test@lpm.dev")
+            .output()
+            .expect("git must run");
+        assert!(
+            status.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&status.stderr)
+        );
+    };
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+
+    let wt_dir = project.path().join("repo-wt-agent");
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent-task",
+            wt_dir.to_str().unwrap(),
+        ],
+    );
+
+    let main_port = free_port();
+    let wt_port = free_port();
+    let _main_dev = start_dev(&project, &main_repo, main_port);
+    let _wt_dev = start_dev(&project, &wt_dir, wt_port);
+
+    let all = wait_for_ready_sessions(&project, 2);
+    assert_eq!(all["count"], 2);
+
+    let list_wt = |dir: &Path| -> serde_json::Value {
+        let output = lpm(&project)
+            .current_dir(dir)
+            .args(["sessions", "list", "--worktree", "--json"])
+            .output()
+            .expect("failed to run lpm sessions list --worktree --json");
+        assert!(
+            output.status.success(),
+            "sessions list --worktree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("valid JSON")
+    };
+
+    let main_only = list_wt(&main_repo);
+    assert_eq!(main_only["count"], 1);
+    assert_eq!(
+        main_only["sessions"][0]["project"]["path"],
+        std::fs::canonicalize(&main_repo)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        main_only["worktree_root"],
+        std::fs::canonicalize(&main_repo)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+
+    let wt_only = list_wt(&wt_dir);
+    assert_eq!(wt_only["count"], 1);
+    assert_eq!(
+        wt_only["sessions"][0]["project"]["path"],
+        std::fs::canonicalize(&wt_dir)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(wt_only["sessions"][0]["project"]["worktree"], true);
+}
+
+#[test]
+fn sessions_wait_returns_ready_session_in_worktree_json() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("shop");
+    write_dev_project(&checkout, "storefront", "{}");
+    let port = free_port();
+    let _dev = start_dev(&project, &checkout, port);
+
+    let output = lpm(&project)
+        .current_dir(&checkout)
+        .args([
+            "sessions",
+            "wait",
+            "--worktree",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm sessions wait");
+    assert!(
+        output.status.success(),
+        "lpm sessions wait failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut waited: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(waited["success"], true);
+    assert_eq!(waited["command"], "sessions wait");
+    assert_eq!(waited["session"]["state"], "ready");
+    assert!(waited["waited_ms"].as_u64().is_some());
+
+    waited["waited_ms"] = serde_json::json!("[MS]");
+    waited["worktree_root"] = serde_json::json!("[PATH]");
+    waited["session"]["id"] = serde_json::json!("[ID]");
+    waited["session"]["short_id"] = serde_json::json!("[SHORT_ID]");
+    waited["session"]["project"]["path"] = serde_json::json!("[PATH]");
+    waited["session"]["started_at_ms"] = serde_json::json!("[TIME]");
+    waited["session"]["ready_at_ms"] = serde_json::json!("[TIME]");
+    waited["session"]["preview"]["url"] = serde_json::json!("[URL]");
+    insta::assert_json_snapshot!("sessions_wait_json_ready", waited);
+}
+
+#[test]
+fn sessions_wait_times_out_with_structured_error_and_agent_remediation() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("idle-app");
+    write_dev_project(&checkout, "idle-app", "{}");
+
+    let output = lpm(&project)
+        .current_dir(&checkout)
+        .args(["sessions", "wait", "--worktree", "--timeout", "0", "--json"])
+        .output()
+        .expect("failed to run lpm sessions wait");
+    assert!(
+        !output.status.success(),
+        "expected timeout failure when no dev session is running"
+    );
+
+    let mut err_json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+    assert_eq!(err_json["success"], false);
+    assert_eq!(err_json["error_code"], "sessions_wait_timeout");
+    assert_eq!(err_json["remediation"]["actor"], "agent");
+    assert_eq!(err_json["remediation"]["command"], "lpm dev");
+
+    let canonical_checkout = std::fs::canonicalize(&checkout)
+        .unwrap()
+        .display()
+        .to_string();
+    if let Some(msg) = err_json["error"].as_str() {
+        err_json["error"] = serde_json::json!(msg.replace(&canonical_checkout, "[PATH]"));
+    }
+    insta::assert_json_snapshot!("sessions_wait_json_timeout", err_json);
+}
+
+#[test]
+fn sessions_wait_service_matches_non_primary_service_in_multi_service_dev() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("fullstack");
+    let web_port = free_port();
+    let api_port = free_port();
+    let lpm_json = format!(
+        r#"{{
+  "services": {{
+    "web": {{
+      "command": "node server.js",
+      "port": {web_port},
+      "primary": true
+    }},
+    "api": {{
+      "command": "node server.js",
+      "port": {api_port}
+    }}
+  }}
+}}"#
+    );
+    write_dev_project(&checkout, "fullstack", &lpm_json);
+
+    let mut command = lpm_spawnable(&project);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let child = command
+        .current_dir(&checkout)
+        .args(["dev", "--no-open", "--no-install"])
+        .env_remove("LPM_REMOTE_CACHE")
+        .spawn()
+        .expect("failed to start multi-service lpm dev");
+    let _dev = DevServer {
+        child: Some(child),
+        sessions_dir: project.home().join(".lpm").join("dev-sessions"),
+    };
+
+    let output = lpm(&project)
+        .current_dir(&checkout)
+        .args([
+            "sessions",
+            "wait",
+            "--worktree",
+            "--service",
+            "api",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm sessions wait --service api");
+    assert!(
+        output.status.success(),
+        "lpm sessions wait --service api failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let waited: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(waited["success"], true);
+    assert_eq!(waited["service"], "api");
+    let services = waited["session"]["services"]
+        .as_array()
+        .expect("multi-service session should include services array");
+    assert_eq!(services.len(), 2);
+    assert_eq!(services[0]["name"], "api");
+    assert_eq!(services[0]["port"], api_port);
+    assert_eq!(services[0]["ready"], true);
+    assert_eq!(services[0]["primary"], false);
+    assert_eq!(services[1]["name"], "web");
+    assert_eq!(services[1]["port"], web_port);
+    assert_eq!(services[1]["ready"], true);
+    assert_eq!(services[1]["primary"], true);
+
+    // Multi-service launch without `primary: true` still publishes services,
+    // satisfies `lpm sessions wait --worktree --service api`, preserves package
+    // metadata on `--session <id>`, and stays ready after `api` restarts.
+    let no_primary_dir = project.path().join("no-primary");
+    let np_web_port = free_port();
+    let np_api_port = free_port();
+    let np_lpm_json = format!(
+        r#"{{
+  "services": {{
+    "web": {{ "command": "node server.js", "port": {np_web_port}, "restart": true }},
+    "api": {{ "command": "node api.js", "port": {np_api_port}, "restart": true }}
+  }}
+}}"#
+    );
+    write_dev_project(&no_primary_dir, "no-primary-pkg", &np_lpm_json);
+    std::fs::write(
+        no_primary_dir.join("api.js"),
+        r#"
+const fs = require("fs");
+const http = require("http");
+const server = http.createServer((_req, res) => { res.writeHead(200); res.end("ok"); });
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  fs.writeFileSync("api.pid", String(process.pid));
+});
+"#,
+    )
+    .unwrap();
+    let mut np_cmd = lpm_spawnable(&project);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        np_cmd.process_group(0);
+    }
+    let np_child = np_cmd
+        .current_dir(&no_primary_dir)
+        .args(["dev", "--no-open", "--no-install"])
+        .env_remove("LPM_REMOTE_CACHE")
+        .spawn()
+        .expect("failed to start no-primary multi-service dev");
+    let _np_dev = DevServer {
+        child: Some(np_child),
+        sessions_dir: project.home().join(".lpm").join("dev-sessions"),
+    };
+    let np_out = lpm(&project)
+        .current_dir(&no_primary_dir)
+        .args([
+            "sessions",
+            "wait",
+            "--worktree",
+            "--service",
+            "api",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .output()
+        .expect("wait on no-primary api");
+    assert!(
+        np_out.status.success(),
+        "wait on no-primary multi-service launch failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&np_out.stdout),
+        String::from_utf8_lossy(&np_out.stderr)
+    );
+    let np_waited: serde_json::Value = serde_json::from_slice(&np_out.stdout).expect("valid JSON");
+    assert_eq!(np_waited["service"], "api");
+    assert_eq!(np_waited["session"]["state"], "ready");
+    assert_eq!(np_waited["session"]["project"]["name"], "no-primary-pkg");
+    assert_eq!(np_waited["session"]["services"][0]["name"], "api");
+    assert_eq!(np_waited["session"]["services"][0]["ready"], true);
+
+    // Waiting by `--session <id>` must hydrate full package.json metadata.
+    let np_id = np_waited["session"]["id"].as_str().expect("session id");
+    let by_id_out = lpm(&project)
+        .current_dir(&no_primary_dir)
+        .args([
+            "sessions",
+            "wait",
+            "--session",
+            np_id,
+            "--timeout",
+            "5",
+            "--json",
+        ])
+        .output()
+        .expect("wait by session id");
+    assert!(by_id_out.status.success());
+    let by_id: serde_json::Value = serde_json::from_slice(&by_id_out.stdout).expect("valid JSON");
+    assert_eq!(
+        by_id["session"]["project"]["name"], "no-primary-pkg",
+        "wait --session must hydrate package.json name instead of falling back to folder name"
+    );
+
+    // Restarting the alphabetically first service (`api`) in a no-primary
+    // session must not leave the session stuck in `not_listening`.
+    #[cfg(unix)]
+    {
+        let old_pid: i32 = std::fs::read_to_string(no_primary_dir.join("api.pid"))
+            .expect("api.pid")
+            .trim()
+            .parse()
+            .expect("pid");
+        // SAFETY: `old_pid` is the child node process spawned by this test.
+        unsafe {
+            libc::kill(old_pid, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(no_primary_dir.join("api.pid"))
+                && let Ok(new_pid) = raw.trim().parse::<i32>()
+                && new_pid != old_pid
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no-primary api service did not restart after SIGKILL"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let after_restart = lpm(&project)
+            .current_dir(&no_primary_dir)
+            .args([
+                "sessions",
+                "wait",
+                "--worktree",
+                "--timeout",
+                "10",
+                "--json",
+            ])
+            .output()
+            .expect("wait after no-primary restart");
+        assert!(
+            after_restart.status.success(),
+            "no-primary session must remain ready after anchor service restarts:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&after_restart.stdout),
+            String::from_utf8_lossy(&after_restart.stderr)
+        );
+        let after_json: serde_json::Value =
+            serde_json::from_slice(&after_restart.stdout).expect("valid JSON");
+        assert_eq!(after_json["session"]["state"], "ready");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_wait_service_reports_not_ready_after_secondary_service_closes_listener() {
+    let project = TempProject::empty(r#"{"name":"placeholder","version":"1.0.0"}"#);
+    let checkout = project.path().join("crash-api");
+    let web_port = free_port();
+    let api_port = free_port();
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("package.json"),
+        r#"{"name":"crash-api","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(checkout.join("web.js"), SERVER_JS).unwrap();
+    // API server listens, writes its PID, and closes its TCP listener on
+    // SIGUSR1 while keeping its process alive so the orchestrator stays up.
+    std::fs::write(
+        checkout.join("api.js"),
+        r#"
+const fs = require("fs");
+const net = require("net");
+const server = net.createServer();
+server.listen(Number(process.env.PORT), "127.0.0.1", () => {
+  fs.writeFileSync("api.pid", String(process.pid));
+});
+process.on("SIGUSR1", () => {
+  server.close();
+});
+setInterval(() => {}, 60000);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkout.join("lpm.json"),
+        format!(
+            r#"{{
+  "services": {{
+    "web": {{ "command": "node web.js", "port": {web_port}, "primary": true }},
+    "api": {{ "command": "node api.js", "port": {api_port} }}
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+
+    let mut command = lpm_spawnable(&project);
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let child = command
+        .current_dir(&checkout)
+        .args(["dev", "--no-open", "--no-install"])
+        .env_remove("LPM_REMOTE_CACHE")
+        .spawn()
+        .expect("start crash-api dev");
+    let _dev = DevServer {
+        child: Some(child),
+        sessions_dir: project.home().join(".lpm").join("dev-sessions"),
+    };
+
+    // Wait until api is initially ready.
+    let initial = lpm(&project)
+        .current_dir(&checkout)
+        .args([
+            "sessions",
+            "wait",
+            "--worktree",
+            "--service",
+            "api",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .output()
+        .expect("initial wait");
+    assert!(initial.status.success());
+
+    // Tell api to close its listening socket while web stays healthy.
+    let api_pid: i32 = std::fs::read_to_string(checkout.join("api.pid"))
+        .expect("api.pid written")
+        .trim()
+        .parse()
+        .expect("valid pid");
+    // SAFETY: `api_pid` is the child node process spawned by this test.
+    unsafe {
+        libc::kill(api_pid, libc::SIGUSR1);
+    }
+
+    // Verify `lpm sessions wait --worktree --service api --timeout 0` refuses it
+    // while the primary `web` service remains ready.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let check = lpm(&project)
+            .current_dir(&checkout)
+            .args([
+                "sessions",
+                "wait",
+                "--worktree",
+                "--service",
+                "api",
+                "--timeout",
+                "0",
+                "--json",
+            ])
+            .output()
+            .expect("post-close wait");
+        if !check.status.success() {
+            let err_json: serde_json::Value =
+                serde_json::from_slice(&check.stdout).expect("valid error JSON");
+            assert_eq!(err_json["error_code"], "sessions_wait_timeout");
+            assert!(
+                err_json["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("service:api=not_ready"),
+                "expected service:api=not_ready in timeout error: {err_json:#}"
+            );
+            // Positive timeout must also preserve the final poll's service diagnostic.
+            let check_positive = lpm(&project)
+                .current_dir(&checkout)
+                .args([
+                    "sessions",
+                    "wait",
+                    "--worktree",
+                    "--service",
+                    "api",
+                    "--timeout",
+                    "1",
+                    "--json",
+                ])
+                .output()
+                .expect("positive timeout wait");
+            assert!(!check_positive.status.success());
+            let err_pos: serde_json::Value =
+                serde_json::from_slice(&check_positive.stdout).expect("valid error JSON");
+            assert_eq!(err_pos["error_code"], "sessions_wait_timeout");
+            assert!(
+                err_pos["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("service:api=not_ready"),
+                "expected service:api=not_ready in --timeout 1 error: {err_pos:#}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stopped secondary service api kept reporting ready after closing its listener"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

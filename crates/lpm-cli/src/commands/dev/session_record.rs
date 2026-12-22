@@ -2,9 +2,9 @@
 
 use lpm_common::{LocalScheme, LocalTarget, LpmError, LpmRoot};
 use lpm_runner::dev_session::{
-    DevLaunchDetails, DevLaunchIdentity, DevSessionEndpoint, DevSessionLaunch, DevSessionLease,
-    NetworkExposure, PreparedDevSession, PreviewUrl, ReadinessEvidence, TunnelAccess,
-    TunnelExposure,
+    DevLaunchDetails, DevLaunchIdentity, DevServiceEndpoint, DevSessionEndpoint, DevSessionLaunch,
+    DevSessionLease, NetworkExposure, PreparedDevSession, PreviewUrl, ReadinessEvidence,
+    TunnelAccess, TunnelExposure,
 };
 use lpm_runner::script::{DevEnvironmentLoadedCallback, DevEnvironmentSummary};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,6 +18,7 @@ pub(super) struct LaunchRecorder {
     config: Option<Arc<lpm_runner::lpm_json::LpmJsonConfig>>,
     requested_environment: Option<String>,
     environment: Mutex<Option<DevEnvironmentSummary>>,
+    worktree_root: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 /// What a publication knows about the endpoint beside its address.
@@ -30,6 +31,8 @@ pub(super) struct PublishedEndpoint {
     pub proxy_hosts: Vec<String>,
     pub network: Option<NetworkExposure>,
     pub tunnel: Option<TunnelExposure>,
+    pub services: Vec<DevServiceEndpoint>,
+    pub no_primary: bool,
 }
 
 impl LaunchRecorder {
@@ -45,6 +48,7 @@ impl LaunchRecorder {
             config,
             requested_environment: requested_environment.map(str::to_owned),
             environment: Mutex::new(None),
+            worktree_root: std::sync::OnceLock::new(),
         })
     }
 
@@ -63,8 +67,14 @@ impl LaunchRecorder {
     pub(super) fn prepare(
         &self,
         endpoint: DevSessionEndpoint<'_>,
-        launch: DevSessionLaunch,
+        mut launch: DevSessionLaunch,
     ) -> Result<PreparedDevSession, LpmError> {
+        if launch.worktree_root.is_none() {
+            let wt = self
+                .worktree_root
+                .get_or_init(|| lpm_runner::dev_session::worktree_scope_root(endpoint.project_dir));
+            launch.worktree_root = Some(wt.clone());
+        }
         match &self.home {
             Some(home) => PreparedDevSession::prepare_in(home, endpoint, Some(launch)),
             None => PreparedDevSession::prepare(endpoint, Some(launch)),
@@ -97,6 +107,8 @@ impl LaunchRecorder {
                 )
             }),
             script: None,
+            services: endpoint.services,
+            no_primary: endpoint.no_primary,
         })
     }
 }
@@ -159,6 +171,25 @@ impl LaunchRecorder {
         let next = self.identity.with_tunnel(current, tunnel.cloned());
         if let Err(error) = lease.republish(next) {
             tracing::warn!(%error, "could not publish the confirmed tunnel to lpm sessions");
+        }
+    }
+
+    /// Republishes `lease` with an updated service endpoint list when a
+    /// non-primary service restarts or binds a new port.
+    pub(super) fn publish_services(
+        &self,
+        lease: &mut DevSessionLease,
+        services: Vec<DevServiceEndpoint>,
+    ) {
+        let Some(current) = lease.launch() else {
+            return;
+        };
+        if current.services == services {
+            return;
+        }
+        let next = self.identity.with_services(current, services);
+        if let Err(error) = lease.republish(next) {
+            tracing::warn!(%error, "could not publish updated service endpoints to lpm sessions");
         }
     }
 }
@@ -405,6 +436,8 @@ mod tests {
             proxy_hosts: Vec::new(),
             network: None,
             tunnel: None,
+            services: Vec::new(),
+            no_primary: false,
         }
     }
 

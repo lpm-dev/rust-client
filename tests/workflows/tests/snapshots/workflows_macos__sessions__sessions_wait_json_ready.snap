@@ -1,0 +1,47 @@
+---
+source: tests/workflows/tests/harnesses/../sessions.rs
+expression: waited
+---
+{
+  "schema_version": 1,
+  "success": true,
+  "command": "sessions wait",
+  "waited_ms": "[MS]",
+  "session": {
+    "id": "[ID]",
+    "short_id": "[SHORT_ID]",
+    "generation": 1,
+    "title": "storefront (shop)",
+    "project": {
+      "name": "storefront",
+      "branch": null,
+      "detached_at": null,
+      "worktree": false,
+      "folder": "shop",
+      "path": "[PATH]"
+    },
+    "service": null,
+    "script": null,
+    "state": "ready",
+    "readiness": "listener",
+    "started_at_ms": "[TIME]",
+    "ready_at_ms": "[TIME]",
+    "preview": {
+      "url": "[URL]",
+      "listening": true
+    },
+    "proxy_hosts": [],
+    "environment": "default",
+    "exposure": {
+      "lan": null,
+      "tunnel": null
+    },
+    "task_cache": null,
+    "actions": [
+      "open_preview",
+      "copy_url",
+      "reveal_folder"
+    ]
+  },
+  "worktree_root": "[PATH]"
+}

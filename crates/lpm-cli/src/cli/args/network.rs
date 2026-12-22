@@ -254,7 +254,26 @@ pub(crate) struct SessionsArgs {
 #[derive(Subcommand)]
 pub(crate) enum SessionsAction {
     /// Print the running sessions. Never opens the menu.
-    List,
+    List {
+        /// Only show sessions belonging to the current checkout or git worktree.
+        #[arg(long)]
+        worktree: bool,
+    },
+    /// Wait until a matching `lpm dev` session is ready and listening.
+    Wait {
+        /// Only match sessions belonging to the current checkout or git worktree.
+        #[arg(long)]
+        worktree: bool,
+        /// Wait until a specific service name is ready.
+        #[arg(long)]
+        service: Option<String>,
+        /// Wait for a specific session ID, or at least its first 4 characters.
+        #[arg(long)]
+        session: Option<String>,
+        /// Maximum seconds to wait before timing out (0..=86400).
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(0..=86_400))]
+        timeout: u64,
+    },
     /// Check a session again and open its local preview in the browser.
     Open {
         /// The session's ID, or at least its first 4 characters.
