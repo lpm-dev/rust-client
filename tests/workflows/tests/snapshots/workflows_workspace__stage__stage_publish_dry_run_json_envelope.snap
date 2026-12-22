@@ -10,7 +10,7 @@ expression: envelope
   "name": "@scope/staged-pkg",
   "version": "1.0.0",
   "tag": "latest",
-  "access": "public",
+  "access": null,
   "files": 3,
   "tarball_size": 0,
   "quality": {

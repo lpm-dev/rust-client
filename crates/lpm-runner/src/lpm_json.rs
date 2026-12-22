@@ -2968,21 +2968,48 @@ pub struct NpmPublishConfig {
     pub name: Option<String>,
 
     /// Access level: `"public"` or `"restricted"`.
-    /// Defaults to `"public"` for npm-compatible publishes unless configured.
+    /// Unset, `package.json > publishConfig.access` applies, and without
+    /// that the registry decides: an existing package keeps its access.
     #[serde(default)]
     pub access: Option<String>,
 
-    /// dist-tag for the published version (default: `"latest"`).
+    /// dist-tag for the published version. Unset,
+    /// `package.json > publishConfig.tag` applies, then `"latest"`.
     #[serde(default)]
     pub tag: Option<String>,
 
-    /// Custom npm registry URL (default: `https://registry.npmjs.org`).
+    /// Custom npm registry URL. Unset, `package.json > publishConfig`
+    /// applies, then `https://registry.npmjs.org`.
     #[serde(default)]
     pub registry: Option<String>,
 
     /// Prompt for OTP before the first publish attempt (saves a round-trip).
     #[serde(default)]
     pub otp_required: Option<bool>,
+
+    /// Which settings above came from `package.json > publishConfig`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub from_publish_config: PublishConfigFields,
+}
+
+/// The npm publish settings `package.json > publishConfig` supplied, for
+/// errors that name where a value is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublishConfigFields {
+    pub access: bool,
+    pub tag: bool,
+    pub registry: PublishConfigRegistry,
+}
+
+/// Which field of `publishConfig` a registry came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PublishConfigRegistry {
+    #[default]
+    None,
+    Default,
+    /// The field for the package's scope, such as `@acme`.
+    ForScope(String),
 }
 
 /// GitHub Packages publish configuration in `lpm.json`.

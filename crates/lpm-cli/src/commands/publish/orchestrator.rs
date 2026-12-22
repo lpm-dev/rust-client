@@ -1,12 +1,12 @@
 use super::npm_artifact::{prepare_npm_target_artifact, sigstore_signing_failed};
 use super::output::{
-    DryRunSummary, format_failure_help, format_lpm_publication_notice,
-    format_multi_publish_partial_summary, format_multi_publish_success_summary,
-    format_publish_retry_detail, format_single_publish_success_summary,
-    format_swift_preparation_hint, format_upload_message, lpm_visibility, print_dry_run_summary,
-    print_swift_release_rejection, print_tarball_contents, print_upload_details,
-    publish_check_json, publish_detail, publish_result_json, tarball_files_json,
-    visibility_from_access,
+    DryRunSummary, NpmTargetPreview, add_npm_target_preview, format_failure_help,
+    format_lpm_publication_notice, format_multi_publish_partial_summary,
+    format_multi_publish_success_summary, format_publish_retry_detail,
+    format_single_publish_success_summary, format_swift_preparation_hint, format_upload_message,
+    lpm_visibility, print_dry_run_summary, print_npm_targets, print_swift_release_rejection,
+    print_tarball_contents, print_upload_details, publish_check_json, publish_detail,
+    publish_result_json, tarball_files_json, visibility_from_access,
 };
 #[cfg(test)]
 use super::prepare::read_publish_manifest;
@@ -1482,12 +1482,12 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
             let npm_name_str = target_names.get(&target.key()).ok_or_else(|| {
                 LpmError::Internal(format!("no name resolved for {}", target.display_name()))
             })?;
-            let (npm_access, _) =
+            let (npm_access, access_setting) =
                 resolve_npm_target_access(target, npm_config, github_config, gitlab_config);
-            if npm_access != "public" {
+            if npm_access == Some("restricted") {
                 return Err(LpmError::Publish(format!(
                     "npm provenance requires public access for {npm_name_str}. \
-                     Set publish.npm.access to \"public\" or omit restricted access."
+                     Set {access_setting} to \"public\"."
                 )));
             }
         }
@@ -1862,6 +1862,11 @@ async fn execute_prepared_inner(
     }
 
     // Check-only and dry-run modes stop before publishing.
+    let npm_targets = if check_only || dry_run {
+        npm_target_previews(&targets, publish_config)?
+    } else {
+        HashMap::new()
+    };
     if check_only {
         if emit_summary && json_output {
             let warnings: Vec<String> = source_config_warnings
@@ -1873,11 +1878,13 @@ async fn execute_prepared_inner(
                 quality_report.as_ref(),
                 &targets,
                 &target_names,
+                &npm_targets,
                 &tarball_files,
                 &warnings,
             );
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
         } else if emit_summary {
+            print_npm_targets(&targets, &npm_targets);
             print_tarball_contents(&tarball_files);
         }
         return Ok(PublishExecutionReport::successful(json_output));
@@ -1926,6 +1933,18 @@ async fn execute_prepared_inner(
             }
             verdict.into_result().map_err(failed)?;
         }
+        let mut checked_credentials = if matches!(provenance_request, ProvenanceRequest::Generate) {
+            refuse_provenance_for_private_targets(
+                client,
+                &targets,
+                &target_names,
+                publish_config,
+                release_clients,
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
         if !npm_version_preflighted && targets.iter().any(is_npm_compatible_target) {
             let owned_preflight_clients;
             let preflight_clients =
@@ -1953,14 +1972,19 @@ async fn execute_prepared_inner(
                             target.display_name()
                         ))
                     })?;
-                let credential = resolve_npm_target_credential(
-                    client,
-                    target,
-                    target_name,
-                    &endpoint.registry_url,
-                    release_clients,
-                )
-                .await?;
+                let credential = match checked_credentials.remove(&target.key()) {
+                    Some(credential) => credential,
+                    None => {
+                        resolve_npm_target_credential(
+                            client,
+                            target,
+                            target_name,
+                            &endpoint.registry_url,
+                            release_clients,
+                        )
+                        .await?
+                    }
+                };
                 let preflight_client = preflight_clients
                     .for_registry(&endpoint.registry_url)
                     .await?;
@@ -1999,7 +2023,9 @@ async fn execute_prepared_inner(
                 "targets": targets.iter().map(|t| {
                     let key = t.key();
                     let name = target_names.get(&key);
-                    serde_json::json!({"registry": t.output_key(), "name": name})
+                    let mut json = serde_json::json!({"registry": t.output_key(), "name": name});
+                    add_npm_target_preview(&mut json, npm_targets.get(&key));
+                    json
                 }).collect::<Vec<_>>(),
             });
             if !source_config_warnings.is_empty() {
@@ -2013,6 +2039,7 @@ async fn execute_prepared_inner(
                 name: &name,
                 version: &version,
                 target_names: &target_names,
+                npm_targets: &npm_targets,
                 file_count: tarball_files.len(),
                 tarball_size,
                 quality_report: quality_report.as_ref(),
@@ -2090,6 +2117,20 @@ async fn execute_prepared_inner(
                 publish_npm::build_npm_publish_preflight_client,
             )
         });
+
+    let mut checked_credentials =
+        if matches!(provenance_context, Some(ResolvedProvenance::Generate(_))) {
+            refuse_provenance_for_private_targets(
+                client,
+                &targets,
+                &target_names,
+                publish_config,
+                release_clients,
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
 
     // Publish sequentially so per-target auth prompts and summaries stay deterministic.
     // All per-target errors are caught and collected — the loop NEVER aborts early.
@@ -2263,6 +2304,7 @@ async fn execute_prepared_inner(
             | PublishTarget::GitHub
             | PublishTarget::GitLab
             | PublishTarget::Custom(_) => {
+                let checked_credential = checked_credentials.remove(&target.key());
                 // Wrap the entire npm-like target path so any error becomes a PublishResult.
                 // This ensures the loop always continues to the next target.
                 let npm_target_result: Result<PublishResult, LpmError> = async {
@@ -2280,14 +2322,19 @@ async fn execute_prepared_inner(
                                 target.display_name()
                             ))
                         })?;
-                    let credential = resolve_npm_target_credential(
-                        client,
-                        target,
-                        npm_name_str,
-                        &endpoint.registry_url,
-                        release_clients,
-                    )
-                    .await?;
+                    let credential = match checked_credential {
+                        Some(credential) => credential,
+                        None => {
+                            resolve_npm_target_credential(
+                                client,
+                                target,
+                                npm_name_str,
+                                &endpoint.registry_url,
+                                release_clients,
+                            )
+                            .await?
+                        }
+                    };
                     let registry_url = endpoint.registry_url;
                     let token = credential.token;
                     let display = target.display_name();
@@ -2307,16 +2354,16 @@ async fn execute_prepared_inner(
                     }
 
                     // Per-target access
-                    let (npm_access, _) = resolve_npm_target_access(
+                    let (npm_access, access_setting) = resolve_npm_target_access(
                         target,
                         npm_config,
                         github_config,
                         gitlab_config,
                     );
-                    if provenance_context.is_some() && npm_access != "public" {
+                    if provenance_context.is_some() && npm_access == Some("restricted") {
                         return Err(LpmError::Publish(format!(
                             "npm provenance requires public access for {npm_name_str}. \
-                             Set publish.npm.access to \"public\" or omit restricted access."
+                             Set {access_setting} to \"public\"."
                         )));
                     }
                     let npm_tag = publish_npm::resolve_npm_tag(npm_config);
@@ -3393,6 +3440,65 @@ mod npm_compatible_publish_endpoint_tests {
 
 /// `tls` is the registry client whose `.npmrc` TLS settings an npm Trusted
 /// Publishing exchange outside a release uses.
+/// Refuses generated provenance while nothing is published or signed yet, when
+/// a target would show the package to nobody but its owners. Returns the
+/// credentials it read by target key: some can be read only once.
+async fn refuse_provenance_for_private_targets(
+    client: &RegistryClient,
+    targets: &[PublishTarget],
+    target_names: &HashMap<String, String>,
+    publish_config: Option<&lpm_runner::lpm_json::PublishConfig>,
+    release_clients: Option<&ReleasePublishClients>,
+) -> Result<HashMap<String, ResolvedNpmTargetCredential>, LpmError> {
+    let mut credentials = HashMap::new();
+    let mut owned_clients = None;
+    for target in targets {
+        let (access, access_setting) = resolve_npm_target_access(
+            target,
+            publish_config.and_then(|config| config.npm.as_ref()),
+            publish_config.and_then(|config| config.github.as_ref()),
+            publish_config.and_then(|config| config.gitlab.as_ref()),
+        );
+        let Some(endpoint) = resolve_npm_compatible_publish_endpoint(target, publish_config)?
+        else {
+            continue;
+        };
+        if access.is_some() {
+            continue;
+        }
+        let name = target_names.get(&target.key()).ok_or_else(|| {
+            LpmError::Internal(format!("no name resolved for {}", target.display_name()))
+        })?;
+        let credential = resolve_npm_target_credential(
+            client,
+            target,
+            name,
+            &endpoint.registry_url,
+            release_clients,
+        )
+        .await?;
+        let clients = match release_clients.and_then(|clients| clients.npm_preflight.as_ref()) {
+            Some(shared) => shared,
+            None => owned_clients.get_or_insert_with(|| {
+                publish_npm::NpmRegistryClients::new(
+                    client,
+                    publish_npm::build_npm_publish_preflight_client,
+                )
+            }),
+        };
+        publish_npm::require_public_package_for_provenance(
+            &clients.for_registry(&endpoint.registry_url).await?,
+            &credential.token,
+            name,
+            &endpoint.registry_url,
+            access_setting,
+        )
+        .await?;
+        credentials.insert(target.key(), credential);
+    }
+    Ok(credentials)
+}
+
 async fn resolve_npm_target_credential(
     tls: &RegistryClient,
     target: &PublishTarget,
@@ -3538,9 +3644,11 @@ pub(crate) fn resolve_target_names(
             publish_npm::validate_npm_name(&resolved)?;
             let (access, source) =
                 resolve_npm_target_access(target, npm_config, github_config, gitlab_config);
-            publish_npm::validate_npm_access(access, source)?;
+            if let Some(access) = access {
+                publish_npm::validate_npm_access(access, source)?;
+            }
             if matches!(target, PublishTarget::Npm)
-                && access == "restricted"
+                && access == Some("restricted")
                 && !resolved.starts_with('@')
             {
                 return Err(LpmError::Publish(
@@ -3553,38 +3661,61 @@ pub(crate) fn resolve_target_names(
     Ok(target_names)
 }
 
+/// Where each npm-compatible target's publish goes and the access it sets.
+fn npm_target_previews(
+    targets: &[PublishTarget],
+    publish_config: Option<&lpm_runner::lpm_json::PublishConfig>,
+) -> Result<HashMap<String, NpmTargetPreview>, LpmError> {
+    let mut previews = HashMap::with_capacity(targets.len());
+    for target in targets {
+        let Some(endpoint) = resolve_npm_compatible_publish_endpoint(target, publish_config)?
+        else {
+            continue;
+        };
+        let (access, _) = resolve_npm_target_access(
+            target,
+            publish_config.and_then(|config| config.npm.as_ref()),
+            publish_config.and_then(|config| config.github.as_ref()),
+            publish_config.and_then(|config| config.gitlab.as_ref()),
+        );
+        previews.insert(
+            target.key(),
+            NpmTargetPreview {
+                url: install_ui::safe_url_origin(&endpoint.registry_url),
+                access: access.map(str::to_owned),
+                tag: publish_npm::resolve_npm_tag(
+                    publish_config.and_then(|config| config.npm.as_ref()),
+                ),
+            },
+        );
+    }
+    Ok(previews)
+}
+
 fn resolve_npm_target_access<'a>(
     target: &PublishTarget,
     npm_config: Option<&'a lpm_runner::lpm_json::NpmPublishConfig>,
     github_config: Option<&'a lpm_runner::lpm_json::GithubPublishConfig>,
     gitlab_config: Option<&'a lpm_runner::lpm_json::GitlabPublishConfig>,
-) -> (&'a str, &'static str) {
+) -> (Option<&'a str>, &'static str) {
     match target {
         PublishTarget::GitHub => github_config
             .and_then(|config| config.access.as_deref())
             .map_or_else(
-                || npm_publish_access(npm_config),
-                |access| (access, "publish.github.access"),
+                || publish_npm::configured_npm_access(npm_config),
+                |access| (Some(access), "publish.github.access"),
             ),
         PublishTarget::GitLab => gitlab_config
             .and_then(|config| config.access.as_deref())
             .map_or_else(
-                || npm_publish_access(npm_config),
-                |access| (access, "publish.gitlab.access"),
+                || publish_npm::configured_npm_access(npm_config),
+                |access| (Some(access), "publish.gitlab.access"),
             ),
-        PublishTarget::Npm | PublishTarget::Custom(_) => npm_publish_access(npm_config),
-        PublishTarget::Lpm => ("public", "publish.npm.access"),
+        PublishTarget::Npm | PublishTarget::Custom(_) => {
+            publish_npm::configured_npm_access(npm_config)
+        }
+        PublishTarget::Lpm => (None, "publish.npm.access"),
     }
-}
-
-fn npm_publish_access(
-    npm_config: Option<&lpm_runner::lpm_json::NpmPublishConfig>,
-) -> (&str, &'static str) {
-    npm_config
-        .and_then(|config| config.access.as_deref())
-        .map_or(("public", "publish.npm.access"), |access| {
-            (access, "publish.npm.access")
-        })
 }
 
 fn validate_lpm_publish_name(name: &str) -> Result<(), LpmError> {

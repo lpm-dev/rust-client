@@ -111,7 +111,9 @@ async fn publish_current_project_locked(
         options.no_provenance,
         options.provenance_file,
     )?;
-    if !matches!(provenance_request, publish::ProvenanceRequest::Disabled) && access != "public" {
+    if !matches!(provenance_request, publish::ProvenanceRequest::Disabled)
+        && access.as_deref() == Some("restricted")
+    {
         return Err(LpmError::Publish(format!(
             "npm provenance requires public access for {npm_name}. \
              Pass --access public or set publish.npm.access to \"public\"."
@@ -246,6 +248,20 @@ async fn publish_current_project_locked(
         drop(provenance_request);
         artifact
     } else {
+        if access.is_none() && matches!(provenance_request, publish::ProvenanceRequest::Generate) {
+            let clients = publish_npm::NpmRegistryClients::new(
+                tls,
+                publish_npm::build_npm_publish_preflight_client,
+            );
+            publish_npm::require_public_package_for_provenance(
+                &clients.for_registry(registry.url()).await?,
+                auth.token(),
+                &npm_name,
+                registry.url(),
+                publish_npm::configured_npm_access(npm_config).1,
+            )
+            .await?;
+        }
         let provenance_context =
             publish::materialize_provenance_request(provenance_request).await?;
         publish::prepare_npm_target_artifact(publish::NpmTargetArtifactInput {
@@ -285,7 +301,7 @@ async fn publish_current_project_locked(
         &final_tarball_data,
         &artifact.tarball_hashes,
         artifact.provenance_attachment.as_ref(),
-        &access,
+        access.as_deref(),
         &tag,
         registry.url(),
     )
@@ -536,7 +552,43 @@ fn auth_policy(registry: &npm_stage::NpmStageRegistry) -> npm_auth::NpmRegistryA
     }
 }
 
+/// The npm publish settings `lpm stage publish` in `cwd` would use, so the
+/// other stage commands reach the registry it staged to.
 fn read_npm_config(cwd: &Path) -> Result<Option<NpmPublishConfig>, LpmError> {
+    let config = read_lpm_json_npm_config(cwd)?;
+    let read_manifest = |directory: &Path| -> Result<Option<serde_json::Value>, LpmError> {
+        let content = match lpm_common::read_text_file_capped(
+            &directory.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) {
+            Ok(content) => content,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(LpmError::PackageJson(error.to_string())),
+        };
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+            .map(Some)
+            .map_err(|error| LpmError::PackageJson(error.to_string()))
+    };
+    let Some(pkg_json) = read_manifest(cwd)? else {
+        return Ok(config);
+    };
+    let published = match publish_common::publish_directory(&pkg_json)? {
+        Some(directory) => read_manifest(&cwd.join(directory))?,
+        None => None,
+    };
+    let published_name = published
+        .as_ref()
+        .unwrap_or(&pkg_json)
+        .get("name")
+        .and_then(serde_json::Value::as_str);
+    Ok(publish_common::with_package_publish_config(
+        config,
+        &pkg_json,
+        published_name,
+    ))
+}
+
+fn read_lpm_json_npm_config(cwd: &Path) -> Result<Option<NpmPublishConfig>, LpmError> {
     let path = cwd.join("lpm.json");
     let content =
         match lpm_common::read_text_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
@@ -561,22 +613,25 @@ fn resolve_stage_access(
     cli_access: Option<&str>,
     npm_name: &str,
     npm_config: Option<&NpmPublishConfig>,
-) -> Result<String, LpmError> {
-    let access = cli_access.map_or_else(
-        || publish_npm::resolve_npm_access(npm_name, npm_config),
-        str::to_string,
-    );
+) -> Result<Option<String>, LpmError> {
+    let (access, source) = match cli_access {
+        Some(access) => (Some(access), "--access"),
+        None => publish_npm::configured_npm_access(npm_config),
+    };
+    let Some(access) = access else {
+        return Ok(None);
+    };
     if access == "restricted" && !npm_name.starts_with('@') {
         return Err(LpmError::Publish(
             "npm cannot restrict access to an unscoped package".into(),
         ));
     }
-    match access.as_str() {
-        "public" | "restricted" => Ok(access),
-        _ => Err(LpmError::Publish(
-            "invalid npm access in publish.npm.access: expected public or restricted".into(),
-        )),
+    if !matches!(access, "public" | "restricted") {
+        return Err(LpmError::Publish(format!(
+            "invalid npm access in {source}: expected public or restricted"
+        )));
     }
+    Ok(Some(access.to_string()))
 }
 
 fn resolve_stage_tag(
@@ -594,9 +649,9 @@ fn resolve_stage_tag(
         None => npm_config.and_then(|config| config.tag.as_deref()),
     };
     if cli_tag.is_none()
-        && let Some(tag) = explicit_tag
+        && let Some(config) = npm_config
     {
-        publish_npm::validate_npm_tag(tag)?;
+        publish_npm::validate_npm_config_tag(config)?;
     }
     Ok((
         explicit_tag.unwrap_or("latest").to_string(),
