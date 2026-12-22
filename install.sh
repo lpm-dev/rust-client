@@ -270,9 +270,10 @@ MACOS_DITTO_TOOL="/usr/bin/ditto"
 MACOS_OPENSSL_TOOL="/usr/bin/openssl"
 MACOS_PLISTBUDDY_TOOL="/usr/libexec/PlistBuddy"
 MACOS_SW_VERS_TOOL="/usr/bin/sw_vers"
+MACOS_SYSCTL_TOOL="/usr/sbin/sysctl"
 MACOS_UNZIP_TOOL="/usr/bin/unzip"
 
-if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}${LPM_INSTALL_TEST_MACOS_VERSION:-}" ]; then
+if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}${LPM_INSTALL_TEST_SYSCTL:-}${LPM_INSTALL_TEST_MACOS_VERSION:-}" ]; then
   if [ "$OS" != "Darwin" ] || \
      [ -z "${LPM_INSTALL_TEST_API_URL:-}" ] || \
      [ -z "${LPM_INSTALL_TEST_DOWNLOAD_BASE:-}" ]; then
@@ -281,6 +282,27 @@ if [ -n "${LPM_INSTALL_TEST_CODESIGN:-}${LPM_INSTALL_TEST_OPENSSL:-}${LPM_INSTAL
   fi
   MACOS_CODESIGN_TOOL="${LPM_INSTALL_TEST_CODESIGN:-$MACOS_CODESIGN_TOOL}"
   MACOS_OPENSSL_TOOL="${LPM_INSTALL_TEST_OPENSSL:-$MACOS_OPENSSL_TOOL}"
+  MACOS_SYSCTL_TOOL="${LPM_INSTALL_TEST_SYSCTL:-$MACOS_SYSCTL_TOOL}"
+fi
+
+# A Rosetta shell on Apple Silicon reports x86_64 from uname -m. Promote to
+# arm64 unless Node.js on PATH is x64, because LPM resolves optional native
+# packages for its own build architecture.
+if [ "$OS" = "Darwin" ] && [ "$ARCH" = "x86_64" ] && \
+   [ "$("$MACOS_SYSCTL_TOOL" -in sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
+  rosetta_node_arch=""
+  if command -v node >/dev/null 2>&1; then
+    rosetta_node_arch="$(NODE_OPTIONS= node -p 'process.arch' 2>/dev/null || true)"
+  fi
+  if [ "$rosetta_node_arch" = "x64" ]; then
+    echo "Note: Rosetta on Apple Silicon detected, but Node.js on PATH is x64."
+    echo "      Installing the Intel (x64) build so native npm packages match Node.js."
+    echo "      Switch to an Apple Silicon Node.js build and re-run this installer to move to arm64."
+  else
+    ARCH="arm64"
+    PLATFORM="lpm-darwin-arm64"
+    echo "Note: Rosetta on Apple Silicon detected; installing the native Apple Silicon (arm64) build."
+  fi
 fi
 
 REQUESTED_VERSION="${LPM_INSTALL_VERSION:-}"

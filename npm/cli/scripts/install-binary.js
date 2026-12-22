@@ -12,6 +12,7 @@ import {
   detectLinuxLibc,
   platformKey,
   resolveNativeBinary,
+  resolveRosetta,
 } from "../bin/native.js";
 
 export { UnsupportedMacosError };
@@ -41,6 +42,7 @@ export function installNativeBinaries(options = {}) {
   const fsModule = options.fsModule ?? fs;
   const spawnSyncFn = options.spawnSyncFn ?? spawnSync;
   const logFn = options.logFn ?? console.log;
+  const warnFn = options.warnFn ?? console.warn;
   const validateTimeoutMs =
     options.validateTimeoutMs ?? defaultValidateTimeoutMs;
   const geteuid =
@@ -64,6 +66,14 @@ export function installNativeBinaries(options = {}) {
     return { status: "unsupported", platform: key, optimized: [] };
   }
 
+  const rosetta = env.LPM_BINARY_PATH
+    ? false
+    : resolveRosetta({
+        platform,
+        arch,
+        rosetta: options.rosetta,
+        spawnSyncFn: options.rosettaSpawnSyncFn,
+      });
   const expectedVersion = readWrapperVersion(wrapperRoot, fsModule);
   const lpmBinary = resolveNativeBinary({
     command: "lpm",
@@ -71,6 +81,8 @@ export function installNativeBinaries(options = {}) {
     arch,
     libc,
     osRelease: options.osRelease,
+    rosetta,
+    wrapperVersion: expectedVersion,
     env,
     requireFn,
   });
@@ -95,6 +107,8 @@ export function installNativeBinaries(options = {}) {
             arch,
             libc,
             osRelease: options.osRelease,
+            rosetta,
+            wrapperVersion: expectedVersion,
             env,
             requireFn,
           });
@@ -115,14 +129,32 @@ export function installNativeBinaries(options = {}) {
     });
   }
 
+  const resolvedPlatform = lpmBinary.platformKey ?? key;
+  const resolvedPackage = lpmBinary.source;
+
   if (retainLauncherShims) {
     logFn(
-      `[lpm] Validated native binary from ${spec.pkg}; retaining pnpm-compatible launchers.`,
+      `[lpm] Validated native binary from ${resolvedPackage}; retaining pnpm-compatible launchers.`,
     );
   } else {
-    logFn(`[lpm] Installed native binary from ${spec.pkg}`);
+    logFn(`[lpm] Installed native binary from ${resolvedPackage}`);
   }
-  return { status: "installed", platform: key, package: spec.pkg, optimized };
+
+  if (lpmBinary.source !== "env" && rosetta && resolvedPlatform === "darwin-x64") {
+    warnFn(
+      "[lpm] Warning: installed the Intel (x64) LPM binary because Node.js is running under Rosetta on Apple Silicon.",
+    );
+    warnFn(
+      "[lpm] macOS 28 removes Rosetta support for Intel binaries. Switch to an Apple Silicon Node.js build and reinstall @lpm-registry/cli so both Node.js and LPM run natively.",
+    );
+  }
+
+  return {
+    status: "installed",
+    platform: resolvedPlatform,
+    package: resolvedPackage,
+    optimized,
+  };
 }
 
 export function shouldRetainLauncherShims({ platform, env = process.env } = {}) {

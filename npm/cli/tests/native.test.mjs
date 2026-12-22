@@ -9,6 +9,7 @@ import {
   LpmWrapperError,
   PLATFORMS,
   detectLinuxLibc,
+  isTranslatedByRosetta,
   platformKey,
   resolveNativeBinary,
   waitThroughConsoleInterrupts,
@@ -765,4 +766,350 @@ test("the wrapper waits through console interrupts on Windows only", () => {
       }
     }
   }
+});
+
+test("resolveNativeBinary prefers darwin-arm64 under Rosetta when installed", () => {
+  const root = makePackageTree("darwin-arm64");
+  const requireFn = createFakeRequire(root);
+
+  const resolved = resolveNativeBinary({
+    command: "lpm",
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    rosetta: true,
+    wrapperVersion: "1.0.0",
+    requireFn,
+    env: {},
+  });
+
+  assert.equal(resolved.source, "@lpm-registry/cli-darwin-arm64");
+  assert.equal(resolved.platformKey, "darwin-arm64");
+});
+
+test("resolveNativeBinary prefers darwin-arm64 over darwin-x64 under Rosetta when both match version", () => {
+  const root = makePackageTree("darwin-x64");
+  const arm64PkgDir = path.join(root, "node_modules", "@lpm-registry", "cli-darwin-arm64");
+  const arm64Bin = path.join(arm64PkgDir, "LPM CLI.app", "Contents", "MacOS", "lpm-rs");
+  fs.mkdirSync(path.dirname(arm64Bin), { recursive: true });
+  fs.writeFileSync(
+    path.join(arm64PkgDir, "package.json"),
+    JSON.stringify({ name: "@lpm-registry/cli-darwin-arm64", version: "1.0.0" }),
+  );
+  fs.writeFileSync(arm64Bin, "#!/bin/sh\necho lpm 1.0.0\n");
+  fs.chmodSync(arm64Bin, 0o755);
+
+  const resolved = resolveNativeBinary({
+    command: "lpm",
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    rosetta: true,
+    wrapperVersion: "1.0.0",
+    requireFn: createFakeRequire(root),
+    env: {},
+  });
+
+  assert.equal(resolved.source, "@lpm-registry/cli-darwin-arm64");
+});
+
+test("resolveNativeBinary rejects a mismatched-version darwin-arm64 package and falls back to darwin-x64", () => {
+  const root = makePackageTree("darwin-x64");
+  const arm64PkgDir = path.join(root, "node_modules", "@lpm-registry", "cli-darwin-arm64");
+  const arm64Bin = path.join(arm64PkgDir, "LPM CLI.app", "Contents", "MacOS", "lpm-rs");
+  fs.mkdirSync(path.dirname(arm64Bin), { recursive: true });
+  fs.writeFileSync(
+    path.join(arm64PkgDir, "package.json"),
+    JSON.stringify({ name: "@lpm-registry/cli-darwin-arm64", version: "0.83.0" }),
+  );
+  fs.writeFileSync(arm64Bin, "#!/bin/sh\necho lpm 0.83.0\n");
+  fs.chmodSync(arm64Bin, 0o755);
+
+  const resolved = resolveNativeBinary({
+    command: "lpm",
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    rosetta: true,
+    wrapperVersion: "1.0.0",
+    requireFn: createFakeRequire(root),
+    env: {},
+  });
+
+  assert.equal(resolved.source, "@lpm-registry/cli-darwin-x64");
+  assert.equal(resolved.platformKey, "darwin-x64");
+});
+
+test("resolveNativeBinary falls back to darwin-x64 under Rosetta when darwin-arm64 binary is missing", () => {
+  const root = makePackageTree("darwin-x64");
+  const arm64PkgDir = path.join(root, "node_modules", "@lpm-registry", "cli-darwin-arm64");
+  fs.mkdirSync(arm64PkgDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(arm64PkgDir, "package.json"),
+    JSON.stringify({ name: "@lpm-registry/cli-darwin-arm64", version: "1.0.0" }),
+  );
+
+  const resolved = resolveNativeBinary({
+    command: "lpm",
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    rosetta: true,
+    wrapperVersion: "1.0.0",
+    requireFn: createFakeRequire(root),
+    env: {},
+  });
+
+  assert.equal(resolved.source, "@lpm-registry/cli-darwin-x64");
+  assert.equal(resolved.platformKey, "darwin-x64");
+});
+
+test("resolveNativeBinary skips sysctl on darwin-x64 when darwin-arm64 is absent", () => {
+  const root = makePackageTree("darwin-x64");
+  let sysctlCalls = 0;
+
+  const resolved = resolveNativeBinary({
+    command: "lpm",
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    requireFn: createFakeRequire(root),
+    rosettaSpawnSyncFn: () => {
+      sysctlCalls += 1;
+      return { status: 0, stdout: "1\n" };
+    },
+    env: {},
+  });
+
+  assert.equal(resolved.source, "@lpm-registry/cli-darwin-x64");
+  assert.equal(resolved.platformKey, "darwin-x64");
+  assert.equal(sysctlCalls, 0);
+});
+
+test("resolveNativeBinary keeps darwin-x64 on native Intel macOS even if darwin-arm64 is present", () => {
+  const root = makePackageTree("darwin-arm64");
+
+  assert.throws(
+    () =>
+      resolveNativeBinary({
+        command: "lpm",
+        platform: "darwin",
+        arch: "x64",
+        osRelease: "24.0.0",
+        rosetta: false,
+        wrapperVersion: "1.0.0",
+        requireFn: createFakeRequire(root),
+        env: {},
+      }),
+    error => {
+      assert.ok(error instanceof LpmWrapperError);
+      assert.match(error.message, /cli-darwin-x64/);
+      return true;
+    },
+  );
+});
+
+test("postinstall stages matching-version darwin-arm64 under Rosetta when installed", () => {
+  const tree = makeInstallTree("darwin-arm64", {
+    version: "0.90.0",
+    packageBinaryNames: ["LPM CLI.app/Contents/MacOS/lpm-rs"],
+  });
+  const logs = [];
+  const warnings = [];
+
+  const result = installNativeBinaries({
+    wrapperRoot: tree.wrapperRoot,
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    rosetta: true,
+    env: {},
+    requireFn: createFakeRequire(tree.root),
+    spawnSyncFn: createVersionSpawn("lpm 0.90.0"),
+    geteuid: () => 501,
+    logFn: msg => logs.push(msg),
+    warnFn: msg => warnings.push(msg),
+  });
+
+  assert.equal(result.status, "installed");
+  assert.equal(result.platform, "darwin-arm64");
+  assert.equal(result.package, "@lpm-registry/cli-darwin-arm64");
+  assert.deepEqual(warnings, []);
+  assert.ok(logs.some(line => line.includes("@lpm-registry/cli-darwin-arm64")));
+});
+
+test("postinstall warns x64 Node users under Rosetta to switch to Apple Silicon Node without suggesting --cpu=arm64", () => {
+  const tree = makeInstallTree("darwin-x64", {
+    version: "0.90.0",
+    packageBinaryNames: ["LPM CLI.app/Contents/MacOS/lpm-rs"],
+  });
+  const logs = [];
+  const warnings = [];
+
+  const result = installNativeBinaries({
+    wrapperRoot: tree.wrapperRoot,
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    rosetta: true,
+    env: {},
+    requireFn: createFakeRequire(tree.root),
+    spawnSyncFn: createVersionSpawn("lpm 0.90.0"),
+    geteuid: () => 501,
+    logFn: msg => logs.push(msg),
+    warnFn: msg => warnings.push(msg),
+  });
+
+  assert.equal(result.status, "installed");
+  assert.equal(result.platform, "darwin-x64");
+  assert.equal(result.package, "@lpm-registry/cli-darwin-x64");
+  assert.ok(
+    warnings.some(line => line.includes("Rosetta") && line.includes("Apple Silicon")),
+    `expected Rosetta warning, got: ${JSON.stringify(warnings)}`,
+  );
+  assert.ok(
+    warnings.some(line => line.includes("Apple Silicon Node.js")),
+    `expected Apple Silicon Node.js guidance, got: ${JSON.stringify(warnings)}`,
+  );
+  assert.ok(
+    !warnings.some(line => line.includes("--cpu=arm64")),
+    `must not suggest mixing arm64 LPM with x64 Node via --cpu=arm64: ${JSON.stringify(warnings)}`,
+  );
+});
+
+test("postinstall skips Rosetta fallback warnings when LPM_BINARY_PATH is set", () => {
+  const tree = makeInstallTree("darwin-x64", {
+    version: "0.90.0",
+    packageBinaryNames: ["LPM CLI.app/Contents/MacOS/lpm-rs"],
+  });
+  const warnings = [];
+  const logs = [];
+
+  const result = installNativeBinaries({
+    wrapperRoot: tree.wrapperRoot,
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    rosetta: true,
+    env: {
+      LPM_BINARY_PATH: path.join(
+        tree.packageDir,
+        "LPM CLI.app",
+        "Contents",
+        "MacOS",
+        "lpm-rs",
+      ),
+      npm_config_user_agent: "pnpm/12.0.0 npm/? node/v24.0.0 darwin x64",
+    },
+    requireFn: createThrowingRequire(),
+    spawnSyncFn: createVersionSpawn("lpm 0.90.0"),
+    geteuid: () => 501,
+    logFn: msg => logs.push(msg),
+    warnFn: msg => warnings.push(msg),
+  });
+
+  assert.equal(result.status, "installed");
+  assert.equal(result.package, "env");
+  assert.deepEqual(warnings, []);
+});
+
+test("postinstall does not warn about Rosetta on native Intel macOS", () => {
+  const tree = makeInstallTree("darwin-x64", {
+    version: "0.90.0",
+    packageBinaryNames: ["LPM CLI.app/Contents/MacOS/lpm-rs"],
+  });
+  const warnings = [];
+
+  const result = installNativeBinaries({
+    wrapperRoot: tree.wrapperRoot,
+    platform: "darwin",
+    arch: "x64",
+    osRelease: "24.0.0",
+    rosetta: false,
+    env: {},
+    requireFn: createFakeRequire(tree.root),
+    spawnSyncFn: createVersionSpawn("lpm 0.90.0"),
+    geteuid: () => 501,
+    logFn() {},
+    warnFn: msg => warnings.push(msg),
+  });
+
+  assert.equal(result.status, "installed");
+  assert.equal(result.package, "@lpm-registry/cli-darwin-x64");
+  assert.deepEqual(warnings, []);
+});
+
+test("isTranslatedByRosetta probes sysctl only on darwin x64 and fails closed on errors", () => {
+  let calls = 0;
+  const countingSpawn = () => {
+    calls += 1;
+    return { status: 0, stdout: "1\n" };
+  };
+
+  assert.equal(
+    isTranslatedByRosetta({ platform: "linux", arch: "x64", spawnSyncFn: countingSpawn }),
+    false,
+  );
+  assert.equal(
+    isTranslatedByRosetta({ platform: "darwin", arch: "arm64", spawnSyncFn: countingSpawn }),
+    false,
+  );
+  assert.equal(calls, 0);
+
+  let invokedCommand = null;
+  let invokedArgs = null;
+  assert.equal(
+    isTranslatedByRosetta({
+      platform: "darwin",
+      arch: "x64",
+      spawnSyncFn: (cmd, args) => {
+        invokedCommand = cmd;
+        invokedArgs = args;
+        return { status: 0, stdout: "1\n" };
+      },
+    }),
+    true,
+  );
+  assert.equal(invokedCommand, "/usr/sbin/sysctl");
+  assert.deepEqual(invokedArgs, ["-in", "sysctl.proc_translated"]);
+
+  assert.equal(
+    isTranslatedByRosetta({
+      platform: "darwin",
+      arch: "x64",
+      spawnSyncFn: () => ({ status: 0, stdout: "0\n" }),
+    }),
+    false,
+  );
+  assert.equal(
+    isTranslatedByRosetta({
+      platform: "darwin",
+      arch: "x64",
+      spawnSyncFn: () => ({ error: new Error("ENOENT"), status: null, stdout: "" }),
+    }),
+    false,
+  );
+});
+
+test("resolveNativeBinary reports both darwin packages when neither is installed under Rosetta", () => {
+  assert.throws(
+    () =>
+      resolveNativeBinary({
+        command: "lpm",
+        platform: "darwin",
+        arch: "x64",
+        osRelease: "24.0.0",
+        rosetta: true,
+        requireFn: createThrowingRequire(),
+        env: {},
+      }),
+    error => {
+      assert.ok(error instanceof LpmWrapperError);
+      assert.match(error.message, /cli-darwin-arm64/);
+      assert.match(error.message, /cli-darwin-x64/);
+      assert.ok(error.hints.some(hint => hint.includes("Apple Silicon Node.js")));
+      assert.ok(!error.hints.some(hint => hint.includes("--cpu=arm64")));
+      return true;
+    },
+  );
 });
