@@ -222,7 +222,11 @@ pub(crate) fn run() -> Result<()> {
                 Err(error) => exit_with_lpm_error(&error, fast_lane.json),
             }
 
-            if workspace_root_install {
+            let is_ci_subcommand = std::env::args_os().nth(1).is_some_and(|arg| arg == "ci");
+            let focus_bypasses_fast_lane =
+                !is_ci_subcommand && crate::workspace_focus::has_potential_focus_near(&cwd);
+
+            if workspace_root_install && !focus_bypasses_fast_lane {
                 match commands::install::sync_noop::try_workspace_up_to_date(
                     &cwd,
                     pkg_content_opt.as_deref(),
@@ -3070,6 +3074,16 @@ async fn async_main(
                 }
             }
             if !scripts.is_empty() {
+                preflight_focus_before_verify_deps(
+                    &cwd,
+                    workspace_mode,
+                    &filter,
+                    &filter_prod,
+                    &changed_files_ignore_pattern,
+                    &test_pattern,
+                    affected,
+                    &base,
+                )?;
                 crate::verify_deps::verify_deps_async(
                     &client,
                     crate::verify_deps_config::VerifyDepsCommand::Run,
@@ -3645,6 +3659,16 @@ async fn async_main(
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
+            preflight_focus_before_verify_deps(
+                &cwd,
+                workspace_mode,
+                &filter,
+                &filter_prod,
+                &changed_files_ignore_pattern,
+                &test_pattern,
+                affected,
+                &base,
+            )?;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Test,
@@ -3689,6 +3713,16 @@ async fn async_main(
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
+            preflight_focus_before_verify_deps(
+                &cwd,
+                workspace_mode,
+                &filter,
+                &filter_prod,
+                &changed_files_ignore_pattern,
+                &test_pattern,
+                affected,
+                &base,
+            )?;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Bench,
@@ -4648,6 +4682,57 @@ where
 fn is_mcp_peer_detail(metadata: &tracing::Metadata<'_>) -> bool {
     let target = metadata.target();
     (target == "rmcp" || target.starts_with("rmcp::")) && *metadata.level() > tracing::Level::ERROR
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_focus_before_verify_deps(
+    cwd: &std::path::Path,
+    workspace_mode: bool,
+    filters: &[String],
+    filter_prod: &[String],
+    changed_files_ignore_pattern: &[String],
+    test_pattern: &[String],
+    affected: bool,
+    base_ref: &str,
+) -> Result<(), lpm_common::LpmError> {
+    if !crate::workspace_focus::has_potential_focus_near(cwd) {
+        return Ok(());
+    }
+    if !workspace_mode {
+        crate::workspace_focus::check_project_dir_within_focus(cwd)?;
+        return Ok(());
+    }
+    let Some(workspace) = lpm_workspace::discover_workspace(cwd)
+        .map_err(|err| lpm_common::LpmError::Workspace(err.to_string()))?
+    else {
+        return Ok(());
+    };
+    let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
+    let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+    if !focus.active {
+        return Ok(());
+    }
+    let target_set = crate::workspace_select::select_workspace_target_set(
+        &graph,
+        &workspace.root,
+        filters,
+        filter_prod,
+        changed_files_ignore_pattern,
+        test_pattern,
+        affected,
+        base_ref,
+    )?;
+    let seeds =
+        affected.then(|| crate::workspace_focus::minimal_affected_seeds(&graph, &target_set));
+    crate::workspace_focus::check_targets_within_focus(
+        &workspace,
+        &graph,
+        &focus,
+        &target_set,
+        seeds.as_ref(),
+        filters.is_empty() && filter_prod.is_empty() && !affected,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

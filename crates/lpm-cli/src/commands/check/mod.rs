@@ -347,6 +347,7 @@ pub fn try_check_sync(
     cli_engine: Option<CheckEngine>,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(cwd)?;
     preflight(cwd, args)?;
     let boundary = super::tool_runtime::boundary(cwd)?;
     let engine = resolve_single_check_engine(cwd, &boundary, cli_engine)?;

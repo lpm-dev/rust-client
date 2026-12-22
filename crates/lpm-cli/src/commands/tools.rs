@@ -225,6 +225,7 @@ pub fn try_lint_sync(
     args: &[String],
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let start = std::time::Instant::now();
     let version = effective_tool_version(project_dir, "oxlint")?;
     let Some(bin) = lpm_plugin::try_cached_plugin_sync("oxlint", version.as_deref())? else {
@@ -615,6 +616,8 @@ pub fn try_single_test_or_bench_sync(
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
     let tool = RunnerTool::from_label(tool_label)?;
+    let project_dir = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    crate::workspace_focus::check_project_dir_within_focus(&project_dir)?;
     let verify_cmd = match tool {
         RunnerTool::Test => crate::verify_deps_config::VerifyDepsCommand::Test,
         RunnerTool::Bench => crate::verify_deps_config::VerifyDepsCommand::Bench,
@@ -625,7 +628,6 @@ pub fn try_single_test_or_bench_sync(
     ) {
         return Ok(None);
     }
-    let project_dir = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     crate::tool_pin_validation::warn_unsupported_tool_pins_once(&project_dir);
 
     let pkg_json_path = project_dir.join("package.json");
@@ -742,6 +744,7 @@ async fn run_single_runner(
     args: &[String],
     json_output: bool,
 ) -> Result<(), LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let pkg_json_path = project_dir.join("package.json");
     if !pkg_json_path.is_file() {
         return Err(LpmError::ProjectFile("no package.json found".into()));

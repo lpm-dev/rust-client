@@ -2385,3 +2385,122 @@ async fn cold_install_from_different_focus_targets_produces_identical_complete_l
         "cold install focused on @acme/admin must produce byte-identical complete lpm.lock"
     );
 }
+
+#[test]
+fn focused_direct_sync_commands_verify_deps_and_install_fast_lane_enforce_focus_gate() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "mono",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"],
+  "scripts": { "hello": "echo ROOT_OK" }
+}"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"@acme/core","version":"1.0.0","scripts":{"build":"echo CORE_BUILD"}}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"},"scripts":{"build":"echo WEB_BUILD","test":"echo WEB_TEST"}}"#,
+    );
+    project.write_file(
+        "apps/admin/package.json",
+        r#"{"name":"@acme/admin","version":"1.0.0","dependencies":{"@acme/core":"workspace:*"},"scripts":{"build":"echo ADMIN_BUILD","test":"echo ADMIN_TEST"}}"#,
+    );
+
+    // Focus @acme/web and install.
+    lpm(&project)
+        .args(["workspace", "focus", "@acme/web"])
+        .assert()
+        .success();
+    lpm(&project).args(["install"]).assert().success();
+    assert!(!project.path().join("apps/admin/node_modules").exists());
+
+    // Direct sync `lpm run build` inside unfocused apps/admin must fail with focus_excludes_target.
+    let direct_run = lpm(&project)
+        .current_dir(project.path().join("apps/admin"))
+        .args(["run", "build", "--json"])
+        .output()
+        .unwrap();
+    assert!(!direct_run.status.success());
+    let run_json = parse_json_output(&direct_run.stdout);
+    assert_eq!(
+        run_json["error_code"], "focus_excludes_target",
+        "{run_json:#}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&direct_run.stdout).contains("ADMIN_BUILD"),
+        "excluded script must never execute"
+    );
+
+    // Direct sync `lpm test` inside unfocused apps/admin must fail with focus_excludes_target.
+    let direct_test = lpm(&project)
+        .current_dir(project.path().join("apps/admin"))
+        .args(["test", "--json"])
+        .output()
+        .unwrap();
+    assert!(!direct_test.status.success());
+    let test_json = parse_json_output(&direct_test.stdout);
+    assert_eq!(
+        test_json["error_code"], "focus_excludes_target",
+        "{test_json:#}"
+    );
+
+    // `LPM_VERIFY_DEPS_BEFORE_RUN=error` passes for in-focus root and web commands.
+    let verify_root = lpm(&project)
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+        .args(["run", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_root.status.success(),
+        "root run should be fresh under focus:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_root.stdout),
+        String::from_utf8_lossy(&verify_root.stderr),
+    );
+    let verify_web = lpm(&project)
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+        .args(["run", "--filter", "@acme/web", "build"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_web.status.success(),
+        "in-focus web run should be fresh:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_web.stdout),
+        String::from_utf8_lossy(&verify_web.stderr),
+    );
+
+    // `LPM_VERIFY_DEPS_BEFORE_RUN=install` on unfocused target fails BEFORE installing admin.
+    let verify_admin = lpm(&project)
+        .env("LPM_VERIFY_DEPS_BEFORE_RUN", "install")
+        .args(["run", "--filter", "@acme/admin", "build", "--json"])
+        .output()
+        .unwrap();
+    assert!(!verify_admin.status.success());
+    let admin_json = parse_json_output(&verify_admin.stdout);
+    assert_eq!(
+        admin_json["error_code"], "focus_excludes_target",
+        "{admin_json:#}"
+    );
+    assert!(
+        !project.path().join("apps/admin/node_modules").exists(),
+        "auto-install must not materialize unfocused member before focus gate"
+    );
+
+    // Full install followed by invalid LPM_FOCUS must NOT bypass validation via sync fast-lane.
+    lpm(&project)
+        .args(["workspace", "focus", "--clear"])
+        .assert()
+        .success();
+    lpm(&project).args(["install"]).assert().success();
+    let bad_env = lpm(&project)
+        .env("LPM_FOCUS", "[origin/main]")
+        .args(["install", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_env.status.success(),
+        "invalid LPM_FOCUS must fail even when workspace sync-noop state is warm"
+    );
+}

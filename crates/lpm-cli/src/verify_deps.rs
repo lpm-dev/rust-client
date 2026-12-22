@@ -997,27 +997,48 @@ fn evaluate_freshness(
                     || lpm_workspace::is_same_directory(&effective_project_dir, ws_root)
                 {
                     let discovered = lpm_workspace::discover_workspace(ws_root).ok().flatten();
-                    let target_dirs: Vec<PathBuf> = match discovered.as_ref() {
-                        Some(ws) => {
-                            let mut dirs = Vec::with_capacity(ws.members.len() + 1);
-                            dirs.push(ws_root.to_path_buf());
-                            dirs.extend(ws.members.iter().map(|m| m.path.clone()));
-                            dirs
-                        }
-                        None => vec![ws_root.to_path_buf()],
-                    };
+                    let (target_dirs, effective_workspace_wide): (Vec<PathBuf>, bool) =
+                        match discovered.as_ref() {
+                            Some(ws) => {
+                                let focused_indices =
+                                    if crate::workspace_focus::has_potential_focus_near(ws_root) {
+                                        let graph =
+                                            lpm_task::graph::WorkspaceGraph::from_workspace(ws);
+                                        crate::workspace_focus::resolve_workspace_focus(ws, &graph)
+                                            .ok()
+                                            .filter(|focus| focus.active)
+                                            .map(|focus| focus.member_indices)
+                                    } else {
+                                        None
+                                    };
+                                let mut dirs = Vec::with_capacity(ws.members.len() + 1);
+                                dirs.push(ws_root.to_path_buf());
+                                if let Some(indices) = focused_indices {
+                                    for (idx, m) in ws.members.iter().enumerate() {
+                                        if indices.contains(&idx) {
+                                            dirs.push(m.path.clone());
+                                        }
+                                    }
+                                    (dirs, false)
+                                } else {
+                                    dirs.extend(ws.members.iter().map(|m| m.path.clone()));
+                                    (dirs, true)
+                                }
+                            }
+                            None => (vec![ws_root.to_path_buf()], true),
+                        };
                     let (all_fresh, omit_policy) = check_workspace_targets_fresh(
                         ws_root,
                         &target_dirs,
                         discovered.map(Arc::new),
                         global,
-                        true,
+                        effective_workspace_wide,
                     );
                     if !all_fresh {
                         return Ok(FreshnessDecision::Stale {
                             mode,
                             scope_root: ws_root.to_path_buf(),
-                            scope_workspace_wide: true,
+                            scope_workspace_wide: effective_workspace_wide,
                             workspace_root,
                             project_dir: effective_project_dir,
                             omit_policy,
@@ -1025,7 +1046,7 @@ fn evaluate_freshness(
                     }
                     return Ok(FreshnessDecision::Fresh {
                         scope_root: ws_root.to_path_buf(),
-                        scope_workspace_wide: true,
+                        scope_workspace_wide: effective_workspace_wide,
                     });
                 }
 
@@ -1501,7 +1522,7 @@ async fn run_auto_install(
                 skip_root_lifecycle: true,
                 dedupe_options: None,
                 before_cutoff_nanos: None,
-                respect_focus: false,
+                respect_focus: true,
             };
             crate::commands::install::run_recursive_workspace_install(
                 client,

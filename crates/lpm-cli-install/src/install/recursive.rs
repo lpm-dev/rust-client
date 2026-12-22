@@ -209,6 +209,7 @@ pub async fn run_recursive_workspace_install(
         && filters.is_empty()
         && filter_prod.is_empty()
         && options.dedupe_options.is_none()
+        && crate::workspace_focus::has_potential_focus_near(cwd)
         && let Ok(workspace) = discover_recursive_workspace(cwd)
     {
         let graph = WorkspaceGraph::from_workspace(&workspace);
@@ -218,12 +219,13 @@ pub async fn run_recursive_workspace_install(
                 || (options.frozen_lockfile == super::FrozenLockfileMode::Auto
                     && super::install_running_in_ci()
                     && workspace.root.join(lpm_lockfile::LOCKFILE_NAME).is_file());
-            // Cold or stale-lockfile installs under focus still compute the exact
-            // complete workspace `lpm.lock` via a LockfileOnly pass before linking
-            // only the focused closure, so lockfile bytes stay focus-independent.
+            // Cold, `--force`, or stale-lockfile installs under focus still compute
+            // the exact complete workspace `lpm.lock` via a LockfileOnly pass before
+            // linking only the focused closure, so lockfile bytes stay focus-independent
+            // (including under `--offline` and `--force`).
             if !workspace_frozen
-                && !options.offline
-                && !lockfile_already_covers_complete_workspace(&workspace, &options)
+                && (options.force
+                    || !lockfile_already_covers_complete_workspace(&workspace, &options))
             {
                 let mut lockfile_only_options = options.clone();
                 lockfile_only_options.respect_focus = false;
@@ -261,7 +263,7 @@ pub async fn run_recursive_workspace_install(
                 client,
                 cwd,
                 TargetSelection::Focused {
-                    filters: &focus.filters,
+                    member_indices: &focus.member_indices,
                 },
                 fail_if_no_match,
                 options,
@@ -367,9 +369,9 @@ enum TargetSelection<'a> {
         changed_files_ignore_pattern: &'a [String],
         test_pattern: &'a [String],
     },
-    /// Sticky worktree focus: root `.` is always included alongside the
-    /// matched members and their transitive workspace dependencies.
-    Focused { filters: &'a [String] },
+    /// Sticky worktree focus: root `.` is always included alongside the exact
+    /// resolved focused member closure (`member_indices`).
+    Focused { member_indices: &'a HashSet<usize> },
     /// Exactly these projects, by directory.
     Projects(&'a [PathBuf]),
 }
@@ -914,7 +916,15 @@ async fn run_selected_workspace_install(
             ),
         );
         if lockfile_replay_ready {
-            let source_sris = workspace_lockfile_coordinator.unique_source_integrities();
+            let scoped_importers: Option<HashSet<String>> = (!selection.selects_everything())
+                .then(|| {
+                    targets
+                        .iter()
+                        .map(|target| target.importer.clone())
+                        .collect()
+                });
+            let source_sris = workspace_lockfile_coordinator
+                .unique_source_integrities_for_importers(scoped_importers.as_ref());
             if !source_sris.is_empty() {
                 materialization_coordinator.publish_union_object_candidates(source_sris);
             }
@@ -2963,31 +2973,21 @@ fn select_workspace_install_targets(
                 }
             }
         }
-        TargetSelection::Focused { filters } => {
-            // Root `.` is always in focus so root tooling and root peer
-            // providers stay installed alongside the focused member closure.
+        TargetSelection::Focused { member_indices } => {
+            // Root `.` is always in focus alongside the exact resolved focused
+            // member closure (which already includes root's workspace deps and
+            // transitive member dependencies).
             selected[ROOT] = true;
-            let graph = WorkspaceGraph::from_workspace(workspace);
-            let matched = crate::workspace_select::select_workspace_target_set(
-                &graph,
-                &workspace.root,
-                filters,
-                &[],
-                &[],
-                &[],
-                false,
-                "main",
-            )?;
-            let mut queue: VecDeque<usize> = VecDeque::new();
-            let mut visited: HashSet<usize> = HashSet::new();
-            if visited.insert(ROOT) {
-                queue.push_back(ROOT);
-            }
-            for &member in &matched {
-                if visited.insert(member + 1) {
-                    queue.push_back(member + 1);
+            for &member in member_indices {
+                if member + 1 < project_count {
+                    selected[member + 1] = true;
                 }
             }
+            // Also include any link-graph edges reachable from the selected
+            // projects (e.g. `file:`/`link:` local workspace protocols).
+            let mut queue: VecDeque<usize> =
+                (0..project_count).filter(|&id| selected[id]).collect();
+            let mut visited: HashSet<usize> = queue.iter().copied().collect();
             while let Some(id) = queue.pop_front() {
                 selected[id] = true;
                 for &linked in links.links(id) {

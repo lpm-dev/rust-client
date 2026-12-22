@@ -152,7 +152,7 @@ pub fn run_focus(
         let env_override =
             (effective.source == crate::workspace_focus::FocusSource::Env).then_some(true);
         let pruned = if prune {
-            crate::workspace_focus::prune_unfocused_node_modules(&workspace, &effective)?
+            prune_with_install_lock(&workspace, &effective)?
         } else {
             Vec::new()
         };
@@ -165,7 +165,7 @@ pub fn run_focus(
     } else {
         let current = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
         let pruned = if prune {
-            crate::workspace_focus::prune_unfocused_node_modules(&workspace, &current)?
+            prune_with_install_lock(&workspace, &current)?
         } else {
             Vec::new()
         };
@@ -193,6 +193,26 @@ pub fn run_focus(
 
     print_human_focus(&report);
     Ok(())
+}
+
+fn prune_with_install_lock(
+    workspace: &lpm_workspace::Workspace,
+    focus: &crate::workspace_focus::ResolvedWorkspaceFocus,
+) -> Result<Vec<String>, LpmError> {
+    let canonical_root = workspace
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.root.clone());
+    let project_directory =
+        cap_std::fs::Dir::open_ambient_dir(&canonical_root, cap_std::ambient_authority())
+            .map_err(LpmError::Io)?;
+    let lock_directory =
+        lpm_common::ProjectLockDirectory::open_or_create(&project_directory, &canonical_root)?;
+    lpm_common::with_project_exclusive_lock(
+        lock_directory,
+        lpm_common::ProjectLockKind::Install,
+        || crate::workspace_focus::prune_unfocused_node_modules(workspace, focus),
+    )
 }
 
 fn print_human_focus(report: &WorkspaceFocusReport) {

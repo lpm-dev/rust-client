@@ -371,6 +371,7 @@ pub fn run_watch(
     stream: bool,
     client: std::sync::Arc<lpm_registry::RegistryClient>,
 ) -> Result<(), LpmError> {
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let runtime = tokio::runtime::Handle::current();
     let script = script_name.to_string();
     let load_watch_plan = |dir: &Path,

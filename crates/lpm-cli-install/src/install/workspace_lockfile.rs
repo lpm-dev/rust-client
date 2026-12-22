@@ -649,16 +649,35 @@ impl WorkspaceLockfileCoordinator {
             .then_some(lockfile.packages.len())
     }
 
-    pub(super) fn unique_source_integrities(&self) -> Vec<String> {
+    pub(super) fn unique_source_integrities_for_importers(
+        &self,
+        importers: Option<&std::collections::HashSet<String>>,
+    ) -> Vec<String> {
         let Some(existing) = self.existing.as_ref() else {
             return Vec::new();
         };
         let lockfile = existing.as_lockfile();
-        let packages_iter = if lockfile.workspace_packages.is_empty() {
-            lockfile.packages.iter().collect::<Vec<_>>()
-        } else {
-            lockfile.workspace_packages.values().collect::<Vec<_>>()
-        };
+        let packages_iter: Vec<&lpm_lockfile::LockedPackage> =
+            if lockfile.workspace_packages.is_empty() {
+                lockfile.packages.iter().collect()
+            } else if let Some(scoped) = importers {
+                let mut seen_ids = std::collections::HashSet::new();
+                let mut out = Vec::new();
+                for importer in scoped {
+                    if let Some(snapshot) = lockfile.importers.get(importer) {
+                        for id in &snapshot.locked_packages {
+                            if seen_ids.insert(id.as_str())
+                                && let Some(pkg) = lockfile.workspace_packages.get(id)
+                            {
+                                out.push(pkg);
+                            }
+                        }
+                    }
+                }
+                out
+            } else {
+                lockfile.workspace_packages.values().collect()
+            };
         let mut seen = std::collections::HashSet::with_capacity(packages_iter.len());
         let mut result = Vec::with_capacity(packages_iter.len());
         for package in packages_iter {

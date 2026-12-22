@@ -555,10 +555,6 @@ pub async fn run_workspace(
     reject_direct_hidden_scripts(scripts)?;
     let runtime = tokio::runtime::Handle::current();
 
-    // Capture the root hint so members without their own version pin can
-    // inherit it; members with local pins still resolve themselves.
-    let root_hint = Arc::new(ensure_runtime(project_dir).await?);
-
     let workspace = lpm_workspace::discover_workspace(project_dir)
         .map_err(|e| LpmError::Workspace(e.to_string()))?
         .ok_or_else(|| {
@@ -599,6 +595,10 @@ pub async fn run_workspace(
         seeds.as_ref(),
         filters.is_empty() && filter_prod.is_empty() && !affected,
     )?;
+
+    // Capture the root hint so members without their own version pin can
+    // inherit it; members with local pins still resolve themselves.
+    let root_hint = Arc::new(ensure_runtime(project_dir).await?);
 
     if target_set.is_empty() {
         // Surface the bare-filter migration hint when a name-like filter

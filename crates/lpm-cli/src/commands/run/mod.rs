@@ -66,6 +66,7 @@ pub fn try_run_multi_sync(
         on_commit()?;
         return list_scripts(project_dir, json_output).map(Some);
     }
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     reject_direct_hidden_scripts(scripts)?;
     let (pkg_content, package) = read_optional_package_with_content(project_dir);
     let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
@@ -653,6 +654,7 @@ pub fn try_run_external_shortcut_sync(
     let Some(command_name) = args.first() else {
         return Ok(Some(()));
     };
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
     let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
 
     let (pkg_content, package) = {

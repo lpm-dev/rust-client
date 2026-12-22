@@ -157,18 +157,113 @@ pub fn validate_focus_filters(raw_filters: &[String]) -> Result<Vec<String>, Lpm
 }
 
 fn parse_env_filters(raw: &str) -> Vec<String> {
-    raw.split(|ch: char| ch == ',' || ch.is_whitespace())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '{' => {
+                brace_depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if brace_depth == 0 => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            c if c.is_whitespace() && brace_depth == 0 => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
 }
 
-/// Read `<workspace_root>/.lpm/focus.json` safely (bounded size, rejecting symlinks).
-/// Returns `Ok(None)` when the file does not exist.
+/// Cheap pre-check without workspace discovery or JSON parsing: returns `true`
+/// if `LPM_FOCUS` is set (even if invalid/non-UTF-8) or any ancestor directory
+/// holds a `.lpm/focus.json` entry (or a symlinked `.lpm` directory).
+pub fn has_potential_focus_near(dir: &Path) -> bool {
+    if let Some(raw_env) = std::env::var_os(FOCUS_ENV_VAR)
+        && raw_env.to_str().is_none_or(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    for ancestor in dir.ancestors() {
+        let state_dir = ancestor.join(lpm_common::PROJECT_STATE_DIR);
+        if let Ok(meta) = std::fs::symlink_metadata(&state_dir) {
+            if lpm_common::symlink::is_symlink_or_junction(&meta) {
+                return true;
+            }
+            if meta.is_dir() && std::fs::symlink_metadata(state_dir.join("focus.json")).is_ok() {
+                return true;
+            }
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    false
+}
+
+/// Read `<workspace_root>/.lpm/focus.json` safely (refusing symlinked `.lpm`
+/// or symlinked `focus.json`, bounded size). Returns `Ok(None)` when absent.
 pub fn read_focus_file(workspace_root: &Path) -> Result<Option<FocusFile>, LpmError> {
+    use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
+    use std::io::Read as _;
+
     let path = focus_file_path(workspace_root);
-    let meta = match std::fs::symlink_metadata(&path) {
+    let root_dir = cap_std::fs::Dir::open_ambient_dir(workspace_root, cap_std::ambient_authority())
+        .map_err(|err| {
+            LpmError::Workspace(format!(
+                "failed to open workspace root {}: {err}",
+                workspace_root.display()
+            ))
+        })?;
+
+    let state_dir = match root_dir.open_dir_nofollow(lpm_common::PROJECT_STATE_DIR) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(LpmError::Workspace(format!(
+                "refusing non-directory or linked state directory at {}: {err}",
+                workspace_root.join(lpm_common::PROJECT_STATE_DIR).display()
+            )));
+        }
+    };
+    let state_meta = state_dir.dir_metadata().map_err(|err| {
+        LpmError::Workspace(format!(
+            "failed to inspect {}: {err}",
+            workspace_root.join(lpm_common::PROJECT_STATE_DIR).display()
+        ))
+    })?;
+    let state_path = workspace_root.join(lpm_common::PROJECT_STATE_DIR);
+    if !state_meta.is_dir()
+        || state_meta.file_type().is_symlink()
+        || std::fs::symlink_metadata(&state_path)
+            .is_ok_and(|m| lpm_common::symlink::is_symlink_or_junction(&m))
+    {
+        return Err(LpmError::Workspace(format!(
+            "refusing linked state directory at {}",
+            state_path.display()
+        )));
+    }
+
+    let meta = match state_dir.symlink_metadata("focus.json") {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -178,19 +273,55 @@ pub fn read_focus_file(workspace_root: &Path) -> Result<Option<FocusFile>, LpmEr
             )));
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| lpm_common::symlink::is_symlink_or_junction(&m))
+    {
         return Err(LpmError::Workspace(format!(
             "{} must be a regular file (run `lpm workspace focus --clear` to reset)",
             path.display()
         )));
     }
-    let raw = lpm_common::read_text_file_capped(&path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    if meta.len() > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
+        return Err(LpmError::Workspace(format!(
+            "{} exceeds maximum size limit ({} bytes); run `lpm workspace focus --clear` to reset",
+            path.display(),
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES
+        )));
+    }
+
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    let file = state_dir.open_with("focus.json", &opts).map_err(|err| {
+        LpmError::Workspace(format!(
+            "failed to read {}: {err} (run `lpm workspace focus --clear` to reset)",
+            path.display()
+        ))
+    })?;
+    let mut raw_bytes = Vec::new();
+    file.into_std()
+        .take(lpm_common::STATE_FILE_SIZE_CAP_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
         .map_err(|err| {
             LpmError::Workspace(format!(
                 "failed to read {}: {err} (run `lpm workspace focus --clear` to reset)",
                 path.display()
             ))
         })?;
+    if raw_bytes.len() as u64 > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
+        return Err(LpmError::Workspace(format!(
+            "{} exceeds maximum size limit ({} bytes); run `lpm workspace focus --clear` to reset",
+            path.display(),
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES
+        )));
+    }
+    let raw = String::from_utf8(raw_bytes).map_err(|err| {
+        LpmError::Workspace(format!(
+            "invalid UTF-8 in {}: {err} (run `lpm workspace focus --clear` to reset)",
+            path.display()
+        ))
+    })?;
     let parsed: FocusFile = serde_json::from_str(&raw).map_err(|err| {
         LpmError::Workspace(format!(
             "invalid {}: {err} (run `lpm workspace focus --clear` to reset)",
@@ -219,7 +350,10 @@ pub fn read_focus_file(workspace_root: &Path) -> Result<Option<FocusFile>, LpmEr
 
 /// Read raw active focus filters and their source (`LPM_FOCUS` overrides `.lpm/focus.json`).
 pub fn load_focus_spec(workspace_root: &Path) -> Result<(FocusSource, Vec<String>), LpmError> {
-    if let Ok(raw_env) = std::env::var(FOCUS_ENV_VAR) {
+    if let Some(raw_os) = std::env::var_os(FOCUS_ENV_VAR) {
+        let raw_env = raw_os.into_string().map_err(|_| {
+            LpmError::Config(format!("invalid {FOCUS_ENV_VAR}: value is not valid UTF-8"))
+        })?;
         let trimmed = raw_env.trim();
         if !trimmed.is_empty() {
             let parsed = parse_env_filters(trimmed);
@@ -235,11 +369,12 @@ pub fn load_focus_spec(workspace_root: &Path) -> Result<(FocusSource, Vec<String
     Ok((FocusSource::None, Vec::new()))
 }
 
-/// Evaluate focus filters against `graph`, expanding each matched member to
-/// include its transitive internal workspace dependencies so focused installs
-/// and local verification remain self-consistent.
+/// Evaluate focus filters against `workspace` and `graph`, expanding matched
+/// members AND root `.`'s own internal workspace dependencies downward through
+/// transitive workspace dependencies so install, gate, `member_count`, and
+/// `--prune` share one unified closure.
 pub fn resolve_focus_from_filters(
-    workspace_root: &Path,
+    workspace: &Workspace,
     graph: &WorkspaceGraph,
     source: FocusSource,
     filters: Vec<String>,
@@ -279,7 +414,7 @@ pub fn resolve_focus_from_filters(
         });
     }
 
-    let engine = FilterEngine::new(graph, workspace_root);
+    let engine = FilterEngine::new(graph, &workspace.root);
     let matched: HashSet<usize> = engine
         .evaluate(&exprs)
         .map_err(|err| LpmError::Workspace(format!("focus filter error: {err}")))?
@@ -292,9 +427,24 @@ pub fn resolve_focus_from_filters(
         )));
     }
 
-    // Expand matched members downward through internal workspace dependencies.
+    // Seed closure with matched members plus root `.`'s own internal workspace
+    // dependencies (since root `.` is always in focus), then expand downward
+    // through transitive workspace dependencies.
     let mut member_indices = matched.clone();
     let mut queue: VecDeque<usize> = matched.into_iter().collect();
+    for dep_name in workspace
+        .root_package
+        .dependencies
+        .keys()
+        .chain(workspace.root_package.dev_dependencies.keys())
+        .chain(workspace.root_package.optional_dependencies.keys())
+    {
+        if let Some(&dep_idx) = graph.name_to_idx.get(dep_name.as_str())
+            && member_indices.insert(dep_idx)
+        {
+            queue.push_back(dep_idx);
+        }
+    }
     while let Some(idx) = queue.pop_front() {
         if let Some(deps) = graph.edges.get(idx) {
             for &dep_idx in deps {
@@ -342,11 +492,11 @@ pub fn resolve_workspace_focus(
     graph: &WorkspaceGraph,
 ) -> Result<ResolvedWorkspaceFocus, LpmError> {
     let (source, filters) = load_focus_spec(&workspace.root)?;
-    resolve_focus_from_filters(&workspace.root, graph, source, filters)
+    resolve_focus_from_filters(workspace, graph, source, filters)
 }
 
-/// Persist `<workspace.root>/.lpm/focus.json` atomically after validating that
-/// `raw_filters` match at least one workspace member.
+/// Persist `<workspace.root>/.lpm/focus.json` atomically without following
+/// symlinks after validating that `raw_filters` match at least one member.
 pub fn write_focus_file(
     workspace: &Workspace,
     graph: &WorkspaceGraph,
@@ -354,28 +504,75 @@ pub fn write_focus_file(
 ) -> Result<ResolvedWorkspaceFocus, LpmError> {
     let filters = validate_focus_filters(raw_filters)?;
     let resolved =
-        resolve_focus_from_filters(&workspace.root, graph, FocusSource::File, filters.clone())?;
-    let lpm_dir = workspace.root.join(".lpm");
-    std::fs::create_dir_all(&lpm_dir).map_err(LpmError::Io)?;
+        resolve_focus_from_filters(workspace, graph, FocusSource::File, filters.clone())?;
+    let root_dir =
+        cap_std::fs::Dir::open_ambient_dir(&workspace.root, cap_std::ambient_authority())
+            .map_err(LpmError::Io)?;
+    let state_dir = lpm_common::ensure_project_state_dir_in(&root_dir, &workspace.root)
+        .map_err(LpmError::Io)?;
     let payload = FocusFile {
         version: FOCUS_SCHEMA_VERSION,
         filters,
     };
     let json = serde_json::to_string_pretty(&payload)?;
-    lpm_common::write_file_atomic(&focus_file_path(&workspace.root), format!("{json}\n"))
-        .map_err(LpmError::Io)?;
+    let content = format!("{json}\n");
+    lpm_common::write_file_atomic_in_dir_with(
+        &state_dir,
+        std::ffi::OsStr::new("focus.json"),
+        |file| -> Result<(), LpmError> {
+            use std::io::Write as _;
+            file.write_all(content.as_bytes()).map_err(LpmError::Io)
+        },
+    )?;
+    // Invalidate full-workspace sync-noop state so the next `lpm install`
+    // honors the updated focus and emits the `"focus"` envelope.
+    crate::install::sync_noop::remove_workspace_sync_noop_state(&workspace.root);
     Ok(resolved)
 }
 
-/// Remove `<workspace.root>/.lpm/focus.json` if present. Returns `true` if a
-/// file was removed.
+/// Remove `<workspace.root>/.lpm/focus.json` safely without following symlinks.
+/// Returns `true` if an entry was removed.
 pub fn clear_focus_file(workspace_root: &Path) -> Result<bool, LpmError> {
-    let path = focus_file_path(workspace_root);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(LpmError::Io(err)),
+    use cap_fs_ext::DirExt as _;
+
+    let root_dir = cap_std::fs::Dir::open_ambient_dir(workspace_root, cap_std::ambient_authority())
+        .map_err(LpmError::Io)?;
+    let state_dir = match root_dir.open_dir_nofollow(lpm_common::PROJECT_STATE_DIR) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(LpmError::Workspace(format!(
+                "refusing to clear focus inside non-directory or linked state directory {}: {err}",
+                workspace_root.join(lpm_common::PROJECT_STATE_DIR).display()
+            )));
+        }
+    };
+    let state_meta = state_dir.dir_metadata().map_err(LpmError::Io)?;
+    let state_path = workspace_root.join(lpm_common::PROJECT_STATE_DIR);
+    if !state_meta.is_dir()
+        || state_meta.file_type().is_symlink()
+        || std::fs::symlink_metadata(&state_path)
+            .is_ok_and(|m| lpm_common::symlink::is_symlink_or_junction(&m))
+    {
+        return Err(LpmError::Workspace(format!(
+            "refusing to clear focus inside linked state directory {}",
+            state_path.display()
+        )));
     }
+    let meta = match state_dir.symlink_metadata("focus.json") {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(LpmError::Io(err)),
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        return Err(LpmError::Workspace(format!(
+            "cannot clear {}: path is a directory; remove it manually",
+            focus_file_path(workspace_root).display()
+        )));
+    }
+    state_dir.remove_file("focus.json").map_err(LpmError::Io)?;
+    crate::install::sync_noop::remove_workspace_sync_noop_state(workspace_root);
+    Ok(true)
 }
 
 /// Remove `node_modules` directories of workspace members outside `focus`.
@@ -398,8 +595,8 @@ pub fn prune_unfocused_node_modules(
         let nm = member.path.join("node_modules");
         match std::fs::symlink_metadata(&nm) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.is_file() {
-                    std::fs::remove_file(&nm).map_err(LpmError::Io)?;
+                if lpm_common::symlink::is_symlink_or_junction(&meta) || meta.is_file() {
+                    lpm_common::symlink::remove_path_entry(&nm).map_err(LpmError::Io)?;
                 } else {
                     std::fs::remove_dir_all(&nm).map_err(LpmError::Io)?;
                 }
@@ -500,35 +697,86 @@ pub fn check_targets_within_focus(
     }))
 }
 
-/// Check whether a single project directory (for direct member commands like
-/// `lpm run`, `lpm test`, `lpm check`, `lpm dev` invoked inside a member dir)
+/// Check whether a single project directory (or any subdirectory of a member)
 /// is inside the active worktree focus. Root `.` is always in focus.
 pub fn check_project_dir_within_focus(
     project_dir: &Path,
 ) -> Result<Option<ResolvedWorkspaceFocus>, LpmError> {
-    let Some(workspace) = lpm_workspace::discover_workspace(project_dir)
+    if !has_potential_focus_near(project_dir) {
+        return Ok(None);
+    }
+    check_project_dirs_within_focus(std::slice::from_ref(&project_dir.to_path_buf()))
+}
+
+/// Check multiple project/service directories against active worktree focus in
+/// a single workspace discovery pass, aggregating any excluded members.
+pub fn check_project_dirs_within_focus(
+    project_dirs: &[PathBuf],
+) -> Result<Option<ResolvedWorkspaceFocus>, LpmError> {
+    let Some(first_dir) = project_dirs.first() else {
+        return Ok(None);
+    };
+    if !project_dirs.iter().any(|dir| has_potential_focus_near(dir)) {
+        return Ok(None);
+    }
+    let Some(workspace) = lpm_workspace::discover_workspace(first_dir)
         .map_err(|err| LpmError::Workspace(err.to_string()))?
     else {
         return Ok(None);
     };
-    if lpm_workspace::is_same_directory(&workspace.root, project_dir) {
-        return Ok(None);
-    }
     let graph = WorkspaceGraph::from_workspace(&workspace);
     let focus = resolve_workspace_focus(&workspace, &graph)?;
     if !focus.active {
         return Ok(Some(focus));
     }
-    let Some(member_idx) = workspace
+
+    let mut canon_members: Vec<(usize, PathBuf)> = workspace
         .members
         .iter()
-        .position(|member| lpm_workspace::is_same_directory(&member.path, project_dir))
-    else {
-        return Ok(Some(focus));
-    };
-    let requested = HashSet::from([member_idx]);
-    check_targets_within_focus(&workspace, &graph, &focus, &requested, None, false)?;
+        .enumerate()
+        .map(|(idx, member)| {
+            let canon = member
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| member.path.clone());
+            (idx, canon)
+        })
+        .collect();
+    canon_members.sort_by_key(|(_, path)| std::cmp::Reverse(path.as_os_str().len()));
+
+    let mut requested = HashSet::new();
+    for dir in project_dirs {
+        if lpm_workspace::is_same_directory(&workspace.root, dir) {
+            continue;
+        }
+        let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if let Some((member_idx, _)) = canon_members
+            .iter()
+            .find(|(_, member_path)| canon_dir.starts_with(member_path))
+        {
+            requested.insert(*member_idx);
+        }
+    }
+    if !requested.is_empty() {
+        check_targets_within_focus(&workspace, &graph, &focus, &requested, None, false)?;
+    }
     Ok(Some(focus))
+}
+
+fn format_focus_command(source: FocusSource, filters: &[String], clear_all: bool) -> String {
+    if clear_all {
+        return match source {
+            FocusSource::Env => format!("unset {FOCUS_ENV_VAR}"),
+            FocusSource::File | FocusSource::None => "lpm workspace focus --clear".to_string(),
+        };
+    }
+    match source {
+        FocusSource::Env => format!("{FOCUS_ENV_VAR}={}", shell_quote_filter(&filters.join(","))),
+        FocusSource::File | FocusSource::None => {
+            let quoted: Vec<String> = filters.iter().map(|f| shell_quote_filter(f)).collect();
+            format!("lpm workspace focus {}", quoted.join(" "))
+        }
+    }
 }
 
 fn compute_expand_command(
@@ -539,15 +787,22 @@ fn compute_expand_command(
     changed_seeds: Option<&HashSet<usize>>,
     requested_all: bool,
 ) -> String {
-    if requested_all && focus.source != FocusSource::Env {
-        return "lpm workspace focus --clear".to_string();
+    if requested_all {
+        return format_focus_command(focus.source, &[], true);
     }
 
-    // If `--affected` identified changed seed packages whose upward dependents
-    // account for the excluded targets, suggest `...<seed>` (the exact
-    // dependent-closure filter).
+    // Preserve existing positive filters; drop any `!` negation filters so
+    // appending newly required members is not negated away by FilterEngine.
+    let positive_existing: Vec<String> = focus
+        .filters
+        .iter()
+        .filter(|f| !f.trim_start().starts_with('!'))
+        .cloned()
+        .collect();
+
     if let Some(seeds) = changed_seeds {
         let mut covering_seeds: Vec<String> = Vec::new();
+        let mut covering_seed_union: HashSet<usize> = HashSet::new();
         let mut covered_excluded: HashSet<usize> = HashSet::new();
         let mut ordered_seeds: Vec<usize> = seeds.iter().copied().collect();
         ordered_seeds.sort_by(|&a, &b| {
@@ -563,6 +818,7 @@ fn compute_expand_command(
                 && let Some(member) = graph.members.get(seed)
             {
                 covering_seeds.push(format!("...{}", member.name));
+                covering_seed_union.extend(&dependents);
                 for idx in excluded_idx_set {
                     if dependents.contains(idx) {
                         covered_excluded.insert(*idx);
@@ -571,37 +827,26 @@ fn compute_expand_command(
             }
         }
         if !covering_seeds.is_empty() && covered_excluded.len() == excluded_idx_set.len() {
-            let mut args: Vec<String> = Vec::new();
-            // Include existing focus filters only if they aren't already inside
-            // the union of the suggested `...<seed>` closures.
-            let mut seed_union: HashSet<usize> = HashSet::new();
-            for seed in seeds {
-                seed_union.extend(upward_closure(graph, *seed));
-            }
-            if !focus.member_indices.is_subset(&seed_union) {
-                for existing in &focus.filters {
-                    args.push(shell_quote_filter(existing));
-                }
+            let mut next_filters: Vec<String> = Vec::new();
+            if !focus.member_indices.is_subset(&covering_seed_union) {
+                next_filters.extend(positive_existing);
             }
             for seed_filter in covering_seeds {
-                args.push(shell_quote_filter(&seed_filter));
+                if !next_filters.contains(&seed_filter) {
+                    next_filters.push(seed_filter);
+                }
             }
-            return format!("lpm workspace focus {}", args.join(" "));
+            return format_focus_command(focus.source, &next_filters, false);
         }
     }
 
-    let mut args: Vec<String> = focus
-        .filters
-        .iter()
-        .map(|f| shell_quote_filter(f))
-        .collect();
+    let mut next_filters = positive_existing;
     for name in excluded_members {
-        let quoted = shell_quote_filter(name);
-        if !args.contains(&quoted) {
-            args.push(quoted);
+        if !next_filters.contains(name) {
+            next_filters.push(name.clone());
         }
     }
-    format!("lpm workspace focus {}", args.join(" "))
+    format_focus_command(focus.source, &next_filters, false)
 }
 
 fn upward_closure(graph: &WorkspaceGraph, seed: usize) -> HashSet<usize> {
@@ -693,7 +938,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ws, graph) = make_workspace(dir.path());
         let focus = resolve_focus_from_filters(
-            &ws.root,
+            &ws,
             &graph,
             FocusSource::File,
             vec!["@acme/web".to_string()],
@@ -775,5 +1020,172 @@ mod tests {
 
         assert!(clear_focus_file(&ws.root).unwrap());
         assert!(read_focus_file(&ws.root).unwrap().is_none());
+    }
+
+    #[test]
+    fn focus_includes_root_workspace_dependencies_and_preserves_them_on_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"mono","private":true,"workspaces":["packages/*","apps/*"],"devDependencies":{"@acme/tooling":"workspace:*"}}"#,
+        )
+        .unwrap();
+        for (rel, name) in [
+            ("packages/core", "@acme/core"),
+            ("packages/tooling", "@acme/tooling"),
+            ("apps/admin", "@acme/admin"),
+        ] {
+            let member_dir = dir.path().join(rel);
+            std::fs::create_dir_all(member_dir.join("node_modules/pkg")).unwrap();
+            std::fs::write(
+                member_dir.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+        }
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .unwrap();
+        let graph = WorkspaceGraph::from_workspace(&ws);
+
+        let focus = write_focus_file(&ws, &graph, &["@acme/core".to_string()]).unwrap();
+        assert_eq!(
+            focus.focused_member_names(&graph),
+            vec!["@acme/core", "@acme/tooling"]
+        );
+        let pruned = prune_unfocused_node_modules(&ws, &focus).unwrap();
+        assert_eq!(pruned, vec!["apps/admin"]);
+        assert!(ws.root.join("packages/tooling/node_modules").is_dir());
+    }
+
+    #[test]
+    fn parse_env_filters_preserves_commas_inside_brace_literals() {
+        assert_eq!(
+            parse_env_filters("{./apps/web,./apps/admin},@acme/core"),
+            vec!["{./apps/web,./apps/admin}", "@acme/core"]
+        );
+    }
+
+    #[test]
+    fn expand_command_preserves_active_filters_on_multi_seed_and_handles_env_and_negations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, graph) = make_workspace(dir.path());
+        let core_idx = graph
+            .members
+            .iter()
+            .position(|m| m.name == "@acme/core")
+            .unwrap();
+        let web_idx = graph
+            .members
+            .iter()
+            .position(|m| m.name == "@acme/web")
+            .unwrap();
+        let admin_idx = graph
+            .members
+            .iter()
+            .position(|m| m.name == "@acme/admin")
+            .unwrap();
+        let docs_idx = graph
+            .members
+            .iter()
+            .position(|m| m.name == "@acme/docs")
+            .unwrap();
+
+        // Multi-seed: focus is [@acme/web, @acme/docs]; seeds are core + docs.
+        // Only core covers excluded admin, so @acme/docs must NOT be dropped.
+        let focus = resolve_focus_from_filters(
+            &ws,
+            &graph,
+            FocusSource::File,
+            vec!["@acme/web".to_string(), "@acme/docs".to_string()],
+        )
+        .unwrap();
+        let requested = HashSet::from([core_idx, web_idx, admin_idx, docs_idx]);
+        let seeds = HashSet::from([core_idx, docs_idx]);
+        let err = check_targets_within_focus(&ws, &graph, &focus, &requested, Some(&seeds), false)
+            .unwrap_err();
+        assert!(
+            err.expand_command.contains("@acme/docs")
+                && err.expand_command.contains("...@acme/core"),
+            "got: {}",
+            err.expand_command
+        );
+
+        // Env source emits LPM_FOCUS=... (and unset LPM_FOCUS for requested_all).
+        let env_focus = resolve_focus_from_filters(
+            &ws,
+            &graph,
+            FocusSource::Env,
+            vec!["@acme/web".to_string()],
+        )
+        .unwrap();
+        let env_err =
+            check_targets_within_focus(&ws, &graph, &env_focus, &requested, Some(&seeds), false)
+                .unwrap_err();
+        assert!(
+            env_err.expand_command.starts_with("LPM_FOCUS="),
+            "got: {}",
+            env_err.expand_command
+        );
+        let env_all_err =
+            check_targets_within_focus(&ws, &graph, &env_focus, &requested, None, true)
+                .unwrap_err();
+        assert_eq!(env_all_err.expand_command, "unset LPM_FOCUS");
+
+        // Negation filters are dropped from the suggested expansion command.
+        let neg_focus = resolve_focus_from_filters(
+            &ws,
+            &graph,
+            FocusSource::File,
+            vec!["@acme/*".to_string(), "!@acme/admin".to_string()],
+        )
+        .unwrap();
+        let neg_err = check_targets_within_focus(
+            &ws,
+            &graph,
+            &neg_focus,
+            &HashSet::from([admin_idx]),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            !neg_err.expand_command.contains("!@acme/admin"),
+            "got: {}",
+            neg_err.expand_command
+        );
+    }
+
+    #[test]
+    fn project_dir_focus_gate_rejects_subdirectories_of_excluded_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, graph) = make_workspace(dir.path());
+        write_focus_file(&ws, &graph, &["@acme/web".to_string()]).unwrap();
+        let admin_sub = ws.root.join("apps/admin/src/nested");
+        std::fs::create_dir_all(&admin_sub).unwrap();
+        let err = check_project_dir_within_focus(&admin_sub).unwrap_err();
+        assert_eq!(err.error_code(), FOCUS_EXCLUDES_TARGET_CODE);
+        assert!(err.to_string().contains("apps/admin"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_file_operations_refuse_symlinked_lpm_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let (ws, graph) = make_workspace(dir.path());
+        std::os::unix::fs::symlink(outside.path(), ws.root.join(".lpm")).unwrap();
+
+        let write_err = write_focus_file(&ws, &graph, &["@acme/web".to_string()]).unwrap_err();
+        assert!(
+            write_err.to_string().contains("refusing"),
+            "expected symlink refusal, got: {write_err}"
+        );
+        assert!(!outside.path().join("focus.json").exists());
+
+        std::fs::write(outside.path().join("focus.json"), "{}").unwrap();
+        assert!(read_focus_file(&ws.root).is_err());
+        assert!(clear_focus_file(&ws.root).is_err());
+        assert!(outside.path().join("focus.json").exists());
     }
 }

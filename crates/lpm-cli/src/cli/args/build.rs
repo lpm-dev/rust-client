@@ -742,7 +742,7 @@ pub(crate) enum WorkspaceSubcommand {
         #[arg(value_name = "FILTER")]
         filters: Vec<String>,
         /// Clear sticky worktree focus so the whole workspace is active again.
-        #[arg(long, conflicts_with = "filters")]
+        #[arg(long, conflicts_with_all = ["filters", "prune"])]
         clear: bool,
         /// Remove `node_modules` directories of unfocused workspace members.
         #[arg(long)]
