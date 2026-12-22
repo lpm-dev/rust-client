@@ -54,7 +54,7 @@ frameworks="$(printf '%s\n' "$load_commands" | awk '
 architecture="$(lipo -archs "$1")"
 if ! grep -q '^delayed ' <<<"$frameworks"; then
 	if [ "$architecture" = arm64 ]; then
-		slower="$1 loads every framework at start-up, which slows every command by about 4 ms, because delaying them wasn't safe in this build. The linker script's output says why."
+		slower="$1 loads every framework at start-up, so every command starts about 2 ms later, because delaying them wasn't safe in this build. The linker script's output says why."
 		if [ "${REQUIRE_DELAYED_FRAMEWORKS:-false}" = true ]; then
 			echo "::error title=macOS start-up::$slower To release it anyway, set the repository variable ALLOW_SLOWER_MACOS_START to true."
 			exit 1

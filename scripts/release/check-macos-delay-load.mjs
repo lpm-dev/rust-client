@@ -3,9 +3,10 @@
 // Apple's linker delays a framework by turning each load of one of its values
 // into a call to a helper that opens the framework first. The compiler laid the
 // code out for a plain load, so the call can break it: every one takes the
-// return address register, and the first loses the condition flags, most vector
-// registers and memory below the stack pointer. The linker doesn't check for
-// any of that, and the result is a function that never returns or a wrong value.
+// return address register, and one that has to open the framework loses the
+// condition flags, most vector registers and memory below the stack pointer.
+// The linker doesn't check for any of that, and the result is a function that
+// never returns or a wrong value.
 //
 // This accepts only functions plain enough to be sure about. The release links
 // normally when it refuses one, so refusing a safe function costs a slower
@@ -36,6 +37,9 @@ const CODE_SECTIONS = new Set([
   '__delay_stubs',
   '__delay_helper',
 ]);
+
+// The value or function that a helper loads or a stub calls.
+const DELAYED_SYMBOL = /^"?(\S+?)\$(?:loadHelper|delayInitStub)/;
 
 const callsHelper = ({ op, args }) => (op === 'bl' || op === 'b') && args.includes('$loadHelper');
 const isOutlined = (name) => name.startsWith('_OUTLINED_FUNCTION_');
@@ -206,17 +210,47 @@ function lostValueRead(body, successors, call, outlined) {
   return undefined;
 }
 
-function problemsIn({ name, body }, outlined, opening) {
+// The frameworks that are open whichever way `body` got to each instruction.
+// Both a load of a framework's value and a call into it open it.
+function openFrameworks(body, successors, openedBy) {
+  const open = new Array(body.length);
+  for (const start of body.keys()) {
+    // Only an unwinding call leads to code that nothing above reached.
+    const pending = open[start] === undefined ? [[start, new Set()]] : [];
+    while (pending.length > 0) {
+      const [index, arriving] = pending.pop();
+      const before = open[index];
+      const now = new Set([...arriving].filter((framework) => before?.has(framework) ?? true));
+      if (now.size === before?.size) {
+        continue;
+      }
+      open[index] = now;
+      const after = new Set([...now, ...openedBy(body[index])]);
+      successors[index].forEach((next) => pending.push([next, after]));
+    }
+  }
+  return open;
+}
+
+function problemsIn({ name, body }, outlined, opening, frameworkOf) {
   const calls = body.flatMap((instruction, index) =>
     callsHelper(instruction) || opening.has(outlinedCallee(instruction)) ? [index] : [],
   );
   const indexByAddress = new Map(body.map(({ address }, index) => [address, index]));
   const successors = controlFlow(body, indexByAddress);
+  const openedBy = (instruction) => {
+    const symbol = DELAYED_SYMBOL.exec(instruction.args)?.[1];
+    return symbol ? [frameworkOf.get(symbol) ?? symbol] : [...(opening.get(outlinedCallee(instruction)) ?? [])];
+  };
+  const open = openFrameworks(body, successors, openedBy);
   const problems = new Set([returnAddressProblem(body, indexByAddress)]);
   if (body.some(({ args }) => BELOW_THE_STACK.test(args))) {
     problems.add('it uses memory below the stack pointer');
   }
   for (const call of calls) {
+    if (openedBy(body[call]).every((framework) => open[call].has(framework))) {
+      continue;
+    }
     const read = lostValueRead(body, successors, call, outlined);
     problems.add(read && `it may read ${read} that opening a framework changed`);
   }
@@ -258,17 +292,24 @@ async function* functionsIn(lines, matters) {
   }
 }
 
-async function checkDisassembly(disassemble) {
+async function checkDisassembly(disassemble, frameworkOf) {
   const outlined = new Map();
   for await (const { body } of functionsIn(disassemble(), isOutlined)) {
     outlined.set(body[0]?.address, body);
   }
-  const opening = new Set();
+  // The outlined functions that open a framework, and which. They are straight
+  // code, so each opens all of them.
+  const opening = new Map();
   for (let before = -1; before !== opening.size; ) {
     before = opening.size;
     for (const [address, body] of outlined) {
-      if (body.some((instruction) => callsHelper(instruction) || opening.has(outlinedCallee(instruction)))) {
-        opening.add(address);
+      const frameworks = body.flatMap((instruction) =>
+        callsHelper(instruction)
+          ? [frameworkOf.get(DELAYED_SYMBOL.exec(instruction.args)[1]) ?? instruction.args]
+          : (opening.get(outlinedCallee(instruction)) ?? []),
+      );
+      if (frameworks.length > 0) {
+        opening.set(address, new Set(frameworks));
       }
     }
   }
@@ -279,12 +320,26 @@ async function checkDisassembly(disassemble) {
   const problems = [];
   for await (const found of functionsIn(disassemble(), opens)) {
     loads += found.body.filter(callsHelper).length;
-    problems.push(...problemsIn(found, outlined, opening));
+    problems.push(...problemsIn(found, outlined, opening, frameworkOf));
   }
   return { loads, problems };
 }
 
-// The rules above rely on what the linker's helpers keep.
+// Which framework the linker's helper for a value, or stub for a function, opens.
+async function frameworksOf(lines) {
+  const frameworkOf = new Map();
+  for await (const { name, body } of functionsIn(lines, () => true)) {
+    const symbol = DELAYED_SYMBOL.exec(name)?.[1];
+    const opened = body.map(({ args }) => /^_dlopenHelper\$(\S+)$/.exec(args)?.[1]).find(Boolean);
+    if (symbol && opened) {
+      frameworkOf.set(symbol, opened);
+    }
+  }
+  return frameworkOf;
+}
+
+// The rules above rely on what the linker's helpers keep. Around the call that
+// opens the framework, they may only use instructions that leave the flags alone.
 async function helperProblems(lines) {
   const kept = [
     ...Array.from({ length: 18 }, (_, number) => `x${number}`),
@@ -308,6 +363,9 @@ async function helperProblems(lines) {
       }
     } else if (loaded) {
       const allowed = new Set([loaded, '29', '30']);
+      if (body.some(({ op }) => !/^(?:adrp|add|ldar|cbnz|stp|bl|ldp|b|ret)$/.test(op))) {
+        problems.push(`${name}: it does more than open a framework and load a value`);
+      }
       if (body.some(({ args }) => [...args.matchAll(/\b[wxvqdshb](\d+)\b/g)].some(([, number]) => !allowed.has(number)))) {
         problems.push(`${name}: it uses more registers than the one it loads`);
       }
@@ -352,10 +410,14 @@ async function* disassemble(executable) {
 
 async function check(executable) {
   const unchecked = uncheckedCodeSections(otool('-lv', executable));
-  const problems = await helperProblems(otool('-s', '__TEXT', '__delay_helper', '-vVj', executable).split('\n'));
+  const helpers = otool('-s', '__TEXT', '__delay_helper', '-vVj', executable).split('\n');
+  const stubs = otool('-s', '__TEXT', '__delay_stubs', '-vVj', executable).split('\n');
+  const problems = await helperProblems(helpers);
   // Without names, the whole program would read as one function.
   const named = !problems.includes(NO_HELPER);
-  const result = named ? await checkDisassembly(() => disassemble(executable)) : { loads: 0, problems: [] };
+  const result = named
+    ? await checkDisassembly(() => disassemble(executable), await frameworksOf([...helpers, ...stubs]))
+    : { loads: 0, problems: [] };
   const { loads } = result;
   problems.push(...result.problems);
   if (unchecked.length > 0) {
@@ -400,6 +462,11 @@ async function selfTest() {
   const holdsValue = /its return address register may hold a value/;
   const flags = /it may read condition flags/;
   const v16 = /it may read v16/;
+  const frameworkOf = new Map([
+    ['_kSecClass', 'Security'],
+    ['_SecItemAdd', 'Security'],
+    ['_CFRetain', 'CoreFoundation'],
+  ]);
   const cases = [
     ['a load inside the frame', [save, load, 'ldr x8, [x8]', restore, 'ret']],
     ['a load without a frame', [frameless, 'ldr x8, [x8]', 'ret']],
@@ -407,6 +474,14 @@ async function selfTest() {
     ['a jump table and an indirect tail call inside the frame', [save, 'br x9', load, 'b 0x100000010', restore, 'br x2']],
     ['a branch before the frame', ['cbz w0, 0x100000014', save, 'bl _g', restore, 'ret', load, 'ret'], notSaved],
     ['a jump table before the frame', ['br x9', save, 'bl _g', restore, 'ret', load, 'ret'], notSaved],
+    ['a loop whose first pass opened the framework', [save, load, 'cmp x20, x21', load, 'b.ne 0x100000008', restore, 'ret']],
+    ['a loop that calls into the framework before it loads', [save, 'bl _SecItemAdd$delayInitStub', 'cmp x20, x21', load, 'b.ne 0x100000004', restore, 'ret']],
+    ['a call into another framework before the load', [save, 'bl _CFRetain$delayInitStub', 'cmp x20, x21', load, 'b.ne 0x100000004', restore, 'ret'], flags],
+    ['a framework that only one of two branches opened', [save, 'cbz x0, 0x10000000c', load, 'cmp x20, x21', load, 'b.ne 0x100000004', restore, 'ret'], flags],
+    ['a framework opened only on the way to an unwinding call', [save, load, restore, 'ret', 'cmp x20, x21', load, 'b.ne 0x100000010', 'bl __Unwind_Resume'], flags],
+    ['a jump table that skips the load that opens the framework', [save, 'br x9', load, 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], flags],
+    ['an outlined load of a framework that is open', [save, load, 'cmp x20, x21', 'bl _OUTLINED_FUNCTION_0', 'cset w0, eq', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: [frameless, 'ret'] }],
+    ['a load after an outlined one opened the framework', [save, 'bl _OUTLINED_FUNCTION_0', 'cmp x20, x21', load, 'cset w0, eq', restore, 'ret'], undefined, { _OUTLINED_FUNCTION_0: [frameless, 'ret'] }],
     ['a load before the frame', [load, save, 'bl _g', restore, 'ret'], notSaved],
     ['no frame at all', [load, 'ret'], notSaved],
     ['a load after the frame is gone', [save, 'bl _g', restore, load, 'ret'], restored],
@@ -447,8 +522,8 @@ async function selfTest() {
   ];
   for (const [description, instructions, expected, outlined = {}] of cases) {
     const lines = disassembly({ _f: instructions, ...outlined, _after: ['ret'] });
-    const { loads, problems } = await checkDisassembly(() => lines);
-    assert.equal(loads, 1, description);
+    const { loads, problems } = await checkDisassembly(() => lines, frameworkOf);
+    assert.equal(loads, lines.filter((line) => line.includes('$loadHelper')).length, description);
     if (expected) {
       assert.equal(problems.length, 1, `${description}: ${problems.join('; ')}`);
       assert.match(problems[0], expected, description);
@@ -469,6 +544,18 @@ async function selfTest() {
   assert.match(
     (await helperProblems([...opener(saves), ...disassembly({ _kSecClass$loadHelper_x8: ['adrp x9, 8', 'ret'] })]))[0],
     /uses more registers/,
+  );
+
+  assert.match(
+    (await helperProblems([...opener(saves), ...disassembly({ _kSecClass$loadHelper_x8: ['cmp x8, #0x0', 'ret'] })]))[0],
+    /does more than open a framework/,
+  );
+  assert.deepEqual(
+    [...(await frameworksOf(disassembly({
+      _kSecClass$loadHelper_x8: ['cbnz x8, 0x100000008', 'bl _dlopenHelper$Security', 'ret'],
+      _CFRetain$delayInitStub: ['bl _dlopenHelper$CoreFoundation', 'br x16'],
+    })))],
+    [['_kSecClass', 'Security'], ['_CFRetain', 'CoreFoundation']],
   );
 
   const section = (name, attributes) => `Section\n  sectname ${name}\n   segname __TEXT\n attributes ${attributes}\n`;
