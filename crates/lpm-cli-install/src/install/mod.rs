@@ -40,7 +40,9 @@ mod linking;
 pub use linking::security_policy_with_workspace_denials;
 mod locked_integrity;
 mod lockfile;
-pub use lockfile::compile_package_extensions;
+pub use lockfile::{
+    RootOverrideSnapshots, compile_package_extensions, compute_root_override_snapshots,
+};
 mod lockfile_libc;
 mod manifest;
 pub(crate) mod member_closure;

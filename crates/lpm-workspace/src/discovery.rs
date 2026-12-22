@@ -1358,13 +1358,45 @@ impl WorkspaceMemberMatcher {
             Err(error) => return Err(error),
         };
         let globs = workspace_member_globs(&root_package, pnpm_workspace.as_ref());
-        let (inclusions, exclusions) = compile_workspace_globs(root, &globs)?;
-        Ok(Some(Self {
+        Self::from_patterns(root, &globs).map(Some)
+    }
+
+    /// Compile a workspace member glob matcher directly from raw workspace
+    /// inclusion/exclusion patterns (such as those extracted from a git commit).
+    pub fn from_patterns(root: &Path, patterns: &[String]) -> Result<Self, WorkspaceError> {
+        let (inclusions, exclusions) = compile_workspace_globs(root, patterns)?;
+        Ok(Self {
             root: root.to_path_buf(),
             inclusions,
             exclusions,
             root_canon: std::sync::OnceLock::new(),
-        }))
+        })
+    }
+
+    /// Pure-lexical check of whether a workspace-relative POSIX directory path
+    /// (e.g. `"packages/core"`) matches these workspace globs, using the exact
+    /// same rules as live workspace discovery (never matches root `"."` or any
+    /// directory inside `node_modules`).
+    pub fn matches_relative_dir(&self, rel_dir: &str) -> bool {
+        let trimmed = rel_dir.trim_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            return false;
+        }
+        let rel_path = Path::new(trimmed);
+        if path_contains_node_modules(rel_path) {
+            return false;
+        }
+        let included = self
+            .inclusions
+            .iter()
+            .any(|g| g.matches_relative_directory(rel_path));
+        if !included {
+            return false;
+        }
+        !self
+            .exclusions
+            .iter()
+            .any(|g| g.matches_relative_directory(rel_path))
     }
 
     /// Check whether `project` matches this workspace's compiled member globs

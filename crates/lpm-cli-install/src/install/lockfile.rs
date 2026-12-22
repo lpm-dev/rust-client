@@ -3727,6 +3727,83 @@ pub fn expand_resolution_map_references<'a>(
     Ok(expanded)
 }
 
+/// Expanded and filtered root-importer override maps matching the exact
+/// representation written into `lpm.lock` `ImporterSnapshot`s during install.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RootOverrideSnapshots {
+    pub lpm_overrides: BTreeMap<String, String>,
+    pub overrides: BTreeMap<String, String>,
+    pub resolutions: BTreeMap<String, String>,
+    pub pnpm_overrides: BTreeMap<String, String>,
+}
+
+/// Compute the effective root override maps (`lpm.overrides`, `overrides`,
+/// `resolutions`, `pnpm.overrides`) for `workspace` using the installer's exact
+/// reference expansion (`$pkg`, `workspace:*`, `catalog:` including nested
+/// selectors) and unsupported-value filtering.
+pub fn compute_root_override_snapshots(
+    workspace: &lpm_workspace::Workspace,
+) -> Result<RootOverrideSnapshots, LpmError> {
+    let root = &workspace.root_package;
+    let catalogs = &root.catalogs;
+    let empty_map = HashMap::new();
+    let root_lpm_overrides = root.lpm.as_ref().map_or(&empty_map, |lpm| &lpm.overrides);
+    let (lpm_overrides_map, _) = resolve_effective_override_map(
+        root_lpm_overrides,
+        Some(root_lpm_overrides),
+        root,
+        catalogs,
+        Some(workspace),
+        false,
+    )?;
+    let (overrides_map, _) = resolve_effective_override_map(
+        &root.overrides,
+        Some(&root.overrides),
+        root,
+        catalogs,
+        Some(workspace),
+        false,
+    )?;
+    let (resolutions_map, _) = resolve_effective_override_map(
+        &root.resolutions,
+        Some(&root.resolutions),
+        root,
+        catalogs,
+        Some(workspace),
+        false,
+    )?;
+    let root_pnpm = root.pnpm_overrides_map();
+    let (pnpm_overrides_map, _) = resolve_effective_override_map(
+        root_pnpm,
+        Some(root_pnpm),
+        root,
+        catalogs,
+        Some(workspace),
+        false,
+    )?;
+    let resolutions_filtered: Cow<'_, HashMap<String, String>> =
+        match filter_unsupported_yarn_resolutions_for_context(resolutions_map.as_ref(), true, true)
+        {
+            Some(filtered) => Cow::Owned(filtered),
+            None => resolutions_map,
+        };
+    let pnpm_filtered: Cow<'_, HashMap<String, String>> =
+        match filter_unsupported_pnpm_overrides_for_context(pnpm_overrides_map.as_ref(), true, true)
+        {
+            Some(filtered) => Cow::Owned(filtered),
+            None => pnpm_overrides_map,
+        };
+    let to_btree = |m: &HashMap<String, String>| -> BTreeMap<String, String> {
+        m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    Ok(RootOverrideSnapshots {
+        lpm_overrides: to_btree(lpm_overrides_map.as_ref()),
+        overrides: to_btree(overrides_map.as_ref()),
+        resolutions: to_btree(resolutions_filtered.as_ref()),
+        pnpm_overrides: to_btree(pnpm_filtered.as_ref()),
+    })
+}
+
 fn is_raw_npm_workspace_alias(spec: &str) -> bool {
     spec.starts_with("npm:")
         && spec.contains("workspace:")

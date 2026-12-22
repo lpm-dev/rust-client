@@ -368,16 +368,17 @@ impl WorkspaceGraph {
         }
 
         // Build condensed DAG: if member `u` depends on `v` in a different SCC,
-        // `scc(u)` depends on `scc(v)`.
+        // `scc(u)` depends on `scc(v)` (deduplicated per `(su, sv)` pair across
+        // the whole SCC so multi-node SCCs don't over-count `unmet_deps`).
         let scc_count = sccs.len();
         let mut unmet_deps: Vec<usize> = vec![0; scc_count];
         let mut reverse_scc_edges: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
+        let mut seen_scc_edges: HashSet<(usize, usize)> = HashSet::new();
         for (u, deps) in self.edges.iter().enumerate() {
             let su = node_scc[u];
-            let mut seen_dep_sccs: HashSet<usize> = HashSet::new();
             for &v in deps {
                 let sv = node_scc[v];
-                if su != sv && seen_dep_sccs.insert(sv) {
+                if su != sv && seen_scc_edges.insert((su, sv)) {
                     unmet_deps[su] += 1;
                     reverse_scc_edges[sv].push(su);
                 }
